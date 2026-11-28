@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, div, px, rgb,
+    WeakEntity, Window, div, prelude::FluentBuilder, px, rgb,
 };
 
 use crate::motion::{self, Motion, Transition};
@@ -183,9 +183,9 @@ impl Frame {
         let mono = theme
             .mono_family
             .clone()
-            .or_else(|| Some("DejaVu Sans Mono".to_owned()));
+            .unwrap_or_else(|| "DejaVu Sans Mono".to_owned());
         let ui = theme.ui_family.as_ref();
-        let figures = bar_px(window, "999.9", size, mono.as_ref()).ceil();
+        let figures = bar_px(window, "999.9", size, Some(&mono)).ceil();
         let measure = |text| bar_px(window, text, size, ui).ceil();
         let gap = 4.;
         let group_gap = 10.;
@@ -214,7 +214,7 @@ impl Frame {
                 .child(
                     div()
                         .w(px(figures))
-                        .font_family_opt(mono.clone())
+                        .font_family(mono.clone())
                         .text_right()
                         .child(displayed),
                 )
