@@ -2749,6 +2749,114 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn merged_undo_waits_behind_a_newer_action_on_its_account() {
+        use super::super::{Removal, all_inboxes::owner_and_thread};
+
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = TestAppContext::single();
+        let (_, window, stores) = all_inboxes_fixture(&mut app, &["mail", "work"]);
+        window
+            .update(&mut app, |view, window, cx| {
+                view.switch(ALL_INBOXES, window, cx)
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        let row_of = |app: &mut TestAppContext, account: &str| {
+            window
+                .update(app, |view, _, cx| {
+                    view.active
+                        .read(cx)
+                        .session
+                        .threads
+                        .iter()
+                        .find(|row| owner_and_thread(&row.id).unwrap().0.as_str() == account)
+                        .unwrap()
+                        .id
+                        .clone()
+                })
+                .unwrap()
+        };
+        let mut ids = Vec::new();
+        for account in ["mail", "work"] {
+            let id = row_of(&mut app, account);
+            window
+                .update(&mut app, |view, _, cx| {
+                    view.active.update(cx, |inbox, cx| {
+                        inbox.all_removal(vec![id.clone()], Removal::Archive, cx)
+                    });
+                })
+                .unwrap();
+            settle_inbox_reads(&mut app, &stores);
+            ids.push(id);
+        }
+        let visible = |index: usize| {
+            let (account, thread) = owner_and_thread(&ids[index]).unwrap();
+            futures::executor::block_on(stores[account.as_str()].call(move |store| {
+                store
+                    .folder_key_of(&account, "INBOX", &thread)
+                    .unwrap()
+                    .is_some()
+            }))
+            .unwrap()
+        };
+        let (work, _) = owner_and_thread(&ids[1]).unwrap();
+        futures::executor::block_on(stores["work"].call({
+            let work = work.clone();
+            move |store| {
+                let newer = store
+                    .list_threads(&work)
+                    .unwrap()
+                    .into_iter()
+                    .map(|summary| summary.thread_id)
+                    .find(|thread| {
+                        store
+                            .folder_key_of(&work, "INBOX", thread)
+                            .unwrap()
+                            .is_some()
+                    })
+                    .expect("another work inbox thread");
+                store.archive_thread(&work, &newer, "INBOX").unwrap();
+            }
+        }))
+        .unwrap();
+        let undo = |app: &mut TestAppContext, text: &str| {
+            window
+                .update(app, |view, _, cx| {
+                    view.active.update(cx, |inbox, cx| inbox.apply_undo(cx));
+                })
+                .unwrap();
+            settle_inbox_reads(app, &stores);
+            window
+                .update(app, |view, _, cx| {
+                    assert_eq!(
+                        view.active.read(cx).session.toast.as_ref().unwrap().text,
+                        text
+                    );
+                })
+                .unwrap();
+        };
+        // The work archive stays on top while a newer work change is open,
+        // and the older mail batch is left alone.
+        for _ in 0..2 {
+            undo(
+                &mut app,
+                "Couldn't undo · A newer mailbox action is available to undo",
+            );
+            assert!(!visible(0) && !visible(1));
+        }
+        futures::executor::block_on(stores["work"].call(move |store| {
+            store.undo(&work).unwrap();
+        }))
+        .unwrap();
+        undo(&mut app, "Moved back");
+        assert!(!visible(0) && visible(1));
+        undo(&mut app, "Moved back");
+        assert!(visible(0) && visible(1));
+    }
+
+    #[test]
     fn merged_undo_follows_a_reopened_account_and_skips_a_removed_one() {
         use super::super::{Removal, all_inboxes::owner_and_thread};
 

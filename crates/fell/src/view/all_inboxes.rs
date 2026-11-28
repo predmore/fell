@@ -1183,7 +1183,12 @@ impl Inbox {
                         }
                         Some(Err(fell_core::Error::Action(ref text)))
                             if text == "nothing to undo" => {}
+                        // The action is still open (for example, a newer
+                        // change on that account comes first), so keep it on
+                        // top rather than letting the next undo reach an
+                        // older batch on another account.
                         Some(Err(error)) => {
+                            remaining.push(entry);
                             failure.get_or_insert(error.to_string());
                         }
                         None => {
