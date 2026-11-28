@@ -1,0 +1,32 @@
+name: Frame readout evidence
+on:
+  push:
+    branches: [test/126-inbox-visual]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fell-inbox-app
+          path: ${{ runner.temp }}/fell-inbox-app
+          run-id: 46201835676
+          github-token: ${{ github.token }}
+      - name: Install headless desktop
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            sway grim wtype wf-recorder fonts-dejavu-core \
+            libwebkit2gtk-4.1-0 libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers
+      - name: Capture the demo under Sway
+        run: dbus-run-session -- bash qa-126/capture.sh "$RUNNER_TEMP/fell-inbox-app/fell" "$RUNNER_TEMP/fell-126-evidence"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: fell-126-evidence
+          path: ${{ runner.temp }}/fell-126-evidence
