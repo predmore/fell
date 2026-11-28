@@ -187,6 +187,8 @@ pub const RISE_PX: f32 = 6.0;
 pub const NOTICE_RISE_PX: f32 = 3.0;
 /// How far a pane that comes into view slides in from its side, in pixels.
 pub const PANE_SLIDE_PX: f32 = 24.0;
+/// Leave the narrow list's first letters visible while it enters.
+pub const LIST_ENTRY_PX: f32 = 14.0;
 /// Another thread's messages, and another folder's rows, arrive at this
 /// opacity and settle to full over [`QUICK`], so switching softens instead
 /// of blinking through empty.
@@ -501,6 +503,7 @@ pub struct Glide {
     transition: Transition,
     /// On the gentler [`ease_out_quad`] curve: a long glide.
     gentle: bool,
+    capped: bool,
 }
 
 impl Glide {
@@ -519,7 +522,8 @@ impl Glide {
         if (to - from).abs() < 0.5 {
             return None;
         }
-        let from = if reach > 0.0 {
+        let capped = reach > 0.0 && (to - from).abs() > reach;
+        let from = if capped {
             to + (from - to).clamp(-reach, reach)
         } else {
             from
@@ -529,6 +533,7 @@ impl Glide {
             to,
             transition: motion.start(duration, now)?,
             gentle: false,
+            capped,
         })
     }
 
@@ -551,6 +556,15 @@ impl Glide {
 
     pub fn running(&self, now: Instant) -> bool {
         self.transition.running(now)
+    }
+
+    pub fn landing_opacity(&self, now: Instant) -> f32 {
+        if self.capped {
+            let fade = Transition::new(self.transition.started, QUICK);
+            lerp(ARRIVE_FROM, 1.0, fade.progress(now))
+        } else {
+            1.0
+        }
     }
 
     /// Keep the destination in viewport coordinates after its origin moves.
@@ -596,11 +610,12 @@ pub struct Ghost<R> {
     pub top: f32,
     transition: Transition,
     short_ink: bool,
+    opacity_from: f32,
 }
 
 impl<R> Ghost<R> {
     pub fn opacity(&self, now: Instant) -> f32 {
-        self.transition.remaining(now)
+        self.opacity_from * self.transition.remaining(now)
     }
 
     pub fn running(&self, now: Instant) -> bool {
@@ -654,6 +669,8 @@ pub struct ListShift<R> {
     first_new_ghost: usize,
     /// Cursor highlight traveling between list positions in content pixels.
     selection: Option<(String, f32, f32)>,
+    restored_marks: Option<(HashSet<String>, Transition)>,
+    picker_cursor: Option<String>,
     /// Row id → its top before the change, in viewport pixels.
     before: HashMap<String, f32>,
     /// Row id → how far it is drawn from its slot when the shift starts,
@@ -707,6 +724,7 @@ impl<R: Clone> ListShift<R> {
                 top,
                 transition: fade,
                 short_ink: batch_leave,
+                opacity_from: 1.0,
             }));
         }
         Some(ListShift {
@@ -719,6 +737,8 @@ impl<R: Clone> ListShift<R> {
             first_frame: batch_leave.then_some(first_new_ghost),
             first_new_ghost,
             selection: None,
+            restored_marks: None,
+            picker_cursor: None,
             before: before.into_iter().collect(),
             resolved: HashMap::new(),
             ghosts,
@@ -790,6 +810,35 @@ impl<R: Clone> ListShift<R> {
         now < self.transition.started
     }
 
+    pub fn with_picker_cursor(mut self, cursor: Option<String>) -> Self {
+        self.picker_cursor = cursor;
+        self
+    }
+
+    pub fn cursor_fill(&self, id: &str, now: Instant) -> f32 {
+        if self.picker_cursor.as_deref() == Some(id) {
+            Transition::new(self.transition.started, QUICK).progress(now)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn with_restored_marks(mut self, marks: HashSet<String>, now: Instant) -> Self {
+        if !marks.is_empty() {
+            self.restored_marks = Some((marks, Transition::new(now, QUICK)));
+        }
+        self
+    }
+
+    pub fn restored_marks(&self, now: Instant) -> impl Iterator<Item = (&str, f32)> {
+        self.restored_marks
+            .iter()
+            .filter(move |(_, fade)| fade.running(now))
+            .flat_map(move |(ids, fade)| {
+                ids.iter().map(move |id| (id.as_str(), fade.remaining(now)))
+            })
+    }
+
     /// A leading arrival opens its slot from the first frame that paints it.
     pub fn top_arrival(mut self) -> Self {
         self.opening_top = true;
@@ -810,16 +859,17 @@ impl<R: Clone> ListShift<R> {
     /// The list was replaced (another folder): the old list's rows below
     /// the new list's last row, with their top in list content, have no
     /// row arriving over them, so they fade out where they were over
-    /// [`FADE`] instead of vanishing in one frame. A shift that is not a
+    /// [`QUICK`], starting at the arriving list's opacity. A shift that is not a
     /// replacement already fades the rows that left; this does nothing.
     pub fn fading_below(mut self, rows: Vec<(R, f32)>) -> ListShift<R> {
         if self.replaced {
-            let fade = Transition::new(self.transition.started, FADE);
+            let fade = Transition::new(self.transition.started, QUICK);
             self.ghosts.extend(rows.into_iter().map(|(row, top)| Ghost {
                 row,
                 top,
                 transition: fade,
                 short_ink: false,
+                opacity_from: ARRIVE_FROM,
             }));
         }
         self
@@ -1027,6 +1077,16 @@ impl<R: Clone> ListShift<R> {
         self.batch_leave || !self.waiting_arrivals.is_empty() || self.selection.is_some()
     }
 
+    pub fn layers_departures(&self, now: Instant) -> bool {
+        !self.replaced && self.ghosts.iter().any(|ghost| ghost.running(now))
+    }
+
+    /// A restored or interrupted arrival can show its ink as soon as
+    /// the neighboring ink clears, even while row padding still overlaps.
+    pub fn waits_for_ink(&self, id: &str) -> bool {
+        self.waiting_arrivals.contains(id)
+    }
+
     pub fn waits_for_slot(&self, id: &str) -> bool {
         self.batch_leave || self.waiting_arrivals.contains(id)
     }
@@ -1083,6 +1143,10 @@ impl<R: Clone> ListShift<R> {
                 None => now <= self.transition.started + self.transition.duration + MAX_STEP,
             })
             || self.ghosts.iter().any(|ghost| ghost.running(now))
+            || self
+                .restored_marks
+                .as_ref()
+                .is_some_and(|(_, fade)| fade.running(now))
     }
 
     /// Every row drawn so far sits in its slot and nothing fades: the
@@ -1090,6 +1154,7 @@ impl<R: Clone> ListShift<R> {
     pub fn is_still(&self) -> bool {
         !self.resolved.is_empty()
             && self.selection.is_none()
+            && self.restored_marks.is_none()
             && self.sliding_arrivals.is_empty()
             && self.ghosts.is_empty()
             && self
@@ -1244,6 +1309,62 @@ mod tests {
         assert_eq!(glide.value(at(start, 120)), -3000.0);
         assert!(glide.value(at(start, 40)) < -2400.0);
         assert!(Glide::start(&motion, -10.0, -10.2, 600.0, SLIDE, start).is_none());
+    }
+
+    #[test]
+    fn a_capped_list_landing_fades_while_a_nearby_glide_stays_opaque() {
+        let start = Instant::now();
+        let motion = Motion::new(true);
+        for (from, initial) in [(-1600.0, ARRIVE_FROM), (-400.0, 1.0)] {
+            let glide = Glide::start(&motion, from, 0.0, 400.0, SLIDE, start).unwrap();
+            assert_eq!(glide.value(start), -400.0);
+            assert_eq!(glide.landing_opacity(start), initial);
+            assert!(glide.landing_opacity(start + QUICK / 2) >= initial);
+            assert_eq!(glide.landing_opacity(start + QUICK), 1.0);
+            assert_eq!(glide.value(start + SLIDE), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_picker_hold_keeps_long_survivors_and_hands_off_the_selection() {
+        let start = Instant::now();
+        let exit = start + QUICK;
+        let h = 68.0;
+        let mut shift = ListShift::start(
+            &Motion::new(true),
+            vec![("survivor".into(), 5.0 * h)],
+            vec![((), 0.0)],
+            vec![],
+            640.0,
+            ListChange::BatchLeave { row_height: h },
+            start,
+        )
+        .unwrap()
+        .with_slide_offsets(h, Some(640.0), [5.0 * h].into_iter())
+        .after_overlay(exit)
+        .with_picker_cursor(Some("survivor".into()));
+        let first = exit + Duration::from_millis(6);
+        for now in [start, exit - Duration::from_millis(1), first] {
+            shift.begin_frame(now);
+            let frame = shift.row("survivor", 0.0, h, None, now);
+            assert_eq!(frame.dy, 5.0 * h);
+            assert_eq!(frame.opacity, 1.0);
+            assert_eq!(shift.cursor_fill("survivor", now), 0.0);
+            assert_eq!(shift.ghosts()[0].ink_opacity(now), 1.0);
+        }
+        assert_eq!(shift.cursor_fill("another", first), 1.0);
+        assert_eq!(shift.cursor_fill("survivor", first + QUICK), 1.0);
+        assert!(shift.row("survivor", 0.0, h, None, first + QUICK).dy < 5.0 * h);
+
+        let undo = start + QUICK / 2;
+        let shift = shift.with_restored_marks(["second".into()].into(), undo);
+        assert_eq!(
+            shift.restored_marks(undo).collect::<Vec<_>>(),
+            [("second", 1.0)]
+        );
+        let (_, alpha) = shift.restored_marks(undo + QUICK / 2).next().unwrap();
+        assert!((0.0..1.0).contains(&alpha));
+        assert!(shift.restored_marks(undo + QUICK).next().is_none());
     }
 
     fn shift<'a>(
@@ -1831,18 +1952,18 @@ mod tests {
         // Sent's rows arrive in place; the inbox's last two fade below them.
         let fading = switched.ghosts_for_slot(68.0, f32::INFINITY, false, start);
         assert_eq!(fading.len(), 2);
-        assert!(fading.iter().all(|(_, _, opacity)| *opacity == 1.0));
+        assert!(fading.iter().all(|(_, _, opacity)| *opacity == ARRIVE_FROM));
         let row = switched.row("s1", 0.0, 68.0, None, start);
-        assert!(row.opacity < 1.0, "Sent's rows arrive");
+        assert_eq!(row.opacity, ARRIVE_FROM);
         let mid = switched.ghosts_for_slot(68.0, f32::INFINITY, false, at(start, 60));
         assert!(
             mid.iter()
-                .all(|(_, _, opacity)| *opacity > 0.0 && *opacity < 1.0)
+                .all(|(_, _, opacity)| *opacity > 0.0 && *opacity < ARRIVE_FROM)
         );
         assert!(switched.running(at(start, 100)));
         assert!(
             switched
-                .ghosts_for_slot(68.0, f32::INFINITY, false, at(start, 120))
+                .ghosts_for_slot(68.0, f32::INFINITY, false, at(start, 80))
                 .is_empty()
         );
         // Not a replacement: nothing is added (rows that left are ghosts already).

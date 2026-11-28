@@ -926,6 +926,7 @@ struct Inbox {
     /// Paint-only reader when the last rows leave a label list.
     leaving_reader: Option<Arc<LeavingReader>>,
     waiting_all_reader: Option<WaitingReader>,
+    picker_reader: Option<Arc<LeavingReader>>,
     /// One folder read at a time is on the store thread.
     read_in_flight: bool,
     /// The read in flight was only a sync refresh, on the background lane.
@@ -970,6 +971,10 @@ struct Inbox {
     warm: Option<Warm>,
     /// The folder the last rows were read ahead for.
     warmed_folder: Option<String>,
+    warm_bottom_pending: bool,
+    warm_selected: bool,
+    warm_idle_since: Instant,
+    warm_wake: Option<gpui::Task<()>>,
     /// Prepared HTML bodies by message id, so reopening prepares nothing.
     bodies: BodyCache,
     /// Each account owns its reader snapshots, consent and view overrides.
@@ -991,14 +996,14 @@ struct Warm {
     rows: Vec<ThreadRow>,
     subject: String,
     messages: Vec<ConvMessage>,
-    /// Rows drawn so far. They are drawn [`WARM_ROWS`] a frame, then the
-    /// conversation in a frame of its own, so no frame does much of it.
+    /// Draw one row or one conversation card in each idle frame.
     rows_drawn: usize,
+    messages_drawn: usize,
 }
 
-/// Rows a frame draws ahead ([`Inbox::warm_layer`]): a couple of
-/// milliseconds.
-const WARM_ROWS: usize = 2;
+const SELECTED_WARM_IDLE: Duration = Duration::from_millis(150);
+const BOTTOM_WARM_IDLE: Duration = Duration::from_millis(250);
+const WARM_READER_CARDS: usize = 4;
 
 const DRAFT_MAILBOX_UNAVAILABLE: &str = "The mailbox did not open, so a draft has nowhere to go";
 
@@ -1188,6 +1193,7 @@ impl Inbox {
             folder_leaving_rows: None,
             leaving_reader: None,
             waiting_all_reader: None,
+            picker_reader: None,
             read_in_flight: false,
             refresh_in_flight: false,
             read_gen: 0,
@@ -1210,6 +1216,10 @@ impl Inbox {
             frame_readout: frame_readout::FrameReadout::default(),
             warm: None,
             warmed_folder: None,
+            warm_bottom_pending: false,
+            warm_selected: false,
+            warm_idle_since: Instant::now(),
+            warm_wake: None,
             bodies: BodyCache::default(),
             web_mail: web_mail::Reader::new(values.reading),
             body_loads: BodyLoads::default(),
@@ -2158,6 +2168,8 @@ impl Inbox {
         self.session.list_folder = folder;
         self.session.list_label = label;
         if switched {
+            self.motion.finish_move_picker_hold();
+            self.picker_reader = None;
             self.session.forget_window();
             self.session
                 .picked
@@ -2323,6 +2335,7 @@ impl Inbox {
         if self.session.all_inboxes || self.session.list_label.is_some() {
             self.warm = None;
             self.warmed_folder = None;
+            self.warm_bottom_pending = false;
         } else if self.warmed_folder.as_deref() != Some(self.session.list_folder.as_str()) {
             self.warm_bottom(more_after, cx);
         }
@@ -2356,13 +2369,33 @@ impl Inbox {
     /// while nothing moves. A folder whose rows all fit on screen has
     /// nothing a `G` would show for the first time.
     fn warm_bottom(&mut self, more_after: bool, cx: &mut Context<Self>) {
-        let folder = self.session.list_folder.clone();
-        self.warmed_folder = Some(folder.clone());
+        self.warmed_folder = Some(self.session.list_folder.clone());
         self.warm = None;
         let shown = (self.list_viewport().unwrap_or(760.0) / ROW_PX).ceil() as usize + 1;
-        if !more_after && self.session.threads.len() <= shown {
-            return;
+        self.warm_bottom_pending = more_after || self.session.threads.len() > shown;
+        if self.warm_bottom_pending {
+            self.schedule_warm_frames(cx);
         }
+    }
+
+    fn schedule_warm_frames(&mut self, cx: &mut Context<Self>) {
+        let idle_since = self.warm_idle_since;
+        let selected = self.warm_selected.then_some(SELECTED_WARM_IDLE);
+        let bottom = (self.warm_bottom_pending || self.warm.is_some()).then_some(BOTTOM_WARM_IDLE);
+        self.warm_wake = Some(cx.spawn(async move |this, cx| {
+            for after in [selected, bottom].into_iter().flatten() {
+                let deadline = idle_since + after;
+                cx.background_executor()
+                    .timer(deadline.saturating_duration_since(Instant::now()))
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        }));
+    }
+
+    fn read_bottom_for_warm(&mut self, cx: &mut Context<Self>) {
+        let folder = self.session.list_folder.clone();
+        let shown = (self.list_viewport().unwrap_or(760.0) / ROW_PX).ceil() as usize + 1;
         // A `G` glides in over the last viewport from one viewport above
         // it ([`motion::GLIDE_MAX_VIEWPORTS`]): its first frames show those
         // rows, its last ones the folder's end.
@@ -2372,29 +2405,36 @@ impl Inbox {
         let roles = self.session.roles.clone();
         let names = self.session.folders.clone();
         let reading = folder.clone();
-        let reply = self.store.call_background(move |store: &fell_core::Store| {
-            let page = store
-                .folder_page(&account, &reading, &FolderSpan::Bottom { rows: reach })
+        // Speculative work can wait for a dedicated connection.
+        let reply = self
+            .store
+            .call_maintenance(move |store: &fell_core::Store| {
+                let page = store
+                    .folder_page(&account, &reading, &FolderSpan::Bottom { rows: reach })
+                    .ok()?;
+                let last = page.threads.last()?;
+                let messages = read_conversation(
+                    store,
+                    &account,
+                    &last.thread_id,
+                    (&me, &roles, &names, &reading),
+                )
                 .ok()?;
-            let last = page.threads.last()?;
-            let messages = read_conversation(
-                store,
-                &account,
-                &last.thread_id,
-                (&me, &roles, &names, &reading),
-            )
-            .ok()?;
-            Some((
-                present::folder_thread_rows(&page.threads, &me, &reading),
-                messages,
-            ))
-        });
+                Some((
+                    present::folder_thread_rows(&page.threads, &me, &reading),
+                    messages,
+                ))
+            });
         cx.spawn(async move |this, cx| {
             let Ok(Some((rows, messages))) = reply.await else {
                 return;
             };
             let _ = this.update(cx, |inbox, cx| {
-                if inbox.session.list_folder != folder || inbox.session.list_label.is_some() {
+                if inbox.warmed_folder.as_deref() != Some(folder.as_str())
+                    || inbox.session.list_folder != folder
+                    || inbox.session.list_label.is_some()
+                    || inbox.session.all_inboxes
+                {
                     return;
                 }
                 let subject = rows
@@ -2407,7 +2447,11 @@ impl Inbox {
                     subject,
                     messages,
                     rows_drawn: 0,
+                    messages_drawn: 0,
                 });
+                if inbox.warm_idle_since.elapsed() < BOTTOM_WARM_IDLE {
+                    inbox.schedule_warm_frames(cx);
+                }
                 cx.notify();
             });
         })
@@ -2416,8 +2460,7 @@ impl Inbox {
 
     /// What a `G` will show, drawn unseen under the panes so the frame
     /// that shows it does not shape and rasterize it cold: once per
-    /// folder, in frames where nothing moves, the folder's last rows a few
-    /// at a time and then their thread's conversation, read ahead by
+    /// folder, one row or conversation card per idle frame, read ahead by
     /// [`Self::warm_bottom`]. Their shaping stays in the row cache and
     /// their glyphs in the atlas.
     ///
@@ -2430,42 +2473,73 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if self.session.search.is_some() {
+        if animating
+            || self.session.search.is_some()
+            || self.session.overlay != Overlay::None
+            || self.dragging
+        {
             return None;
         }
         let theme = self.theme.clone();
         let now = self.frame_now;
-        let mut parts = Vec::new();
-        let ahead = self
-            .warm
-            .take()
-            .filter(|warm| warm.folder == self.session.list_folder);
-        match ahead {
-            Some(warm) if animating => self.warm = Some(warm),
-            Some(mut warm) if warm.rows_drawn < warm.rows.len() => {
-                let list_width = if show_list && show_conv {
-                    list_width(width, self.split)
-                } else {
-                    width
-                };
-                let text_width = row_text_width(list_width);
-                let from = warm.rows_drawn;
-                let chunk: Vec<ThreadRow> = warm
-                    .rows
-                    .iter()
-                    .skip(from)
-                    .take(WARM_ROWS)
-                    .cloned()
-                    .collect();
-                let count = chunk.len();
-                let row_theme = theme.clone();
-                let entity = cx.entity();
-                // Built where the list builds its rows, in prepaint, so they
-                // shape in the UI font the list's text style sets: built
-                // here in render they would use GPUI's default text style,
-                // and their shaping would never be the list's.
-                parts.push(
-                    fixed_inbox_rows("warm-rows", count, move |range, window, app| {
+        let idle = self.warm_idle_since.elapsed();
+        let conv_width = if show_list && show_conv {
+            width - list_width(width, self.split) - SPLITTER_PX
+        } else {
+            width
+        };
+        let part = if self.warm_selected
+            && show_list
+            && !show_conv
+            && idle >= SELECTED_WARM_IDLE
+            && self.open_thread.is_some()
+            && self.open_thread == self.session.cursor_id
+        {
+            self.warm_selected = false;
+            if self.warm_bottom_pending || self.warm.is_some() {
+                window.request_animation_frame();
+            }
+            let index = self.session.message_cursor;
+            self.session.messages.get(index).map(|message| {
+                let frame = warm_card(index, message);
+                conversation(
+                    &theme,
+                    &self.session,
+                    self.shown_subject(),
+                    &self.motion,
+                    now,
+                    None,
+                    ReaderColumns::split(conv_width),
+                    Live(false),
+                    &frame,
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            })
+        } else if idle >= BOTTOM_WARM_IDLE {
+            if std::mem::take(&mut self.warm_bottom_pending) {
+                self.read_bottom_for_warm(cx);
+            }
+            self.warm.take().and_then(|mut warm| {
+                if warm.folder != self.session.list_folder {
+                    return None;
+                }
+                let part = if let Some(row) = warm.rows.get(warm.rows_drawn).cloned() {
+                    let list_width = if show_list && show_conv {
+                        list_width(width, self.split)
+                    } else {
+                        width
+                    };
+                    let text_width = row_text_width(list_width);
+                    let row_theme = theme.clone();
+                    let entity = cx.entity();
+                    // Built where the list builds its rows, in prepaint, so they
+                    // shape in the UI font the list's text style sets: built
+                    // here in render they would use GPUI's default text style,
+                    // and their shaping would never be the list's.
+                    warm.rows_drawn += 1;
+                    fixed_inbox_rows("warm-rows", 1, move |range, window, app| {
                         entity.update(app, |_, cx| {
                             range
                                 .map(|index| {
@@ -2476,48 +2550,33 @@ impl Inbox {
                                         ghost: true,
                                         bar_dx: 0.0,
                                         date_slot: None,
-                                        frame: still_frame(&chunk[index], window),
+                                        frame: still_frame(&row, window),
                                         previous_labels: None,
                                         label_scope: None,
                                         unread_note: false,
                                         attachment_alpha: 1.0,
                                     };
                                     thread_row(
-                                        &row_theme,
-                                        &chunk[index],
-                                        index,
-                                        &look,
-                                        text_width,
-                                        window,
-                                        cx,
+                                        &row_theme, &row, index, &look, text_width, window, cx,
                                     )
                                 })
                                 .collect::<Vec<_>>()
                         })
                     })
                     .w(px(list_width))
-                    .h(px(count as f32 * ROW_PX))
+                    .h(px(ROW_PX))
                     .flex_none()
-                    .into_any_element(),
-                );
-                warm.rows_drawn = (from + WARM_ROWS).min(warm.rows.len());
-                self.warm = Some(warm);
-                window.request_animation_frame();
-            }
-            Some(mut warm) => {
-                let conv_width = if show_list && show_conv {
-                    width - list_width(width, self.split) - SPLITTER_PX
+                    .into_any_element()
                 } else {
-                    width
-                };
-                // Drawn as the session would show it once `G` opens it.
-                std::mem::swap(&mut self.session.messages, &mut warm.messages);
-                let cursor = std::mem::replace(
-                    &mut self.session.message_cursor,
-                    self.session.messages.len().saturating_sub(1),
-                );
-                parts.push(
-                    conversation(
+                    let index = warm.messages.len().checked_sub(warm.messages_drawn + 1)?;
+                    let frame = warm_card(index, &warm.messages[index]);
+                    warm.messages_drawn += 1;
+                    std::mem::swap(&mut self.session.messages, &mut warm.messages);
+                    let cursor = std::mem::replace(
+                        &mut self.session.message_cursor,
+                        self.session.messages.len().saturating_sub(1),
+                    );
+                    let part = conversation(
                         &theme,
                         &self.session,
                         warm.subject.clone(),
@@ -2526,21 +2585,30 @@ impl Inbox {
                         None,
                         ReaderColumns::split(conv_width, theme.ui_px),
                         Live(false),
-                        &ConvFrame::default(),
+                        &frame,
                         window,
                         cx,
                     )
-                    .into_any_element(),
-                );
-                std::mem::swap(&mut self.session.messages, &mut warm.messages);
-                self.session.message_cursor = cursor;
+                    .into_any_element();
+                    std::mem::swap(&mut self.session.messages, &mut warm.messages);
+                    self.session.message_cursor = cursor;
+                    part
+                };
+                if warm.rows_drawn < warm.rows.len()
+                    || warm.messages_drawn < warm.messages.len().min(WARM_READER_CARDS)
+                {
+                    self.warm = Some(warm);
+                    window.request_animation_frame();
+                }
+                Some(part)
+            })
+        } else {
+            None
+        };
+        part.map(|part| {
+            if let Some(log) = &self.frames {
+                log.borrow_mut().note("read_ahead", 1.0);
             }
-            None => {}
-        }
-        if parts.is_empty() {
-            return None;
-        }
-        Some(
             div()
                 .id("warm")
                 .absolute()
@@ -2549,19 +2617,11 @@ impl Inbox {
                 .size_full()
                 .overflow_hidden()
                 .opacity(0.0)
-                .children(parts.into_iter().enumerate().map(|(index, part)| {
-                    div()
-                        .id(gpui::ElementId::named_usize("warm", index))
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .flex()
-                        .flex_row()
-                        .child(part)
-                }))
-                .into_any_element(),
-        )
+                .flex()
+                .flex_row()
+                .child(part)
+                .into_any_element()
+        })
     }
 
     /// Read the rows the list asked for. While the reader's own read is in
@@ -2798,28 +2858,37 @@ impl Inbox {
                 .collect();
             keep_ordered_starts(&mut before, &ids, &arrivals)
         });
+        let undo = restoration.is_some();
+        let mut restored_marks = HashSet::new();
         let selection = restoration.and_then(|mut restored| {
             let to = self
                 .session
                 .cursor_id
                 .as_ref()
                 .filter(|id| restored.ids.contains(*id));
-            // Undo can land while the picker still covers the old list.
-            // Those rows are still fully painted as ghosts. Reuse their
-            // positions so they stay visible when they become live again.
+            // Undo can land during the picker exit or on the first slide
+            // frame. Reuse departing ink that is still fully painted.
             let mut restored_band = None;
-            if let Some(shift) = interrupted.filter(|shift| shift.holding(self.frame_now)) {
+            if let Some(shift) = interrupted {
                 let old_offset = self.motion.painted_list_offset().unwrap_or(offset);
                 for ghost in shift.ghosts() {
                     let id = &ghost.row.row.id;
+                    let top = ghost.top + old_offset;
                     if ids.contains_key(id.as_str())
                         && ghost.ink_opacity(self.frame_now) == 1.0
+                        && !drawn.iter().any(|live| {
+                            overlaps_ink(live.top, live.top, top)
+                                && shift.in_place_visibility(&live.row.id, live.slot) != Some(false)
+                        })
                         && restored.ids.remove(id)
                     {
-                        let top = ghost.top + old_offset;
                         before.push((id.clone(), top));
-                        if to == Some(id) && ghost.row.selected {
-                            restored_band = Some(top - offset);
+                        if ghost.row.selected {
+                            if to == Some(id) {
+                                restored_band = Some(top - offset);
+                            } else {
+                                restored_marks.insert(id.clone());
+                            }
                         }
                     }
                 }
@@ -2895,8 +2964,12 @@ impl Inbox {
                 reach = reach.max(dy.abs());
             }
         }
-        let batch_viewport =
-            (batch_leave && (viewport_scrolled || interrupted.is_some())).then_some(viewport);
+        let after_picker = self.motion.move_picker_exit_end().filter(|&end| end > now);
+        // A picker hold preserves the visible list, including survivors
+        // beyond the ordinary short-batch travel limit.
+        let batch_viewport = (batch_leave
+            && (viewport_scrolled || interrupted.is_some() || after_picker.is_some()))
+        .then_some(viewport);
         let slide_offsets: Vec<_> = before
             .iter()
             .filter_map(|(id, top)| {
@@ -2921,7 +2994,6 @@ impl Inbox {
             })
             .filter(|(_, top)| end == 0.0 || *top >= end)
             .collect();
-        let after_picker = self.motion.move_picker_exit_end().filter(|&end| end > now);
         self.motion.list = ListShift::start(
             &self.motion.motion,
             before,
@@ -2934,11 +3006,15 @@ impl Inbox {
         .map(|shift| {
             let mut shift = shift
                 .fading_below(below)
+                .with_restored_marks(restored_marks, now)
                 .with_waiting_arrivals(waiting)
                 .with_sliding_arrivals(sliding_arrivals)
                 .with_slide_offsets(ROW_PX, batch_viewport, slide_offsets.into_iter());
             if let Some(start) = after_picker {
                 shift = shift.after_overlay(start);
+                if !undo {
+                    shift = shift.with_picker_cursor(self.session.cursor_id.clone());
+                }
             }
             if top_arrival && !batch_leave {
                 shift.top_arrival()
@@ -3071,6 +3147,7 @@ impl Inbox {
                     self.session.refresh_messages(shown, true);
                 }
             } else {
+                self.retain_picker_reader();
                 self.invalidate_conversation_layout();
                 // Fades in as a synced draft's messages do, so `j` between
                 // the two kinds never pops.
@@ -3310,6 +3387,7 @@ impl Inbox {
                     }
                     follow && !preview
                 } else {
+                    inbox.retain_picker_reader();
                     inbox.invalidate_conversation_layout();
                     inbox.reveal = Reveal::Waiting;
                     let fade = if view
@@ -4970,6 +5048,7 @@ impl Inbox {
     }
 
     fn clear_open_message(&mut self) {
+        self.retain_picker_reader();
         self.conversation_revision = self.conversation_revision.wrapping_add(1);
         self.body_loads.clear();
         self.reader_bodies.clear();
@@ -4980,6 +5059,36 @@ impl Inbox {
         }
         self.open_subject.clear();
         self.note_pin = agent_notes::NotePin::default();
+    }
+
+    fn retain_picker_reader(&mut self) {
+        if self.picker_reader.is_none()
+            && self.session.search.is_none()
+            && let Some(end) = self.motion.move_picker_exit_end()
+            && self.motion.clock.now() < end
+        {
+            self.picker_reader = self.take_painted_reader();
+        }
+    }
+
+    fn take_painted_reader(&mut self) -> Option<Arc<LeavingReader>> {
+        if !self.conv_layout_current || self.open_thread.is_none() {
+            return None;
+        }
+        let layout = self.painted_reader?;
+        let disclosures = self.motion.disclosures(&self.session, self.frame_now);
+        Some(Arc::new(LeavingReader {
+            subject: self.shown_subject(),
+            messages: std::mem::take(&mut self.session.messages),
+            offset: f32::from(clamped_offset(&self.conv_scroll)),
+            layout,
+            quotes: self.session.quotes_open.clone(),
+            recipients: self.session.recipients_open.clone(),
+            arrival: self.motion.arrival(self.frame_now),
+            alphas: self.motion.body_alphas(self.frame_now),
+            disclosures,
+            feedback: self.reader_bodies.painted.clone(),
+        }))
     }
 
     /// The conversation now shows thread `id`'s messages.
@@ -5045,9 +5154,17 @@ impl Inbox {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let started = Instant::now();
         self.web_mail.key_started(started);
-        if key_from(&event.keystroke) == Some(KeyId::Enter)
-            && self.swallow_switch_enter(event.is_held, started)
-        {
+        let key = key_from(&event.keystroke);
+        self.warm_idle_since = started;
+        self.warm_selected = f32::from(window.viewport_size().width) < present::NARROW_WIDTH
+            && self.session.pane == Pane::List
+            && self.session.overlay == Overlay::None
+            && self.session.chord.is_empty()
+            && matches!(key, Some(KeyId::Char('j' | 'k') | KeyId::Down | KeyId::Up));
+        if self.warm_selected || self.warm_bottom_pending || self.warm.is_some() {
+            self.schedule_warm_frames(cx);
+        }
+        if key == Some(KeyId::Enter) && self.swallow_switch_enter(event.is_held, started) {
             cx.stop_propagation();
             return;
         }
@@ -5105,7 +5222,7 @@ impl Inbox {
         if self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.session.chord.is_empty()
-            && let Some(key) = key_from(stroke)
+            && let Some(key) = key
         {
             if key == KeyId::Escape && self.web_mail.pan_focused() {
                 self.web_mail.pan_focus = None;
@@ -5146,7 +5263,7 @@ impl Inbox {
                 _ => {}
             }
         }
-        let Some(mut key) = key_from(&event.keystroke) else {
+        let Some(mut key) = key else {
             return;
         };
         if self.session.pane == Pane::Conversation
@@ -6174,6 +6291,18 @@ impl Render for Inbox {
         self.frame_now = now;
         let width = f32::from(window.viewport_size().width);
         let panes = present::visible_panes(width, self.session.pane, self.session.full_width);
+        let picker_holds_reader = self.picker_reader.is_some()
+            && self.motion.motion.enabled()
+            && self.session.search.is_none()
+            && self
+                .motion
+                .move_picker_exit_end()
+                .is_some_and(|end| now < end);
+        if picker_holds_reader {
+            self.motion.hold_thread_arrival();
+        } else {
+            self.picker_reader = None;
+        }
         let scrolling_to_target = self.motion.conv_glide.is_some()
             || std::mem::take(&mut self.instant_conversation_scroll);
         self.advance_glides(now, window.scale_factor());
@@ -6515,8 +6644,8 @@ impl Render for Inbox {
         {
             self.landing.hold(None);
         }
-        let holding_arrival =
-            panes.1 && self.motion.motion.enabled() && self.web_mail.holding_arrival(real);
+        let holding_arrival = picker_holds_reader
+            || (panes.1 && self.motion.motion.enabled() && self.web_mail.holding_arrival(real));
         if !holding_arrival {
             self.motion.release_thread_arrival(now);
         }
@@ -6530,6 +6659,7 @@ impl Render for Inbox {
                 Some((id.to_owned(), key))
             });
         let conv = ConvFrame {
+            warm_card: None,
             account_opacity: self.account_reader_opacity(real, now),
             web,
             continuation_key,
@@ -6567,10 +6697,18 @@ impl Render for Inbox {
             preview_current,
             quiet_preview: self.quiet_search_preview(),
             match_line: self.search_match_frame(now, preview_current),
-            leaving: self.waiting_all_reader.as_ref().map(|reader| {
-                let dim = motion::progress(reader.dim.as_ref(), now);
-                (reader.snapshot.clone(), motion::lerp(1., 0.65, dim))
-            }),
+            leaving: self
+                .picker_reader
+                .clone()
+                .filter(|_| panes.1)
+                .map(|reader| (reader, 1.0))
+                .or_else(|| {
+                    self.waiting_all_reader.as_ref().map(|reader| {
+                        let dim = motion::progress(reader.dim.as_ref(), now);
+                        (reader.snapshot.clone(), motion::lerp(1., 0.65, dim))
+                    })
+                }),
+            picker_holds_reader,
         };
         self.conv_layout_current = panes.1;
         let agents_animating = self.agents_motion.observe(
@@ -6852,6 +6990,10 @@ impl Render for Inbox {
             .then(|| accounts::all_inboxes_blend(window, &cx.entity(), cx))
             .flatten();
         let reader_account = panes.1.then(|| self.all_reader_account(cx)).flatten();
+        let landing_opacity = self
+            .motion
+            .list_glide
+            .map(|glide| glide.landing_opacity(now));
         let root = shell(
             theme,
             &self.session,
@@ -6869,6 +7011,7 @@ impl Render for Inbox {
                 reader,
                 cached_preview,
                 list: ListContent {
+                    landing_opacity,
                     banner,
                     leaving_banner,
                     leaving: self
@@ -7110,6 +7253,7 @@ struct LeavingRow {
 
 #[derive(Default)]
 struct ListContent {
+    landing_opacity: Option<f32>,
     banner: Option<(Banner, f32)>,
     leaving_banner: Option<(Banner, f32)>,
     leaving: Option<(Arc<[LeavingRow]>, f32)>,
@@ -7121,6 +7265,8 @@ struct ListContent {
 /// What the conversation's bodies show this frame beyond the session.
 #[derive(Default)]
 struct ConvFrame {
+    picker_holds_reader: bool,
+    warm_card: Option<(usize, bool)>,
     account_opacity: Option<f32>,
     web: HashMap<String, web_mail::Frame>,
     continuation_key: Option<(String, String)>,
@@ -7156,6 +7302,38 @@ struct ConvFrame {
     quiet_preview: bool,
     match_line: search::MatchLineFrame,
     leaving: Option<(Arc<LeavingReader>, f32)>,
+}
+
+fn warm_card(index: usize, message: &ConvMessage) -> ConvFrame {
+    // Warm small native bodies at their actual measure. A long, deeply
+    // nested, or formatted body can still use its cached header and title.
+    let plain = match &message.rich {
+        Rich::Plain => Some(&message.body),
+        Rich::PlainPart(body) => Some(body.as_ref()),
+        _ => None,
+    };
+    let warm_body = plain.is_some_and(|body| {
+        if body.blocks.len() > 4 {
+            return false;
+        }
+        let mut bytes = 0;
+        let mut lines = 0;
+        body.blocks.iter().all(|block| {
+            let BodyBlock::Text(text) = block else {
+                return false;
+            };
+            bytes += text.len();
+            if bytes > 768 {
+                return false;
+            }
+            lines += text.lines().count();
+            lines <= 8
+        })
+    });
+    ConvFrame {
+        warm_card: Some((index, warm_body)),
+        ..ConvFrame::default()
+    }
 }
 
 impl ConvFrame {
@@ -7520,7 +7698,9 @@ fn shell(
                     }
                 })
                 .when(
-                    show_conv && (departing.is_none() || empty_list_pane == 1.0),
+                    show_conv
+                        && !conv.picker_holds_reader
+                        && (departing.is_none() || empty_list_pane == 1.0),
                     |row| {
                         if let Some((revision, preview)) = cached_preview {
                             let pane = div()
@@ -8320,6 +8500,7 @@ fn thread_list(
                 let visible = range.clone();
                 let last_visible = visible.end - 1;
                 let mut sliders = Vec::new();
+                let mut revealed_ink = Vec::new();
                 let scale = window.scale_factor();
                 let slot_top = |index: usize| index as f32 * ROW_PX;
                 let anchor = slot_top(last_visible);
@@ -8336,7 +8517,7 @@ fn thread_list(
                     .motion
                     .list
                     .as_ref()
-                    .filter(|shift| shift.batch_arrivals())
+                    .filter(|shift| shift.batch_arrivals() || shift.layers_departures(now))
                     .map(|shift| {
                         let mut layers = BatchLayers::for_frame(
                             &inbox.session.threads,
@@ -8347,6 +8528,15 @@ fn thread_list(
                             scale,
                         );
                         layers.bands.extend(selection_band.map(|top| (top, 1.0)));
+                        layers
+                            .bands
+                            .extend(shift.restored_marks(now).filter_map(|(id, alpha)| {
+                                let index = visible
+                                    .clone()
+                                    .find(|&i| inbox.session.threads[i].id == id)?;
+                                let slot = slot_top(index);
+                                Some((slot + shift.offset_of(id, slot + offset, now), alpha))
+                            }));
                         layers
                     });
                 let batch_motion = batch_layers.is_some();
@@ -8368,6 +8558,15 @@ fn thread_list(
                         let previous_labels =
                             inbox.row_widths.labels_frame(&row.id, &row.labels, now);
                         let selected = !holding && highlighted.contains(&row.id);
+                        let fill = if selected {
+                            inbox
+                                .motion
+                                .list
+                                .as_ref()
+                                .map_or(1.0, |shift| shift.cursor_fill(&row.id, now))
+                        } else {
+                            0.0
+                        };
                         let band_owns_fill = selection_band.is_some()
                             && (!selected || inbox.session.cursor_id.as_deref() == Some(&row.id));
                         let regroup = inbox
@@ -8376,11 +8575,15 @@ fn thread_list(
                             .filter(|fade| selected && fade.selected == row.id);
                         let mut look = RowLook {
                             content_only: regroup.is_some() || band_owns_fill,
-                            selected,
-                            fading: inbox
-                                .motion
-                                .selection_left(&row.id, now)
-                                .filter(|_| !selected),
+                            selected: selected && fill == 1.0,
+                            fading: if selected && fill < 1.0 {
+                                Some(fill)
+                            } else {
+                                inbox
+                                    .motion
+                                    .selection_left(&row.id, now)
+                                    .filter(|_| !selected)
+                            },
                             ghost: false,
                             bar_dx,
                             date_slot,
@@ -8415,6 +8618,11 @@ fn thread_list(
                                     shift.row(&row.id, top, ROW_PX, below, now)
                                 };
                             moving.dy = motion::snap(moving.dy, scale);
+                            if moving.opacity > 0.0
+                                && let Some(layers) = batch_layers.as_mut()
+                            {
+                                layers.cover_ink(slot_top(index) + moving.dy);
+                            }
                             let reach = if index == last { f32::INFINITY } else { ROW_PX };
                             // Ghosts are kept in content pixels, so they scroll.
                             let ghosts = if batch_motion {
@@ -8449,10 +8657,12 @@ fn thread_list(
                                     } else {
                                         motion::snap(painted - top, scale)
                                     };
+                                    let fill = shift.cursor_fill(&row.id, now);
+                                    let selected = !holding && highlighted.contains(&row.id);
                                     let look = RowLook {
                                         content_only: selection_band.is_some(),
-                                        selected: !holding && highlighted.contains(&row.id),
-                                        fading: None,
+                                        selected: selected && fill == 1.0,
+                                        fading: (selected && fill < 1.0).then_some(fill),
                                         ghost: false,
                                         bar_dx,
                                         date_slot,
@@ -8503,6 +8713,13 @@ fn thread_list(
                         look.content_only |= batch_arrival;
                         let element =
                             thread_row(&theme_for_rows, &row, index, &look, text_width, window, cx);
+                        let ink_above_slider = batch_arrival
+                            && moving.opacity > 0.0
+                            && inbox
+                                .motion
+                                .list
+                                .as_ref()
+                                .is_some_and(|shift| shift.waits_for_ink(&row.id));
                         if capture {
                             painted.push(LeavingRow {
                                 row,
@@ -8524,7 +8741,8 @@ fn thread_list(
                                 || (sliders.is_empty()
                                     && batch_layers
                                         .as_ref()
-                                        .is_none_or(|layers| layers.ink.is_empty())))
+                                        .is_none_or(|layers| layers.ink.is_empty())
+                                    && revealed_ink.is_empty()))
                         {
                             return element;
                         }
@@ -8580,11 +8798,25 @@ fn thread_list(
                                 )))
                                 .child(slot_layer(0.0, progress).child(element))
                         } else if batch_arrival {
+                            let element = if ink_above_slider {
+                                revealed_ink.push(
+                                    slot_layer(slot_top(index) - anchor + ROW_INK_INSET, 1.0)
+                                        .h(px(ROW_INK_PX))
+                                        .overflow_hidden()
+                                        .child(
+                                            slot_layer(-ROW_INK_INSET, moving.opacity)
+                                                .child(element),
+                                        ),
+                                );
+                                None
+                            } else {
+                                Some(element)
+                            };
                             batch_arrival_layer(
                                 &theme_for_rows,
                                 index as f32 * ROW_PX,
                                 moving.opacity,
-                                selected && !band_owns_fill,
+                                if band_owns_fill { 0.0 } else { fill },
                                 bands,
                                 element,
                                 window.scale_factor(),
@@ -8593,7 +8825,7 @@ fn thread_list(
                             moving_row_layer(
                                 (index as f32 - slider_slot.unwrap_or(index) as f32) * ROW_PX,
                                 moving,
-                                selected.then_some(theme_for_rows.selection),
+                                look.selected.then_some(theme_for_rows.selection),
                                 (batch && selection_band.is_none())
                                     .then_some(theme_for_rows.background),
                                 element,
@@ -8633,18 +8865,19 @@ fn thread_list(
                                 let ink = batch_layers
                                     .iter_mut()
                                     .flat_map(|layers| layers.ink.drain(..));
-                                slot.children(ink.map(|(ghost, top, alpha)| {
-                                    ghost_row(
-                                        &theme_for_rows,
-                                        (ghost, top - anchor, alpha),
-                                        text_width,
-                                        (bar_dx, inbox.session.list_label.clone(), date_slot),
-                                        GhostLayer::Ink,
-                                        window,
-                                        cx,
-                                    )
-                                }))
-                                .children(std::mem::take(&mut sliders))
+                                slot.children(std::mem::take(&mut sliders))
+                                    .children(ink.map(|(ghost, top, alpha)| {
+                                        ghost_row(
+                                            &theme_for_rows,
+                                            (ghost, top - anchor, alpha),
+                                            text_width,
+                                            (bar_dx, inbox.session.list_label.clone(), date_slot),
+                                            GhostLayer::Ink,
+                                            window,
+                                            cx,
+                                        )
+                                    }))
+                                    .children(std::mem::take(&mut revealed_ink))
                             })
                             .into_any_element()
                     })
@@ -8663,6 +8896,7 @@ fn thread_list(
     )
     .flex_1()
     .min_h(px(0.))
+    .opacity(content.landing_opacity.unwrap_or(1.0))
     .track_scroll(scroll);
     pane.child(rows.opacity(folder_arriving))
         .children(leaving_banner)
@@ -8684,7 +8918,7 @@ struct BatchSlider {
 impl BatchSlider {
     /// Once the slider has passed a departure, its ink stays covered.
     fn has_covered(&self, top: f32) -> bool {
-        overlaps_row_text(
+        overlaps_ink(
             self.start.min(self.painted),
             self.start.max(self.painted),
             top,
@@ -8693,18 +8927,24 @@ impl BatchSlider {
 
     /// Includes the rest of its sweep, so an arrival cannot start fading
     /// in between two sliders and then lose its ink when the next comes.
-    fn crosses(&self, top: f32) -> bool {
-        overlaps_row_text(
-            self.painted.min(self.slot),
-            self.painted.max(self.slot),
-            top,
-        )
+    fn crosses(&self, top: f32, ink_only: bool) -> bool {
+        let first = self.painted.min(self.slot);
+        let last = self.painted.max(self.slot);
+        if ink_only {
+            overlaps_ink(first, last, top)
+        } else {
+            overlaps_row_text(first, last, top)
+        }
     }
 }
 
 /// Only the centered 44 px of the slot contains ink, including its unread bar.
 fn overlaps_row_text(first: f32, last: f32, slot: f32) -> bool {
     first < slot + ROW_PX - ROW_INK_INSET && last + ROW_PX > slot + ROW_INK_INSET
+}
+
+fn overlaps_ink(first: f32, last: f32, slot: f32) -> bool {
+    first < slot + ROW_INK_PX && last + ROW_INK_PX > slot
 }
 
 struct BatchLayers<R> {
@@ -8762,6 +9002,11 @@ impl BatchLayers<ThreadGhost> {
 }
 
 impl<R: Clone> BatchLayers<R> {
+    fn cover_ink(&mut self, painted: f32) {
+        self.ink
+            .retain(|&(_, top, _)| !overlaps_ink(painted, painted, top));
+    }
+
     fn row(
         &mut self,
         shift: &mut ListShift<R>,
@@ -8769,7 +9014,10 @@ impl<R: Clone> BatchLayers<R> {
         (top, slot): (f32, f32),
         now: Instant,
     ) -> RowMotion {
-        let covered = self.slides.iter().any(|slide| slide.crosses(slot))
+        let covered = self
+            .slides
+            .iter()
+            .any(|slide| slide.crosses(slot, shift.waits_for_ink(id)))
             || self
                 .ink
                 .iter()
@@ -8777,9 +9025,7 @@ impl<R: Clone> BatchLayers<R> {
         let row = shift.batch_row(id, top, covered, now);
         if row.opacity > 0.0 {
             // Live ink takes over from departures at its painted position.
-            let painted = slot + row.dy;
-            self.ink
-                .retain(|&(_, top, _)| !overlaps_row_text(painted, painted, top));
+            self.cover_ink(slot + row.dy);
         }
         row
     }
@@ -8956,9 +9202,9 @@ fn batch_arrival_layer(
     theme: &Theme,
     top: f32,
     opacity: f32,
-    selected: bool,
+    fill: f32,
     bands: &[(f32, f32)],
-    element: gpui::AnyElement,
+    element: Option<gpui::AnyElement>,
     scale: f32,
 ) -> gpui::Div {
     let selection = rgb(theme.selection);
@@ -8969,11 +9215,15 @@ fn batch_arrival_layer(
             let dy = motion::snap(band_top - top, scale);
             (dy.abs() < ROW_PX).then(|| slot_layer(dy, alpha).bg(selection))
         }))
-        .when(selected, |layer| {
-            layer.child(slot_layer(0.0, opacity.max(motion::ARRIVE_FROM)).bg(selection))
+        .when(fill > 0.0, |layer| {
+            layer.child(slot_layer(0.0, fill * opacity.max(motion::ARRIVE_FROM)).bg(selection))
         })
         // Opacity does not affect hit testing in GPUI.
-        .children((opacity > 0.0).then(|| slot_layer(0.0, opacity).child(element)))
+        .children(
+            element
+                .filter(|_| opacity > 0.0)
+                .map(|element| slot_layer(0.0, opacity).child(element)),
+        )
 }
 
 enum GhostLayer {
@@ -11228,8 +11478,11 @@ fn conversation(
                 )
             }
         };
-    let mut messages = Vec::with_capacity(shown.len());
-    for index in 0..=shown.len() {
+    let cards = frame
+        .warm_card
+        .map_or(0..=shown.len(), |(index, _)| index..=index);
+    let mut messages = Vec::with_capacity(cards.clone().count());
+    for index in cards {
         let closing = regroup.and_then(|frame| {
             let cards = frame.departing.get(&index)?;
             let opacity = 1. - (1.6 * frame.progress).min(1.);
@@ -12332,67 +12585,72 @@ fn expanded_message(
         )
         // `q` opens every collapsed block in the message at once, so only
         // the first fold of the reader's message names the key.
-        .child(measured_message_body(
-            message,
-            columns,
-            frame,
-            message_body(
-                theme,
+        .when(frame.warm_card.is_none_or(|(_, body)| body), |card| {
+            card.child(measured_message_body(
                 message,
-                FoldView {
-                    open: frame.leaving.as_ref().map_or_else(
-                        || session.is_open(&message.id),
-                        |(reader, _)| reader.quotes.contains(&message.id),
-                    ),
-                    columns,
-                    name_key: index
-                        == frame
-                            .leaving
-                            .as_ref()
-                            .map_or(session.message_cursor, |(reader, _)| {
-                                reader.layout.message_cursor
-                            }),
-                    focused: cursor,
-                    fill,
-                    index,
-                    live: live.0,
-                    image_consent: frame
-                        .web
-                        .get(&message.id)
-                        .is_some_and(|frame| frame.image_consent),
-                },
+                columns,
                 frame,
-                window,
-                cx,
-            ),
-        ))
-        .when(frame.show_attachment_row(message), |card| {
-            card.child(
-                div()
-                    .id("attachment-layout")
-                    .opacity(frame.attachment_alpha(&message.id))
-                    .child(columns.flow(
-                        |columns| columns.header,
-                        |width, active| {
-                            div()
-                                .id(("attachment-measure", width as usize))
-                                .child(attachment_chips::row(
-                                    theme,
-                                    session,
-                                    message,
-                                    index,
-                                    width,
-                                    Live(live.0 && active),
-                                    frame,
-                                    chip_probe.filter(|_| active),
-                                    window,
-                                    cx,
-                                ))
-                                .into_any_element()
-                        },
-                    )),
-            )
+                message_body(
+                    theme,
+                    message,
+                    FoldView {
+                        open: frame.leaving.as_ref().map_or_else(
+                            || session.is_open(&message.id),
+                            |(reader, _)| reader.quotes.contains(&message.id),
+                        ),
+                        columns,
+                        name_key: index
+                            == frame
+                                .leaving
+                                .as_ref()
+                                .map_or(session.message_cursor, |(reader, _)| {
+                                    reader.layout.message_cursor
+                                }),
+                        focused: cursor,
+                        fill,
+                        index,
+                        live: live.0,
+                        image_consent: frame
+                            .web
+                            .get(&message.id)
+                            .is_some_and(|frame| frame.image_consent),
+                    },
+                    frame,
+                    window,
+                    cx,
+                ),
+            ))
         })
+        .when(
+            frame.warm_card.is_none() && frame.show_attachment_row(message),
+            |card| {
+                card.child(
+                    div()
+                        .id("attachment-layout")
+                        .opacity(frame.attachment_alpha(&message.id))
+                        .child(columns.flow(
+                            |columns| columns.header,
+                            |width, active| {
+                                div()
+                                    .id(("attachment-measure", width as usize))
+                                    .child(attachment_chips::row(
+                                        theme,
+                                        session,
+                                        message,
+                                        index,
+                                        width,
+                                        Live(live.0 && active),
+                                        frame,
+                                        chip_probe.filter(|_| active),
+                                        window,
+                                        cx,
+                                    ))
+                                    .into_any_element()
+                            },
+                        )),
+                )
+            },
+        )
         .into_any_element()
 }
 
@@ -15726,7 +15984,7 @@ mod tests {
         shift.begin_frame(start);
         let slot = 2.0 * ROW_PX;
         let mut draw = |time, slides: &[BatchSlider]| {
-            let covered = slides.iter().any(|slide| slide.crosses(slot));
+            let covered = slides.iter().any(|slide| slide.crosses(slot, false));
             shift.batch_row("arrival", slot, covered, at(time)).opacity
         };
         let grazing = BatchSlider {
@@ -15743,7 +16001,7 @@ mod tests {
             !grazing.has_covered(slot),
             "a pixel in the padding leaves the exit visible"
         );
-        assert!(!grazing.crosses(slot));
+        assert!(!grazing.crosses(slot, false));
         assert!(!approaching.has_covered(slot));
         assert_eq!(draw(16, &[approaching]), 0.0, "a second slider will cross");
         let last = BatchSlider {
@@ -15753,7 +16011,7 @@ mod tests {
         };
         assert!(last.has_covered(slot));
         assert!(
-            last.crosses(slot),
+            last.crosses(slot, false),
             "the slider fill still covers the first line"
         );
         assert_eq!(draw(83, std::slice::from_ref(&last)), 0.0);
@@ -15762,7 +16020,7 @@ mod tests {
             ..last
         };
         assert!(padding.has_covered(slot));
-        assert!(!padding.crosses(slot));
+        assert!(!padding.crosses(slot, false));
         assert_eq!(draw(84, &[padding]), motion::ARRIVE_FROM);
         assert!(shift.running(at(163)));
         assert!(shift.batch_row("arrival", slot, false, at(124)).opacity > motion::ARRIVE_FROM);
@@ -15815,6 +16073,99 @@ mod tests {
                 assert!(!overlaps_row_text(slider.painted, slider.painted, 13.0 * h));
             }
         }
+    }
+
+    #[test]
+    fn departure_ink_fades_through_padding_overlap_and_yields_as_one_layer() {
+        use super::{BatchLayers, ListChange, ListShift, ROW_INK_PX, ROW_PX, ThreadGhost};
+
+        let start = Instant::now();
+        let h = ROW_PX;
+        let threads = [row("slider")];
+        let before = h + ROW_INK_PX + 4.0;
+        for change in [ListChange::Shift, ListChange::BatchLeave { row_height: h }] {
+            let mut shift = ListShift::start(
+                &motion::Motion::new(true),
+                vec![("slider".into(), before), ("leaving".into(), h)],
+                vec![(
+                    ThreadGhost {
+                        row: row("leaving"),
+                        selected: true,
+                    },
+                    h,
+                )],
+                vec![],
+                320.0,
+                change,
+                start,
+            )
+            .unwrap();
+            shift.begin_frame(start);
+            let mut last = 1.0;
+            for ms in 0..40 {
+                let now = start + Duration::from_millis(ms);
+                let layers = BatchLayers::for_frame(&threads, 0..1, &shift, (0.0, 320.0), now, 1.0);
+                let painted = motion::snap(shift.offset_of("slider", 0.0, now), 1.0);
+                let opacity = layers.ink.first().map_or(0.0, |(_, _, alpha)| *alpha);
+                if painted >= h + ROW_INK_PX {
+                    assert_eq!(opacity, shift.ghosts()[0].ink_opacity(now), "{ms} ms");
+                } else {
+                    assert_eq!(opacity, 0.0, "both lines yield at {ms} ms");
+                }
+                assert!(opacity <= last, "the ghost never reappears");
+                last = opacity;
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_arrival_uses_the_open_ink_space_before_the_sweep_ends() {
+        use super::{BatchLayers, BatchSlider, ListChange, ListShift, ROW_INK_PX, ROW_PX};
+
+        let first = Instant::now();
+        let h = ROW_PX;
+        let mut shift = ListShift::<()>::start(
+            &motion::Motion::new(true),
+            vec![("neighbor".into(), h + ROW_INK_PX - 1.0)],
+            vec![],
+            vec![],
+            680.0,
+            ListChange::BatchLeave { row_height: h },
+            first,
+        )
+        .unwrap()
+        .with_waiting_arrivals(["arrival".into()].into());
+        shift.begin_frame(first);
+        let mut fade_started = None;
+        for ms in 0..=120 {
+            let at = first + Duration::from_millis(ms);
+            let (start, dy) = shift.slide_offsets("neighbor", 2.0 * h, at);
+            let mut layers = BatchLayers {
+                slides: vec![BatchSlider {
+                    slot: 2.0 * h,
+                    start: 2.0 * h + start,
+                    painted: 2.0 * h + dy,
+                }],
+                bands: vec![],
+                ink: vec![],
+            };
+            let row = layers.row(&mut shift, "arrival", (h, h), at);
+            if layers.slides[0].crosses(h, true) {
+                assert_eq!(row.opacity, 0.0);
+            } else {
+                let started = *fade_started.get_or_insert(ms);
+                assert_eq!(row.reveal, None);
+                assert!(row.opacity >= motion::ARRIVE_FROM);
+                if started == ms {
+                    assert!(layers.slides[0].crosses(h, false));
+                    assert_eq!(row.opacity, motion::ARRIVE_FROM);
+                }
+                if ms - started >= 80 {
+                    assert_eq!(row.opacity, 1.0);
+                }
+            }
+        }
+        assert!(fade_started.is_some_and(|ms| ms < 10));
     }
 
     #[test]
@@ -15939,7 +16290,7 @@ mod tests {
                     start: slider_top,
                     painted: ROW_PX + second.offset_of("slider", ROW_PX, now),
                 };
-                let overlaps = slider.crosses(0.0);
+                let overlaps = slider.crosses(0.0, true);
                 let mut layers = BatchLayers {
                     slides: vec![slider],
                     bands: vec![],
@@ -16230,13 +16581,15 @@ mod tests {
                         &crate::theme::load(),
                         0.0,
                         self.opacity,
-                        true,
+                        1.0,
                         &[],
-                        div()
-                            .size_full()
-                            .on_mouse_down(MouseButton::Left, move |_, _, _| clicked.set(true))
-                            .child("Arriving thread")
-                            .into_any_element(),
+                        Some(
+                            div()
+                                .size_full()
+                                .on_mouse_down(MouseButton::Left, move |_, _, _| clicked.set(true))
+                                .child("Arriving thread")
+                                .into_any_element(),
+                        ),
                         1.0,
                     ))
                     .children(
@@ -16315,6 +16668,78 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn undo_reuses_opaque_departures_on_the_first_frame_after_the_picker_hold() {
+        use super::{Drawn, ListChange, ListShift, ROW_PX, RestoredRows, ThreadGhost};
+
+        let (mut app, inbox) = pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let painted = Instant::now();
+                let h = ROW_PX;
+                let old = ["first", "second", "survivor"].map(row);
+                let departed = old[..2].iter().enumerate().map(|(index, row)| {
+                    (
+                        ThreadGhost {
+                            row: row.clone(),
+                            selected: true,
+                        },
+                        index as f32 * h,
+                    )
+                });
+                let mut outgoing = ListShift::start(
+                    &inbox.motion.motion,
+                    old.iter()
+                        .enumerate()
+                        .map(|(i, row)| (row.id.clone(), i as f32 * h))
+                        .collect(),
+                    departed.collect(),
+                    vec![],
+                    680.0,
+                    ListChange::BatchLeave { row_height: h },
+                    painted - motion::QUICK,
+                )
+                .unwrap()
+                .after_overlay(painted);
+                outgoing.begin_frame(painted);
+                assert!(!outgoing.holding(painted));
+                inbox.frame_now = painted;
+                inbox.motion.list = Some(outgoing);
+                inbox.session.set_threads(old.to_vec());
+                inbox.session.cursor_id = Some("first".into());
+                inbox.start_list_shift(
+                    vec![Drawn {
+                        row: old[2].clone(),
+                        index: 0,
+                        selected: true,
+                        top: 2.0 * h,
+                        slot: 0.0,
+                    }],
+                    ListChange::Shift,
+                    Some(RestoredRows {
+                        ids: ["first".into(), "second".into()].into(),
+                        previous_cursor: Some("survivor"),
+                    }),
+                    false,
+                );
+                let mut undo = inbox.motion.list.take().unwrap();
+                let first = inbox.motion.clock.now();
+                undo.begin_frame(first);
+                assert!(undo.ghosts().is_empty());
+                assert_eq!(undo.selection_band(first), Some(("first", 0.0)));
+                for (id, top) in [("first", 0.0), ("second", h)] {
+                    assert_eq!(undo.row(id, top, h, None, first), motion::RowMotion::STILL);
+                }
+                let (id, alpha) = undo.restored_marks(first).next().unwrap();
+                assert_eq!(id, "second");
+                assert!(
+                    alpha > 0.95,
+                    "the previous band starts fading at full opacity"
+                );
+            })
+            .unwrap();
     }
 
     #[test]
@@ -17494,6 +17919,26 @@ mod tests {
             })
             .unwrap();
         (app, inbox)
+    }
+
+    #[test]
+    fn reader_warmup_shapes_one_card_and_bounds_plain_body_work() {
+        use super::{BodyBlock, Rich, warm_card};
+
+        let (mut app, inbox) = pending_inbox();
+        let mut message = inbox
+            .update(&mut app, |inbox, _, _| inbox.session.messages[0].clone())
+            .unwrap();
+        message.rich = Rich::Plain;
+        message.body.blocks = vec![BodyBlock::Text("Short stored text.".into())];
+        assert_eq!(warm_card(4, &message).warm_card, Some((4, true)));
+        let long = "A".repeat(400);
+        message.body.blocks = vec![BodyBlock::Text(long.as_str().into()); 2];
+        assert_eq!(warm_card(4, &message).warm_card, Some((4, false)));
+        message.body.blocks = vec![BodyBlock::Text("A\nB\nC\nD\nE".into()); 2];
+        assert_eq!(warm_card(4, &message).warm_card, Some((4, false)));
+        message.rich = Rich::PendingWeb;
+        assert_eq!(warm_card(4, &message).warm_card, Some((4, false)));
     }
 
     #[test]

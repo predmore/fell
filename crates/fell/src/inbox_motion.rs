@@ -267,6 +267,7 @@ pub struct InboxMotion {
     last_which: bool,
     overlay: Option<Transition>,
     overlay_out: Option<(Layer, Transition)>,
+    accepted_move_exit: bool,
     last_overlay: Overlay,
     /// The overlay or which-key as last drawn, for its fade-out.
     last_layer: Option<Layer>,
@@ -419,6 +420,7 @@ impl InboxMotion {
             last_which: false,
             overlay: None,
             overlay_out: None,
+            accepted_move_exit: false,
             last_overlay: Overlay::None,
             last_layer: None,
             pane: None,
@@ -581,6 +583,7 @@ impl InboxMotion {
     }
 
     fn fade_overlay_out(&mut self, now: Instant, duration: Duration) {
+        self.accepted_move_exit = false;
         self.overlay_out = self
             .last_layer
             .take()
@@ -599,14 +602,21 @@ impl InboxMotion {
     pub fn accept_move_picker(&mut self, now: Instant) {
         if self.last_layer.as_ref().is_some_and(Layer::is_move_picker) {
             self.fade_overlay_out(now, motion::QUICK);
+            self.accepted_move_exit = self.overlay_out.is_some();
             self.finish_overlay_close(now);
             self.last_overlay = Overlay::None;
         }
     }
 
     pub fn move_picker_exit_end(&self) -> Option<Instant> {
-        let (layer, exit) = self.overlay_out.as_ref()?;
-        layer.is_move_picker().then(|| exit.end())
+        self.overlay_out
+            .as_ref()
+            .filter(|_| self.accepted_move_exit)
+            .map(|(_, exit)| exit.end())
+    }
+
+    pub fn finish_move_picker_hold(&mut self) {
+        self.accepted_move_exit = false;
     }
 
     /// The window owns the outgoing account picker or Settings card once
@@ -1307,12 +1317,16 @@ impl InboxMotion {
         match self.pane {
             Some((transition, entering)) if entering == pane => {
                 let p = transition.progress(now);
-                let side = if pane == Pane::List { -1.0 } else { 1.0 };
+                let distance = if pane == Pane::List {
+                    -motion::LIST_ENTRY_PX
+                } else {
+                    motion::PANE_SLIDE_PX
+                };
                 PaneEntry {
                     // From ARRIVE_FROM, like any content that replaces other
                     // content: never from empty.
                     opacity: motion::lerp(motion::ARRIVE_FROM, 1.0, p),
-                    dx: side * motion::PANE_SLIDE_PX * (1.0 - p),
+                    dx: distance * (1.0 - p),
                 }
             }
             _ => PaneEntry {
@@ -2400,6 +2414,20 @@ mod tests {
     }
 
     #[test]
+    fn dismissing_move_picker_never_holds_the_next_list_change() {
+        let mut motion = InboxMotion::new(Motion::new(true));
+        let mut session = session();
+        let now = Instant::now();
+        session.overlay = Overlay::Folders;
+        session.folder_intent = FolderIntent::Move;
+        motion.observe(&session, (true, true), now);
+        session.overlay = Overlay::None;
+        motion.observe(&session, (true, true), later(now, 16));
+        assert!(motion.closing_overlay(later(now, 16)).is_some());
+        assert_eq!(motion.move_picker_exit_end(), None);
+    }
+
+    #[test]
     fn a_closed_overlay_fades_out_as_it_was() {
         let mut motion = InboxMotion::new(Motion::new(true));
         let mut session = session();
@@ -2820,7 +2848,7 @@ mod tests {
             .expect("swapping back");
         assert_eq!(swap.leaving, Pane::Conversation);
         let (left, cover) = swap.cover(width);
-        assert_eq!(left, -motion::PANE_SLIDE_PX);
+        assert_eq!(left, -motion::LIST_ENTRY_PX);
         assert!(left + cover < width, "a strip shows on the right");
         assert!(motion.pane_swap((true, false), later(back, 200)).is_none());
     }
