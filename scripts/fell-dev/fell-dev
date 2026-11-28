@@ -111,9 +111,15 @@ mac_main() {
   vnc_port() {
     orb -m "$1" bash -lc 'sed -n "s/^port=//p" ~/.config/fell-dev/wayvnc.conf 2>/dev/null'
   }
+  # A clone name is $BASE-<letters, digits, ->: one path segment under
+  # $STATE, never anything that resolves outside it.
+  clone_name() {
+    local re='^[A-Za-z0-9-]+$' rest=${1#"$BASE-"}
+    [[ $1 == "$BASE-"* && $rest =~ $re ]]
+  }
   destroy() {
     local m=$1 checkout gd machines
-    [[ $m == "$BASE-"* ]] || die "refusing to delete $m: only $BASE-* clones are managed here"
+    clone_name "$m" || die "refusing to delete $m: only $BASE-<letters, digits, -> clones are managed here"
     # Keep the records unless the machine is known to be deleted or absent.
     machines=$(orb list -q) || die "could not list OrbStack machines; $m not deleted"
     if grep -qx -- "$m" <<<"$machines"; then orb delete -f "$m" >/dev/null; fi
@@ -137,6 +143,7 @@ mac_main() {
       [[ -z $(bound) ]] || die "this checkout already uses $(bound) (fell-dev destroy first)"
       name=${2:-$(basename "$root" | tr -c 'A-Za-z0-9\n-' '-' | cut -c1-40)}
       m="$BASE-$name"
+      clone_name "$m" || die "clone names use letters, digits and -"
       exists "$BASE" || die "no base machine '$BASE' (run scripts/fell-dev/setup-macos.sh)"
       exists "$m" && die "machine $m exists"
       base_port=$(vnc_port "$BASE"); base_port=${base_port:-5911}
@@ -184,6 +191,7 @@ mac_main() {
       for f in "$STATE"/*/info; do
         [[ -f $f ]] || continue
         m=$(sed -n 's/^machine=//p' "$f"); c=$(sed -n 's/^checkout=//p' "$f")
+        clone_name "$m" || { echo "skipping $f: not a clone name: $m" >&2; continue; }
         if checkout_gone "$c" || ! grep -qx -- "$m" <<<"$machines"; then destroy "$m"; fi
       done
       forward "$BASE" prune ;;
@@ -261,6 +269,10 @@ linux_main() {
   copy_idle_seed() {
     local seed=$1 dest=$2 lock fd fds=() status=0
     command -v flock >/dev/null || return 1
+    # Lock dev and release even before their first build, so neither can
+    # start mid-copy; cargo opens these same files.
+    mkdir -p "$seed/debug" "$seed/release" && : >> "$seed/debug/.cargo-lock" \
+      && : >> "$seed/release/.cargo-lock" || return 1
     for lock in "$seed"/*/.cargo-lock; do
       [[ -f $lock ]] || continue
       exec {fd}<"$lock"
@@ -405,6 +417,27 @@ linux_main() {
     echo "stopped fell from $what"
   }
 
+  # store_of ENV: the mailbox a fell with environment ENV (one VAR=value
+  # per line) opens, by the rules of store_path in crates/fell/src/mailbox.rs.
+  store_of() {
+    local s
+    if s=$(grep -m1 '^FELL_STORE=' <<<"$1"); then echo "${s#*=}"
+    elif s=$(grep -m1 '^XDG_DATA_HOME=' <<<"$1"); then echo "${s#*=}/fell/mail.db"
+    else s=$(grep -m1 '^HOME=' <<<"$1" || true); echo "${s#*=}/.local/share/fell/mail.db"; fi
+  }
+  # A fell that fell-dev did not launch with your normal profile, but which
+  # has the same mailbox: run must not start a second one beside it.
+  other_fell_on_my_store() {
+    local mine pid env
+    mine=$(store_of "$(env)")
+    for pid in $(pgrep -u "$(id -u)" -x fell || true); do
+      env=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null) || continue
+      grep -qx 'FELL_DEV_PROFILE=normal' <<<"$env" && continue
+      if [[ $(store_of "$env") == "$mine" ]]; then echo "$pid"; return 0; fi
+    done
+    return 1
+  }
+
   # launch PROFILE LOG [ENV=VALUE...]: start this checkout's fell on the
   # session and return once its window is up.
   launch() {
@@ -464,6 +497,10 @@ linux_main() {
       ensure_up; swaymsg -q output HEADLESS-1 mode "$1"; echo "display is $1" ;;
     cargo) in_checkout_cargo "$@" ;;
     run)
+      local other
+      if other=$(other_fell_on_my_store); then
+        die "fell (pid $other) already has your mailbox open; close it, or use fell-dev sandbox NAME"
+      fi
       ensure_up; in_checkout_cargo build -p fell -p fell-mcp
       FELL_ARGS=("$@")
       launch normal "$STATE/run-$(checkout_id).log" ;;
