@@ -2,101 +2,78 @@
 set -eu
 app=$1
 out=$2
+mode=$3
+width=$4
+height=$5
 mkdir -p "$out"
 chmod +x "$app"
 export XDG_RUNTIME_DIR="$(mktemp -d)"
-export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 XDG_SESSION_TYPE=wayland
-export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
-export LP_NUM_THREADS=2
-unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK
-cat > "$XDG_RUNTIME_DIR/sway.conf" <<'CONF'
-xwayland disable
-output HEADLESS-1 mode 1440x900
-default_border none
-focus_follows_mouse no
-seat seat0 fallback true
-CONF
-sway -c "$XDG_RUNTIME_DIR/sway.conf" > "$out/sway.log" 2>&1 &
-sway_pid=$!
-trap 'kill "$sway_pid" 2>/dev/null || true' EXIT
-for attempt in $(seq 100); do
-    SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -type s -name 'sway-ipc.*' -print -quit)
-    wayland=$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)
-    if [[ -n "$SWAYSOCK" && -n "$wayland" ]]; then
-       break
-    fi
-    if ! kill -0 "$sway_pid"; then
-       cat "$out/sway.log"
-       exit 1
-    fi
-    sleep .1
-done
-export SWAYSOCK WAYLAND_DISPLAY="${wayland##*/}"
+export XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=fell-evidence
 export XDG_CONFIG_HOME="$XDG_RUNTIME_DIR/config" XDG_DATA_HOME="$XDG_RUNTIME_DIR/data"
 export XDG_CACHE_HOME="$XDG_RUNTIME_DIR/cache" XDG_STATE_HOME="$XDG_RUNTIME_DIR/state"
-export FELL_FRAME_LOG="$out/frames.jsonl"
-export FELL_WINDOW=1440x900 FELL_OMARCHY_THEME="$XDG_RUNTIME_DIR/theme/colors.toml"
-mkdir -p "${FELL_OMARCHY_THEME%/*}" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
-theme() {
-    cp "qa-126/themes/$1/colors.toml" "$FELL_OMARCHY_THEME"
-    sleep .5
-}
-mouse() {
-    swaymsg "seat seat0 cursor set $1 $2"
-    swaymsg "seat seat0 cursor press button$3"
-    swaymsg "seat seat0 cursor release button$3"
-    swaymsg 'seat seat0 cursor set 40 40'
-    sleep .5
-}
-theme tokyo-night
-"$app" --trace --demo > "$out/fell.log" 2>&1 &
-app_pid=$!
-for attempt in $(seq 120); do
-    kill -0 "$app_pid" || { cat "$out/fell.log"; exit 1; }
-    if swaymsg -t get_tree | jq -e 'any(.. | objects; .app_id? == "dev.predmore.fell")' >/dev/null; then
-       break
+export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)" LP_NUM_THREADS=2
+export FELL_WINDOW="${width}x${height}"
+export FELL_FRAME_LOG="$out/$mode-frames.jsonl"
+theme=tokyo-night
+if [[ $mode == light ]]; then theme=catppuccin-latte; fi
+export FELL_OMARCHY_THEME="$PWD/qa-126/themes/$theme/colors.toml"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+weston --no-config --backend=x11 --shell=kiosk --renderer=pixman \
+    --width="$width" --height="$height" --socket="$WAYLAND_DISPLAY" --log="$out/$mode-weston.log" &
+weston_pid=$!
+trap 'kill "$weston_pid" 2>/dev/null || true' EXIT
+for attempt in $(seq 100); do
+    if [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then
+        window=$(sed -nE 's/^.*window id ([0-9]+)$/\1/p' "$out/$mode-weston.log" | head -1)
+        if [[ -n "$window" ]]; then break; fi
     fi
     sleep .1
 done
-sleep .5
-mouse 230 144 1
-grim "$out/dark-before.png"
-toggle() {
-    wtype -k space -s 90 -k question -s 90 -k p
+env -u DISPLAY "$app" --trace --demo > "$out/$mode-fell.log" 2>&1 &
+app_pid=$!
+trace=""
+for attempt in $(seq 120); do
+    kill -0 "$app_pid" || { cat "$out/$mode-fell.log"; exit 1; }
+    trace=$(find "$XDG_STATE_HOME" -name '*.jsonl' -print -quit)
+    if [[ -n "$trace" ]] && grep -q '"event":"usable_inbox_paint"' "$trace"; then break; fi
+    sleep .1
+done
+xdotool windowfocus "$window"
+mouse() {
+    xdotool mousemove --window "$window" "$1" "$2" click "$3" mousemove --window "$window" 2 2
+    sleep .45
 }
-mouse 500 887 3
-grim "$out/mouse-on.png"
-mouse 1370 887 1
-grim "$out/mouse-off.png"
-toggle
-sleep .5
-grim "$out/dark-after.png"
-mouse 1370 887 1
-theme catppuccin-latte
-grim "$out/light-before.png"
-wtype -k Escape -s 130 -k colon -s 130 'frame times' -s 300 -k Return
-sleep .7
-grim "$out/light-after.png"
-mouse 1370 887 1
-theme tokyo-night
-swaymsg 'output HEADLESS-1 mode 760x900'
-sleep .5
-grim "$out/narrow-before.png"
-mouse 500 887 3
-grim "$out/narrow-after.png"
-mouse 680 887 1
-swaymsg 'output HEADLESS-1 mode 980x720'
-sleep .5
-wf-recorder -f "$out/keys.mp4" > "$out/recorder.log" 2>&1 &
-recorder=$!
-sleep 1
-toggle
-sleep .7
-wtype -d 120 'jjjkk'
-sleep .6
-toggle
-sleep 1
-kill -INT "$recorder"
-wait "$recorder"
-
-cp "$XDG_STATE_HOME"/fell/trace/*.jsonl "$out/trace.jsonl"
+shot() {
+    ffmpeg -v error -y -f x11grab -video_size "${width}x${height}" -i "$DISPLAY" -frames:v 1 "$1"
+}
+toggle() { xdotool key --delay 90 space question p; }
+mouse 240 141 1
+if [[ $mode == keys ]]; then
+    ffmpeg -v error -y -f x11grab -framerate 30 -video_size "${width}x${height}" -i "$DISPLAY" \
+      -t 5 -c:v libx264 -preset ultrafast -crf 19 -pix_fmt yuv420p "$out/keys.mp4" &
+    recorder=$!
+    sleep .6
+    toggle
+    sleep .8
+    xdotool key --delay 140 j j j k k
+    sleep .6
+    toggle
+    wait "$recorder"
+else
+    shot "$out/$mode-before.png"
+    case $mode in
+      dark) toggle ;;
+      light)
+        xdotool key colon
+        sleep .15
+        xdotool type --delay 25 'frame times'
+        xdotool key Return
+        ;;
+      narrow) mouse 390 "$((height-13))" 3 ;;
+    esac
+    sleep .6
+    shot "$out/$mode-after.png"
+    mouse "$((width-70))" "$((height-13))" 1
+    shot "$out/$mode-closed.png"
+fi
+cp "$trace" "$out/$mode-trace.jsonl"
