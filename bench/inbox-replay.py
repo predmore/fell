@@ -109,15 +109,18 @@ def report(events, search, factor):
                            f"presentation p95 ≤ {8 * factor:g} ms)")
 
 
-def send_wayland_keys(env, delay, keys):
-    command = ["wtype"]
-    for key in keys:
-        if key == "ctrl+d":
-            command.extend(["-M", "ctrl", "-k", "d", "-m", "ctrl"])
-        else:
-            command.extend(["-k", key])
-        command.extend(["-s", str(delay)])
-    subprocess.run(command, env=env, check=True, timeout=40)
+def send_wayland_keys(env, batches):
+    # Give Sway time to establish keyboard focus and let Fell receive the
+    # keymap before sending the measured keys. Fell has no F12 binding.
+    command = ["wtype", "-k", "F12", "-s", "300"]
+    for delay, keys in batches:
+        for key in keys:
+            if key == "ctrl+d":
+                command.extend(["-M", "ctrl", "-k", "d", "-m", "ctrl"])
+            else:
+                command.extend(["-k", key])
+            command.extend(["-s", str(delay)])
+    subprocess.run(command, env=env, check=True, timeout=60)
 
 
 @contextmanager
@@ -144,7 +147,7 @@ def compositor(args, root, env):
                 (path.name for path in runtime.glob("wayland-*") if path.is_socket()), None,
             ))
             app_env["WAYLAND_DISPLAY"] = display
-            yield app_env, lambda: None, lambda delay, keys: send_wayland_keys(app_env, delay, keys)
+            yield app_env, lambda batches: send_wayland_keys(app_env, batches)
         return
 
     compositor_log = args.output / "weston.log"
@@ -161,16 +164,34 @@ def compositor(args, root, env):
 
         window = wait_for(child, "Weston window", window_id)
 
-        def focus():
+        def send(batches):
             subprocess.run(["xdotool", "windowfocus", window, "mousemove",
                             "--window", window, "8", "55", "click", "1"],
                            env=env, check=True, timeout=10)
+            for delay, keys in batches:
+                subprocess.run(["xdotool", "key", "--delay", str(delay), *keys],
+                               env=env, check=True, timeout=30)
 
-        def send(delay, keys):
-            subprocess.run(["xdotool", "key", "--delay", str(delay), *keys],
-                           env=env, check=True, timeout=30)
+        yield app_env, send
 
-        yield app_env, focus, send
+
+def warm_shaders(args, root, env):
+    # Use an unrelated demo profile. Only Mesa's cache survives into the
+    # measured process, which still starts from the freshly copied mailbox.
+    warm_env = dict(env)
+    warm_env.pop("FELL_STORE")
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        path = root / "warm-shaders" / name.lower()
+        path.mkdir(mode=0o700, parents=True)
+        warm_env[name] = str(path)
+    traces = Path(warm_env["XDG_STATE_HOME"]) / "fell" / "trace"
+    with open(args.output / "warmup.log", "w") as log, running(
+        [args.binary, "--trace", "--demo"], env=warm_env, stdout=log, stderr=log,
+    ) as app:
+        path = wait_for(app, "shader warmup trace", lambda: next(traces.glob("*.jsonl"), None))
+        wait_for(app, "shader warmup presentation", lambda: any(
+            event["event"] == "usable_inbox_presented" for event in read_events(path)
+        ), timeout=30)
 
 
 def replay(args):
@@ -187,9 +208,16 @@ def replay(args):
         fixture = root / "store.db"
         copy_fixture(args.fixture, fixture)
         env.update(FELL_STORE=str(fixture), FELL_WINDOW=f"{width}x{height}")
-        with compositor(args, root, env) as (app_env, focus, send), open(
+        if args.reduce_motion:
+            env["FELL_REDUCE_MOTION"] = "1"
+        if args.warm_shaders:
+            env["MESA_SHADER_CACHE_DIR"] = str(root / "mesa-cache")
+            Path(env["MESA_SHADER_CACHE_DIR"]).mkdir(mode=0o700)
+        with compositor(args, root, env) as (app_env, send), open(
             args.output / "fell.log", "w",
         ) as log:
+            if args.warm_shaders:
+                warm_shaders(args, root, app_env)
             traces = Path(env["XDG_STATE_HOME"]) / "fell" / "trace"
             with running([args.binary, "--trace", "--demo"], env=app_env, stdout=log, stderr=log) as app:
                 path = wait_for(app, "trace file", lambda: next(traces.glob("*.jsonl"), None))
@@ -216,13 +244,11 @@ def replay(args):
                     except RuntimeError:
                         if app.poll() is not None:
                             raise
-                    focus()
                     batches = [(125 if args.sway else 45, ["j"] * 200),
                                (300, ["Return", "ctrl+d", "Escape", "e", "u"])]
                     if args.search:
                         batches.append((70, ["slash", *"boile"]))
-                    for delay, keys in batches:
-                        send(delay, keys)
+                    send(batches)
                     expected = sum(len(keys) for _, keys in batches)
                     wait_for(app, "final CPU paint", lambda: sum(
                         e["event"] == "key_painted" for e in read_events(path)
@@ -254,6 +280,8 @@ def main():
     parser.add_argument("--sway", action="store_true", help="use headless Sway and wtype")
     parser.add_argument("--window", type=window_size, default="1200x780", help="replay viewport")
     parser.add_argument("--search", action="store_true", help="replay slash search in builds with it")
+    parser.add_argument("--reduce-motion", action="store_true", help="disable UI animations")
+    parser.add_argument("--warm-shaders", action="store_true", help="prime Mesa's shader cache")
     parser.add_argument("--ci-factor", type=float, help="enforce the 300/8 ms budgets times this factor")
     parser.add_argument("--inside-xvfb", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
