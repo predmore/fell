@@ -8,7 +8,8 @@
 //! the lock and hands the text here, and this thread does the I/O in order.
 //! When several saves queue up, only the newest is written.
 
-use std::collections::VecDeque;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -53,12 +54,20 @@ pub(crate) enum SaveError {
 
 impl SaveJob {
     /// Write the draft file, then the mailbox row.
-    pub(crate) fn run(self, cache: &mut SaveCache) -> Result<SaveReceipt, SaveError> {
+    pub(crate) fn run(
+        self,
+        cache: &mut SaveCache,
+        disk: Option<&DraftDisk>,
+    ) -> Result<SaveReceipt, SaveError> {
         // Noted first, so this text reads as Fell's own on the next open
         // even if the mailbox row below never lands. Without the note that
         // open goes back to the row, as before.
         let _ = workspace::note_own_save(&self.folder, &self.text);
-        workspace::write_draft_file(&self.folder, &self.text).map_err(SaveError::File)?;
+        if let Some(disk) = disk {
+            disk.publish(self.text).map_err(SaveError::File)?;
+        } else {
+            workspace::write_draft_file(&self.folder, &self.text).map_err(SaveError::File)?;
+        }
         // Older builds kept hunks here, where agents can write. Nothing
         // reads it now; the mailbox holds them.
         let _ = std::fs::remove_file(workspace::control_dir(&self.folder).join("hunks.json"));
@@ -152,11 +161,16 @@ pub(crate) struct DraftWriter {
     jobs: Option<Sender<(u64, SaveJob)>>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    disk: DraftDisk,
 }
 
 impl DraftWriter {
-    pub(crate) fn spawn() -> Self {
+    pub(crate) fn spawn(folder: std::path::PathBuf, published: String) -> Self {
         let (jobs, rx) = mpsc::channel();
+        let disk = DraftDisk {
+            folder,
+            published: Arc::new(Mutex::new(published.into())),
+        };
         let shared = Arc::new(Shared {
             progress: Mutex::new(Progress {
                 submitted: 0,
@@ -170,20 +184,22 @@ impl DraftWriter {
             done: Condvar::new(),
         });
         let thread_shared = Arc::clone(&shared);
+        let thread_disk = disk.clone();
         // A failed spawn drops `rx`, so saves report an error instead of hanging.
         let thread = std::thread::Builder::new()
             .name("fell-draft-writer".into())
-            .spawn(move || write_loop(rx, thread_shared))
+            .spawn(move || write_loop(rx, thread_shared, thread_disk))
             .ok();
         Self {
             jobs: Some(jobs),
             shared,
             thread,
+            disk,
         }
     }
 
-    /// Queue a save. Returns its number.
-    pub(crate) fn submit(&self, job: SaveJob) -> u64 {
+    /// Queue a save.
+    pub(crate) fn submit(&self, job: SaveJob) {
         let mut progress = self.shared.progress.lock().expect("draft writer");
         progress.submitted += 1;
         let number = progress.submitted;
@@ -196,12 +212,10 @@ impl DraftWriter {
             progress.error = Some("the draft writer stopped".into());
             self.shared.done.notify_all();
         }
-        number
     }
 
-    /// The newest save whose `draft.md` is on disk.
-    pub(crate) fn written(&self) -> u64 {
-        self.shared.progress.lock().expect("draft writer").written
+    pub(crate) fn disk(&self) -> &DraftDisk {
+        &self.disk
     }
 
     pub(crate) fn receipt(&self, revision: u64) -> Option<SaveReceipt> {
@@ -302,7 +316,7 @@ impl SaveWaiter {
     }
 }
 
-fn write_loop(rx: Receiver<(u64, SaveJob)>, shared: Arc<Shared>) {
+fn write_loop(rx: Receiver<(u64, SaveJob)>, shared: Arc<Shared>, disk: DraftDisk) {
     let mut cache = SaveCache::default();
     while let Ok(mut next) = rx.recv() {
         // A server save owns the authorized snapshot. Run it before a later
@@ -313,7 +327,7 @@ fn write_loop(rx: Receiver<(u64, SaveJob)>, shared: Arc<Shared>) {
         }
         let (number, job) = next;
         let revision = job.revision;
-        let result = job.run(&mut cache);
+        let result = job.run(&mut cache, Some(&disk));
         let mut progress = shared.progress.lock().expect("draft writer");
         progress.completed = progress.completed.max(number);
         match result {
@@ -336,31 +350,46 @@ fn write_loop(rx: Receiver<(u64, SaveJob)>, shared: Arc<Shared>) {
     }
 }
 
-/// Texts Fell queued for `draft.md`, numbered. The watcher ignores a file
-/// that shows one of them as Fell's own write.
-///
-/// A read of `draft.md` that began when save `since` was the newest one on
-/// disk shows save `since` or a newer one, never an older one. Failed saves
-/// leave the watermark where it was, so the text still on disk stays known.
-#[derive(Default)]
-pub(crate) struct OwnWrites {
-    texts: VecDeque<(u64, String)>,
+/// The writer and watcher serialize publication of draft.md with reading
+/// it back. The editor only clones this handle, so it never waits for I/O.
+#[derive(Clone)]
+pub struct DraftDisk {
+    folder: std::path::PathBuf,
+    published: Arc<Mutex<Arc<str>>>,
 }
 
-/// Saves remembered. Far more than can be in flight between two reads.
-const OWN_WRITES_KEPT: usize = 64;
-
-impl OwnWrites {
-    pub(crate) fn note(&mut self, number: u64, text: String) {
-        self.texts.push_back((number, text));
-        while self.texts.len() > OWN_WRITES_KEPT {
-            self.texts.pop_front();
-        }
+impl DraftDisk {
+    fn publish(&self, text: String) -> Result<(), String> {
+        let mut published = self.published.lock().expect("draft file");
+        workspace::write_draft_file(&self.folder, &text)?;
+        *published = text.into();
+        Ok(())
     }
 
-    pub(crate) fn contains(&self, since: u64, text: &str) -> bool {
-        self.texts
-            .iter()
-            .any(|(number, own)| *number >= since && own == text)
+    /// Only return content if it differs from Fell's current publication.
+    /// A missing file is reported as `NotFound`.
+    pub fn read_outside_edit(&self) -> io::Result<Option<String>> {
+        let (mut file, published) = {
+            let published = self.published.lock().expect("draft file");
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(self.folder.join("draft.md"))?;
+            (file, Arc::clone(&published))
+        };
+        // The open file survives a later atomic replacement of its path.
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "draft.md is not a file",
+            ));
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok((text != published.as_ref()).then_some(text))
+    }
+
+    pub(crate) fn same_writer(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.published, &other.published)
     }
 }

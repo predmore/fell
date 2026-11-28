@@ -20,7 +20,7 @@ use super::reply::ReplyParts;
 use super::review::{self, Hunk};
 use super::workspace::{self, Closure, FileStamp, ListedFile};
 use super::writer::{
-    DraftWriter, MailboxSave, OwnWrites, SaveCache, SaveError, SaveJob, SaveWaiter,
+    DraftDisk, DraftWriter, MailboxSave, SaveCache, SaveError, SaveJob, SaveWaiter,
 };
 
 const DEBOUNCE_MS: u64 = 150;
@@ -264,12 +264,11 @@ pub struct DraftSession {
     save_cache: SaveCache,
     /// Saves run here, off the lock the editor paints from, once attached.
     writer: Option<DraftWriter>,
-    /// Texts queued on `writer` that `draft.md` may still show.
-    own_writes: OwnWrites,
+    #[cfg(test)]
     pending: Option<String>,
-    /// [`Self::disk_generation`] when `pending` was read.
-    pending_seen: u64,
+    #[cfg(test)]
     pending_delete: bool,
+    #[cfg(test)]
     pending_since: u64,
     open: bool,
     focused: bool,
@@ -450,10 +449,11 @@ impl DraftSession {
             server_save: Default::default(),
             save_cache: SaveCache::default(),
             writer: None,
-            own_writes: OwnWrites::default(),
+            #[cfg(test)]
             pending: None,
-            pending_seen: 0,
+            #[cfg(test)]
             pending_delete: false,
+            #[cfg(test)]
             pending_since: 0,
             open: false,
             focused: false,
@@ -1137,63 +1137,59 @@ impl DraftSession {
         diff
     }
 
-    /// What `draft.md` holds now. Call [`Self::push_disk_seen`] instead when
-    /// the file was read before taking the session lock.
-    pub fn push_disk(&mut self, content: Option<String>, now_ms: u64) {
-        let since = self.disk_generation();
-        self.push_disk_seen(content, since, now_ms);
+    pub fn draft_disk(&self) -> Option<DraftDisk> {
+        self.writer.as_ref().map(|writer| writer.disk().clone())
     }
 
-    /// The newest save on disk. A watcher samples this before reading
-    /// `draft.md`, so a read that lands after a later save still knows the
-    /// text it saw was Fell's own.
-    pub fn disk_generation(&self) -> u64 {
-        self.writer.as_ref().map_or(0, DraftWriter::written)
-    }
-
-    /// `content` was read after [`Self::disk_generation`] returned `since`.
-    pub fn push_disk_seen(&mut self, content: Option<String>, since: u64, now_ms: u64) {
-        match content {
-            None => {
-                self.pending = None;
-                self.pending_delete = true;
-                self.pending_since = now_ms;
+    /// Apply a debounced observation made by this session's watcher.
+    pub fn apply_disk_read(&mut self, disk: &DraftDisk, read: std::io::Result<Option<String>>) {
+        if !self
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.disk().same_writer(disk))
+        {
+            return;
+        }
+        match read {
+            Ok(Some(text)) => {
+                self.merge_disk(&text);
             }
-            Some(text) if self.is_own_write(&text, since) => {
-                self.pending = None;
-                self.pending_delete = false;
-            }
-            Some(text) => {
-                self.pending = Some(text);
-                self.pending_seen = since;
-                self.pending_delete = false;
-                self.pending_since = now_ms;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => self.restore_deleted_file(),
+            _ => {}
         }
     }
 
-    pub fn poll_disk(&mut self, now_ms: u64) -> bool {
-        if self.pending.is_none() && !self.pending_delete {
-            return false;
-        }
+    #[cfg(test)]
+    fn push_disk(&mut self, content: Option<String>, now_ms: u64) {
+        self.pending_delete = content.is_none();
+        self.pending = content.filter(|text| *text != self.last_written);
+        self.pending_since = now_ms;
+    }
+
+    #[cfg(test)]
+    fn poll_disk(&mut self, now_ms: u64) -> bool {
         if now_ms.saturating_sub(self.pending_since) < DEBOUNCE_MS {
             return false;
         }
-        if self.pending_delete {
-            self.pending_delete = false;
-            self.notices
-                .push("draft.md was deleted; restored it from the open draft".into());
-            let _ = self.flush();
+        if std::mem::take(&mut self.pending_delete) {
+            self.restore_deleted_file();
             return true;
         }
-        let Some(text) = self.pending.take() else {
+        let Some(text) = self
+            .pending
+            .take()
+            .filter(|text| *text != self.last_written)
+        else {
             return false;
         };
-        if self.is_own_write(&text, self.pending_seen) {
-            return false;
-        }
         self.merge_disk(&text);
         true
+    }
+
+    fn restore_deleted_file(&mut self) {
+        self.notices
+            .push("draft.md was deleted; restored it from the open draft".into());
+        let _ = self.flush();
     }
 
     /// Remember the mailbox file so a later flush can persist this draft.
@@ -1252,7 +1248,6 @@ impl DraftSession {
             mailbox: Some(self.mailbox_save(&text)),
             server,
         };
-        self.last_written = text.clone();
         if let Some(writer) = &self.writer {
             if let Some(err) = writer.take_error() {
                 self.notices.push(format!("could not save draft.md: {err}"));
@@ -1260,14 +1255,17 @@ impl DraftSession {
             if let Some(err) = writer.take_mailbox_error() {
                 note_mailbox_error(&mut self.notices, &err);
             }
-            let number = writer.submit(job);
-            self.own_writes.note(number, text);
+            writer.submit(job);
             return Ok(());
         }
-        match job.run(&mut self.save_cache) {
-            Ok(_) => Ok(()),
+        match job.run(&mut self.save_cache, None) {
+            Ok(_) => {
+                self.last_written = text;
+                Ok(())
+            }
             Err(SaveError::File(err)) => Err(err),
             Err(SaveError::Mailbox(err)) => {
+                self.last_written = text;
                 note_mailbox_error(&mut self.notices, &err);
                 Ok(())
             }
@@ -1278,7 +1276,10 @@ impl DraftSession {
     /// every draft it shows; tests and the file fallback save inline.
     pub fn attach_writer(&mut self) {
         if self.writer.is_none() {
-            self.writer = Some(DraftWriter::spawn());
+            self.writer = Some(DraftWriter::spawn(
+                self.folder.clone(),
+                self.last_written.clone(),
+            ));
         }
     }
 
@@ -1297,16 +1298,6 @@ impl DraftSession {
     pub(crate) fn save_for_discard(&mut self) -> Result<Option<SaveWaiter>, String> {
         self.flush()?;
         Ok(self.save_waiter())
-    }
-
-    /// `text` is Fell's own: the last text it queued, or, with a writer, a
-    /// save numbered `since` or later (a read made when save `since` was the
-    /// newest on disk shows that save or a newer one).
-    fn is_own_write(&self, text: &str, since: u64) -> bool {
-        if text == self.last_written {
-            return true;
-        }
-        self.writer.is_some() && self.own_writes.contains(since, text)
     }
 
     fn mailbox_save(&self, text: &str) -> MailboxSave {
@@ -2984,23 +2975,21 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_save_is_not_read_back_as_an_agent_edit() {
+    fn a_read_of_the_initial_save_cannot_merge_after_the_first_editor_save() {
         let (_temp, mut session) = temp_session("first\n");
         session.attach_writer();
+        let disk = session.draft_disk().unwrap();
+        // The OS delivers an event for the previous file, then the first
+        // queued writer save lands before the watcher takes the session lock.
+        let read = disk.read_outside_edit();
+        assert!(matches!(read, Ok(None)));
         session.set_body_from_user("second\n".into());
         session.flush().unwrap();
-        let older = session.serialize();
-        session.set_body_from_user("third\n".into());
-        session.flush().unwrap();
-        // The watcher can read the file while it still shows the older
-        // save. That is Fell's own write, not an agent edit.
-        session.push_disk(Some(older.clone()), 0);
-        assert!(!session.poll_disk(10_000));
-        assert!(session.snapshot().hunks.is_empty());
         session.save_waiter().unwrap().wait().unwrap();
-        // Once the newer save is on disk, the older text from someone else
-        // is a real edit again.
-        assert!(!session.is_own_write(&older, session.disk_generation()));
+        session.apply_disk_read(&disk, read);
+        assert!(session.snapshot().hunks.is_empty());
+        assert!(session.snapshot().notices.is_empty());
+        assert_eq!(session.body(), "second\n");
     }
 
     #[test]
@@ -3011,7 +3000,7 @@ mod tests {
         session.set_body_from_user("beta\n".into());
         session.flush().unwrap();
         session.save_waiter().unwrap().wait().unwrap();
-        let on_disk = fs::read_to_string(folder.join("draft.md")).unwrap();
+        let disk = session.draft_disk().unwrap();
         // The next save cannot replace draft.md.
         let control = workspace::control_dir(&folder);
         let read_only = ReadOnlyDraft::new(&folder, &control);
@@ -3027,29 +3016,32 @@ mod tests {
             );
         }
         // The watcher reads what is really on disk: the earlier save.
-        session.push_disk(Some(on_disk), 0);
-        assert!(!session.poll_disk(10_000));
+        let read = disk.read_outside_edit();
+        assert!(matches!(read, Ok(None)));
+        session.apply_disk_read(&disk, read);
         assert!(session.snapshot().hunks.is_empty());
         assert!(session.body().starts_with("gamma"));
     }
 
     #[test]
-    fn a_read_made_before_a_later_save_is_still_fells_own() {
+    fn an_outside_write_can_restore_text_from_an_older_publication() {
         let (_temp, mut session) = temp_session("alpha\n");
         session.attach_writer();
-        session.set_body_from_user("beta\n".into());
+        let disk = session.draft_disk().unwrap();
+        let path = session.folder().join("draft.md");
+        let earlier = fs::read_to_string(&path).unwrap();
+        session.replace_body("beta\n").unwrap();
+        let hunk = session.snapshot().hunks[0].id;
+        session.keep_hunk(hunk);
         session.flush().unwrap();
         session.save_waiter().unwrap().wait().unwrap();
-        // The watcher samples, reads draft.md, then waits for the lock...
-        let since = session.disk_generation();
-        let read = fs::read_to_string(session.folder().join("draft.md")).unwrap();
-        // ...while the editor saves again.
-        session.set_body_from_user("gamma\n".into());
-        session.flush().unwrap();
-        session.save_waiter().unwrap().wait().unwrap();
-        session.push_disk_seen(Some(read), since, 0);
-        assert!(!session.poll_disk(10_000));
-        assert!(session.snapshot().hunks.is_empty());
+
+        fs::write(&path, &earlier).unwrap();
+        let read = disk.read_outside_edit();
+        assert_eq!(read.as_ref().unwrap(), &Some(earlier));
+        session.apply_disk_read(&disk, read);
+        assert_eq!(session.body(), "alpha\n");
+        assert_eq!(session.snapshot().hunks.len(), 1);
     }
 
     #[test]
