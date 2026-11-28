@@ -246,6 +246,7 @@ pub(crate) struct BlockColumn {
 
 #[derive(Clone, Copy)]
 struct ReaderTable {
+    measure: f32,
     reading_wide: f32,
     progress: f32,
     fill: u32,
@@ -268,7 +269,7 @@ impl BlockColumn {
 
     pub fn reading(
         (wide, wide_inset): (f32, f32),
-        (prose, prose_inset): (f32, f32),
+        (prose, prose_inset, measure): (f32, f32, f32),
         (reading_wide, progress): (f32, f32),
         (card_right, pane_right): (f32, f32),
         fill: u32,
@@ -278,6 +279,7 @@ impl BlockColumn {
             prose: Some((prose, prose_inset)),
             wide_inset,
             reader: Some(ReaderTable {
+                measure,
                 reading_wide,
                 progress,
                 fill,
@@ -374,7 +376,7 @@ impl BlockColumn {
             };
         };
         let width = intrinsic.min(self.width);
-        if width > READING_MEASURE_PX && table_columns_fit(widths, width) {
+        if width > reader.measure && table_columns_fit(widths, width) {
             let reading_width = intrinsic.min(reader.reading_wide);
             TableLayout {
                 width,
@@ -553,8 +555,10 @@ fn uses_wide_column(block: &Block) -> bool {
     }
 }
 
-/// A comfortable line of mail text, about 72 characters.
-pub(crate) const READING_MEASURE_PX: f32 = 600.0;
+/// A comfortable line of mail text, about 75 characters in the UI font.
+pub(crate) fn reading_measure(ui_px: f32) -> f32 {
+    (40.0 * ui_px).floor()
+}
 
 /// The reader's font before the parent element applies it during layout.
 #[derive(Clone)]
@@ -2341,7 +2345,16 @@ impl Element for MailText {
         let urls: Vec<_> = self
             .links
             .iter()
-            .filter(|link| text.get(link.range.clone()) == Some(&link.target))
+            .filter(|link| {
+                text.get(link.range.clone()).is_some_and(|label| {
+                    label == link.target.as_ref()
+                        || (label.split_once("://").is_some_and(|(scheme, _)| {
+                            scheme.eq_ignore_ascii_case("https")
+                                || scheme.eq_ignore_ascii_case("http")
+                        }) && !label.chars().any(char::is_whitespace)
+                            && links::checked_target(label).is_some())
+                })
+            })
             .map(|link| link.range.clone())
             .collect();
         let rtl = self.rtl;
@@ -2910,8 +2923,9 @@ fn image_el(
     if let ImageSource::Data { bytes, .. } = source
         && let Some((rendered, width, height)) = gallery.placed(bytes, palette.scheme() == "dark")
     {
+        let wide = layout.reader.is_some_and(|reader| width > reader.measure);
         let (limit, inset) = layout.prose.map_or((width, 0.0), |prose| {
-            if width > READING_MEASURE_PX {
+            if wide {
                 (layout.width, layout.wide_inset)
             } else {
                 prose
@@ -2927,7 +2941,7 @@ fn image_el(
             Some(reader) => crate::view::disclosure::clip_column(
                 inset,
                 shown_width,
-                if width > READING_MEASURE_PX {
+                if wide {
                     reader.pane_right
                 } else {
                     reader.card_right
@@ -3856,8 +3870,13 @@ mod decode_tests {
     fn a_quote_indents_prose_and_small_tables_without_moving_wide_children() {
         use super::BlockColumn;
 
-        let layout =
-            BlockColumn::reading((1040., 182.), (600., 402.), (1040., 1.), (1002., 1400.), 0);
+        let layout = BlockColumn::reading(
+            (1040., 182.),
+            (600., 402., 600.),
+            (1040., 1.),
+            (1002., 1400.),
+            0,
+        );
         let (quote, rule) = layout.history(12., 2., false);
         assert_eq!(rule, Some(402.));
         assert_eq!(quote.prose, Some((588., 414.)));
@@ -3890,7 +3909,8 @@ mod decode_tests {
         );
         let shared = widest_top_level_marker(&doc.blocks, |label| label.len() as f32 * 9.);
         assert_eq!(shared, 27.);
-        let column = BlockColumn::reading((740., 0.), (600., 70.), (740., 1.), (670., 740.), 0);
+        let column =
+            BlockColumn::reading((740., 0.), (600., 70., 600.), (740., 1.), (670., 740.), 0);
         for local in [18., 27.] {
             let indent = column.list_marker_width(local, shared) + LIST_MARKER_GAP_PX;
             assert_eq!(column.indented(indent, false).prose, Some((567., 103.)));
@@ -3907,7 +3927,8 @@ mod decode_tests {
         use super::{BlockColumn, ColumnWidth, LIST_MARKER_GAP_PX, LIST_MIN_MARKER_PX};
         let indent = LIST_MIN_MARKER_PX + LIST_MARKER_GAP_PX;
 
-        let layout = BlockColumn::reading((740., 0.), (600., 70.), (740., 1.), (670., 740.), 0);
+        let layout =
+            BlockColumn::reading((740., 0.), (600., 70., 600.), (740., 1.), (670., 740.), 0);
         let item = layout.indented(indent, false);
         assert_eq!(item.prose, Some((600. - indent, 70. + indent)));
         assert_eq!((item.width, item.wide_inset), (740., 0.));
@@ -3928,7 +3949,7 @@ mod decode_tests {
         for inset in [0., 42.] {
             let layout = BlockColumn::reading(
                 (702., 0.),
-                (600., inset),
+                (600., inset, 600.),
                 (702., 1.),
                 (inset + 600., 702.),
                 0,
