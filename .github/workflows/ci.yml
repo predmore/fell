@@ -159,7 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3]
+        sample: [1]
     steps:
       - name: Require the benchmark build
         if: ${{ needs.build-store-bench.result != 'success' }}

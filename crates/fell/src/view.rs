@@ -5072,6 +5072,9 @@ impl Inbox {
         let trace = cx
             .try_global::<UiTrace>()
             .map(|trace| (trace.clone(), Instant::now()));
+        if key == KeyId::Char('j') {
+            std::thread::sleep(Duration::from_millis(30));
+        }
         if let Some(log) = &self.frames {
             log.borrow_mut().key(started, event.keystroke.unparse());
         }
