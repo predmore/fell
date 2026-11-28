@@ -186,6 +186,10 @@ pub enum Overlay {
     Settings,
 }
 
+/// Internal picker target, outside the configured account ID alphabet.
+pub(crate) const ALL_INBOXES: &str = "\0";
+pub(crate) const TOGGLE_ALL_INBOXES: &str = "\0toggle";
+
 /// What confirming the folder picker does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderIntent {
@@ -210,6 +214,16 @@ pub struct Toast {
 }
 
 impl Toast {
+    pub fn plain(text: impl Into<String>, alert: bool) -> Self {
+        Self {
+            text: text.into(),
+            alert,
+            hint: None,
+            details: false,
+            label: None,
+        }
+    }
+
     pub fn with_hint(text: impl Into<String>, key: String, suffix: &'static str) -> Self {
         Self {
             text: text.into(),
@@ -340,6 +354,7 @@ pub struct PickerChoice {
     pub date: Option<String>,
     pub mark: Option<&'static str>,
     pub divider: bool,
+    pub unavailable: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -406,6 +421,7 @@ pub struct Step {
     pub action: Option<Action>,
     pub reload_threads: bool,
     pub switch_account: Option<String>,
+    pub single_account_action: Option<Action>,
     pub reload_messages: bool,
     pub arm_which: bool,
     /// Conversation pages, in viewport heights. Positive moves down.
@@ -569,16 +585,19 @@ pub struct Session {
     pub merge_sources: Vec<String>,
     pub merge_choices: Vec<PickerChoice>,
     pub account_choices: Vec<PickerChoice>,
+    pub all_inboxes: bool,
     pub merge_search: u64,
     pub merge_loading: bool,
     merge_confirm_pending: bool,
     pub toast: Option<Toast>,
+    pub all_inboxes_read_notice: Option<Toast>,
     pub startup_crash_notice: Option<Toast>,
     /// Counts notices shown; see [`Session::toast_generation`].
     toast_generation: u64,
     /// The manual sync acknowledgement, until the worker sends status.
     sync_notice: Option<u64>,
     move_selection: Option<MoveSelection>,
+    pub all_move_choices: Vec<PickerChoice>,
     /// `#` in Trash asked to remove these threads from Fell, in the
     /// notice of this generation. The next key answers: `y` deletes them,
     /// anything else lets it go. A notice that replaced the question
@@ -690,15 +709,18 @@ impl Session {
             merge_sources: Vec::new(),
             merge_choices: Vec::new(),
             account_choices: Vec::new(),
+            all_inboxes: false,
             merge_search: 0,
             merge_loading: false,
             merge_confirm_pending: false,
             toast: None,
+            all_inboxes_read_notice: None,
             startup_crash_notice: None,
             worker_outages: HashSet::new(),
             toast_generation: 0,
             sync_notice: None,
             move_selection: None,
+            all_move_choices: Vec::new(),
             confirm_purge: None,
             purge_ready: None,
             loading: false,
@@ -710,13 +732,7 @@ impl Session {
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, alert: bool) {
-        self.set_toast(Toast {
-            text: text.into(),
-            alert,
-            hint: None,
-            details: false,
-            label: None,
-        });
+        self.set_toast(Toast::plain(text, alert));
     }
 
     pub fn show_label_toast(&mut self, notice: present::LabelNotice) {
@@ -736,13 +752,7 @@ impl Session {
 
     pub fn status_notice(&self) -> Option<&Toast> {
         static DRAFT_NOT_ON_SERVER: std::sync::LazyLock<Toast> =
-            std::sync::LazyLock::new(|| Toast {
-                text: "Draft not on server".into(),
-                alert: false,
-                hint: None,
-                details: false,
-                label: None,
-            });
+            std::sync::LazyLock::new(|| Toast::plain("Draft not on server", false));
         self.attachment_retry_notice
             .as_ref()
             .or(self.toast.as_ref())
@@ -752,6 +762,7 @@ impl Session {
                 (self.in_drafts() && self.cursor_thread().is_some_and(|row| row.not_on_server))
                     .then_some(&*DRAFT_NOT_ON_SERVER)
             })
+            .or(self.all_inboxes_read_notice.as_ref())
     }
 
     pub fn clear_toast(&mut self) {
@@ -1102,6 +1113,15 @@ impl Session {
         match action {
             Action::Setting(row) => self.settings_nav.availability.shows(row),
             Action::AccountPicker => self.account_choices.len() > 1,
+            Action::AllInboxes => self
+                .account_choices
+                .iter()
+                .any(|choice| choice.name == ALL_INBOXES),
+            Action::ReopenReview | Action::SplitThread | Action::MergeThreads
+                if self.all_inboxes =>
+            {
+                false
+            }
             _ => true,
         }
     }
@@ -1127,7 +1147,11 @@ impl Session {
     }
 
     pub fn folder_choices(&self) -> Vec<String> {
-        let all = merge_folders(&self.roles, &self.folders);
+        let all = if self.all_inboxes {
+            self.folders.clone()
+        } else {
+            merge_folders(&self.roles, &self.folders)
+        };
         let query = self.folder_query.trim();
         let common_source = self.move_selection.as_ref().and_then(|selection| {
             let mut sources = selection.scopes.iter().map(|(_, folder)| folder);
@@ -1158,6 +1182,15 @@ impl Session {
     }
 
     pub fn picker_choices(&self) -> Vec<PickerChoice> {
+        if self.all_inboxes && self.folder_intent == FolderIntent::Move {
+            let query = self.folder_query.trim().to_ascii_lowercase();
+            return self
+                .all_move_choices
+                .iter()
+                .filter(|choice| choice.title.to_ascii_lowercase().contains(&query))
+                .cloned()
+                .collect();
+        }
         if self.folder_intent == FolderIntent::Account {
             let query = self.folder_query.trim().to_ascii_lowercase();
             return self
@@ -1200,6 +1233,7 @@ impl Session {
                     mark: None,
                     name,
                     divider,
+                    unavailable: false,
                 }
             })
             .collect()
@@ -1237,6 +1271,7 @@ impl Session {
                         _ => Some("−"),
                     },
                     divider: false,
+                    unavailable: false,
                 }
             })
             .collect();
@@ -1254,6 +1289,7 @@ impl Session {
                 date: None,
                 mark: Some("+"),
                 divider: !choices.is_empty(),
+                unavailable: false,
             });
         }
         choices
@@ -2657,7 +2693,7 @@ impl Session {
             KeyId::Enter => self.confirm_folder(),
             KeyId::Backspace => {
                 self.folder_query.pop();
-                self.folder_index = 0;
+                self.reset_folder_index();
                 self.merge_query_changed()
             }
             KeyId::Up | KeyId::Down | KeyId::Ctrl('p' | 'k' | 'n' | 'j')
@@ -2666,34 +2702,53 @@ impl Session {
                 Step::default()
             }
             KeyId::Up | KeyId::Ctrl('p') | KeyId::Ctrl('k') => {
-                let len = self.picker_choices().len();
-                if len > 0 {
-                    self.folder_index = if self.folder_index == 0 {
-                        len - 1
-                    } else {
-                        self.folder_index - 1
-                    };
-                }
+                self.move_folder_index(false);
                 Step::default()
             }
             KeyId::Down | KeyId::Ctrl('n') | KeyId::Ctrl('j') => {
-                let len = self.picker_choices().len();
-                if len > 0 {
-                    self.folder_index = (self.folder_index + 1) % len;
-                }
+                self.move_folder_index(true);
                 Step::default()
             }
             KeyId::Char(ch) => {
                 self.folder_query.push(ch);
-                self.folder_index = 0;
+                self.reset_folder_index();
                 self.merge_query_changed()
             }
             KeyId::Space => {
                 self.folder_query.push(' ');
-                self.folder_index = 0;
+                self.reset_folder_index();
                 self.merge_query_changed()
             }
             _ => Step::default(),
+        }
+    }
+
+    fn reset_folder_index(&mut self) {
+        self.folder_index = 0;
+        if self.all_inboxes && self.folder_intent == FolderIntent::Move {
+            self.folder_index = self
+                .picker_choices()
+                .iter()
+                .position(|choice| !choice.unavailable)
+                .unwrap_or(0);
+        }
+    }
+
+    fn move_folder_index(&mut self, forward: bool) {
+        let choices = self.picker_choices();
+        let len = choices.len();
+        let start = self.folder_index.min(len.saturating_sub(1));
+        if let Some(index) = (1..=len)
+            .map(|step| {
+                if forward {
+                    (start + step) % len
+                } else {
+                    (start + len - step) % len
+                }
+            })
+            .find(|&index| !choices[index].unavailable)
+        {
+            self.folder_index = index;
         }
     }
 
@@ -2727,7 +2782,8 @@ impl Session {
             if matches!(
                 self.folder_intent,
                 FolderIntent::Label | FolderIntent::LabelList | FolderIntent::Merge
-            ) {
+            ) || (self.all_inboxes && self.folder_intent == FolderIntent::Move)
+            {
                 return Step::default();
             }
             self.dismiss_overlay();
@@ -2735,6 +2791,9 @@ impl Session {
             self.folder_intent = FolderIntent::Go;
             return Step::default();
         };
+        if chosen.unavailable {
+            return Step::default();
+        }
         if self.label_picker_active() && self.label_selection.counts.is_none() {
             self.label_selection.pending_choice = Some(chosen.name);
             return Step::default();
@@ -2822,6 +2881,41 @@ impl Session {
     }
 
     fn run(&mut self, action: Action, page_rows: usize) -> Step {
+        if self.all_inboxes
+            && matches!(
+                action,
+                Action::SplitThread | Action::MergeThreads | Action::ReopenReview
+            )
+        {
+            self.show_toast("Switch to an account to use this action", false);
+            return Step::default();
+        }
+        if self.all_inboxes
+            && matches!(
+                action,
+                Action::Search
+                    | Action::FolderPicker
+                    | Action::Inbox
+                    | Action::Sent
+                    | Action::Drafts
+                    | Action::Snoozed
+                    | Action::Muted
+                    | Action::LabelList
+                    | Action::Agents
+                    | Action::AgentActivity
+                    | Action::ThreadsWithSuggestions
+                    | Action::Settings
+                    | Action::Setting(_)
+                    | Action::Notifications(_)
+            )
+        {
+            self.count.clear();
+            return Step {
+                action: Some(action),
+                single_account_action: Some(action),
+                ..Step::default()
+            };
+        }
         if self.overlay == Overlay::AgentActivity && self.activity.confirmation.is_none() {
             let activity = match action {
                 Action::UndoAgentActivity => self.activity.undo(),
@@ -3042,6 +3136,11 @@ impl Session {
                     step.triage = Some(snooze::TriageEdit { ids, kind });
                 }
             }
+            Action::AllInboxes if self.discovers(action) => {
+                self.count.clear();
+                step.switch_account = Some(TOGGLE_ALL_INBOXES.into());
+            }
+            Action::AllInboxes => {}
             Action::AccountPicker if self.account_choices.len() < 2 => {}
             Action::AccountPicker => {
                 self.count.clear();
@@ -4122,6 +4221,7 @@ mod tests {
 
     fn row(id: &str) -> ThreadRow {
         ThreadRow {
+            account_label: None,
             muted: false,
             wake_at: None,
             id: id.into(),
@@ -5691,6 +5791,7 @@ mod tests {
             date: None,
             mark: None,
             divider: false,
+            unavailable: false,
         };
         session.merge_choices = vec![choice("b"), choice("c")];
         assert!(session.confirm_pending_merge().threading.is_none());
@@ -6466,6 +6567,7 @@ mod tests {
         let drafts: Vec<ThreadRow> = [("draft-old", 1), ("draft-new", 2_000_000)]
             .into_iter()
             .map(|(id, date)| ThreadRow {
+                account_label: None,
                 muted: false,
                 wake_at: None,
                 draft: Some(id.into()),
