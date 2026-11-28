@@ -500,6 +500,11 @@ fn visible_element_blocks(node: ego_tree::NodeRef<'_, Node>, name: &str, depth: 
                     }
                     return vec![Block::ReplyHeader { blocks }];
                 }
+                Some(crate::history::Marker::ReplyBoundary) => {
+                    let mut blocks = vec![Block::ReplyHeader { blocks: Vec::new() }];
+                    blocks.extend(children_or_paragraph(node, depth));
+                    return blocks;
+                }
                 None => {}
             }
             if has_block_child(node, depth) {
@@ -2539,9 +2544,9 @@ fn block_is_empty(block: &Block) -> bool {
         Block::Heading { inlines, .. } | Block::Paragraph { inlines } => {
             inlines.iter().all(inline_is_blank)
         }
-        Block::Small { blocks } | Block::ReplyHeader { blocks } => {
-            blocks.iter().all(block_is_empty)
-        }
+        Block::Small { blocks } => blocks.iter().all(block_is_empty),
+        // An empty reply header is the `#appendonsend` boundary.
+        Block::ReplyHeader { blocks } => !blocks.is_empty() && blocks.iter().all(block_is_empty),
         Block::List { items, .. } => items.is_empty(),
         Block::Quote { blocks } => blocks.is_empty(),
         Block::Code { text, .. } => text.trim().is_empty(),
