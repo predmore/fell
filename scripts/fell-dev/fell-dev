@@ -246,28 +246,49 @@ linux_main() {
   # A seed copy in progress: <target>.tmp.<pid>, made by ensure_target. Only
   # the name decides, so a checkout called foo.tmp.bar is not mistaken for one.
   seed_copy() { [[ ${1##*/} =~ \.tmp\.[0-9]+$ ]]; }
-  newest_target() {
+  # Target dirs that can seed a new one, most recently used first.
+  seed_candidates() {
     local d
     while IFS= read -r d; do
       d=${d%/}
       # A copy still in progress carries its seed's marker; skip it.
       seed_copy "$d" && continue
-      if [[ -f $d/$MARKER ]]; then echo "$d"; return; fi
+      if [[ -f $d/$MARKER ]]; then echo "$d"; fi
     done < <(ls -td "$FELL_DEV_TARGETS"/*/ 2>/dev/null)
   }
+  # copy_idle_seed SEED DEST: copy SEED while holding its cargo build locks,
+  # so no build writes to it mid-copy. Fails at once if one is building.
+  copy_idle_seed() {
+    local seed=$1 dest=$2 lock fd fds=() status=0
+    command -v flock >/dev/null || return 1
+    for lock in "$seed"/*/.cargo-lock; do
+      [[ -f $lock ]] || continue
+      exec {fd}<"$lock"
+      fds+=("$fd")
+      flock -n "$fd" || { status=1; break; }
+    done
+    if [[ $status == 0 ]]; then
+      cp -a --reflink=always "$seed" "$dest" 2>/dev/null || status=1
+    fi
+    for fd in "${fds[@]}"; do exec {fd}<&-; done
+    return "$status"
+  }
   ensure_target() {
-    local dir seed tmp
+    local dir seed="" candidate tmp
     dir=$(target_path)
     if [[ -n ${FELL_DEV_TARGETS:-} ]]; then
       if [[ ! -d $dir ]]; then
         mkdir -p "$FELL_DEV_TARGETS"
-        seed=$(newest_target)
         # cp copies *into* a destination that already exists, so give each
         # run a fresh path, and publish with mv -T, which won't move into an
         # existing directory. A run that loses the race drops its copy.
         tmp="$dir.tmp.$$"
         rm -rf "$tmp"
-        if [[ -n $seed ]] && cp -a --reflink=always "$seed" "$tmp" 2>/dev/null; then
+        while IFS= read -r candidate; do
+          if copy_idle_seed "$candidate" "$tmp"; then seed=$candidate; break; fi
+          rm -rf "$tmp"
+        done < <(seed_candidates)
+        if [[ -n $seed ]]; then
           if mv -T "$tmp" "$dir" 2>/dev/null; then
             echo "fell-dev: seeded $(basename "$dir") from $(basename "$seed")" >&2
           else
@@ -347,45 +368,78 @@ linux_main() {
     echo "password: $(sed -n 's/^password=//p' "$VNC_CONF")"
   }
 
-  # Escape a path for use as an extended regex.
-  regex_quote() { printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'; }
-  stop_checkout() {
-    local bin pattern _
-    bin="$(target_path)/debug/fell"
-    pattern="^$(regex_quote "$bin")( |$)"
-    running() { pgrep -f -- "$pattern" >/dev/null; }
-    if ! pkill -f -- "$pattern"; then
-      echo "no fell running from this checkout"
-      return 0
+  # launched_pids [PROFILE]: fell processes that fell-dev launched, either
+  # from this checkout or, given PROFILE, on that profile from any checkout.
+  # launch marks them in their environment, so a fell you started yourself,
+  # even from this checkout's binary, is never matched.
+  launched_pids() {
+    local key=${1:-} cid pid env
+    cid=$(checkout_id)
+    for pid in $(pgrep -u "$(id -u)" -x fell || true); do
+      env=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null) || continue
+      if [[ -n $key ]]; then
+        grep -qxF "FELL_DEV_PROFILE=$key" <<<"$env" || continue
+      else
+        grep -qxF "FELL_DEV_CHECKOUT=$cid" <<<"$env" || continue
+      fi
+      echo "$pid"
+    done
+  }
+  # stop_fell [PROFILE]: stop what launched_pids finds, and fail if any of it
+  # is still running, since callers reset its profile or build output next.
+  stop_fell() {
+    local what=${1:+profile $1} pids _
+    what=${what:-this checkout}
+    pids=$(launched_pids "${1:-}")
+    if [[ -z $pids ]]; then echo "no fell running from $what"; return 0; fi
+    alive() { local p; for p in $pids; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
+    # shellcheck disable=SC2086  # one pid per word
+    kill -TERM $pids 2>/dev/null || true
+    for _ in $(seq 50); do alive || break; sleep 0.1; done
+    if alive; then
+      # shellcheck disable=SC2086
+      kill -KILL $pids 2>/dev/null || true
+      for _ in $(seq 20); do alive || break; sleep 0.1; done
     fi
-    # Wait for it to exit, so nothing writes into a profile being reset.
-    for _ in $(seq 50); do running || break; sleep 0.1; done
-    if running; then
-      pkill -KILL -f -- "$pattern" || true
-      for _ in $(seq 20); do running || break; sleep 0.1; done
-    fi
-    # Callers delete the profile and build output next; never under a live fell.
-    running && die "fell from this checkout did not exit; nothing was removed"
-    echo "stopped fell from this checkout"
+    alive && die "fell from $what did not exit; nothing was removed"
+    echo "stopped fell from $what"
   }
 
-  # launch LOG [ENV=VALUE...]: start this checkout's fell on the session.
+  # launch PROFILE LOG [ENV=VALUE...]: start this checkout's fell on the
+  # session and return once its window is up.
   launch() {
-    local log=$1; shift
-    local bin theme=()
+    local key=$1 log=$2; shift 2
+    local bin pid theme=() timeout=${FELL_DEV_START_TIMEOUT:-60} _
+    need jq swaymsg
     bin="$(target_path)/debug/fell"
     [[ -L $THEME_LINK ]] && theme=(FELL_OMARCHY_THEME="$THEME_LINK")
+    # Two windows on one profile would share its mailbox; replace the old one.
+    stop_fell "$key" >/dev/null
     mkdir -p "$(dirname "$log")"
-    # setsid --fork returns at once and leaves fell to init, so callers
-    # (terminals, T3 scripts) are not held open by a waiting shell.
-    (cd "$(checkout_root)" && setsid --fork env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" "${theme[@]}" "$@" \
-      "$bin" "${FELL_ARGS[@]}" > "$log" 2>&1 < /dev/null)
-    echo "fell started, log: $log"
+    # In its own session, fell outlives this shell, and with its output in
+    # the log, the terminal or script that ran fell-dev is not held open.
+    setsid env -C "$(checkout_root)" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+      FELL_DEV_CHECKOUT="$(checkout_id)" FELL_DEV_PROFILE="$key" "${theme[@]}" "$@" \
+      "$bin" "${FELL_ARGS[@]}" > "$log" 2>&1 < /dev/null &
+    pid=$!
+    # Wait for the window, so a screenshot taken next shows fell.
+    for _ in $(seq $((timeout * 10))); do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        tail -n 20 "$log" >&2
+        die "fell exited while starting; log: $log"
+      fi
+      if swaymsg -t get_tree | jq -e --argjson pid "$pid" 'any(.. | objects; .pid? == $pid)' >/dev/null; then
+        echo "fell is up, log: $log"
+        return 0
+      fi
+      sleep 0.1
+    done
+    die "fell (pid $pid) has no window after ${timeout}s; log: $log"
   }
   launch_profile() {
     local p=$1
     mkdir -p "$p"/{config,data,state,cache}
-    launch "$p/fell-dev.log" XDG_CONFIG_HOME="$p/config" XDG_DATA_HOME="$p/data" \
+    launch "$p" "$p/fell-dev.log" XDG_CONFIG_HOME="$p/config" XDG_DATA_HOME="$p/data" \
       XDG_STATE_HOME="$p/state" XDG_CACHE_HOME="$p/cache"
   }
 
@@ -412,11 +466,11 @@ linux_main() {
     run)
       ensure_up; in_checkout_cargo build -p fell -p fell-mcp
       FELL_ARGS=("$@")
-      launch "$STATE/run-$(checkout_id).log" ;;
+      launch normal "$STATE/run-$(checkout_id).log" ;;
     demo)
       ensure_up; in_checkout_cargo build -p fell -p fell-mcp
       local p; p="$PROFILES/demo-$(checkout_id)"
-      stop_checkout >/dev/null
+      stop_fell "$p" >/dev/null
       rm -rf "${p:?}"
       FELL_ARGS=(--demo "$@")
       launch_profile "$p" ;;
@@ -426,9 +480,9 @@ linux_main() {
       ensure_up; in_checkout_cargo build -p fell -p fell-mcp
       FELL_ARGS=("$@")
       launch_profile "$PROFILES/$name" ;;
-    stop) stop_checkout ;;
+    stop) stop_fell ;;
     release)
-      stop_checkout
+      stop_fell
       rm -rf "${PROFILES:?}/demo-$(checkout_id)"
       if [[ -n ${FELL_DEV_TARGETS:-} ]]; then
         local t; t=$(target_path)

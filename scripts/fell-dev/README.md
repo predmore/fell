@@ -58,6 +58,7 @@ Optional settings go in `~/.config/fell-dev/env`:
 | `FELL_DEV_TARGETS` | Keep one target dir per checkout under this directory, seeded by reflink copy (btrfs, XFS). |
 | `FELL_DEV_SHOTS` | Where screenshots and recordings go. Default: `~/.local/state/fell-dev/shots`. |
 | `FELL_DEV_SIZE` | Initial display size. Default: `1440x900`. |
+| `FELL_DEV_START_TIMEOUT` | Seconds `run`, `demo` and `sandbox` wait for Fell's window. Default: `60`. |
 
 To enable VNC, create `~/.config/fell-dev/wayvnc.conf` in [wayvnc's config format](https://github.com/any1/wayvnc#configuration). Keep `address=127.0.0.1` unless you mean to expose it.
 
@@ -70,7 +71,7 @@ To enable VNC, create `~/.config/fell-dev/wayvnc.conf` in [wayvnc's config forma
 | `run [ARGS…]` | Build, then launch `fell` with your normal profile. |
 | `demo [ARGS…]` | Build, then launch `fell --demo` in a fresh profile for this checkout. |
 | `sandbox NAME [ARGS…]` | Build, then launch `fell` with a separate persistent profile. |
-| `stop` | Stop windows launched from this checkout. |
+| `stop` | Stop windows fell-dev launched from this checkout. A Fell you started yourself is never stopped. |
 | `theme NAME` / `builtin` / `off` / `list` | Stock Omarchy theme for windows fell-dev launches. Applies live. |
 | `size WxH` | Resize the display, for example `760x900` for a narrow window. |
 | `shot [FILE]` | Screenshot. Prints the path. |
@@ -79,6 +80,8 @@ To enable VNC, create `~/.config/fell-dev/wayvnc.conf` in [wayvnc's config forma
 | `targets`, `prune` | List or delete per-checkout target dirs (with `FELL_DEV_TARGETS`). |
 
 Without FILE, screenshots and recordings go to `FELL_DEV_SHOTS` with a timestamped name. FILE is a path on the Linux side, and a relative path lands in the checkout. On macOS, use a path under `/Users` or `/Volumes`, such as `~/Pictures/...`, so the file is visible to both systems.
+
+`run`, `demo` and `sandbox` replace a window fell-dev already has open on the same profile, and return once the new window is mapped. If Fell exits first, they print the end of its log and fail. A window can still show its loading state for a moment after that.
 
 A typical set of screenshots for a PR (see [CONTRIBUTING.md](../../CONTRIBUTING.md)):
 
