@@ -286,9 +286,15 @@ linux_main() {
     return "$status"
   }
   ensure_target() {
-    local dir seed="" candidate tmp
+    local dir seed="" candidate tmp lockfd
     dir=$(target_path)
     if [[ -n ${FELL_DEV_TARGETS:-} ]]; then
+      # Two first builds of one checkout: the second waits here, then finds
+      # the seeded dir instead of racing the copy with an empty one.
+      if command -v flock >/dev/null; then
+        exec {lockfd}>"$XDG_RUNTIME_DIR/fell-dev-seed-$(basename "$dir").lock"
+        flock "$lockfd"
+      fi
       if [[ ! -d $dir ]]; then
         mkdir -p "$FELL_DEV_TARGETS"
         # cp copies *into* a destination that already exists, so give each
@@ -310,6 +316,7 @@ linux_main() {
           rm -rf "$tmp"; mkdir -p "$dir"
         fi
       fi
+      [[ -z ${lockfd:-} ]] || exec {lockfd}>&-
       checkout_root > "$dir/$MARKER"
       touch "$dir"
     fi
@@ -425,21 +432,22 @@ linux_main() {
     elif s=$(grep -m1 '^XDG_DATA_HOME=' <<<"$1"); then echo "${s#*=}/fell/mail.db"
     else s=$(grep -m1 '^HOME=' <<<"$1" || true); echo "${s#*=}/.local/share/fell/mail.db"; fi
   }
-  # A fell that fell-dev did not launch with your normal profile, but which
-  # has the same mailbox: run must not start a second one beside it.
+  # other_fell_on_my_store KEY: a fell with the same mailbox as this shell
+  # that is not a fell-dev run on it (KEY), which run replaces instead.
   other_fell_on_my_store() {
-    local mine pid env
+    local key=$1 mine pid env
     mine=$(store_of "$(env)")
     for pid in $(pgrep -u "$(id -u)" -x fell || true); do
       env=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null) || continue
-      grep -qx 'FELL_DEV_PROFILE=normal' <<<"$env" && continue
+      grep -qxF "FELL_DEV_PROFILE=$key" <<<"$env" && continue
       if [[ $(store_of "$env") == "$mine" ]]; then echo "$pid"; return 0; fi
     done
     return 1
   }
 
-  # launch PROFILE LOG [ENV=VALUE...]: start this checkout's fell on the
-  # session and return once its window is up.
+  # launch PROFILE LOG [ENV ARGS...]: start this checkout's fell on the
+  # session and return once its window is up. ENV ARGS go to env(1): any
+  # -u VAR first, then VAR=value.
   launch() {
     local key=$1 log=$2; shift 2
     local bin pid theme=() timeout=${FELL_DEV_START_TIMEOUT:-60} _
@@ -451,8 +459,8 @@ linux_main() {
     mkdir -p "$(dirname "$log")"
     # In its own session, fell outlives this shell, and with its output in
     # the log, the terminal or script that ran fell-dev is not held open.
-    setsid env -C "$(checkout_root)" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
-      FELL_DEV_CHECKOUT="$(checkout_id)" FELL_DEV_PROFILE="$key" "${theme[@]}" "$@" \
+    setsid env -C "$(checkout_root)" "$@" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+      FELL_DEV_CHECKOUT="$(checkout_id)" FELL_DEV_PROFILE="$key" "${theme[@]}" \
       "$bin" "${FELL_ARGS[@]}" > "$log" 2>&1 < /dev/null &
     pid=$!
     # Wait for the window, so a screenshot taken next shows fell.
@@ -472,7 +480,11 @@ linux_main() {
   launch_profile() {
     local p=$1
     mkdir -p "$p"/{config,data,state,cache}
-    launch "$p" "$p/fell-dev.log" XDG_CONFIG_HOME="$p/config" XDG_DATA_HOME="$p/data" \
+    # Fell's path overrides would win over the profile's XDG dirs and point
+    # a demo or sandbox at your real mailbox or drafts.
+    launch "$p" "$p/fell-dev.log" \
+      -u FELL_STORE -u FELL_DRAFT_ROOT -u FELL_DRAFT_SOCK -u FELL_COMPOSE_INDEX \
+      XDG_CONFIG_HOME="$p/config" XDG_DATA_HOME="$p/data" \
       XDG_STATE_HOME="$p/state" XDG_CACHE_HOME="$p/cache"
   }
 
@@ -497,13 +509,15 @@ linux_main() {
       ensure_up; swaymsg -q output HEADLESS-1 mode "$1"; echo "display is $1" ;;
     cargo) in_checkout_cargo "$@" ;;
     run)
-      local other
-      if other=$(other_fell_on_my_store); then
+      # Keyed by mailbox: run replaces an earlier run on the same one only.
+      local key other
+      key="store:$(store_of "$(env)")"
+      if other=$(other_fell_on_my_store "$key"); then
         die "fell (pid $other) already has your mailbox open; close it, or use fell-dev sandbox NAME"
       fi
       ensure_up; in_checkout_cargo build -p fell -p fell-mcp
       FELL_ARGS=("$@")
-      launch normal "$STATE/run-$(checkout_id).log" ;;
+      launch "$key" "$STATE/run-$(checkout_id).log" ;;
     demo)
       ensure_up; in_checkout_cargo build -p fell -p fell-mcp
       local p; p="$PROFILES/demo-$(checkout_id)"
