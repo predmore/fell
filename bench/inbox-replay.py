@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the inbox on a synthetic store under an isolated Xvfb and Weston."""
+"""Replay the inbox on a synthetic store in an isolated Wayland session."""
 
 import argparse
 from contextlib import closing, contextmanager
@@ -109,6 +109,70 @@ def report(events, search, factor):
                            f"presentation p95 ≤ {8 * factor:g} ms)")
 
 
+def send_wayland_keys(env, delay, keys):
+    command = ["wtype"]
+    for key in keys:
+        if key == "ctrl+d":
+            command.extend(["-M", "ctrl", "-k", "d", "-m", "ctrl"])
+        else:
+            command.extend(["-k", key])
+        command.extend(["-s", str(delay)])
+    subprocess.run(command, env=env, check=True, timeout=40)
+
+
+@contextmanager
+def compositor(args, root, env):
+    width, height = args.window
+    runtime = Path(env["XDG_RUNTIME_DIR"])
+    app_env = {**env, "XDG_SESSION_TYPE": "wayland"}
+    app_env.pop("DISPLAY", None)
+    app_env.pop("WAYLAND_DISPLAY", None)
+    if args.sway:
+        config = root / "sway.conf"
+        config.write_text(
+            f"xwayland disable\noutput HEADLESS-1 mode {width}x{height}\n"
+            "default_border none\nseat seat0 fallback true\n"
+        )
+        sway_env = {
+            **app_env, "WLR_BACKENDS": "headless", "WLR_RENDERER": "pixman",
+            "WLR_LIBINPUT_NO_DEVICES": "1",
+        }
+        with open(args.output / "sway.log", "w") as log, running(
+            ["sway", "--config", config], env=sway_env, stdout=log, stderr=log,
+        ) as child:
+            display = wait_for(child, "Sway socket", lambda: next(
+                (path.name for path in runtime.glob("wayland-*") if path.is_socket()), None,
+            ))
+            app_env["WAYLAND_DISPLAY"] = display
+            yield app_env, lambda: None, lambda delay, keys: send_wayland_keys(app_env, delay, keys)
+        return
+
+    compositor_log = args.output / "weston.log"
+    command = ["weston", "--no-config", "--backend=x11", "--shell=kiosk",
+               f"--renderer={args.renderer}", f"--width={width}", f"--height={height}",
+               "--socket=fell-replay", f"--log={compositor_log}"]
+    app_env["WAYLAND_DISPLAY"] = "fell-replay"
+    with running(command, env=env) as child:
+        def window_id():
+            log_text = compositor_log.read_text() if compositor_log.exists() else ""
+            match = re.search(r"window id (\d+)\s*$", log_text, re.MULTILINE)
+            if match and (runtime / "fell-replay").is_socket():
+                return match[1]
+
+        window = wait_for(child, "Weston window", window_id)
+
+        def focus():
+            subprocess.run(["xdotool", "windowfocus", window, "mousemove",
+                            "--window", window, "8", "55", "click", "1"],
+                           env=env, check=True, timeout=10)
+
+        def send(delay, keys):
+            subprocess.run(["xdotool", "key", "--delay", str(delay), *keys],
+                           env=env, check=True, timeout=30)
+
+        yield app_env, focus, send
+
+
 def replay(args):
     width, height = args.window
     with tempfile.TemporaryDirectory(prefix="fell-ui-") as directory:
@@ -122,23 +186,10 @@ def replay(args):
             env[name] = str(path)
         fixture = root / "store.db"
         copy_fixture(args.fixture, fixture)
-        env.update(
-            WAYLAND_DISPLAY="fell-replay", FELL_STORE=str(fixture), FELL_WINDOW=f"{width}x{height}"
-        )
-        compositor_log = args.output / "weston.log"
-        command = ["weston", "--no-config", "--backend=x11", "--shell=kiosk",
-                   f"--renderer={args.renderer}", f"--width={width}", f"--height={height}",
-                   "--socket=fell-replay", f"--log={compositor_log}"]
-        with running(command, env=env) as compositor, open(args.output / "fell.log", "w") as log:
-            def window_id():
-                log_text = compositor_log.read_text() if compositor_log.exists() else ""
-                match = re.search(r"window id (\d+)\s*$", log_text, re.MULTILINE)
-                if match and (Path(env["XDG_RUNTIME_DIR"]) / "fell-replay").is_socket():
-                    return match[1]
-
-            app_env = dict(env, XDG_SESSION_TYPE="wayland")
-            app_env.pop("DISPLAY")
-            window = wait_for(compositor, "Weston window", window_id)
+        env.update(FELL_STORE=str(fixture), FELL_WINDOW=f"{width}x{height}")
+        with compositor(args, root, env) as (app_env, focus, send), open(
+            args.output / "fell.log", "w",
+        ) as log:
             traces = Path(env["XDG_STATE_HOME"]) / "fell" / "trace"
             with running([args.binary, "--trace", "--demo"], env=app_env, stdout=log, stderr=log) as app:
                 path = wait_for(app, "trace file", lambda: next(traces.glob("*.jsonl"), None))
@@ -165,15 +216,13 @@ def replay(args):
                     except RuntimeError:
                         if app.poll() is not None:
                             raise
-                    subprocess.run(["xdotool", "windowfocus", window, "mousemove",
-                                    "--window", window, "8", "55", "click", "1"],
-                                   env=env, check=True, timeout=10)
-                    batches = [(45, ["j"] * 200), (300, ["Return", "ctrl+d", "Escape", "e", "u"])]
+                    focus()
+                    batches = [(125 if args.sway else 45, ["j"] * 200),
+                               (300, ["Return", "ctrl+d", "Escape", "e", "u"])]
                     if args.search:
                         batches.append((70, ["slash", *"boile"]))
                     for delay, keys in batches:
-                        subprocess.run(["xdotool", "key", "--delay", str(delay), *keys],
-                                       env=env, check=True, timeout=30)
+                        send(delay, keys)
                     expected = sum(len(keys) for _, keys in batches)
                     wait_for(app, "final CPU paint", lambda: sum(
                         e["event"] == "key_painted" for e in read_events(path)
@@ -202,6 +251,7 @@ def main():
     parser.add_argument("fixture", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("output", type=Path, help="new directory for logs and the trace")
     parser.add_argument("--renderer", choices=("pixman", "gl"), default="pixman")
+    parser.add_argument("--sway", action="store_true", help="use headless Sway and wtype")
     parser.add_argument("--window", type=window_size, default="1200x780", help="replay viewport")
     parser.add_argument("--search", action="store_true", help="replay slash search in builds with it")
     parser.add_argument("--ci-factor", type=float, help="enforce the 300/8 ms budgets times this factor")
@@ -209,7 +259,7 @@ def main():
     args = parser.parse_args()
     if args.ci_factor is not None and not (math.isfinite(args.ci_factor) and args.ci_factor > 0):
         parser.error("--ci-factor must be finite and positive")
-    if args.inside_xvfb:
+    if args.sway or args.inside_xvfb:
         args.output.mkdir(mode=0o700)
         replay(args)
     else:

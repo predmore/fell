@@ -165,7 +165,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             libwebkit2gtk-4.1-0 libfreetype6 libxkbcommon0 libxkbcommon-x11-0 libvulkan1 \
-            mesa-vulkan-drivers fonts-dejavu-core weston xvfb xauth xdotool
+            mesa-vulkan-drivers fonts-dejavu-core sway wtype
       - uses: actions/download-artifact@v4
         with:
           name: fell-store-bench
@@ -188,9 +188,10 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           lscpu | awk '/^Model name:/ { print }'
-          weston --version
+          sway --version
           python3 -u bench/inbox-replay.py "$app" "$RUNNER_TEMP/fell-100k.db" \
-            "$RUNNER_TEMP/fell-inbox-replay" --window 896x540 --search --ci-factor "$FELL_UI_CI_FACTOR"
+            "$RUNNER_TEMP/fell-inbox-replay" --sway --window 896x540 --search \
+            --ci-factor "$FELL_UI_CI_FACTOR"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
