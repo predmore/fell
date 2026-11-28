@@ -110,6 +110,7 @@ def report(events, search, factor):
 
 
 def replay(args):
+    width, height = args.window
     with tempfile.TemporaryDirectory(prefix="fell-ui-") as directory:
         root = Path(directory)
         env = {k: v for k, v in os.environ.items() if not k.startswith("FELL_")}
@@ -121,10 +122,12 @@ def replay(args):
             env[name] = str(path)
         fixture = root / "store.db"
         copy_fixture(args.fixture, fixture)
-        env.update(WAYLAND_DISPLAY="fell-replay", FELL_STORE=str(fixture), FELL_WINDOW="1200x780")
+        env.update(
+            WAYLAND_DISPLAY="fell-replay", FELL_STORE=str(fixture), FELL_WINDOW=f"{width}x{height}"
+        )
         compositor_log = args.output / "weston.log"
         command = ["weston", "--no-config", "--backend=x11", "--shell=kiosk",
-                   f"--renderer={args.renderer}", "--width=1200", "--height=780",
+                   f"--renderer={args.renderer}", f"--width={width}", f"--height={height}",
                    "--socket=fell-replay", f"--log={compositor_log}"]
         with running(command, env=env) as compositor, open(args.output / "fell.log", "w") as log:
             def window_id():
@@ -187,12 +190,19 @@ def replay(args):
                     (args.output / "trace.jsonl").write_bytes(path.read_bytes())
 
 
+def window_size(value):
+    if not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", value):
+        raise argparse.ArgumentTypeError("expected WIDTHxHEIGHT")
+    return tuple(value.split("x"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("fixture", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("output", type=Path, help="new directory for logs and the trace")
     parser.add_argument("--renderer", choices=("pixman", "gl"), default="pixman")
+    parser.add_argument("--window", type=window_size, default="1200x780", help="replay viewport")
     parser.add_argument("--search", action="store_true", help="replay slash search in builds with it")
     parser.add_argument("--ci-factor", type=float, help="enforce the 300/8 ms budgets times this factor")
     parser.add_argument("--inside-xvfb", action="store_true", help=argparse.SUPPRESS)
@@ -203,8 +213,9 @@ def main():
         args.output.mkdir(mode=0o700)
         replay(args)
     else:
+        width, height = args.window
         return subprocess.run([
-            "xvfb-run", "-a", "-s", "-screen 0 1200x780x24 -nolisten tcp",
+            "xvfb-run", "-a", "-s", f"-screen 0 {width}x{height}x24 -nolisten tcp",
             sys.executable, __file__, *sys.argv[1:], "--inside-xvfb",
         ]).returncode
 
