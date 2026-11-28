@@ -214,6 +214,16 @@ pub struct Toast {
 }
 
 impl Toast {
+    pub fn plain(text: impl Into<String>, alert: bool) -> Self {
+        Self {
+            text: text.into(),
+            alert,
+            hint: None,
+            details: false,
+            label: None,
+        }
+    }
+
     pub fn with_hint(text: impl Into<String>, key: String, suffix: &'static str) -> Self {
         Self {
             text: text.into(),
@@ -580,6 +590,7 @@ pub struct Session {
     pub merge_loading: bool,
     merge_confirm_pending: bool,
     pub toast: Option<Toast>,
+    pub all_inboxes_read_notice: Option<Toast>,
     pub startup_crash_notice: Option<Toast>,
     /// Counts notices shown; see [`Session::toast_generation`].
     toast_generation: u64,
@@ -703,6 +714,7 @@ impl Session {
             merge_loading: false,
             merge_confirm_pending: false,
             toast: None,
+            all_inboxes_read_notice: None,
             startup_crash_notice: None,
             worker_outages: HashSet::new(),
             toast_generation: 0,
@@ -720,13 +732,7 @@ impl Session {
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, alert: bool) {
-        self.set_toast(Toast {
-            text: text.into(),
-            alert,
-            hint: None,
-            details: false,
-            label: None,
-        });
+        self.set_toast(Toast::plain(text, alert));
     }
 
     pub fn show_label_toast(&mut self, notice: present::LabelNotice) {
@@ -746,13 +752,7 @@ impl Session {
 
     pub fn status_notice(&self) -> Option<&Toast> {
         static DRAFT_NOT_ON_SERVER: std::sync::LazyLock<Toast> =
-            std::sync::LazyLock::new(|| Toast {
-                text: "Draft not on server".into(),
-                alert: false,
-                hint: None,
-                details: false,
-                label: None,
-            });
+            std::sync::LazyLock::new(|| Toast::plain("Draft not on server", false));
         self.attachment_retry_notice
             .as_ref()
             .or(self.toast.as_ref())
@@ -762,6 +762,7 @@ impl Session {
                 (self.in_drafts() && self.cursor_thread().is_some_and(|row| row.not_on_server))
                     .then_some(&*DRAFT_NOT_ON_SERVER)
             })
+            .or(self.all_inboxes_read_notice.as_ref())
     }
 
     pub fn clear_toast(&mut self) {

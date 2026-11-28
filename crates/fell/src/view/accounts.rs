@@ -496,13 +496,14 @@ impl AccountWindow {
         }
         if let Some(all) = &self.all_inboxes {
             let active = all == &self.active;
+            let members = self.all_inboxes_members();
             all.update(cx, |inbox, cx| {
                 let all = inbox.all_inboxes.as_mut().expect("merged inbox");
                 if let Some(id) = &self.active_id {
                     all.previous.clone_from(id);
                 }
-                if all.members != self.views {
-                    all.members.clone_from(&self.views);
+                if all.members != members {
+                    all.members = members;
                     inbox.read_gen += 1;
                     inbox.read_in_flight = false;
                     inbox.refresh_in_flight = false;
@@ -974,6 +975,21 @@ impl AccountWindow {
         self.all_inboxes.as_ref() == Some(&self.active)
     }
 
+    fn all_inboxes_members(&self) -> HashMap<String, Entity<Inbox>> {
+        // Keep an account's place while its workers stop before a reopen.
+        let mut members = self.views.clone();
+        for config in self.catalog.configs() {
+            if let Some(view) = self.reloading.get(&config.id)
+                && !self.removing.contains_key(&config.id)
+            {
+                members
+                    .entry(config.id.clone())
+                    .or_insert_with(|| view.clone());
+            }
+        }
+        members
+    }
+
     fn all_inboxes_view(
         &mut self,
         window: &mut Window,
@@ -983,6 +999,7 @@ impl AccountWindow {
             return None;
         }
         let previous = self.active_id.clone()?;
+        let members = self.all_inboxes_members();
         let view = self.all_inboxes.get_or_insert_with(|| {
             let source = self.active.read(cx);
             let startup = mailbox::Startup {
@@ -998,7 +1015,7 @@ impl AccountWindow {
             let view = cx.new(|cx| {
                 let mut inbox = Inbox::with_store(startup, false, None, Some(store), cx);
                 inbox.session.all_inboxes = true;
-                inbox.all_inboxes = Some(AllInboxes::new(previous.clone(), self.views.clone()));
+                inbox.all_inboxes = Some(AllInboxes::new(previous.clone(), members.clone()));
                 inbox
             });
             cx.observe_in(&view, window, |root, merged, window, cx| {
@@ -1010,8 +1027,8 @@ impl AccountWindow {
         view.update(cx, |inbox, cx| {
             let all = inbox.all_inboxes.as_mut().expect("merged inbox");
             all.previous = previous;
-            all.members.clone_from(&self.views);
-            all.remember_positions(cx);
+            all.members = members;
+            all.reset_reader();
             inbox.bind_all_reader(cx);
             let first_page =
                 inbox.session.loading || inbox.session.error_fault == Some(QueryFault::Folder);
@@ -1041,7 +1058,7 @@ impl AccountWindow {
             return;
         };
         let inbox = merged.read(cx);
-        if inbox.session.loading {
+        if inbox.session.loading || inbox.read_in_flight || inbox.read_wanted.is_some() {
             return;
         }
         if inbox.session.error_fault == Some(QueryFault::Folder) {
@@ -1061,6 +1078,13 @@ impl AccountWindow {
             return;
         }
         self.pending_all_inboxes = None;
+        merged.update(cx, |inbox, cx| {
+            inbox
+                .all_inboxes
+                .as_mut()
+                .expect("merged inbox")
+                .remember_positions(cx);
+        });
         self.activate(ALL_INBOXES, merged, confirmed_with_enter, window, cx);
     }
 
@@ -1364,9 +1388,11 @@ pub(super) fn refresh_all(
 ) {
     if let Some(root) = window.root::<AccountWindow>().flatten() {
         let root = root.read(cx);
-        if root.all_inboxes_active() && root.views.get(account.as_str()) == Some(source) {
-            let active = root.active.clone();
-            active.update(cx, |inbox, cx| {
+        if (root.all_inboxes_active() || root.pending_all_inboxes.is_some())
+            && root.views.get(account.as_str()) == Some(source)
+            && let Some(merged) = root.all_inboxes.clone()
+        {
+            merged.update(cx, |inbox, cx| {
                 inbox.bind_all_reader(cx);
                 inbox.request_threads(
                     ReadIntent {
@@ -1432,7 +1458,7 @@ pub(super) fn change_held_writes(id: &str, resend: bool, window: &Window, cx: &A
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::keymap::KeyId;
     use gpui::TestAppContext;
@@ -1455,7 +1481,7 @@ mod tests {
         .unwrap();
     }
 
-    fn all_inboxes_fixture(
+    pub(in crate::view) fn all_inboxes_fixture(
         app: &mut TestAppContext,
         ids: &[&str],
     ) -> (
@@ -1485,12 +1511,34 @@ mod tests {
                 crate::fixtures::seed_if_empty(store, &account).unwrap();
             }))
             .unwrap();
+            futures::executor::block_on(stores[&config.id].call_maintenance(|_| ())).unwrap();
+        }
+        app.run_until_parked();
+        // These tests drive mailbox updates themselves. Drain connection
+        // events so a sync retry cannot queue another read mid-assertion.
+        let workers = window
+            .update(app, |view, _, cx| {
+                view.views
+                    .values()
+                    .filter_map(|view| {
+                        view.update(cx, |inbox, _| {
+                            inbox
+                                .sync
+                                .take()
+                                .and_then(crate::sync_worker::SyncHandle::stop)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        for worker in workers {
+            worker.join().unwrap();
         }
         settle_inbox_reads(app, &stores);
         (registry, window, stores)
     }
 
-    fn settle_inbox_reads(
+    pub(in crate::view) fn settle_inbox_reads(
         app: &mut TestAppContext,
         stores: &HashMap<String, super::super::StoreClient>,
     ) {
@@ -2351,6 +2399,108 @@ mod tests {
     }
 
     #[test]
+    fn merged_entry_waits_for_account_edits_and_remembers_the_live_cursor() {
+        use super::super::all_inboxes::row_id;
+
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = TestAppContext::single();
+        let (_, window, stores) = all_inboxes_fixture(&mut app, &["mail", "work"]);
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (release_first, blocked) = std::sync::mpsc::channel();
+        let first = stores["work"].call(move |_| {
+            entered.send(()).unwrap();
+            blocked.recv().unwrap();
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        window
+            .update(&mut app, |view, window, cx| {
+                view.switch(ALL_INBOXES, window, cx);
+                assert_eq!(view.active(), view.views["mail"]);
+            })
+            .unwrap();
+        let first_page_read = stores["work"].call(|_| ());
+        let (release_follow_up, blocked) = std::sync::mpsc::channel();
+        let follow_up = stores["work"].call_background(move |_| blocked.recv().unwrap());
+        // The merged read has already captured this account's pre-edit rows.
+        futures::executor::block_on(stores["mail"].call(|_| ())).unwrap();
+        let (archived, initial_cursor) = window
+            .update(&mut app, |view, _, cx| {
+                view.active.update(cx, |inbox, cx| {
+                    let initial_cursor = inbox.session.cursor_id.clone().unwrap();
+                    let before = inbox.before_step();
+                    let rows = inbox.page_rows();
+                    let step = inbox.session.on_key(KeyId::Char('j'), rows);
+                    inbox.apply_step(step, before, cx);
+                    let selected = inbox.session.cursor_id.clone().unwrap();
+                    assert_ne!(selected, initial_cursor);
+                    let archived = row_id(&inbox.account_id, &fell_core::ThreadId(selected));
+                    let before = inbox.before_step();
+                    let step = inbox.session.on_key(KeyId::Char('e'), rows);
+                    inbox.apply_step(step, before, cx);
+                    (archived, initial_cursor)
+                })
+            })
+            .unwrap();
+        for _ in 0..2 {
+            futures::executor::block_on(stores["mail"].call(|_| ())).unwrap();
+            app.run_until_parked();
+        }
+        let cursor = window
+            .update(&mut app, |view, _, cx| {
+                let inbox = view.active.read(cx);
+                assert!(
+                    inbox
+                        .session
+                        .threads
+                        .iter()
+                        .any(|row| row.id == initial_cursor)
+                );
+                let cursor = inbox.session.cursor_id.clone().unwrap();
+                assert_ne!(cursor, initial_cursor);
+                assert!(
+                    view.all_inboxes
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .read_wanted
+                        .is_some()
+                );
+                cursor
+            })
+            .unwrap();
+        release_first.send(()).unwrap();
+        futures::executor::block_on(first).unwrap();
+        futures::executor::block_on(first_page_read).unwrap();
+        app.run_until_parked();
+        window
+            .update(&mut app, |view, _, cx| {
+                let merged = view.all_inboxes.as_ref().unwrap().read(cx);
+                assert!(!merged.session.loading);
+                assert!(merged.read_in_flight);
+                assert_eq!(view.active(), view.views["mail"]);
+            })
+            .unwrap();
+        release_follow_up.send(()).unwrap();
+        futures::executor::block_on(follow_up).unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, window, cx| {
+                assert!(view.all_inboxes_active());
+                let merged = view.active.read(cx);
+                assert!(!merged.session.threads.iter().any(|row| row.id == archived));
+                view.switch(TOGGLE_ALL_INBOXES, window, cx);
+                assert_eq!(view.active(), view.views["mail"]);
+                assert_eq!(
+                    view.active.read(cx).session.cursor_id.as_deref(),
+                    Some(cursor.as_str())
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn removing_the_entry_account_keeps_all_inboxes_with_two_survivors() {
         let Some(_temp) = fell_core::test_support::in_isolated_process() else {
             return;
@@ -2596,6 +2746,185 @@ mod tests {
             assert!(visible(0));
             assert_eq!(visible(1), expected == "Moved back");
         }
+    }
+
+    #[test]
+    fn merged_undo_follows_a_reopened_account_and_skips_a_removed_one() {
+        use super::super::{Removal, all_inboxes::owner_and_thread};
+
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = TestAppContext::single();
+        let (registry, window, mut stores) =
+            all_inboxes_fixture(&mut app, &["mail", "studio", "work"]);
+        let old = window
+            .update(&mut app, |view, window, cx| {
+                view.switch(ALL_INBOXES, window, cx);
+                view.views["work"].clone()
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        let archive = |app: &mut TestAppContext, stores: &HashMap<_, _>, account| {
+            let id = window
+                .update(app, |view, _, cx| {
+                    view.active.update(cx, |inbox, cx| {
+                        let id = inbox
+                            .session
+                            .threads
+                            .iter()
+                            .find(|row| owner_and_thread(&row.id).unwrap().0.as_str() == account)
+                            .unwrap()
+                            .id
+                            .clone();
+                        inbox.all_removal(vec![id.clone()], Removal::Archive, cx);
+                        id
+                    })
+                })
+                .unwrap();
+            settle_inbox_reads(app, stores);
+            id
+        };
+        let visible = |stores: &HashMap<String, super::super::StoreClient>, id: &str| {
+            let (account, thread) = owner_and_thread(id).unwrap();
+            futures::executor::block_on(stores[account.as_str()].call(move |store| {
+                store
+                    .folder_key_of(&account, "INBOX", &thread)
+                    .unwrap()
+                    .is_some()
+            }))
+            .unwrap()
+        };
+        let undo = |app: &mut TestAppContext, stores: &HashMap<_, _>| {
+            window
+                .update(app, |view, _, cx| {
+                    assert!(view.all_inboxes_active());
+                    view.active.update(cx, |inbox, cx| inbox.apply_undo(cx));
+                })
+                .unwrap();
+            settle_inbox_reads(app, stores);
+        };
+
+        let mail = archive(&mut app, &stores, "mail");
+        let work = archive(&mut app, &stores, "work");
+        assert!(!visible(&stores, &mail) && !visible(&stores, &work));
+        write_account(&registry, "work", "name = 'Reopened work'");
+        window
+            .update(&mut app, |view, window, cx| {
+                view.reconcile(&registry, registry.load(), None, window, cx);
+                assert!(old.read(cx).retired);
+                // Undo during the restart keeps the entry for the new store.
+                view.active.update(cx, |inbox, cx| inbox.apply_undo(cx));
+            })
+            .unwrap();
+        app.run_until_parked();
+        let reopened = window
+            .update(&mut app, |view, _, cx| {
+                let next = &view.views["work"];
+                assert_ne!(next, &old);
+                next.read(cx).store.clone()
+            })
+            .unwrap();
+        stores.insert("work".into(), reopened);
+        undo(&mut app, &stores);
+        assert!(visible(&stores, &work));
+        assert!(!visible(&stores, &mail));
+
+        archive(&mut app, &stores, "work");
+        registry
+            .remove(&mailbox::store_path().unwrap(), "work", false)
+            .unwrap();
+        window
+            .update(&mut app, |view, window, cx| {
+                view.reconcile(&registry, registry.load(), None, window, cx);
+            })
+            .unwrap();
+        stores.remove("work");
+        undo(&mut app, &stores);
+        assert!(visible(&stores, &mail));
+    }
+
+    #[test]
+    fn merged_read_keeps_other_rows_when_a_mailbox_is_unavailable() {
+        use super::super::{StoreClient, all_inboxes::owner_and_thread};
+
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = TestAppContext::single();
+        let (_, window, stores) = all_inboxes_fixture(&mut app, &["mail", "work"]);
+        let (send, _events) = futures::channel::mpsc::unbounded();
+        let (stopped, ready) =
+            StoreClient::spawn(|| (fell_core::Store::open_in_memory().unwrap(), ()), send);
+        futures::executor::block_on(ready).unwrap();
+        stopped.stop().unwrap().join().unwrap();
+        for failure in [true, false] {
+            window
+                .update(&mut app, |view, window, cx| {
+                    view.views["work"].update(cx, |inbox, _| {
+                        inbox.session.sync = if failure {
+                            SyncKind::StoreError
+                        } else {
+                            SyncKind::LocalOffline
+                        };
+                        if failure {
+                            inbox.session.account_name.clear();
+                            inbox.session.account_email.clear();
+                        } else {
+                            inbox.session.account_name = "work".into();
+                            inbox.session.account_email = "work@example.test".into();
+                            inbox.store = stopped.clone();
+                        }
+                    });
+                    if view.all_inboxes_active() {
+                        view.active.update(cx, |inbox, cx| {
+                            inbox.request_threads(ReadIntent::default(), cx);
+                        });
+                    } else {
+                        view.switch(ALL_INBOXES, window, cx);
+                    }
+                })
+                .unwrap();
+            settle_inbox_reads(&mut app, &stores);
+            window
+                .update(&mut app, |view, _, cx| {
+                    assert!(view.all_inboxes_active());
+                    let session = &view.active.read(cx).session;
+                    assert!(!session.threads.is_empty());
+                    assert!(
+                        session
+                            .threads
+                            .iter()
+                            .all(|row| { owner_and_thread(&row.id).unwrap().0.as_str() == "mail" }),
+                        "merged page kept unavailable rows with StoreError={failure}"
+                    );
+                    let notice = session.status_notice().unwrap();
+                    assert_eq!(notice.text, "Inbox unavailable · work");
+                    assert!(notice.hint.is_none());
+                })
+                .unwrap();
+        }
+        window
+            .update(&mut app, |view, _, cx| {
+                view.views["work"].update(cx, |inbox, _| inbox.store = stores["work"].clone());
+                view.active.update(cx, |inbox, cx| {
+                    inbox.request_threads(ReadIntent::default(), cx);
+                });
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, _, cx| {
+                let session = &view.active.read(cx).session;
+                assert!(
+                    session
+                        .threads
+                        .iter()
+                        .any(|row| { owner_and_thread(&row.id).unwrap().0.as_str() == "work" })
+                );
+                assert!(session.all_inboxes_read_notice.is_none());
+            })
+            .unwrap();
     }
 
     #[test]

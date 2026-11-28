@@ -411,6 +411,7 @@ struct ListRead {
     /// when the window reaches the top of the folder.
     drafts: Vec<DraftSummary>,
     roles: FolderRoles,
+    partial_notice: Option<Toast>,
 }
 
 type ThreadsResult = Result<ListRead, String>;
@@ -1915,6 +1916,7 @@ impl Inbox {
                 followed,
                 drafts,
                 roles,
+                partial_notice: None,
             })
         };
         // Only sync asked: nobody is waiting, so keep the interactive lane
@@ -2022,9 +2024,11 @@ impl Inbox {
             followed,
             drafts,
             roles,
+            partial_notice,
         } = match result {
             Ok(found) => found,
             Err(err) => {
+                self.session.all_inboxes_read_notice = None;
                 if intent.switch {
                     self.session.folder = self.session.list_folder.clone();
                     self.session
@@ -2037,6 +2041,7 @@ impl Inbox {
                 return;
             }
         };
+        self.session.all_inboxes_read_notice = partial_notice;
         if let Some(trace) = cx.try_global::<UiTrace>() {
             trace.folder_ready();
         }

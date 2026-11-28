@@ -59,6 +59,7 @@ impl Inbox {
             },
         };
         self.session.show_toast(notice, false);
+        let progress = self.session.toast_generation();
         let source = self.attachment_source();
         cx.spawn(async move |this, cx| {
             let outcome = match request {
@@ -66,28 +67,59 @@ impl Inbox {
                 Request::Save(targets) => save(&source, &this, cx, targets).await,
             };
             let _ = this.update(cx, |inbox, cx| {
-                inbox.attachment_busy = false;
-                if inbox.account_id != source.account {
-                    cx.notify();
-                    return;
-                }
-                match outcome {
-                    Outcome::Launch(target, child) => {
-                        inbox.attachment_succeeded(format!("Opened “{}”", target.name()), cx);
-                        inbox.watch_attachment_opener(target, child, cx);
-                    }
-                    Outcome::Confirm(target) => inbox.session.ask_attachment_confirmation(target),
-                    Outcome::Saved(line) => inbox.attachment_succeeded(line, cx),
-                    Outcome::Failed {
-                        line,
-                        detail,
-                        retry,
-                    } => inbox.attachment_failed(line, detail, retry, cx),
-                }
-                cx.notify();
+                inbox.finish_attachment_action(source.account, outcome, progress, cx);
             });
         })
         .detach();
+    }
+
+    fn finish_attachment_action(
+        &mut self,
+        account: AccountId,
+        outcome: Outcome,
+        progress: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachment_busy = false;
+        let same_account = self.account_id == account;
+        let visible = self.attachment_outcome_visible(same_account, cx);
+        self.session.clear_toast_if(progress);
+        match outcome {
+            Outcome::Launch(target, child) => {
+                if visible {
+                    self.attachment_succeeded(format!("Opened “{}”", target.name()), cx);
+                }
+                self.watch_attachment_opener(account, target, child, cx);
+            }
+            Outcome::Confirm(target) if visible && same_account => {
+                self.session.ask_attachment_confirmation(target);
+            }
+            Outcome::Saved(line) if visible => self.attachment_succeeded(line, cx),
+            Outcome::Failed {
+                line,
+                detail,
+                retry,
+            } if visible => self.attachment_failure_outcome(same_account, line, detail, retry, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn attachment_outcome_visible(&self, same_account: bool, cx: &mut Context<Self>) -> bool {
+        if !self.session.all_inboxes {
+            return same_account;
+        }
+        let entity = cx.entity();
+        cx.try_global::<super::InboxWindow>()
+            .copied()
+            .is_some_and(|window| {
+                window
+                    .0
+                    .update(cx, |_, window, cx| {
+                        super::accounts::active_inbox(window, cx).as_ref() == Some(&entity)
+                    })
+                    .unwrap_or(false)
+            })
     }
 
     fn attachment_succeeded(&mut self, line: String, cx: &mut Context<Self>) {
@@ -121,6 +153,22 @@ impl Inbox {
         } else {
             self.session
                 .set_toast(self.attachment_retry_notice(line, true));
+            self.expire_action_notice(cx);
+        }
+    }
+
+    fn attachment_failure_outcome(
+        &mut self,
+        same_account: bool,
+        line: String,
+        detail: String,
+        retry: Request,
+        cx: &mut Context<Self>,
+    ) {
+        if same_account {
+            self.attachment_failed(line, detail, retry, cx);
+        } else {
+            self.session.show_toast(line, true);
             self.expire_action_notice(cx);
         }
     }
@@ -169,8 +217,13 @@ impl Inbox {
 
     // Some xdg-open implementations wait for the viewer to exit. Reap the
     // child without holding the download lane or blocking the window.
-    fn watch_attachment_opener(&self, target: Target, mut child: Child, cx: &mut Context<Self>) {
-        let account = self.account_id.clone();
+    fn watch_attachment_opener(
+        &self,
+        account: AccountId,
+        target: Target,
+        mut child: Child,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -182,10 +235,12 @@ impl Inbox {
                 Err(err) => format!("xdg-open: {err}"),
             };
             let _ = this.update(cx, |inbox, cx| {
-                if inbox.account_id != account {
+                let same_account = inbox.account_id == account;
+                if !inbox.attachment_outcome_visible(same_account, cx) {
                     return;
                 }
-                inbox.attachment_failed(
+                inbox.attachment_failure_outcome(
+                    same_account,
                     "Couldn't open attachment".into(),
                     detail,
                     Request::Open(target),
@@ -464,6 +519,93 @@ impl AttachmentSource {
 mod tests {
     use super::*;
     use fell_core::{Disposition, TransferEncoding};
+
+    #[test]
+    fn merged_attachment_failures_survive_rebinding_without_a_retry() {
+        use super::super::accounts::tests::{all_inboxes_fixture, settle_inbox_reads};
+        use super::super::all_inboxes::owner_and_thread;
+        use crate::model::ALL_INBOXES;
+
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = gpui::TestAppContext::single();
+        let (_, window, stores) = all_inboxes_fixture(&mut app, &["mail", "work"]);
+        window
+            .update(&mut app, |view, window, cx| {
+                view.switch(ALL_INBOXES, window, cx)
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        let bind = |inbox: &mut Inbox, id, cx: &mut Context<Inbox>| {
+            let row = inbox
+                .session
+                .threads
+                .iter()
+                .find(|row| owner_and_thread(&row.id).unwrap().0.as_str() == id)
+                .unwrap()
+                .id
+                .clone();
+            assert!(inbox.session.select_if_present(&row));
+            assert!(inbox.bind_all_reader(cx));
+            assert_eq!(inbox.account_id.as_str(), id);
+        };
+        let target = Target {
+            message: "<missing@example.test>".into(),
+            part: MimePart {
+                section: "2".into(),
+                role: PartRole::Attachment,
+                mime_type: "text/plain".into(),
+                filename: Some("route.txt".into()),
+                size: 8,
+                encoded_size: 8,
+                encoding: TransferEncoding::Identity,
+                content_id: None,
+                disposition: Disposition::Attachment,
+                nested: false,
+            },
+        };
+        for (late_opener, expected) in [
+            (false, "Couldn't save attachments"),
+            (true, "Couldn't open attachment"),
+        ] {
+            window
+                .update(&mut app, |view, _, cx| {
+                    view.active().update(cx, |inbox, cx| {
+                        bind(inbox, "mail", cx);
+                        if late_opener {
+                            let child = std::process::Command::new("false").spawn().unwrap();
+                            inbox.watch_attachment_opener(
+                                inbox.account_id.clone(),
+                                target.clone(),
+                                child,
+                                cx,
+                            );
+                        } else {
+                            inbox.start_attachment_action(
+                                Request::Save(vec![target.clone()]),
+                                false,
+                                cx,
+                            );
+                        }
+                        bind(inbox, "work", cx);
+                    });
+                })
+                .unwrap();
+            settle_inbox_reads(&mut app, &stores);
+            window
+                .update(&mut app, |view, _, cx| {
+                    let inbox = view.active().read(cx);
+                    let notice = inbox.session.status_notice().unwrap();
+                    assert_eq!(notice.text, expected);
+                    assert!(notice.alert && notice.hint.is_none());
+                    assert!(inbox.attachment_to_retry().is_none());
+                    assert!(inbox.session.attachment_error.is_none());
+                    assert!(!inbox.attachment_busy);
+                })
+                .unwrap();
+        }
+    }
 
     #[test]
     fn focused_failure_notice_and_retry_agree_in_both_event_orders() {

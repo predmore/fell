@@ -79,10 +79,13 @@ impl AllInboxes {
         self.undo.retain(|entries| !entries.is_empty());
     }
 
-    pub fn remember_positions(&mut self, cx: &gpui::App) {
+    pub fn reset_reader(&mut self) {
         // The account view may have changed a sender choice while this view
         // was away. Rebind before showing any of its message snapshots.
         self.reader = None;
+    }
+
+    pub fn remember_positions(&mut self, cx: &gpui::App) {
         self.positions = self
             .members
             .iter()
@@ -327,6 +330,7 @@ impl PageRequest {
             labels: self.labels.then_some(labels),
             drafts: Vec::new(),
             roles: FolderRoles::default(),
+            partial_notice: None,
         }
     }
 }
@@ -382,12 +386,9 @@ impl Inbox {
         let all = self.all_inboxes.as_ref().expect("merged inbox");
         let jobs: Vec<_> = all
             .members
-            .values()
-            .filter_map(|view| {
+            .iter()
+            .map(|(id, view)| {
                 let inbox = view.read(cx);
-                if inbox.session.sync == SyncKind::StoreError {
-                    return None;
-                }
                 let account = inbox.account_id.clone();
                 let email = inbox.session.account_email.clone();
                 let name = &inbox.session.account_name;
@@ -404,28 +405,65 @@ impl Inbox {
                 } else {
                     name
                 });
-                let request = request.clone();
-                let read = move |store: &Store| request.read(store, &account, &email, &cue);
-                Some(if intent.is_refresh() {
-                    inbox.store.call_background(read)
+                let cue = if cue.trim().is_empty() {
+                    // The stand-in store has no account identity of its own.
+                    inbox
+                        .session
+                        .account_choices
+                        .iter()
+                        .find(|choice| choice.name == *id)
+                        .map(|choice| present::display_safe(&choice.title))
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or_else(|| id.clone())
                 } else {
-                    inbox.store.call(read)
-                })
+                    cue
+                };
+                let request = request.clone();
+                let reply =
+                    (!inbox.retired && inbox.session.sync != SyncKind::StoreError).then(|| {
+                        let name = cue.clone();
+                        let read =
+                            move |store: &Store| request.read(store, &account, &email, &name);
+                        if intent.is_refresh() {
+                            inbox.store.call_background(read)
+                        } else {
+                            inbox.store.call(read)
+                        }
+                    });
+                async move {
+                    match reply {
+                        Some(reply) => match reply.await {
+                            Ok(Ok(page)) => Ok(page),
+                            _ => Err(cue),
+                        },
+                        None => Err(cue),
+                    }
+                }
             })
             .collect();
         let scope = (self.session.folder.clone(), None);
         let generation = self.read_gen;
         let merge = cx.background_executor().spawn(async move {
-            let pages = join_all(jobs)
-                .await
-                .into_iter()
-                .map(|result| {
-                    result
-                        .map_err(|_| "A mailbox store stopped".to_string())?
-                        .map_err(|err| err.to_string())
-                })
-                .collect::<Result<Vec<_>, _>>();
-            pages.map(|pages| request.merge(pages))
+            let mut pages = Vec::new();
+            let mut unavailable = Vec::new();
+            for result in join_all(jobs).await {
+                match result {
+                    Ok(page) => pages.push(page),
+                    Err(name) => unavailable.push(name),
+                }
+            }
+            let mut partial_notice = None;
+            if !unavailable.is_empty() {
+                unavailable.sort_unstable();
+                let line = format!("Inbox unavailable · {}", unavailable.join(", "));
+                if pages.is_empty() {
+                    return Err(line);
+                }
+                partial_notice = Some(Toast::plain(line, true));
+            }
+            let mut list = request.merge(pages);
+            list.partial_notice = partial_notice;
+            Ok(list)
         });
         cx.spawn(async move |this, cx| {
             let result: ThreadsResult = merge.await;
@@ -1075,23 +1113,29 @@ impl Inbox {
             all.undo_requested = true;
             return;
         }
-        let Some(entries) = all.undo.pop() else {
-            self.session
-                .show_toast("Nothing to undo in All inboxes", false);
-            return;
+        let entries = loop {
+            let Some(mut entries) = all.undo.pop() else {
+                self.session
+                    .show_toast("Nothing to undo in All inboxes", false);
+                return;
+            };
+            entries.retain(|entry| all.owner(&entry.account).is_some());
+            if !entries.is_empty() {
+                break entries;
+            }
         };
         let undo_index = all.undo.len();
         self.undos_in_flight += 1;
         let jobs: Vec<_> = entries
             .into_iter()
-            .map(|entry| {
-                let owner = all
-                    .owner(&entry.account)
-                    .filter(|view| view.downgrade() == entry.owner);
-                let reply = owner.map(|view| {
+            .map(|mut entry| {
+                let owner = all.owner(&entry.account).expect("undo member");
+                entry.owner = owner.downgrade();
+                let inbox = owner.read(cx);
+                let reply = (!inbox.retired).then(|| {
                     let account = entry.account.clone();
                     let action = entry.action;
-                    view.read(cx).store.call(move |store| {
+                    inbox.store.call(move |store| {
                         let (undone, restored) = store.undo_notification(&account, action)?;
                         let key = store.folder_roles(&account).ok().and_then(|roles| {
                             let folder = roles.name(FolderRole::Inbox);
@@ -1108,12 +1152,8 @@ impl Inbox {
                 });
                 async move {
                     let result = match reply {
-                        Some(reply) => reply.await.unwrap_or_else(|_| {
-                            Err(fell_core::Error::Action("A mailbox store stopped".into()))
-                        }),
-                        None => Err(fell_core::Error::Action(
-                            "An account was reopened or removed".into(),
-                        )),
+                        Some(reply) => reply.await.ok(),
+                        None => None,
                     };
                     (entry, result)
                 }
@@ -1129,7 +1169,7 @@ impl Inbox {
                 let mut notice = None;
                 for (entry, result) in results {
                     match result {
-                        Ok((kind, key)) => {
+                        Some(Ok((kind, key))) => {
                             let text = super::undo_notice(kind, false);
                             notice = Some(if notice.is_none_or(|previous| previous == text) {
                                 text
@@ -1141,14 +1181,19 @@ impl Inbox {
                                 refresh_owner(&owner, cx);
                             }
                         }
-                        Err(fell_core::Error::Action(ref text)) if text == "nothing to undo" => {}
-                        Err(error) => {
-                            remaining.push(entry);
+                        Some(Err(fell_core::Error::Action(ref text)))
+                            if text == "nothing to undo" => {}
+                        Some(Err(error)) => {
                             failure.get_or_insert(error.to_string());
+                        }
+                        None => {
+                            remaining.push(entry);
+                            failure.get_or_insert_with(|| "A mailbox store stopped".into());
                         }
                     }
                 }
                 let all = inbox.all_inboxes.as_mut().expect("merged inbox");
+                remaining.retain(|entry| all.owner(&entry.account).is_some());
                 if !remaining.is_empty() {
                     all.undo.insert(undo_index.min(all.undo.len()), remaining);
                 }
