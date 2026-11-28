@@ -2749,6 +2749,31 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn choosing_an_account_cancels_a_pending_all_inboxes_entry() {
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = TestAppContext::single();
+        let (_, window, stores) = all_inboxes_fixture(&mut app, &["mail", "work"]);
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, window, cx| {
+                view.switch(ALL_INBOXES, window, cx);
+                assert!(view.pending_all_inboxes.is_some());
+                view.switch("work", window, cx);
+                assert!(view.pending_all_inboxes.is_none());
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, _, _| {
+                assert!(!view.all_inboxes_active());
+                assert_eq!(view.active(), view.views["work"].clone());
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn merged_undo_waits_behind_a_newer_action_on_its_account() {
         use super::super::{Removal, all_inboxes::owner_and_thread};
 
