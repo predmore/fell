@@ -457,6 +457,16 @@ linux_main() {
     return 1
   }
 
+  # guard_mailbox KEY: for run (KEY store:<path>), refuse while a fell that
+  # fell-dev did not start as that run has the same mailbox open.
+  guard_mailbox() {
+    local other
+    [[ $1 == store:* ]] || return 0
+    if other=$(other_fell_on_my_store "$1"); then
+      die "fell (pid $other) already has your mailbox open; close it, or use fell-dev sandbox NAME"
+    fi
+  }
+
   # launch PROFILE LOG [ENV ARGS...]: start this checkout's fell on the
   # session and return once its window is up. ENV ARGS go to env(1): any
   # -u VAR first, then VAR=value.
@@ -468,6 +478,8 @@ linux_main() {
     [[ -L $THEME_LINK ]] && theme=(FELL_OMARCHY_THEME="$THEME_LINK")
     # Two windows on one profile would share its mailbox; replace the old one.
     stop_fell "$key" >/dev/null
+    # Again here: a fell may have opened the mailbox while this one built.
+    guard_mailbox "$key"
     mkdir -p "$(dirname "$log")"
     # In its own session, fell outlives this shell, and with its output in
     # the log, the terminal or script that ran fell-dev is not held open.
@@ -487,7 +499,11 @@ linux_main() {
       fi
       sleep 0.1
     done
-    die "fell (pid $pid) has no window after ${timeout}s; log: $log"
+    # Don't leave a windowless fell holding the profile behind.
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+    die "fell had no window after ${timeout}s and was stopped; log: $log"
   }
   launch_profile() {
     local p=$1
@@ -522,11 +538,9 @@ linux_main() {
     cargo) in_checkout_cargo "$@" ;;
     run)
       # Keyed by mailbox: run replaces an earlier run on the same one only.
-      local key other
+      local key
       key="store:$(store_of "$(env)")"
-      if other=$(other_fell_on_my_store "$key"); then
-        die "fell (pid $other) already has your mailbox open; close it, or use fell-dev sandbox NAME"
-      fi
+      guard_mailbox "$key"
       ensure_up; in_checkout_cargo build -p fell -p fell-mcp
       FELL_ARGS=("$@")
       launch "$key" "$STATE/run-$(checkout_id).log" ;;
