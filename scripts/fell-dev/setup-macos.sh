@@ -16,7 +16,12 @@ bin=${FELL_DEV_BIN:-$HOME/.local/bin}
 
 [[ $(uname -s) == Darwin ]] || { echo "This script is for macOS. On Linux, see scripts/fell-dev/README.md." >&2; exit 1; }
 command -v orb >/dev/null || { echo "Install OrbStack first: https://orbstack.dev" >&2; exit 1; }
-[[ $repo == /Users/* && $bin == /Users/* ]] || { echo "The checkout and $bin must be under /Users so the machine can see them." >&2; exit 1; }
+# OrbStack shares /Users and /Volumes with its machines at the same paths.
+shared() { [[ $1 == /Users/* || $1 == /Volumes/* ]]; }
+if ! shared "$repo" || ! shared "$bin"; then
+  echo "The checkout and $bin must be under /Users or /Volumes so the machine can see them." >&2
+  exit 1
+fi
 
 if ! orb list -q | grep -qx "$machine"; then
   echo "==> Creating OrbStack machine '$machine' (Ubuntu 26.04)"

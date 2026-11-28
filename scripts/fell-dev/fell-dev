@@ -71,7 +71,9 @@ mac_main() {
   local STATE=${XDG_STATE_HOME:-$HOME/.local/state}/fell-dev/clones
   local SELF
   SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
-  [[ $SELF == /Users/* ]] || die "the script must live under /Users so the Linux machine can run it"
+  # OrbStack shares /Users and /Volumes with its machines at the same paths.
+  [[ $SELF == /Users/* || $SELF == /Volumes/* ]] \
+    || die "the script must live under /Users or /Volumes so the Linux machine can run it"
   command -v orb >/dev/null || die "OrbStack (orb) is not installed"
 
   git_dir() { git rev-parse --absolute-git-dir 2>/dev/null || true; }

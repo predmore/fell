@@ -78,7 +78,7 @@ To enable VNC, create `~/.config/fell-dev/wayvnc.conf` in [wayvnc's config forma
 | `keys ARGS…` | Type into the focused window with `wtype`, for example `fell-dev keys jjk -k Return`. |
 | `targets`, `prune` | List or delete per-checkout target dirs (with `FELL_DEV_TARGETS`). |
 
-Without FILE, screenshots and recordings go to `FELL_DEV_SHOTS` with a timestamped name. FILE is a path on the Linux side, and a relative path lands in the checkout. On macOS, use a path under `/Users`, such as `~/Pictures/...`, so the file is visible to both systems.
+Without FILE, screenshots and recordings go to `FELL_DEV_SHOTS` with a timestamped name. FILE is a path on the Linux side, and a relative path lands in the checkout. On macOS, use a path under `/Users` or `/Volumes`, such as `~/Pictures/...`, so the file is visible to both systems.
 
 A typical set of screenshots for a PR (see [CONTRIBUTING.md](../../CONTRIBUTING.md)):
 
