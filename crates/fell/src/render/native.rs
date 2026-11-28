@@ -691,7 +691,9 @@ pub(crate) fn blocks_column_with_headings(
         let child = if let Some(continuation) = continuation
             && matches!(blocks[start], Block::Heading { .. })
         {
-            continuation.heading(child).into_any_element()
+            continuation
+                .heading(&blocks[start], child)
+                .into_any_element()
         } else {
             child
         };

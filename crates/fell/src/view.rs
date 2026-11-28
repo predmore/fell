@@ -4986,6 +4986,7 @@ impl Inbox {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let started = Instant::now();
+        self.web_mail.key_started(started);
         if key_from(&event.keystroke) == Some(KeyId::Enter)
             && self.swallow_switch_enter(event.is_held, started)
         {
@@ -5571,6 +5572,7 @@ impl Inbox {
     }
 
     fn reader_took_over(&mut self, selected: bool) {
+        self.web_mail.interrupt_continuation();
         self.reveal = Reveal::Reading { selected };
         self.note_visit = None;
         self.note_pin.release_reader();
@@ -6402,9 +6404,19 @@ impl Render for Inbox {
         if !holding_arrival {
             self.motion.release_thread_arrival(now);
         }
+        let continuation_key = web_mail::reading_key_target(&self.session)
+            .filter(|id| {
+                web.get(*id)
+                    .is_some_and(web_mail::Frame::has_continuation_row)
+            })
+            .and_then(|id| {
+                let key = web_mail::reading_binding(&self.session.keymap, Action::ToggleWebView)?;
+                Some((id.to_owned(), key))
+            });
         let conv = ConvFrame {
             account_opacity: self.account_reader_opacity(real, now),
             web,
+            continuation_key,
             syncing: self.pending_bodies.downloading(&self.session.sync),
             missing_fade: self.pending_bodies.fade(now),
             feedback,
@@ -6949,6 +6961,7 @@ struct ListContent {
 struct ConvFrame {
     account_opacity: Option<f32>,
     web: HashMap<String, web_mail::Frame>,
+    continuation_key: Option<(String, String)>,
     agent_note: Option<agent_notes::NoteFrame>,
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
@@ -12027,36 +12040,8 @@ fn web_message_body(
     let reveal = frame.disclosures().quotes.get(&message.id).copied();
     let colorless =
         web.body.is_colorless() || web.outgoing.as_ref().is_some_and(Body::is_colorless);
-    let web_column =
-        |card: gpui::AnyElement, links: &[fell_render::Block], live, showing_links: bool| {
-            div()
-                .child(card)
-                .when(!links.is_empty(), |pane| {
-                    let palette = mail_body::palette(theme);
-                    pane.child(
-                        div()
-                            .mt(px(7.))
-                            .when(!showing_links, |links| links.opacity(0.))
-                            .child(crate::render::blocks_column_spaced(
-                                links,
-                                &palette,
-                                false,
-                                &body.gallery,
-                                folds.columns.blocks(folds.fill).with_links(live),
-                                3.0,
-                                markers,
-                            )),
-                    )
-                })
-                .into_any_element()
-        };
     let mut layer = |shown: &Body, live| match shown {
-        Body::Placeholder => web_column(
-            web_placeholder(theme, message, folds.columns, web.placeholder_height),
-            &body.web_links,
-            false,
-            false,
-        ),
+        Body::Placeholder => web_placeholder(theme, message, folds.columns, web.placeholder_height),
         Body::StoredText => native_link_scope(&message.id)
             .child(plain_message_body(
                 theme,
@@ -12092,6 +12077,41 @@ fn web_message_body(
             }
         }
         Body::Web(picture) => {
+            let accent = picture.last_row_color.map_or(theme.accent, |paper| {
+                crate::theme::ensure_all(theme.accent, &[paper], crate::theme::MARK_CONTRAST)
+            });
+            let continuation = picture.clipped.then(|| {
+                let id = message.id.clone();
+                crate::render::web_continuation_row(
+                    folds.fill,
+                    theme.dimmed,
+                    if web.preparing_continuation {
+                        "Opening simple view…"
+                    } else {
+                        "Continue in simple view"
+                    },
+                )
+                .id("continue-in-simple-view")
+                .gap(px(6.))
+                .children(
+                    frame
+                        .continuation_key
+                        .as_ref()
+                        .filter(|(target, _)| *target == message.id && !web.preparing_continuation)
+                        .map(|(_, key)| web_mail::reading_key_chip(theme, key.clone())),
+                )
+                .when(live && !web.preparing_continuation, |row| {
+                    row.cursor(gpui::CursorStyle::PointingHand)
+                        .hover(|row| row.text_color(rgb(theme.foreground)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |inbox, _, window, cx| {
+                            window.focus(&inbox.focus);
+                            inbox.click_html_action(&id, Action::ToggleWebView, cx);
+                            cx.stop_propagation();
+                        }))
+                })
+                .into_any_element()
+            });
             let snapshot = div()
                 .relative()
                 .child(crate::render::web_snapshot(
@@ -12099,15 +12119,21 @@ fn web_message_body(
                     folds.columns.card.width,
                     folds.fill,
                     theme.dimmed,
-                    live.then_some((&message.id, theme.accent)),
+                    live.then_some((&message.id, accent)),
+                    continuation,
                 ))
                 .when(picture.clipped && live, |snapshot| {
                     let geometry = web.snapshot_geometry.clone();
                     let height = picture.height * folds.columns.card.width / picture.width;
                     snapshot.child(
                         gpui::canvas(
-                            move |bounds, _, _| {
-                                geometry.set(Some((f32::from(bounds.top()), height)))
+                            move |bounds, window, _| {
+                                if geometry
+                                    .replace(Some((f32::from(bounds.top()), height)))
+                                    .is_none()
+                                {
+                                    window.request_animation_frame();
+                                }
                             },
                             |_, _, _, _| {},
                         )
@@ -12116,22 +12142,23 @@ fn web_message_body(
                     )
                 });
             let colorless = shown.is_colorless();
-            let card = web_column(
-                folds.columns.card.place(snapshot).into_any_element(),
-                if colorless {
-                    &picture.fallback_links
-                } else {
-                    &body.web_links
-                },
-                live,
-                true,
-            );
             div()
                 .id(ElementId::from((
                     ElementId::from("snapshot-body"),
                     message.id.clone(),
                 )))
-                .child(card)
+                .child(folds.columns.card.place(snapshot))
+                .when(!picture.fallback_links.is_empty(), |card| {
+                    card.child(div().mt(px(7.)).child(crate::render::blocks_column_spaced(
+                        &picture.fallback_links,
+                        &mail_body::palette(theme),
+                        false,
+                        &body.gallery,
+                        folds.columns.blocks(folds.fill).with_links(live),
+                        3.0,
+                        markers,
+                    )))
+                })
                 .when(colorless && body.web.mapped_history(), |card| {
                     card.children(html_sections(
                         theme,
@@ -12146,6 +12173,33 @@ fn web_message_body(
         }
     };
     let incoming = layer(&web.body, folds.live);
+    let incoming = if let Some(batch) = &web.continuation_batch {
+        let palette = mail_body::palette(theme);
+        let gap = fell_render::reader_paragraph_gap(theme.ui_px);
+        let blocks = &body.folded.document.blocks[batch.blocks.clone()];
+        let markers = markers.with_top_level_lists(&body.folded.document.blocks);
+        div()
+            .child(incoming)
+            .child(
+                batch.warm(
+                    div()
+                        .w(px(folds.columns.pane_right))
+                        .child(crate::render::blocks_column_spaced(
+                            blocks,
+                            &palette,
+                            web.image_consent,
+                            &body.gallery,
+                            folds.columns.blocks(folds.fill).with_links(false),
+                            gap,
+                            &markers,
+                        ))
+                        .into_any_element(),
+                ),
+            )
+            .into_any_element()
+    } else {
+        incoming
+    };
     if let Some(outgoing) = &web.outgoing {
         disclosure::body_transition(
             folds.columns.pane_right,
@@ -12511,6 +12565,7 @@ pub(crate) fn gmail_reply_geometry(
                                 columns.card.width,
                                 theme.surface,
                                 theme.dimmed,
+                                None,
                                 None,
                             )))
                         })

@@ -432,6 +432,7 @@ fn message_body(
                 palette.background,
                 palette.foreground,
                 Some(("fixture", palette.accent)),
+                None,
             ))
         } else if reader.web_failed {
             body.child(
@@ -485,6 +486,7 @@ pub(crate) fn web_snapshot(
     fill: u32,
     text: u32,
     links: Option<(&str, u32)>,
+    continuation: Option<gpui::AnyElement>,
 ) -> gpui::Div {
     let height = snapshot.height * width / snapshot.width;
     let image = div()
@@ -525,18 +527,22 @@ pub(crate) fn web_snapshot(
         image
     };
     div().child(image).when(snapshot.clipped, |body| {
-        body.child(
-            div()
-                .h(px(CLIP_NOTICE_HEIGHT))
-                .flex()
-                .items_center()
-                .px_2()
-                .bg(paint(fill))
-                .text_sm()
-                .text_color(paint(crate::theme::note_text(text, fill)))
-                .child("Message continues in simple view · w"),
-        )
+        body.child(continuation.unwrap_or_else(|| {
+            web_continuation_row(fill, text, "Continue in simple view").into_any_element()
+        }))
     })
+}
+
+pub(crate) fn web_continuation_row(fill: u32, text: u32, label: &str) -> gpui::Div {
+    div()
+        .h(px(CLIP_NOTICE_HEIGHT))
+        .flex()
+        .items_center()
+        .px_2()
+        .bg(paint(fill))
+        .text_sm()
+        .text_color(paint(crate::theme::note_text(text, fill)))
+        .child(label.to_owned())
 }
 
 #[cfg(test)]

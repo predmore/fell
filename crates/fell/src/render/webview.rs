@@ -30,6 +30,7 @@ pub(crate) struct Snapshot {
     pub height: f32,
     pub clipped: bool,
     pub document_height: f32,
+    pub resume_heading: Option<Arc<str>>,
     pub last_row_color: Option<u32>,
     pub links: Arc<[WebLink]>,
     pub fallback_links: Arc<[fell_render::Block]>,
@@ -47,8 +48,10 @@ struct Document {
     height: i32,
     scroll_width: u32,
     viewport_width: u32,
-    gutter: u32,
+    gutters: [u32; 2],
+    paper: [Option<u32>; 2],
     links: Vec<WebLink>,
+    resume_heading: Option<String>,
 }
 
 pub(crate) struct WebRequest {
@@ -388,6 +391,12 @@ fn wait_for_images(
                     Number(width[1]) > 0 && Number(height[1]) > 0) {
                     tile.style.setProperty('--fell-tile-ratio', width[1] + ' / ' + height[1]);
                 }
+                const box = tile.getBoundingClientRect();
+                const alt = tile.getAttribute('data-fell-image-alt');
+                // The two label lines start at 2px and each occupy 1.1em.
+                const labelHeight = alt ? 2 + 2.2 * parseFloat(getComputedStyle(tile).fontSize) : 0;
+                tile.toggleAttribute('data-fell-tiny-image',
+                    box.width < 48 || box.height < Math.max(36, labelHeight));
             }
             if (images.length > 0) {
                 const canvas = document.createElement('canvas');
@@ -405,12 +414,30 @@ fn wait_for_images(
             const width = Math.max(root.scrollWidth, body.scrollWidth);
             if (width > __WIDTH_LIMIT__) return -1;
             const height = Math.max(1, root.scrollHeight, body.scrollHeight);
-            const inset = Number(getComputedStyle(body).getPropertyValue('--fell-paper-inset'));
-            const gutter = width > viewportWidth && Number.isFinite(inset)
-                ? Math.max(0, Math.min(14, Math.round(inset), __WIDTH_LIMIT__ - width))
-                : 0;
-            if (width + gutter > readableWidth) return -1;
+            const clipped = height > __HEIGHT_LIMIT__;
+            let leftGutter = 0;
+            let rightGutter = 0;
+            let paper = [null, null];
+            if (width > viewportWidth && !clipped) {
+                const style = getComputedStyle(body);
+                const left = body.getBoundingClientRect().left + (parseFloat(style.paddingLeft) || 0);
+                leftGutter = Math.min(14, Math.max(0, 14 - Math.round(left)), __WIDTH_LIMIT__ - width);
+                rightGutter = Math.min(14, __WIDTH_LIMIT__ - width - leftGutter);
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 1;
+                const context = canvas.getContext('2d');
+                const color = background => {
+                    context.clearRect(0, 0, 1, 1);
+                    context.fillStyle = background;
+                    context.fillRect(0, 0, 1, 1);
+                    const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
+                    return a === 255 ? r * 65536 + g * 256 + b : null;
+                };
+                paper = [color(style.backgroundColor), color(getComputedStyle(root).backgroundColor)];
+            }
+            if (width + leftGutter + rightGutter > readableWidth) return -1;
             const links = [];
+            let resumeHeading = null;
             if (collectLinks) {
                 const visible = element => {
                     if (getComputedStyle(element).visibility !== 'visible') return false;
@@ -428,6 +455,20 @@ fn wait_for_images(
                     // Shadows by themselves do not establish a text target.
                     return !transparent(style.color) && !transparent(style.webkitTextFillColor);
                 };
+                if (clipped) {
+                    const fade = viewportHeight - __CLIP_FADE__;
+                    for (const heading of body.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+                        const box = heading.getBoundingClientRect();
+                        if (box.top < viewportHeight && box.bottom > fade &&
+                            box.width > 0 && box.height > 0 && visible(heading) && hasTextInk(heading)) {
+                            const label = heading.innerText.trim();
+                            if (label && label.length <= 512) {
+                                resumeHeading = label;
+                                break;
+                            }
+                        }
+                    }
+                }
                 const anchors = body.getElementsByTagName('a');
                 for (let index = 0; index < 512; index++) {
                     const anchor = anchors.item(index);
@@ -437,20 +478,31 @@ fn wait_for_images(
                     if (!href || href.length > 4096) continue;
                     const text = anchor.innerText?.trim();
                     const images = anchor.querySelectorAll('img, span[data-fell-image-tile]');
-                    const imageLabel = Array.from(images)
-                        .map(image => (image.alt ?? image.getAttribute('data-fell-image-alt')
-                            ?? image.getAttribute('aria-label') ?? '').trim()).find(Boolean);
+                    let imageLabel = '';
+                    for (const image of images) {
+                        imageLabel = (image.alt ?? image.getAttribute('data-fell-image-alt')
+                            ?? image.getAttribute('aria-label') ?? '').trim();
+                        if (imageLabel) break;
+                    }
                     const label = text || imageLabel
                         || anchor.textContent.trim() || 'Open link';
                     const rects = [];
                     const append = candidate => {
                         for (const rect of candidate.getClientRects()) {
-                            const left = Math.max(0, rect.left);
+                            const left = Math.max(0, rect.left + window.scrollX);
                             const top = Math.max(0, rect.top);
-                            const right = Math.min(viewportWidth, rect.right);
+                            const right = Math.min(clipped ? viewportWidth : width,
+                                rect.right + window.scrollX);
                             const bottom = Math.min(viewportHeight, rect.bottom);
                             if (left >= right || top >= bottom) continue;
-                            const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+                            const center = (left + right) / 2;
+                            // Probe overflow that will be present in the full capture
+                            // without changing the width used by CSS media queries.
+                            const scrolled = center - window.scrollX >= viewportWidth
+                                || center < window.scrollX;
+                            if (scrolled) window.scrollTo({left: center - viewportWidth / 2, behavior: 'instant'});
+                            const hit = document.elementFromPoint(center - window.scrollX, (top + bottom) / 2);
+                            if (scrolled) window.scrollTo({left: 0, behavior: 'instant'});
                             if (!hit || !anchor.contains(hit) || !visible(hit)) continue;
                             rects.push([left, top, right - left, bottom - top]);
                             if (rects.length === 64) break;
@@ -474,7 +526,8 @@ fn wait_for_images(
                     links.push({href, label: label.slice(0, 1024), rects});
                 }
             }
-            return {height, scroll_width: width, viewport_width: viewportWidth, gutter, links};
+            return {height, scroll_width: width, viewport_width: viewportWidth,
+                gutters: [leftGutter, rightGutter], paper, links, resume_heading: resumeHeading};
         })
     "#;
     if token.is_cancelled() {
@@ -482,16 +535,17 @@ fn wait_for_images(
     }
     static READY_SCRIPT: OnceLock<String> = OnceLock::new();
     let ready = READY_SCRIPT.get_or_init(|| {
-        READY.replace(
-            "__WIDTH_LIMIT__",
-            &fell_render::WEB_SNAPSHOT_WIDTH_LIMIT.to_string(),
-        )
+        READY
+            .replace(
+                "__WIDTH_LIMIT__",
+                &fell_render::WEB_SNAPSHOT_WIDTH_LIMIT.to_string(),
+            )
+            .replace("__HEIGHT_LIMIT__", &SNAPSHOT_HEIGHT_LIMIT.to_string())
+            .replace("__CLIP_FADE__", &super::CLIP_FADE_HEIGHT.to_string())
     });
     let view = widget.clone();
-    let (colorless, fit_wide) = active.borrow().as_ref().map_or((false, false), |load| {
-        (load.background.is_none(), load.fit_wide)
-    });
-    let collect_links = colorless && capture_height.is_some();
+    let fit_wide = active.borrow().as_ref().is_some_and(|load| load.fit_wide);
+    let collect_links = capture_height.is_some();
     let height = capture_height.unwrap_or(UNLAID_HEIGHT);
     let width = view.width_request();
     let readable = if fit_wide {
@@ -531,8 +585,8 @@ fn wait_for_images(
             };
             let limit = SNAPSHOT_HEIGHT_LIMIT;
             let clipped = document.height > limit;
-            let needs_viewport = capture_height.is_none() && (colorless || clipped)
-                || clipped && capture_height != Some(limit);
+            let needs_viewport =
+                capture_height.is_none() || clipped && capture_height != Some(limit);
             if needs_viewport && let Some(window) = view.toplevel().and_downcast::<gtk::Window>() {
                 // Hit testing requires a laid-out viewport. For tall mail
                 // its height also caps the surface Cairo has to allocate.
@@ -745,15 +799,17 @@ fn surface_image(
         document.scroll_width
     };
     let pixel_scale = width as f32 / css_width.max(1) as f32;
-    let gutter = if clipped {
-        0
-    } else {
-        (document.gutter as f32 * pixel_scale).round() as u32
-    };
-    let (dst_w, dst_h) = super::native::fit_snapshot(width + gutter, height);
-    let source_width = (width + gutter) as usize;
-    let [_, r, g, b] = background.unwrap_or(0).to_be_bytes();
-    let paper = [b, g, r, if background.is_some() { 255 } else { 0 }];
+    let [left, right] = document
+        .gutters
+        .map(|gutter| (gutter as f32 * pixel_scale).round() as u32);
+    let (dst_w, dst_h) = super::native::fit_snapshot(width + left + right, height);
+    let source_width = (width + left + right) as usize;
+    let left = left as usize;
+    let paper = document.paper.map(|color| {
+        let color = color.or(background);
+        let [_, r, g, b] = color.unwrap_or(0).to_be_bytes();
+        [b, g, r, if color.is_some() { 255 } else { 0 }]
+    });
     let opaque_pixels = image.format() == gtk::cairo::Format::Rgb24;
     let stride = image.stride() as usize;
     let data = image.data().ok()?;
@@ -765,12 +821,18 @@ fn surface_image(
     for y in 0..dst_h_us {
         let src_y = y * src_h / dst_h_us;
         let row = data.get(src_y * stride..src_y * stride + src_w * 4)?;
-        if src_w == dst_w_us {
+        if source_width == src_w && src_w == dst_w_us {
             bgra.extend_from_slice(row);
         } else {
             for x in 0..dst_w_us {
-                let offset = (x * source_width / dst_w_us) * 4;
-                bgra.extend_from_slice(row.get(offset..offset + 4).unwrap_or(&paper));
+                let x = x * source_width / dst_w_us;
+                let pixel = if x < left {
+                    &paper[0]
+                } else {
+                    let offset = (x - left) * 4;
+                    row.get(offset..offset + 4).unwrap_or(&paper[1])
+                };
+                bgra.extend_from_slice(pixel);
             }
         }
     }
@@ -811,7 +873,8 @@ fn surface_image(
     };
     let pixels = image::RgbaImage::from_raw(dst_w, dst_h, bgra)?;
     let scale = pixel_scale * dst_w as f32 / source_width as f32;
-    let (links, fallback_links) = snapshot_links(&document.links, scale, dst_w, dst_h);
+    let inset = left as f32 * dst_w as f32 / source_width as f32;
+    let (links, fallback_links) = snapshot_links(&document.links, scale, inset, dst_w, dst_h);
     Some(Snapshot {
         image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
             pixels
@@ -820,6 +883,7 @@ fn surface_image(
         height: dst_h as f32,
         clipped,
         document_height: document.height as f32,
+        resume_heading: document.resume_heading.as_deref().map(Arc::from),
         last_row_color,
         links: links.into(),
         fallback_links: fallback_links.into(),
@@ -829,6 +893,7 @@ fn surface_image(
 fn snapshot_links(
     measured: &[WebLink],
     scale: f32,
+    inset: f32,
     width: u32,
     height: u32,
 ) -> (Vec<WebLink>, Vec<fell_render::Block>) {
@@ -844,7 +909,7 @@ fn snapshot_links(
             .rects
             .iter()
             .filter_map(|&[x, y, w, h]| {
-                let (x, y) = (x * scale, y * scale);
+                let (x, y) = (inset + x * scale, y * scale);
                 let w = (w * scale).min(width as f32 - x);
                 let h = (h * scale).min(height as f32 - y);
                 (w > 0. && h > 0.).then_some([x, y, w, h])
@@ -1447,7 +1512,9 @@ mod tests {
             }))
             .unwrap()
             .expect("WebKit painted mail in dark mode");
-            assert!(mail.estimated_height(440.) >= picture.height * 440. / picture.width);
+            let estimate = mail.estimated_height(440.);
+            let height = picture.height * 440. / picture.width;
+            assert!(estimate >= height, "{estimate}px < {height}px for {html}");
             picture
         };
         let paper = dark_mail(concat!(
@@ -1497,6 +1564,7 @@ mod tests {
 
         check_colorless_rules();
         check_colorless_links();
+        check_author_colored_links();
         check_link_probe_budget();
 
         let hero = fell_render::WebMail::prepare(
@@ -1666,12 +1734,14 @@ mod tests {
 
         let tall = fell_render::WebMail::prepare(concat!(
             "<div style='height:20000px'>First line</div>",
+            "<h2 style='position:absolute;top:8160px;left:210px;margin:0'>Continue here</h2>",
             "<a href='https://example.test/fixed' style='position:fixed;bottom:28px'>Fixed link</a>",
             "<a href='https://example.test/vh' style='position:absolute;top:50vh'>Viewport link</a>",
             "<a href='https://example.test/below'>Below the capture</a>",
         ));
         let picture = colorless_snapshot(tall.page("light", |_| None), 440);
         assert!(picture.clipped);
+        assert_eq!(picture.resume_heading.as_deref(), Some("Continue here"));
         assert_eq!(picture.links.len(), 2);
         let fixed = picture.links[0].rects[0];
         assert!(
@@ -1700,6 +1770,46 @@ mod tests {
         );
         let [x, _, w, _] = gutter.links[0].rects[0];
         assert_eq!(x + w, 416., "the scrollbar takes 24px of client width");
+    }
+
+    fn check_author_colored_links() {
+        let mail = fell_render::WebMail::prepare(concat!(
+            "<body style='margin:0;background:#f0ece2'>",
+            "<table width='720' cellspacing='0' cellpadding='0' style='background:#7a163f;color:white'>",
+            "<tr><td width='550'><a href='https://example.test/left' style='color:white'>Read more</a></td>",
+            "<td><a href='https://example.test/right' style='color:white'>Read more</a></td></tr></table>",
+            "<a href='https://example.test/right' hidden>Already on the page</a>",
+            "<a href='https://example.test/hidden' style='opacity:0'>Preferences</a>",
+            "</body>",
+        ));
+        assert!(mail.has_author_colors());
+        let picture = futures::executor::block_on(render(WebRequest {
+            html: mail.page("light", |_| None),
+            width: 500,
+            background: Some(0xffffff),
+            fit_wide: false,
+        }))
+        .unwrap()
+        .expect("author-coloured mail produced a snapshot");
+        assert_eq!(picture.width, 748.);
+        let bytes = picture.image.as_bytes(0).unwrap();
+        assert_eq!(&bytes[..4], &[0xe2, 0xec, 0xf0, 0xff]);
+        assert_eq!(&bytes[747 * 4..748 * 4], &[255; 4]);
+        let anchors: Vec<_> = picture
+            .links
+            .iter()
+            .map(|link| link.href.as_str())
+            .collect();
+        assert_eq!(
+            anchors,
+            ["https://example.test/left", "https://example.test/right"]
+        );
+        assert_eq!(picture.links[0].rects[0][0], 14.);
+        assert_eq!(picture.links[1].rects[0][0], 564.);
+        assert_eq!(
+            fell_render::StyledDocument::blocks_text(&picture.fallback_links),
+            "Preferences"
+        );
     }
 
     fn check_link_probe_budget() {

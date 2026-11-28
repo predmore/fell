@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use gpui::{AnyElement, App, Bounds, IntoElement, LayoutId, Pixels, ScrollHandle, Window, px};
@@ -208,15 +209,22 @@ fn continuation_landing(
     body: Bounds<Pixels>,
     native: Bounds<Pixels>,
     fraction: f32,
-    headings: impl Iterator<Item = Pixels>,
+    headings: impl Iterator<Item = (Pixels, bool)>,
 ) -> Pixels {
     let mapped = native.size.height * fraction;
     let fallback = (mapped - px(24.)).max(px(0.));
-    let into_body = headings
-        .map(|top| top - native.top())
-        .filter(|heading| *heading >= fallback && *heading <= mapped + view.size.height)
-        .min_by(|a, b| f32::from(*a).total_cmp(&f32::from(*b)))
-        .unwrap_or(fallback);
+    let mut exact: Option<Pixels> = None;
+    let mut nearby: Option<Pixels> = None;
+    for (top, matched) in headings {
+        let y = top - native.top();
+        if matched && exact.is_none_or(|prior| (y - mapped).abs() < (prior - mapped).abs()) {
+            exact = Some(y);
+        }
+        if y >= fallback && y <= mapped + view.size.height {
+            nearby = Some(nearby.map_or(y, |prior| prior.min(y)));
+        }
+    }
+    let into_body = exact.or(nearby).unwrap_or(fallback);
     // The scroll area's bounds start after the subject and any pinned header.
     offset_to_hold(view, body, px(8.) - into_body)
 }
@@ -292,24 +300,39 @@ pub(super) type LayoutSlot = Rc<Cell<Option<LayoutId>>>;
 #[derive(Clone)]
 pub(super) struct Continuation {
     fraction: f32,
+    hint: Option<Arc<str>>,
     pub body: LayoutSlot,
     pub native_body: LayoutSlot,
-    headings: Rc<RefCell<Vec<LayoutSlot>>>,
+    headings: Rc<RefCell<Vec<HeadingProbe>>>,
+}
+
+struct HeadingProbe {
+    slot: LayoutSlot,
+    matched: bool,
 }
 
 impl Continuation {
-    pub fn new(fraction: f32) -> Self {
+    pub fn new(fraction: f32, hint: Option<Arc<str>>) -> Self {
         Self {
             fraction,
+            hint,
             body: LayoutSlot::default(),
             native_body: LayoutSlot::default(),
             headings: Rc::default(),
         }
     }
 
-    pub fn heading(&self, inner: AnyElement) -> LayoutProbe {
+    pub fn heading(&self, block: &fell_render::Block, inner: AnyElement) -> LayoutProbe {
         let slot = LayoutSlot::default();
-        self.headings.borrow_mut().push(slot.clone());
+        let matched = self.hint.as_ref().is_some_and(|hint| {
+            fell_render::StyledDocument::blocks_text(std::slice::from_ref(block))
+                .split_whitespace()
+                .eq(hint.split_whitespace())
+        });
+        self.headings.borrow_mut().push(HeadingProbe {
+            slot: slot.clone(),
+            matched,
+        });
         LayoutProbe { inner, slot }
     }
 }
@@ -495,9 +518,12 @@ impl gpui::Element for LandingHold {
                         item,
                         native,
                         continuation.fraction,
-                        headings
-                            .iter()
-                            .filter_map(|slot| Some(window.layout_bounds(slot.get()?).top())),
+                        headings.iter().filter_map(|heading| {
+                            Some((
+                                window.layout_bounds(heading.slot.get()?).top(),
+                                heading.matched,
+                            ))
+                        }),
                     )
                 }
                 (_, Some(y)) => {
@@ -624,10 +650,21 @@ mod tests {
         for native in [body, vertical_bounds(0., 12_000.)] {
             let headings = [5_850., 6_450., 6_080.]
                 .into_iter()
-                .map(|y| native.top() + px(y));
+                .map(|y| (native.top() + px(y), false));
             let offset = continuation_landing(view, body, native, 0.5, headings);
             assert_eq!(body.top() + px(6_080.) + offset, view.top() + px(8.));
         }
+    }
+
+    #[test]
+    fn continuation_reuses_the_heading_from_the_web_clip() {
+        let view = vertical_bounds(100., 600.);
+        let body = vertical_bounds(250., 12_000.);
+        let headings = [(5_750., true), (6_050., false), (8_000., true)]
+            .into_iter()
+            .map(|(y, exact)| (body.top() + px(y), exact));
+        let landing = continuation_landing(view, body, body, 0.5, headings);
+        assert_eq!(body.top() + px(5_750.) + landing, view.top() + px(8.));
     }
 
     #[test]
@@ -640,7 +677,7 @@ mod tests {
                 body,
                 body,
                 0.5,
-                headings.into_iter().map(|y| body.top() + y),
+                headings.into_iter().map(|y| (body.top() + y, false)),
             );
             assert_eq!(body.top() + px(5_976.) + offset, view.top() + px(8.));
         }
@@ -651,8 +688,13 @@ mod tests {
         let body = vertical_bounds(250., 12_000.);
         for subject in [vertical_bounds(30., 68.), vertical_bounds(30., 104.)] {
             let view = vertical_bounds(f32::from(subject.bottom()), 600.);
-            let offset =
-                continuation_landing(view, body, body, 0.5, [body.top() + px(5_980.)].into_iter());
+            let offset = continuation_landing(
+                view,
+                body,
+                body,
+                0.5,
+                [(body.top() + px(5_980.), false)].into_iter(),
+            );
             assert_eq!(body.top() + px(5_980.) + offset, subject.bottom() + px(8.));
         }
     }
