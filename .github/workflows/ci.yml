@@ -182,6 +182,7 @@ jobs:
         env:
           FELL_UI_CI_FACTOR: '4'
           LP_NUM_THREADS: '2'
+          MESA_VK_WSI_PRESENT_MODE: fifo
         run: |
           app="$RUNNER_TEMP/fell-inbox-app/fell"
           chmod +x "$app"
