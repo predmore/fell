@@ -655,6 +655,7 @@ impl Body {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Frame {
     pub body: Body,
     pub(super) pan_left: f32,
@@ -721,6 +722,7 @@ impl Frame {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct PromptFrame {
     incoming: Option<Prompt>,
     incoming_alpha: f32,

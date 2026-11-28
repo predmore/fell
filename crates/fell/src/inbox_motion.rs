@@ -2391,9 +2391,12 @@ mod tests {
             .unwrap()
             .after_overlay(exit);
             let before_exit = exit - Duration::from_millis(1);
+            motion.show_thread(&mut session, Vec::new(), motion::QUICK);
+            motion.hold_thread_arrival();
             motion.observe(&session, (true, false), before_exit);
             assert!(motion.tick(before_exit));
             assert!(motion.closing_overlay(before_exit).unwrap().1 > 0.0);
+            assert_eq!(motion.arrival(before_exit), motion::ARRIVE_FROM);
             shift.begin_frame(before_exit);
             assert_eq!(shift.offset_of("next", 0.0, before_exit), row_height);
             assert_eq!(shift.ghosts()[0].ink_opacity(before_exit), 1.0);
@@ -2406,9 +2409,12 @@ mod tests {
 
             let first = exit + Duration::from_millis(10);
             shift.begin_frame(first);
+            motion.release_thread_arrival(first);
             motion.tick(first);
             assert!(motion.closing_overlay(first).is_none());
             assert_eq!(shift.offset_of("next", 0.0, first), row_height);
+            assert_eq!(motion.arrival(first), motion::ARRIVE_FROM);
+            assert!(motion.arrival(later(first, 16)) > motion::ARRIVE_FROM);
             assert!(shift.offset_of("next", 0.0, later(first, 16)) < row_height);
         }
     }

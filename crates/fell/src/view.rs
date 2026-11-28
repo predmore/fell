@@ -924,9 +924,11 @@ struct Inbox {
     leaving_rows: Option<Arc<[LeavingRow]>>,
     folder_leaving_rows: Option<Arc<[LeavingRow]>>,
     /// Paint-only reader when the last rows leave a label list.
-    leaving_reader: Option<Arc<LeavingReader>>,
+    leaving_reader: Option<Rc<LeavingReader>>,
     waiting_all_reader: Option<WaitingReader>,
-    picker_reader: Option<Arc<LeavingReader>>,
+    picker_reader: Option<Rc<LeavingReader>>,
+    /// Keep the rendered body the reader saw before Move closed.
+    picker_web: HashMap<String, web_mail::Frame>,
     /// One folder read at a time is on the store thread.
     read_in_flight: bool,
     /// The read in flight was only a sync refresh, on the background lane.
@@ -1194,6 +1196,7 @@ impl Inbox {
             leaving_reader: None,
             waiting_all_reader: None,
             picker_reader: None,
+            picker_web: HashMap::new(),
             read_in_flight: false,
             refresh_in_flight: false,
             read_gen: 0,
@@ -2218,7 +2221,7 @@ impl Inbox {
                 self.leaving_rows = Some(std::mem::take(&mut self.painted_list_rows).into());
             }
             if self.motion.motion.enabled() {
-                self.leaving_reader = self.take_painted_reader();
+                self.leaving_reader = self.take_painted_reader().map(Rc::new);
             }
             self.session.pane = Pane::List;
             self.session.full_width = false;
@@ -5066,18 +5069,20 @@ impl Inbox {
             && self.session.search.is_none()
             && let Some(end) = self.motion.move_picker_exit_end()
             && self.motion.clock.now() < end
+            && let Some(mut reader) = self.take_painted_reader()
         {
-            self.picker_reader = self.take_painted_reader();
+            reader.web = std::mem::take(&mut self.picker_web);
+            self.picker_reader = Some(Rc::new(reader));
         }
     }
 
-    fn take_painted_reader(&mut self) -> Option<Arc<LeavingReader>> {
-        if !self.conv_layout_current || self.open_thread.is_none() {
+    fn take_painted_reader(&mut self) -> Option<LeavingReader> {
+        if !self.conv_layout_current || self.open_thread.is_none() || self.session.messages.is_empty() {
             return None;
         }
         let layout = self.painted_reader?;
         let disclosures = self.motion.disclosures(&self.session, self.frame_now);
-        Some(Arc::new(LeavingReader {
+        Some(LeavingReader {
             subject: self.shown_subject(),
             messages: std::mem::take(&mut self.session.messages),
             offset: f32::from(clamped_offset(&self.conv_scroll)),
@@ -5088,7 +5093,8 @@ impl Inbox {
             alphas: self.motion.body_alphas(self.frame_now),
             disclosures,
             feedback: self.reader_bodies.painted.clone(),
-        }))
+            web: HashMap::new(),
+        })
     }
 
     /// The conversation now shows thread `id`'s messages.
@@ -5127,28 +5133,6 @@ impl Inbox {
             .iter()
             .find(|row| &row.id == open)
             .map_or_else(|| self.open_subject.clone(), |row| row.subject.clone())
-    }
-
-    fn take_painted_reader(&mut self) -> Option<Arc<LeavingReader>> {
-        let layout = self.painted_reader?;
-        if self.open_thread.is_none()
-            || !self.conv_layout_current
-            || self.session.messages.is_empty()
-        {
-            return None;
-        }
-        Some(Arc::new(LeavingReader {
-            subject: self.shown_subject(),
-            messages: std::mem::take(&mut self.session.messages),
-            offset: f32::from(clamped_offset(&self.conv_scroll)),
-            layout,
-            quotes: self.session.quotes_open.clone(),
-            recipients: self.session.recipients_open.clone(),
-            arrival: self.motion.arrival(self.frame_now),
-            alphas: self.motion.body_alphas(self.frame_now),
-            disclosures: self.motion.disclosures(&self.session, self.frame_now),
-            feedback: self.reader_bodies.painted.clone(),
-        }))
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -6291,13 +6275,13 @@ impl Render for Inbox {
         self.frame_now = now;
         let width = f32::from(window.viewport_size().width);
         let panes = present::visible_panes(width, self.session.pane, self.session.full_width);
-        let picker_holds_reader = self.picker_reader.is_some()
-            && self.motion.motion.enabled()
+        let picker_exiting = self.motion.motion.enabled()
             && self.session.search.is_none()
             && self
                 .motion
                 .move_picker_exit_end()
                 .is_some_and(|end| now < end);
+        let picker_holds_reader = self.picker_reader.is_some() && picker_exiting;
         if picker_holds_reader {
             self.motion.hold_thread_arrival();
         } else {
@@ -6624,6 +6608,15 @@ impl Render for Inbox {
             }
             HashMap::new()
         };
+        if !picker_holds_reader
+            && (picker_exiting
+                || (visible_overlay == Overlay::Folders
+                    && self.session.folder_intent == FolderIntent::Move))
+        {
+            self.picker_web.clone_from(&web);
+        } else if !picker_exiting {
+            self.picker_web.clear();
+        }
         // A passive web refresh at the end follows the height drawn in this
         // frame. An explicit renderer or image action keeps the reader's
         // header in place while the height eases, within the scroll range.
@@ -7208,7 +7201,7 @@ struct Shown<'a> {
     account_opacity: f32,
     account_blend: Option<f32>,
     account_header: AccountHeaderFrame<'a>,
-    departing_reader: Option<(Arc<LeavingReader>, f32)>,
+    departing_reader: Option<(Rc<LeavingReader>, f32)>,
 }
 
 #[derive(Default)]
@@ -7228,10 +7221,11 @@ struct LeavingReader {
     alphas: HashMap<String, f32>,
     disclosures: Disclosures,
     feedback: Arc<ReaderFeedback>,
+    web: HashMap<String, web_mail::Frame>,
 }
 
 struct WaitingReader {
-    snapshot: Arc<LeavingReader>,
+    snapshot: Rc<LeavingReader>,
     dim: Option<Transition>,
 }
 
@@ -7301,7 +7295,7 @@ struct ConvFrame {
     preview_current: bool,
     quiet_preview: bool,
     match_line: search::MatchLineFrame,
-    leaving: Option<(Arc<LeavingReader>, f32)>,
+    leaving: Option<(Rc<LeavingReader>, f32)>,
 }
 
 fn warm_card(index: usize, message: &ConvMessage) -> ConvFrame {
@@ -7489,6 +7483,7 @@ fn shell(
     let departing = departing_reader.map(|(reader, opacity)| {
         let layout = reader.layout;
         let frame = ConvFrame {
+            web: reader.web.clone(),
             leaving: Some((reader, opacity)),
             ..ConvFrame::default()
         };
@@ -16705,6 +16700,7 @@ mod tests {
                 .after_overlay(painted);
                 outgoing.begin_frame(painted);
                 assert!(!outgoing.holding(painted));
+                inbox.motion.clock.idle();
                 inbox.frame_now = painted;
                 inbox.motion.list = Some(outgoing);
                 inbox.session.set_threads(old.to_vec());
@@ -16725,7 +16721,7 @@ mod tests {
                     false,
                 );
                 let mut undo = inbox.motion.list.take().unwrap();
-                let first = inbox.motion.clock.now();
+                let first = painted;
                 undo.begin_frame(first);
                 assert!(undo.ghosts().is_empty());
                 assert_eq!(undo.selection_band(first), Some(("first", 0.0)));
@@ -16734,8 +16730,8 @@ mod tests {
                 }
                 let (id, alpha) = undo.restored_marks(first).next().unwrap();
                 assert_eq!(id, "second");
-                assert!(
-                    alpha > 0.95,
+                assert_eq!(
+                    alpha, 1.0,
                     "the previous band starts fading at full opacity"
                 );
             })
