@@ -1,0 +1,647 @@
+#!/usr/bin/env bash
+# fell-dev: optional helpers for building Fell and running it in a private
+# headless Wayland session. Plain cargo and your own desktop keep working
+# as before; nothing here is required. See scripts/fell-dev/README.md.
+#
+# On Linux it does the work: a headless sway session (with VNC when
+# configured), per-launch Omarchy themes, screenshots, recordings and input.
+# On macOS it forwards to the same script inside an OrbStack Linux machine
+# and manages disposable copy-on-write clones of that machine.
+set -euo pipefail
+
+die() { echo "fell-dev: $*" >&2; exit 1; }
+
+checkout_root() {
+  git rev-parse --show-toplevel 2>/dev/null || die "run inside a Fell checkout"
+}
+
+# True when a recorded checkout was removed, as opposed to sitting on a disk
+# that is not mounted right now. Removing a worktree leaves the folder that
+# held it; ejecting a disk takes that folder with it. A checkout at the root
+# of a volume can't be told apart from an ejected one, so it is never gone.
+checkout_gone() {
+  local c=$1 parent
+  [[ -n $c && ! -d $c ]] || return 1
+  parent=$(dirname "$c")
+  [[ -d $parent ]] || return 1
+  case $parent in /Volumes|/media|/mnt) return 1 ;; esac
+  # Disks mount under /media/<user>, /run/media/<user> or /mnt/<label>.
+  case $(dirname "$parent") in /media|/run/media|/mnt) return 1 ;; esac
+  return 0
+}
+
+# A stable short name for the current checkout: <basename>-<path hash>.
+checkout_id() {
+  local root; root=$(checkout_root)
+  printf '%s-%s' "$(basename "$root")" "$(printf %s "$root" | sha1sum | cut -c1-8)"
+}
+
+usage() {
+  cat <<'EOF'
+usage: fell-dev <command> [args]
+
+Session (a private headless Wayland display; your desktop is not touched)
+  up | down | status    start, stop or describe the session
+  vnc                   print the VNC address and password, if VNC is set up
+  env                   print exports for the session (eval "$(fell-dev env)")
+  size WxH              resize the virtual display, e.g. 1100x760 or 700x900
+
+Build and run (inside a Fell checkout)
+  cargo ARGS...         cargo for this checkout (see FELL_DEV_TARGETS)
+  run [ARGS...]         build and launch fell on the session, normal profile
+  demo [ARGS...]        launch `fell --demo` in a fresh throwaway profile
+  sandbox NAME [ARGS]   launch fell with an isolated, persistent profile NAME
+  stop                  stop fell windows started from this checkout
+  release               stop them and delete this checkout's shared target dir
+  targets | prune       list shared target dirs | delete those whose checkout is gone
+
+Evidence
+  theme NAME|builtin|off|list
+                        stock Omarchy theme for windows fell-dev launches
+                        (live; never changes your desktop theme)
+  shot [FILE]           screenshot the session
+  record [-t SECONDS] [FILE]
+                        record the session (Ctrl-C or SECONDS to stop)
+  keys ARGS...          type into the focused window (wtype syntax)
+EOF
+}
+
+# ---------------------------------------------------------------- macOS ---
+
+mac_usage() {
+  cat <<'EOF'
+
+macOS (OrbStack machine, see scripts/fell-dev/README.md)
+  view                  open the session in Screen Sharing
+  clone [NAME]          copy-on-write clone of the machine, bound to this checkout
+  destroy [NAME]        delete a clone (default: the one bound here)
+  machines              list clones, their checkouts and VNC ports
+  gc                    delete clones whose checkout is gone, then prune targets
+  release               also deletes this checkout's clone
+EOF
+}
+
+mac_main() {
+  local BASE=${FELL_DEV_BASE_MACHINE:-fell}
+  local STATE=${XDG_STATE_HOME:-$HOME/.local/state}/fell-dev/clones
+  local SELF
+  SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+  # OrbStack shares /Users and /Volumes with its machines at the same paths.
+  [[ $SELF == /Users/* || $SELF == /Volumes/* ]] \
+    || die "the script must live under /Users or /Volumes so the Linux machine can run it"
+  command -v orb >/dev/null || die "OrbStack (orb) is not installed"
+
+  git_dir() { git rev-parse --absolute-git-dir 2>/dev/null || true; }
+  bound() {
+    local gd; gd=$(git_dir)
+    if [[ -n $gd && -f $gd/fell-dev-machine ]]; then cat "$gd/fell-dev-machine"; fi
+  }
+  exists() { orb list -q 2>/dev/null | grep -qx "$1"; }
+  machine() {
+    if [[ -n ${FELL_DEV_MACHINE:-} ]]; then echo "$FELL_DEV_MACHINE"; return; fi
+    local m machines; m=$(bound)
+    [[ -n $m ]] || { echo "$BASE"; return; }
+    # Fall back to the base machine only once a listing shows the clone is
+    # gone, never because the listing itself failed.
+    machines=$(orb list -q) || die "could not list OrbStack machines to find $m"
+    if grep -qx -- "$m" <<<"$machines"; then echo "$m"; else echo "$BASE"; fi
+  }
+  forward() {
+    local m=$1; shift
+    exists "$m" || die "no OrbStack machine '$m' (run scripts/fell-dev/setup-macos.sh)"
+    # shellcheck disable=SC2016  # expanded by the Linux shell, not here
+    orb -m "$m" bash -lc '"$0" "$@"' "$SELF" "$@"
+  }
+  vnc_port() {
+    orb -m "$1" bash -lc 'sed -n "s/^port=//p" ~/.config/fell-dev/wayvnc.conf 2>/dev/null'
+  }
+  # A clone name is $BASE-<letters, digits, ->: one path segment under
+  # $STATE, never anything that resolves outside it.
+  clone_name() {
+    local re='^[A-Za-z0-9-]+$' rest=${1#"$BASE-"}
+    [[ $1 == "$BASE-"* && $rest =~ $re ]]
+  }
+  destroy() {
+    local m=$1 checkout gd machines
+    clone_name "$m" || die "refusing to delete $m: only $BASE-<letters, digits, -> clones are managed here"
+    # Keep the records unless the machine is known to be deleted or absent.
+    machines=$(orb list -q) || die "could not list OrbStack machines; $m not deleted"
+    if grep -qx -- "$m" <<<"$machines"; then orb delete -f "$m" >/dev/null; fi
+    checkout=$(sed -n 's/^checkout=//p' "$STATE/$m/info" 2>/dev/null || true)
+    rm -rf "${STATE:?}/$m"
+    if [[ -n $checkout && -d $checkout ]]; then
+      gd=$(git -C "$checkout" rev-parse --absolute-git-dir 2>/dev/null || true)
+      if [[ -n $gd && $(cat "$gd/fell-dev-machine" 2>/dev/null) == "$m" ]]; then
+        rm -f "$gd/fell-dev-machine"
+      fi
+    fi
+    echo "deleted $m"
+  }
+
+  local cmd=${1:-help}
+  case $cmd in
+    clone)
+      local gd root name m port base_port
+      gd=$(git_dir); [[ -n $gd ]] || die "run inside the checkout to bind"
+      root=$(checkout_root)
+      [[ -z $(bound) ]] || die "this checkout already uses $(bound) (fell-dev destroy first)"
+      name=${2:-$(basename "$root" | tr -c 'A-Za-z0-9\n-' '-' | cut -c1-40)}
+      m="$BASE-$name"
+      clone_name "$m" || die "clone names use letters, digits and -"
+      exists "$BASE" || die "no base machine '$BASE' (run scripts/fell-dev/setup-macos.sh)"
+      exists "$m" && die "machine $m exists"
+      base_port=$(vnc_port "$BASE"); base_port=${base_port:-5911}
+      port=$((base_port + 1))
+      while grep -qsx "port=$port" "$STATE"/*/info; do port=$((port + 1)); done
+      echo "cloning $BASE -> $m (copy-on-write)..."
+      orb clone "$BASE" "$m"
+      orb start "$m" >/dev/null
+      # The clone's user manager (linger) comes up a moment after it starts.
+      orb -m "$m" bash -lc "
+        sed -i 's/^port=.*/port=$port/' ~/.config/fell-dev/wayvnc.conf 2>/dev/null || true
+        for _ in \$(seq 100); do systemctl --user is-system-running >/dev/null 2>&1 && break; sleep 0.1; done
+        systemctl --user stop fell-dev-session 2>/dev/null || true" \
+        || { orb delete -f "$m"; die "could not prepare $m"; }
+      mkdir -p "$STATE/$m"
+      printf 'machine=%s\ncheckout=%s\nport=%s\n' "$m" "$root" "$port" > "$STATE/$m/info"
+      echo "$m" > "$gd/fell-dev-machine"
+      echo "$m is bound to $root; VNC on localhost:$port once the session is up" ;;
+    destroy)
+      local m=${2:-$(bound)}
+      [[ -n $m ]] || die "no clone bound to this checkout; name one (fell-dev machines)"
+      destroy "$m" ;;
+    machines)
+      local f m c p s
+      printf '%-28s %-8s %-6s %s\n' MACHINE STATE PORT CHECKOUT
+      state() {
+        if orb list -r -q | grep -qx "$1"; then echo running
+        elif exists "$1"; then echo stopped
+        else echo missing; fi
+      }
+      printf '%-28s %-8s %-6s %s\n' "$BASE" "$(state "$BASE")" \
+        "$(vnc_port "$BASE" 2>/dev/null || true)" "(default)"
+      for f in "$STATE"/*/info; do
+        [[ -f $f ]] || continue
+        m=$(sed -n 's/^machine=//p' "$f"); c=$(sed -n 's/^checkout=//p' "$f"); p=$(sed -n 's/^port=//p' "$f")
+        s=$(state "$m")
+        if checkout_gone "$c"; then c="$c (gone)"
+        elif [[ ! -d $c ]]; then c="$c (not mounted)"; fi
+        printf '%-28s %-8s %-6s %s\n' "$m" "$s" "$p" "$c"
+      done ;;
+    gc)
+      local f m c machines
+      # A failed listing must not read as "every clone is missing".
+      machines=$(orb list -q) || die "could not list OrbStack machines; nothing deleted"
+      for f in "$STATE"/*/info; do
+        [[ -f $f ]] || continue
+        m=$(sed -n 's/^machine=//p' "$f"); c=$(sed -n 's/^checkout=//p' "$f")
+        clone_name "$m" || { echo "skipping $f: not a clone name: $m" >&2; continue; }
+        if checkout_gone "$c" || ! grep -qx -- "$m" <<<"$machines"; then destroy "$m"; fi
+      done
+      forward "$BASE" prune ;;
+    view)
+      local m port
+      m=$(machine)
+      forward "$m" up >/dev/null
+      port=$(vnc_port "$m")
+      [[ -n $port ]] || die "VNC is not configured in $m"
+      forward "$m" vnc
+      open "vnc://localhost:$port" ;;
+    release)
+      local m; m=$(bound)
+      if [[ -n $m ]]; then destroy "$m"; fi
+      forward "$BASE" release ;;
+    help|-h|--help) usage; mac_usage ;;
+    *) forward "$(machine)" "$@" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- Linux ---
+
+linux_main() {
+  # Optional per-machine settings, e.g. FELL_DEV_TARGETS and FELL_DEV_SHOTS.
+  local conf=${XDG_CONFIG_HOME:-$HOME/.config}/fell-dev
+  if [[ -f $conf/env ]]; then
+    set -a
+    # shellcheck source=/dev/null
+    source "$conf/env"
+    set +a
+  fi
+
+  local STATE=${XDG_STATE_HOME:-$HOME/.local/state}/fell-dev
+  local SHOTS=${FELL_DEV_SHOTS:-$STATE/shots}
+  local THEMES=${OMARCHY_THEMES:-$HOME/.local/share/omarchy/themes}
+  local THEME_LINK=$STATE/omarchy/theme
+  local PROFILES=${XDG_DATA_HOME:-$HOME/.local/share}/fell-dev/profiles
+  local UNIT=fell-dev-session
+  local ENV_FILE=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/fell-dev.env
+  local VNC_CONF=$conf/wayvnc.conf
+  local MARKER=.fell-dev-checkout
+
+  need() {
+    local t
+    for t in "$@"; do
+      command -v "$t" >/dev/null || die "needs '$t' (see scripts/fell-dev/README.md for packages)"
+    done
+  }
+
+  # Target dirs: by default cargo's own (CARGO_TARGET_DIR or ./target). With
+  # FELL_DEV_TARGETS set, each checkout gets a dir under it, seeded from the
+  # newest one by reflink copy (btrfs/xfs) so new worktrees build quickly.
+  target_path() {
+    if [[ -n ${FELL_DEV_TARGETS:-} ]]; then
+      echo "$FELL_DEV_TARGETS/$(checkout_id)"
+    else
+      echo "${CARGO_TARGET_DIR:-$(checkout_root)/target}"
+    fi
+  }
+  # A seed copy in progress: <target>.tmp.<pid>, made by ensure_target. Only
+  # the name decides, so a checkout called foo.tmp.bar is not mistaken for one.
+  seed_copy() { [[ ${1##*/} =~ \.tmp\.[0-9]+$ ]]; }
+  # Target dirs that can seed a new one, most recently used first.
+  seed_candidates() {
+    local d
+    while IFS= read -r d; do
+      d=${d%/}
+      # A copy still in progress carries its seed's marker; skip it.
+      seed_copy "$d" && continue
+      if [[ -f $d/$MARKER ]]; then echo "$d"; fi
+    done < <(ls -td "$FELL_DEV_TARGETS"/*/ 2>/dev/null)
+  }
+  # copy_idle_seed SEED DEST: copy SEED while holding its cargo build locks,
+  # so no build writes to it mid-copy. Fails at once if one is building;
+  # if the copy itself fails, says why in seed_error.
+  seed_error=""
+  copy_idle_seed() {
+    local seed=$1 dest=$2 lock fd fds=() status=0
+    command -v flock >/dev/null || return 1
+    # Lock dev and release even before their first build, so neither can
+    # start mid-copy; cargo opens these same files.
+    mkdir -p "$seed/debug" "$seed/release" && : >> "$seed/debug/.cargo-lock" \
+      && : >> "$seed/release/.cargo-lock" || return 1
+    for lock in "$seed"/*/.cargo-lock; do
+      [[ -f $lock ]] || continue
+      exec {fd}<"$lock"
+      fds+=("$fd")
+      flock -n "$fd" || { status=1; break; }
+    done
+    if [[ $status == 0 ]]; then
+      if ! seed_error=$(cp -a --reflink=always "$seed" "$dest" 2>&1 >/dev/null); then
+        status=1
+      fi
+    fi
+    for fd in "${fds[@]}"; do exec {fd}<&-; done
+    return "$status"
+  }
+  ensure_target() {
+    local dir seed="" candidate tmp lockfd
+    dir=$(target_path)
+    if [[ -n ${FELL_DEV_TARGETS:-} ]]; then
+      # Two first builds of one checkout: the second waits here, then finds
+      # the seeded dir instead of racing the copy with an empty one.
+      if command -v flock >/dev/null; then
+        exec {lockfd}>"$XDG_RUNTIME_DIR/fell-dev-seed-$(basename "$dir").lock"
+        flock "$lockfd"
+      fi
+      if [[ ! -d $dir ]]; then
+        mkdir -p "$FELL_DEV_TARGETS"
+        # cp copies *into* a destination that already exists, so give each
+        # run a fresh path, and publish with mv -T, which won't move into an
+        # existing directory. A run that loses the race drops its copy.
+        tmp="$dir.tmp.$$"
+        rm -rf "$tmp"
+        while IFS= read -r candidate; do
+          if copy_idle_seed "$candidate" "$tmp"; then seed=$candidate; break; fi
+          rm -rf "$tmp"
+        done < <(seed_candidates)
+        if [[ -n $seed ]]; then
+          if mv -T "$tmp" "$dir" 2>/dev/null; then
+            echo "fell-dev: seeded $(basename "$dir") from $(basename "$seed")" >&2
+          else
+            rm -rf "$tmp"
+          fi
+        else
+          rm -rf "$tmp"; mkdir -p "$dir"
+          # Busy seeds are skipped quietly; a copy that failed is worth a word.
+          if [[ -n $seed_error ]]; then
+            echo "fell-dev: could not reflink-copy a seed (${seed_error%%$'\n'*}); $(basename "$dir") starts empty" >&2
+          fi
+        fi
+      fi
+      [[ -z ${lockfd:-} ]] || exec {lockfd}>&-
+      checkout_root > "$dir/$MARKER"
+      touch "$dir"
+    fi
+    echo "$dir"
+  }
+  in_checkout_cargo() {
+    local root target
+    root=$(checkout_root); target=$(ensure_target)
+    (cd "$root" && CARGO_TARGET_DIR=$target cargo "$@")
+  }
+
+  session_active() { systemctl --user is-active --quiet "$UNIT"; }
+  write_sway_conf() {
+    mkdir -p "$STATE"
+    {
+      echo "# Generated by fell-dev up."
+      echo "output HEADLESS-1 resolution ${FELL_DEV_SIZE:-1440x900} scale 1"
+      echo "default_border pixel 2"
+      echo "focus_follows_mouse no"
+      echo "set \$mod Mod4"
+      echo "bindsym \$mod+q kill"
+      echo "bindsym \$mod+h focus left"
+      echo "bindsym \$mod+l focus right"
+      echo "bindsym \$mod+j focus down"
+      echo "bindsym \$mod+k focus up"
+      echo "bindsym \$mod+f fullscreen toggle"
+      # The \\n stays literal here; printf in the session's sh expands it.
+      # shellcheck disable=SC2028
+      echo "exec sh -c 'printf \"WAYLAND_DISPLAY=%s\\nSWAYSOCK=%s\\n\" \"\$WAYLAND_DISPLAY\" \"\$SWAYSOCK\" > \"$ENV_FILE.tmp\" && mv \"$ENV_FILE.tmp\" \"$ENV_FILE\"'"
+      if [[ -f $VNC_CONF ]] && command -v wayvnc >/dev/null; then
+        echo "exec wayvnc --render-cursor --config=$VNC_CONF"
+      fi
+    } > "$STATE/sway.conf"
+  }
+  session_up() {
+    need sway systemd-run
+    if session_active && [[ -f $ENV_FILE ]]; then return 0; fi
+    systemctl --user stop "$UNIT" 2>/dev/null || true
+    systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+    rm -f "$ENV_FILE"
+    write_sway_conf
+    local renderer=()
+    # Without a GPU render node (VMs), composite on the CPU.
+    compgen -G '/dev/dri/renderD*' >/dev/null || renderer=(--setenv=WLR_RENDERER=pixman)
+    systemd-run --user --quiet --collect --unit="$UNIT" \
+      --setenv=WLR_BACKENDS=headless --setenv=WLR_LIBINPUT_NO_DEVICES=1 "${renderer[@]}" \
+      sway -c "$STATE/sway.conf"
+    local _
+    for _ in $(seq 100); do
+      [[ -f $ENV_FILE ]] && return 0
+      sleep 0.1
+    done
+    die "session did not start; see: journalctl --user -u $UNIT"
+  }
+  load_env() {
+    [[ -f $ENV_FILE ]] || die "session not running (fell-dev up)"
+    set -a
+    # shellcheck source=/dev/null
+    source "$ENV_FILE"
+    set +a
+    unset DISPLAY
+  }
+  ensure_up() { session_up; load_env; }
+  vnc_info() {
+    if [[ ! -f $VNC_CONF ]]; then echo "VNC: not configured ($VNC_CONF)"; return; fi
+    echo "VNC:      $(sed -n 's/^address=//p' "$VNC_CONF"):$(sed -n 's/^port=//p' "$VNC_CONF")"
+    echo "user:     $(sed -n 's/^username=//p' "$VNC_CONF")"
+    echo "password: $(sed -n 's/^password=//p' "$VNC_CONF")"
+  }
+
+  # launched_pids [PROFILE]: fell processes that fell-dev launched, either
+  # from this checkout or, given PROFILE, on that profile from any checkout.
+  # launch marks them in their environment, so a fell you started yourself,
+  # even from this checkout's binary, is never matched.
+  launched_pids() {
+    local key=${1:-} cid pid env
+    cid=$(checkout_id)
+    for pid in $(pgrep -u "$(id -u)" -x fell || true); do
+      env=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null) || continue
+      if [[ -n $key ]]; then
+        grep -qxF "FELL_DEV_PROFILE=$key" <<<"$env" || continue
+      else
+        grep -qxF "FELL_DEV_CHECKOUT=$cid" <<<"$env" || continue
+      fi
+      echo "$pid"
+    done
+  }
+  # stop_fell [PROFILE]: stop what launched_pids finds, and fail if any of it
+  # is still running, since callers reset its profile or build output next.
+  stop_fell() {
+    local what=${1:+profile $1} pids _
+    what=${what:-this checkout}
+    pids=$(launched_pids "${1:-}")
+    if [[ -z $pids ]]; then echo "no fell running from $what"; return 0; fi
+    alive() { local p; for p in $pids; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
+    # shellcheck disable=SC2086  # one pid per word
+    kill -TERM $pids 2>/dev/null || true
+    for _ in $(seq 50); do alive || break; sleep 0.1; done
+    if alive; then
+      # shellcheck disable=SC2086
+      kill -KILL $pids 2>/dev/null || true
+      for _ in $(seq 20); do alive || break; sleep 0.1; done
+    fi
+    alive && die "fell from $what did not exit; nothing was removed"
+    echo "stopped fell from $what"
+  }
+
+  # store_of ENV: the mailbox a fell with environment ENV (one VAR=value
+  # per line) opens, by the rules of store_path in crates/fell/src/mailbox.rs.
+  store_of() {
+    local s
+    if s=$(grep -m1 '^FELL_STORE=' <<<"$1"); then echo "${s#*=}"
+    elif s=$(grep -m1 '^XDG_DATA_HOME=' <<<"$1"); then echo "${s#*=}/fell/mail.db"
+    else s=$(grep -m1 '^HOME=' <<<"$1" || true); echo "${s#*=}/.local/share/fell/mail.db"; fi
+  }
+  # other_fell_on_my_store KEY: a fell with the same mailbox as this shell
+  # that is not a fell-dev run on it (KEY), which run replaces instead.
+  other_fell_on_my_store() {
+    local key=$1 mine pid env
+    mine=$(store_of "$(env)")
+    for pid in $(pgrep -u "$(id -u)" -x fell || true); do
+      env=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null) || continue
+      grep -qxF "FELL_DEV_PROFILE=$key" <<<"$env" && continue
+      if [[ $(store_of "$env") == "$mine" ]]; then echo "$pid"; return 0; fi
+    done
+    return 1
+  }
+
+  # guard_mailbox KEY: for run (KEY store:<path>), refuse while a fell that
+  # fell-dev did not start as that run has the same mailbox open.
+  guard_mailbox() {
+    local other
+    [[ $1 == store:* ]] || return 0
+    if other=$(other_fell_on_my_store "$1"); then
+      die "fell (pid $other) already has your mailbox open; close it, or use fell-dev sandbox NAME"
+    fi
+  }
+
+  # launch PROFILE LOG [ENV ARGS...]: start this checkout's fell on the
+  # session and return once its window is up. ENV ARGS go to env(1): any
+  # -u VAR first, then VAR=value.
+  launch() {
+    local key=$1 log=$2; shift 2
+    local bin pid theme=() timeout=${FELL_DEV_START_TIMEOUT:-60} _
+    need jq swaymsg
+    bin="$(target_path)/debug/fell"
+    [[ -L $THEME_LINK ]] && theme=(FELL_OMARCHY_THEME="$THEME_LINK")
+    # Two windows on one profile would share its mailbox; replace the old one.
+    stop_fell "$key" >/dev/null
+    # Again here: a fell may have opened the mailbox while this one built.
+    guard_mailbox "$key"
+    mkdir -p "$(dirname "$log")"
+    # In its own session, fell outlives this shell, and with its output in
+    # the log, the terminal or script that ran fell-dev is not held open.
+    setsid env -C "$(checkout_root)" "$@" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+      FELL_DEV_CHECKOUT="$(checkout_id)" FELL_DEV_PROFILE="$key" "${theme[@]}" \
+      "$bin" "${FELL_ARGS[@]}" > "$log" 2>&1 < /dev/null &
+    pid=$!
+    # Wait for the window, so a screenshot taken next shows fell.
+    for _ in $(seq $((timeout * 10))); do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        tail -n 20 "$log" >&2
+        die "fell exited while starting; log: $log"
+      fi
+      if swaymsg -t get_tree | jq -e --argjson pid "$pid" 'any(.. | objects; .pid? == $pid)' >/dev/null; then
+        echo "fell is up, log: $log"
+        return 0
+      fi
+      sleep 0.1
+    done
+    # Don't leave a windowless fell holding the profile behind.
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+    die "fell had no window after ${timeout}s and was stopped; log: $log"
+  }
+  launch_profile() {
+    local p=$1
+    mkdir -p "$p"/{config,data,state,cache}
+    # Fell's path overrides would win over the profile's XDG dirs and point
+    # a demo or sandbox at your real mailbox or drafts.
+    launch "$p" "$p/fell-dev.log" \
+      -u FELL_STORE -u FELL_DRAFT_ROOT -u FELL_DRAFT_SOCK -u FELL_COMPOSE_INDEX \
+      XDG_CONFIG_HOME="$p/config" XDG_DATA_HOME="$p/data" \
+      XDG_STATE_HOME="$p/state" XDG_CACHE_HOME="$p/cache"
+  }
+
+  local cmd=${1:-help}; shift || true
+  local FELL_ARGS=()
+  case $cmd in
+    up) ensure_up; echo "session up on $WAYLAND_DISPLAY"; vnc_info ;;
+    down) systemctl --user stop "$UNIT" 2>/dev/null || true; rm -f "$ENV_FILE" ;;
+    status)
+      if session_active && [[ -f $ENV_FILE ]]; then
+        need jq swaymsg; load_env
+        echo "session: running on $WAYLAND_DISPLAY"
+        swaymsg -t get_outputs | jq -r '.[] | "display: \(.current_mode.width)x\(.current_mode.height)"'
+      else
+        echo "session: stopped"
+      fi
+      vnc_info ;;
+    vnc) vnc_info ;;
+    env) ensure_up; sed 's/^/export /' "$ENV_FILE" ;;
+    size)
+      [[ ${1:-} =~ ^[0-9]+x[0-9]+$ ]] || die "usage: fell-dev size WxH"
+      ensure_up; swaymsg -q output HEADLESS-1 mode "$1"; echo "display is $1" ;;
+    cargo) in_checkout_cargo "$@" ;;
+    run)
+      # Keyed by mailbox: run replaces an earlier run on the same one only.
+      local key
+      key="store:$(store_of "$(env)")"
+      guard_mailbox "$key"
+      ensure_up; in_checkout_cargo build -p fell -p fell-mcp
+      FELL_ARGS=("$@")
+      launch "$key" "$STATE/run-$(checkout_id).log" ;;
+    demo)
+      ensure_up; in_checkout_cargo build -p fell -p fell-mcp
+      local p; p="$PROFILES/demo-$(checkout_id)"
+      stop_fell "$p" >/dev/null
+      rm -rf "${p:?}"
+      FELL_ARGS=(--demo "$@")
+      launch_profile "$p" ;;
+    sandbox)
+      local name=${1:?usage: fell-dev sandbox NAME [ARGS]}; shift
+      [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || die "profile names use letters, digits, - and _"
+      ensure_up; in_checkout_cargo build -p fell -p fell-mcp
+      FELL_ARGS=("$@")
+      launch_profile "$PROFILES/$name" ;;
+    stop) stop_fell ;;
+    release)
+      stop_fell
+      rm -rf "${PROFILES:?}/demo-$(checkout_id)"
+      if [[ -n ${FELL_DEV_TARGETS:-} ]]; then
+        local t; t=$(target_path)
+        if [[ -d $t ]]; then rm -rf "$t"; echo "removed $(basename "$t")"; fi
+      fi ;;
+    targets|prune)
+      [[ -n ${FELL_DEV_TARGETS:-} ]] || { echo "FELL_DEV_TARGETS is not set; cargo uses each checkout's own target dir"; exit 0; }
+      local d c s
+      for d in "$FELL_DEV_TARGETS"/*/; do
+        [[ -d $d ]] || continue; d=${d%/}
+        if seed_copy "$d"; then
+          # Leave it while the run that started it is alive.
+          if [[ $cmd == prune ]] && ! kill -0 "${d##*.}" 2>/dev/null; then rm -rf "$d"; fi
+          continue
+        fi
+        c=$(cat "$d/$MARKER" 2>/dev/null || true)
+        if [[ $cmd == targets ]]; then
+          if [[ -z $c ]] || checkout_gone "$c"; then s=gone
+          elif [[ ! -d $c ]]; then s=away
+          else s=ok; fi
+          printf '%-5s %6s  %s\n' "$s" "$(du -sh "$d" | cut -f1)" "${c:-$(basename "$d")}"
+        elif [[ -z $c ]] || checkout_gone "$c"; then
+          echo "removing $(basename "$d") (${c:-no checkout recorded})"; rm -rf "$d"
+        fi
+      done ;;
+    theme)
+      case ${1:-list} in
+        list)
+          ls "$THEMES" 2>/dev/null || echo "no Omarchy themes in $THEMES (set OMARCHY_THEMES)"
+          if [[ -L $THEME_LINK ]]; then echo "current: $(basename "$(readlink "$THEME_LINK")")"; else echo "current: off (Fell's normal theme lookup)"; fi ;;
+        off) rm -f "$THEME_LINK"; echo "theme override off; restart fell to apply" ;;
+        builtin)
+          mkdir -p "$(dirname "$THEME_LINK")"
+          ln -sfn "$STATE/omarchy/none" "$THEME_LINK"; echo "theme: Fell built-in" ;;
+        *)
+          [[ -f $THEMES/$1/colors.toml ]] || die "no theme '$1' (fell-dev theme list)"
+          local had=0; [[ -L $THEME_LINK ]] && had=1
+          mkdir -p "$(dirname "$THEME_LINK")"
+          ln -sfn "$THEMES/$1" "$THEME_LINK"
+          echo "theme: $1"
+          [[ $had == 1 ]] || echo "(windows started before the first override need a restart)" ;;
+      esac ;;
+    shot)
+      need grim; ensure_up
+      local out=${1:-$SHOTS/$(date +%Y%m%d-%H%M%S).png}
+      mkdir -p "$(dirname "$out")"; grim "$out"; echo "$out" ;;
+    record)
+      need wf-recorder; ensure_up
+      local secs=""
+      if [[ ${1:-} == -t ]]; then secs=${2:?usage: fell-dev record -t SECONDS [FILE]}; shift 2; fi
+      local out=${1:-$SHOTS/$(date +%Y%m%d-%H%M%S).mp4}
+      mkdir -p "$(dirname "$out")"
+      local err status=0
+      err=$(mktemp)
+      # Ctrl-C stops wf-recorder; this shell carries on to report the file.
+      trap ':' INT
+      if [[ -n $secs ]]; then
+        timeout -s INT "$secs" wf-recorder -y -f "$out" > /dev/null 2> "$err" || status=$?
+      else
+        echo "recording (Ctrl-C to stop)" >&2
+        wf-recorder -y -f "$out" > /dev/null 2> "$err" || status=$?
+      fi
+      trap - INT
+      # 124: timeout stopped it; 130: Ctrl-C.
+      if [[ ! -s $out ]] || [[ $status != 0 && $status != 124 && $status != 130 ]]; then
+        cat "$err" >&2; rm -f "$err"
+        die "recording failed (status $status)"
+      fi
+      rm -f "$err"
+      echo "$out" ;;
+    keys)
+      need wtype; ensure_up
+      # Each wtype run adds a new virtual keyboard. Keys sent before the
+      # client has taken its keymap are dropped, so wait briefly first.
+      wtype -s 150 "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+case $(uname -s) in
+  Darwin) mac_main "$@" ;;
+  Linux) linux_main "$@" ;;
+  *) die "unsupported system $(uname -s)" ;;
+esac

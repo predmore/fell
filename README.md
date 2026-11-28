@@ -58,6 +58,8 @@ cargo test --workspace
 cargo run -p fell
 ```
 
+On macOS, [scripts/fell-dev](scripts/fell-dev/README.md) sets up an optional Linux machine for building, testing and screenshots. It also runs Fell in a private headless session on Linux.
+
 `fell` opens a two-pane inbox on the local store, or starts account setup on first launch. Use `fell --demo` with a fresh data directory and no account configuration to open the sample inbox.
 
 ## Diagnostics
