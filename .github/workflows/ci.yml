@@ -5,6 +5,10 @@ on:
     branches: ['test/126-inbox-*']
   pull_request:
 
+permissions:
+  actions: read
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -89,17 +93,12 @@ jobs:
           save-if: 'false'
       - name: Build release app
         run: cargo build --locked --release -p fell --bin fell
-      - name: Build benchmark executable
-        run: |
-          output="$RUNNER_TEMP/fell-bench-build.jsonl"
-          cargo bench --locked -p fell --features bench-store --bench fell-bench \
-            --no-run --message-format=json-render-diagnostics > "$output"
-          binary=$(jq -ers '
-            [.[] | select(.reason == "compiler-artifact"
-              and .target.name == "fell-bench" and .executable != null) | .executable]
-            | if length == 1 then .[0] else error("expected one fell-bench executable") end
-          ' "$output")
-          install -Dm755 "$binary" "$RUNNER_TEMP/fell-store-bench/fell-bench"
+      - uses: actions/download-artifact@v4
+        with:
+          name: fell-store-bench
+          path: ${{ runner.temp }}/fell-store-bench
+          run-id: 46200805176
+          github-token: ${{ github.token }}
       - uses: actions/upload-artifact@v4
         with:
           name: fell-store-bench
