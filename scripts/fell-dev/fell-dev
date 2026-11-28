@@ -315,8 +315,16 @@ linux_main() {
   # Escape a path for use as an extended regex.
   regex_quote() { printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'; }
   stop_checkout() {
-    local bin; bin="$(target_path)/debug/fell"
-    if pkill -f -- "^$(regex_quote "$bin")( |$)"; then echo "stopped fell from this checkout"; else echo "no fell running from this checkout"; fi
+    local bin pattern _
+    bin="$(target_path)/debug/fell"
+    pattern="^$(regex_quote "$bin")( |$)"
+    if pkill -f -- "$pattern"; then
+      # Wait for it to exit, so nothing writes into a profile being reset.
+      for _ in $(seq 50); do pgrep -f -- "$pattern" >/dev/null || break; sleep 0.1; done
+      echo "stopped fell from this checkout"
+    else
+      echo "no fell running from this checkout"
+    fi
   }
 
   # launch LOG [ENV=VALUE...]: start this checkout's fell on the session.
@@ -326,8 +334,10 @@ linux_main() {
     bin="$(target_path)/debug/fell"
     [[ -L $THEME_LINK ]] && theme=(FELL_OMARCHY_THEME="$THEME_LINK")
     mkdir -p "$(dirname "$log")"
-    (cd "$(checkout_root)" && setsid env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" "${theme[@]}" "$@" \
-      "$bin" "${FELL_ARGS[@]}" > "$log" 2>&1 < /dev/null &)
+    # setsid --fork returns at once and leaves fell to init, so callers
+    # (terminals, T3 scripts) are not held open by a waiting shell.
+    (cd "$(checkout_root)" && setsid --fork env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" "${theme[@]}" "$@" \
+      "$bin" "${FELL_ARGS[@]}" > "$log" 2>&1 < /dev/null)
     echo "fell started, log: $log"
   }
   launch_profile() {
@@ -423,11 +433,23 @@ linux_main() {
       if [[ ${1:-} == -t ]]; then secs=${2:?usage: fell-dev record -t SECONDS [FILE]}; shift 2; fi
       local out=${1:-$SHOTS/$(date +%Y%m%d-%H%M%S).mp4}
       mkdir -p "$(dirname "$out")"
+      local err status=0
+      err=$(mktemp)
+      # Ctrl-C stops wf-recorder; this shell carries on to report the file.
+      trap ':' INT
       if [[ -n $secs ]]; then
-        timeout -s INT "$secs" wf-recorder -y -f "$out" >/dev/null 2>&1 || true
+        timeout -s INT "$secs" wf-recorder -y -f "$out" > /dev/null 2> "$err" || status=$?
       else
-        echo "recording (Ctrl-C to stop)"; wf-recorder -y -f "$out" >/dev/null 2>&1 || true
+        echo "recording (Ctrl-C to stop)" >&2
+        wf-recorder -y -f "$out" > /dev/null 2> "$err" || status=$?
       fi
+      trap - INT
+      # 124: timeout stopped it; 130: Ctrl-C.
+      if [[ ! -s $out ]] || [[ $status != 0 && $status != 124 && $status != 130 ]]; then
+        cat "$err" >&2; rm -f "$err"
+        die "recording failed (status $status)"
+      fi
+      rm -f "$err"
       echo "$out" ;;
     keys)
       need wtype; ensure_up

@@ -73,17 +73,20 @@ To enable VNC, create `~/.config/fell-dev/wayvnc.conf` in [wayvnc's config forma
 | `stop` | Stop windows launched from this checkout. |
 | `theme NAME` / `builtin` / `off` / `list` | Stock Omarchy theme for windows fell-dev launches. Applies live. |
 | `size WxH` | Resize the display, for example `760x900` for a narrow window. |
-| `shot [FILE]` | Screenshot. |
+| `shot [FILE]` | Screenshot. Prints the path. |
 | `record [-t SECONDS] [FILE]` | Record until Ctrl-C or SECONDS. |
 | `keys ARGS…` | Type into the focused window with `wtype`, for example `fell-dev keys jjk -k Return`. |
 | `targets`, `prune` | List or delete per-checkout target dirs (with `FELL_DEV_TARGETS`). |
 
+Without FILE, screenshots and recordings go to `FELL_DEV_SHOTS` with a timestamped name. FILE is a path on the Linux side, and a relative path lands in the checkout. On macOS, use a path under `/Users`, such as `~/Pictures/...`, so the file is visible to both systems.
+
 A typical set of screenshots for a PR (see [CONTRIBUTING.md](../../CONTRIBUTING.md)):
 
 ```sh
+out=~/Pictures/fell-dev/my-change && mkdir -p "$out"
 fell-dev demo
-fell-dev theme tokyo-night && fell-dev shot dark.png
-fell-dev theme catppuccin-latte && fell-dev shot light.png
-fell-dev size 760x900 && fell-dev shot narrow.png && fell-dev size 1440x900
-fell-dev record -t 10 keys.mp4 & sleep 1; fell-dev keys jjk -k Return; wait
+fell-dev theme tokyo-night && fell-dev shot "$out/dark.png"
+fell-dev theme catppuccin-latte && fell-dev shot "$out/light.png"
+fell-dev size 760x900 && fell-dev shot "$out/narrow.png" && fell-dev size 1440x900
+fell-dev record -t 10 "$out/keys.mp4" & sleep 1; fell-dev keys jjk -k Return; wait
 ```
