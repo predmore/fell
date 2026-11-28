@@ -48,11 +48,13 @@ fi
 
 echo "==> fell-dev settings"
 mkdir -p "$conf"
-# Build output stays on the Linux disk, one dir per checkout.
-cat > "$conf/env" <<EOF
-FELL_DEV_TARGETS=\$HOME/.cache/fell-target
-FELL_DEV_SHOTS=$shots
-EOF
+# Build output stays on the Linux disk, one dir per checkout. fell-dev
+# sources this file, so the shots path is shell-quoted.
+{
+  # shellcheck disable=SC2016  # $HOME expands when fell-dev sources the file
+  printf '%s\n' 'FELL_DEV_TARGETS=$HOME/.cache/fell-target'
+  printf 'FELL_DEV_SHOTS=%q\n' "$shots"
+} > "$conf/env"
 vnc=$conf/wayvnc.conf
 if [[ ! -f $vnc ]]; then
   password=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)

@@ -15,6 +15,21 @@ checkout_root() {
   git rev-parse --show-toplevel 2>/dev/null || die "run inside a Fell checkout"
 }
 
+# True when a recorded checkout was removed, as opposed to sitting on a disk
+# that is not mounted right now. Removing a worktree leaves the folder that
+# held it; ejecting a disk takes that folder with it. A checkout at the root
+# of a volume can't be told apart from an ejected one, so it is never gone.
+checkout_gone() {
+  local c=$1 parent
+  [[ -n $c && ! -d $c ]] || return 1
+  parent=$(dirname "$c")
+  [[ -d $parent ]] || return 1
+  case $parent in /Volumes|/media|/mnt) return 1 ;; esac
+  # udisks mounts disks under /media/<user> or /run/media/<user>.
+  case $(dirname "$parent") in /media|/run/media) return 1 ;; esac
+  return 0
+}
+
 # A stable short name for the current checkout: <basename>-<path hash>.
 checkout_id() {
   local root; root=$(checkout_root)
@@ -97,9 +112,11 @@ mac_main() {
     orb -m "$1" bash -lc 'sed -n "s/^port=//p" ~/.config/fell-dev/wayvnc.conf 2>/dev/null'
   }
   destroy() {
-    local m=$1 checkout gd
+    local m=$1 checkout gd machines
     [[ $m == "$BASE-"* ]] || die "refusing to delete $m: only $BASE-* clones are managed here"
-    if exists "$m"; then orb delete -f "$m" >/dev/null; fi
+    # Keep the records unless the machine is known to be deleted or absent.
+    machines=$(orb list -q) || die "could not list OrbStack machines; $m not deleted"
+    if grep -qx -- "$m" <<<"$machines"; then orb delete -f "$m" >/dev/null; fi
     checkout=$(sed -n 's/^checkout=//p' "$STATE/$m/info" 2>/dev/null || true)
     rm -rf "${STATE:?}/$m"
     if [[ -n $checkout && -d $checkout ]]; then
@@ -156,15 +173,18 @@ mac_main() {
         [[ -f $f ]] || continue
         m=$(sed -n 's/^machine=//p' "$f"); c=$(sed -n 's/^checkout=//p' "$f"); p=$(sed -n 's/^port=//p' "$f")
         s=$(state "$m")
-        [[ -d $c ]] || c="$c (gone)"
+        if checkout_gone "$c"; then c="$c (gone)"
+        elif [[ ! -d $c ]]; then c="$c (not mounted)"; fi
         printf '%-28s %-8s %-6s %s\n' "$m" "$s" "$p" "$c"
       done ;;
     gc)
-      local f m c
+      local f m c machines
+      # A failed listing must not read as "every clone is missing".
+      machines=$(orb list -q) || die "could not list OrbStack machines; nothing deleted"
       for f in "$STATE"/*/info; do
         [[ -f $f ]] || continue
         m=$(sed -n 's/^machine=//p' "$f"); c=$(sed -n 's/^checkout=//p' "$f")
-        if [[ ! -d $c ]] || ! exists "$m"; then destroy "$m"; fi
+        if checkout_gone "$c" || ! grep -qx -- "$m" <<<"$machines"; then destroy "$m"; fi
       done
       forward "$BASE" prune ;;
     view)
@@ -227,21 +247,31 @@ linux_main() {
     local d
     while IFS= read -r d; do
       d=${d%/}
+      # A copy still in progress carries its seed's marker; skip it.
+      [[ $d == *.tmp.* ]] && continue
       if [[ -f $d/$MARKER ]]; then echo "$d"; return; fi
     done < <(ls -td "$FELL_DEV_TARGETS"/*/ 2>/dev/null)
   }
   ensure_target() {
-    local dir seed
+    local dir seed tmp
     dir=$(target_path)
     if [[ -n ${FELL_DEV_TARGETS:-} ]]; then
       if [[ ! -d $dir ]]; then
         mkdir -p "$FELL_DEV_TARGETS"
         seed=$(newest_target)
-        if [[ -n $seed ]] && cp -a --reflink=always "$seed" "$dir.tmp" 2>/dev/null; then
-          echo "fell-dev: seeded $(basename "$dir") from $(basename "$seed")" >&2
-          mv "$dir.tmp" "$dir"
+        # cp copies *into* a destination that already exists, so give each
+        # run a fresh path, and publish with mv -T, which won't move into an
+        # existing directory. A run that loses the race drops its copy.
+        tmp="$dir.tmp.$$"
+        rm -rf "$tmp"
+        if [[ -n $seed ]] && cp -a --reflink=always "$seed" "$tmp" 2>/dev/null; then
+          if mv -T "$tmp" "$dir" 2>/dev/null; then
+            echo "fell-dev: seeded $(basename "$dir") from $(basename "$seed")" >&2
+          else
+            rm -rf "$tmp"
+          fi
         else
-          rm -rf "$dir.tmp"; mkdir -p "$dir"
+          rm -rf "$tmp"; mkdir -p "$dir"
         fi
       fi
       checkout_root > "$dir/$MARKER"
@@ -320,13 +350,20 @@ linux_main() {
     local bin pattern _
     bin="$(target_path)/debug/fell"
     pattern="^$(regex_quote "$bin")( |$)"
-    if pkill -f -- "$pattern"; then
-      # Wait for it to exit, so nothing writes into a profile being reset.
-      for _ in $(seq 50); do pgrep -f -- "$pattern" >/dev/null || break; sleep 0.1; done
-      echo "stopped fell from this checkout"
-    else
+    running() { pgrep -f -- "$pattern" >/dev/null; }
+    if ! pkill -f -- "$pattern"; then
       echo "no fell running from this checkout"
+      return 0
     fi
+    # Wait for it to exit, so nothing writes into a profile being reset.
+    for _ in $(seq 50); do running || break; sleep 0.1; done
+    if running; then
+      pkill -KILL -f -- "$pattern" || true
+      for _ in $(seq 20); do running || break; sleep 0.1; done
+    fi
+    # Callers delete the profile and build output next; never under a live fell.
+    running && die "fell from this checkout did not exit; nothing was removed"
+    echo "stopped fell from this checkout"
   }
 
   # launch LOG [ENV=VALUE...]: start this checkout's fell on the session.
@@ -396,18 +433,24 @@ linux_main() {
       fi ;;
     targets|prune)
       [[ -n ${FELL_DEV_TARGETS:-} ]] || { echo "FELL_DEV_TARGETS is not set; cargo uses each checkout's own target dir"; exit 0; }
-      local d c
+      local d c s
       for d in "$FELL_DEV_TARGETS"/*/; do
         [[ -d $d ]] || continue; d=${d%/}
+        if [[ $d == *.tmp.* ]]; then
+          # A seed copy; leave it while the run that started it is alive.
+          if [[ $cmd == prune ]] && ! kill -0 "${d##*.tmp.}" 2>/dev/null; then rm -rf "$d"; fi
+          continue
+        fi
         c=$(cat "$d/$MARKER" 2>/dev/null || true)
         if [[ $cmd == targets ]]; then
-          local s=ok; [[ -n $c && -d $c ]] || s=gone
+          if [[ -z $c ]] || checkout_gone "$c"; then s=gone
+          elif [[ ! -d $c ]]; then s=away
+          else s=ok; fi
           printf '%-5s %6s  %s\n' "$s" "$(du -sh "$d" | cut -f1)" "${c:-$(basename "$d")}"
-        elif [[ -z $c || ! -d $c ]]; then
+        elif [[ -z $c ]] || checkout_gone "$c"; then
           echo "removing $(basename "$d") (${c:-no checkout recorded})"; rm -rf "$d"
         fi
-      done
-      [[ $cmd == targets ]] || rm -rf "$FELL_DEV_TARGETS"/*.tmp ;;
+      done ;;
     theme)
       case ${1:-list} in
         list)
