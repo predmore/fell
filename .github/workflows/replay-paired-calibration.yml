@@ -1,0 +1,73 @@
+name: Paired presentation calibration
+on:
+  push:
+    branches: [test/126-inbox-paired]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {label: sway-fifo-30, compositor: sway, mode: fifo, refresh: '30', threads: '2'}
+          - {label: sway-immediate-30, compositor: sway, mode: immediate, refresh: '30', threads: '2'}
+          - {label: sway-immediate-60, compositor: sway, mode: immediate, refresh: '60', threads: '2'}
+          - {label: sway-fifo-60-1, compositor: sway, mode: fifo, refresh: '60', threads: '1'}
+          - {label: sway-fifo-60-4, compositor: sway, mode: fifo, refresh: '60', threads: '4'}
+          - {label: weston-immediate-60, compositor: weston, mode: immediate, refresh: '60', threads: '2'}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install headless Wayland runtime
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            libwebkit2gtk-4.1-0 libfreetype6 libxkbcommon0 libxkbcommon-x11-0 libvulkan1 \
+            mesa-vulkan-drivers fonts-dejavu-core sway wtype weston xvfb xauth xdotool
+      - uses: actions/download-artifact@v4
+        with:
+          name: fell-store-bench
+          path: ${{ runner.temp }}/seeder
+          run-id: 46200805176
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: fell-inbox-app
+          path: ${{ runner.temp }}/base
+          run-id: 46201835676
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: fell-inbox-app
+          path: ${{ runner.temp }}/delay
+          run-id: 46201835943
+          github-token: ${{ github.token }}
+      - name: Compare clean and injected startup and presentation
+        env:
+          MESA_VK_WSI_PRESENT_MODE: ${{ matrix.mode }}
+          LP_NUM_THREADS: ${{ matrix.threads }}
+          REPLAY_REFRESH: ${{ matrix.refresh }}
+          REPLAY_COMPOSITOR: ${{ matrix.compositor }}
+        run: |
+          chmod +x "$RUNNER_TEMP"/{seeder/fell-bench,base/fell,delay/fell}
+          "$RUNNER_TEMP/seeder/fell-bench" --seed "$RUNNER_TEMP/fell-100k.db"
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          lscpu | awk '/^Model name:/ { print }'
+          perf=()
+          if [[ $REPLAY_COMPOSITOR == sway ]]; then perf+=(--sway); fi
+          mkdir "$RUNNER_TEMP/pair"
+          for binary in base delay; do
+            printf '=== %s ===\n' "$binary"
+            python3 -u bench/inbox-replay.py "$RUNNER_TEMP/$binary/fell" "$RUNNER_TEMP/fell-100k.db" \
+              "$RUNNER_TEMP/pair/$binary" "${perf[@]}" --window 640x480 --search \
+              --warm-shaders --reduce-motion --ci-factor 10 || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: replay-${{ matrix.label }}
+          path: ${{ runner.temp }}/pair

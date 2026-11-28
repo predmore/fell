@@ -131,9 +131,10 @@ def compositor(args, root, env):
     app_env.pop("DISPLAY", None)
     app_env.pop("WAYLAND_DISPLAY", None)
     if args.sway:
+        refresh = os.environ.get("REPLAY_REFRESH", "60")
         config = root / "sway.conf"
         config.write_text(
-            f"xwayland disable\noutput HEADLESS-1 mode {width}x{height}\n"
+            f"xwayland disable\noutput HEADLESS-1 mode {width}x{height}@{refresh}Hz\n"
             "default_border none\nseat seat0 fallback true\n"
         )
         sway_env = {
@@ -248,7 +249,7 @@ def replay(args):
                     except RuntimeError:
                         if app.poll() is not None:
                             raise
-                    batches = [(125 if args.sway else 45, ["j"] * 200),
+                    batches = [(125, ["j"] * 200),
                                (300, ["Return", "ctrl+d", "Escape", "e", "u"])]
                     if args.search:
                         batches.append((70, ["slash", *"boile"]))
