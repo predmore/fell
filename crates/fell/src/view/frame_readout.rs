@@ -188,11 +188,12 @@ impl Frame {
         let figures = bar_px(window, "999.9", size, Some(&mono)).ceil();
         let measure = |text| bar_px(window, text, size, ui).ceil();
         let gap = 4.;
-        let group_gap = 10.;
+        let group_gap = 12.;
         let room = 2. * (figures + measure("ms"))
             + measure("p95")
             + 3. * gap
-            + group_gap
+            + 2. * group_gap
+            + measure("·")
             + if caption.is_empty() {
                 0.
             } else {
@@ -229,6 +230,7 @@ impl Frame {
             .whitespace_nowrap()
             .text_color(rgb(theme.dimmed))
             .child(metric(caption, 0))
+            .child("·")
             .child(metric("p95", 1));
         if self.clickable {
             let foreground = theme.foreground;
