@@ -1721,8 +1721,12 @@ impl Inbox {
         } else if let Some(sender) = sender {
             let allow = action == Action::AllowSenderImages;
             if allow && !self.web_mail.verified(body, Some(&sender)) {
-                self.session
-                    .show_toast("Sender verification unavailable · Use Load images", false);
+                let notice = reading_binding(&self.session.keymap, Action::AllowMessageImages)
+                    .map_or_else(
+                        || "Sender unverified · Load images for this message".into(),
+                        |key| format!("Sender unverified · {key} loads images once"),
+                    );
+                self.session.show_toast(notice, false);
                 return;
             }
             self.web_mail

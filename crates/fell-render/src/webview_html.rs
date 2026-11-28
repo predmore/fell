@@ -76,6 +76,12 @@ fn web_page(content: &str, scheme: &str, body_css: &str, link_css: &str) -> Stri
     position: absolute;
     inset: 0;
     padding: 4px 6px;
+    font: 12px/16px system-ui, sans-serif;
+    color: CanvasText;
+    text-align: start;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     content: attr(aria-label);
   }}
   span[data-fell-image-alt]::before,
@@ -340,6 +346,27 @@ impl WebMail {
         &self,
         scheme: &str,
         text: Option<&WebTextStyle>,
+        image: impl FnMut(&str) -> Option<String>,
+    ) -> String {
+        self.render_page(scheme, text, "Image blocked", image)
+    }
+
+    /// Build a page after image consent. Missing remote images could not
+    /// be fetched, so their captions match the reader's retry prompt.
+    pub fn page_with_remote_images(
+        &self,
+        scheme: &str,
+        text: Option<&WebTextStyle>,
+        image: impl FnMut(&str) -> Option<String>,
+    ) -> String {
+        self.render_page(scheme, text, "Image unavailable", image)
+    }
+
+    fn render_page(
+        &self,
+        scheme: &str,
+        text: Option<&WebTextStyle>,
+        missing_remote_label: &str,
         mut image: impl FnMut(&str) -> Option<String>,
     ) -> String {
         use std::fmt::Write;
@@ -446,7 +473,7 @@ impl WebMail {
                         };
                         write!(
                             content,
-                            "span data-fell-image-tile role=\"img\" aria-label=\"Image blocked{suffix}\" data-fell-image-alt=\"{alt}\""
+                            "span data-fell-image-tile role=\"img\" aria-label=\"{missing_remote_label}{suffix}\" data-fell-image-alt=\"{alt}\""
                         )
                         .unwrap();
                     } else {
@@ -2387,7 +2414,7 @@ mod tests {
             ),
             (
                 "failed download",
-                remote.page("light", |url| {
+                remote.page_with_remote_images("light", None, |url| {
                     assert_eq!(url, "https://cdn.example.test/map");
                     None
                 }),
@@ -2395,6 +2422,8 @@ mod tests {
         ] {
             assert!(page.contains("</span>After</p>"), "{label}\n{page}");
         }
+        let failed = remote.page_with_remote_images("light", None, |_| None);
+        assert!(failed.contains("aria-label=\"Image unavailable\""));
     }
 
     #[test]

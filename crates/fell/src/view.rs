@@ -9822,6 +9822,7 @@ fn splitter(theme: &Theme, cx: &mut Context<Inbox>) -> impl IntoElement {
 
 const CONVERSATION_RULE_PX: f32 = 2.;
 const CONVERSATION_PAD_PX: f32 = 20.;
+const CONVERSATION_TOP_PX: f32 = 6.;
 const CONVERSATION_BOTTOM_PX: f32 = 28.;
 const MESSAGE_GAP_PX: f32 = 8.;
 const MESSAGE_PAD_PX: f32 = 8.;
@@ -10967,6 +10968,7 @@ fn conversation(
                         .relative()
                         .top(px(reader.offset))
                         .px(px(CONVERSATION_PAD_PX))
+                        .pt(px(CONVERSATION_TOP_PX))
                         .opacity(arrival)
                         .children(messages),
                 )
@@ -11057,6 +11059,7 @@ fn conversation_body(
             None => body.overflow_hidden(),
         })
         .px(px(CONVERSATION_PAD_PX))
+        .pt(px(CONVERSATION_TOP_PX))
         .pb(bottom)
         .when(arrival < 1.0, |body| body.opacity(arrival))
         .children(children)

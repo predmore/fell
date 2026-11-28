@@ -140,7 +140,7 @@ fn inline_page_with(
         failure.retryable |= retryable;
         None
     };
-    let html = mail.page_with_style(scheme, text, |url| {
+    let html = mail.page_with_remote_images(scheme, text, |url| {
         if !allowed() {
             return None;
         }
