@@ -9548,28 +9548,32 @@ fn shape_ui_line(
     weight: FontWeight,
     color: Option<u32>,
 ) -> Option<gpui::ShapedLine> {
+    shape_cached_line(window, &LineStyle::new(window, style, weight, color), text)
+}
+
+fn shape_cached_line(window: &Window, style: &LineStyle, text: &str) -> Option<gpui::ShapedLine> {
     if text.is_empty() {
         return None;
     }
-    let mut style = style.clone();
-    style.font_weight = weight;
-    if let Some(color) = color {
-        style.color = rgb(color).into();
-    }
-    let font_px = style.font_size.to_pixels(window.rem_size());
     let key = LineKey {
-        text: text.to_string(),
-        font: style.font(),
-        px: f32::from(font_px).to_bits(),
-        color: style.color,
+        text: SharedString::new(text),
+        style: style.clone(),
+        limit: None,
     };
     if let Some(line) = SHAPED.with(|lines| lines.borrow_mut().get(&key)) {
         return Some(line);
     }
-    let run = style.to_run(text.len());
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: style.font.clone(),
+        color: style.color,
+        background_color: style.background,
+        underline: style.underline,
+        strikethrough: style.strikethrough,
+    };
     let line = window.text_system().shape_line(
-        SharedString::from(text.to_string()),
-        font_px,
+        key.text.clone(),
+        px(f32::from_bits(style.size)),
         &[run],
         None,
     );
@@ -9577,13 +9581,37 @@ fn shape_ui_line(
     Some(line)
 }
 
-/// What a line was shaped from: its text, font, size and colour.
+/// Everything that affects the shape or paint of a single run.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LineStyle {
+    font: gpui::Font,
+    size: u32,
+    color: gpui::Hsla,
+    background: Option<gpui::Hsla>,
+    underline: Option<gpui::UnderlineStyle>,
+    strikethrough: Option<gpui::StrikethroughStyle>,
+}
+
+impl LineStyle {
+    fn new(window: &Window, style: &TextStyle, weight: FontWeight, color: Option<u32>) -> Self {
+        let mut font = style.font();
+        font.weight = weight;
+        Self {
+            font,
+            size: f32::from(style.font_size.to_pixels(window.rem_size())).to_bits(),
+            color: color.map_or(style.color, |color| rgb(color).into()),
+            background: style.background_color,
+            underline: style.underline,
+            strikethrough: style.strikethrough,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct LineKey {
-    text: String,
-    font: gpui::Font,
-    px: u32,
-    color: gpui::Hsla,
+    text: SharedString,
+    style: LineStyle,
+    limit: Option<u32>,
 }
 
 /// Lines the rows and the status bar shaped, kept across frames. GPUI keeps
@@ -9593,15 +9621,12 @@ struct LineKey {
 /// Two generations: when the newer one fills up it becomes the older, and
 /// lines still drawn move back into the newer one as they are used.
 #[derive(Default)]
-struct ShapedLines {
+struct ShapedLines<const KEEP: usize> {
     recent: std::collections::HashMap<LineKey, gpui::ShapedLine>,
     older: std::collections::HashMap<LineKey, gpui::ShapedLine>,
 }
 
-impl ShapedLines {
-    /// Lines kept in each generation.
-    const KEEP: usize = 4096;
-
+impl<const KEEP: usize> ShapedLines<KEEP> {
     fn get(&mut self, key: &LineKey) -> Option<gpui::ShapedLine> {
         if let Some(line) = self.recent.get(key) {
             return Some(line.clone());
@@ -9612,7 +9637,7 @@ impl ShapedLines {
     }
 
     fn insert(&mut self, key: LineKey, line: gpui::ShapedLine) {
-        if self.recent.len() >= Self::KEEP {
+        if self.recent.len() >= KEEP {
             self.older = std::mem::take(&mut self.recent);
         }
         self.recent.insert(key, line);
@@ -9621,7 +9646,10 @@ impl ShapedLines {
 
 thread_local! {
     /// The UI thread's [`ShapedLines`]; only the UI thread draws.
-    static SHAPED: std::cell::RefCell<ShapedLines> = std::cell::RefCell::default();
+    static SHAPED: std::cell::RefCell<ShapedLines<4096>> = std::cell::RefCell::default();
+    /// The final fitted lines, kept even when the list is hidden. A separate
+    /// cache keeps a run of new widths from evicting reusable measurements.
+    static FITTED: std::cell::RefCell<ShapedLines<1024>> = std::cell::RefCell::default();
 }
 
 /// Shorten one line to `max_px`, ending on an ellipsis that reaches that width.
@@ -9639,7 +9667,7 @@ fn clip_line(
 /// [`clip_line`], shaped and ready to paint ([`shaped_text`]), so the row
 /// does not shape the same text again to draw it.
 ///
-/// The text is shaped once, whole (only as much of a long snippet as could
+/// On a cache miss the text is shaped whole (only as much of a long snippet as could
 /// ever fit), and cut from that shaping at a cluster the shaper made, so an
 /// emoji sequence or a flag is never split, and by logical index, so a
 /// right-to-left subject keeps its first words ([`text_cut::LineCuts`]).
@@ -9653,10 +9681,31 @@ fn clip_shaped(
     weight: FontWeight,
     color: Option<u32>,
 ) -> Option<gpui::ShapedLine> {
-    let font_px = f32::from(style.font_size.to_pixels(window.rem_size()));
-    fit_shaped_line(text, max_px, font_px, |text| {
-        shape_ui_line(window, style, text, weight, color)
-    })
+    if text.is_empty() {
+        return None;
+    }
+    let style = LineStyle::new(window, style, weight, color);
+    let fit = || {
+        fit_shaped_line(text, max_px, f32::from_bits(style.size), |text| {
+            shape_cached_line(window, &style, text)
+        })
+    };
+    // Keep the cache bounded even for unusually long headers. Fitting can
+    // usually probe a short prefix without keeping the original string.
+    if text.len() > 2048 {
+        return fit();
+    }
+    let key = LineKey {
+        text: SharedString::new(text),
+        style: style.clone(),
+        limit: Some(max_px.to_bits()),
+    };
+    if let Some(line) = FITTED.with(|lines| lines.borrow_mut().get(&key)) {
+        return Some(line);
+    }
+    let line = fit()?;
+    FITTED.with(|lines| lines.borrow_mut().insert(key, line.clone()));
+    Some(line)
 }
 
 pub(crate) fn fit_shaped_line(
@@ -14792,6 +14841,59 @@ mod tests {
     use crate::present::Pane;
     use gpui::{IntoElement, Keystroke, Modifiers, div};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn fitted_lines_follow_the_width_text_font_and_color() {
+        use super::{FITTED, clip_shaped};
+        use gpui::{Context, FontWeight, Render, TestAppContext, TextStyle, Window, px};
+
+        struct Empty;
+        impl Render for Empty {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let mut app = TestAppContext::single();
+        app.add_window(|window, _| {
+            let style = TextStyle {
+                font_size: px(10.).into(),
+                ..TextStyle::default()
+            };
+            let large = TextStyle {
+                font_size: px(18.).into(),
+                ..style.clone()
+            };
+            let fit = |style, text, width, weight, color| {
+                clip_shaped(window, style, text, width, weight, Some(color)).unwrap()
+            };
+            let text = "a longer subject";
+            let normal = FontWeight::NORMAL;
+            let wide = fit(&style, text, 110., normal, 0xffffff);
+            let narrow = fit(&style, text, 54., normal, 0xffffff);
+            assert_eq!(wide.text, text);
+            assert!(narrow.text.ends_with('…'));
+            assert!(narrow.width <= px(54.));
+            assert_eq!(fit(&style, text, 110., normal, 0xffffff).text, text);
+            assert!(
+                fit(&large, text, 110., normal, 0xffffff)
+                    .text
+                    .ends_with('…')
+            );
+            assert_eq!(fit(&style, "edited", 110., normal, 0xffffff).text, "edited");
+            fit(&style, text, 110., normal, 0xaaaaaa);
+            fit(&style, text, 110., FontWeight::BOLD, 0xffffff);
+            // The test shaper measures both weights alike. Verify both
+            // variants, and both colors, still get their own fitted line.
+            FITTED.with_borrow(|cache| {
+                assert_eq!(
+                    cache.recent.keys().filter(|key| key.text == text).count(),
+                    5
+                );
+            });
+            Empty
+        });
+    }
 
     #[test]
     fn later_batch_arrivals_paint_below_crossing_survivors() {
