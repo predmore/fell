@@ -34,6 +34,7 @@ done
 export SWAYSOCK WAYLAND_DISPLAY="${wayland##*/}"
 export XDG_CONFIG_HOME="$XDG_RUNTIME_DIR/config" XDG_DATA_HOME="$XDG_RUNTIME_DIR/data"
 export XDG_CACHE_HOME="$XDG_RUNTIME_DIR/cache" XDG_STATE_HOME="$XDG_RUNTIME_DIR/state"
+export FELL_FRAME_LOG="$out/frames.jsonl"
 export FELL_WINDOW=1440x900 FELL_OMARCHY_THEME="$XDG_RUNTIME_DIR/theme/colors.toml"
 mkdir -p "${FELL_OMARCHY_THEME%/*}" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
 theme() {
@@ -61,17 +62,19 @@ sleep .5
 mouse 230 144 1
 grim "$out/dark-before.png"
 toggle() {
-    wtype -k space -s 140 -M shift -k slash -m shift -s 140 -k p
+    wtype -k space -s 90 -k question -s 90 -k p
 }
+mouse 500 887 3
+grim "$out/mouse-on.png"
+mouse 1370 887 1
+grim "$out/mouse-off.png"
 toggle
-sleep .5
-wtype -d 90 jjj
 sleep .5
 grim "$out/dark-after.png"
 mouse 1370 887 1
 theme catppuccin-latte
 grim "$out/light-before.png"
-wtype -k Escape -s 130 -M shift -k semicolon -m shift -s 130 'frame times' -s 300 -k Return
+wtype -k Escape -s 130 -k colon -s 130 'frame times' -s 300 -k Return
 sleep .7
 grim "$out/light-after.png"
 mouse 1370 887 1
