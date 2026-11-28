@@ -85,7 +85,9 @@ jobs:
           shared-key: artifacts
           save-if: 'false'
       - name: Build release app
-        run: cargo build --locked --release -p fell --bin fell
+        run: |
+          cargo build --locked --release -p fell --bin fell
+          install -Dm755 target/release/fell "$RUNNER_TEMP/fell-inbox-app/fell"
       - name: Build benchmark executable
         run: |
           output="$RUNNER_TEMP/fell-bench-build.jsonl"
@@ -106,7 +108,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fell-inbox-app
-          path: target/release/fell
+          path: ${{ runner.temp }}/fell-inbox-app/fell
           if-no-files-found: error
           retention-days: 7
 

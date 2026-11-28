@@ -1,4 +1,4 @@
-//! An opt-in readout of the inbox frame interval measured by FELL_FRAME_LOG.
+//! Opt-in inbox timings from render start through CPU paint.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;

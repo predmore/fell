@@ -189,9 +189,13 @@ def warm_shaders(args, root, env):
         [args.binary, "--trace", "--demo"], env=warm_env, stdout=log, stderr=log,
     ) as app:
         path = wait_for(app, "shader warmup trace", lambda: next(traces.glob("*.jsonl"), None))
-        wait_for(app, "shader warmup presentation", lambda: any(
-            event["event"] == "usable_inbox_presented" for event in read_events(path)
-        ), timeout=30)
+        def warmed():
+            milestones = {event["event"] for event in read_events(path)}
+            return "usable_inbox_presented" in milestones or {
+                "usable_inbox_paint", "presentation_unavailable",
+            } <= milestones
+
+        wait_for(app, "shader warmup frame", warmed, timeout=30)
 
 
 def replay(args):
