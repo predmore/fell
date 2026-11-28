@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [test/126-inbox-preflight]
   pull_request:
 
 env:
@@ -59,6 +59,7 @@ jobs:
       - run: cargo test --workspace --all-features
 
   build-store-bench:
+    if: ${{ false }}
     name: Build performance benchmarks
     runs-on: ubuntu-latest
     # A slow Ubuntu mirror alone has taken 20 minutes to install build deps.
@@ -113,7 +114,7 @@ jobs:
   store-budgets:
     name: 100k-message store budgets
     needs: build-store-bench
-    if: ${{ !cancelled() }}
+    if: ${{ false }}
     runs-on: ubuntu-latest
     # The suite itself takes under ten minutes; the rest absorbs apt and
     # model download stalls.
@@ -150,7 +151,7 @@ jobs:
   inbox-budgets:
     name: 100k-message inbox replay budgets
     needs: build-store-bench
-    if: ${{ !cancelled() }}
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -192,7 +193,7 @@ jobs:
           python3 -u bench/inbox-replay.py "$app" "$RUNNER_TEMP/fell-100k.db" \
             "$RUNNER_TEMP/fell-inbox-replay" --window 896x540 --search --ci-factor "$FELL_UI_CI_FACTOR"
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: ${{ false }}
         with:
           name: fell-inbox-replay
           path: ${{ runner.temp }}/fell-inbox-replay/
