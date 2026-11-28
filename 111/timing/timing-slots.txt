@@ -1,0 +1,5 @@
+light1
+light2
+slot1
+slot2
+slot3

@@ -1,0 +1,32 @@
+{"event":"process_start","at_ms":0}
+{"event":"window_created","at_ms":1482.109}
+{"event":"first_paint","at_ms":1552.068}
+{"event":"store_opened","at_ms":2033.453}
+{"event":"presentation_commit_discarded","at_ms":2198.821}
+{"event":"presentation_commit_discarded","at_ms":2262.703}
+{"event":"presentation_commit_discarded","at_ms":2262.720}
+{"event":"usable_inbox_paint","at_ms":2634.887}
+{"event":"first_frame_presented","at_ms":2672.877}
+{"event":"usable_inbox_presented","at_ms":2672.877}
+{"event":"key_received","key_id":0,"action":"Next","at_ms":40493.585}
+{"event":"key_painted","key_id":0,"action":"Next","at_ms":40493.585,"latency_ms":107.619}
+{"event":"key_received","key_id":1,"action":"Open conversation","at_ms":40671.105}
+{"event":"key_painted","key_id":1,"action":"Open conversation","at_ms":40671.105,"latency_ms":176.839}
+{"event":"key_presented","key_id":0,"action":"Next","at_ms":40493.585,"latency_ms":179.866}
+{"event":"presentation_commit_discarded","at_ms":41396.348}
+{"event":"presentation_commit_discarded","at_ms":41396.375}
+{"event":"presentation_commit_discarded","at_ms":41523.821}
+{"event":"presentation_commit_discarded","at_ms":41607.629}
+{"event":"presentation_commit_discarded","at_ms":41694.096}
+{"event":"presentation_commit_discarded","at_ms":41779.135}
+{"event":"key_presented","key_id":1,"action":"Open conversation","at_ms":40671.105,"latency_ms":1189.146}
+{"event":"key_received","key_id":2,"action":"Back to list","at_ms":47744.211}
+{"event":"key_painted","key_id":2,"action":"Back to list","at_ms":47744.211,"latency_ms":1525.875}
+{"event":"presentation_commit_discarded","at_ms":49445.689}
+{"event":"presentation_commit_discarded","at_ms":49445.705}
+{"event":"key_presented","key_id":2,"action":"Back to list","at_ms":47744.211,"latency_ms":1894.300}
+{"event":"key_received","key_id":3,"action":"Open conversation","at_ms":50816.530}
+{"event":"key_painted","key_id":3,"action":"Open conversation","at_ms":50816.530,"latency_ms":48.563}
+{"event":"presentation_commit_discarded","at_ms":50945.242}
+{"event":"presentation_commit_discarded","at_ms":50945.259}
+{"event":"key_presented","key_id":3,"action":"Open conversation","at_ms":50816.530,"latency_ms":210.630}
