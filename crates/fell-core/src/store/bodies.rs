@@ -287,6 +287,64 @@ impl StoredParts {
         self.mime_parts.as_deref()
     }
 
+    /// Save the MIME source of an unresolved fingerprint join, keyed by
+    /// the original Message-ID even if sync wrote to its keeper row.
+    pub(super) fn save_for_echo(
+        &self,
+        conn: &Connection,
+        account: &AccountId,
+        id: &str,
+    ) -> Result<bool> {
+        let Some(list) = &self.mime_parts else {
+            return Ok(false);
+        };
+        let wrote = conn.prepare_cached(
+            "INSERT INTO list_echo_bodies
+                (account_id, message_id, codec, html, plain, bulk_headers, parts_listed, withheld)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0)
+             ON CONFLICT(account_id, message_id) DO UPDATE SET
+                codec = excluded.codec,
+                html = coalesce(excluded.html, list_echo_bodies.html),
+                plain = coalesce(excluded.plain, list_echo_bodies.plain),
+                bulk_headers = CASE WHEN excluded.html IS NOT NULL OR excluded.plain IS NOT NULL
+                                    THEN excluded.bulk_headers ELSE list_echo_bodies.bulk_headers END,
+                parts_listed = 1,
+                structure_copy = NULL,
+                withheld = 0
+             WHERE excluded.html IS NOT NULL OR excluded.plain IS NOT NULL
+                OR list_echo_bodies.parts_listed != 1",
+        )?
+        .execute(params![
+            account.as_str(),
+            id,
+            CODEC_DEFLATE,
+            self.html,
+            self.plain,
+            self.bulk_headers
+        ])?;
+        if wrote == 0 {
+            return Ok(false);
+        }
+        conn.prepare_cached(
+            "DELETE FROM list_echo_parts WHERE account_id = ?1 AND message_id = ?2",
+        )?
+        .execute(params![account.as_str(), id])?;
+        for (position, part) in list.iter().enumerate() {
+            insert_part(
+                conn,
+                "INSERT INTO list_echo_parts (account_id, message_id, section, position,
+                    role, mime_type, filename, size, encoded_size, encoding, content_id,
+                    disposition, nested)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                rusqlite::types::Value::Text(account.as_str().to_string()),
+                id,
+                position,
+                part,
+            )?;
+        }
+        Ok(true)
+    }
+
     /// Replace the parts saved for undo on every open action that removed
     /// `message_id`, as a later copy of it replaces the saved body text. A
     /// copy with no text body (only files) replaces the part list and

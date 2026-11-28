@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS message_copies (
     flagged INTEGER,
     seen_handled INTEGER NOT NULL DEFAULT 0,
     keywords TEXT NOT NULL DEFAULT '',
+    -- Server Message-ID, even when several deliveries back one store row.
+    source_message_id TEXT,
     PRIMARY KEY (account_id, mailbox, uidvalidity, uid)
 );
 
@@ -68,7 +70,7 @@ CREATE TABLE IF NOT EXISTS copy_orphans (
 /// Create the tables. The first time, record the one copy each row and alias
 /// already names, so mail synced before this table existed can still go.
 pub(super) fn ensure_copies(conn: &Connection) -> Result<()> {
-    if has_flag_column(conn, "keywords")? {
+    if has_flag_column(conn, "keywords")? && has_flag_column(conn, "source_message_id")? {
         return conn.execute_batch(COPIES_SCHEMA).map_err(Into::into);
     }
     // One transaction: a large mailbox is not one commit per row, and a
@@ -82,6 +84,7 @@ pub(super) fn ensure_copies(conn: &Connection) -> Result<()> {
         ("flagged", "INTEGER"),
         ("seen_handled", "INTEGER NOT NULL DEFAULT 0"),
         ("keywords", "TEXT NOT NULL DEFAULT ''"),
+        ("source_message_id", "TEXT"),
     ] {
         if !has_flag_column(&tx, name)? {
             tx.execute_batch(&format!(
@@ -215,18 +218,20 @@ pub(super) fn record(conn: &Connection, message: &Message) -> Result<()> {
     };
     conn.execute(
         "INSERT INTO message_copies
-            (account_id, mailbox, uidvalidity, uid, message_id, folder)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            (account_id, mailbox, uidvalidity, uid, message_id, folder, source_message_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(account_id, mailbox, uidvalidity, uid) DO UPDATE SET
             message_id = excluded.message_id,
-            folder = excluded.folder",
+            folder = excluded.folder,
+            source_message_id = excluded.source_message_id",
         params![
             message.account_id.as_str(),
             copy.mailbox,
             copy.uidvalidity,
             copy.uid,
             stored.canonical_id,
-            copy.folder
+            copy.folder,
+            message.headers.message_id.as_str(),
         ],
     )?;
     super::sent::copy_arrived(
@@ -335,7 +340,9 @@ pub(super) fn repoint(
     to: &str,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE message_copies SET message_id = ?3 WHERE account_id = ?1 AND message_id = ?2",
+        "UPDATE message_copies SET message_id = ?3,
+             source_message_id = coalesce(source_message_id, message_id)
+         WHERE account_id = ?1 AND message_id = ?2",
         params![account_id.as_str(), from, to],
     )?;
     conn.execute(
@@ -555,9 +562,13 @@ pub(super) fn link(
     }
     let inserted = conn
         .prepare_cached(
-            "INSERT OR IGNORE INTO message_copies
-            (account_id, mailbox, uidvalidity, uid, message_id, folder)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO message_copies
+            (account_id, mailbox, uidvalidity, uid, message_id, folder, source_message_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(account_id, mailbox, uidvalidity, uid) DO UPDATE SET
+             source_message_id = excluded.source_message_id
+         WHERE message_copies.message_id = excluded.message_id
+           AND message_copies.source_message_id IS NULL",
         )?
         .execute(params![
             account_id.as_str(),
@@ -565,7 +576,8 @@ pub(super) fn link(
             copy.uidvalidity,
             copy.uid,
             row,
-            copy.folder
+            copy.folder,
+            message_id.as_str(),
         ])?;
     super::sent::copy_arrived(conn, account_id, &row, &copy.folder)?;
     if inserted != 0 && super::views::has_view(conn, account_id, &copy.mailbox)? {

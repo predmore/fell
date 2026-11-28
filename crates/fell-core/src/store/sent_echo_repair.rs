@@ -55,6 +55,7 @@ pub(super) fn on_open(conn: &Connection) -> Result<()> {
             None => FolderRoles::from_names(&summaries::folder_names(&tx, &account_id)?),
         };
         if repair_account(&tx, &account_id, &roles)? {
+            super::list_echoes::recheck(&tx, &account_id)?;
             threads::rethread_dirty(&tx, &account_id)?;
         }
         if !had_sent_listing {
@@ -152,15 +153,16 @@ fn repair_account(conn: &Connection, account_id: &AccountId, roles: &FolderRoles
         // The general finder also handles same-parent list echoes outside
         // Sent. This repair requires the Sent original and a distinct echo.
         if echo
+            .row
             .folders
             .split('\u{1e}')
             .any(|folder| roles.is(FolderRole::Sent, folder))
-            || !(list_is_set(&echo.list_id) || subject_has_list_prefix(&echo.subject))
+            || !(list_is_set(&echo.row.list_id) || subject_has_list_prefix(&echo.row.subject))
         {
             continue;
         }
         let mut incoming: Message = echo_by_id.query_row(
-            params![account_id.as_str(), echo.canonical_id],
+            params![account_id.as_str(), echo.row.canonical_id],
             row_to_message,
         )?;
         // Require a unique match in both directions. Two sends of the same
@@ -169,21 +171,21 @@ fn repair_account(conn: &Connection, account_id: &AccountId, roles: &FolderRoles
             conn,
             &incoming,
             &fingerprint,
-            Some(&echo.canonical_id),
+            Some(&echo.row.canonical_id),
             true,
             &mut merge_roles,
         )?
         else {
             continue;
         };
-        if keeper.canonical_id != original_id {
+        if keeper.row.canonical_id != original_id {
             continue;
         }
         let protected = match &protected {
             Some(ids) => ids,
             None => protected.insert(protected_messages(conn, account_id)?),
         };
-        if protected.contains(original_id) || protected.contains(&echo.canonical_id) {
+        if protected.contains(original_id) || protected.contains(&echo.row.canonical_id) {
             continue;
         }
         // Do not mark unread mail read as a side effect of upgrading. The
@@ -192,9 +194,9 @@ fn repair_account(conn: &Connection, account_id: &AccountId, roles: &FolderRoles
         absorb_duplicate(
             conn,
             &incoming,
-            &echo,
+            &echo.row,
             &keeper,
-            echo.date_from_arrival,
+            echo.row.date_from_arrival,
             &mut merge_roles,
         )?;
         changed = true;

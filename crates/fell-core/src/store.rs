@@ -31,6 +31,7 @@ mod imap_namespace;
 pub(crate) mod inbox_arrivals;
 pub(crate) mod intents;
 pub(crate) mod keywords;
+mod list_echoes;
 mod part_cache;
 mod roles;
 mod sent;
@@ -680,8 +681,9 @@ impl Store {
         keywords::upgrade_undo_schema(&conn)?;
         bodies::ensure_bodies(&conn)?;
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_messages_fingerprint
-                ON messages(account_id, body_fingerprint);
+            "CREATE INDEX IF NOT EXISTS idx_messages_fingerprint_date
+                ON messages(account_id, body_fingerprint, date_unix);
+             DROP INDEX IF EXISTS idx_messages_fingerprint;
              -- Per-thread lookups ordered by date (folder lists pick each
              -- thread's first subject and latest sender). Without it SQLite
              -- walks every message in the account once per thread.
@@ -716,6 +718,7 @@ impl Store {
         crate::outbox::ensure_schema(&outbox_tx)?;
         outbox_tx.commit()?;
         threads::ensure_thread_schema(&conn)?;
+        list_echoes::ensure_schema(&conn)?;
         // Version 3 is stamped only after the fingerprint backfill finishes.
         // Batches commit on their own so a large mailbox is not one transaction.
         let version = schema_version(&conn)?
@@ -1144,6 +1147,9 @@ impl Store {
         }
         let has_arrivals = !delta.messages.is_empty();
         let mut rethread = has_arrivals;
+        if has_arrivals {
+            list_echoes::recheck(&tx, account_id)?;
+        }
         for message_id in &delta.too_large {
             if let Some(canonical) = canonical_id_on(&tx, account_id, message_id)? {
                 bodies::mark_withheld(&tx, account_id, &canonical)?;
@@ -1311,6 +1317,7 @@ impl Store {
         conn: &Connection,
         account_id: &AccountId,
     ) -> Result<HashMap<MessageId, ThreadId>> {
+        list_echoes::recheck(conn, account_id)?;
         #[cfg(test)]
         if self.full_rethread.get() {
             threads::index_queued_subjects(conn)?;
@@ -3402,10 +3409,11 @@ fn insert_arrival(
             let gained_inbox =
                 absorb_duplicate(conn, message, &stored, &other, date_from_arrival, roles)?;
             return Ok(ArrivalWrite::Folded {
-                keeper: other.canonical_id,
+                keeper: other.row.canonical_id,
                 gained_inbox,
             });
         }
+        list_echoes::refresh_source(conn, message)?;
         let gained_inbox = write_kept(
             conn,
             message,
@@ -3420,12 +3428,26 @@ fn insert_arrival(
         )?;
         return Ok(ArrivalWrite::Updated { gained_inbox });
     }
-    if let Some(stored) = find_list_collapse(conn, message, &fingerprint, None, false, roles)? {
+    if let Some(hit) = find_list_collapse(conn, message, &fingerprint, None, false, roles)? {
+        let stored = &hit.row;
+        if hit.pending.is_some() {
+            // Stage the incoming copy with the same fields and MIME parts
+            // it would have had as an independent message.
+            insert_new(conn, message, &fingerprint, date_from_arrival)?;
+            let (source, _) = find_stored(conn, &message.account_id, &message.headers.message_id)?
+                .expect("source just inserted");
+            let gained_inbox =
+                absorb_duplicate(conn, message, &source, &hit, date_from_arrival, roles)?;
+            return Ok(ArrivalWrite::Folded {
+                keeper: hit.row.canonical_id,
+                gained_inbox,
+            });
+        }
         remember_alias(conn, message, &stored.canonical_id)?;
         let gained_inbox = write_kept(
             conn,
             message,
-            &stored,
+            stored,
             CopySource {
                 alias: true,
                 date_from_arrival,
@@ -3435,7 +3457,7 @@ fn insert_arrival(
             roles,
         )?;
         return Ok(ArrivalWrite::Folded {
-            keeper: stored.canonical_id,
+            keeper: hit.row.canonical_id,
             gained_inbox,
         });
     }
@@ -3966,7 +3988,7 @@ fn find_stored(
     account_id: &AccountId,
     message_id: &MessageId,
 ) -> Result<Option<(Arrival, bool)>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {ARRIVAL_COLS}, 0
          FROM messages m
          WHERE m.account_id = ?1 AND m.message_id = ?2
@@ -3989,14 +4011,21 @@ fn find_stored(
 }
 
 /// Six hours. A list echo of one send, not next week's copy of the same text.
-const LIST_ECHO_WINDOW_SECS: u64 = 6 * 60 * 60;
+const LIST_ECHO_WINDOW_SECS: i64 = 6 * 60 * 60;
+/// A repeated boilerplate body can index many otherwise plausible posts.
+const MAX_REWRITE_CANDIDATES: usize = 16;
+
+struct ListCollapse {
+    row: Arrival,
+    pending: Option<list_echoes::Pending>,
+}
 
 /// Same sender, exact body fingerprint, and a delivery this close.
 ///
 /// One side must be a list rewrite, and Proton conversation ids must be absent
 /// or equal. A short reply joins only when it is the same post. A longer list
-/// copy joins a Sent copy only when the subject key matches; a different
-/// parent is still that post. Any other pair must share the subject key and
+/// copy joins a Sent copy with the same subject unless the headers identify
+/// separate parent chains. Any other pair must share the subject key and
 /// parent. More than one candidate stays as separate rows.
 fn find_list_collapse(
     conn: &Connection,
@@ -4005,22 +4034,35 @@ fn find_list_collapse(
     exclude: Option<&str>,
     unlabeled_ok: bool,
     role_lookup: &mut MergeRoles<'_>,
-) -> Result<Option<Arrival>> {
-    if fingerprint.is_empty() {
+) -> Result<Option<ListCollapse>> {
+    if fingerprint.is_empty() || message.headers.date_unix == 0 {
         return Ok(None);
     }
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {ARRIVAL_COLS}
          FROM messages m
-         WHERE m.account_id = ?1 AND m.body_fingerprint = ?2 AND m.body_fingerprint != ''"
+         WHERE m.account_id = ?1 AND m.body_fingerprint = ?2
+           AND m.date_unix BETWEEN ?3 AND ?4 AND m.date_unix != 0"
     ))?;
     let rows = stmt.query_map(
-        params![message.account_id.as_str(), fingerprint],
+        params![
+            message.account_id.as_str(),
+            fingerprint,
+            message
+                .headers
+                .date_unix
+                .saturating_sub(LIST_ECHO_WINDOW_SECS),
+            message
+                .headers
+                .date_unix
+                .saturating_add(LIST_ECHO_WINDOW_SECS),
+        ],
         map_arrival,
     )?;
     let incoming_list = list_is_set(&message.list_id);
     let mut incoming_keys = None;
     let mut fallback_roles = None;
+    let mut rewrites = 0;
     let mut found = None;
     for row in rows {
         let stored = row?;
@@ -4028,7 +4070,6 @@ fn find_list_collapse(
         if exclude == Some(stored.canonical_id.as_str())
             || (!incoming_list && !stored_list && !unlabeled_ok)
             || !same_sender(&message.headers.from.email, &stored.from_email)
-            || !dates_within_echo_window(stored.date_unix, message.headers.date_unix)
             || !proton_compatible(
                 &stored.proton_conversation_id,
                 &message.headers.proton_conversation_id,
@@ -4055,33 +4096,64 @@ fn find_list_collapse(
         if short && (both_list || !same_parent) {
             continue;
         }
-        // A long list echo with the same parent already matches. The Sent
-        // role only matters for the remaining plausible Sent/list pairs.
-        let matches = if !short && either_list && same_parent {
-            true
-        } else if !both_list
-            && (either_list
-                || subject_has_list_prefix(&message.headers.subject)
-                || subject_has_list_prefix(&stored.subject))
-        {
-            let roles = role_lookup.resolve(conn, message, &mut fallback_roles)?;
-            sent_list_echo(message, &stored, incoming_list, stored_list, short, roles)
-        } else {
-            false
-        };
-        if matches {
-            if found.is_some() {
-                return Ok(None);
+        let same_list_parent = !short && either_list && same_parent;
+        // The same-parent policy remains independent of the Sent role.
+        // When both In-Reply-To fields are absent, References can still
+        // distinguish two Sent/list replies.
+        let check_references = same_list_parent
+            && message
+                .headers
+                .in_reply_to
+                .as_ref()
+                .is_none_or(|id| id.as_str().is_empty())
+            && (!message.headers.references.is_empty() || !stored.references_header.is_empty());
+        let mut pending = None;
+        if !same_list_parent || check_references {
+            let sent_side = if !both_list
+                && (either_list
+                    || subject_has_list_prefix(&message.headers.subject)
+                    || subject_has_list_prefix(&stored.subject))
+            {
+                let roles = role_lookup.resolve(conn, message, &mut fallback_roles)?;
+                sent_list_echo(message, &stored, incoming_list, stored_list, short, roles)
+            } else {
+                None
+            };
+            match sent_side {
+                Some(incoming_is_sent) if !short => {
+                    rewrites += 1;
+                    if rewrites > MAX_REWRITE_CANDIDATES {
+                        return Ok(None);
+                    }
+                    let Some(dependencies) = list_echoes::matching_parents(conn, message, &stored)?
+                    else {
+                        continue;
+                    };
+                    if !dependencies.is_empty() {
+                        pending = Some(list_echoes::Pending {
+                            dependencies,
+                            incoming_is_sent,
+                        });
+                    }
+                }
+                None if !same_list_parent => continue,
+                _ => {}
             }
-            found = Some(stored);
         }
+        if found.is_some() {
+            return Ok(None);
+        }
+        found = Some(ListCollapse {
+            row: stored,
+            pending,
+        });
     }
     let Some(only) = found else {
         return Ok(None);
     };
     // A row that already absorbed another Message-ID is not a unique target.
     // A later message with the same body stays its own row.
-    if alias_points_at(conn, &message.account_id, &only.canonical_id)? {
+    if alias_points_at(conn, &message.account_id, &only.row.canonical_id)? {
         return Ok(None);
     }
     Ok(Some(only))
@@ -4116,10 +4188,16 @@ fn absorb_duplicate(
     conn: &Connection,
     message: &Message,
     doomed: &Arrival,
-    keeper: &Arrival,
+    hit: &ListCollapse,
     date_from_arrival: Option<bool>,
     roles: &mut MergeRoles<'_>,
 ) -> Result<bool> {
+    let keeper = &hit.row;
+    if let Some(pending) = &hit.pending {
+        list_echoes::save_keeper(conn, message, keeper, pending)?;
+        list_echoes::save_source(conn, &message.account_id, &doomed.canonical_id)?;
+        list_echoes::refresh_source(conn, message)?;
+    }
     let extra_folders = split_field(&doomed.folders);
     let labels = keywords::merge(conn, &message.account_id, doomed, keeper, &message.labels)?;
     copies::repoint(
@@ -4262,7 +4340,7 @@ fn merge_backfilled_duplicates(conn: &Connection) -> Result<()> {
                 stored.date_from_arrival,
                 &mut roles,
             )?;
-            intents::finish_fold(&tx, &message.account_id, &other.canonical_id)?;
+            intents::finish_fold(&tx, &message.account_id, &other.row.canonical_id)?;
         }
         tx.commit()?;
     }
@@ -4380,7 +4458,11 @@ fn rethread_accounts(conn: &Connection) -> Result<()> {
     }
     drop(stmt);
     for account_id in accounts {
-        threads::rethread_all(conn, &AccountId(account_id))?;
+        let tx = begin_immediate(conn)?;
+        let account = AccountId(account_id);
+        list_echoes::recheck(&tx, &account)?;
+        threads::rethread_all(&tx, &account)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -4409,7 +4491,7 @@ fn sent_list_echo(
     stored_list: bool,
     short: bool,
     roles: &FolderRoles,
-) -> bool {
+) -> Option<bool> {
     let incoming_sent = incoming
         .folders
         .iter()
@@ -4419,14 +4501,16 @@ fn sent_list_echo(
         .split('\u{1e}')
         .any(|f| roles.is(FolderRole::Sent, f));
     if incoming_sent == stored_sent {
-        return false;
+        return None;
     }
     let (listed, subject) = if stored_sent {
         (incoming_list, incoming.headers.subject.as_str())
     } else {
         (stored_list, stored.subject.as_str())
     };
-    listed || (!(short && (incoming_list || stored_list)) && subject_has_list_prefix(subject))
+    let is_echo =
+        listed || (!(short && (incoming_list || stored_list)) && subject_has_list_prefix(subject));
+    is_echo.then_some(incoming_sent)
 }
 
 /// Both copies name the same `In-Reply-To`, or both have none.
@@ -4579,12 +4663,6 @@ fn fingerprint_of(body: Option<&str>) -> String {
         Some(text) if !text.trim().is_empty() => body_fingerprint(text),
         _ => String::new(),
     }
-}
-
-/// Both copies need a real timestamp. Zero is "no date", not the Unix epoch,
-/// so two undated messages are not within six hours of each other.
-fn dates_within_echo_window(stored: i64, incoming: i64) -> bool {
-    stored != 0 && incoming != 0 && stored.abs_diff(incoming) <= LIST_ECHO_WINDOW_SECS
 }
 
 fn clean_list_id(value: &Option<String>) -> Option<String> {
@@ -9079,6 +9157,213 @@ mod tests {
         assert!(!message_row_present(&store, "echo@x"));
     }
 
+    fn sent_and_rewritten_echo() -> (Message, Message) {
+        let body = "Looks right to me, merging this afternoon.";
+        let mut sent = msg("sent@x", None, Some("patch@x"), "Re: Patch", body);
+        sent.folders = vec!["Sent".into()];
+        sent.remote_id = RemoteId("imap:1:2:Sent".into());
+        sent.labels = vec!["sent label".into()];
+        let mut echo = msg(
+            "echo@x",
+            None,
+            Some("patch-list@x"),
+            "[list] Re: Patch",
+            body,
+        );
+        echo.list_id = Some("list.example".into());
+        echo.folders = vec!["INBOX".into()];
+        echo.remote_id = RemoteId("imap:1:3:INBOX".into());
+        echo.labels = vec!["list label".into()];
+        (sent, echo)
+    }
+
+    fn echo_delta(store: &Store, messages: Vec<Message>) {
+        store
+            .apply_delta(
+                &account().id,
+                &MailboxDelta {
+                    messages,
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn sent_echo_joins_its_rewritten_parent_in_one_batch() {
+        for parents_first in [true, false] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let mut parent_alias = msg(
+                "patch-alias@x",
+                None,
+                None,
+                "[list] Patch",
+                "Patch original",
+            );
+            parent_alias.list_id = Some("list.example".into());
+            let mut list_parent = msg(
+                "patch-list@x",
+                None,
+                None,
+                "[list] Patch",
+                "Patch as delivered",
+            );
+            list_parent.headers.references = vec![MessageId::new("patch-alias@x")];
+            let messages = if parents_first {
+                vec![list_parent, root, parent_alias, sent, echo]
+            } else {
+                vec![sent, echo, list_parent, root, parent_alias]
+            };
+            echo_delta(&store, messages);
+            assert_eq!(
+                alias_target(&store, "patch-alias@x").as_deref(),
+                Some("patch@x")
+            );
+            assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+            assert!(!message_row_present(&store, "echo@x"));
+        }
+    }
+
+    #[test]
+    fn sent_echo_stays_apart_when_known_parent_chains_disagree() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        // Proton grouped both roots in the same thread. That does not make
+        // these replies to two independent originals copies of one post.
+        let root = msg("patch@x", Some("shared"), None, "Patch", "Patch original");
+        let other = msg(
+            "patch-list@x",
+            Some("shared"),
+            None,
+            "Patch",
+            "Another patch",
+        );
+        assert_eq!(
+            store.upsert_message(&root).unwrap(),
+            store.upsert_message(&other).unwrap()
+        );
+
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        // Some senders supply only References.
+        for message in [&mut sent, &mut echo] {
+            message.headers.references = message.headers.in_reply_to.take().into_iter().collect();
+        }
+        echo_delta(&store, vec![sent, echo]);
+        assert!(message_row_present(&store, "sent@x"));
+        assert!(message_row_present(&store, "echo@x"));
+        assert_eq!(alias_target(&store, "echo@x"), None);
+    }
+
+    #[test]
+    fn same_parent_list_copies_keep_joining_without_sent() {
+        for from_two_lists in [true, false] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (mut first, mut second) = sent_and_rewritten_echo();
+            first.folders = vec!["INBOX".into()];
+            first.remote_id = RemoteId("imap:1:2:INBOX".into());
+            if from_two_lists {
+                first.list_id = Some("another-list.example".into());
+            }
+            second.headers.in_reply_to = first.headers.in_reply_to.clone();
+            second
+                .headers
+                .references
+                .clone_from(&first.headers.references);
+
+            echo_delta(&store, vec![first, second]);
+            assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        }
+    }
+
+    #[test]
+    fn a_later_parent_splits_a_tentative_sent_echo_in_either_arrival_order() {
+        for sent_first in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("list-echo.sqlite");
+            let store = Store::open(&path).unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (mut sent, mut echo) = sent_and_rewritten_echo();
+            sent.parts = Some(crate::MessageParts {
+                html: Some("<p>Sent version</p>".into()),
+                ..Default::default()
+            });
+            echo.parts = Some(crate::MessageParts {
+                html: Some("<p>List version</p>".into()),
+                ..Default::default()
+            });
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            let (first, second) = if sent_first {
+                (sent.clone(), echo.clone())
+            } else {
+                (echo.clone(), sent.clone())
+            };
+            echo_delta(&store, vec![root, first.clone(), second.clone()]);
+            let first_id = first.headers.message_id.as_str();
+            let second_id = second.headers.message_id.as_str();
+            assert_eq!(alias_target(&store, second_id).as_deref(), Some(first_id));
+            echo.parts.as_mut().unwrap().html = Some("<p>Refetched list version</p>".into());
+            let reply = msg("reply@x", None, Some("echo@x"), "Re: Patch", "List reply");
+            echo_delta(&store, vec![echo.clone(), reply.clone()]);
+            assert_eq!(alias_target(&store, second_id).as_deref(), Some(first_id));
+            drop(store);
+            // The decision survives a restart between sync passes.
+            let store = Store::open(&path).unwrap();
+            let child = msg("child@x", None, Some("reply@x"), "Re: Patch", "Followup");
+            echo_delta(&store, vec![child.clone(), other.clone()]);
+            assert_eq!(alias_target(&store, second_id), None);
+            assert_ne!(
+                store
+                    .thread_for_message(&account().id, &sent.headers.message_id)
+                    .unwrap(),
+                store
+                    .thread_for_message(&account().id, &echo.headers.message_id)
+                    .unwrap()
+            );
+            for descendant in [reply, child] {
+                assert_eq!(
+                    store
+                        .thread_for_message(&account().id, &descendant.headers.message_id)
+                        .unwrap(),
+                    store
+                        .thread_for_message(&account().id, &echo.headers.message_id)
+                        .unwrap(),
+                );
+            }
+            for source in [&sent, &echo] {
+                let id = &source.headers.message_id;
+                let found = listed(&store)
+                    .into_iter()
+                    .find(|row| row.headers.message_id == *id)
+                    .unwrap();
+                assert_eq!(found.headers.in_reply_to, source.headers.in_reply_to);
+                assert_eq!(found.headers.subject, source.headers.subject);
+                assert_eq!(found.folders, source.folders);
+                assert_eq!(found.labels, source.labels);
+                assert_eq!(
+                    super::bodies::read(&store.conn, &account().id, id.as_str())
+                        .unwrap()
+                        .unwrap()
+                        .html,
+                    source.parts.as_ref().unwrap().html,
+                );
+                let copy = crate::imap::parse_remote_id(&source.remote_id.0).unwrap();
+                assert_eq!(
+                    super::copies::row_of(&store.conn, &account().id, &copy)
+                        .unwrap()
+                        .as_deref(),
+                    Some(id.as_str()),
+                );
+            }
+            echo_delta(&store, vec![sent, echo, other]);
+            assert_eq!(alias_target(&store, second_id), None);
+        }
+    }
+
     /// Insert a row as an older Fell stored it, before the copies were joined.
     fn insert_raw_row(
         store: &Store,
@@ -9154,12 +9439,18 @@ mod tests {
         // are one message: exactly one of the two rows stays.
         assert!(message_row_present(&store, "sent-a@x"));
         assert_eq!(alias_target(&store, "sent-a@x"), None);
-        let b_rows = ["sent-b@x", "list-b@x"]
+        assert_eq!(
+            alias_target(&store, "sent-b@x").as_deref(),
+            Some("list-b@x")
+        );
+        assert!(!message_row_present(&store, "sent-b@x"));
+        let rows = listed(&store);
+        assert_eq!(rows.len(), 2);
+        let echo = rows
             .iter()
-            .filter(|id| message_row_present(&store, id))
-            .count();
-        assert_eq!(b_rows, 1);
-        assert_eq!(listed(&store).len(), 2);
+            .find(|row| row.headers.message_id.as_str() == "list-b@x")
+            .unwrap();
+        assert_eq!(echo.folders, ["INBOX", "Sent"]);
     }
 
     #[test]
