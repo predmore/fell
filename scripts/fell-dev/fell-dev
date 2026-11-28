@@ -99,8 +99,12 @@ mac_main() {
   exists() { orb list -q 2>/dev/null | grep -qx "$1"; }
   machine() {
     if [[ -n ${FELL_DEV_MACHINE:-} ]]; then echo "$FELL_DEV_MACHINE"; return; fi
-    local m; m=$(bound)
-    if [[ -n $m ]] && exists "$m"; then echo "$m"; else echo "$BASE"; fi
+    local m machines; m=$(bound)
+    [[ -n $m ]] || { echo "$BASE"; return; }
+    # Fall back to the base machine only once a listing shows the clone is
+    # gone, never because the listing itself failed.
+    machines=$(orb list -q) || die "could not list OrbStack machines to find $m"
+    if grep -qx -- "$m" <<<"$machines"; then echo "$m"; else echo "$BASE"; fi
   }
   forward() {
     local m=$1; shift
@@ -265,7 +269,9 @@ linux_main() {
     done < <(ls -td "$FELL_DEV_TARGETS"/*/ 2>/dev/null)
   }
   # copy_idle_seed SEED DEST: copy SEED while holding its cargo build locks,
-  # so no build writes to it mid-copy. Fails at once if one is building.
+  # so no build writes to it mid-copy. Fails at once if one is building;
+  # if the copy itself fails, says why in seed_error.
+  seed_error=""
   copy_idle_seed() {
     local seed=$1 dest=$2 lock fd fds=() status=0
     command -v flock >/dev/null || return 1
@@ -280,7 +286,9 @@ linux_main() {
       flock -n "$fd" || { status=1; break; }
     done
     if [[ $status == 0 ]]; then
-      cp -a --reflink=always "$seed" "$dest" 2>/dev/null || status=1
+      if ! seed_error=$(cp -a --reflink=always "$seed" "$dest" 2>&1 >/dev/null); then
+        status=1
+      fi
     fi
     for fd in "${fds[@]}"; do exec {fd}<&-; done
     return "$status"
@@ -314,6 +322,10 @@ linux_main() {
           fi
         else
           rm -rf "$tmp"; mkdir -p "$dir"
+          # Busy seeds are skipped quietly; a copy that failed is worth a word.
+          if [[ -n $seed_error ]]; then
+            echo "fell-dev: could not reflink-copy a seed (${seed_error%%$'\n'*}); $(basename "$dir") starts empty" >&2
+          fi
         fi
       fi
       [[ -z ${lockfd:-} ]] || exec {lockfd}>&-

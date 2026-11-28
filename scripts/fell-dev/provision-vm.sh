@@ -57,7 +57,9 @@ mkdir -p "$conf"
 } > "$conf/env"
 vnc=$conf/wayvnc.conf
 if [[ ! -f $vnc ]]; then
-  password=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)
+  # Read every byte the pipeline makes, so nothing in it can die of SIGPIPE.
+  password=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
+  password=${password:0:16}
   (umask 077; cat > "$vnc" <<EOF
 address=127.0.0.1
 port=5911
