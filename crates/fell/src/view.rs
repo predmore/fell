@@ -9,6 +9,7 @@ mod attachment_actions;
 mod attachment_chips;
 mod diagnostics;
 pub(crate) mod disclosure;
+mod frame_readout;
 mod help;
 mod notification_actions;
 pub(crate) mod reader_links;
@@ -960,6 +961,7 @@ struct Inbox {
     frame_now: Instant,
     /// `FELL_FRAME_LOG`: frame times, for the key-to-frame budget.
     frames: Option<SharedFrameLog>,
+    frame_readout: frame_readout::FrameReadout,
     /// The folder's last rows and their thread, read ahead for a `G` and
     /// drawn unseen once ([`Self::warm_layer`]).
     warm: Option<Warm>,
@@ -1200,6 +1202,7 @@ impl Inbox {
             motion: InboxMotion::new(motion),
             frame_now: Instant::now(),
             frames: FrameLog::from_env(),
+            frame_readout: frame_readout::FrameReadout::default(),
             warm: None,
             warmed_folder: None,
             bodies: BodyCache::default(),
@@ -4994,6 +4997,9 @@ impl Inbox {
             cx.notify();
         }
         if self.session.search_editing() && self.search_edit_key(event, started, cx) {
+            if let Some(trace) = cx.try_global::<UiTrace>() {
+                trace.key(started, "Edit search");
+            }
             cx.stop_propagation();
             // Prepare the edited field as soon as input dispatch has
             // released the inbox entity. GPUI presents the prepared scene
@@ -5180,6 +5186,12 @@ impl Inbox {
         self.apply_step_with_input(step, before, false, cx);
     }
 
+    fn toggle_frame_times(&mut self, cx: &mut Context<Self>) {
+        let now = self.motion.clock.now();
+        self.frame_readout.toggle(self.motion.motion, now);
+        cx.notify();
+    }
+
     fn apply_step_with_input(
         &mut self,
         step: Step,
@@ -5232,6 +5244,9 @@ impl Inbox {
             && self.session.overlay == Overlay::None
         {
             self.queue_link_focus(false);
+        }
+        if step.toggle_frame_times {
+            self.toggle_frame_times(cx);
         }
         if let Some(
             action @ (Action::ToggleWebView
@@ -6461,6 +6476,7 @@ impl Render for Inbox {
                 StatusLabel::new(&self.theme, &self.session, reply_check, width)
             };
         let status_labels = self.status_labels.update(status, self.motion.motion, now);
+        let frame_readout = self.frame_readout.frame(self.motion.motion, now);
         self.update_link_focus(refreshing_body && self.body_refresh.is_empty(), window, cx);
         let (link_preview, link_fading) = self.reader_links.frame(
             &self.focus,
@@ -6473,6 +6489,7 @@ impl Render for Inbox {
         let (merge_feedback, merge_animating) = self.merge_feedback(real);
         self.account_arrival = self.account_arrival.filter(|fade| fade.running(now));
         let animating = self.motion.tick(now)
+            | frame_readout.as_ref().is_some_and(|frame| frame.animating)
             | self.account_arrival.is_some_and(|fade| fade.running(now))
             | conv.account_opacity.is_some()
             | link_fading
@@ -6520,6 +6537,7 @@ impl Render for Inbox {
             log.borrow_mut().render_started(real, animating);
         }
         let frames = self.frames.clone();
+        let frame_sample = self.frame_readout.sample(real, cx);
         let theme = self.theme.clone();
         let list_scroll = self.list_scroll.clone();
         let conv_scroll = self.conv_scroll.clone();
@@ -6721,6 +6739,7 @@ impl Render for Inbox {
                         }),
                 },
                 status_labels,
+                frame_readout,
                 link_preview,
                 recipient_popup,
                 account_opacity,
@@ -6740,14 +6759,28 @@ impl Render for Inbox {
             window,
             cx,
         )
-        .when_some(frames, |root, frames| {
-            frames.borrow_mut().built(Instant::now());
+        .when(frames.is_some() || frame_sample.is_some(), |root| {
+            if let Some(frames) = &frames {
+                frames.borrow_mut().built(Instant::now());
+            }
             let last = frames.clone();
             // Painted last, so it marks the end of the frame's paint.
             root.child(
                 gpui::canvas(
-                    move |_, _, _| last.borrow_mut().mark(1, Instant::now()),
-                    move |_, _, _, _| frames.borrow_mut().painted(Instant::now()),
+                    move |_, _, _| {
+                        if let Some(frames) = last {
+                            frames.borrow_mut().mark(1, Instant::now());
+                        }
+                    },
+                    move |_, _, _, cx| {
+                        let painted = Instant::now();
+                        if let Some(sample) = frame_sample {
+                            sample.painted(painted, cx);
+                        }
+                        if let Some(frames) = frames {
+                            frames.borrow_mut().painted(painted);
+                        }
+                    },
                 )
                 .absolute()
                 .size_0(),
@@ -6871,6 +6904,7 @@ struct Shown<'a> {
     cached_preview: Option<(u64, gpui::AnyView)>,
     list: ListContent,
     status_labels: StatusLabelsFrame,
+    frame_readout: Option<frame_readout::Frame>,
     link_preview: reader_links::PreviewFrame,
     recipient_popup: Option<gpui::Deferred>,
     account_opacity: f32,
@@ -7080,6 +7114,7 @@ fn shell(
         cached_preview,
         list,
         status_labels,
+        frame_readout,
         link_preview,
         recipient_popup,
         account_opacity,
@@ -7359,15 +7394,29 @@ fn shell(
                     )
                 }),
         )
-        .child(status_bar(
-            &theme,
-            session,
-            status,
-            status_labels,
-            link_preview,
-            width,
-            window,
-        ))
+        .child(
+            status_bar(
+                &theme,
+                session,
+                status,
+                (
+                    status_labels,
+                    frame_readout.map(|frame| {
+                        frame.draw(&theme, width, status_font_size(&theme), window, cx)
+                    }),
+                ),
+                link_preview,
+                width,
+                window,
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|inbox, _, _, cx| {
+                    inbox.toggle_frame_times(cx);
+                    cx.stop_propagation();
+                }),
+            ),
+        )
         .children(leaving)
         .when(
             session.which_visible && session.overlay == Overlay::None && !session.chord.is_empty(),
@@ -13166,14 +13215,17 @@ impl StatusLabelsFrame {
     }
 }
 
-/// Mode, sync state and one notice. At rest there are no key hints
-/// (docs/ux.md, Quiet): the right side shows only what the reader is
-/// typing, a count or a chord's prefix, while which-key lists the rest.
+fn status_font_size(theme: &Theme) -> f32 {
+    (theme.ui_px - 1.0).max(12.0)
+}
+
+/// Mode, sync state and one notice. Which-key and the optional frame
+/// readout use the trailing room.
 fn status_bar(
     theme: &Theme,
     session: &Session,
     status: StatusMotion,
-    labels: StatusLabelsFrame,
+    (labels, frame_readout): (StatusLabelsFrame, Option<(f32, gpui::Div)>),
     link_preview: reader_links::PreviewFrame,
     width: f32,
     window: &Window,
@@ -13199,11 +13251,13 @@ fn status_bar(
     } else {
         format!("{} ", session.count)
     };
-    let size = (theme.ui_px - 1.0).max(12.0);
+    let size = status_font_size(theme);
     let ui = theme.ui_family.as_ref();
     let mono = theme.mono_family.as_ref();
     let hint_opacity = status.hints;
     let (padding, gap) = if width < 420. { (8., 6.) } else { (14., 12.) };
+    let readout_room = frame_readout.as_ref().map_or(0., |(width, _)| width + gap);
+    let width = width - readout_room;
     let mode_width = bar_px(window, session.mode_label(), size, mono);
     let dot_width = bar_px(window, "·", size, ui);
     let outage = session.worker_outage();
@@ -13518,13 +13572,14 @@ fn status_bar(
                     .absolute()
                     .top(px(0.))
                     .bottom(px(0.))
-                    .right(px(padding))
+                    .right(px(padding + readout_room))
                     .flex()
                     .items_center()
                     .child(hints),
             ),
             _ => bar,
         })
+        .children(frame_readout.map(|(_, readout)| readout))
 }
 
 fn overlay_live_draft(
@@ -15949,7 +16004,7 @@ mod tests {
                     theme,
                     session,
                     status,
-                    labels,
+                    (labels, None),
                     Default::default(),
                     width,
                     window,

@@ -74,3 +74,9 @@ The replay needs Python 3, `xvfb-run`, Xvfb, xauth, xdotool, and Weston with its
 Startup is measured from entry to Fell's `main`. The trace reports window creation, first CPU paint, the first painted folder page, and the first confirmed Wayland presentation of each relevant stage. Presentation can be unavailable when the compositor lacks `wp_presentation`, uses an unsupported clock, or discards a commit. The replay prints sample coverage and nearest-rank p95 for both CPU paint and compositor presentation. Keyboard timing begins at the inbox handler. The synthetic store backup warms the OS page cache, and the nested compositor measures its own output.
 
 To check a runner against a calibrated tolerance, pass `--ci-factor FACTOR`. The command requires complete presentation feedback and fails when usable inbox presentation exceeds `300 ms × FACTOR` or key-to-presentation p95 exceeds `8 ms × FACTOR`. For a regression check, temporarily sleep for 30 ms on each `j` at the start of `Inbox::on_key_down` after starting its trace timer, rebuild, and run both builds against the same fixture and factor. Use a native Wayland session with `fell --trace` for supported-hardware measurements.
+
+### Inbox replay in CI
+
+**100k-message inbox replay budgets** runs on PRs and pushes to `main`. It downloads the release app and fixture seeder built in the shared performance benchmark job, generates a fresh 100,000-message mailbox, and replays navigation, archive, undo, and five search edits. Weston runs under Xvfb with Pixman compositing, and Fell uses Mesa's Lavapipe Vulkan driver. The job uploads the JSONL trace and both process logs as `fell-inbox-replay`, including on budget failures.
+
+The CI multiplier is set in [the workflow](../.github/workflows/ci.yml). CI measures the nested software-rendered session. Native Wayland measurements on supported hardware are tracked by [#83](https://github.com/predmore/fell/issues/83).

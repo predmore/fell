@@ -76,7 +76,7 @@ def describe(name, samples):
     return p95
 
 
-def report(events, expected, factor):
+def report(events, search, factor):
     received = {e["key_id"]: e["action"] for e in events if e["event"] == "key_received"}
     painted = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_painted"}
     presented = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_presented"}
@@ -91,9 +91,10 @@ def report(events, expected, factor):
     frame_p95 = describe("Compositor presentation", presented.values())
     expected_actions = ["Next"] * 200 + ["Open conversation", "Page down", "Back to list",
                                           "Archive", "Undo"]
-    if (len(received) != expected or painted.keys() != received.keys()
-            or list(received.values())[:len(expected_actions)] != expected_actions):
-        raise RuntimeError(f"incomplete replay: expected {expected} inbox keys, "
+    if search:
+        expected_actions += ["Search mail"] + ["Edit search"] * 5
+    if (painted.keys() != received.keys() or list(received.values()) != expected_actions):
+        raise RuntimeError(f"incomplete replay: expected {len(expected_actions)} inbox keys, "
                            f"received {len(received)}, painted {len(painted)}")
     missing = len(received.keys() - presented.keys())
     if missing:
@@ -181,7 +182,7 @@ def replay(args):
                     except RuntimeError:
                         if app.poll() is not None:
                             raise
-                    report(read_events(path), expected, args.ci_factor)
+                    report(read_events(path), args.search, args.ci_factor)
                 finally:
                     (args.output / "trace.jsonl").write_bytes(path.read_bytes())
 
