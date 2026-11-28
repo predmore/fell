@@ -48,7 +48,7 @@ mouse() {
     sleep .5
 }
 theme tokyo-night
-"$app" --demo > "$out/fell.log" 2>&1 &
+"$app" --trace --demo > "$out/fell.log" 2>&1 &
 app_pid=$!
 for attempt in $(seq 120); do
     kill -0 "$app_pid" || { cat "$out/fell.log"; exit 1; }
@@ -58,8 +58,12 @@ for attempt in $(seq 120); do
     sleep .1
 done
 sleep .5
+mouse 230 144 1
 grim "$out/dark-before.png"
-wtype -d 90 ' ?p'
+toggle() {
+    wtype -k space -s 140 -M shift -k slash -m shift -s 140 -k p
+}
+toggle
 sleep .5
 wtype -d 90 jjj
 sleep .5
@@ -67,7 +71,7 @@ grim "$out/dark-after.png"
 mouse 1370 887 1
 theme catppuccin-latte
 grim "$out/light-before.png"
-wtype ':frame times' -s 300 -k Return
+wtype -k Escape -s 130 -M shift -k semicolon -m shift -s 130 'frame times' -s 300 -k Return
 sleep .7
 grim "$out/light-after.png"
 mouse 1370 887 1
@@ -83,7 +87,13 @@ sleep .5
 wf-recorder -f "$out/keys.mp4" > "$out/recorder.log" 2>&1 &
 recorder=$!
 sleep 1
-wtype -d 80 ' ?p' -s 700 -d 120 'jjjkk' -s 600 ' ?p'
+toggle
+sleep .7
+wtype -d 120 'jjjkk'
+sleep .6
+toggle
 sleep 1
 kill -INT "$recorder"
 wait "$recorder"
+
+cp "$XDG_STATE_HOME"/fell/trace/*.jsonl "$out/trace.jsonl"
