@@ -967,6 +967,27 @@ impl Reader {
             })
     }
 
+    pub(super) fn refresh_sender_preferences(
+        &mut self,
+        preferences: HashMap<String, (Option<bool>, bool)>,
+        cx: &mut Context<Inbox>,
+    ) {
+        let previous = std::mem::replace(&mut self.preferences, preferences);
+        for (sender, (_, allowed)) in previous {
+            if allowed && !self.known_sender(Some(&sender)).1 {
+                self.revoke_sender_images(&sender, cx);
+            }
+        }
+    }
+
+    fn revoke_sender_images(&mut self, sender: &str, cx: &mut Context<Inbox>) {
+        self.allowed_once
+            .retain(|_, (address, _)| address.as_deref() != Some(sender));
+        self.show_images_for
+            .retain(|_, (address, _)| address.as_deref() != Some(sender));
+        self.evict_sender(sender, cx);
+    }
+
     fn evict_sender(&mut self, sender: &str, cx: &mut Context<Inbox>) {
         self.pending.take();
         self.shown.clear();
@@ -1736,13 +1757,7 @@ impl Inbox {
                 self.web_mail
                     .show_web_for(id.to_owned(), Some(sender.clone()), body);
             } else {
-                self.web_mail
-                    .allowed_once
-                    .retain(|_, (address, _)| address.as_deref() != Some(&sender));
-                self.web_mail
-                    .show_images_for
-                    .retain(|_, (address, _)| address.as_deref() != Some(&sender));
-                self.web_mail.evict_sender(&sender, cx);
+                self.web_mail.revoke_sender_images(&sender, cx);
             }
             self.hold_html_reader_position();
             self.persist_html_choice(sender, action, allow, cx);
@@ -1793,15 +1808,7 @@ impl Inbox {
                 } else {
                     prefs.1 = value;
                     if !value {
-                        inbox
-                            .web_mail
-                            .allowed_once
-                            .retain(|_, (address, _)| address.as_deref() != Some(&sender));
-                        inbox
-                            .web_mail
-                            .show_images_for
-                            .retain(|_, (address, _)| address.as_deref() != Some(&sender));
-                        inbox.web_mail.evict_sender(&sender, cx);
+                        inbox.web_mail.revoke_sender_images(&sender, cx);
                     }
                 }
                 cx.notify();
@@ -2173,6 +2180,26 @@ mod tests {
                     .prefers_message_web(&inbox.session.messages[1])
             );
             assert!(inbox.web_mail.allowed_once.contains_key("older"));
+        });
+    }
+
+    #[test]
+    fn refreshing_sender_preferences_keeps_other_one_time_image_choices() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.html_reading_action("older", Action::AllowMessageImages, cx);
+            inbox.html_reading_action("older", Action::AllowSenderImages, cx);
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            let mut preferences = inbox.web_mail.preferences.clone();
+            preferences.get_mut("older@example.test").unwrap().1 = false;
+
+            inbox.web_mail.refresh_sender_preferences(preferences, cx);
+
+            assert!(!inbox.web_mail.known_sender(Some("older@example.test")).1);
+            assert!(!inbox.web_mail.allowed_once.contains_key("older"));
+            assert!(!inbox.web_mail.show_images_for.contains_key("older"));
+            assert!(inbox.web_mail.allowed_once.contains_key("newer"));
+            assert!(inbox.web_mail.show_images_for.contains_key("newer"));
         });
     }
 

@@ -136,6 +136,10 @@ pub struct Layer {
 }
 
 impl Layer {
+    pub fn is_settings(&self) -> bool {
+        self.overlay == Overlay::Settings
+    }
+
     fn is_move_picker(&self) -> bool {
         self.overlay == Overlay::Folders && self.folder_intent == FolderIntent::Move
     }
@@ -603,11 +607,13 @@ impl InboxMotion {
     }
 
     /// The window owns the outgoing account picker or Settings card once
-    /// its inbox goes away.
+    /// its inbox goes away. A return to All inboxes also carries its folder
+    /// picker or Settings exit over the account crossfade.
     pub fn settle_account_switch(
         &mut self,
         session: &Session,
         now: Instant,
+        returning_to_all: bool,
     ) -> Option<(Layer, Option<f32>)> {
         let card = self.card_height(now);
         let closing = self.overlay_out.take();
@@ -617,9 +623,12 @@ impl InboxMotion {
             closing
                 .map(|(layer, _)| layer)
                 .or_else(|| self.last_layer.take())
-                .filter(|layer| {
-                    layer.overlay == Overlay::Folders
-                        && layer.folder_intent == FolderIntent::Account
+                .filter(|layer| match layer.overlay {
+                    Overlay::Folders => {
+                        returning_to_all || layer.folder_intent == FolderIntent::Account
+                    }
+                    Overlay::Settings => returning_to_all,
+                    _ => false,
                 })
         };
         self.last_layer = None;

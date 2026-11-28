@@ -94,6 +94,11 @@ impl Inbox {
             Outcome::Confirm(target) if visible && same_account => {
                 self.session.ask_attachment_confirmation(target);
             }
+            Outcome::Confirm(target) if visible => {
+                self.session
+                    .show_toast(format!("Open “{}” again to confirm", target.name()), false);
+                self.expire_action_notice(cx);
+            }
             Outcome::Saved(line) if visible => self.attachment_succeeded(line, cx),
             Outcome::Failed {
                 line,
@@ -521,7 +526,7 @@ mod tests {
     use fell_core::{Disposition, TransferEncoding};
 
     #[test]
-    fn merged_attachment_failures_survive_rebinding_without_a_retry() {
+    fn merged_attachment_outcomes_survive_rebinding_without_a_retry() {
         use super::super::accounts::tests::{all_inboxes_fixture, settle_inbox_reads};
         use super::super::all_inboxes::owner_and_thread;
         use crate::model::ALL_INBOXES;
@@ -605,6 +610,29 @@ mod tests {
                 })
                 .unwrap();
         }
+        let (merged, account, progress) = window
+            .update(&mut app, |view, _, cx| {
+                let merged = view.active();
+                let (account, progress) = merged.update(cx, |inbox, cx| {
+                    bind(inbox, "mail", cx);
+                    inbox.session.show_toast("Opening route.txt…", false);
+                    let progress = inbox.session.toast_generation();
+                    let account = inbox.account_id.clone();
+                    bind(inbox, "work", cx);
+                    (account, progress)
+                });
+                (merged, account, progress)
+            })
+            .unwrap();
+        merged.update(&mut app, |inbox, cx| {
+            inbox.finish_attachment_action(account, Outcome::Confirm(target), progress, cx);
+
+            let notice = inbox.session.status_notice().unwrap();
+            assert_eq!(notice.text, "Open “route.txt” again to confirm");
+            assert!(!notice.alert);
+            let step = inbox.session.on_key(keymap::KeyId::Char('y'), 10);
+            assert!(step.confirmed_attachment.is_none());
+        });
     }
 
     #[test]
