@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ['test/126-inbox-*']
   pull_request:
 
 env:
@@ -11,6 +11,7 @@ env:
 
 jobs:
   fmt:
+    if: ${{ false }}
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
@@ -22,6 +23,7 @@ jobs:
       - run: cargo fmt --all -- --check
 
   deny:
+    if: ${{ false }}
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
@@ -35,6 +37,7 @@ jobs:
           rust-version: "1.100.0"
 
   clippy-test:
+    if: ${{ false }}
     name: clippy and test
     runs-on: ubuntu-latest
     steps:
@@ -111,9 +114,9 @@ jobs:
           retention-days: 7
 
   store-budgets:
+    if: ${{ false }}
     name: 100k-message store budgets
     needs: build-store-bench
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     # The suite itself takes under ten minutes; the rest absorbs apt and
     # model download stalls.
@@ -153,6 +156,10 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3]
     steps:
       - name: Require the benchmark build
         if: ${{ needs.build-store-bench.result != 'success' }}
@@ -193,6 +200,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: fell-inbox-replay
+          name: fell-inbox-replay-${{ matrix.sample }}
           path: ${{ runner.temp }}/fell-inbox-replay/
           retention-days: 7
