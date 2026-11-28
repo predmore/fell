@@ -25,8 +25,8 @@ checkout_gone() {
   parent=$(dirname "$c")
   [[ -d $parent ]] || return 1
   case $parent in /Volumes|/media|/mnt) return 1 ;; esac
-  # udisks mounts disks under /media/<user> or /run/media/<user>.
-  case $(dirname "$parent") in /media|/run/media) return 1 ;; esac
+  # Disks mount under /media/<user>, /run/media/<user> or /mnt/<label>.
+  case $(dirname "$parent") in /media|/run/media|/mnt) return 1 ;; esac
   return 0
 }
 
@@ -243,12 +243,15 @@ linux_main() {
       echo "${CARGO_TARGET_DIR:-$(checkout_root)/target}"
     fi
   }
+  # A seed copy in progress: <target>.tmp.<pid>, made by ensure_target. Only
+  # the name decides, so a checkout called foo.tmp.bar is not mistaken for one.
+  seed_copy() { [[ ${1##*/} =~ \.tmp\.[0-9]+$ ]]; }
   newest_target() {
     local d
     while IFS= read -r d; do
       d=${d%/}
       # A copy still in progress carries its seed's marker; skip it.
-      [[ $d == *.tmp.* ]] && continue
+      seed_copy "$d" && continue
       if [[ -f $d/$MARKER ]]; then echo "$d"; return; fi
     done < <(ls -td "$FELL_DEV_TARGETS"/*/ 2>/dev/null)
   }
@@ -436,9 +439,9 @@ linux_main() {
       local d c s
       for d in "$FELL_DEV_TARGETS"/*/; do
         [[ -d $d ]] || continue; d=${d%/}
-        if [[ $d == *.tmp.* ]]; then
-          # A seed copy; leave it while the run that started it is alive.
-          if [[ $cmd == prune ]] && ! kill -0 "${d##*.tmp.}" 2>/dev/null; then rm -rf "$d"; fi
+        if seed_copy "$d"; then
+          # Leave it while the run that started it is alive.
+          if [[ $cmd == prune ]] && ! kill -0 "${d##*.}" 2>/dev/null; then rm -rf "$d"; fi
           continue
         fi
         c=$(cat "$d/$MARKER" 2>/dev/null || true)
