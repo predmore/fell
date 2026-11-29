@@ -526,14 +526,14 @@ impl Inbox {
         let preferences = (changed || self.web_mail.preferences != source.web_mail.preferences)
             .then(|| source.web_mail.preferences.clone());
         if changed {
-            // Retain paint from the old mailbox while clearing its live reader state.
-            if let Some(reader) = self.take_painted_reader() {
+            // Hold only the reader painted for the account we are leaving.
+            self.waiting_all_reader = self.take_painted_reader().map(|snapshot| {
                 let now = self.motion.clock.now();
-                self.waiting_all_reader = Some(super::WaitingReader {
-                    snapshot: reader,
+                super::WaitingReader {
+                    snapshot,
                     dim: self.motion.motion.start(crate::motion::QUICK, now),
-                });
-            }
+                }
+            });
             self.clear_open_message();
             self.session.leave_attachments();
             self.bodies = Default::default();

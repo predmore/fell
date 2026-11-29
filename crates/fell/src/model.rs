@@ -947,7 +947,12 @@ impl Session {
             }
         }
         selection.counts = Some(counts);
-        if let Some(name) = selection.pending_choice.take() {
+        // A queued Enter was made before the narrower scope could be shown.
+        if let Some(name) = selection
+            .pending_choice
+            .take()
+            .filter(|_| unavailable.is_empty())
+        {
             self.apply_picker_choice(name)
         } else {
             Step::default()
