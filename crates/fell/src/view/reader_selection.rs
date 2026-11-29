@@ -226,10 +226,12 @@ impl Inbox {
             .get(self.session.message_cursor)
             .is_some_and(|message| self.web_mail.prefers_message_web(message));
         if web {
-            let key = crate::keymap::binding_text(
+            // The first key is enough to say how.
+            let keys = crate::keymap::binding_text(
                 &self.session.keymap,
                 crate::keymap::Action::ToggleWebView,
             );
+            let key = keys.split(" · ").next().unwrap_or(&keys).to_owned();
             crate::model::Toast::with_hint("Text selects in the native view", key, " to switch")
         } else {
             crate::model::Toast::plain("No text to select in this message", false)
