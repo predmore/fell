@@ -1,0 +1,10 @@
+{"event":"process_start","at_ms":0}
+{"event":"window_created","at_ms":1817.395}
+{"event":"first_paint","at_ms":2220.024}
+{"event":"presentation_commit_discarded","at_ms":2801.602}
+{"event":"presentation_commit_discarded","at_ms":2847.165}
+{"event":"first_frame_presented","at_ms":2895.085}
+{"event":"store_opened","at_ms":3412.366}
+{"event":"usable_inbox_paint","at_ms":3776.704}
+{"event":"presentation_commit_discarded","at_ms":3856.324}
+{"event":"usable_inbox_presented","at_ms":4147.950}

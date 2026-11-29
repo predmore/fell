@@ -10,6 +10,8 @@ The batch clips use `b0079cc325f0` on headless Sway with the demo mailbox. The s
 
 The narrow baseline was recaptured at 490 × 700 px from `171b8693993d`, after the list had settled. It replaces the comparison image referenced by earlier rounds.
 
+The independent UX score was 8/10. The judge confirmed the departure fade and identified an undo highlight that could move across gaps. The following round keeps the highlight with its row. [Round 4](../round-4/README.md)
+
 ## Frame sequences
 
 An uninterrupted batch archive shows the departure fade before the neighboring rows close in. [Dark detail](dark-departure-detail.png) · [Light detail](light-departure-detail.png) · [490 px detail](narrow-departure-detail.png)

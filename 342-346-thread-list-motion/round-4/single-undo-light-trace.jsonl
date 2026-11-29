@@ -1,0 +1,35 @@
+{"event":"process_start","at_ms":0}
+{"event":"window_created","at_ms":633.733}
+{"event":"first_paint","at_ms":666.725}
+{"event":"presentation_commit_discarded","at_ms":1064.381}
+{"event":"presentation_commit_discarded","at_ms":1102.065}
+{"event":"first_frame_presented","at_ms":1139.779}
+{"event":"store_opened","at_ms":1376.032}
+{"event":"usable_inbox_paint","at_ms":1746.793}
+{"event":"presentation_commit_discarded","at_ms":1860.561}
+{"event":"usable_inbox_presented","at_ms":1988.282}
+{"event":"key_received","key_id":0,"action":"Back to list","at_ms":4760.054}
+{"event":"key_painted","key_id":0,"action":"Back to list","at_ms":4760.054,"latency_ms":33.389}
+{"event":"key_presented","key_id":0,"action":"Back to list","at_ms":4760.054,"latency_ms":96.612}
+{"event":"key_received","key_id":1,"action":"Back to list","at_ms":5072.510}
+{"event":"key_painted","key_id":1,"action":"Back to list","at_ms":5072.510,"latency_ms":21.638}
+{"event":"presentation_commit_discarded","at_ms":5158.029}
+{"event":"presentation_commit_discarded","at_ms":5261.060}
+{"event":"key_presented","key_id":1,"action":"Back to list","at_ms":5072.510,"latency_ms":289.147}
+{"event":"key_received","key_id":2,"action":"Next","at_ms":5516.907}
+{"event":"key_painted","key_id":2,"action":"Next","at_ms":5516.907,"latency_ms":45.649}
+{"event":"presentation_commit_discarded","at_ms":5646.530}
+{"event":"presentation_commit_discarded","at_ms":5646.542}
+{"event":"key_presented","key_id":2,"action":"Next","at_ms":5516.907,"latency_ms":305.786}
+{"event":"key_received","key_id":3,"action":"Archive","at_ms":8778.309}
+{"event":"key_painted","key_id":3,"action":"Archive","at_ms":8778.309,"latency_ms":84.153}
+{"event":"key_received","key_id":4,"action":"Next","at_ms":9030.047}
+{"event":"key_presented","key_id":3,"action":"Archive","at_ms":8778.309,"latency_ms":251.401}
+{"event":"key_painted","key_id":4,"action":"Next","at_ms":9030.047,"latency_ms":71.970}
+{"event":"key_presented","key_id":4,"action":"Next","at_ms":9030.047,"latency_ms":139.697}
+{"event":"key_received","key_id":5,"action":"Undo","at_ms":9497.274}
+{"event":"key_painted","key_id":5,"action":"Undo","at_ms":9497.274,"latency_ms":66.663}
+{"event":"presentation_commit_discarded","at_ms":9721.905}
+{"event":"presentation_commit_discarded","at_ms":9721.929}
+{"event":"presentation_commit_discarded","at_ms":9798.030}
+{"event":"key_presented","key_id":5,"action":"Undo","at_ms":9497.274,"latency_ms":366.438}
