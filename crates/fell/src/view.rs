@@ -2759,7 +2759,6 @@ impl Inbox {
                 let top = slot + self.motion.row_offset(&row.id, slot, self.frame_now);
                 ((first..last).contains(&index) || (top < view && top + ROW_PX > 0.0)).then(|| {
                     Drawn {
-                        index,
                         top,
                         slot,
                         selected: highlighted.contains(&row.id),
@@ -2853,11 +2852,6 @@ impl Inbox {
         let batch_leave = matches!(change, ListChange::BatchLeave { .. });
         let batch = batch_leave
             || interrupted.is_some_and(|shift| shift.batch_arrivals() || shift.has_batch_ghosts());
-        let viewport_scrolled = batch_leave
-            && drawn.first().is_some_and(|first| {
-                let previous_offset = first.slot - first.index as f32 * ROW_PX;
-                (previous_offset - offset).abs() >= 0.5
-            });
         let mut waiting = interrupted.map_or_else(HashSet::new, |shift| {
             let arrivals = drawn
                 .iter()
@@ -2954,11 +2948,9 @@ impl Inbox {
             }
         }
         let after_picker = self.motion.move_picker_exit_end().filter(|&end| end > now);
-        // A picker hold preserves the visible list, including survivors
-        // beyond the ordinary short-batch travel limit.
-        let batch_viewport = (batch_leave
-            && (viewport_scrolled || interrupted.is_some() || after_picker.is_some()))
-        .then_some(viewport);
+        // A survivor can cross several marked rows in the same viewport.
+        // Sliding it keeps its painted slot clear of in-place arrivals.
+        let batch_viewport = batch_leave.then_some(viewport);
         let slide_offsets: Vec<_> = before
             .iter()
             .filter_map(|(id, top)| {
@@ -7139,7 +7131,6 @@ impl Render for Inbox {
 /// A row as the last frame drew it.
 struct Drawn {
     row: ThreadRow,
-    index: usize,
     selected: bool,
     /// Its top in the viewport, as painted (in flight or not).
     top: f32,
@@ -16769,6 +16760,55 @@ mod tests {
     }
 
     #[test]
+    fn an_alternating_batch_archive_keeps_its_long_travel_survivors() {
+        use super::{Drawn, ListChange, ROW_PX};
+
+        let (mut app, inbox) = pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let rows: Vec<_> = (0..10).map(|i| row(&i.to_string())).collect();
+                let leaves = |i| matches!(i, 1 | 3 | 5 | 7);
+                let drawn = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| Drawn {
+                        row: row.clone(),
+                        selected: leaves(i),
+                        top: i as f32 * ROW_PX,
+                        slot: i as f32 * ROW_PX,
+                    })
+                    .collect();
+                inbox.session.set_threads(
+                    rows.into_iter()
+                        .enumerate()
+                        .filter_map(|(i, row)| (!leaves(i)).then_some(row))
+                        .collect(),
+                );
+                inbox.start_list_shift(
+                    drawn,
+                    ListChange::BatchLeave { row_height: ROW_PX },
+                    None,
+                    false,
+                );
+                let shift = inbox.motion.list.as_mut().unwrap();
+                let now = inbox.motion.clock.now();
+                shift.begin_frame(now);
+                let slot = 4.0 * ROW_PX;
+                let first = shift.batch_row("8", slot, false, now);
+                assert_eq!(first.dy, 4.0 * ROW_PX);
+                assert_eq!(first.opacity, 1.0);
+                let mid = shift.batch_row("8", slot, false, now + motion::PANE / 2);
+                assert!((0.0..first.dy).contains(&mid.dy));
+                assert_eq!(mid.opacity, 1.0);
+                assert_eq!(
+                    shift.batch_row("8", slot, false, now + motion::PANE).dy,
+                    0.0
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn undo_reuses_departures_on_the_first_frame_after_the_picker_hold() {
         use super::{
             Drawn, ListChange, ListRead, ListShift, ROW_PX, ReadIntent, ThreadGhost, row_key,
@@ -16815,7 +16855,6 @@ mod tests {
                 inbox.start_list_shift(
                     vec![Drawn {
                         row: old[2].clone(),
-                        index: 0,
                         selected: true,
                         top: 2.0 * h,
                         slot: 0.0,

@@ -720,9 +720,9 @@ impl<R: Clone> ListShift<R> {
     /// with their top in list content as of now. `carried`: ghosts of an
     /// earlier shift still fading, kept so a quick second change does not
     /// cut them off. A replacement fades in the new list. A batch leave
-    /// keeps its ghosts even when every tracked row leaves and only slides
-    /// rows within three row heights of their slots, unless the viewport
-    /// itself scrolled.
+    /// keeps its ghosts even when every tracked row leaves. Its default
+    /// reach is three row heights, extended for long slides by
+    /// [`Self::with_slide_offsets`].
     pub fn start(
         motion: &Motion,
         before: Vec<(String, f32)>,
@@ -777,21 +777,24 @@ impl<R: Clone> ListShift<R> {
         })
     }
 
-    /// When a batch scrolls or interrupts another shift, allow offsets
-    /// up to one viewport. Use the gentler curve for any long slide.
+    /// Allow a batch to slide rows up to one viewport. Use the gentler
+    /// curve when a row travels more than three heights within reach.
     pub fn with_slide_offsets(
         mut self,
         row_height: f32,
         batch_viewport: Option<f32>,
         offsets: impl Iterator<Item = f32>,
     ) -> Self {
-        if let Some(viewport) = batch_viewport {
-            self.reach = viewport * GLIDE_MAX_VIEWPORTS;
-        }
+        let reach = batch_viewport.map_or(self.reach, |viewport| viewport * GLIDE_MAX_VIEWPORTS);
         self.gentle = !self.replaced
             && offsets
                 .map(f32::abs)
-                .any(|dy| dy > 3.0 * row_height && dy <= self.reach);
+                .any(|dy| dy > 3.0 * row_height && dy <= reach);
+        self.reach = if self.gentle {
+            reach
+        } else {
+            self.reach.min(reach)
+        };
         if self.gentle {
             self.transition.duration = PANE;
             self.first_frame.get_or_insert(self.ghosts.len());
