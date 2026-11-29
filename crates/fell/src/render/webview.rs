@@ -2205,6 +2205,39 @@ mod tests {
         let [_, _, width, height] = css_rect(&closed, *rect);
         assert_eq!((width, height), (80., 40.));
         assert!(closed.fallback_links.is_empty());
+
+        let remote_before_quote = concat!(
+            "<div>Thursday works for me.</div><div><br></div>",
+            "<div><img src='https://harbor.test/map.png' alt='Map of the pier'></div><div><br></div>",
+            "<div>Meet you by the pier.</div><div><br></div>",
+            "<div class='gmail_quote'><div>On Monday, Jo wrote:</div>",
+            "<blockquote><p>Could you share the pier map?</p></blockquote></div>",
+        );
+        let body = crate::mail_body::prepare_html(
+            remote_before_quote,
+            &[("Subject".into(), "Re: Pier map".into())],
+        );
+        assert!(body.web.mapped_history());
+        for width in [432, 530] {
+            let web = colorless_snapshot(
+                body.web.page_with_style("light", Some(&style), |_| None),
+                width,
+            );
+            let [(simple_y, _), (web_y, _)] =
+                crate::view::gmail_reply_geometry(&body, &web, width as f32);
+            assert!(
+                (simple_y - web_y).abs() <= 1.,
+                "{width}px card holds the same text after the blocked image: {simple_y} native vs {web_y} web"
+            );
+            let estimate = body
+                .web
+                .estimated_height_with_style(width as f32, Some(&style));
+            assert_eq!(
+                estimate,
+                Some(simple_y),
+                "{width}px card reserves the caption height"
+            );
+        }
     }
 
     fn check_thunderbird_paragraphs() {
