@@ -1050,9 +1050,11 @@ mod tests {
                 .iter()
                 .any(|item| item.key == "f" && item.label == "Folders" && item.is_group)
         );
-        assert!(leader.iter().any(|item| item.key == "t"
-            && item.label == "Toggles"
-            && item.is_group));
+        assert!(
+            leader
+                .iter()
+                .any(|item| item.key == "t" && item.label == "Toggles" && item.is_group)
+        );
         assert!(
             leader
                 .iter()

@@ -7451,7 +7451,10 @@ fn shell(
             cx.listener(|inbox, _: &MouseUpEvent, _, cx| {
                 if inbox.dragging {
                     inbox.dragging = false;
-                    inbox.save_dragged_split(cx);
+                    // A click that did not move a moving divider saves nothing.
+                    if inbox.split_shift.is_none() {
+                        inbox.save_dragged_split(cx);
+                    }
                 }
             }),
         )
@@ -8669,8 +8672,12 @@ fn thread_list(
                             .w_full()
                             .when(index == visible.start, |slot| {
                                 slot.children(bands.iter().map(|&(top, opacity)| {
-                                    slot_layer(motion::snap(top - slot_top(index), scale), opacity, row_px)
-                                        .bg(rgb(theme_for_rows.selection))
+                                    slot_layer(
+                                        motion::snap(top - slot_top(index), scale),
+                                        opacity,
+                                        row_px,
+                                    )
+                                    .bg(rgb(theme_for_rows.selection))
                                 }))
                             })
                             .children(ghosts)
@@ -8690,7 +8697,12 @@ fn thread_list(
                                         &theme_for_rows,
                                         (ghost, top - anchor, alpha),
                                         text_width,
-                                        (bar_dx, inbox.session.list_label.clone(), date_slot, metrics),
+                                        (
+                                            bar_dx,
+                                            inbox.session.list_label.clone(),
+                                            date_slot,
+                                            metrics,
+                                        ),
                                         GhostLayer::Ink,
                                         window,
                                         cx,
@@ -8834,10 +8846,9 @@ impl<R: Clone> BatchLayers<R> {
         now: Instant,
     ) -> RowMotion {
         let covered = self.slides.iter().any(|slide| slide.crosses(slot))
-            || self
-                .ink
-                .iter()
-                .any(|&(_, top, alpha)| alpha > 0.5 && overlaps_row_text(top, top, slot, self.rows));
+            || self.ink.iter().any(|&(_, top, alpha)| {
+                alpha > 0.5 && overlaps_row_text(top, top, slot, self.rows)
+            });
         let row = shift.batch_row(id, top, covered, now);
         if row.opacity > 0.0 {
             // Live ink takes over from departures at its painted position.
@@ -10123,10 +10134,8 @@ fn splitter(theme: &Theme, cx: &mut Context<Inbox>) -> impl IntoElement {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|inbox, _, _, cx| {
+                // A moving divider keeps moving until the pointer does.
                 inbox.dragging = true;
-                if let Some((_, to, _)) = inbox.split_shift.take() {
-                    inbox.split = to;
-                }
                 cx.notify();
             }),
         )
@@ -15535,8 +15544,14 @@ mod tests {
         shift.begin_frame(start);
         for ms in 0..40 {
             let now = start + Duration::from_millis(ms);
-            let layers =
-                BatchLayers::for_frame(&threads, 6..14, &shift, (offset, viewport), now, (1., crate::view::TEST_ROWS));
+            let layers = BatchLayers::for_frame(
+                &threads,
+                6..14,
+                &shift,
+                (offset, viewport),
+                now,
+                (1., crate::view::TEST_ROWS),
+            );
             let ink = |id| layers.ink.iter().any(|(ghost, _, _)| ghost.row.id == id);
             assert!(ink("ahead"), "slider has yet to reach this slot at {ms} ms");
             let slider = &layers.slides[0];
@@ -15547,7 +15562,12 @@ mod tests {
                 assert!(!ink("passed"), "covered ink returned at {ms} ms");
             }
             if ms == 32 {
-                assert!(!overlaps_row_text(slider.painted, slider.painted, 13.0 * h, crate::view::TEST_ROWS));
+                assert!(!overlaps_row_text(
+                    slider.painted,
+                    slider.painted,
+                    13.0 * h,
+                    crate::view::TEST_ROWS
+                ));
             }
         }
     }
@@ -15630,7 +15650,8 @@ mod tests {
             .into_iter()
             .filter_map(|(id, top)| Some((id, first.in_place_visibility(id, top)?)))
             .collect();
-        let waiting = keep_ordered_starts(&mut unpainted, &indices, &arrivals, crate::view::TEST_ROWS);
+        let waiting =
+            keep_ordered_starts(&mut unpainted, &indices, &arrivals, crate::view::TEST_ROWS);
         assert!(waiting.contains("arrival"));
         assert_eq!(unpainted, [("slider".into(), 0.0)]);
 
@@ -15649,8 +15670,12 @@ mod tests {
         let waiting = keep_ordered_starts(&mut before, &indices, &arrivals, crate::view::TEST_ROWS);
         assert_eq!(before, [("slider".into(), slider_top)]);
         let mut overlapping = vec![("arrival".into(), 0.0), ("slider".into(), slider_top)];
-        let waiting_visible =
-            keep_ordered_starts(&mut overlapping, &indices, &[("arrival", true)].into(), crate::view::TEST_ROWS);
+        let waiting_visible = keep_ordered_starts(
+            &mut overlapping,
+            &indices,
+            &[("arrival", true)].into(),
+            crate::view::TEST_ROWS,
+        );
         assert_eq!(waiting_visible, waiting);
         assert_eq!(overlapping, before);
         for change in [ListChange::Shift, batch] {
@@ -15721,8 +15746,12 @@ mod tests {
                 ("arrival".into(), h),
                 ("below".into(), below),
             ];
-            let waiting =
-                keep_ordered_starts(&mut before, &indices, &[("arrival", visible)].into(), crate::view::TEST_ROWS);
+            let waiting = keep_ordered_starts(
+                &mut before,
+                &indices,
+                &[("arrival", visible)].into(),
+                crate::view::TEST_ROWS,
+            );
             assert_eq!(
                 before
                     .iter()
@@ -15913,12 +15942,14 @@ mod tests {
                     .relative()
                     .w(px(300.))
                     .h(px(super::ROW_PX))
-                    .child(super::slot_layer(0.0, 0.0, crate::view::ROW_PX).on_mouse_down(
-                        MouseButton::Left,
-                        move |_, _, _| {
-                            arrival.borrow_mut().push("arrival");
-                        },
-                    ))
+                    .child(
+                        super::slot_layer(0.0, 0.0, crate::view::ROW_PX).on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _, _| {
+                                arrival.borrow_mut().push("arrival");
+                            },
+                        ),
+                    )
                     .child(super::overflow_row_layer(
                         8.0,
                         1.0,
@@ -15979,10 +16010,9 @@ mod tests {
                             .into_any_element(),
                         1.0,
                     ))
-                    .children(
-                        (self.opacity == 0.0)
-                            .then(|| super::slot_layer(0.0, 1.0, crate::view::ROW_PX).child("Departing thread")),
-                    )
+                    .children((self.opacity == 0.0).then(|| {
+                        super::slot_layer(0.0, 1.0, crate::view::ROW_PX).child("Departing thread")
+                    }))
             }
         }
 
@@ -16024,9 +16054,8 @@ mod tests {
             .unwrap();
         view.update(|window, app| window.draw(app).clear());
         let centre = |inbox: &super::Inbox| 40.5 * inbox.rows.height + inbox.list_offset();
-        let viewport_offset = |inbox: &super::Inbox| {
-            inbox.list_viewport().unwrap() / 2.0 - 40.5 * inbox.rows.height
-        };
+        let viewport_offset =
+            |inbox: &super::Inbox| inbox.list_viewport().unwrap() / 2.0 - 40.5 * inbox.rows.height;
         let drawn = inbox.update(&mut app, |inbox, _, _| centre(inbox)).unwrap();
         for density in [Density::Compact, Density::Spacious, Density::Comfortable] {
             inbox
@@ -16036,14 +16065,17 @@ mod tests {
                         density,
                         ..inbox.settings_view.values()
                     };
-                    inbox.apply_layout(values, motion::Motion::new(true));
+                    assert!(inbox.apply_layout(values, motion::Motion::new(true)));
                     let (from, to, _) = inbox.density_shift.unwrap();
                     assert_eq!(to, density.rows());
                     assert_eq!(inbox.rows, from);
                     for ms in [0, 16, 33, 50, 66, 83, 100, 130] {
                         let now = start + Duration::from_millis(ms);
                         inbox.advance_layout_shifts(now, 2.0);
-                        assert!((centre(inbox) - drawn).abs() < 0.01, "{density:?} at {ms} ms");
+                        assert!(
+                            (centre(inbox) - drawn).abs() < 0.01,
+                            "{density:?} at {ms} ms"
+                        );
                     }
                     assert!(inbox.density_shift.is_none());
                     assert_eq!(inbox.rows, density.rows());
@@ -16071,7 +16103,7 @@ mod tests {
                     density: Density::Compact,
                     ..inbox.settings_view.values()
                 };
-                inbox.apply_layout(values, motion::Motion::new(true));
+                assert!(inbox.apply_layout(values, motion::Motion::new(true)));
                 inbox.settle_motion();
                 assert!(inbox.density_shift.is_none());
                 assert_eq!(inbox.rows, Density::Compact.rows());
@@ -16160,21 +16192,26 @@ mod tests {
         impl Render for TestList {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let counts = self.counts.clone();
-                super::fixed_inbox_rows("fixed-test-rows", self.count, crate::view::ROW_PX, move |range, _, _| {
-                    counts.built.borrow_mut().extend(range.clone());
-                    range
-                        .map(|index| {
-                            let counts = counts.clone();
-                            gpui::canvas(
-                                |_, _, _| (),
-                                move |_, (), _, _| counts.painted.borrow_mut().push(index),
-                            )
-                            .h(px(super::ROW_PX))
-                            .w_full()
-                            .into_any_element()
-                        })
-                        .collect()
-                })
+                super::fixed_inbox_rows(
+                    "fixed-test-rows",
+                    self.count,
+                    crate::view::ROW_PX,
+                    move |range, _, _| {
+                        counts.built.borrow_mut().extend(range.clone());
+                        range
+                            .map(|index| {
+                                let counts = counts.clone();
+                                gpui::canvas(
+                                    |_, _, _| (),
+                                    move |_, (), _, _| counts.painted.borrow_mut().push(index),
+                                )
+                                .h(px(super::ROW_PX))
+                                .w_full()
+                                .into_any_element()
+                            })
+                            .collect()
+                    },
+                )
                 .h(px(self.visible as f32 * super::ROW_PX))
                 .w_full()
                 .track_scroll(self.scroll.clone())

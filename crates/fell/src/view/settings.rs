@@ -703,9 +703,12 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) {
         let availability_changed = self.refresh_settings_availability();
+        // Also when nothing changed: a dragged split whose save failed, or
+        // an adopted inbox's layout, still has to match the file.
+        let layout_changed = self.apply_layout(snapshot.values, next_motion);
         let prior = &self.settings_view.snapshot;
         if *prior == snapshot && self.theme == theme && self.motion.motion == next_motion {
-            if availability_changed {
+            if availability_changed || layout_changed {
                 cx.notify();
             }
             return;
@@ -742,7 +745,6 @@ impl Inbox {
         }
         self.session.read_dwell_ms = next.read_dwell_ms;
         self.web_mail.reading = next.reading;
-        self.apply_layout(next, next_motion);
         if before.density != next.density && self.session.overlay != Overlay::Settings {
             self.settings_notice(format!("Density · {}", next.density.label()), false, cx);
         }
@@ -764,11 +766,20 @@ impl Inbox {
 
     /// Move the rows and the divider to the density and split in `values`.
     /// A split dragged since the last save stays where it was dropped.
-    pub(super) fn apply_layout(&mut self, values: Values, motion: Motion) {
+    /// Returns whether either started to change.
+    pub(super) fn apply_layout(&mut self, values: Values, motion: Motion) -> bool {
+        let mut changed = false;
         let now = self.motion.clock.now();
         let rows = values.density.rows();
         let target = self.density_shift.map_or(self.rows, |(_, to, _)| to);
         if target != rows {
+            // A glide and sliding or fading rows are placed in the old
+            // row height: end them where they were going first.
+            if let Some(glide) = self.motion.list_glide.take() {
+                self.set_list_offset(glide.to);
+            }
+            self.motion.list = None;
+            changed = true;
             self.density_shift = motion
                 .start(motion::SLIDE, now)
                 .map(|transition| (self.rows, rows, transition));
@@ -779,6 +790,7 @@ impl Inbox {
         let split = f32::from(values.pane_split) / 1000.0;
         let target = self.split_shift.map_or(self.split, |(_, to, _)| to);
         if self.split_saves == 0 && !self.dragging && (target - split).abs() >= 0.0005 {
+            changed = true;
             self.split_shift = motion
                 .start(motion::SLIDE, now)
                 .map(|transition| (self.split, split, transition));
@@ -786,6 +798,7 @@ impl Inbox {
                 self.split = split;
             }
         }
+        changed
     }
 
     /// Remember where the divider was dropped, as the Settings value too.

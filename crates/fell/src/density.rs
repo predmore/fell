@@ -26,7 +26,9 @@ impl Density {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|density| density.as_str() == text)
+        Self::ALL
+            .into_iter()
+            .find(|density| density.as_str() == text)
     }
 
     pub fn label(self) -> &'static str {
