@@ -248,6 +248,7 @@ pub(crate) struct BlockColumn {
 struct ReaderTable {
     measure: f32,
     reading_wide: f32,
+    table_measure: f32,
     progress: f32,
     fill: u32,
     card_right: f32,
@@ -281,6 +282,7 @@ impl BlockColumn {
             reader: Some(ReaderTable {
                 measure,
                 reading_wide,
+                table_measure: wide.min(measure),
                 progress,
                 fill,
                 card_right,
@@ -303,6 +305,10 @@ impl BlockColumn {
                     (width - indent).max(0.0),
                     if rtl { inset } else { inset + indent },
                 )),
+                reader: self.reader.map(|reader| ReaderTable {
+                    table_measure: (reader.table_measure - indent).max(0.0),
+                    ..reader
+                }),
                 ..self
             },
             None => Self {
@@ -332,7 +338,7 @@ impl BlockColumn {
     fn wide(self, element: gpui::Div) -> gpui::Div {
         match self.reader {
             Some(reader) => crate::view::disclosure::clip_column(
-                self.wide_inset,
+                fit_wide_inset(self.wide_inset, self.width, reader.pane_right),
                 self.width,
                 reader.pane_right,
                 element,
@@ -367,7 +373,7 @@ impl BlockColumn {
     }
 
     fn table(self, intrinsic: f32, widths: &[ColumnWidth]) -> TableLayout {
-        let (Some(reader), Some((prose_width, prose_inset))) = (self.reader, self.prose) else {
+        let (Some(reader), Some((_, prose_inset))) = (self.reader, self.prose) else {
             return TableLayout {
                 width: self.width,
                 inset: 0.0,
@@ -380,16 +386,21 @@ impl BlockColumn {
             let reading_width = intrinsic.min(reader.reading_wide);
             TableLayout {
                 width,
-                inset: self.wide_inset
-                    + (reader.reading_wide - reading_width) * 0.5 * reader.progress,
+                inset: fit_wide_inset(
+                    self.wide_inset + (reader.reading_wide - reading_width) * 0.5 * reader.progress,
+                    width,
+                    reader.pane_right,
+                ),
                 right: reader.pane_right,
                 grid: true,
             }
         } else {
-            let width = intrinsic.min(prose_width);
+            // Keep the grid or stacked form chosen at rest while the card
+            // changes width during the fade.
+            let width = intrinsic.min(reader.table_measure);
             let grid = table_columns_fit(widths, width);
             TableLayout {
-                width: if grid { width } else { prose_width },
+                width: if grid { width } else { reader.table_measure },
                 inset: prose_inset,
                 right: reader.card_right,
                 grid,
@@ -398,12 +409,41 @@ impl BlockColumn {
     }
 }
 
+// The pane edges move independently of the centered wide column. Keep a
+// block's full width inside the pane when its centered origin would clip it.
+fn fit_wide_inset(inset: f32, width: f32, right: f32) -> f32 {
+    inset.min((right - width).max(0.0))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TableLayout {
     width: f32,
     inset: f32,
     right: f32,
     grid: bool,
+}
+
+impl TableLayout {
+    fn fit_pane(&mut self, reader: Option<ReaderTable>) {
+        if let Some(reader) = reader
+            && self.inset + self.width > self.right
+        {
+            self.inset = fit_wide_inset(self.inset, self.width, reader.pane_right);
+            self.right = reader.pane_right;
+        }
+    }
+
+    fn resize_grid(self, reading: Self, progress: f32, pane_right: f32) -> Self {
+        let right = self.right.max(reading.right).min(pane_right);
+        let width = crate::motion::lerp(self.width, reading.width, progress).min(right);
+        let inset = crate::motion::lerp(self.inset, reading.inset, progress);
+        Self {
+            width,
+            inset: fit_wide_inset(inset, width, right),
+            right,
+            grid: true,
+        }
+    }
 }
 
 fn quote_rule(
@@ -485,9 +525,10 @@ impl BlockColumns {
                 let (mut reading, reading_edge) = reading.history(indent, rule, rtl);
                 split.quote_color = Some(color);
                 reading.quote_color = Some(color);
+                let reading_progress = reading.reader.map_or(1.0, |reader| reader.progress);
                 let edge = split_edge
                     .zip(reading_edge)
-                    .map(|(split, reading)| crate::motion::lerp(split, reading, frame.height));
+                    .map(|(split, reading)| crate::motion::lerp(split, reading, reading_progress));
                 (
                     quote_rule(element, edge, indent, rule, color, rtl),
                     Self::Reflow([split, reading], frame),
@@ -1108,6 +1149,7 @@ fn render_table(
             palette: *context.palette,
             layout,
             alternate: None,
+            ink_alpha: 1.0,
             inner: None,
         }
     };
@@ -1136,6 +1178,7 @@ struct TableElement {
     palette: Palette,
     layout: BlockColumn,
     alternate: Option<(Box<TableElement>, crate::motion::ReadingReflow)>,
+    ink_alpha: f32,
     inner: Option<AnyElement>,
 }
 
@@ -1243,8 +1286,24 @@ impl Element for TableElement {
             layout.width = layout.width.min(natural);
         };
         fit_stacked(&mut layout);
-        if let Some((_, _, alternate)) = &mut alternate {
-            fit_stacked(alternate);
+        layout.fit_pane(self.layout.reader);
+        if let Some((table, _, layout)) = &mut alternate {
+            fit_stacked(layout);
+            layout.fit_pane(table.layout.reader);
+        }
+        if let Some((_, frame, reading)) = &alternate
+            && layout.grid
+            && reading.grid
+            && let Some(reader) = self.layout.reader
+        {
+            // Both measures fit a grid. Resize the same rows instead of
+            // replacing the box, which would jump at the handoff.
+            layout = layout.resize_grid(*reading, frame.card, reader.pane_right);
+            alternate = None;
+        }
+        let alternate = alternate.filter(|(_, _, other)| *other != layout);
+        if let Some((_, frame, _)) = &alternate {
+            self.ink_alpha = frame.alpha[0];
         }
         let width = layout.width;
         let palette = self.palette;
@@ -1259,6 +1318,7 @@ impl Element for TableElement {
                 }),
             ))
             .rounded(px(4.))
+            .opacity(self.ink_alpha)
             .when_some(self.layout.reader, |table, reader| {
                 table.bg(paint(reader.fill))
             });
@@ -1269,22 +1329,62 @@ impl Element for TableElement {
         } else {
             self.stacked(table, header, rows, &widths, width, (&labels, label_width))
         };
-        let table = if self.layout.reader.is_some() {
+        let table = if let Some(reader) = self.layout.reader {
+            let wide_grid = layout.grid && width > reader.measure;
+            let table = table.when(wide_grid || layout.right > reader.card_right, |table| {
+                let backing = div()
+                    .when(self.ink_alpha < 1.0, |backing| {
+                        backing.rounded(px(4.)).bg(paint(reader.fill))
+                    })
+                    .child(table);
+                backing.when_some(
+                    self.layout.quote_color.filter(|_| wide_grid),
+                    |backing, color| {
+                        quote_rule(
+                            backing,
+                            Some(0.0),
+                            TABLE_QUOTE_RULE_PX,
+                            TABLE_QUOTE_RULE_PX,
+                            color,
+                            false,
+                        )
+                    },
+                )
+            });
             crate::view::disclosure::clip_column(layout.inset, width, layout.right, table)
         } else {
             table
         };
         let table = table.into_any_element();
         let mut inner = match alternate {
-            Some((alternate, frame, other)) if other != layout => {
+            // Once the visible table owns its natural height, paint it
+            // directly. The remaining opacity can settle in the same
+            // element tree as the next resting frame.
+            Some((_, frame, _)) if frame.alpha[0] > 0.0 && frame.table_height == [0.0; 2] => table,
+            Some((mut next, frame, _))
+                if frame.alpha[1] > 0.0 && frame.table_height == [1.0; 2] =>
+            {
+                next.ink_alpha = frame.alpha[1];
+                (*next).into_any_element()
+            }
+            Some((mut alternate, frame, other)) => {
+                alternate.ink_alpha = frame.alpha[1];
                 let pane_right = self
                     .layout
                     .reader
                     .map_or(layout.right, |reader| reader.pane_right);
-                crate::view::disclosure::reflow(
+                let edges = self.layout.reader.map(|reader| {
+                    [layout, other].map(|layout| crate::view::disclosure::TableEdgeFade {
+                        inset: layout.inset,
+                        width: layout.width,
+                        background: reader.fill,
+                    })
+                });
+                crate::view::disclosure::table_reflow(
                     pane_right,
                     frame,
                     [table, (*alternate).into_any_element()],
+                    edges,
                 )
             }
             _ => table,
@@ -1434,6 +1534,7 @@ fn table_columns_fit(widths: &[ColumnWidth], width: f32) -> bool {
 }
 
 const TABLE_BORDER_PX: f32 = 1.;
+const TABLE_QUOTE_RULE_PX: f32 = 2.;
 
 /// A row to measure: whether it is the header, then each cell's lines and
 /// whether the cell is set bold.
@@ -2939,7 +3040,11 @@ fn image_el(
         frame.style().align_self = Some(gpui::AlignItems::FlexStart);
         let frame = match layout.reader {
             Some(reader) => crate::view::disclosure::clip_column(
-                inset,
+                if wide {
+                    fit_wide_inset(inset, shown_width, reader.pane_right)
+                } else {
+                    inset
+                },
                 shown_width,
                 if wide {
                     reader.pane_right
@@ -3864,6 +3969,59 @@ mod decode_tests {
         };
         assert!(super::table_columns_fit(&widths_for(2), 250.));
         assert!(!super::table_columns_fit(&widths_for(4), 250.));
+    }
+
+    #[test]
+    fn a_grid_keeps_its_measure_when_the_reading_card_is_narrower() {
+        use super::BlockColumn;
+
+        let widths = [ColumnWidth {
+            min: 285.,
+            max: 300.,
+            basis: 285.,
+        }; 2];
+        let layout = |width| {
+            BlockColumn::reading(
+                (904., 0.),
+                (width, 60., 600.),
+                (904., 1.),
+                (width + 60., 904.),
+                0,
+            )
+            .indented(12., false)
+        };
+        let resting = layout(600.).table(590., &widths);
+        let fading = layout(551.);
+        let mut table = fading.table(590., &widths);
+        table.fit_pane(fading.reader);
+        assert!(resting.grid && table.grid);
+        assert_eq!((table.width, table.inset), (resting.width, resting.inset));
+        assert_eq!(table.right, 904.);
+        assert!(table.inset + table.width <= table.right);
+    }
+
+    #[test]
+    fn a_reading_grid_resizes_without_swapping_its_layout() {
+        let split = TableLayout {
+            width: 799.,
+            inset: 0.,
+            right: 799.,
+            grid: true,
+        };
+        let reading = TableLayout {
+            width: 1040.,
+            inset: 171.,
+            right: 1382.,
+            grid: true,
+        };
+        assert_eq!(split.resize_grid(reading, 0., split.right), split);
+        assert_eq!(split.resize_grid(reading, 1., reading.right), reading);
+        let midway = split.resize_grid(reading, 0.5, 1150.);
+        assert_eq!(midway.width, 919.5);
+        assert_eq!(midway.inset, 85.5);
+        let near_edge = split.resize_grid(reading, 0.5, 950.);
+        assert_eq!(near_edge.width, midway.width);
+        assert_eq!(near_edge.inset + near_edge.width, near_edge.right);
     }
 
     #[test]

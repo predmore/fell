@@ -324,7 +324,7 @@ struct RecipientError {
     saved: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LeaderGroup {
     Root,
     Compose,
@@ -334,44 +334,42 @@ enum LeaderGroup {
 }
 
 impl LeaderGroup {
-    fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "c" => Some(Self::Compose),
-            "m" => Some(Self::Mail),
-            "a" => Some(Self::Agent),
-            "?" => Some(Self::Help),
-            _ => None,
+    const GROUPS: &'static [(&'static str, &'static str, Self)] = &[
+        ("m", "mail", Self::Mail),
+        ("c", "compose", Self::Compose),
+        ("a", "agent edit", Self::Agent),
+        ("?", "help", Self::Help),
+    ];
+
+    fn actions(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Root => &[],
+            Self::Mail => &[
+                ("d", "discard"),
+                ("s", "send"),
+                ("p", "preview"),
+                ("r", "raw"),
+                ("q", "quote"),
+                ("t", "theme"),
+            ],
+            Self::Compose => &[("f", "from")],
+            Self::Agent => &[("k", "keep"), ("x", "reject")],
+            Self::Help => &[("l", "diagnostic log")],
         }
     }
 
-    fn hint(self, keymap: &crate::keymap::Keymap) -> SharedString {
-        match self {
-            Self::Root => {
-                return crate::keymap::binding_key_label(crate::keymap::KeyId::Leader, keymap)
-                    .into();
-            }
-            Self::Compose => "compose · f From",
-            Self::Mail => "mail · d discard · s send · p preview · r raw · q quote · t theme",
-            Self::Agent => "agent · k keep · x reject",
-            Self::Help => "help · l diagnostic log",
+    fn prefix(self, keymap: &crate::keymap::Keymap) -> String {
+        let leader = crate::keymap::binding_key_label(crate::keymap::KeyId::Leader, keymap);
+        match Self::GROUPS.iter().find(|entry| entry.2 == self) {
+            Some((key, _, _)) => format!("{leader} {key}"),
+            None => leader,
         }
-        .into()
     }
 
     fn action(self, key: &str) -> Option<&'static str> {
-        match (self, key) {
-            (Self::Compose, "f") => Some("from"),
-            (Self::Mail, "s") => Some("send"),
-            (Self::Mail, "d") => Some("discard"),
-            (Self::Mail, "p") => Some("preview"),
-            (Self::Mail, "r") => Some("raw"),
-            (Self::Mail, "q") => Some("quote"),
-            (Self::Mail, "t") => Some("theme"),
-            (Self::Agent, "k") => Some("keep"),
-            (Self::Agent, "x") => Some("reject"),
-            (Self::Help, "l") => Some("diagnostic log"),
-            _ => None,
-        }
+        self.actions()
+            .iter()
+            .find_map(|&(binding, action)| (key == binding).then_some(action))
     }
 }
 
@@ -406,8 +404,10 @@ pub struct ComposeView {
     quote_glide: Option<Glide>,
     focus: FocusHandle,
     leader: Option<LeaderGroup>,
-    leader_at: Option<std::time::Instant>,
+    which_timer: Option<gpui::Task<()>>,
     which_visible: bool,
+    which_arrival: Option<Transition>,
+    which_exit: Option<(LeaderGroup, Transition, f32)>,
     palette: Option<String>,
     from_picker: Option<identity::Picker>,
     identity_display: identity::Display,
@@ -416,7 +416,6 @@ pub struct ComposeView {
     /// The draft whose send is talking to the server. Another send of it
     /// waits. The window may have moved to another draft meanwhile.
     sending: Option<String>,
-    watching: bool,
     flush_pending: bool,
     flush_gen: u64,
     draft_save: Option<(u64, DraftSaveStatus, Option<Transition>)>,
@@ -542,15 +541,16 @@ impl ComposeView {
             focus: cx.focus_handle(),
             leader: None,
             keymap: crate::keymap::Keymap::default(),
-            leader_at: None,
+            which_timer: None,
             which_visible: false,
+            which_arrival: None,
+            which_exit: None,
             palette: None,
             from_picker: None,
             identity_display: identity::Display::default(),
             status: "".into(),
             sent: false,
             sending: None,
-            watching: false,
             flush_pending: false,
             flush_gen: 0,
             draft_save: None,
@@ -1141,7 +1141,10 @@ impl ComposeView {
         self.from_picker = None;
         self.identity_display = identity::Display::default();
         self.leader = None;
+        self.which_timer = None;
         self.which_visible = false;
+        self.which_arrival = None;
+        self.which_exit = None;
         self.quote_open = false;
         self.quote_glide = None;
         self.status = "".into();
@@ -1670,7 +1673,7 @@ impl ComposeView {
             } else if self.leader.is_some() {
                 self.leader_key(key, cx);
             } else if leader && lock == SendLock::MaybeSent {
-                self.begin_leader();
+                self.set_leader(Some(LeaderGroup::Root), cx);
             } else {
                 // Shown as the idle hint for this lock; the bar's right side
                 // already gives the reason.
@@ -1744,7 +1747,7 @@ impl ComposeView {
                 self.bracket = None;
                 self.page_quote(key == "d");
             }
-            Mode::Normal if leader => self.begin_leader(),
+            Mode::Normal if leader => self.set_leader(Some(LeaderGroup::Root), cx),
             Mode::Normal => self.normal_key(key, typed),
             Mode::Visual => self.visual_key(key),
         }
@@ -1917,21 +1920,87 @@ impl ComposeView {
     }
 
     fn leader_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        if let Some(group) = LeaderGroup::from_key(key) {
-            self.leader = Some(group);
+        let Some(group) = self.leader else {
             return;
-        }
-        let action = self.leader.take().and_then(|group| group.action(key));
-        self.which_visible = false;
-        if let Some(action) = action {
+        };
+        let next = match (group, key) {
+            (LeaderGroup::Root, "backspace") => None,
+            (_, "backspace") => Some(LeaderGroup::Root),
+            (LeaderGroup::Root, key) => LeaderGroup::GROUPS
+                .iter()
+                .find_map(|&(binding, _, group)| (key == binding).then_some(group)),
+            _ => None,
+        };
+        self.set_leader(next, cx);
+        if let Some(action) = group.action(key) {
             self.run_action(action, cx);
         }
     }
 
-    fn begin_leader(&mut self) {
-        self.leader = Some(LeaderGroup::Root);
-        self.leader_at = Some(std::time::Instant::now());
-        self.which_visible = false;
+    fn set_leader(&mut self, next: Option<LeaderGroup>, cx: &mut Context<Self>) {
+        self.which_timer = None;
+        let current = std::mem::replace(&mut self.leader, next);
+        if next.is_none() {
+            if self.which_visible {
+                let now = Instant::now();
+                let opacity = motion::progress(self.which_arrival.as_ref(), now);
+                self.which_exit = current
+                    .zip(self.motion.start(motion::FADE, now))
+                    .map(|(group, fade)| (group, fade, opacity));
+            }
+            self.which_visible = false;
+            self.which_arrival = None;
+            return;
+        }
+
+        self.which_exit = None;
+        let delay = self.keymap.which_key_ms;
+        if self.which_visible {
+            // The new prefix's help is already on screen. End its arrival
+            // fade so the next keys are fully readable on this frame.
+            self.which_arrival = None;
+            return;
+        }
+        if delay == 0 {
+            self.show_which();
+            return;
+        }
+        self.which_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.show_which();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn show_which(&mut self) {
+        self.which_visible = true;
+        self.which_arrival = self.motion.start(motion::FADE, Instant::now());
+    }
+
+    fn which_frame(&mut self, window: &Window) -> Option<(LeaderGroup, f32)> {
+        let now = Instant::now();
+        if self.which_visible {
+            let opacity = self
+                .which_arrival
+                .filter(|fade| fade.running(now))
+                .map_or(1., |fade| {
+                    window.request_animation_frame();
+                    fade.progress(now)
+                });
+            return self.leader.map(|group| (group, opacity));
+        }
+        if let Some((group, fade, opacity)) = self.which_exit
+            && fade.running(now)
+        {
+            window.request_animation_frame();
+            return Some((group, opacity * fade.remaining(now)));
+        }
+        self.which_exit = None;
+        None
     }
 
     fn header_matches(&self, snap: &Snapshot) -> bool {
@@ -2277,30 +2346,7 @@ impl Render for ComposeView {
         if self.send_check.is_none() {
             self.refresh_send_availability(cx);
         }
-        if self.leader.is_some() && !self.which_visible {
-            let ready = self
-                .leader_at
-                .is_some_and(|at| at.elapsed() >= Duration::from_millis(300));
-            if ready {
-                self.which_visible = true;
-            } else if !self.watching {
-                self.watching = true;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(300))
-                        .await;
-                    this.update(cx, |this, cx| {
-                        this.watching = false;
-                        if this.leader.is_some() {
-                            this.which_visible = true;
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
-            }
-        }
+        let which = self.which_frame(window);
         window.focus(&self.focus);
         let motion = self.motion;
         let display = &mut self.identity_display;
@@ -2430,7 +2476,7 @@ impl Render for ComposeView {
         };
         // The mode word says it all; how to change mode is not news.
         let mut hint: SharedString = if let Some(group) = self.leader {
-            group.hint(&self.keymap)
+            group.prefix(&self.keymap).into()
         } else if idle_status(&self.status) {
             self.recipient_errors
                 .iter()
@@ -2576,16 +2622,17 @@ impl Render for ComposeView {
                         self.preview
                             .then(|| preview_panel(&snap, colors, self.ui_px)),
                     )
-                    .children(self.which_visible.then(|| {
-                        deferred(which_key(
-                            colors,
-                            window.viewport_size().width,
-                            self.preview,
-                            &crate::keymap::binding_key_label(
-                                crate::keymap::KeyId::Leader,
+                    .children(which.map(|(group, opacity)| {
+                        deferred(
+                            which_key(
+                                colors,
+                                window.viewport_size().width,
+                                self.preview,
+                                group,
                                 &self.keymap,
-                            ),
-                        ))
+                            )
+                            .opacity(opacity),
+                        )
                         .with_priority(1)
                     })),
             )
@@ -4485,49 +4532,56 @@ fn raw_source_block(
             let measure = |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
             let label_width = measure(&label, paint.text_px * 1.125);
             let prefix = &line[..marker_end];
-            let cols = prefix.chars().count();
-            let (marker, marker_width) = if let Some(col) = cursor {
-                let caret_in_marker = (col < cols).then_some(col);
-                let marker_text = if caret_in_marker.is_some() {
+            let marker_text = prefix.trim_end();
+            let source_width = measure(marker_text, paint.text_px);
+            let gap = 8.;
+            let separator = &prefix[marker_text.len()..];
+            let overhang = if separator == " " {
+                0.
+            } else {
+                (measure(prefix, paint.text_px) - source_width - gap).max(0.)
+            };
+            let marker_column = label_width.max(source_width).ceil();
+            let width = marker_column + overhang.ceil();
+            let marker = if let Some(col) = cursor {
+                let caret_in_marker = (col < prefix.chars().count()).then_some(col);
+                let source_text = if caret_in_marker.is_some() {
                     prefix
                 } else {
-                    prefix.trim_end()
+                    marker_text
                 };
                 let source = Source {
-                    line: marker_text,
-                    cursor: source_cursor_byte(marker_text, caret_in_marker, editor.mode),
+                    line: source_text,
+                    cursor: source_cursor_byte(source_text, caret_in_marker, editor.mode),
                     mode: editor.mode,
                 };
                 let mut pieces = Pieces::default();
                 source.paint(
                     &mut pieces,
-                    (0, marker_text.len()),
+                    (0, source_text.len()),
                     colors.marker,
                     FontWeight::NORMAL,
                     StyleKind::Plain,
                 );
-                let source_marker = pieces.into_row(div().flex().items_center(), colors);
-                let source_width = measure(marker_text, paint.text_px);
-                let marker = if source_width > label_width {
-                    source_marker
-                } else {
-                    div().relative().child(marker.opacity(0.)).child(
-                        source_marker
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .whitespace_nowrap(),
-                    )
-                };
-                (marker, label_width.max(source_width))
+                // The trailing separator shares the gap before the item.
+                // Reserve the same marker column whether the bullet or the
+                // editable source marker is visible.
+                div().relative().w(px(width)).h(paint.line_height()).child(
+                    pieces
+                        .into_row(div().flex().items_center(), colors)
+                        .absolute()
+                        .top_0()
+                        .left(px(marker_column - source_width))
+                        .whitespace_nowrap(),
+                )
             } else {
-                (marker, label_width)
+                marker.w(px(width))
             };
             let paint = SourcePaint {
                 font: paint.font.clone(),
                 view: paint.view.clone(),
                 row,
-                list_prefix: (prefix, marker_width + 8.),
+                list_prefix: (prefix, width + gap),
                 ..*paint
             };
             let content = raw_line(line, cursor, urls, editor.mode, tinted, &paint);
@@ -4774,7 +4828,7 @@ struct ClickableSourceText {
     notes: Vec<Range<usize>>,
     /// Source byte counts omitted at each display offset.
     folds: Vec<(usize, usize)>,
-    insert_caret: Option<usize>,
+    caret: Option<usize>,
 }
 
 fn clickable_source_text(
@@ -4785,14 +4839,14 @@ fn clickable_source_text(
     font: &gpui::Font,
     colors: Palette,
 ) -> ClickableSourceText {
-    let Source { line, cursor, mode } = source;
+    let Source { line, cursor, .. } = source;
     let quiet = if tinted { colors.fg } else { colors.muted };
     let mut text = String::with_capacity(line.len());
     let mut runs = Vec::new();
     let mut notes = Vec::new();
     let mut folds_at = Vec::new();
     let mut label = "";
-    let mut insert_caret = cursor.filter(|_| mode == Mode::Insert);
+    let mut caret = cursor;
     for span in styles {
         let slice = &line[span.start..span.end];
         if span.kind == StyleKind::LinkText {
@@ -4821,7 +4875,7 @@ fn clickable_source_text(
                 StyleKind::Code => font.family = "monospace".into(),
                 _ => {}
             }
-            let run = gpui::TextRun {
+            runs.push(gpui::TextRun {
                 len: range.len(),
                 font,
                 color: rgb(source_color(kind, quiet, colors)).into(),
@@ -4831,30 +4885,7 @@ fn clickable_source_text(
                     ..Default::default()
                 }),
                 strikethrough: None,
-            };
-            if mode != Mode::Insert
-                && let Some(cursor) = cursor.filter(|at| range.contains(at))
-            {
-                let glyph_len = line[cursor..].chars().next().map_or(0, char::len_utf8);
-                runs.extend([
-                    gpui::TextRun {
-                        len: cursor - range.start,
-                        ..run.clone()
-                    },
-                    gpui::TextRun {
-                        len: glyph_len,
-                        color: rgb(colors.bg).into(),
-                        background_color: Some(rgb(colors.caret).into()),
-                        ..run.clone()
-                    },
-                    gpui::TextRun {
-                        len: range.end - cursor - glyph_len,
-                        ..run
-                    },
-                ]);
-            } else {
-                runs.push(run);
-            }
+            });
         }
         if span.kind == StyleKind::LinkUrl
             && let Some(note) = url_note(label, slice, urls)
@@ -4873,7 +4904,7 @@ fn clickable_source_text(
                 strikethrough: None,
             });
             if cursor.is_some_and(|cursor| cursor >= span.end)
-                && let Some(at) = &mut insert_caret
+                && let Some(at) = &mut caret
             {
                 *at += len;
             }
@@ -4884,7 +4915,7 @@ fn clickable_source_text(
         runs,
         notes,
         folds: folds_at,
-        insert_caret,
+        caret,
     }
 }
 
@@ -5014,7 +5045,7 @@ fn clickable_source_line(
         runs,
         notes,
         folds,
-        mut insert_caret,
+        mut caret,
     } = clickable_source_text(source, styles, urls, tinted, &paint.font, paint.colors);
     // The compose body fills the window, less its two px_5 gutters.
     let (prefix, indent) = paint.list_prefix;
@@ -5033,7 +5064,7 @@ fn clickable_source_line(
     let flat_wrap = breaks.is_some();
     let (text, runs, newlines) = match breaks {
         Some(breaks) if !breaks.is_empty() => {
-            if let Some(at) = &mut insert_caret {
+            if let Some(at) = &mut caret {
                 *at += breaks.partition_point(|break_at| *break_at <= *at);
             }
             wrap_focused_link(&text, runs, &breaks)
@@ -5048,7 +5079,15 @@ fn clickable_source_line(
     let line = line.to_owned();
     let expected = format!("{prefix}{line}");
     let prefix_len = prefix.chars().count();
-    let caret_color = paint.colors.caret;
+    let colors = paint.colors;
+    let block_caret = caret.filter(|_| mode != Mode::Insert).map(|at| {
+        let start = newlines
+            .iter()
+            .rev()
+            .find(|&&newline| newline < at)
+            .map_or(0, |newline| newline + 1);
+        source_block_caret(layout.clone(), start, at - start, colors)
+    });
     div()
         .relative()
         .flex()
@@ -5091,7 +5130,8 @@ fn clickable_source_line(
             });
         })
         .child(text)
-        .children(insert_caret.map(|at| {
+        .children(block_caret)
+        .children(caret.filter(|_| mode == Mode::Insert).map(|at| {
             gpui::canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
@@ -5112,13 +5152,129 @@ fn clickable_source_line(
                     }
                     window.paint_quad(gpui::fill(
                         gpui::Bounds::new(position, gpui::size(px(2.), line_height)),
-                        rgb(caret_color),
+                        rgb(colors.caret),
                     ));
                 },
             )
             .absolute()
             .inset_0()
         }))
+}
+
+/// Paint over the cursor's shaped cluster using the same glyphs and positions
+/// as the text. A differently coloured text run would break shaping at the
+/// caret, changing kerning and ligatures.
+fn source_block_caret(
+    layout: gpui::TextLayout,
+    line_start: usize,
+    at: usize,
+    colors: Palette,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            let Some(line) = layout.line_layout_for_index(line_start) else {
+                return;
+            };
+            let Some(mut origin) = layout.position_for_index(line_start) else {
+                return;
+            };
+            origin.x = layout.bounds().left();
+            let line_height = layout.line_height();
+            paint_source_block_caret(&line, origin, line_height, at, colors, window);
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn paint_source_block_caret(
+    line: &gpui::WrappedLineLayout,
+    origin: gpui::Point<Pixels>,
+    line_height: Pixels,
+    at: usize,
+    colors: Palette,
+    window: &mut Window,
+) {
+    let glyphs = || {
+        line.runs().iter().enumerate().flat_map(|(run_ix, run)| {
+            run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
+                (gpui::WrapBoundary { run_ix, glyph_ix }, run.font_id, glyph)
+            })
+        })
+    };
+    // A ligature or combining sequence can cover several source characters.
+    let Some(cluster) = glyphs()
+        .map(|(_, _, glyph)| glyph.index)
+        .filter(|&index| index <= at)
+        .max()
+    else {
+        if line.len() == 0 {
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::new(origin, gpui::size(px(12.), line_height)),
+                rgb(colors.caret),
+            ));
+        }
+        return;
+    };
+    let mut glyphs = glyphs().peekable();
+    let mut wraps = line.wrap_boundaries().iter().peekable();
+    let mut row = 0;
+    let mut row_start_x = px(0.);
+    while let Some((boundary, _, glyph)) = glyphs.peek() {
+        if wraps.next_if_eq(&boundary).is_some() {
+            row += 1;
+            row_start_x = glyph.position.x;
+        }
+        if glyph.index == cluster {
+            break;
+        }
+        glyphs.next();
+    }
+    let Some((_, _, first)) = glyphs.peek() else {
+        return;
+    };
+    let x = first.position.x;
+    let mut cluster_glyphs = SmallVec::<[_; 4]>::new();
+    while let Some((_, font, glyph)) = glyphs.next_if(|(_, _, glyph)| glyph.index == cluster) {
+        cluster_glyphs.push((font, glyph));
+    }
+    let end = glyphs
+        .peek()
+        .map_or(line.unwrapped_layout.width, |(_, _, glyph)| {
+            glyph.position.x
+        });
+    let origin = origin + gpui::point(x - row_start_x, line_height * row as f32);
+    let bounds = gpui::Bounds::new(origin, gpui::size((end - x).max(px(1.)), line_height));
+    window.paint_quad(gpui::fill(bounds, rgb(colors.caret)));
+    let baseline = origin.y + (line_height + line.ascent() - line.descent()) / 2.;
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        for (font, glyph) in cluster_glyphs {
+            let position = gpui::point(origin.x + glyph.position.x - x, baseline);
+            if glyph.is_emoji {
+                let _ = window.paint_emoji(position, font, glyph.id, line.font_size());
+            } else {
+                let _ = window.paint_glyph(
+                    position,
+                    font,
+                    glyph.id,
+                    line.font_size(),
+                    rgb(colors.bg).into(),
+                );
+            }
+        }
+    });
+}
+
+fn source_word(text: String, at: Option<usize>, colors: Palette, word: gpui::Div) -> gpui::Div {
+    let Some(at) = at else {
+        return word.child(text);
+    };
+    let text = gpui::StyledText::new(text);
+    let layout = text.layout().clone();
+    word.relative()
+        .child(text)
+        .child(source_block_caret(layout, 0, at, colors))
 }
 
 fn source_cursor_byte(line: &str, cursor: Option<usize>, mode: Mode) -> Option<usize> {
@@ -5262,12 +5418,7 @@ enum Piece {
         color: u32,
         weight: FontWeight,
         kind: StyleKind,
-    },
-    /// The glyph under the normal-mode cursor.
-    Glyph {
-        text: String,
-        weight: FontWeight,
-        kind: StyleKind,
+        caret: Option<usize>,
     },
     Caret(Mode),
     /// Text in the style around it.
@@ -5277,7 +5428,7 @@ enum Piece {
     /// Anything else, drawn already.
     Drawn(Box<gpui::Div>),
     /// A piece and the spaces after it, which stay on its line.
-    Spaced(Box<Piece>, String),
+    Spaced(Box<Piece>, String, Option<usize>),
 }
 
 impl Piece {
@@ -5290,10 +5441,22 @@ impl Piece {
                 color,
                 weight,
                 kind,
+                caret,
             } => {
+                let mut start = 0;
                 for word in words(&text) {
-                    let item = styled_span(word, color, weight, kind, colors.code);
+                    let end = start + word.len();
+                    let at = caret
+                        .filter(|at| (start..end).contains(at))
+                        .map(|at| at - start);
+                    let item = source_word(
+                        word.to_owned(),
+                        at,
+                        colors,
+                        span_style(color, weight, kind, colors.code),
+                    );
                     out.push((item.min_w(px(0.)), word.ends_with(' ')));
+                    start = end;
                 }
             }
             Piece::Words(text) => {
@@ -5312,15 +5475,11 @@ impl Piece {
                     out.push((item, word.ends_with(' ')));
                 }
             }
-            Piece::Glyph { text, weight, kind } => {
-                let breaks = text == " ";
-                out.push((inverted_span(&text, weight, kind, colors), breaks));
-            }
             Piece::Caret(mode) => out.push((caret(colors, mode), false)),
             Piece::Drawn(div) => out.push((*div, false)),
-            Piece::Spaced(piece, spaces) => {
+            Piece::Spaced(piece, spaces, at) => {
                 piece.render_into(out, colors);
-                let gap = div().flex_shrink_0().child(spaces);
+                let gap = source_word(spaces, at, colors, div().flex_shrink_0());
                 match out.pop() {
                     Some((last, _)) => {
                         out.push((div().flex().min_w(px(0.)).child(last).child(gap), true))
@@ -5359,44 +5518,56 @@ impl Pieces {
     }
 
     /// Spaces after the last piece, wherever the row breaks.
-    fn space(&mut self, spaces: &str) {
+    fn space(&mut self, spaces: &str, caret: Option<usize>) {
         if spaces.is_empty() {
             return;
         }
         match self.0.pop() {
-            Some(Piece::Spaced(piece, mut more)) => {
+            Some(Piece::Spaced(piece, mut more, at)) => {
+                let at = at.or_else(|| caret.map(|caret| more.len() + caret));
                 more.push_str(spaces);
-                self.push(Piece::Spaced(piece, more));
+                self.push(Piece::Spaced(piece, more, at));
             }
-            Some(last) => self.push(Piece::Spaced(Box::new(last), spaces.to_string())),
+            Some(last) => self.push(Piece::Spaced(Box::new(last), spaces.to_string(), caret)),
             None => self.push(Piece::Words(spaces.to_string())),
         }
     }
 
     /// A note after a link, a space away from it.
     fn note(&mut self, note: String, color: u32) {
-        self.space(" ");
+        self.space(" ", None);
         self.push(Piece::Span {
             text: display_safe(&note),
             color,
             weight: FontWeight(400.),
             kind: StyleKind::Plain,
+            caret: None,
         });
     }
 
     /// Text whose leading spaces join the piece before it. A line's own
     /// indent stays where it is.
     fn text(&mut self, text: &str, paint: impl FnOnce(String) -> Piece) {
-        let rest = text.trim_start_matches(' ');
-        if self.0.is_empty() || rest.len() == text.len() {
-            if !text.is_empty() {
-                self.push(paint(text.to_string()));
-            }
-            return;
-        }
-        self.space(&text[..text.len() - rest.len()]);
-        if !rest.is_empty() {
-            self.push(paint(rest.to_string()));
+        self.text_at(text, None, |text, _| paint(text));
+    }
+
+    fn text_at(
+        &mut self,
+        text: &str,
+        caret: Option<usize>,
+        paint: impl FnOnce(String, Option<usize>) -> Piece,
+    ) {
+        let lead = if self.0.is_empty() {
+            0
+        } else {
+            text.len() - text.trim_start_matches(' ').len()
+        };
+        self.space(&text[..lead], caret.filter(|&at| at < lead));
+        if lead < text.len() {
+            self.push(paint(
+                text[lead..].to_string(),
+                caret.and_then(|at| at.checked_sub(lead)),
+            ));
         }
     }
 
@@ -5433,8 +5604,8 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Bytes `start..end` of the line in one style, split where the cursor
-    /// sits in them.
+    /// Paint bytes `start..end` in one style. Only the insert caret takes
+    /// space in the row.
     fn paint(
         &self,
         pieces: &mut Pieces,
@@ -5444,31 +5615,26 @@ impl Source<'_> {
         kind: StyleKind,
     ) {
         let slice = &self.line[start..end];
-        let span = |text: String| Piece::Span {
+        let span = |text, caret| Piece::Span {
             text,
             color,
             weight,
             kind,
+            caret,
         };
-        let Some(at) = self.cursor.filter(|at| *at >= start && *at < end) else {
-            pieces.text(slice, span);
-            return;
-        };
-        let (left, right) = split_at_char_boundary(slice, at - start);
-        pieces.text(left, span);
-        if self.mode != Mode::Insert
-            && let Some(ch) = right.chars().next()
+        let caret = self
+            .cursor
+            .filter(|at| (start..end).contains(at))
+            .map(|at| at - start);
+        if self.mode == Mode::Insert
+            && let Some(at) = caret
         {
-            let (glyph, rest) = right.split_at(ch.len_utf8());
-            pieces.push(Piece::Glyph {
-                text: glyph.to_string(),
-                weight,
-                kind,
-            });
-            pieces.text(rest, span);
-        } else {
+            let (left, right) = split_at_char_boundary(slice, at);
+            pieces.text_at(left, None, span);
             pieces.push(Piece::Caret(self.mode));
-            pieces.text(right, span);
+            pieces.text_at(right, None, span);
+        } else {
+            pieces.text_at(slice, caret, span);
         }
     }
 }
@@ -5519,6 +5685,10 @@ fn styled_span(
     kind: StyleKind,
     code_bg: u32,
 ) -> gpui::Div {
+    span_style(color, weight, kind, code_bg).child(text.to_string())
+}
+
+fn span_style(color: u32, weight: FontWeight, kind: StyleKind, code_bg: u32) -> gpui::Div {
     let mut node = div().text_color(rgb(color)).font_weight(weight);
     if kind == StyleKind::Code {
         node = node.font_family("monospace").bg(rgb(code_bg)).rounded_sm();
@@ -5529,25 +5699,7 @@ fn styled_span(
     if kind == StyleKind::LinkText {
         node = node.underline();
     }
-    node.child(text.to_string())
-}
-
-fn inverted_span(text: &str, weight: FontWeight, kind: StyleKind, colors: Palette) -> gpui::Div {
-    let mut node = div()
-        .bg(rgb(colors.caret))
-        .text_color(rgb(colors.bg))
-        .font_weight(weight)
-        .px(px(1.));
-    if kind == StyleKind::Code {
-        node = node.font_family("monospace");
-    }
-    if kind == StyleKind::Em {
-        node = node.italic();
-    }
-    if kind == StyleKind::LinkText {
-        node = node.underline();
-    }
-    node.child(text.to_string())
+    node
 }
 
 fn caret(colors: Palette, mode: Mode) -> gpui::Div {
@@ -6797,16 +6949,21 @@ fn fit_words(text: &str, max_px: f32, measure: &dyn Fn(&str) -> f32) -> String {
     fit_px(text, max_px, measure)
 }
 
-fn which_key(colors: Palette, width: Pixels, preview: bool, leader: &str) -> gpui::Div {
-    let group = |name: &str, keys: &[&'static str]| {
-        div().child(format!("{leader} {name}")).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_x_3()
-                .text_color(rgb(colors.dim))
-                .children(keys.iter().map(|key| div().whitespace_nowrap().child(*key))),
-        )
+fn which_key(
+    colors: Palette,
+    width: Pixels,
+    preview: bool,
+    group: LeaderGroup,
+    keymap: &crate::keymap::Keymap,
+) -> gpui::Div {
+    let is_root = group == LeaderGroup::Root;
+    let entries: Vec<_> = if is_root {
+        LeaderGroup::GROUPS
+            .iter()
+            .map(|&(key, label, _)| (key, label))
+            .collect()
+    } else {
+        group.actions().to_vec()
     };
     // Align to the edit's edges in the editor and sit inside the frame
     // when the HTML preview is open.
@@ -6820,29 +6977,39 @@ fn which_key(colors: Palette, width: Pixels, preview: bool, leader: &str) -> gpu
         .absolute()
         .bottom(px(bottom))
         .left(px(left))
-        .max_w((width - px(left + right)).max(px(0.)))
+        .w(px(232.).min((width - px(left + right)).max(px(0.))))
         .flex()
         .flex_col()
         .gap_1()
         .bg(rgb(colors.panel))
         .border_1()
         .border_color(rgb(colors.selection))
+        .rounded_md()
         .p_3()
         .text_sm()
-        .child(group(
-            "m  mail",
-            &[
-                "d discard",
-                "s send",
-                "p preview",
-                "r raw",
-                "q quote",
-                "t theme",
-            ],
-        ))
-        .child(group("c  compose", &["f from"]))
-        .child(group("a  agent edit", &["k keep", "x reject"]))
-        .child(group("?  help", &["l diagnostic log"]))
+        .child(
+            div()
+                .pb_1()
+                .text_color(rgb(colors.dim))
+                .font_family("monospace")
+                .child(group.prefix(keymap)),
+        )
+        .children(entries.into_iter().map(|(key, label)| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w_4()
+                        .flex_none()
+                        .font_family("monospace")
+                        .text_color(rgb(colors.accent))
+                        .child(key),
+                )
+                .child(div().flex_1().child(label))
+                .children(is_root.then(|| div().text_color(rgb(colors.dim)).child("›")))
+        }))
 }
 
 const DISCARD_DRAFT_LABEL: &str = "Discard draft";
@@ -8280,11 +8447,10 @@ mod tests {
     fn piece_text(piece: &super::Piece) -> String {
         match piece {
             super::Piece::Span { text, .. }
-            | super::Piece::Glyph { text, .. }
             | super::Piece::Words(text)
             | super::Piece::Link(text) => text.clone(),
             super::Piece::Caret(_) | super::Piece::Drawn(_) => String::new(),
-            super::Piece::Spaced(piece, spaces) => format!("{}{spaces}", piece_text(piece)),
+            super::Piece::Spaced(piece, spaces, _) => format!("{}{spaces}", piece_text(piece)),
         }
     }
 
@@ -8293,7 +8459,7 @@ mod tests {
         fn walk(piece: &super::Piece, out: &mut Vec<(String, u32)>) {
             match piece {
                 super::Piece::Span { text, color, .. } => out.push((text.clone(), *color)),
-                super::Piece::Spaced(piece, _) => walk(piece, out),
+                super::Piece::Spaced(piece, ..) => walk(piece, out),
                 _ => {}
             }
         }
@@ -8378,7 +8544,7 @@ mod tests {
                 line[..source_byte].chars().count()
             );
         }
-        let display_at = inserted.insert_caret.unwrap();
+        let display_at = inserted.caret.unwrap();
         assert_eq!(display_at, at + note.len());
         assert_eq!(
             source_col(line, &inserted.notes, &inserted.folds, display_at),
@@ -8398,8 +8564,11 @@ mod tests {
             Some(line.len())
         );
 
-        let (wrapped, runs, newlines) =
-            wrap_focused_link(&inserted.text, inserted.runs, &[note.start + 5, display_at]);
+        let (wrapped, runs, newlines) = wrap_focused_link(
+            &inserted.text,
+            inserted.runs.clone(),
+            &[note.start + 5, display_at],
+        );
         assert_eq!(wrapped.replace('\n', ""), inserted.text);
         assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), wrapped.len());
         let wrapped_at = newlines[1] + 1;
@@ -8427,22 +8596,9 @@ mod tests {
             colors,
         );
         assert_eq!(normal.text, inserted.text);
-        let mut start = 0;
-        let mut highlighted = false;
-        for run in normal.runs {
-            let end = start + run.len;
-            let glyphs = &normal.text[start..end];
-            if run.background_color.is_some() {
-                assert!(!highlighted);
-                highlighted = true;
-                assert_eq!(start, display_at);
-                assert_eq!(glyphs, "é");
-                assert_eq!(run.background_color, Some(gpui::rgb(colors.caret).into()));
-            }
-            start = end;
-        }
-        assert!(highlighted);
-        assert_eq!(start, normal.text.len());
+        assert_eq!(normal.caret, Some(display_at));
+        assert_eq!(normal.runs, inserted.runs);
+        assert!(normal.text[display_at..].starts_with('é'));
     }
 
     #[test]
@@ -8477,7 +8633,7 @@ mod tests {
             for piece in pieces.0.iter().skip(1) {
                 // A drawn piece (a link, a bullet) is not a space.
                 let text = match piece {
-                    super::Piece::Spaced(inner, spaces)
+                    super::Piece::Spaced(inner, spaces, _)
                         if matches!(**inner, super::Piece::Drawn(_)) =>
                     {
                         format!("x{spaces}")
@@ -8527,6 +8683,59 @@ mod tests {
             colors,
         );
         assert_eq!(piece_text(&pieces.0[0]), "  indented");
+    }
+
+    #[test]
+    fn the_block_caret_keeps_source_words_and_shaping_runs_intact() {
+        use super::{Mode, Piece, Source, Urls};
+        let colors = super::palette(super::ThemeKind::Dark);
+        let line = "> Wi ffi café";
+        let still =
+            super::source_pieces(line, None, true, Urls::Source, Mode::Normal, true, colors);
+        let pieces = |pieces: &super::Pieces| pieces.0.iter().map(piece_text).collect::<Vec<_>>();
+        for col in [1, 2, 3, 6, 12] {
+            let moving = super::source_pieces(
+                line,
+                Some(col),
+                true,
+                Urls::Source,
+                Mode::Normal,
+                true,
+                colors,
+            );
+            assert_eq!(pieces(&moving), pieces(&still));
+            assert!(
+                moving.0.iter().any(|piece| match piece {
+                    Piece::Span { caret, .. } | Piece::Spaced(_, _, caret) => caret.is_some(),
+                    _ => false,
+                }),
+                "missing caret at column {col}",
+            );
+        }
+
+        let item = "Wi ffi café";
+        let styles = super::line_styles(item);
+        let text = |cursor| {
+            super::clickable_source_text(
+                Source {
+                    line: item,
+                    cursor,
+                    mode: Mode::Normal,
+                },
+                &styles,
+                Urls::Source,
+                true,
+                &gpui::font("sans-serif"),
+                colors,
+            )
+        };
+        let still = text(None);
+        for (at, _) in item.char_indices() {
+            let moving = text(Some(at));
+            assert_eq!(moving.text, still.text);
+            assert_eq!(moving.runs, still.runs);
+            assert_eq!(moving.caret, Some(at));
+        }
     }
 
     #[test]
@@ -8977,7 +9186,7 @@ mod tests {
             view.status = "kept the edit".into();
             for key in ["c", "m", "a", "?"] {
                 for cancel in ["escape", "z"] {
-                    view.begin_leader();
+                    view.set_leader(Some(super::LeaderGroup::Root), cx);
                     view.leader_key(key, cx);
                     assert!(view.leader.is_some());
                     view.which_visible = true;
@@ -8987,11 +9196,50 @@ mod tests {
                     assert_eq!(view.status.as_ref(), "kept the edit");
                 }
             }
-            view.begin_leader();
+            view.set_leader(Some(super::LeaderGroup::Root), cx);
             view.leader_key("m", cx);
             view.leader_key("r", cx);
             assert!(view.leader.is_none());
             assert_eq!(view.status.as_ref(), "raw markdown");
+        });
+    }
+
+    #[test]
+    fn compose_chords_show_the_current_continuations_and_back_up_one_level() {
+        use super::LeaderGroup;
+        let (_root, folder, hub) = compose_review_fixture("Review notes\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub, "draft", folder, cx));
+        view.update(cx, |view, cx| {
+            view.keymap.which_key_ms = 0;
+            view.motion = super::Motion::new(true);
+            view.set_leader(Some(LeaderGroup::Root), cx);
+            assert!(view.which_visible);
+            assert!(view.which_arrival.is_some());
+            view.leader_key("m", cx);
+            assert_eq!(view.leader, Some(LeaderGroup::Mail));
+            assert!(view.which_arrival.is_none());
+            assert_eq!(
+                view.leader
+                    .unwrap()
+                    .actions()
+                    .iter()
+                    .map(|entry| entry.0)
+                    .collect::<Vec<_>>(),
+                ["d", "s", "p", "r", "q", "t"],
+            );
+            view.leader_key("backspace", cx);
+            assert_eq!(view.leader, Some(LeaderGroup::Root));
+            assert!(view.which_visible);
+            view.leader_key("a", cx);
+            assert_eq!(view.leader, Some(LeaderGroup::Agent));
+            view.leader_key("m", cx);
+            assert_eq!(view.leader, None);
+            assert!(!view.which_visible);
+            view.set_leader(Some(LeaderGroup::Root), cx);
+            view.leader_key("backspace", cx);
+            assert_eq!(view.leader, None);
         });
     }
 
