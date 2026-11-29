@@ -1,0 +1,3 @@
+After w: (1, 0)
+After restart: (1, 0)
+After returning to native with w: (0, 0)
