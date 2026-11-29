@@ -43,30 +43,140 @@ pub const FADE: Duration = Duration::from_millis(120);
 /// A batch leaves a short trace of the old ink under the incoming rows.
 const BATCH_GHOST_INK: Duration = Duration::from_millis(40);
 
-/// Reading mode lays out both measures before moving the blocks below them.
-pub const READING_REFLOW: Duration = Duration::from_millis(140);
+/// Reading mode fades between two fixed measures and moves their shared slot.
+pub const READING_REFLOW: Duration = Duration::from_millis(160);
+const READING_HANDOFF: Duration = Duration::from_millis(60);
+const READING_SLIDE: Duration = Duration::from_millis(96);
+const READING_SHRINK: Duration = Duration::from_millis(76);
 
 #[derive(Clone, Copy)]
 pub struct ReadingReflow {
     /// Opacity of the split and reading layouts, respectively.
     pub alpha: [f32; 2],
-    /// Interpolation between their natural heights.
-    pub height: f32,
+    /// Progress toward the reading measure, indexed by which layout is larger.
+    pub measure: [f32; 2],
+    /// Progress toward the reading height, indexed by which table is taller.
+    pub table_height: [f32; 2],
+    /// The card's horizontal position and width use the same curve.
+    pub card: f32,
 }
 
 impl ReadingReflow {
-    pub fn opacities(from: [f32; 2], reading: bool, fade: Transition, now: Instant) -> [f32; 2] {
+    pub fn resting(reading: bool) -> Self {
+        let progress = if reading { 1.0 } else { 0.0 };
+        Self {
+            alpha: [1.0 - progress, progress],
+            measure: [progress; 2],
+            table_height: [progress; 2],
+            card: progress,
+        }
+    }
+
+    pub fn slide(self, from: f32, reading: bool, has_split: bool, now: Instant) -> ReadingSlide {
+        let wide_exit = !reading && has_split && self.alpha[1] > 0.0;
+        ReadingSlide {
+            from,
+            to: f32::from(reading),
+            transition: Transition::new(
+                now,
+                if reading {
+                    READING_SLIDE
+                } else {
+                    READING_REFLOW
+                },
+            ),
+            wide_exit,
+        }
+    }
+
+    pub fn sample(self, reading: bool, fade: Transition, now: Instant) -> Self {
         let entering = usize::from(reading);
         let leaving = 1 - entering;
-        let fade_out = Transition::new(fade.started, Duration::from_millis(60));
-        let fade_in = Transition::new(
-            fade.started + Duration::from_millis(40),
-            Duration::from_millis(100),
-        );
-        let mut alpha = from;
-        alpha[leaving] *= fade_out.remaining(now);
-        alpha[entering] = lerp(from[entering], 1.0, fade_in.progress(now));
-        alpha
+        let outgoing = Transition::new(fade.started, READING_HANDOFF);
+        let handoff = if self.alpha[entering] > 0.0 && self.alpha[leaving] == 0.0 {
+            // A reversal can restore the layer that is still visible at
+            // once. Its full measure already fits the slot.
+            Duration::ZERO
+        } else {
+            READING_HANDOFF
+        };
+        let incoming = Transition::new(fade.started + handoff, READING_REFLOW - handoff);
+        let mut alpha = [0.0; 2];
+        if now < incoming.started {
+            let from = self.alpha[leaving];
+            alpha[leaving] = lerp(from.min(ARRIVE_FROM), from, outgoing.remaining(now));
+        } else {
+            let from = if handoff.is_zero() {
+                self.alpha[entering]
+            } else {
+                ARRIVE_FROM
+            };
+            alpha[entering] = lerp(from, 1.0, incoming.progress(now));
+        }
+
+        // Grow before revealing a larger layout. Shrink once the larger
+        // layout has disappeared so every visible layer fits its slot.
+        let target = f32::from(reading);
+        let shrink = Transition::new(incoming.started, READING_SHRINK);
+        let mut measure = self.measure;
+        measure[entering] = lerp(measure[entering], target, outgoing.linear(now).powi(3));
+        measure[leaving] = lerp(measure[leaving], target, shrink.progress(now));
+        // A taller table can reveal its rows at the moving bottom edge.
+        // Its slot follows the fade so there is no gap beneath the grid.
+        let mut table_height = self.table_height;
+        table_height[leaving] = lerp(table_height[leaving], target, outgoing.progress(now));
+        table_height[entering] = lerp(table_height[entering], target, shrink.progress(now));
+        Self {
+            alpha,
+            measure,
+            table_height,
+            card: lerp(self.card, target, fade.progress(now)),
+        }
+    }
+}
+
+pub struct ReadingSlide {
+    from: f32,
+    to: f32,
+    transition: Transition,
+    wide_exit: bool,
+}
+
+impl ReadingSlide {
+    pub fn progress(&self, now: Instant, reading_limit: f32) -> f32 {
+        if !self.wide_exit {
+            let mut transition = self.transition;
+            if self.to == 1.0 {
+                let handoff = transition.started + READING_HANDOFF;
+                if lerp(self.from, 1.0, transition.progress(handoff)) < reading_limit {
+                    // Larger UI fonts can need the whole pane by the handoff.
+                    // Shorten the ease-out so the reading layer still fits.
+                    let fraction = (reading_limit - self.from) / (1.0 - self.from);
+                    transition.duration = READING_HANDOFF.div_f32(1.0 - (1.0 - fraction).cbrt());
+                }
+            }
+            return lerp(self.from, self.to, transition.progress(now));
+        }
+        // Start revealing the list in the space around the wide layout.
+        // Release the rest of the pane when the split layout takes over.
+        let handoff = self.transition.started + READING_HANDOFF;
+        let from = self.from.max(reading_limit);
+        let waypoint = reading_limit.max(from * 0.45);
+        if now < handoff {
+            let start = Transition::new(self.transition.started, READING_HANDOFF);
+            lerp(from, waypoint, start.linear(now))
+        } else {
+            let duration = READING_REFLOW - READING_HANDOFF;
+            let finish = Transition::new(handoff, duration);
+            let t = finish.linear(now);
+            // Match the speed at the handoff and ease to a stop at the split.
+            let travel = (from - waypoint) * duration.as_secs_f32() / READING_HANDOFF.as_secs_f32();
+            (1.0 - t).powi(2) * (waypoint + t * (2.0 * waypoint - travel))
+        }
+    }
+
+    pub fn running(&self, now: Instant) -> bool {
+        self.transition.running(now)
     }
 }
 
