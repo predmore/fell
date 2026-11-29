@@ -472,7 +472,12 @@ impl BlockColumn<'_> {
             };
         };
         let width = intrinsic.min(self.width);
-        if width > reader.measure && table_columns_fit(widths, width) {
+        let prose_width = intrinsic.min(reader.table_measure);
+        let prose_grid = table_columns_fit(widths, prose_width);
+        // A grid that needs no more than a cell's padding worth of wrapping
+        // can stay in the card without spilling over its outline.
+        let fits_near_prose = prose_grid && width - prose_width <= TABLE_CELL_PAD_PX;
+        if width > reader.measure && !fits_near_prose && table_columns_fit(widths, width) {
             let reading_width = intrinsic.min(reader.reading_wide);
             TableLayout {
                 width,
@@ -487,13 +492,15 @@ impl BlockColumn<'_> {
         } else {
             // Keep the grid or stacked form chosen at rest while the card
             // changes width during the fade.
-            let width = intrinsic.min(reader.table_measure);
-            let grid = table_columns_fit(widths, width);
             TableLayout {
-                width: if grid { width } else { reader.table_measure },
+                width: if prose_grid {
+                    prose_width
+                } else {
+                    reader.table_measure
+                },
                 inset: prose_inset,
                 right: reader.card_right,
-                grid,
+                grid: prose_grid,
             }
         }
     }
@@ -4797,6 +4804,41 @@ mod decode_tests {
         };
         assert!(super::table_columns_fit(&widths_for(2), 250.));
         assert!(!super::table_columns_fit(&widths_for(4), 250.));
+    }
+
+    #[test]
+    fn a_nearly_fitting_grid_stays_inside_the_reader_card() {
+        use super::BlockColumn;
+
+        let layout =
+            BlockColumn::reading((745., 0.), (600., 0., 600.), (745., 0.), (600., 745.), 0);
+        let columns = [
+            ColumnWidth {
+                min: 86.,
+                basis: 94.,
+                max: 94.,
+            },
+            ColumnWidth {
+                min: 106.,
+                basis: 114.,
+                max: 114.,
+            },
+            ColumnWidth {
+                min: 136.,
+                basis: 150.,
+                max: 150.,
+            },
+            ColumnWidth {
+                min: 92.,
+                basis: 92.,
+                max: 253.,
+            },
+        ];
+        let table = layout.table(613., &columns);
+        assert!(table.grid);
+        assert_eq!(table.inset, 0.);
+        assert_eq!(table.width, 600.);
+        assert_eq!(table.right, 600.);
     }
 
     #[test]
