@@ -7181,7 +7181,7 @@ impl Render for Inbox {
             leaving.push(
                 overlay_card(
                     &self.session,
-                    (opacity, 0.0),
+                    (opacity.surface, 0.0),
                     false,
                     PickerCard {
                         choices: &layer.picker_choices,
@@ -7189,6 +7189,7 @@ impl Render for Inbox {
                         target: layer.folder_target.as_deref(),
                         mark_opacity: layer.label_marks,
                         merge_feedback: 0.,
+                        content_opacity: opacity.content,
                     },
                 )
                 .into_any_element(),
@@ -7206,6 +7207,7 @@ impl Render for Inbox {
                     target: self.session.folder_target().as_deref(),
                     mark_opacity: self.motion.label_marks(now),
                     merge_feedback,
+                    content_opacity: 1.,
                 },
             )
         });
@@ -8713,10 +8715,19 @@ fn thread_list(
                         &theme_for_rows,
                         px(theme_for_rows.ui_px - 1.),
                     );
+                    // Departing rows still draw the same date column while
+                    // they are held by the picker or fading out.
+                    let departing = inbox
+                        .motion
+                        .list
+                        .iter()
+                        .flat_map(ListShift::ghosts)
+                        .map(|ghost| &ghost.row.row);
                     inbox
                         .session
                         .threads
                         .iter()
+                        .chain(departing)
                         .map(|row| thread_date(row, now))
                         .collect::<HashSet<_>>()
                         .iter()
@@ -15616,6 +15627,7 @@ struct PickerCard<'a> {
     target: Option<&'a str>,
     mark_opacity: f32,
     merge_feedback: f32,
+    content_opacity: f32,
 }
 
 fn folder_picker(
@@ -15628,6 +15640,7 @@ fn folder_picker(
         target,
         mark_opacity,
         merge_feedback,
+        content_opacity,
     }: PickerCard<'_>,
     live: bool,
     window: &Window,
@@ -15721,6 +15734,7 @@ fn folder_picker(
             div()
                 .flex_none()
                 .h(px(present::CARD_QUERY_PX))
+                .opacity(content_opacity)
                 .px(px(PAD))
                 .flex()
                 .flex_row()
@@ -15771,6 +15785,7 @@ fn folder_picker(
         .child(
             div()
                 .id("folder-rows")
+                .opacity(content_opacity)
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -17161,6 +17176,57 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn all_inboxes_keeps_the_date_column_wide_enough_for_departing_rows() {
+        use super::{FolderIntent, Overlay, now_unix};
+        use gpui::VisualTestContext;
+
+        let (mut app, inbox) = pending_inbox();
+        let mut view = VisualTestContext::from_window(*inbox, &app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let mut departing = row("departing");
+                departing.account_label = Some("Studio".into());
+                departing.date_unix = 86_400; // Includes a year in the rendered date.
+                let mut survivor = row("survivor");
+                survivor.account_label = Some("Club".into());
+                survivor.date_unix = now_unix();
+                inbox.session.all_inboxes = true;
+                inbox.session.cursor_id = Some(departing.id.clone());
+                inbox.session.set_threads(vec![departing, survivor]);
+                inbox.session.loading = false;
+                inbox.session.overlay = Overlay::Folders;
+                inbox.session.folder_intent = FolderIntent::Move;
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        let date_slot = |inbox: &super::Inbox| {
+            inbox
+                .painted_list_rows
+                .iter()
+                .find(|painted| painted.row.id == "survivor")
+                .unwrap()
+                .look
+                .date_slot
+                .unwrap()
+        };
+        let before = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let width = date_slot(inbox);
+                let now = inbox.motion.clock.now();
+                inbox.session.dismiss_overlay();
+                inbox.motion.accept_move_picker(now);
+                assert!(inbox.motion.move_picker_exit_end().is_some());
+                inbox.remove_list_rows(&["departing".into()], cx);
+                width
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        inbox
+            .update(&mut app, |inbox, _, _| assert_eq!(date_slot(inbox), before))
+            .unwrap();
     }
 
     #[test]
