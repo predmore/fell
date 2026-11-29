@@ -9,7 +9,7 @@ The separate one-key run followed one `j` key from paint to a visible selection 
 1. Fell requested feedback #53 and #51 for `wl_surface#20`.
 2. Mesa attached `wl_buffer#63` and committed it. GPUI then sent its frame-completion commit.
 3. Sway reported the same `CLOCK_MONOTONIC` timestamp, 1131100.043205553 s, for both feedback objects. Fell recorded one presentation for the key.
-4. The screenshot requested before that timestamp showed Northpine Outfitters selected. The subsequent request showed Offsite plan for March selected.
+4. A screenshot request that started 31.477 ms before the compositor timestamp and completed 42.692 ms after it showed Northpine Outfitters selected. The next request started 42.937 ms after the timestamp and showed Offsite plan for March selected.
 
 [Wayland ordering](wayland-order.txt) · [Fell trace](single-key-trace.jsonl) · [Screenshot request timestamps](screenshot-times.jsonl)
 
