@@ -311,6 +311,7 @@ struct Shown {
     image_consent: bool,
     native_wrapping: Option<NativeWrapping>,
     native_images: Option<native_images::Frame>,
+    native_position: Option<crate::scroll_anchor::NativeBodyPosition>,
 }
 
 struct NativeOverflow {
@@ -382,6 +383,7 @@ impl Shown {
             image_consent: false,
             native_wrapping: None,
             native_images: None,
+            native_position: None,
         }
     }
 
@@ -627,6 +629,21 @@ impl Shown {
         };
         let prompt_progress = motion::progress(self.prompt_fade.as_ref(), now);
         let [incoming_alpha, outgoing_alpha] = self.prompt_opacities(prompt_progress, now);
+        let native_images = self.native_images.as_ref().map(|images| images.at(now));
+        let native_probes = self.native_position.as_ref().and_then(|position| {
+            if !matches!(self.body, Body::Native) || body_alpha[1] == 0. {
+                position.clear();
+                return None;
+            }
+            let images = native_images.as_ref()?;
+            position.frame(
+                (
+                    images.pictures.as_ref().map(Arc::downgrade),
+                    images.progress,
+                ),
+                images.loading || images.progress < 1.,
+            )
+        });
         Frame {
             body: self.body.clone(),
             pan_left: self.pan_left,
@@ -673,7 +690,8 @@ impl Shown {
                     .placeholder_resize
                     .is_some_and(|(_, resize)| resize.running(now)),
             image_consent: self.image_consent,
-            native_images: self.native_images.as_ref().map(|images| images.at(now)),
+            native_images,
+            native_probes,
         }
     }
 
@@ -773,6 +791,7 @@ pub(super) struct Frame {
     placeholder_resizing: bool,
     pub image_consent: bool,
     native_images: Option<native_images::Frame>,
+    pub native_probes: Option<crate::scroll_anchor::NativeBodyProbes>,
 }
 
 impl Frame {
@@ -1786,6 +1805,9 @@ impl Reader {
                 self.native_images
                     .frame(&key, key.images && (native || width_fallback))
             });
+            if body.has_unsized_remote_images && key.images {
+                shown.native_position.get_or_insert_with(Default::default);
+            }
             let resume = self.continue_at.get_mut(&message.id);
             let prewarm = index == cursor
                 && visible
