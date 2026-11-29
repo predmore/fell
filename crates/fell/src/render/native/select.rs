@@ -1788,7 +1788,15 @@ impl Highlight {
         let rects = match layout {
             Some(layout) if !on_break => {
                 let source = &text[line.clone()];
-                let start = head.start - line.start;
+                // A glyph after a soft hyphen the line left out is shaped
+                // from the hyphen's byte.
+                let start = head.start
+                    - if text[..head.start].ends_with(SOFT_HYPHEN) && head.start > line.start {
+                        SOFT_HYPHEN.len_utf8()
+                    } else {
+                        0
+                    };
+                let start = start - line.start;
                 let end = head.end.saturating_sub(line.start).min(source.len());
                 line_rects(layout, source, origin, line_height, (start, end.max(start)))
             }

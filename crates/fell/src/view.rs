@@ -889,6 +889,8 @@ struct Inbox {
     visual_count: usize,
     /// The thread a `v` from the list waits on, until its reader shows.
     pending_visual: Option<String>,
+    /// A `g` typed in visual mode, waiting for the second of `gg`.
+    visual_g: bool,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1192,6 +1194,7 @@ impl Inbox {
             reader_selection: crate::render::ReaderSelection::default(),
             visual_count: 0,
             pending_visual: None,
+            visual_g: false,
             preview_padding: false,
             preview_laid_out: false,
             renderer_tail: None,

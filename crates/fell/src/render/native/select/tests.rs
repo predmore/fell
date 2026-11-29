@@ -1623,3 +1623,77 @@ fn a_reply_keeps_the_depth_of_one_quoted_web_view_paragraph() {
     assert_eq!(state.text().as_deref(), Some("Arrives Monday"));
     assert_eq!(state.reply_text().as_deref(), Some("> Arrives Monday"));
 }
+
+#[test]
+fn j_stays_in_its_table_column_beside_a_taller_cell() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td>North</td><td>First<br>Second<br>Third</td></tr>\
+         <tr><td>South</td><td>End</td></tr></table>",
+    );
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("N"));
+    moved(&mut window, &state, Move::Down, 1);
+    // Down the column to "South", not into the taller cell beside it.
+    assert!(state.text().unwrap().ends_with("\nS"), "{:?}", state.text());
+}
+
+#[test]
+fn the_nearest_line_off_screen_is_nearest_on_screen_not_in_reading_order() {
+    let (_app, mut window, state) =
+        reader("<table><tr><td>Top<br>Middle<br>Bottom</td><td>Right</td></tr></table>");
+    let leaves = leaf_bounds(&state);
+    let lowest = leaves
+        .iter()
+        .map(|leaf| leaf.bottom())
+        .fold(px(0.), |a, b| a.max(b));
+    let below = Bounds {
+        origin: point(px(0.), lowest + px(200.)),
+        size: gpui::size(px(4000.), px(300.)),
+    };
+    assert!(state.start_visual("message", below));
+    window.update(|window, cx| window.draw(cx).clear());
+    // The left cell reaches lowest: its last line, "Bottom".
+    assert_eq!(state.text().as_deref(), Some("B"));
+}
+
+#[test]
+fn gg_and_capital_g_go_to_the_ends_of_the_message() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    assert_eq!(state.text().as_deref(), Some("First one.\n\nSecond one."));
+    moved(&mut window, &state, Move::MessageStart, 1);
+    assert_eq!(state.text().as_deref(), Some("F"));
+}
+
+#[test]
+fn shift_click_before_a_visual_anchor_keeps_the_anchor_character() {
+    let (_app, mut window, state) = reader("<p>ABCDE</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // Anchor on "C", head on "A".
+    moved(&mut window, &state, Move::Right, 2);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::Left, 2);
+    assert_eq!(state.text().as_deref(), Some("ABC"));
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let before_b = point(x_of(&mut window, &state, 0, 1), y);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: before_b,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: before_b,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+    });
+    assert_eq!(state.text().as_deref(), Some("BC"));
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+}

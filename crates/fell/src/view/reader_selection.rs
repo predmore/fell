@@ -359,6 +359,43 @@ impl Inbox {
             return false;
         }
         let count = self.visual_count.max(1);
+        // `gg`: the first `g` waits for the second.
+        let g_pending = std::mem::take(&mut self.visual_g);
+        if key == KeyId::Char('g') {
+            if g_pending {
+                self.visual_count = 0;
+                if let Some(line) = self
+                    .reader_selection
+                    .visual_move(Move::MessageStart, 1, window)
+                {
+                    self.reveal_reader_line(line);
+                }
+                cx.notify();
+            } else {
+                self.visual_g = true;
+            }
+            return true;
+        }
+        // Half a page, as the reader pages, with the head moving with it.
+        if let KeyId::Ctrl(half @ ('d' | 'u')) = key {
+            self.visual_count = 0;
+            let line = self
+                .reader_selection
+                .head_line()
+                .map_or(20., |line| f32::from(line.size.height).max(1.));
+            let lines = (f32::from(self.conv_scroll.bounds().size.height) / 2. / line)
+                .floor()
+                .max(1.) as usize;
+            let motion = if half == 'd' { Move::Down } else { Move::Up };
+            if let Some(line) = self
+                .reader_selection
+                .visual_move(motion, count * lines, window)
+            {
+                self.reveal_reader_line(line);
+            }
+            cx.notify();
+            return true;
+        }
         let motion = match key {
             KeyId::Char(digit @ '1'..='9') => {
                 self.visual_count = self
@@ -385,6 +422,7 @@ impl Inbox {
             KeyId::Char('}') => Some(Move::ParagraphNext),
             KeyId::Char('{') => Some(Move::ParagraphBack),
             KeyId::Char('o') => Some(Move::SwapEnds),
+            KeyId::Char('G') => Some(Move::MessageEnd),
             _ => None,
         };
         self.visual_count = 0;

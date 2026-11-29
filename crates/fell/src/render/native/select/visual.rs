@@ -36,6 +36,10 @@ pub(crate) enum Move {
     ParagraphBack,
     /// `o`: the other end becomes the head.
     SwapEnds,
+    /// `gg`: the message's first character.
+    MessageStart,
+    /// `G`: the message's last character.
+    MessageEnd,
 }
 
 /// The start of the grapheme after the one at `offset`, or the end.
@@ -473,6 +477,14 @@ impl State {
                     })
                 }
             }
+            Move::MessageStart => {
+                let first = *self.siblings(at).first()?;
+                (first, 0)
+            }
+            Move::MessageEnd => {
+                let last = *self.siblings(at).last()?;
+                (last, last_char(&self.leaves[last].text))
+            }
             Move::SwapEnds => {
                 let current = self.current.as_mut()?;
                 let head = current.head.clone();
@@ -549,10 +561,30 @@ impl State {
         let bottom = top + from.line_height;
         let slack = px(1.);
         let mut found: Option<(usize, usize, Pixels, Pixels)> = None;
-        for other in self.siblings(at) {
+        // In a table, the cells of this column come first: a taller cell
+        // beside it must not pull the head across the row.
+        let column = |other: usize| {
+            from.ctx.cell.zip(self.leaves[other].ctx.cell).is_some_and(
+                |((table, row, column), (other_table, other_row, other_column))| {
+                    table == other_table
+                        && column == other_column
+                        && if down {
+                            other_row > row
+                        } else {
+                            other_row < row
+                        }
+                },
+            )
+        };
+        let siblings = self.siblings(at);
+        let in_column = siblings.iter().any(|&other| column(other));
+        for other in siblings {
             let leaf = &self.leaves[other];
             let count = leaf.line_count();
             if other == at || count == 0 || leaf.line_height <= px(0.) {
+                continue;
+            }
+            if in_column && !column(other) {
                 continue;
             }
             let height = f32::from(leaf.line_height);
