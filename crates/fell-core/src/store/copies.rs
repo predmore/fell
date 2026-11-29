@@ -644,23 +644,32 @@ pub(super) fn link_arrival(
     }
     if !super::views::has_view(conn, account, &copy.mailbox)?
         && let Some((stored, _)) = find_stored(conn, account, id)?
+        && add_physical_folder(conn, account, &stored, &copy.folder)?
     {
-        let mut folders = split_field(&stored.folders);
-        if !folders
-            .iter()
-            .any(|folder| folder.eq_ignore_ascii_case(&copy.folder))
-            && !crate::actions::tombstoned_folders(conn, account, &stored.canonical_id)?
-                .iter()
-                .any(|folder| folder.eq_ignore_ascii_case(&copy.folder))
-        {
-            let gained_inbox = roles.is(FolderRole::Inbox, &copy.folder)
-                && !super::inbox_arrivals::has_inbox(roles, &stored.folders);
-            folders.push(copy.folder.clone());
-            write_folders(conn, account, &stored, &folders)?;
-            return Ok(Some(gained_inbox));
-        }
+        return Ok(Some(
+            roles.is(FolderRole::Inbox, &copy.folder)
+                && !super::inbox_arrivals::has_inbox(roles, &stored.folders),
+        ));
     }
     Ok(Some(false))
+}
+
+pub(super) fn add_physical_folder(
+    conn: &Connection,
+    account: &AccountId,
+    stored: &Arrival,
+    folder: &str,
+) -> Result<bool> {
+    let mut folders = split_field(&stored.folders);
+    if folders.iter().any(|have| have.eq_ignore_ascii_case(folder))
+        || crate::actions::tombstoned_folders(conn, account, &stored.canonical_id)?
+            .iter()
+            .any(|have| have.eq_ignore_ascii_case(folder))
+    {
+        return Ok(false);
+    }
+    folders.push(folder.to_owned());
+    write_folders(conn, account, stored, &folders)
 }
 
 /// The imported copy is shown by its local compose row. Settle this UID
