@@ -1,0 +1,89 @@
+frame,seconds,header_ocr,subject_ocr
+0,0.000,Club club@fell.test,Rehearsal schedule
+1,0.236,Club club@fell.test,Rehearsal schedule
+2,0.408,Club club@fell.test,Rehearsal schedule
+3,0.576,Club club@fell.test,Rehearsal schedule
+4,0.691,Club ‘club@fell.test,Rehearsal schedule
+5,0.942,Club: >club@fell.test,Rehearsal schedule
+6,1.123,Glubi bclub@fell.test,Rehearsal schedule
+7,1.323,Glubibdub@fellitestc|u! : t,Rehearsal schedule
+8,1.420,Glumbdub@fellitestc!ub@fell.test,Rehearsal schedule
+9,1.602,Glumbdub@fellitestclub@fell.test,Rehearsal schedule
+10,1.704,Gluimbdub@feéllitestclub@fell.test,Rehearsal schedule
+11,1.863,GluimbdxubSfellitestclub@fell.test,Rehearsal schedule
+12,1.990,AluinbdxeS@fdllitestclub@fell.test,Rehearsal schedule
+13,2.243,AluinbaxeSfdlliutestclub@fell.test,Rehearsal schedule
+14,2.544,Aluinbdxe®Sfdllubstclub@fell.test,Rehearsal schedule
+15,2.770,AllinboxeS)fdllubstclub@fell.test,Rehearsal schedule
+16,2.939,Alliinboxes)fdlubstclub@fell.test,Rehearsal schedule
+17,3.098,Alliinboxes)f€lubstclub@fell.test,Rehearsal schedule
+18,3.223,Allinboxes)/Clubstclub@fell.test,Rehearsal schedule
+19,3.358,Allinboxes)/Clubstclub@fell.test,Rehearsal schedule
+20,3.553,Allinboxes) Clubs*club@fell.test,Rehearsal schedule
+21,3.762,Allinboxes) Club=:club@fell.test,Rehearsal schedule
+22,3.935,Allinboxes Club~> club@fell.test,Rehearsal schedule
+23,4.019,Allinboxes) Club = club@fell.test,Rehearsal schedule
+24,4.142,Allinboxes Club club@fell.test,Rehearsal schedule
+25,4.289,Allinboxes Club - club@fell.test,Rehearsal schedule
+26,4.458,All inboxes Club - club@fell.test,Rehearsal schedule
+27,4.753,All inboxes Club - club@fell.test,Rehearsal schedule
+28,4.865,All inboxes Club - club@fell.test,Rehearsal schedule
+29,5.040,All inboxes Club - club@fell.test,Rehearsal schedule
+30,5.174,Allinboxes Club - club@fell.test,Rehearsal schedule
+31,5.323,All inboxes Club - club@fell.test,Rehearsal schedule
+32,5.574,All inboxes Club - club@fell.test,Rehearsal schedule
+33,5.809,All inboxes Club - club@fell.test,Rehearsal schedule
+34,6.046,All inboxes Club - club@fell.test,Rehearsal schedule
+35,6.156,All inboxes Club - club@fell.test,Rehearsal schedule
+36,6.298,All inboxes Club - club@fell.test,Rehearsal schedule
+37,6.376,All inboxes Club - club@fell.test,Rehearsal schedule
+38,6.847,All inboxes Club - club@fell.test,Rehearsal schedule
+39,7.394,All inboxes Club - club@fell.test,Rehearsal schedule
+40,7.470,All inboxes Club - club@fell.test,Rehearsal schedule
+41,7.558,All inboxes Club - club@fell.test,Rehearsal schedule
+42,7.652,All inboxes Club - club@fell.test,Rehearsal schedule
+43,7.763,All inboxes Club - club@fell.test,Rehearsal schedule
+44,7.851,All inboxes Club - club@fell.test,Rehearsal schedule
+45,7.977,All inboxes Club - club@fell.test,Rehearsal schedule
+46,8.157,All inboxes Studio - studio@fell.test,Rehearsal schedule
+47,8.292,All inboxes Studio - studio@fell.test,Rehearsal schedule
+48,8.386,All inboxes Studio - studio@fell.test,Rehearsal schedule
+49,8.471,All inboxes Studio - studio@fell.test,Rehearsal schedule
+50,8.567,All inboxes Studio - studio@fell.test,Rehearsal schedule
+51,8.651,All inboxes Studio - studio@fell.test,Rehearsal schedule
+52,8.706,All inboxes Studio - studio@fell.test,Rehearsal schedule
+53,8.827,All inboxes Studio - studio@fell.test,Rehearsal schedule
+54,8.945,All inboxes Studio - studio@fell.test,Rehearsal schedule
+55,9.068,All inboxes Studio - studio@fell.test,Rehearsal schedule
+56,9.216,All inboxes Studio - studio@fell.test,Rehearsal schedule
+57,9.289,All inboxes Studio - studio@fell.test,Rehearsal schedule
+58,9.385,All inboxes Studio - studio@fell.test,Rehearsal schedule
+59,9.468,All inboxes Studio - studio@fell.test,Rehearsal schedule
+60,9.568,All inboxes Studio - studio@fell.test,Rehearsal schedule
+61,9.652,All inboxes Studio - studio@fell.test,Rehearsal schedule
+62,10.550,All inboxes Studio - studio@fell.test,Lighting plot
+63,10.672,All inboxes Studio - studio@fell.test,Lighting plot
+64,10.799,All inboxes Studio - studio@fell.test,Lighting plot
+65,10.880,All inboxes Studio - studio@fell.test,Lighting plot
+66,10.970,All inboxes Studio - studio@fell.test,Lighting plot
+67,11.093,All inboxes Studio - studio@fell.test,Lighting plot
+68,11.211,All inboxes Studio - studio@fell.test,Lighting plot
+69,11.303,All inboxes Studio - studio@fell.test,Lighting plot
+70,11.390,All inboxes Studio - studio@fell.test,Lighting plot
+71,11.472,All inboxes Studio - studio@fell.test,Lighting plot
+72,11.562,All inboxes Studio - studio@fell.test,Lighting plot
+73,11.671,All inboxes Studio - studio@fell.test,Lighting plot
+74,11.797,All inboxes Studio - studio@fell.test,Lighting plot
+75,11.885,All inboxes Studio - studio@fell.test,Lighting plot
+76,11.969,All inboxes Studio - studio@fell.test,Lighting plot
+77,12.078,All inboxes Studio - studio@fell.test,Lighting plot
+78,12.212,All inboxes Studio - studio@fell.test,Lighting plot
+79,12.328,All inboxes Studio - studio@fell.test,Lighting plot
+80,12.456,All inboxes Studio - studio@fell.test,Lighting plot
+81,12.533,All inboxes Studio - studio@fell.test,Lighting plot
+82,12.624,All inboxes Studio - studio@fell.test,Lighting plot
+83,12.746,All inboxes Studio - studio@fell.test,Lighting plot
+84,12.859,All inboxes Studio - studio@fell.test,Lighting plot
+85,12.952,All inboxes Studio - studio@fell.test,Lighting plot
+86,13.046,All inboxes Studio - studio@fell.test,Lighting plot
+87,14.868,All inboxes Studio - studio@fell.test,Lighting plot
