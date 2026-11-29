@@ -97,6 +97,14 @@ pub struct FetchedReplyTo {
     pub addresses: Vec<crate::Address>,
 }
 
+/// Verified Date header and INTERNALDATE from one physical copy.
+pub struct FetchedCopyDate {
+    pub remote_id: crate::RemoteId,
+    pub header: Option<i64>,
+    pub arrival: i64,
+    pub is_list: bool,
+}
+
 /// Which server copies the store holds already, so sync never downloads a
 /// body it has. Called with a mailbox as remote ids spell it
 /// (`imap:{uidvalidity}:{uid}:{mailbox}`), a UIDVALIDITY, and an inclusive
@@ -254,6 +262,16 @@ pub trait MailBackend {
         Ok(())
     }
 
+    /// Read the original dates of stored copies without downloading their bodies.
+    /// A missing or incomplete response leaves that copy unverified.
+    fn fetch_copy_dates(
+        &self,
+        _copies: &[crate::RemoteId],
+        _persist: &mut dyn FnMut(Vec<FetchedCopyDate>),
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Check Reply-To by remote id. Deliver verified headers in batches;
     /// a missing or unreadable copy is omitted. An empty address list means
     /// the server returned the header section with no usable Reply-To.
@@ -392,6 +410,14 @@ impl MailBackend for BridgeBackend {
         crate::imap::fetch_internal_dates(&self.imap, copies, completed)
     }
 
+    fn fetch_copy_dates(
+        &self,
+        copies: &[crate::RemoteId],
+        persist: &mut dyn FnMut(Vec<FetchedCopyDate>),
+    ) -> Result<()> {
+        crate::imap::fetch_copy_dates(&self.imap, copies, persist)
+    }
+
     fn fetch_reply_to(
         &self,
         copies: &[crate::RemoteId],
@@ -491,6 +517,14 @@ impl MailBackend for ImapBackend {
         completed: &mut dyn FnMut(&crate::RemoteId, Option<i64>),
     ) -> Result<()> {
         crate::imap::fetch_internal_dates(&self.config, copies, completed)
+    }
+
+    fn fetch_copy_dates(
+        &self,
+        copies: &[crate::RemoteId],
+        persist: &mut dyn FnMut(Vec<FetchedCopyDate>),
+    ) -> Result<()> {
+        crate::imap::fetch_copy_dates(&self.config, copies, persist)
     }
 
     fn fetch_reply_to(

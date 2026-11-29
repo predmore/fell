@@ -183,6 +183,10 @@ fn sync_on(
     if let Ok(changed) = store.repair_legacy_list_echoes(&account.id, backend, stop) {
         report.changed |= changed;
     }
+    check()?;
+    if let Ok(changed) = store.repair_legacy_copy_dates(&account.id, backend) {
+        report.changed |= changed;
+    }
     Ok(report)
 }
 

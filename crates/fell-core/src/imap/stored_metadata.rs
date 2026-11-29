@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::backend::FetchedReplyTo;
+use crate::backend::{FetchedCopyDate, FetchedReplyTo};
 use crate::{RemoteId, Result};
 
 use super::{ImapConfig, parse_remote_id, rfc822, session, unescape_mailbox};
@@ -16,6 +16,7 @@ pub(crate) fn fetch_reply_to(
         config,
         wanted,
         session::FetchItems::ReplyTo,
+        false,
         |remote_id, item| {
             Some(FetchedReplyTo {
                 remote_id: remote_id.clone(),
@@ -41,6 +42,7 @@ pub(crate) fn fetch_internal_dates(
         config,
         wanted,
         session::FetchItems::InternalDate,
+        false,
         |_, item| Some((item.uid, item.internal_date?)),
         |copies, fetched| {
             let dates: HashMap<_, _> = fetched.into_iter().collect();
@@ -58,10 +60,62 @@ pub(crate) fn fetch_internal_dates(
     Ok(())
 }
 
+pub(crate) fn fetch_copy_dates(
+    config: &ImapConfig,
+    wanted: &[RemoteId],
+    persist: &mut dyn FnMut(Vec<FetchedCopyDate>),
+) -> Result<()> {
+    let complete = fetch_copy_metadata(
+        config,
+        wanted,
+        session::FetchItems::CopyDates,
+        true,
+        |_, item| {
+            Some((
+                item.uid,
+                rfc822::copy_date_header(&item.body),
+                item.internal_date,
+            ))
+        },
+        |copies, fetched| {
+            // A server can send the header and INTERNALDATE in separate
+            // untagged responses for the same UID.
+            let mut by_uid = HashMap::new();
+            for (uid, header, arrival) in fetched {
+                let fields = by_uid.entry(uid).or_insert((None, None));
+                fields.0 = header.or(fields.0);
+                fields.1 = arrival.or(fields.1);
+            }
+            persist(
+                by_uid
+                    .into_iter()
+                    .filter_map(|(uid, (header, arrival))| {
+                        let (header, is_list) = header?;
+                        Some(FetchedCopyDate {
+                            remote_id: (*copies.get(&uid)?).clone(),
+                            header,
+                            arrival: arrival?,
+                            is_list,
+                        })
+                    })
+                    .collect(),
+            );
+            Ok(())
+        },
+    )?;
+    if !complete {
+        return Err(crate::Error::Backend(
+            "IMAP copy date fetch was truncated".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn fetch_copy_metadata<T>(
     config: &ImapConfig,
     wanted: &[RemoteId],
     items: session::FetchItems,
+    persist_partial: bool,
     parse: impl Fn(&RemoteId, session::Fetched) -> Option<T>,
     mut persist: impl FnMut(&BTreeMap<u32, &RemoteId>, Vec<T>) -> Result<()>,
 ) -> Result<bool> {
@@ -102,11 +156,14 @@ fn fetch_copy_metadata<T>(
                 fetched.push(value);
             }
             Ok(())
-        })?;
-        match stop {
-            session::FetchStop::Done => persist(&copies, fetched)?,
-            session::FetchStop::Refused => {}
-            session::FetchStop::Truncated { .. } => complete = false,
+        });
+        // Copy-date callers verify each UID independently. Keep verified
+        // copies when the server refuses the rest or the tag is lost.
+        if persist_partial || matches!(stop, Ok(session::FetchStop::Done)) {
+            persist(&copies, fetched)?;
+        }
+        if matches!(stop?, session::FetchStop::Truncated { .. }) {
+            complete = false;
         }
     }
     session.logout();

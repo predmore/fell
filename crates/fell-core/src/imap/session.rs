@@ -129,9 +129,12 @@ pub(super) enum FetchItems {
     ReplyTo,
     /// The server arrival date for legacy rows with no usable date.
     InternalDate,
+    /// The original Date header and INTERNALDATE for legacy duplicate copies.
+    CopyDates,
 }
 
 const REPLY_TO_SECTION: &str = "HEADER.FIELDS (REPLY-TO)";
+const COPY_DATE_SECTION: &str = "HEADER.FIELDS (DATE LIST-ID)";
 fn identity_section(bridge: bool) -> &'static str {
     if bridge {
         "HEADER.FIELDS (MESSAGE-ID X-PM-INTERNAL-ID)"
@@ -410,6 +413,7 @@ impl Session {
             }
             FetchItems::ReplyTo => " BODY.PEEK[HEADER.FIELDS (REPLY-TO)]",
             FetchItems::InternalDate => " INTERNALDATE",
+            FetchItems::CopyDates => " INTERNALDATE BODY.PEEK[HEADER.FIELDS (DATE LIST-ID)]",
         };
         // CHANGEDSINCE already requests MODSEQ implicitly. Other FETCHes
         // need to request it to retain a baseline for later conditional STORE.
@@ -418,10 +422,9 @@ impl Session {
         } else {
             ""
         };
-        let wanted = if items == FetchItems::InternalDate {
-            "(UID INTERNALDATE)".into()
-        } else {
-            format!("(UID FLAGS{revision}{body})")
+        let wanted = match items {
+            FetchItems::InternalDate | FetchItems::CopyDates => format!("(UID{body})"),
+            _ => format!("(UID FLAGS{revision}{body})"),
         };
         let cmd = match changed_since {
             Some(modseq) if self.qresync => {
@@ -477,6 +480,9 @@ impl Session {
                 }
                 FetchItems::ReplyTo => {
                     parse_fetch_with_section(&text, literals, Some(REPLY_TO_SECTION))
+                }
+                FetchItems::CopyDates => {
+                    parse_fetch_with_section(&text, literals, Some(COPY_DATE_SECTION))
                 }
                 FetchItems::Flags => parse_flags(&text),
             };
