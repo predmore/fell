@@ -362,6 +362,7 @@ struct Shown {
     native_wrapping: Option<NativeWrapping>,
     native_images: Option<native_images::Frame>,
     native_position: Option<crate::scroll_anchor::NativeBodyPosition>,
+    raster_limit: Option<Key>,
 }
 
 struct NativeOverflow {
@@ -434,6 +435,7 @@ impl Shown {
             native_wrapping: None,
             native_images: None,
             native_position: None,
+            raster_limit: None,
         }
     }
 
@@ -700,6 +702,7 @@ impl Shown {
             pan_focused: false,
             panning: false,
             offer_wide: false,
+            selected_wide: false,
             outgoing: self.outgoing.clone(),
             body_alpha,
             height_progress,
@@ -721,6 +724,7 @@ impl Shown {
             continuation_batch: None,
             warming_native: false,
             prompt: (self.prompt.is_some() || self.prompt_fade.is_some()).then(|| PromptFrame {
+                raster_limited: self.raster_limit.is_some(),
                 incoming: self.prompt.clone(),
                 incoming_alpha,
                 outgoing: self
@@ -822,6 +826,7 @@ pub(super) struct Frame {
     pub(super) pan_focused: bool,
     panning: bool,
     offer_wide: bool,
+    selected_wide: bool,
     pub outgoing: Option<Body>,
     pub body_alpha: [f32; 2],
     pub height_progress: f32,
@@ -847,14 +852,17 @@ pub(super) struct Frame {
 
 impl Frame {
     pub(super) fn view_action(&self, width: f32) -> Option<&'static str> {
+        if self.selected_wide {
+            return Some(SIMPLE_VIEW);
+        }
         match &self.body {
             Body::Web(picture)
                 if !picture.clipped
                     && (picture.wide || picture.display_width(width) < 0.8 * picture.css_width) =>
             {
-                Some("Simple view")
+                Some(SIMPLE_VIEW)
             }
-            Body::Native if self.offer_wide => Some("Wide view"),
+            Body::Native if self.offer_wide => Some(WIDE_VIEW),
             _ => None,
         }
     }
@@ -913,8 +921,12 @@ impl Frame {
     }
 }
 
+pub(super) const SIMPLE_VIEW: &str = "Simple view";
+pub(super) const WIDE_VIEW: &str = "Wide view";
+
 #[derive(Clone)]
 pub(super) struct PromptFrame {
+    raster_limited: bool,
     incoming: Option<Prompt>,
     incoming_alpha: f32,
     outgoing: Vec<(Prompt, f32)>,
@@ -943,6 +955,9 @@ enum Prompt {
     RasterTooLarge {
         always: bool,
         load_images: bool,
+    },
+    WideRasterTooLarge {
+        always: bool,
     },
     NativeUnavailable {
         verified: bool,
@@ -1799,6 +1814,23 @@ impl Reader {
                 .flatten()
                 .filter(|until| real < *until || entry.is_none());
             let overflow = entry.and_then(|entry| entry.overflow);
+            let raster_limited = web
+                && !key.output.wide
+                && entry.map_or_else(
+                    || {
+                        self.shown
+                            .get(&key.id)
+                            .and_then(|shown| shown.raster_limit.as_ref())
+                            .is_some_and(|prior| {
+                                prior.output == key.output && prior.same_raster(&key)
+                            })
+                            || self.cache.iter().any(|cached| {
+                                cached.overflow == Some(RenderError::TooLarge)
+                                    && cached.same_raster(&key)
+                            })
+                    },
+                    |entry| entry.overflow == Some(RenderError::TooLarge),
+                );
             let too_wide = overflow == Some(RenderError::TooWide);
             let failed = web_retry.is_none() && entry.is_some_and(|entry| entry.picture.is_none());
             let image = (web && !failed && !grouped && web_retry.is_none())
@@ -1864,10 +1896,7 @@ impl Reader {
                 web_retry
             };
             let prompt = if too_wide && key.output.wide {
-                Some(Prompt::RasterTooLarge {
-                    always,
-                    load_images: false,
-                })
+                Some(Prompt::WideRasterTooLarge { always })
             } else if overflow == Some(RenderError::TooLarge) && !native_consent {
                 Some(Prompt::RasterTooLarge {
                     always,
@@ -2018,6 +2047,7 @@ impl Reader {
             }
             shown.start_painted_fade(motion, now, real);
             shown.update(next, prompt, web, motion, now);
+            shown.raster_limit = raster_limited.then(|| key.clone());
             shown.retry_until = retry_until;
             shown.image_consent = key.images;
             let mut panning = false;
@@ -2039,6 +2069,7 @@ impl Reader {
             frame.pan_focused = can_pan && self.pan_focus.as_deref() == Some(&message.id);
             frame.panning = panning;
             frame.offer_wide = offer_wide;
+            frame.selected_wide = key.output.wide;
             frame.preparing_continuation = self
                 .continue_at
                 .get(&message.id)
@@ -2527,22 +2558,56 @@ pub(super) fn prompt(
         .overflow_hidden()
         .bg(rgb(theme.recipient_surface))
         .rounded_sm()
-        .children(
-            frame
-                .outgoing
-                .iter()
-                .enumerate()
-                .map(|(index_out, (outgoing, alpha))| {
-                    prompt_layer(outgoing, theme, message_id, (false, target_keys), width, cx)
+        .flex()
+        .items_center()
+        .children(frame.raster_limited.then(|| {
+            let reason = if width < 440. * (theme.ui_px - 1.) / 14. {
+                "Simple view · Too large"
+            } else {
+                "Simple view · Page too large"
+            };
+            div()
+                .pl(px(7.))
+                .flex_none()
+                .max_w(px(width * 0.55))
+                .truncate()
+                .text_size(px(theme.ui_px - 1.))
+                .text_color(rgb(theme.recipient_text.0))
+                .child(reason)
+        }))
+        .child(
+            div()
+                .relative()
+                .min_w_0()
+                .h_full()
+                .flex_1()
+                .children(frame.outgoing.iter().enumerate().map(
+                    |(index_out, (outgoing, alpha))| {
+                        prompt_layer(
+                            outgoing,
+                            theme,
+                            message_id,
+                            (false, target_keys),
+                            (width, frame.raster_limited),
+                            cx,
+                        )
                         .id(("outgoing-prompt", index_out))
                         .opacity(*alpha)
-                }),
+                    },
+                ))
+                .children(frame.incoming.as_ref().map(|incoming| {
+                    prompt_layer(
+                        incoming,
+                        theme,
+                        message_id,
+                        (live, target_keys),
+                        (width, frame.raster_limited),
+                        cx,
+                    )
+                    .id("incoming-prompt")
+                    .opacity(frame.incoming_alpha)
+                })),
         )
-        .children(frame.incoming.as_ref().map(|incoming| {
-            prompt_layer(incoming, theme, message_id, (live, target_keys), width, cx)
-                .id("incoming-prompt")
-                .opacity(frame.incoming_alpha)
-        }))
         .children(
             frame
                 .observe_visibility
@@ -2570,7 +2635,7 @@ fn prompt_layer(
     theme: &Theme,
     message_id: &str,
     (live, target_keys): (bool, Option<&keymap::Keymap>),
-    width: f32,
+    (width, raster_limited): (f32, bool),
     cx: &mut Context<Inbox>,
 ) -> gpui::Div {
     let sender_action = |verified: bool, always| {
@@ -2601,14 +2666,21 @@ fn prompt_layer(
             )
         }
         Prompt::Loading { verified, always } => (
-            "Loading remote images…".into(),
+            if raster_limited {
+                "Loading images…"
+            } else {
+                "Loading remote images…"
+            }
+            .into(),
             None,
             sender_action(*verified, *always),
         ),
         Prompt::Retrying => ("Retrying…".into(), None, None),
         Prompt::AllowedOnce { verified } => {
             let wide = if *verified { 500. } else { 380. };
-            let label = if width < wide * text_scale {
+            let label = if raster_limited {
+                "Images allowed"
+            } else if width < wide * text_scale {
                 "Allowed for this message"
             } else {
                 "Remote images allowed for this message"
@@ -2616,7 +2688,9 @@ fn prompt_layer(
             (label.into(), None, sender_action(*verified, false))
         }
         Prompt::AllowedSender => {
-            let label = if width < 440. * text_scale {
+            let label = if raster_limited {
+                "Sender images allowed"
+            } else if width < 440. * text_scale {
                 "Allowed for this sender"
             } else {
                 "Remote images allowed for this sender"
@@ -2631,18 +2705,16 @@ fn prompt_layer(
         Prompt::RasterTooLarge {
             always,
             load_images,
-        } => {
-            let label = if *load_images && width < 480. * text_scale {
-                "Page too large · Simple view"
-            } else {
-                "Page too large to render · showing simple view"
-            };
-            (
-                label.into(),
-                load_images.then_some(("Load images", Action::AllowMessageImages)),
-                always.then_some(("Revoke", Action::BlockSenderImages)),
-            )
-        }
+        } => (
+            "Simple view · Page too large".into(),
+            load_images.then_some(("Load images", Action::AllowMessageImages)),
+            always.then_some(("Revoke", Action::BlockSenderImages)),
+        ),
+        Prompt::WideRasterTooLarge { always } => (
+            "Wide view · Page too large".into(),
+            None,
+            always.then_some(("Revoke", Action::BlockSenderImages)),
+        ),
         Prompt::NativeUnavailable {
             verified,
             always,
@@ -2650,7 +2722,10 @@ fn prompt_layer(
             retried,
         } => (
             failure
-                .native_label(width < COMPACT_FAILURE_WIDTH * text_scale, *retried)
+                .native_label(
+                    raster_limited || width < COMPACT_FAILURE_WIDTH * text_scale,
+                    *retried,
+                )
                 .into(),
             failure
                 .retryable()
@@ -2673,6 +2748,18 @@ fn prompt_layer(
                 .then_some(("Retry", Action::AllowMessageImages)),
             sender_action(*verified, *always),
         ),
+    };
+    let label = if raster_limited {
+        if matches!(
+            prompt,
+            Prompt::RasterTooLarge { .. } | Prompt::WideRasterTooLarge { .. }
+        ) {
+            "".into()
+        } else {
+            format!("· {label}").into()
+        }
+    } else {
+        label
     };
     let button = |(label, action): (&'static str, Action), cx: &mut Context<Inbox>| {
         let key = target_keys
@@ -2723,7 +2810,8 @@ fn prompt_layer(
         .flex()
         .items_center()
         .gap(px(8.))
-        .px(px(7.))
+        .pr(px(7.))
+        .pl(px(if raster_limited { 3. } else { 7. }))
         .text_size(px(theme.ui_px - 1.))
         .text_color(rgb(match prompt {
             Prompt::AllowedOnce { .. } | Prompt::AllowedSender | Prompt::Native { .. } => {
@@ -4169,7 +4257,16 @@ mod tests {
             assert!(inbox.session.chord.is_empty());
             assert!(inbox.web_mail.showing_wide(&id, &body));
             assert!(!inbox.web_mail.pan_focused());
-            assert!(matches!(frame(inbox, cx).body, Body::Native));
+            let loading_wide = frame(inbox, cx);
+            assert!(matches!(loading_wide.body, Body::Native));
+            assert_eq!(loading_wide.view_action(width as f32), Some(SIMPLE_VIEW));
+            inbox.html_reading_action(&id, Action::ToggleWebView, cx);
+            assert_eq!(frame(inbox, cx).view_action(width as f32), Some(WIDE_VIEW));
+            inbox.html_reading_action(&id, Action::ToggleWebView, cx);
+            assert_eq!(
+                frame(inbox, cx).view_action(width as f32),
+                Some(SIMPLE_VIEW)
+            );
             let key = inbox.web_mail.key(
                 &inbox.session.messages[0],
                 &body,
@@ -4249,9 +4346,10 @@ mod tests {
             });
             let refused = frame(inbox, cx);
             assert!(matches!(refused.body, Body::Native));
+            assert_eq!(refused.view_action(width as f32), Some(SIMPLE_VIEW));
             assert!(matches!(
                 refused.prompt.unwrap().incoming,
-                Some(Prompt::RasterTooLarge { .. })
+                Some(Prompt::WideRasterTooLarge { .. })
             ));
 
             inbox.web_mail.close_thread();
@@ -4320,14 +4418,51 @@ mod tests {
             ));
 
             inbox.html_reading_action(&id, Action::AllowMessageImages, cx);
+            let loading = frame(inbox, cx);
+            assert!(loading.prompt.unwrap().raster_limited);
             inbox.web_mail.cache.push_back(refusal(true));
             let allowed = frame(inbox, cx);
             assert!(matches!(allowed.body, Body::Native));
-            assert!(matches!(
-                allowed.prompt.unwrap().incoming,
-                Some(Prompt::Loading { .. })
-            ));
+            let prompt = allowed.prompt.as_ref().unwrap();
+            assert!(prompt.raster_limited);
+            assert!(matches!(prompt.incoming, Some(Prompt::Loading { .. })));
             assert!(inbox.web_mail.native_images.awaiting());
+
+            let now = Instant::now();
+            let mut frames = HashMap::from([(id.clone(), allowed)]);
+            let reader = &mut inbox.web_mail;
+            let session = &inbox.session;
+            assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
+            let visible = frames[&id]
+                .prompt
+                .as_ref()
+                .unwrap()
+                .observe_visibility
+                .clone()
+                .unwrap();
+            visible.set(Some(false));
+            assert_eq!(
+                reader
+                    .image_notice(session, &mut frames, now, cx)
+                    .map(|notice| notice.toast),
+                Some(Toast::plain("Loading images…", false)),
+            );
+            visible.set(Some(true));
+            assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
+            assert!(frames[&id].prompt.as_ref().unwrap().raster_limited);
+
+            let (_, failure) =
+                remote_images::native_page(&["not a URL".into()], Default::default(), || true);
+            reader.shown.get_mut(&id).unwrap().prompt = Some(Prompt::NativeUnavailable {
+                verified: false,
+                always: false,
+                failure: failure.expect("malformed image URL was rejected"),
+                retried: false,
+            });
+            inbox.html_reading_action(&id, Action::AllowMessageImages, cx);
+            let retry = frame(inbox, cx).prompt.unwrap();
+            assert!(retry.raster_limited);
+            assert!(matches!(retry.incoming, Some(Prompt::Retrying)));
         });
     }
 

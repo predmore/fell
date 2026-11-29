@@ -12918,8 +12918,14 @@ fn expanded_message_header(
             }),
         )
     });
+    let action_width = web_action.as_ref().map(|_| {
+        [web_mail::SIMPLE_VIEW, web_mail::WIDE_VIEW]
+            .into_iter()
+            .map(|label| line_px_with_style(window, &style, label, FontWeight::NORMAL).ceil())
+            .fold(0., f32::max)
+    });
     let web_width = web.as_ref().map_or(0., |line| {
-        f32::from(line.width).ceil() + MESSAGE_HEADER_GAP_PX
+        action_width.unwrap_or_else(|| f32::from(line.width).ceil()) + MESSAGE_HEADER_GAP_PX
     });
     let status_width = status.map_or(0.0, |(_, retry)| {
         reader_status_width(
@@ -13073,6 +13079,9 @@ fn expanded_message_header(
     let web = web.zip(web_alpha).map(|(tag, alpha)| {
         let tag = div()
             .opacity(alpha)
+            .when_some(action_width, |tag, width| {
+                tag.w(px(width)).flex().justify_end()
+            })
             .child(paint_shaped_text(tag, line_height, false));
         if let Some(WebHeaderAction { inbox, .. }) = web_action {
             let id = message.id.clone();

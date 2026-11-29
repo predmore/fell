@@ -263,7 +263,7 @@ fn link_state<'a>(
         let place = Rc::new(Placement {
             line: Cell::default(),
             visible: Cell::default(),
-            target: target.clone(),
+            target: Some(target.clone()),
             preview: link_preview(label, target),
             wide: RefCell::default(),
         });

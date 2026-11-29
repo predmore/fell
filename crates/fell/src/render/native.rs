@@ -18,6 +18,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::theme::{Palette, ink, paint};
 
+mod image_description;
 mod links;
 pub(crate) use links::SnapshotLinks;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
@@ -1263,6 +1264,7 @@ fn render_table(
                     let mut lines = Vec::new();
                     push_cell_lines(blocks, &mut lines);
                     let column = BlockColumn {
+                        links: layout.links,
                         remote_images: layout.remote_images,
                         in_table_cell: true,
                         ..BlockColumn::full(layout.width)
@@ -3326,11 +3328,12 @@ fn remote_image_el(
     } else {
         "Remote image"
     };
-    let label = if alt.is_empty() {
+    let label: SharedString = if alt.is_empty() {
         status.to_owned()
     } else {
         format!("{status} · {alt}")
-    };
+    }
+    .into();
     let fill = layout
         .reader
         .map_or(palette.background, |reader| reader.fill);
@@ -3342,7 +3345,28 @@ fn remote_image_el(
                 caption.line_height(px(REMOTE_CAPTION_HEIGHT as f32))
             })
             .text_color(paint(crate::theme::note_text(palette.dimmed, fill)))
-            .child(label)
+            .child(label.clone())
+    };
+    let describe = |placeholder, padding, height| {
+        if layout.links && picture.is_none() {
+            image_description::with_description(
+                placeholder,
+                alt,
+                &label,
+                (px(padding), px(height)),
+                *palette,
+                |window, cx| {
+                    crate::view::reader_links::reader_focus(window, cx).or_else(|| {
+                        window
+                            .root::<super::Reader>()
+                            .flatten()
+                            .map(|reader| reader.read(cx).focus.clone())
+                    })
+                },
+            )
+        } else {
+            placeholder
+        }
     };
 
     if !allowed
@@ -3350,7 +3374,7 @@ fn remote_image_el(
             .zip(height)
             .is_some_and(|(width, height)| summarizes_sized_image(width, height))
     {
-        return layout.prose(caption()).into_any_element();
+        return layout.prose(describe(caption(), 0., 0.)).into_any_element();
     }
 
     // A full declaration reserves the exact rectangle. One dimension
@@ -3367,7 +3391,7 @@ fn remote_image_el(
         .map(|(_, w, h)| size_from_ratio(w / h).unwrap_or((*w, *h)))
         .or(reserved);
     let Some((width, height)) = size else {
-        return layout.prose(caption()).into_any_element();
+        return layout.prose(describe(caption(), 0., 0.)).into_any_element();
     };
     let wide = layout.reader.is_some_and(|reader| width > reader.measure);
     let (limit, inset) = if wide {
@@ -3442,6 +3466,11 @@ fn remote_image_el(
         );
     }
     tile.style().align_self = Some(gpui::AlignItems::FlexStart);
+    let tile = describe(
+        tile,
+        if reserved.is_some() { 6. } else { 0. },
+        REMOTE_CAPTION_HEIGHT as f32,
+    );
     if layout.in_table_cell {
         // Use the width allocated by the table. A very short figure keeps
         // its declared rectangle and omits a caption that would be cut off.
