@@ -26,6 +26,9 @@ pub fn reader_line_height(size: f32) -> f32 {
 /// Space between items in a native or colorless web list.
 pub const READER_LIST_GAP: f32 = 4.;
 
+/// Default marker column and gap, measured to the start of the item text.
+pub const READER_LIST_INDENT: f32 = 24.;
+
 /// Typography and colors shared with the native reader for colorless mail.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WebTextStyle {
@@ -407,8 +410,11 @@ impl WebMail {
                     link_css,
                     "a:any-link {{ color: #{:06x}; }}
                      hr {{ border: 0; border-top: 1px solid #{:06x}; }}
-                     :is(p, ul, ol) {{ margin-block: 0 {paragraph_gap}px; }}
+                     :is(p, ul, ol) {{ margin-block-end: {paragraph_gap}px; }}
+                     :where(p, ul, ol) {{ margin-block-start: 0; }}
                      :is(p, ul, ol):where(:last-child) {{ margin-bottom: 0; }}
+                     :where([data-fell-reader-prose]:not(body[data-fell-collapsed] [data-fell-folded]) + :is(ul, ol)) {{ margin-block-start: {paragraph_gap}px; }}
+                     :where([data-fell-reader-compact-list]) {{ padding-inline-start: {READER_LIST_INDENT}px; }}
                      li + li {{ margin-top: {READER_LIST_GAP}px; }}
                      li > :is(ul, ol) {{ margin-block: 8px 0; }}
                      [data-fell-reader-extra-break] {{ display: none; }}
@@ -812,6 +818,50 @@ fn hide_reader_spacer(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u
         || !node.next_siblings().any(|sibling| reader_content(&sibling))
 }
 
+fn reader_prose_before_list(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u32) -> bool {
+    node.value().as_element().is_some_and(|element| {
+        element.name() == "div"
+            && element.attr("style").is_none()
+            && element.attr("class").is_none()
+            && element.attr("id").is_none()
+            && element.attr("hidden").is_none()
+            && node
+                .next_siblings()
+                .find(reader_content)
+                .is_some_and(|next| {
+                    next.value()
+                        .as_element()
+                        .is_some_and(|element| matches!(element.name(), "ul" | "ol"))
+                })
+            && !reader_spacer(node, depth)
+            && node
+                .children()
+                .filter(reader_content)
+                .all(|child| html::is_inline_node(child, depth + 1))
+            && !in_table(node)
+    })
+}
+
+fn compact_reader_list(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
+    // WebKit's wider gutter gives numeric and authored markers room to paint.
+    node.value().as_element().is_some_and(|element| {
+        element.name() == "ul"
+            && ["type", "style", "class", "id"]
+                .iter()
+                .all(|attr| element.attr(attr).is_none())
+            && !in_table(node)
+    })
+}
+
+fn in_table(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
+    node.ancestors().any(|parent| {
+        parent
+            .value()
+            .as_element()
+            .is_some_and(|parent| parent.name() == "table")
+    })
+}
+
 fn extra_reader_break(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
     node.prev_siblings()
         .filter(reader_content)
@@ -950,6 +1000,12 @@ fn serialize_node(
             if prepared_page && name == "br" && extra_reader_break(node) {
                 out.push_str(" data-fell-reader-extra-break");
             }
+            if prepared_page && reader_prose_before_list(node, depth) {
+                out.push_str(" data-fell-reader-prose");
+            }
+            if prepared_page && compact_reader_list(node) {
+                out.push_str(" data-fell-reader-compact-list");
+            }
             let mut wrote_style = false;
             for (name_attr, value) in &element.attrs {
                 let attr = name_attr.local.as_ref();
@@ -963,6 +1019,8 @@ fn serialize_node(
                         | "data-fell-image-caption"
                         | "data-fell-reader-spacer"
                         | "data-fell-reader-extra-break"
+                        | "data-fell-reader-prose"
+                        | "data-fell-reader-compact-list"
                 ) || (image_tag
                     && matches!(attr, "src" | "srcset" | "alt" | "role" | "aria-label"))
                 {
@@ -2301,6 +2359,36 @@ mod tests {
         assert_eq!(
             with_spacer.estimated_height_with_style(432., Some(&style)),
             WebMail::prepare(plain).estimated_height_with_style(432., Some(&style)),
+        );
+    }
+
+    #[test]
+    fn the_reader_reserves_the_list_gap_and_wraps_items_inside_the_indent() {
+        let style = WebTextStyle {
+            family: None,
+            size: 15.,
+            foreground: 0,
+            link: 0,
+            border: 0,
+            inset: false,
+        };
+        let estimate = |html| {
+            WebMail::prepare(html)
+                .estimated_height_with_style(120., Some(&style))
+                .unwrap()
+        };
+        let list = "<ul><li>aaaa aaaa aaaa</li></ul>";
+        let intro = format!("<div>Intro</div>{list}");
+        let hidden = format!("<div hidden>Intro</div>{list}");
+        let reset = format!("<style>* {{ margin: 0 }}</style>{intro}");
+        let flush = intro.replace("<ul>", "<ul style='padding-inline-start:0'>");
+        assert_eq!(estimate(&intro) - estimate(list), 22. + 24.);
+        assert_eq!(estimate(&intro) - estimate(&flush), 22.);
+        assert_eq!(estimate(&hidden), estimate(list));
+        // The reset sets both the list's top margin and the body's spacing.
+        assert_eq!(
+            estimate(&intro) - estimate(&reset),
+            24. + layout::READER_BOTTOM_PAD
         );
     }
 

@@ -1148,6 +1148,7 @@ mod tests {
                 check_gmail_reply();
                 check_thunderbird_paragraphs();
                 check_colorless_reader_rhythm();
+                check_gmail_list_rhythm();
             },
         );
     }
@@ -2291,5 +2292,63 @@ mod tests {
             colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 432)
         });
         assert_eq!(plain.height, spaced.height);
+    }
+
+    fn check_gmail_list_rhythm() {
+        let html = include_str!("../../../fell-render/fixtures/web-gmail-list.html");
+        let prepare = |html| {
+            crate::mail_body::prepare_html(html, &[("Subject".into(), "Re: Pier map".into())])
+        };
+        let body = prepare(html);
+        assert!(body.web.mapped_history());
+        let style = fell_render::WebTextStyle {
+            // GPUI's test shaper advances ASCII by 0.6 em. Use a WebKit face
+            // with comparable advances so the two can test where lines wrap.
+            family: Some("DejaVu Sans Mono".into()),
+            size: 15.,
+            foreground: 0x4c4f69,
+            link: 0x1758ad,
+            border: 0x414868,
+            inset: false,
+        };
+        for (available, width, wrapped_lines) in [(740., 600, 4), (430., 430, 5)] {
+            let shot = colorless_snapshot(
+                body.web.page_with_style("light", Some(&style), |_| None),
+                width,
+            );
+            let [intro, item, route] = shot.links.as_ref() else {
+                panic!("expected the intro, list item and route links");
+            };
+            let [intro_x, intro_y, ..] = css_rect(&shot, intro.rects[0]);
+            let [item_x, item_y, ..] = css_rect(&shot, item.rects[0]);
+            assert_eq!(item_y - intro_y, 46.);
+            assert_eq!(item_x - intro_x, 24.);
+            assert_eq!(route.rects.len(), wrapped_lines, "{width}px");
+            let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, available);
+            assert_eq!(native, web, "{width}px");
+        }
+
+        let ordered = html.replace("<ul>", "<ol>").replace("</ul>", "</ol>");
+        let numbered = ordered.replace("<ol>", "<ol start='100'>");
+        let spacer = html.replace("<ul>", "<div><br></div><ul>");
+        let reset = format!("<style>* {{ margin: 0 }}</style>{html}");
+        let authored =
+            format!("<style>ul {{ padding-inline-start: 52px; margin-top: 12px }}</style>{html}");
+        for (source, indent, gap) in [
+            (&ordered, 40., 46.),
+            (&numbered, 40., 46.),
+            (&spacer, 24., 46.),
+            (&reset, 24., 22.),
+            (&authored, 52., 34.),
+        ] {
+            let body = prepare(source);
+            let shot = colorless_snapshot(
+                body.web.page_with_style("light", Some(&style), |_| None),
+                600,
+            );
+            let [intro_x, intro_y, ..] = css_rect(&shot, shot.links[0].rects[0]);
+            let [item_x, item_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
+            assert_eq!((item_x - intro_x, item_y - intro_y), (indent, gap));
+        }
     }
 }

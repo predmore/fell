@@ -14165,6 +14165,7 @@ pub(crate) fn gmail_reply_geometry(
                         image_consent: false,
                     };
                     div()
+                        .text_size(px(theme.ui_px))
                         .when(web, |body| {
                             body.child(columns.card.place(crate::render::web_snapshot(
                                 snapshot,

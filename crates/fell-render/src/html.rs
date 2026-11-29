@@ -1361,7 +1361,7 @@ fn lift_line_breaks(inlines: Vec<Inline>) -> Vec<Inline> {
 }
 
 /// Text, or an element that lays out inline and holds no block.
-fn is_inline_node(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> bool {
+pub(crate) fn is_inline_node(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> bool {
     if depth >= MAX_HTML_DEPTH {
         return false;
     }

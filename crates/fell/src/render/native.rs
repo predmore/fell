@@ -1127,7 +1127,7 @@ fn render_block_with_probes(
 const QUOTE_RULE_PX: f32 = 3.;
 const QUOTE_INSET_PX: f32 = QUOTE_RULE_PX + 16.;
 const LIST_MARKER_GAP_PX: f32 = 6.;
-const LIST_MIN_MARKER_PX: f32 = 18.;
+const LIST_MIN_MARKER_PX: f32 = fell_render::READER_LIST_INDENT - LIST_MARKER_GAP_PX;
 const LIST_BULLETS: [&str; 3] = ["•", "◦", "▪"];
 
 fn list_labels(
