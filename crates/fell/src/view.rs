@@ -7004,7 +7004,7 @@ impl Render for Inbox {
             leaving.push(
                 overlay_card(
                     &self.session,
-                    (opacity, 0.0),
+                    (opacity.surface, 0.0),
                     false,
                     PickerCard {
                         choices: &layer.picker_choices,
@@ -7012,6 +7012,7 @@ impl Render for Inbox {
                         target: layer.folder_target.as_deref(),
                         mark_opacity: layer.label_marks,
                         merge_feedback: 0.,
+                        content_opacity: opacity.content,
                     },
                 )
                 .into_any_element(),
@@ -7029,6 +7030,7 @@ impl Render for Inbox {
                     target: self.session.folder_target().as_deref(),
                     mark_opacity: self.motion.label_marks(now),
                     merge_feedback,
+                    content_opacity: 1.,
                 },
             )
         });
@@ -15289,6 +15291,7 @@ struct PickerCard<'a> {
     target: Option<&'a str>,
     mark_opacity: f32,
     merge_feedback: f32,
+    content_opacity: f32,
 }
 
 fn folder_picker(
@@ -15301,6 +15304,7 @@ fn folder_picker(
         target,
         mark_opacity,
         merge_feedback,
+        content_opacity,
     }: PickerCard<'_>,
     live: bool,
     window: &Window,
@@ -15394,6 +15398,7 @@ fn folder_picker(
             div()
                 .flex_none()
                 .h(px(present::CARD_QUERY_PX))
+                .opacity(content_opacity)
                 .px(px(PAD))
                 .flex()
                 .flex_row()
@@ -15444,6 +15449,7 @@ fn folder_picker(
         .child(
             div()
                 .id("folder-rows")
+                .opacity(content_opacity)
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
