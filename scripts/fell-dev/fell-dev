@@ -86,12 +86,11 @@ clone_reclaim_lock() {
     rmdir "$lock" 2>/dev/null || true
     return 0
   fi
-  # A newer holder may already have written this path. Never replace that pid.
-  if [[ ! -e $lock/pid ]]; then
-    mv "$claim" "$lock/pid" 2>/dev/null || rm -f "$claim"
-  else
-    rm -f "$claim"
+  # mv -n does not replace a pid that landed after this claim was taken.
+  if [[ -d $lock ]]; then
+    mv -n "$claim" "$lock/pid" 2>/dev/null || true
   fi
+  rm -f "$claim"
   return 1
 }
 
@@ -294,11 +293,16 @@ mac_main() {
       machines=$(orb list -q) || die "could not list OrbStack machines; nothing deleted"
       for f in "$STATE"/*/info; do
         [[ -f $f ]] || continue
-        m=$(sed -n 's/^machine=//p' "$f"); c=$(sed -n 's/^checkout=//p' "$f")
+        # One read. A concurrent gc may remove the file before sed could
+        # open it, and set -e would then skip prune.
+        snapshot=$(cat "$f" 2>/dev/null) || continue
+        [[ -n $snapshot ]] || continue
+        m=$(printf '%s\n' "$snapshot" | sed -n 's/^machine=//p')
+        c=$(printf '%s\n' "$snapshot" | sed -n 's/^checkout=//p')
+        pid=$(printf '%s\n' "$snapshot" | sed -n 's/^pid=//p')
         clone_name "$m" || { echo "skipping $f: not a clone name: $m" >&2; continue; }
         # fell-dev clone writes info before the VM exists. Leave that record
         # while its process is still running.
-        pid=$(sed -n 's/^pid=//p' "$f")
         if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
         if checkout_gone "$c"; then
           destroy "$m"
@@ -306,7 +310,6 @@ mac_main() {
           # Drop this record only while the lock is held and the file is
           # still the one we read. A new clone cannot publish under the same
           # path until we release, and a second gc cannot delete that file.
-          snapshot=$(cat "$f" 2>/dev/null || true)
           if clone_lock; then
             now=$(cat "$STATE/$m/info" 2>/dev/null || true)
             current=$(orb list -q) || current="?"
