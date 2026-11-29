@@ -60,8 +60,8 @@ jobs:
           for binary in base delay; do
             printf '=== %s ===\n' "$binary"
             python3 -u bench/inbox-replay.py "$RUNNER_TEMP/$binary/fell" "$RUNNER_TEMP/fell-100k.db" \
-              "$RUNNER_TEMP/pair/$binary" "${perf[@]}" --window 640x480 --search \
-              --warm-shaders --reduce-motion --ci-factor 8 || true
+              "$RUNNER_TEMP/pair/$binary" "${perf[@]}" --window 480x360 --search \
+              --warm-shaders --reduce-motion --ci-factor 7 || true
           done
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
