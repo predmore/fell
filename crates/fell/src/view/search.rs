@@ -1677,7 +1677,12 @@ pub(super) fn rows(
 /// A folder list's offset after its rows went from `from` to `to` pixels
 /// tall while a search showed: the same row stays at the top, and the list
 /// never scrolls past its last row in its `viewport`.
-fn restored_offset(offset: f32, (from, to): (f32, f32), count: usize, viewport: Option<f32>) -> f32 {
+fn restored_offset(
+    offset: f32,
+    (from, to): (f32, f32),
+    count: usize,
+    viewport: Option<f32>,
+) -> f32 {
     viewport.map_or(offset / from * to, |viewport| {
         crate::density::anchored_offset(0.0, offset, (from, to), count, viewport)
     })
@@ -2357,10 +2362,19 @@ mod tests {
         // Scaling alone would leave 240 px of blank space below the last row.
         assert_eq!(end / spacious * compact - restored, -240.0);
         // Away from the ends the same row stays at the top.
-        assert_eq!(restored_offset(-800.0, (spacious, compact), rows, Some(viewport)), -560.0);
-        assert_eq!(restored_offset(-800.0, (spacious, compact), rows, None), -560.0);
+        assert_eq!(
+            restored_offset(-800.0, (spacious, compact), rows, Some(viewport)),
+            -560.0
+        );
+        assert_eq!(
+            restored_offset(-800.0, (spacious, compact), rows, None),
+            -560.0
+        );
         // A folder shorter than the viewport rests at the top.
-        assert_eq!(restored_offset(-100.0, (56.0, 80.0), 5, Some(viewport)), 0.0);
+        assert_eq!(
+            restored_offset(-100.0, (56.0, 80.0), 5, Some(viewport)),
+            0.0
+        );
     }
 
     #[test]
