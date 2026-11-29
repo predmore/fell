@@ -13404,7 +13404,11 @@ fn expanded_message(
         .child(
             columns.card.place(
                 div()
-                    .children(frame.match_line.render(theme, message))
+                    .children(
+                        frame
+                            .match_line
+                            .render(theme, message, columns.card.width, window),
+                    )
                     // What a draft answers, under who it goes to, as in its window.
                     .children(message.context.as_ref().map(|line| {
                         div()
