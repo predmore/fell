@@ -43,7 +43,7 @@ impl Section {
     pub fn description(self) -> &'static str {
         match self {
             Self::Accounts => "Mailbox and connection",
-            Self::Appearance => "Theme, text size and motion",
+            Self::Appearance => "Theme, text size, layout and motion",
             Self::Reading => "Mark-read delay, web view and remote images",
             Self::Keymap => "Shortcuts and which-key",
             Self::Notifications => "Desktop alerts for new mail",
@@ -66,7 +66,13 @@ impl Section {
                 ResendChanges,
                 DiscardChanges,
             ],
-            Self::Appearance => &[Value(Theme), Value(FontSize), Value(ReduceMotion)],
+            Self::Appearance => &[
+                Value(Theme),
+                Value(FontSize),
+                Value(Density),
+                Value(PaneSplit),
+                Value(ReduceMotion),
+            ],
             Self::Reading => &[Value(ReadDwell), Value(WebViewDefault), Value(RemoteImages)],
             Self::Keymap => &[Value(WhichKey), EffectiveBindings, EditKeymap],
             Self::Notifications => &[Value(Notifications)],
@@ -401,6 +407,40 @@ mod tests {
             session.settings_nav.row(),
             Some(Row::Value(Preference::ReadDwell))
         );
+    }
+
+    #[test]
+    fn density_and_pane_split_open_from_the_palette_and_space_t_d_cycles_density() {
+        for (query, preference) in [
+            ("settings density", Preference::Density),
+            ("settings pane split", Preference::PaneSplit),
+        ] {
+            let mut session = Session::new("", "", SyncKind::LocalOffline, Keymap::default());
+            session.on_key(KeyId::Char(':'), 10);
+            session.palette_query = query.into();
+            session.on_key(KeyId::Enter, 10);
+            assert_eq!(
+                session.settings_nav.page,
+                Page::Section(Section::Appearance)
+            );
+            assert_eq!(session.settings_nav.row(), Some(Row::Value(preference)));
+            for (key, backwards) in [(KeyId::Char('h'), true), (KeyId::Char('l'), false)] {
+                assert_eq!(
+                    session.on_key(key, 10).settings,
+                    Some(Request::Save(Edit::Cycle(preference, backwards)))
+                );
+            }
+        }
+
+        let mut session = Session::new("", "", SyncKind::LocalOffline, Keymap::default());
+        for key in [KeyId::Space, KeyId::Char('t')] {
+            session.on_key(key, 10);
+        }
+        assert_eq!(
+            session.on_key(KeyId::Char('d'), 10).settings,
+            Some(Request::Save(Edit::Cycle(Preference::Density, false)))
+        );
+        assert_eq!(session.overlay, Overlay::None);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use fell_core::NotificationMode;
 use fell_core::file_lock::try_lock_briefly;
 use toml_edit::{DocumentMut, Item, Value};
 
+use crate::density::Density;
 use crate::mailbox;
 use crate::motion::Motion;
 
@@ -25,6 +26,8 @@ pub enum ColorScheme {
 pub enum Preference {
     Theme,
     FontSize,
+    Density,
+    PaneSplit,
     ReduceMotion,
     ReadDwell,
     WebViewDefault,
@@ -34,9 +37,11 @@ pub enum Preference {
 }
 
 impl Preference {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Theme,
         Self::FontSize,
+        Self::Density,
+        Self::PaneSplit,
         Self::ReduceMotion,
         Self::ReadDwell,
         Self::WebViewDefault,
@@ -49,6 +54,8 @@ impl Preference {
         match self {
             Self::Theme => "theme",
             Self::FontSize => "font_size",
+            Self::Density => "density",
+            Self::PaneSplit => "pane_split",
             Self::ReduceMotion => "reduce_motion",
             Self::ReadDwell => "read_dwell_ms",
             Self::WebViewDefault => "web_view_for_bulk",
@@ -62,6 +69,8 @@ impl Preference {
         match self {
             Self::Theme => "Theme",
             Self::FontSize => "Font size",
+            Self::Density => "Density",
+            Self::PaneSplit => "Pane split",
             Self::ReduceMotion => "Reduce motion",
             Self::ReadDwell => "Mark-read delay",
             Self::WebViewDefault => "Web view default",
@@ -75,6 +84,8 @@ impl Preference {
         match self {
             Self::Theme => "Settings: Theme",
             Self::FontSize => "Settings: Font size",
+            Self::Density => "Settings: Density",
+            Self::PaneSplit => "Settings: Pane split",
             Self::ReduceMotion => "Settings: Reduce motion",
             Self::ReadDwell => "Settings: Mark-read delay",
             Self::WebViewDefault => "Settings: Web view default",
@@ -88,6 +99,8 @@ impl Preference {
         match self {
             Self::Theme => "Desktop colors or a Fell theme.",
             Self::FontSize => "Inbox and composer text.",
+            Self::Density => "Row spacing in the thread list.",
+            Self::PaneSplit => "List width beside the conversation.",
             Self::ReduceMotion => "Limit interface animations.",
             Self::ReadDwell => "Wait before marking an open thread read.",
             Self::WebViewDefault if values.reading.web_view_for_bulk => {
@@ -118,6 +131,8 @@ impl Preference {
             Self::FontSize => values
                 .font_size
                 .map_or_else(|| "System".into(), |px| format!("{px} px")),
+            Self::Density => values.density.label().into(),
+            Self::PaneSplit => format!("{}%", (values.pane_split + 5) / 10),
             Self::ReduceMotion => match values.reduce_motion {
                 None => "Follow desktop",
                 Some(true) => "On",
@@ -167,6 +182,8 @@ impl Preference {
                 0 => Value::from("system"),
                 px => Value::from(px as i64),
             },
+            Self::Density => values.density.cycle(backwards).as_str().into(),
+            Self::PaneSplit => split_value(step_split(values.pane_split, backwards)),
             Self::ReduceMotion => match cycle(
                 &[None, Some(true), Some(false)],
                 values.reduce_motion,
@@ -217,6 +234,13 @@ impl Preference {
                     Some(integer(12..=18)?)
                 };
             }
+            Self::Density => values.density = Density::parse(item.as_str()?)?,
+            Self::PaneSplit => {
+                let split = item.as_float()?;
+                values.pane_split = SPLIT_RANGE
+                    .contains(&split)
+                    .then(|| (split * 1000.0).round() as u16)?;
+            }
             Self::ReduceMotion => {
                 values.reduce_motion = if item.as_str() == Some("system") {
                     None
@@ -239,6 +263,34 @@ impl Preference {
         }
         Some(())
     }
+}
+
+/// The list's share of the window beside the conversation, as the divider
+/// allows it to be dragged.
+const SPLIT_RANGE: std::ops::RangeInclusive<f64> = 0.22..=0.52;
+/// [`SPLIT_RANGE`] in thousandths, the unit [`Values::pane_split`] keeps.
+pub const SPLIT_THOUSANDTHS: std::ops::RangeInclusive<u16> = 220..=520;
+/// `h` and `l` move the divider in steps of 2 % of the window.
+const SPLIT_STEP: u16 = 20;
+
+/// The next whole step from `current`, stopping at either end: a dragged
+/// value lands on the nearest step in that direction.
+fn step_split(current: u16, backwards: bool) -> u16 {
+    let next = if backwards {
+        current.div_ceil(SPLIT_STEP) * SPLIT_STEP - SPLIT_STEP
+    } else {
+        current / SPLIT_STEP * SPLIT_STEP + SPLIT_STEP
+    };
+    next.clamp(*SPLIT_THOUSANDTHS.start(), *SPLIT_THOUSANDTHS.end())
+}
+
+fn split_value(thousandths: u16) -> Value {
+    Value::from(f64::from(thousandths) / 1000.0)
+}
+
+/// A dragged split in thousandths, within the divider's range.
+pub fn split_thousandths(split: f32) -> u16 {
+    ((split * 1000.0).round() as u16).clamp(*SPLIT_THOUSANDTHS.start(), *SPLIT_THOUSANDTHS.end())
 }
 
 fn delay_label(ms: u64) -> String {
@@ -294,6 +346,10 @@ impl Default for ReadingDefaults {
 pub struct Values {
     pub theme: ColorScheme,
     pub font_size: Option<u64>,
+    pub density: Density,
+    /// The list's share of the window in thousandths, within
+    /// [`SPLIT_THOUSANDTHS`]. ui.toml's dragged value is the default.
+    pub pane_split: u16,
     /// None follows GTK, even if a legacy environment override is set.
     pub reduce_motion: Option<bool>,
     pub read_dwell_ms: u64,
@@ -307,6 +363,8 @@ impl Default for Values {
         Self {
             theme: ColorScheme::System,
             font_size: None,
+            density: Density::default(),
+            pane_split: 380,
             reduce_motion: Motion::environment_preference(),
             read_dwell_ms: 0,
             reading: ReadingDefaults::default(),
@@ -533,6 +591,8 @@ fn read_complete(path: &Path) -> io::Result<(DocumentMut, Option<Source>)> {
 pub enum Edit {
     Cycle(Preference, bool),
     Notifications(NotificationMode),
+    /// The divider was dragged to this split, in thousandths.
+    PaneSplit(u16),
 }
 
 pub fn save(path: &Path, defaults: Values, edit: Edit) -> io::Result<Snapshot> {
@@ -553,6 +613,10 @@ pub fn save(path: &Path, defaults: Values, edit: Edit) -> io::Result<Snapshot> {
             preference.advance(Snapshot::parse(&document, defaults).values, backwards),
         ),
         Edit::Notifications(mode) => (Preference::Notifications, Value::from(mode.as_str())),
+        Edit::PaneSplit(split) => (
+            Preference::PaneSplit,
+            split_value(split.clamp(*SPLIT_THOUSANDTHS.start(), *SPLIT_THOUSANDTHS.end())),
+        ),
     };
     if let Some(existing) = document.get_mut(preference.key()) {
         let Some(old) = existing.as_value().filter(|old| !old.is_inline_table()) else {
@@ -641,6 +705,66 @@ mod tests {
             assert!(saved.notice().is_none());
             assert_eq!(Snapshot::read(Some(&path), defaults), saved);
         }
+    }
+
+    #[test]
+    fn density_and_pane_split_cycle_save_and_keep_the_dragged_split() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        // The split dragged into ui.toml is the default until settings.toml has one.
+        let legacy = Values {
+            pane_split: split_thousandths(0.4123),
+            ..Values::default()
+        };
+        let start = Snapshot::read(Some(&path), legacy);
+        assert_eq!(start.values.pane_split, 412);
+        assert_eq!(start.values.density, Density::Comfortable);
+        assert_eq!(Preference::PaneSplit.display(start.values), "41%");
+        assert_eq!(Preference::Density.display(start.values), "Comfortable");
+
+        let cycle = |preference, backwards| {
+            save(&path, legacy, Edit::Cycle(preference, backwards))
+                .unwrap()
+                .values
+        };
+        // A dragged value steps to the next whole 2 % either way.
+        assert_eq!(cycle(Preference::PaneSplit, false).pane_split, 420);
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("pane_split = 0.42")
+        );
+        assert_eq!(cycle(Preference::PaneSplit, true).pane_split, 400);
+        // Steps stop at the divider's ends instead of wrapping.
+        save(&path, legacy, Edit::PaneSplit(517)).unwrap();
+        assert_eq!(cycle(Preference::PaneSplit, false).pane_split, 520);
+        assert_eq!(cycle(Preference::PaneSplit, false).pane_split, 520);
+        save(&path, legacy, Edit::PaneSplit(223)).unwrap();
+        assert_eq!(cycle(Preference::PaneSplit, true).pane_split, 220);
+        assert_eq!(cycle(Preference::PaneSplit, true).pane_split, 220);
+        assert_eq!(
+            save(&path, legacy, Edit::PaneSplit(900))
+                .unwrap()
+                .values
+                .pane_split,
+            520
+        );
+
+        assert_eq!(cycle(Preference::Density, false).density, Density::Spacious);
+        assert_eq!(cycle(Preference::Density, false).density, Density::Compact);
+        assert_eq!(cycle(Preference::Density, true).density, Density::Spacious);
+        let saved = Snapshot::read(Some(&path), legacy);
+        assert_eq!(saved.values.density, Density::Spacious);
+        assert_eq!(saved.values.pane_split, 520);
+        assert!(saved.notice().is_none());
+
+        fs::write(&path, "density = 'dense'\npane_split = 0.9\n").unwrap();
+        let invalid = Snapshot::read(Some(&path), legacy);
+        assert_eq!(invalid.values, legacy);
+        assert_eq!(
+            invalid.notice().unwrap(),
+            r#"Invalid in settings.toml · density = "dense", pane_split = 0.9"#
+        );
     }
 
     #[test]

@@ -3029,6 +3029,7 @@ impl Session {
                     | Action::Compose
                     | Action::SyncNow
                     | Action::Notifications(_)
+                    | Action::CycleDensity
                     | Action::Undo
                     | Action::ReopenReview
                     | Action::Agents
@@ -3468,6 +3469,13 @@ impl Session {
             Action::Notifications(mode) => {
                 self.count.clear();
                 step.notification_mode = Some(mode);
+            }
+            Action::CycleDensity => {
+                self.count.clear();
+                step.settings = Some(settings::Request::Save(crate::settings::Edit::Cycle(
+                    crate::settings::Preference::Density,
+                    false,
+                )));
             }
             Action::ToggleSelect => {
                 self.count.clear();
