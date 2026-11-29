@@ -6711,17 +6711,10 @@ impl Render for Inbox {
             preview_current,
             quiet_preview: self.quiet_search_preview(),
             match_line: self.search_match_frame(now, preview_current),
-            leaving: self
-                .picker_reader
-                .clone()
-                .filter(|_| panes.1)
-                .map(|reader| (reader, 1.0))
-                .or_else(|| {
-                    self.waiting_all_reader.as_ref().map(|reader| {
-                        let dim = motion::progress(reader.dim.as_ref(), now);
-                        (reader.snapshot.clone(), motion::lerp(1., 0.65, dim))
-                    })
-                }),
+            leaving: self.waiting_all_reader.as_ref().map(|reader| {
+                let dim = motion::progress(reader.dim.as_ref(), now);
+                (reader.snapshot.clone(), motion::lerp(1., 0.65, dim))
+            }),
             picker_holds_reader,
         };
         self.conv_layout_current = panes.1 && !picker_holds_reader;
@@ -7021,7 +7014,12 @@ impl Render for Inbox {
                 warm,
                 active_overlay,
                 conv,
-                departing_reader: self.leaving_reader.clone().map(|reader| (reader, exit)),
+                departing_reader: self
+                    .picker_reader
+                    .clone()
+                    .filter(|_| picker_holds_reader && panes.1)
+                    .map(|reader| (reader, 1.0))
+                    .or_else(|| self.leaving_reader.clone().map(|reader| (reader, exit))),
                 reader,
                 cached_preview,
                 list: ListContent {
