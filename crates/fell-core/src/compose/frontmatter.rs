@@ -28,6 +28,7 @@ pub struct DraftIssue {
     pub line: usize,
     pub message: String,
     pub blocks_send: bool,
+    pub missing_attachment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +121,7 @@ fn parse_yaml(
                 line: file_line(key_node, yaml_line_offset),
                 message: format!("unknown frontmatter key `{key}`"),
                 blocks_send: true,
+                missing_attachment: None,
             }),
         }
     }
@@ -377,6 +379,7 @@ fn issue(line: usize, message: &str) -> DraftIssue {
         line,
         message: message.to_string(),
         blocks_send: true,
+        missing_attachment: None,
     }
 }
 
