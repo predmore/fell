@@ -318,6 +318,10 @@ pub(crate) fn register(window: &Window, cx: &App, handle: &FocusHandle, place: &
     }
 }
 
+pub(crate) fn reader_focus(window: &Window, cx: &App) -> Option<FocusHandle> {
+    super::accounts::active_inbox(window, cx).map(|inbox| inbox.read(cx).focus.clone())
+}
+
 pub(crate) fn hover(window: &mut Window, cx: &mut App, handle: &FocusHandle, hovered: bool) {
     if let Some(inbox) = super::accounts::active_inbox(window, cx) {
         inbox.update(cx, |inbox, cx| {

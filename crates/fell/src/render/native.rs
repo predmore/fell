@@ -3307,6 +3307,14 @@ fn remote_image_el(
                 &label,
                 (px(padding), px(height)),
                 *palette,
+                |window, cx| {
+                    crate::view::reader_links::reader_focus(window, cx).or_else(|| {
+                        window
+                            .root::<super::Reader>()
+                            .flatten()
+                            .map(|reader| reader.read(cx).focus.clone())
+                    })
+                },
             )
         } else {
             placeholder

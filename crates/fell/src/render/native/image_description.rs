@@ -8,6 +8,11 @@ use gpui::{
 use super::{Palette, paint};
 use crate::view::reader_links::{self, Placement};
 
+#[cfg(test)]
+thread_local! {
+    static DESCRIPTION_PAINTED: Cell<bool> = const { Cell::new(false) };
+}
+
 struct Description {
     text: SharedString,
     palette: Palette,
@@ -17,7 +22,7 @@ struct Description {
 
 impl Render for Description {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let tooltip = div()
             .when(self.pointer_offset, |tooltip| {
                 tooltip.pl(px(10.)).pt(px(14.))
             })
@@ -37,7 +42,14 @@ impl Render for Description {
                     .text_sm()
                     .whitespace_normal()
                     .child(self.text.clone()),
-            )
+            );
+        #[cfg(test)]
+        let tooltip = tooltip.child(
+            gpui::canvas(|_, _, _| (), |_, (), _, _| DESCRIPTION_PAINTED.set(true))
+                .absolute()
+                .inset_0(),
+        );
+        tooltip
     }
 }
 
@@ -54,6 +66,7 @@ pub(super) fn with_description(
     label: &SharedString,
     (caption_padding, caption_height): (Pixels, Pixels),
     palette: Palette,
+    reader_focus: fn(&Window, &App) -> Option<FocusHandle>,
 ) -> Div {
     if alt.trim().is_empty() {
         return placeholder;
@@ -82,8 +95,23 @@ pub(super) fn with_description(
                             return None;
                         }
                     }
-                    let state =
-                        window.use_keyed_state("description-focus", cx, |_, cx| DescriptionFocus {
+                    let state = window.use_keyed_state("description-focus", cx, |window, cx| {
+                        // The keyed state is released when this overlay leaves
+                        // the draw, including when a decoded image replaces it.
+                        cx.on_release_in(
+                            window,
+                            move |state: &mut DescriptionFocus, window, cx| {
+                                if state.handle.is_focused(window) {
+                                    if let Some(focus) = reader_focus(window, cx) {
+                                        window.focus(&focus);
+                                    } else {
+                                        window.blur();
+                                    }
+                                }
+                            },
+                        )
+                        .detach();
+                        DescriptionFocus {
                             handle: cx.focus_handle().tab_stop(true),
                             placement: Rc::new(Placement {
                                 line: Cell::default(),
@@ -94,7 +122,8 @@ pub(super) fn with_description(
                             }),
                             scroll: ScrollHandle::new(),
                             hover_anchor: Cell::default(),
-                        });
+                        }
+                    });
                     let DescriptionFocus {
                         handle,
                         placement,
@@ -131,12 +160,13 @@ pub(super) fn with_description(
                     };
                     if focused {
                         let focus = handle.clone();
+                        let state = state.downgrade();
                         let view = tooltip(false, cx);
                         window.set_tooltip(AnyTooltip {
                             view,
                             mouse_position: point(visible.left(), visible.bottom() + px(5.)),
                             check_visible_and_update: Rc::new(move |_, window, _| {
-                                focus.is_focused(window)
+                                focus.is_focused(window) && state.upgrade().is_some()
                             }),
                         });
                     }
@@ -213,6 +243,7 @@ mod tests {
                         &label,
                         (px(0.), px(20.)),
                         crate::render::ThemeKind::Light.palette(),
+                        |_, _| None,
                     )
                 };
                 div()
@@ -240,5 +271,119 @@ mod tests {
             window.focus_next();
             assert!(after.is_focused(window));
         });
+    }
+
+    #[test]
+    fn a_retired_description_returns_navigation_to_the_reader() {
+        use std::sync::Arc;
+
+        struct Preview {
+            focus: FocusHandle,
+            scroll: ScrollHandle,
+            image: Option<Arc<gpui::RenderImage>>,
+        }
+
+        impl Render for Preview {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let width = if window.viewport_size().width < px(600.) {
+                    px(42.)
+                } else {
+                    px(400.)
+                };
+                let tile = div().w(width).h(px(40.)).flex_none();
+                let tile = if let Some(image) = &self.image {
+                    tile.child(gpui::img(image.clone()))
+                } else {
+                    let alt = "The wind on the bay";
+                    let label = SharedString::from(format!("Image blocked · {alt}"));
+                    with_description(
+                        tile.child(label.clone()),
+                        alt,
+                        &label,
+                        (px(0.), px(20.)),
+                        crate::render::ThemeKind::Light.palette(),
+                        |window, cx| {
+                            window
+                                .root::<Preview>()
+                                .flatten()
+                                .map(|preview| preview.read(cx).focus.clone())
+                        },
+                    )
+                };
+                div()
+                    .id("reader")
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|reader, event: &gpui::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "j" {
+                            reader
+                                .scroll
+                                .set_offset(reader.scroll.offset() - point(px(0.), px(20.)));
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id("reader-scroll")
+                            .h(px(90.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .flex()
+                            .flex_col()
+                            .child(tile)
+                            .child(div().h(px(300.)).flex_none()),
+                    )
+            }
+        }
+
+        for change in ["scroll", "image arrival", "resize"] {
+            let mut app = gpui::TestAppContext::single();
+            let preview = app.add_window(|_, cx| Preview {
+                focus: cx.focus_handle(),
+                scroll: ScrollHandle::new(),
+                image: None,
+            });
+            let (root, scroll) = preview
+                .update(&mut app, |preview, _, _| {
+                    (preview.focus.clone(), preview.scroll.clone())
+                })
+                .unwrap();
+            let mut window = gpui::VisualTestContext::from_window(preview.into(), &app);
+            window.simulate_resize(gpui::size(px(320.), px(240.)));
+            window.update(|window, cx| {
+                window.focus(&root);
+                window.draw(cx).clear();
+                window.focus_next();
+                window.draw(cx).clear();
+            });
+            let description = window.update(|window, cx| window.focused(cx).unwrap());
+            assert!(description != root, "{change}");
+            assert!(DESCRIPTION_PAINTED.replace(false), "{change}");
+
+            match change {
+                "scroll" => scroll.set_offset(point(px(0.), px(-80.))),
+                "image arrival" => preview
+                    .update(&mut app, |preview, _, cx| {
+                        preview.image =
+                            Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                                image::Frame::new(image::RgbaImage::new(1, 1))
+                            ])));
+                        cx.notify();
+                    })
+                    .unwrap(),
+                _ => window.simulate_resize(gpui::size(px(800.), px(240.))),
+            }
+            window.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            });
+            assert!(
+                window.update(|window, _| root.is_focused(window)),
+                "{change}"
+            );
+            assert!(!DESCRIPTION_PAINTED.get(), "{change}");
+            let offset = scroll.offset().y;
+            window.simulate_keystrokes("j");
+            assert_eq!(scroll.offset().y, offset - px(20.), "{change}");
+        }
     }
 }
