@@ -452,6 +452,7 @@ impl WebMail {
                          width: fit-content;
                          height: {line_height};
                      }}
+                     /* Keep the base tile's one-line truncation. */
                      span[data-fell-image-tile][data-fell-reader-image-line][data-fell-image-alt]::before {{
                          content: attr(aria-label);
                          position: static;
@@ -1213,6 +1214,7 @@ fn serialize_node(
             }
             if image_tag && reader_block_image(node) {
                 out.push_str(" data-fell-reader-image");
+                // reader_block_image excludes inline styles, including CSS dimensions.
                 if images.as_ref().is_some_and(|page| page.no_author_styles)
                     && element.attr("width").is_none()
                     && element.attr("height").is_none()

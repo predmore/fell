@@ -2626,4 +2626,102 @@ mod tests {
         let centered = format!("<div style='text-align:center'>{source}</div>");
         assert_eq!(layout(&centered).0, [155., auto.0[1], 120., 80.]);
     }
+
+    #[test]
+    fn long_blocked_image_captions_fit_one_reader_line() {
+        run_webkit_test(
+            "render::webview::tests::long_blocked_image_captions_fit_one_reader_line",
+            || {
+                let style = fell_render::WebTextStyle {
+                    family: None,
+                    size: 15.,
+                    foreground: 0x4c4f69,
+                    link: 0x1758ad,
+                    border: 0x414868,
+                    inset: false,
+                };
+                let page = |alt| {
+                    let source = format!(
+                        "<div>Before the map</div><div><a href='https://harbor.test/map'>\
+                         <img src='https://harbor.test/pier.png' alt='{alt}'></a></div>\
+                         <div><a href='https://harbor.test/next'>After the map</a></div>",
+                    );
+                    fell_render::WebMail::prepare(&source).page_with_style(
+                        "light",
+                        Some(&style),
+                        |_| None,
+                    )
+                };
+                let alt = "Harbor map with a route to the pier. ".repeat(32);
+                let long = page(alt.trim_end());
+                let reference = long.replace(
+                    "</head>",
+                    "<style>span[data-fell-reader-image-line]::before {\
+                     white-space: nowrap !important; overflow: hidden !important;\
+                     text-overflow: ellipsis !important; }</style></head>",
+                );
+                for width in [432, 530] {
+                    let short = colorless_snapshot(page("Harbor map"), width);
+                    let long = colorless_snapshot(long.clone(), width);
+                    let reference = colorless_snapshot(reference.clone(), width);
+                    assert_eq!(short.links[1].rects, long.links[1].rects);
+                    let caption = css_rect(&long, long.links[0].rects[0]);
+                    assert_eq!(caption[3], fell_render::reader_line_height(style.size));
+                    assert!(caption[0] + caption[2] <= width as f32);
+                    assert!(
+                        long.image.as_bytes(0) == reference.image.as_bytes(0),
+                        "the long caption should paint as a single ellipsized line"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn inline_sized_remote_images_keep_their_box() {
+        run_webkit_test(
+            "render::webview::tests::inline_sized_remote_images_keep_their_box",
+            || {
+                let style = fell_render::WebTextStyle {
+                    family: None,
+                    size: 15.,
+                    foreground: 0x4c4f69,
+                    link: 0x1758ad,
+                    border: 0x414868,
+                    inset: false,
+                };
+                let mail = fell_render::WebMail::prepare(concat!(
+                    "<div>Before the map</div>",
+                    "<div><a href='https://harbor.test/map'><img src='https://harbor.test/pier.png'",
+                    " style='width:300px;height:200px' alt='Map'></a></div>",
+                    "<div><a href='https://harbor.test/next'>After the map</a></div>",
+                ));
+                let blocked = mail.page_with_style("light", Some(&style), |_| None);
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::RgbImage::from_pixel(16, 16, image::Rgb([0x25, 0x79, 0x9d]))
+                    .write_to(&mut png, image::ImageFormat::Png)
+                    .unwrap();
+                let src = format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(png.get_ref())
+                );
+                let loaded =
+                    mail.page_with_remote_images("light", Some(&style), |_| Some(src.clone()));
+                let [blocked, loaded] = [blocked, loaded].map(|page| {
+                    assert!(!page.contains(" data-fell-reader-image-line"));
+                    colorless_snapshot(page, 432)
+                });
+                for shot in [&blocked, &loaded] {
+                    let image = css_rect(shot, shot.links[0].rects[0]);
+                    assert_eq!(&image[2..], &[300., 200.]);
+                }
+                assert_eq!(blocked.links[1].rects, loaded.links[1].rects);
+                assert!(contains_display_color(&loaded, [0x25, 0x79, 0x9d]));
+                let estimate = mail
+                    .estimated_height_with_style(432., Some(&style))
+                    .unwrap();
+                assert!(estimate >= blocked.display_height(432.));
+            },
+        );
+    }
 }
