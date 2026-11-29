@@ -402,17 +402,12 @@ impl NativeElementProbes<'_> {
     }
 
     pub fn element(&self, index: usize, inner: AnyElement) -> AnyElement {
-        let slot = self.slot(index);
-        LayoutProbe { inner, slot }.into_any_element()
-    }
-
-    pub fn slot(&self, index: usize) -> LayoutSlot {
         let slot = LayoutSlot::default();
         self.body
             .elements
             .borrow_mut()
             .push((self.key(index), slot.clone()));
-        slot
+        LayoutProbe { inner, slot }.into_any_element()
     }
 }
 
@@ -474,9 +469,10 @@ impl NativeBodyProbes {
         let old = previous.take();
         let body = window.layout_bounds(self.body.get()?);
         let root = window.layout_bounds(self.root.get()?);
+        let body_top = body.top() - view.top();
         // An arriving native renderer is laid out as a separate root. Its
         // blocks are mounted at the body slot's origin when it paints.
-        let origin = body.top() - root.top() - view.top();
+        let origin = body_top - root.top();
         let elements: Vec<_> = self
             .elements
             .borrow()
@@ -504,38 +500,30 @@ impl NativeBodyProbes {
                     old.body.1 - old.body.0 - body.size.height,
                 ));
             }
-            // Prefer a leaf at the viewport top. If the top is in a gap,
-            // keep its container before looking for a leaf farther down.
-            let rank = |at: usize, (path, start, end): &(NativeElementPath, Pixels, Pixels)| {
-                // Probes are recorded after their children.
-                let container = at > 0 && old.elements[at - 1].0.starts_with(path);
-                (
-                    (*start > top, container),
-                    f32::from((*start - top).max(px(0.))),
-                    f32::from(*end - *start),
-                )
-            };
-            let (_, (index, y, _)) = old
+            // Hold the edge just before the viewport top. Growth above a
+            // gap moves that edge, while growth below the top leaves it in place.
+            let edge = old
                 .elements
                 .iter()
-                .enumerate()
-                .filter(|(_, (_, start, end))| end > start && *end > top)
-                .min_by(|(a, first), (b, second)| {
-                    let (priority_a, distance_a, height_a) = rank(*a, first);
-                    let (priority_b, distance_b, height_b) = rank(*b, second);
-                    priority_a
-                        .cmp(&priority_b)
-                        .then_with(|| distance_a.total_cmp(&distance_b))
-                        .then_with(|| height_a.total_cmp(&height_b))
-                })?;
-            let (_, next, _) = elements.iter().find(|(key, _, _)| key == index)?;
-            Some(NativeShift::Within(*y - *next))
+                .flat_map(|(path, start, end)| [(path, *start, false), (path, *end, true)])
+                .filter(|(_, y, _)| *y <= top)
+                .max_by(|(_, a, a_end), (_, b, b_end)| {
+                    f32::from(*a)
+                        .total_cmp(&f32::from(*b))
+                        .then_with(|| a_end.cmp(b_end))
+                });
+            let Some((path, y, at_end)) = edge else {
+                return Some(NativeShift::Within(old.body.0 - body_top));
+            };
+            let (_, start, end) = elements.iter().find(|(key, _, _)| key == path)?;
+            let next = if at_end { *end } else { *start };
+            Some(NativeShift::Within(y - next))
         });
         if self.keep {
             *previous = Some(NativeBodyLayout {
                 images: self.images.clone(),
                 width: view.size.width,
-                body: (body.top() - view.top(), body.bottom() - view.top()),
+                body: (body_top, body.bottom() - view.top()),
                 elements,
             });
         }
@@ -1143,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn native_image_growth_below_a_group_gap_keeps_the_viewport_in_place() {
+    fn native_image_growth_keeps_group_padding_and_gaps_anchored() {
         use gpui::{
             InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, point,
         };
@@ -1159,12 +1147,13 @@ mod tests {
                 let probes = self.position.frame((None, self.progress), true).unwrap();
                 let blocks = probes.section(0);
                 let children = blocks.child(0);
-                // The group spans the viewport top in its leading padding.
-                // The image below it starts out with no laid-out height.
+                // The image starts out with no laid-out height. The group
+                // has padding before it and a gap between later paragraphs.
                 let group = div()
                     .flex()
                     .flex_col()
                     .pt(px(56.))
+                    .gap(px(8.))
                     .child(
                         children.element(0, div().h(px(160. * self.progress)).into_any_element()),
                     )
@@ -1172,8 +1161,17 @@ mod tests {
                         children.element(
                             1,
                             div()
+                                .h(px(40.))
+                                .child("Paragraph above the gap")
+                                .into_any_element(),
+                        ),
+                    )
+                    .child(
+                        children.element(
+                            2,
+                            div()
                                 .h(px(300.))
-                                .child("Later paragraph")
+                                .child("Paragraph below the gap")
                                 .into_any_element(),
                         ),
                     );
@@ -1205,27 +1203,28 @@ mod tests {
             }
         }
 
-        let mut app = gpui::TestAppContext::single();
-        let scroll = ScrollHandle::new();
-        let (reader, cx) = app.add_window_view(|_, _| Reader {
-            scroll: scroll.clone(),
-            position: NativeBodyPosition::default(),
-            progress: 0.,
-        });
-        cx.run_until_parked();
-        let before = scroll.bounds_for_item(0).unwrap().size.height;
-        scroll.set_offset(point(px(0.), px(-32.)));
-        for progress in [0.25, 0.5, 0.75, 1.] {
-            reader.update(cx, |reader, cx| {
-                reader.progress = progress;
-                cx.notify();
+        for (y, growth_above) in [(-32., false), (-108., true)] {
+            let mut app = gpui::TestAppContext::single();
+            let scroll = ScrollHandle::new();
+            let (reader, cx) = app.add_window_view(|_, _| Reader {
+                scroll: scroll.clone(),
+                position: NativeBodyPosition::default(),
+                progress: 0.,
             });
             cx.run_until_parked();
-            assert_eq!(
-                scroll.bounds_for_item(0).unwrap().size.height - before,
-                px(160. * progress)
-            );
-            assert_eq!(scroll.offset().y, px(-32.), "image growth at {progress}");
+            let before = scroll.bounds_for_item(0).unwrap().size.height;
+            scroll.set_offset(point(px(0.), px(y)));
+            for progress in [0.25, 0.5, 0.75, 1.] {
+                reader.update(cx, |reader, cx| {
+                    reader.progress = progress;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let growth = scroll.bounds_for_item(0).unwrap().size.height - before;
+                assert_eq!(growth, px(160. * progress));
+                let expected = if growth_above { px(y) - growth } else { px(y) };
+                assert_eq!(scroll.offset().y, expected, "from y={y} at {progress}");
+            }
         }
     }
 
