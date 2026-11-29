@@ -376,17 +376,30 @@ fn positioned_link(
         .into_any_element()
 }
 
-/// Focusable links placed over the text WebKit already painted.
-pub(crate) struct SnapshotLinks {
+/// Focusable links and selectable text over the raster WebKit painted.
+pub(crate) struct SnapshotOverlay {
     pub id: ElementId,
     pub links: Arc<[crate::render::webview::WebLink]>,
+    pub text: Option<Arc<crate::render::webview::SnapshotText>>,
+    pub accent: u32,
     pub width: f32,
     pub height: f32,
     pub drawn_width: f32,
     pub wide_document: Option<(Arc<str>, f32)>,
 }
 
-impl IntoElement for SnapshotLinks {
+pub(crate) struct SnapshotControls {
+    links: Vec<AnyElement>,
+    selection: Option<SnapshotSelection>,
+}
+
+struct SnapshotSelection {
+    leaf: usize,
+    layout: super::select::SnapshotLayout,
+    cursor_hitboxes: Vec<gpui::Hitbox>,
+}
+
+impl IntoElement for SnapshotOverlay {
     type Element = Self;
 
     fn into_element(self) -> Self::Element {
@@ -394,9 +407,9 @@ impl IntoElement for SnapshotLinks {
     }
 }
 
-impl gpui::Element for SnapshotLinks {
+impl gpui::Element for SnapshotOverlay {
     type RequestLayoutState = ();
-    type PrepaintState = Vec<AnyElement>;
+    type PrepaintState = SnapshotControls;
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -430,9 +443,23 @@ impl gpui::Element for SnapshotLinks {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<AnyElement> {
+    ) -> SnapshotControls {
         let scale = f32::from(bounds.size.width) / self.width;
-        window.with_element_state(id.expect("snapshot links have an ID"), |state, window| {
+        let id = id.expect("the snapshot overlay has an ID");
+        let selection = self.text.as_ref().and_then(|text| {
+            if !scale.is_finite() || scale <= 0. {
+                return None;
+            }
+            let layout = super::select::SnapshotLayout::new(text.clone(), bounds, scale, window);
+            let leaf = super::select::register_snapshot(id, layout.clone(), window)?;
+            let cursor_hitboxes = layout.cursor_hitboxes(window);
+            Some(SnapshotSelection {
+                leaf,
+                layout,
+                cursor_hitboxes,
+            })
+        });
+        let links = window.with_element_state(id, |state, window| {
             let mut states: Vec<Option<LinkState>> = state.unwrap_or_default();
             states.resize_with(self.links.len(), || None);
             let controls = self
@@ -489,7 +516,8 @@ impl gpui::Element for SnapshotLinks {
                 })
                 .collect();
             (controls, states)
-        })
+        });
+        SnapshotControls { links, selection }
     }
 
     fn paint(
@@ -498,11 +526,21 @@ impl gpui::Element for SnapshotLinks {
         _: Option<&gpui::InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        controls: &mut Vec<AnyElement>,
+        controls: &mut SnapshotControls,
         window: &mut Window,
         cx: &mut App,
     ) {
-        for control in controls {
+        if let Some(selection) = &controls.selection {
+            for hitbox in &selection.cursor_hitboxes {
+                window.set_cursor_style(CursorStyle::IBeam, hitbox);
+            }
+            if let Some(highlight) =
+                super::select::Highlight::for_leaf(Some(selection.leaf), px(0.))
+            {
+                selection.layout.paint(&highlight, self.accent, window);
+            }
+        }
+        for control in &mut controls.links {
             control.paint(window, cx);
         }
     }
@@ -657,6 +695,7 @@ pub(super) mod tests {
                     label: "Harbour office".into(),
                     rects: vec![[0., 0., 130., 22.]],
                 }]),
+                text: None,
                 fallback_links: Arc::new([]),
                 scroll_anchors: Arc::default(),
             }
@@ -677,7 +716,7 @@ pub(super) mod tests {
                         240.,
                         palette.surface,
                         palette.dimmed,
-                        Some(id),
+                        Some((id, 0x2244cc)),
                         None,
                         (0., None),
                     )
