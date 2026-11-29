@@ -894,6 +894,7 @@ struct Inbox {
     /// The open thread's subject when its messages arrived, for when its
     /// row has left the list (an archive) before the next thread's arrive.
     open_subject: String,
+    opening_reader: Option<OpeningReader>,
     /// A body fill in a short conversation can reveal the newest message
     /// once the new bodies are laid out.
     reveal: Reveal,
@@ -1172,6 +1173,7 @@ impl Inbox {
             dragging: false,
             open_thread: None,
             open_subject: String::new(),
+            opening_reader: None,
             reveal: Reveal::Waiting,
             body_refresh: BodyRefresh::default(),
             pending_bodies: PendingBodies::default(),
@@ -3035,6 +3037,9 @@ impl Inbox {
     /// A key goes straight to the destination while outgoing paint fades.
     fn settle_motion(&mut self) {
         self.web_mail.settle_pans();
+        if let Some(opening) = &mut self.opening_reader {
+            opening.title = None;
+        }
         self.reveal.cancel_pending();
         self.setup_exit = None;
         let now = self.motion.clock.now();
@@ -3276,6 +3281,19 @@ impl Inbox {
         {
             return;
         }
+        if self
+            .active_opening_reader()
+            .is_some_and(|open| open.first_frame)
+            && let Some(opening) = &mut self.opening_reader
+        {
+            opening.reply = Some(OpeningReaderReply {
+                generation,
+                opened_at,
+                result,
+            });
+            cx.notify();
+            return;
+        }
         let inbox = self;
         let log = inbox.frames.clone();
         FrameLog::event(log.as_ref(), "messages", || match result {
@@ -3307,6 +3325,7 @@ impl Inbox {
                 latest_note,
                 note_generation,
             })) => {
+                let empty_open = view.is_empty() && inbox.active_opening_reader().is_some();
                 inbox.waiting_all_reader = None;
                 if let Some(notes) = notes {
                     inbox.update_agent_notes(note_generation, &id, notes);
@@ -3422,6 +3441,12 @@ impl Inbox {
                     inbox.land_on_reader();
                 }
                 inbox.mark_open(id, latest_note);
+                if empty_open {
+                    // This read has finished. Keep its subject while the
+                    // folder confirms whether the row still belongs here.
+                    inbox.opening_reader = None;
+                    inbox.request_threads(ReadIntent::default(), cx);
+                }
                 if follow {
                     inbox.scroll_conversation();
                 }
@@ -5084,6 +5109,7 @@ impl Inbox {
             self.web_mail.close_thread();
         }
         self.open_subject.clear();
+        self.opening_reader = None;
         self.note_pin = agent_notes::NotePin::default();
     }
 
@@ -5183,16 +5209,119 @@ impl Inbox {
             .find(|row| row.id == id)
             .map(|row| row.subject.clone())
             .unwrap_or_default();
+        if self
+            .opening_reader
+            .as_ref()
+            .is_some_and(|opening| opening.id != id)
+        {
+            self.opening_reader = None;
+        }
         self.open_thread = Some(id);
     }
 
-    /// The subject over the conversation: the thread whose messages show.
-    /// The selection moves at once, but the messages follow when their
-    /// read lands; the subject goes with them, so it never names another
-    /// thread than the body under it.
+    fn start_opening_reader(&mut self, cx: &mut Context<Self>) {
+        if self.active_opening_reader().is_some()
+            && let Some(opening) = &mut self.opening_reader
+        {
+            // The reader may have closed before the original reply arrived.
+            opening.first_frame = true;
+            return;
+        }
+        if self.open_thread == self.session.cursor_id || !self.session.can_open_selection() {
+            return;
+        }
+        let Some(row) = self.session.cursor_thread() else {
+            return;
+        };
+        let id = row.id.clone();
+        let subject = row.subject.clone();
+        let query = self
+            .session
+            .search
+            .as_ref()
+            .map(|search| search.query.clone());
+        self.retain_picker_reader();
+        let previous = std::mem::take(&mut self.session.messages);
+        self.clear_open_message();
+        if !previous.is_empty() {
+            cx.background_executor()
+                .spawn(async move { drop(previous) })
+                .detach();
+        }
+        self.motion
+            .show_thread(&mut self.session, Vec::new(), motion::QUICK);
+        self.motion.conv_glide = None;
+        let notice_delay = Duration::from_millis(100);
+        let notice_after = Instant::now() + notice_delay;
+        self.opening_reader = Some(OpeningReader {
+            id,
+            subject,
+            query,
+            title: self
+                .motion
+                .motion
+                .start(motion::QUICK, self.motion.clock.now()),
+            first_frame: true,
+            notice_after,
+            notice: None,
+            reply: None,
+        });
+        let timer = cx.background_executor().timer(notice_delay);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |inbox, cx| {
+                if inbox.open_thread.is_none()
+                    && inbox
+                        .active_opening_reader()
+                        .is_some_and(|open| open.notice_after == notice_after)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn active_opening_reader(&self) -> Option<&OpeningReader> {
+        let opening = self.opening_reader.as_ref()?;
+        let query = self
+            .session
+            .search
+            .as_ref()
+            .map(|search| search.query.as_str());
+        // Marking a search hit read refreshes the same query. The title
+        // belongs to the selected hit even while that refresh is pending.
+        (self.session.cursor_id.as_deref() == Some(opening.id.as_str())
+            && opening.query.as_deref() == query
+            && !self.session.search_editing())
+        .then_some(opening)
+    }
+
+    /// Give the selected row a frame before any ready reply lays out its body.
+    fn release_opening_reader_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(opening) = &mut self.opening_reader else {
+            return;
+        };
+        opening.first_frame = false;
+        let Some(reply) = opening.reply.take() else {
+            return;
+        };
+        let this = cx.entity().downgrade();
+        let id = opening.id.clone();
+        window.on_next_frame(move |_, cx| {
+            let _ = this.update(cx, |inbox, cx| {
+                inbox.receive_conversation(id, reply.generation, reply.opened_at, reply.result, cx);
+            });
+        });
+        window.request_animation_frame();
+    }
+
+    /// The open thread's title, or the selected row's title while it loads.
     fn shown_subject(&self) -> String {
         let Some(open) = &self.open_thread else {
-            return String::new();
+            return self
+                .active_opening_reader()
+                .map_or_else(String::new, |opening| opening.subject.clone());
         };
         self.session
             .threads
@@ -5494,6 +5623,7 @@ impl Inbox {
         }
         if pane_before != Pane::Conversation && self.session.pane == Pane::Conversation {
             self.reader_entered_conversation();
+            self.start_opening_reader(cx);
         }
         if self.session.pane != Pane::Conversation {
             self.web_mail.pan_focus = None;
@@ -5762,6 +5892,7 @@ impl Inbox {
         } else if step.reveal_search_hit {
             self.scroll_conversation();
         } else if !step.reveal_attachment
+            && !self.session.messages.is_empty()
             && (step.jump_to_message || self.session.message_cursor != message_before)
         {
             if self.session.cursor_id == thread_before {
@@ -6352,6 +6483,9 @@ impl Render for Inbox {
         } else {
             self.picker_reader = None;
         }
+        if panes.1 && !picker_holds_reader && self.active_opening_reader().is_some() {
+            self.release_opening_reader_reply(window, cx);
+        }
         let scrolling_to_target = self.motion.conv_glide.is_some()
             || std::mem::take(&mut self.instant_conversation_scroll);
         self.advance_glides(now, window.scale_factor());
@@ -6721,8 +6855,49 @@ impl Render for Inbox {
                 let key = web_mail::reading_binding(&self.session.keymap, Action::ToggleWebView)?;
                 Some((id.to_owned(), key))
             });
+        let entrance = self.motion.arrival(now);
+        if self.open_thread.is_some() && entrance >= 1. {
+            self.opening_reader = None;
+        }
+        let opening_pending = self.open_thread.is_none() && self.active_opening_reader().is_some();
+        let animate = self.motion.motion.enabled();
+        if opening_pending
+            && let Some(opening) = &mut self.opening_reader
+            && real >= opening.notice_after
+        {
+            opening.notice.get_or_insert(now);
+        }
+        let opening_title = self.active_opening_reader();
+        // The pane transition already provides the narrow reader's title fade.
+        let animate_title = width >= present::NARROW_WIDTH && animate;
+        let opening_title_animating = animate_title
+            && opening_title
+                .is_some_and(|opening| opening.title.is_some_and(|title| title.running(now)));
+        let opening_notice = opening_title.and_then(|open| open.notice).map(|start| {
+            if animate {
+                Transition::new(start, motion::QUICK).progress(now)
+            } else {
+                1.
+            }
+        });
         let conv = ConvFrame {
             warm_card: None,
+            opening_card: opening_title.map(|_| OpeningCard {
+                pending: opening_pending,
+                notice: opening_notice.unwrap_or(0.),
+                entrance,
+            }),
+            title_opacity: opening_title.map(|opening| {
+                if animate_title {
+                    motion::lerp(
+                        motion::ARRIVE_FROM,
+                        1.,
+                        motion::progress(opening.title.as_ref(), now),
+                    )
+                } else {
+                    1.
+                }
+            }),
             account_opacity: self.account_reader_opacity(real, now),
             web,
             continuation_key,
@@ -6812,6 +6987,8 @@ impl Render for Inbox {
         let (merge_feedback, merge_animating) = self.merge_feedback(real);
         self.account_arrival = self.account_arrival.filter(|fade| fade.running(now));
         let animating = self.motion.tick(now)
+            | opening_title_animating
+            | (opening_pending && opening_notice.is_some_and(|progress| progress < 1.))
             | frame_readout.as_ref().is_some_and(|frame| frame.animating)
             | self.account_arrival.is_some_and(|fade| fade.running(now))
             | self
@@ -7032,7 +7209,7 @@ impl Render for Inbox {
                 },
             )
         });
-        let warm = self.warm_layer(width, panes, animating, window, cx);
+        let warm = self.warm_layer(width, panes, animating || opening_pending, window, cx);
         let subject = self.shown_subject();
         let cached_preview = self.search_preview_for(panes, animating || refreshing_body, &subject);
         let cached_search_rows = self.search_rows_for(animating);
@@ -7356,6 +7533,8 @@ struct ConvFrame {
     attachment_download: Option<(String, String, Download)>,
     attachment_metadata: HashMap<(String, String), attachment_chips::MetadataFrame>,
     reveal_attachment: bool,
+    opening_card: Option<OpeningCard>,
+    title_opacity: Option<f32>,
     preview_current: bool,
     quiet_preview: bool,
     match_line: search::MatchLineFrame,
@@ -10869,6 +11048,30 @@ struct ConversationRead {
     matches: Option<(u64, Vec<fell_core::SearchMatch>)>,
 }
 
+struct OpeningReader {
+    id: String,
+    subject: String,
+    query: Option<String>,
+    title: Option<Transition>,
+    first_frame: bool,
+    notice_after: Instant,
+    notice: Option<Instant>,
+    reply: Option<OpeningReaderReply>,
+}
+
+#[derive(Clone, Copy)]
+struct OpeningCard {
+    pending: bool,
+    notice: f32,
+    entrance: f32,
+}
+
+struct OpeningReaderReply {
+    generation: u64,
+    opened_at: Instant,
+    result: Result<Option<ConversationRead>, String>,
+}
+
 struct ReaderRequest {
     ids: Vec<MessageId>,
     generation: u64,
@@ -11508,7 +11711,23 @@ fn conversation(
         .filter(|_| leaving.is_none() && scroll.is_some() && chip_probe.is_none())
         .map(|anchor| MessageProbes::new(anchor, shown.len(), frame.return_glide));
     let collapsed_rows = OnceCell::new();
-    let retained = !frame.preview_current && session.search.is_some() && !subject.is_empty();
+    let opening = frame.opening_card.filter(|opening| {
+        opening.pending
+            || (opening.entrance < 1.
+                && matches!(shown, [message] if message.expanded)
+                && frame.agent_note.is_none())
+    });
+    let retained = !frame.preview_current
+        && !opening.is_some_and(|opening| opening.pending)
+        && session.search.is_some()
+        && !subject.is_empty();
+    let title_opacity = if leaving.is_some() {
+        arrival
+    } else {
+        frame.title_opacity.map_or(arrival, |title| {
+            title.min(frame.account_opacity.unwrap_or(1.))
+        })
+    };
     let render_title = |title: &str| {
         let title_width = columns.reflow.map_or(f32::INFINITY, |_| {
             let style = conversation_line_style(window, theme, px(theme.ui_px + 11.0));
@@ -11519,7 +11738,17 @@ fn conversation(
                 width: columns.header.width.min(title_width),
                 ..columns.header
             },
-            |_, _| div().child(title.to_owned()).into_any_element(),
+            |_, _active| {
+                let text = div().child(title.to_owned());
+                #[cfg(test)]
+                let text = text.when(_active, |text| {
+                    let title = title.to_owned();
+                    text.on_children_prepainted(move |_, _, _| {
+                        tests::READER_TITLES.with_borrow_mut(|drawn| drawn.push(title.clone()));
+                    })
+                });
+                text.into_any_element()
+            },
         )
     };
     let padding = frame.preview_padding.as_ref().filter(|_| scroll.is_some());
@@ -11715,7 +11944,7 @@ fn conversation(
                         div()
                             .relative()
                             .px(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
-                            .when(arrival < 1.0, |text| text.opacity(arrival))
+                            .when(title_opacity < 1.0, |text| text.opacity(title_opacity))
                             .map(|title| {
                                 let swap = regroup
                                     .and_then(|fade| fade.title.as_ref())
@@ -11794,7 +12023,7 @@ fn conversation(
                         )
                     })
                     .map(IntoElement::into_any_element);
-                conversation_body(
+                let body = conversation_body(
                     note.into_iter().chain(messages),
                     scroll,
                     hold,
@@ -11810,7 +12039,21 @@ fn conversation(
                     padding.map(|padding| padding.viewport),
                     arrival,
                     frame.frames.clone(),
-                )
+                );
+                if let Some(opening) = opening {
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(opening_reader_card(theme, columns, focus, opening))
+                        .child(body)
+                        .into_any_element()
+                } else {
+                    body
+                }
             }
         })
         .when(retained, |pane| {
@@ -11819,6 +12062,51 @@ fn conversation(
                 leaving.is_none() && session.search_results_current() && !frame.quiet_preview,
             ))
         })
+}
+
+/// Reserve the first card's space until we have its real headers and body.
+fn opening_reader_card(
+    theme: &Theme,
+    columns: ReaderColumns,
+    focus: f32,
+    opening: OpeningCard,
+) -> gpui::Div {
+    let fill = expanded_card_fill(theme, focus);
+    let alpha = if opening.pending {
+        1.
+    } else {
+        ((1. - opening.entrance) / (1. - motion::ARRIVE_FROM)).clamp(0., 1.)
+    };
+    let card = div()
+        .absolute()
+        .top(px(CONVERSATION_TOP_PX))
+        .left(px(CONVERSATION_PAD_PX + columns.card.inset))
+        .w(px(columns.card.width + 2. * MESSAGE_PAD_PX))
+        .h(px(20. + 3. * fell_render::reader_line_height(theme.ui_px)))
+        .rounded_md()
+        .bg(rgb(fill))
+        .opacity(alpha)
+        .when(focus > 0., |card| {
+            card.border_1()
+                .border_color(rgb(motion::mix(fill, theme.accent, focus)))
+        })
+        .when(opening.notice > 0., |card| {
+            card.child(
+                div()
+                    .absolute()
+                    .top(px(14. + fell_render::reader_line_height(theme.ui_px)))
+                    .right(px(MESSAGE_PAD_PX))
+                    .text_color(rgb(theme.dimmed))
+                    .text_size(px(theme.ui_px - 1.))
+                    .opacity(opening.notice)
+                    .child("Loading message…"),
+            )
+        });
+    #[cfg(test)]
+    let card = card.on_children_prepainted(|_, _, _| {
+        tests::READER_OPENING_CARDS.with(|count| count.set(count.get() + 1));
+    });
+    card
 }
 
 fn expanded_card_fill(theme: &Theme, focus: f32) -> u32 {
@@ -15940,6 +16228,12 @@ mod tests {
         pub(super) static STATUS_DETAILS_COUNT: std::cell::Cell<usize> = const {
             std::cell::Cell::new(0)
         };
+        pub(super) static READER_OPENING_CARDS: std::cell::Cell<usize> = const {
+            std::cell::Cell::new(0)
+        };
+        pub(super) static READER_TITLES: std::cell::RefCell<Vec<String>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
         pub(super) static STATUS_NOTICE_TEXT: std::cell::RefCell<Option<String>> = const {
             std::cell::RefCell::new(None)
         };
@@ -18326,6 +18620,551 @@ mod tests {
                     inbox.picker_reader_fade(&id, &incoming, motion::QUICK),
                     motion::QUICK
                 );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_cold_open_paints_the_selected_subject_before_laying_out_its_body() {
+        use std::sync::atomic::Ordering;
+
+        use crate::model::search::{Hit, SearchReply};
+
+        const TITLE: &str = "A different newsletter";
+        for (reply_is_ready, refreshing_search, reopen, ready_while_closed) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, true, true, false),
+            (true, true, true, true),
+        ] {
+            let (mut app, window) = pending_inbox();
+            if reopen {
+                app.simulate_window_resize(
+                    window.into(),
+                    gpui::size(gpui::px(490.), gpui::px(720.)),
+                );
+            }
+            window
+                .update(&mut app, |inbox, window, cx| {
+                    inbox.first_preview = FirstPreview::Off;
+                    inbox.session.loading = false;
+                    inbox.session.pane = Pane::List;
+                    let mut rows = inbox.session.threads.clone();
+                    let mut row = rows[0].clone();
+                    row.id = "cold-newsletter".into();
+                    row.subject = TITLE.into();
+                    row.snippet = "Stored newsletter preview".into();
+                    row.unread = refreshing_search;
+                    if refreshing_search {
+                        inbox.session.on_key(KeyId::Char('/'), 10);
+                        inbox.session.type_search("newsletter");
+                        let mut reply = SearchReply {
+                            rows: vec![row.clone()],
+                            hits: [(
+                                row.id.clone(),
+                                Hit {
+                                    message: fell_core::MessageId("cold-newsletter-body".into()),
+                                    related: false,
+                                    preview: None,
+                                    folder: Some("INBOX".into()),
+                                },
+                            )]
+                            .into(),
+                            correction: None,
+                            error: None,
+                        };
+                        assert!(
+                            inbox
+                                .session
+                                .apply_search_reply(inbox.session.search_generation, &mut reply)
+                        );
+                        inbox.session.search.as_mut().unwrap().editing = false;
+                    } else {
+                        rows.push(row.clone());
+                        inbox.session.set_threads(rows);
+                    }
+                    inbox.session.cursor_id = Some(row.id.clone());
+                    window.focus(&inbox.focus);
+                    cx.notify();
+                })
+                .unwrap();
+            let receive = |inbox: &mut super::Inbox,
+                           mut ready: Vec<super::ConvMessage>,
+                           generation: u64,
+                           cx: &mut gpui::Context<super::Inbox>| {
+                ready.retain(|message| message.expanded);
+                for message in &mut ready {
+                    message.id = "cold-newsletter-body".into();
+                }
+                inbox.receive_conversation(
+                    "cold-newsletter".into(),
+                    generation,
+                    std::time::Instant::now(),
+                    Ok(Some(super::ConversationRead {
+                        notes: None,
+                        latest_note: None,
+                        note_generation: inbox.note_generation,
+                        view: ready,
+                        reads: Default::default(),
+                        matches: None,
+                    })),
+                    cx,
+                );
+            };
+            let mut reopen_reply = None;
+            if reopen && refreshing_search {
+                reopen_reply = Some(
+                    window
+                        .update(&mut app, |inbox, _, cx| {
+                            let messages = inbox.session.messages.clone();
+                            let before = inbox.before_step();
+                            let step = inbox.session.on_key(KeyId::Enter, 10);
+                            inbox.apply_step(step, before, cx);
+                            assert!(!inbox.session.search_results_current());
+                            (messages, inbox.conv_gen.load(Ordering::SeqCst))
+                        })
+                        .unwrap(),
+                );
+                window
+                    .update(&mut app, |inbox, _, cx| {
+                        let opening = inbox.active_opening_reader().unwrap();
+                        assert!(
+                            !opening.first_frame,
+                            "the first reader frame already painted"
+                        );
+                        let before = inbox.before_step();
+                        let step = inbox.session.on_key(KeyId::Char('h'), 10);
+                        inbox.apply_step(step, before, cx);
+                        assert_eq!(inbox.session.pane, Pane::List);
+                        assert!(!inbox.session.search_results_current());
+                    })
+                    .unwrap();
+                if ready_while_closed {
+                    let (ready, generation) = reopen_reply.take().unwrap();
+                    window
+                        .update(&mut app, |inbox, _, cx| {
+                            receive(inbox, ready, generation, cx);
+                            assert_eq!(inbox.open_thread.as_deref(), Some("cold-newsletter"));
+                        })
+                        .unwrap();
+                }
+            } else if reopen {
+                window
+                    .update(&mut app, |inbox, _, cx| {
+                        let messages = inbox.session.messages.clone();
+                        for key in [KeyId::Enter, KeyId::Escape] {
+                            let before = inbox.before_step();
+                            let step = inbox.session.on_key(key, 10);
+                            inbox.apply_step(step, before, cx);
+                        }
+                        assert_eq!(inbox.session.pane, Pane::List);
+                        let generation = inbox.conv_gen.load(Ordering::SeqCst);
+                        receive(inbox, messages, generation, cx);
+                    })
+                    .unwrap();
+            }
+            READER_TITLES.with_borrow_mut(Vec::clear);
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    let before = inbox.before_step();
+                    let step = inbox.session.on_key(KeyId::Enter, 10);
+                    if reopen && !refreshing_search {
+                        assert!(inbox.active_opening_reader().unwrap().reply.is_some());
+                    }
+                    let ready = inbox.session.messages.clone();
+                    inbox.apply_step(step, before, cx);
+                    assert_eq!(inbox.session.pane, Pane::Conversation);
+                    if refreshing_search {
+                        assert!(!inbox.session.search_results_current());
+                    }
+                    if ready_while_closed {
+                        assert!(!inbox.session.messages.is_empty());
+                        return;
+                    }
+                    if reply_is_ready && (!reopen || refreshing_search) {
+                        let (ready, generation) = reopen_reply
+                            .unwrap_or_else(|| (ready, inbox.conv_gen.load(Ordering::SeqCst)));
+                        receive(inbox, ready, generation, cx);
+                        assert!(
+                            inbox.session.messages.is_empty(),
+                            "layout ran on the open frame"
+                        );
+                        assert!(inbox.active_opening_reader().unwrap().reply.is_some());
+                    }
+                    assert!(inbox.session.messages.is_empty());
+                })
+                .unwrap();
+            READER_TITLES.with_borrow(|drawn| {
+                assert_eq!(drawn.first().map(String::as_str), Some(TITLE));
+                assert!(drawn.iter().all(|title| title == TITLE));
+            });
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    if !ready_while_closed {
+                        let opening = inbox.active_opening_reader().expect("pending conversation");
+                        assert!(!opening.first_frame);
+                        assert!(
+                            opening.reply.is_none(),
+                            "the next frame owns the ready reply"
+                        );
+                    }
+                    if reopen && refreshing_search {
+                        let before = inbox.before_step();
+                        let step = inbox.session.on_key(KeyId::Escape, 10);
+                        inbox.apply_step(step, before, cx);
+                        assert!(inbox.session.search.is_none(), "Escape still ends search");
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cold_open_lands_the_selected_message_after_the_body_reply() {
+        use std::sync::atomic::Ordering;
+
+        use crate::model::search::{Hit, SearchReply};
+        use fell_core::{MessageId, SearchMatch};
+
+        const COUNT: usize = 60;
+        const SEARCH_HIT: usize = 32;
+        const THREAD: &str = "cold-long-thread";
+
+        for searching in [false, true] {
+            let (mut app, window) = pending_inbox();
+            let target = if searching { SEARCH_HIT } else { COUNT - 1 };
+            let (view, generation, search_generation) = window
+                .update(&mut app, |inbox, window, cx| {
+                    inbox.first_preview = FirstPreview::Off;
+                    inbox.session.loading = false;
+                    inbox.session.pane = Pane::List;
+                    inbox.session.read_dwell_ms = 800;
+                    let mut row = inbox.session.threads[0].clone();
+                    row.id = THREAD.into();
+                    row.subject = "Long cold conversation".into();
+                    row.message_count = COUNT;
+                    row.unread = !searching;
+
+                    let mut sample = inbox.session.messages[0].clone();
+                    sample.rich = super::Rich::Plain;
+                    sample.body_state = fell_core::BodyState::Stored;
+                    let view: Vec<_> = (0..COUNT)
+                        .map(|index| {
+                            let mut message = sample.clone();
+                            message.id = format!("message-{index}");
+                            message.expanded = index == COUNT - 1;
+                            message
+                        })
+                        .collect();
+                    let search_generation = if searching {
+                        inbox.session.on_key(KeyId::Char('/'), 10);
+                        inbox.session.type_search("cold conversation");
+                        let generation = inbox.session.search_generation;
+                        let mut results = SearchReply {
+                            rows: vec![row],
+                            hits: [(
+                                THREAD.into(),
+                                Hit {
+                                    message: MessageId(view[target].id.clone()),
+                                    related: false,
+                                    preview: None,
+                                    folder: Some("INBOX".into()),
+                                },
+                            )]
+                            .into(),
+                            correction: None,
+                            error: None,
+                        };
+                        assert!(inbox.session.apply_search_reply(generation, &mut results));
+                        inbox.session.on_key(KeyId::Enter, 10);
+                        Some(generation)
+                    } else {
+                        inbox.session.set_threads(vec![row]);
+                        None
+                    };
+                    inbox.session.cursor_id = Some(THREAD.into());
+                    window.focus(&inbox.focus);
+                    let before = inbox.before_step();
+                    let step = inbox.session.on_key(KeyId::Enter, 10);
+                    assert_eq!(step.read_after.is_some(), !searching);
+                    inbox.apply_step(step, before, cx);
+                    assert!(inbox.session.messages.is_empty());
+                    assert!(inbox.active_opening_reader().unwrap().first_frame);
+                    (
+                        view,
+                        inbox.conv_gen.load(Ordering::SeqCst),
+                        search_generation,
+                    )
+                })
+                .unwrap();
+
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    assert!(!inbox.active_opening_reader().unwrap().first_frame);
+                    let matches = search_generation.map(|generation| {
+                        (
+                            generation,
+                            vec![SearchMatch {
+                                message: MessageId(view[target].id.clone()),
+                                preview: None,
+                            }],
+                        )
+                    });
+                    inbox.receive_conversation(
+                        THREAD.into(),
+                        generation,
+                        Instant::now(),
+                        Ok(Some(super::ConversationRead {
+                            notes: None,
+                            latest_note: None,
+                            note_generation: inbox.note_generation,
+                            view,
+                            reads: Default::default(),
+                            matches,
+                        })),
+                        cx,
+                    );
+                    assert_eq!(inbox.session.message_cursor, target);
+                })
+                .unwrap();
+            window
+                .update(&mut app, |inbox, _, _| {
+                    let scroll = &inbox.conv_scroll;
+                    let viewport = scroll.bounds();
+                    let card = scroll
+                        .bounds_for_item(target + usize::from(inbox.conv_note_slot))
+                        .expect("the target message was laid out");
+                    let offset = scroll.offset().y;
+                    assert!(
+                        offset < gpui::px(0.),
+                        "searching={searching} stayed at the top"
+                    );
+                    let heading = card.top() + offset;
+                    assert!(
+                        heading >= viewport.top() && heading < viewport.bottom(),
+                        "searching={searching} heading={heading:?} viewport={viewport:?}",
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cold_reader_reply_stays_parked_while_the_picker_holds_the_old_thread() {
+        use std::sync::atomic::Ordering;
+
+        let (mut app, window) = pending_inbox();
+        window
+            .update(&mut app, |inbox, _, cx| {
+                inbox.first_preview = FirstPreview::Off;
+                inbox.session.loading = false;
+                inbox.session.pane = Pane::Conversation;
+                inbox.conv_layout_current = true;
+                inbox.painted_reader = Some(super::ReaderLayout {
+                    columns: ReaderColumns::split(590., inbox.theme.ui_px),
+                    left: 410.,
+                    focus: 0.,
+                    message_cursor: inbox.session.messages.len() - 1,
+                });
+                inbox.session.overlay = Overlay::Folders;
+                inbox.session.folder_intent = super::FolderIntent::Move;
+                let now = inbox.motion.clock.now();
+                inbox.motion.observe(&inbox.session, (true, true), now);
+                inbox.session.overlay = Overlay::None;
+                inbox.motion.accept_move_picker(now);
+
+                let mut row = inbox.session.threads[0].clone();
+                row.id = "cold-after-picker".into();
+                row.subject = "Another message after the picker".into();
+                inbox.session.set_threads(vec![row.clone()]);
+                inbox.session.cursor_id = Some(row.id.clone());
+                inbox.start_opening_reader(cx);
+                assert!(inbox.picker_reader.is_some());
+                inbox.receive_conversation(
+                    row.id,
+                    inbox.conv_gen.load(Ordering::SeqCst),
+                    Instant::now(),
+                    Ok(Some(super::ConversationRead {
+                        notes: None,
+                        latest_note: None,
+                        note_generation: inbox.note_generation,
+                        view: Vec::new(),
+                        reads: Default::default(),
+                        matches: None,
+                    })),
+                    cx,
+                );
+            })
+            .unwrap();
+
+        READER_TITLES.with_borrow_mut(Vec::clear);
+        window
+            .update(&mut app, |inbox, _, cx| {
+                let opening = inbox
+                    .active_opening_reader()
+                    .expect("cold reader still pending");
+                assert!(opening.first_frame);
+                assert!(opening.reply.is_some());
+                inbox.motion.finish_move_picker_hold();
+                cx.notify();
+            })
+            .unwrap();
+        READER_TITLES.with_borrow(|titles| {
+            assert_eq!(
+                titles.first().map(String::as_str),
+                Some("Another message after the picker")
+            );
+        });
+        window
+            .update(&mut app, |inbox, _, _| {
+                let opening = inbox.active_opening_reader().expect("reply is deferred");
+                assert!(!opening.first_frame);
+                assert!(opening.reply.is_none());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn an_empty_reply_finishes_a_cold_open_and_refreshes_the_folder() {
+        use std::sync::atomic::Ordering;
+
+        for folder_read_in_flight in [false, true] {
+            let (mut app, window) = pending_inbox();
+            let (id, subject, generation) = window
+                .update(&mut app, |inbox, window, cx| {
+                    inbox.first_preview = FirstPreview::Off;
+                    inbox.session.loading = false;
+                    inbox.session.pane = Pane::List;
+                    let mut row = inbox.session.threads[0].clone();
+                    row.id = "vanished-thread".into();
+                    row.unread = false;
+                    inbox.session.set_threads(vec![row.clone()]);
+                    inbox.session.cursor_id = Some(row.id.clone());
+
+                    window.focus(&inbox.focus);
+                    let before = inbox.before_step();
+                    let step = inbox.session.on_key(KeyId::Enter, 10);
+                    inbox.apply_step(step, before, cx);
+                    assert_eq!(inbox.session.pane, Pane::Conversation);
+                    assert!(inbox.active_opening_reader().is_some());
+                    READER_OPENING_CARDS.with(|count| count.set(0));
+                    (row.id, row.subject, inbox.conv_gen.load(Ordering::SeqCst))
+                })
+                .unwrap();
+            READER_OPENING_CARDS.with(|count| assert!(count.get() > 0));
+
+            READER_OPENING_CARDS.with(|count| count.set(0));
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    inbox.read_in_flight = folder_read_in_flight;
+                    inbox.refresh_in_flight = false;
+                    inbox.read_wanted = None;
+                    let read_gen = inbox.read_gen;
+                    inbox.receive_conversation(
+                        id.clone(),
+                        generation,
+                        Instant::now(),
+                        Ok(Some(super::ConversationRead {
+                            notes: None,
+                            latest_note: None,
+                            note_generation: inbox.note_generation,
+                            view: Vec::new(),
+                            reads: Default::default(),
+                            matches: None,
+                        })),
+                        cx,
+                    );
+                    assert!(inbox.opening_reader.is_none(), "loading never finished");
+                    assert_eq!(inbox.shown_subject(), subject);
+                    assert!(inbox.session.messages.is_empty());
+                    if folder_read_in_flight {
+                        assert!(inbox.read_wanted.is_some());
+                    } else {
+                        assert!(inbox.read_in_flight);
+                        assert!(inbox.read_gen > read_gen);
+                    }
+                })
+                .unwrap();
+            READER_OPENING_CARDS.with(|count| assert_eq!(count.get(), 0));
+        }
+    }
+
+    #[test]
+    fn an_account_fade_does_not_restore_the_cold_reader_card() {
+        use std::sync::atomic::Ordering;
+
+        let (mut app, window) = pending_inbox();
+        let message = window
+            .update(&mut app, |inbox, window, cx| {
+                inbox.first_preview = FirstPreview::Off;
+                inbox.session.loading = false;
+                inbox.session.pane = Pane::List;
+                let mut row = inbox.session.threads[0].clone();
+                row.id = "cold-thread".into();
+                row.unread = false;
+                inbox.session.set_threads(vec![row.clone()]);
+                inbox.session.cursor_id = Some(row.id);
+
+                let mut message = inbox.session.messages[0].clone();
+                message.id = "cold-message".into();
+                message.rich = super::Rich::Plain;
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                window.focus(&inbox.focus);
+                let before = inbox.before_step();
+                let step = inbox.session.on_key(KeyId::Enter, 10);
+                inbox.apply_step(step, before, cx);
+
+                let now = inbox.motion.clock.now();
+                inbox.opening_reader.as_mut().unwrap().notice = Some(now - motion::FADE);
+                READER_OPENING_CARDS.with(|count| count.set(0));
+                message
+            })
+            .unwrap();
+        READER_OPENING_CARDS.with(|count| assert!(count.get() > 0));
+
+        window
+            .update(&mut app, |inbox, _, cx| {
+                inbox.receive_conversation(
+                    "cold-thread".into(),
+                    inbox.conv_gen.load(Ordering::SeqCst),
+                    std::time::Instant::now(),
+                    Ok(Some(super::ConversationRead {
+                        notes: None,
+                        latest_note: None,
+                        note_generation: inbox.note_generation,
+                        view: vec![message],
+                        reads: Default::default(),
+                        matches: None,
+                    })),
+                    cx,
+                );
+                assert_eq!(inbox.open_thread.as_deref(), Some("cold-thread"));
+                inbox.settle_motion();
+                cx.notify();
+            })
+            .unwrap();
+
+        READER_OPENING_CARDS.with(|count| count.set(0));
+        READER_TITLES.with(|titles| titles.borrow_mut().clear());
+        window
+            .update(&mut app, |inbox, _, cx| {
+                let now = inbox.motion.clock.now();
+                assert_eq!(inbox.motion.arrival(now), 1.);
+                inbox.account_reader_arrival = Some(super::AccountReaderArrival::Fading(
+                    motion::Transition::new(now, motion::FADE),
+                ));
+                cx.notify();
+            })
+            .unwrap();
+        READER_TITLES.with(|titles| assert!(!titles.borrow().is_empty()));
+        READER_OPENING_CARDS.with(|count| assert_eq!(count.get(), 0));
+        window
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.account_reader_arrival.is_some());
+                assert!(inbox.opening_reader.is_none());
             })
             .unwrap();
     }
