@@ -303,6 +303,39 @@ pub(super) struct FetchedMessage {
     pub structure: Option<super::BodyStructure>,
 }
 
+/// Parse an exact copy fetched for a historical alias. The explicit header
+/// must name the original because a merged cache row is not source evidence.
+pub(crate) fn verified_echo_copy(
+    account: &AccountId,
+    remote: &RemoteId,
+    original: &str,
+    raw: &[u8],
+    bridge: bool,
+    trusted: bool,
+) -> Option<Message> {
+    let copy = super::parse_remote_id(&remote.0)?;
+    if draft_message_id(raw).as_deref() != Some(original) {
+        return None;
+    }
+    let mailbox = super::unescape_mailbox(&copy.mailbox)?;
+    let mut message = parse_message(
+        account,
+        (&mailbox, &copy.folder),
+        (copy.uidvalidity, copy.uid),
+        &[],
+        raw,
+        bridge,
+    );
+    if trusted
+        && let Some(parts) = &mut message.parts
+        && let Some(parsed) = MessageParser::new().parse(raw)
+    {
+        keep_sender_attestation(&parsed, parts);
+    }
+    (message.headers.message_id.as_str() == original && &message.remote_id == remote)
+        .then_some(message)
+}
+
 pub(super) fn fetched_message(
     account_id: &AccountId,
     mailbox: &session::Listed,
