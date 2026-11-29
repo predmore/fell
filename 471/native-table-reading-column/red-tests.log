@@ -1,0 +1,32 @@
+   Compiling xattr v0.2.3 (/Volumes/Builds/worktrees/fell/native-table-column-471/vendor/xattr)
+   Compiling fell-version v0.1.0 (/Volumes/Builds/worktrees/fell/native-table-column-471/crates/fell-version)
+   Compiling zed-async-tar v0.5.0-zed
+   Compiling gpui v0.2.2 (/Volumes/Builds/worktrees/fell/native-table-column-471/vendor/gpui)
+   Compiling gpui_http_client v0.2.2
+   Compiling fell-render v0.1.0 (/Volumes/Builds/worktrees/fell/native-table-column-471/crates/fell-render)
+   Compiling fell-confirm v0.1.0 (/Volumes/Builds/worktrees/fell/native-table-column-471/crates/fell-confirm)
+   Compiling fell-core v0.1.0 (/Volumes/Builds/worktrees/fell/native-table-column-471/crates/fell-core)
+   Compiling fell v0.1.0 (/Volumes/Builds/worktrees/fell/native-table-column-471/crates/fell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 09s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (/home/caleb/.cache/fell-target/native-table-column-471-b371eb7f/debug/build/fell/10f80c29e18879b0/out/fell-10f80c29e18879b0)
+
+running 1 test
+test view::native_growth_tests::holds_the_right_column_when_scrolling_into_a_table_cell_gap ... FAILED
+
+failures:
+
+---- view::native_growth_tests::holds_the_right_column_when_scrolling_into_a_table_cell_gap stdout ----
+
+thread 'view::native_growth_tests::holds_the_right_column_when_scrolling_into_a_table_cell_gap' (169925) panicked at crates/fell/src/view/native_growth_tests.rs:168:9:
+visible text moved by -22px at 0.25
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    view::native_growth_tests::holds_the_right_column_when_scrolling_into_a_table_cell_gap
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 998 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p fell --lib`

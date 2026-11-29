@@ -1,0 +1,4 @@
+baseline2 dy counts [(-167, 56), (-166, 2), (-165, 1), (-163, 1), (-161, 1), (-158, 1), (-153, 1), (-145, 1), (-135, 1), (-124, 2), (-112, 1), (-98, 1), (-78, 1), (-53, 1), (0, 67)] last (138, -167, 0.83) max error 0.88
+verified-dark dy counts [(0, 130)] last (130, 0, 0.71) max error 0.71
+verified-light dy counts [(0, 136)] last (136, 0, 0.72) max error 0.72
+verified-narrow dy counts [(0, 138)] last (138, 0, 0.83) max error 0.84
