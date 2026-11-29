@@ -19470,6 +19470,12 @@ mod tests {
     }
 
     pub(super) fn pending_inbox() -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
+        pending_inbox_with_store(None)
+    }
+
+    fn pending_inbox_with_store(
+        shared_store: Option<super::StoreClient>,
+    ) -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
         use gpui::TestAppContext;
 
         let store = fell_core::Store::open_in_memory().unwrap();
@@ -19501,7 +19507,7 @@ mod tests {
 
         let mut app = TestAppContext::single();
         let inbox = app.add_window(|window, cx| {
-            super::Inbox::with_startup(
+            super::Inbox::with_store(
                 crate::mailbox::Startup {
                     keymap: Default::default(),
                     split: 0.4,
@@ -19513,6 +19519,7 @@ mod tests {
                 },
                 false,
                 Some(window),
+                shared_store,
                 cx,
             )
         });
@@ -19589,9 +19596,18 @@ mod tests {
     fn reader_offsets_restart_column_settle(
         move_scroll: impl Fn(&mut gpui::TestAppContext, gpui::WindowHandle<super::Inbox>),
     ) {
-        let (mut app, reader) = pending_inbox();
+        // The conversation below is the fixture. An async mailbox-open
+        // reply would replace it while the test advances the executor clock.
+        let (store, _) = super::StoreClient::spawn(
+            || (fell_core::Store::open_in_memory().unwrap(), ()),
+            futures::channel::mpsc::unbounded().0,
+        );
+        store.stop().unwrap().join().unwrap();
+        let (mut app, reader) = pending_inbox_with_store(Some(store));
+        app.run_until_parked();
         reader
             .update(&mut app, |inbox, window, cx| {
+                inbox.motion = super::InboxMotion::new(motion::Motion::new(false));
                 inbox.session.loading = false;
                 inbox.session.pane = super::Pane::Conversation;
                 inbox.reveal = super::Reveal::Reading { selected: false };
@@ -19626,9 +19642,10 @@ mod tests {
         };
         let state = |app: &mut gpui::TestAppContext| {
             reader
-                .update(app, |inbox, _, _| {
+                .update(app, |inbox, _, cx| {
                     let offset = inbox.conv_scroll.offset().y;
-                    (offset, inbox.reader_column_settle.settled_at(offset))
+                    let now = cx.background_executor().now();
+                    (offset, inbox.reader_column_settle.settled_at(offset, now))
                 })
                 .unwrap()
         };
@@ -19639,13 +19656,13 @@ mod tests {
         move_scroll(&mut app, reader);
         draw(&mut app);
         let (first, settled) = state(&mut app);
-        assert!(first < initial && !settled);
+        assert_eq!((first, settled), (initial - gpui::px(24.), false));
         advance(&mut app, motion::QUICK / 2);
         move_scroll(&mut app, reader);
         draw(&mut app);
         advance(&mut app, motion::QUICK / 2);
         let (second, settled) = state(&mut app);
-        assert!(second < first && !settled);
+        assert_eq!((second, settled), (first - gpui::px(24.), false));
         advance(&mut app, motion::QUICK / 2);
         assert_eq!(state(&mut app), (second, true));
     }
