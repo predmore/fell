@@ -3042,7 +3042,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_label_leaves_before_the_failure_arrives() {
+    fn a_retry_label_hands_off_to_the_failure_without_a_blank_frame() {
         let now = Instant::now();
         let motion = Motion::new(true);
         let mut shown = Shown::new(Weak::new(), None, false, false, Some(Prompt::Retrying));
@@ -3060,9 +3060,9 @@ mod tests {
         );
         let halfway_out = shown.frame(now + RENDERER_EXIT / 2).prompt.unwrap();
         assert_eq!(halfway_out.incoming_alpha, 0.);
-        assert!(halfway_out.outgoing[0].1 > 0.);
+        assert!(halfway_out.outgoing[0].1 >= motion::ARRIVE_FROM);
         let seam = shown.frame(now + RENDERER_EXIT).prompt.unwrap();
-        assert_eq!(seam.incoming_alpha, 0.);
+        assert_eq!(seam.incoming_alpha, motion::ARRIVE_FROM);
         assert_eq!(seam.outgoing[0].1, 0.);
         assert_eq!(seam.height, 1.);
         let arriving = shown
