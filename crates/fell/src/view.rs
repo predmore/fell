@@ -19218,6 +19218,7 @@ mod tests {
     #[test]
     fn expanded_header_fields_fit_the_moving_card_during_reading_reflow() {
         let long = [900.0, 450.0, 250.0, 55.0];
+        let long_address = [470.0, 450.0, 0.0, 55.0];
         let short = [80.0, 120.0, 60.0, 55.0];
         for (width, split) in [(760.0, 0.0), (1000.0, 387.0), (1920.0, 724.0)] {
             let columns_at = |reading, progress| {
@@ -19253,12 +19254,18 @@ mod tests {
                             card: progress,
                         }),
                     );
-                    for widths in measure(columns, long) {
-                        assert_eq!(widths[3], long[3]);
-                        assert!(
-                            widths.iter().sum::<f32>() + super::expanded_header_gaps(long)
-                                <= columns.card.width + 0.001
-                        );
+                    for fields in [long, long_address] {
+                        for widths in measure(columns, fields) {
+                            assert_eq!(widths[3], fields[3]);
+                            // A dropped address has no gap in the painted row.
+                            let used =
+                                widths.iter().sum::<f32>() + super::expanded_header_gaps(widths);
+                            assert!(
+                                used <= columns.card.width + 0.001,
+                                "{widths:?} use {used} px in a {} px card (progress {progress})",
+                                columns.card.width
+                            );
+                        }
                     }
                     assert_eq!(measure(columns, short), [short]);
                     let card_right = columns.card.inset + columns.card.width + 2.0 * MESSAGE_PAD_PX;
