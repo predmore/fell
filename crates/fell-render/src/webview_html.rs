@@ -78,6 +78,24 @@ fn web_page(content: &str, scheme: &str, body_css: &str, link_css: &str) -> Stri
     padding: 4px 6px;
     content: attr(aria-label);
   }}
+  span[data-fell-image-alt]::before,
+  span[data-fell-image-alt]:not([data-fell-image-alt=""])::after {{
+    position: absolute;
+    inset: 2px 6px auto;
+    padding: 0;
+    height: 1.1em;
+    line-height: 1.1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }}
+  span[data-fell-image-alt]::before {{ content: "Image blocked"; }}
+  span[data-fell-image-alt]:not([data-fell-image-alt=""])::after {{
+    top: calc(2px + 1.1em);
+    content: attr(data-fell-image-alt);
+  }}
+  span[data-fell-tiny-image]::before,
+  span[data-fell-tiny-image]::after {{ content: none !important; }}
   img[src=""] {{ padding: 4px; }}
   img[src=""]:not([width][height]) {{ aspect-ratio: 3 / 2; }}
   img[src=""]:not([width], [height]) {{ width: 120px; }}
@@ -368,9 +386,8 @@ impl WebMail {
         if self.body_inset(text) {
             write!(
                 body_css,
-                " padding: {}px {}px; --fell-paper-inset: {};",
+                " padding: {}px {}px;",
                 layout::BODY_PAD_Y,
-                layout::BODY_PAD_X,
                 layout::BODY_PAD_X,
             )
             .unwrap();
@@ -546,6 +563,7 @@ fn history_nodes(
     measure(body, &mut source, &mut spans, 0);
     let mut at = 0;
     let mut hidden: Vec<Range<usize>> = Vec::new();
+    let mut folded_rules = HashMap::new();
     for section in &folded.sections {
         let text = crate::StyledDocument::blocks_text(folded.blocks(section));
         let text: String = normalized(&text).collect();
@@ -561,6 +579,23 @@ fn history_nodes(
         if !source[at..].starts_with(&text) {
             return None;
         }
+        let blocks = folded.blocks(section);
+        if section
+            .fold
+            .is_some_and(|fold| fold != crate::Fold::Signature)
+            && blocks
+                .iter()
+                .any(|block| matches!(block, crate::Block::ThematicBreak))
+        {
+            let mut offset = at;
+            for block in blocks {
+                if matches!(block, crate::Block::ThematicBreak) {
+                    *folded_rules.entry(offset).or_insert(0) += 1;
+                }
+                let text = crate::StyledDocument::blocks_text(std::slice::from_ref(block));
+                offset += normalized(&text).map(char::len_utf8).sum::<usize>();
+            }
+        }
         at += text.len();
         if section.fold.is_some() && start < at {
             hidden.push(start..at);
@@ -572,6 +607,7 @@ fn history_nodes(
 
     let mut nodes = HashSet::new();
     let mut boundary_spacing = Vec::new();
+    let mut source_rules: HashMap<_, Vec<_>> = HashMap::new();
     for node in body.descendants().skip(1) {
         let Some(Span {
             text: span,
@@ -588,6 +624,16 @@ fn history_nodes(
             continue;
         };
         if span.is_empty() {
+            if node
+                .value()
+                .as_element()
+                .is_some_and(|element| element.name() == "hr")
+                && folded_rules.contains_key(&span.start)
+            {
+                source_rules.entry(span.start).or_default().push(node.id());
+                boundary_spacing.clear();
+                continue;
+            }
             if span.start == range.start {
                 if *spacing {
                     boundary_spacing.push(node.id());
@@ -605,6 +651,13 @@ fn history_nodes(
         } else if span.start < range.end && span.end > range.start && node.value().is_text() {
             // A source text node can straddle a native history boundary.
             return None;
+        }
+    }
+    for (offset, count) in folded_rules {
+        if let Some(rules) = source_rules.remove(&offset) {
+            // An Outlook header owns its immediately preceding rule. An
+            // authored rule next to it can have the same text offset.
+            nodes.extend(rules.into_iter().rev().take(count));
         }
     }
     Some(nodes)
@@ -862,6 +915,7 @@ fn serialize_node(
                     "data-fell-folded"
                         | "data-fell-collapsed"
                         | "data-fell-image-tile"
+                        | "data-fell-tiny-image"
                         | "data-fell-image-alt"
                         | "data-fell-reader-spacer"
                         | "data-fell-reader-extra-break"
@@ -1980,6 +2034,30 @@ mod tests {
     }
 
     #[test]
+    fn the_rule_above_the_outlook_header_folds_with_its_quote() {
+        let source = concat!(
+            "<p>Thursday works.</p><hr id='authored'><hr id='outlook' style='display:inline-block;width:98%'>",
+            "<div id='divRplyFwdMsg'><b>From:</b> Jo &lt;jo@example.test&gt;<br>",
+            "<b>Sent:</b> Tuesday, November 17, 2026 14:31<br>",
+            "<b>To:</b> Tessa &lt;tessa@example.test&gt;<br><b>Subject:</b> Pier map</div>",
+            "<p>Could you share the pier map?</p>",
+        );
+        let folded = crate::fold_history(crate::html_to_document(source), "Re: Pier map");
+        let mail = WebMail::prepare_with_history(source, &folded);
+        assert!(mail.mapped_history());
+        let page = html::parse_html(&mail.page("light", |_| None));
+        let style = |id: &str| {
+            page.select(&scraper::Selector::parse(id).unwrap())
+                .next()
+                .unwrap()
+                .attr("data-fell-folded")
+                .is_some()
+        };
+        assert!(style("#outlook"));
+        assert!(!style("#authored"));
+    }
+
+    #[test]
     fn author_colors_use_light_paper_in_dark_mode() {
         for html in [
             "<body bgcolor='#fff'>Story</body>",
@@ -2071,7 +2149,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_overflow_uses_its_full_width() {
+    fn flush_overflow_reserves_a_paper_gutter_on_each_edge() {
         let mail = WebMail::prepare("<div style='width:600px;height:1800px'>Letter</div>");
         let style = WebTextStyle {
             family: None,
@@ -2083,7 +2161,7 @@ mod tests {
         };
         assert_eq!(
             mail.estimated_height_with_style(400., Some(&style)),
-            Some(1212. + 8. * 400. / 600.)
+            Some((1800. + 8.) * 400. / 628. + 13.)
         );
     }
 

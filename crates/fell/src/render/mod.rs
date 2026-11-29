@@ -432,6 +432,7 @@ fn message_body(
                 palette.background,
                 palette.foreground,
                 Some(("fixture", palette.accent)),
+                None,
             ))
         } else if reader.web_failed {
             body.child(
@@ -485,6 +486,7 @@ pub(crate) fn web_snapshot(
     fill: u32,
     text: u32,
     links: Option<(&str, u32)>,
+    continuation: Option<gpui::AnyElement>,
 ) -> gpui::Div {
     let height = snapshot.height * width / snapshot.width;
     let image = div()
@@ -525,23 +527,65 @@ pub(crate) fn web_snapshot(
         image
     };
     div().child(image).when(snapshot.clipped, |body| {
-        body.child(
-            div()
-                .h(px(CLIP_NOTICE_HEIGHT))
-                .flex()
-                .items_center()
-                .px_2()
-                .bg(paint(fill))
-                .text_sm()
-                .text_color(paint(crate::theme::note_text(text, fill)))
-                .child("Message continues in simple view · w"),
-        )
+        body.child(continuation.unwrap_or_else(|| {
+            web_continuation_row(fill, text, "Continue in simple view", false).into_any_element()
+        }))
     })
+}
+
+pub(crate) fn web_continuation_row(fill: u32, text: u32, label: &str, live: bool) -> gpui::Div {
+    div()
+        .h(px(CLIP_NOTICE_HEIGHT))
+        .flex()
+        .items_center()
+        .px_2()
+        .bg(paint(fill))
+        .text_sm()
+        .text_color(paint(crate::theme::note_text(text, fill)))
+        .child(label.to_owned())
+        // A repeat click on the loading row must not refocus the card and
+        // cancel continuation while the native body is still being prepared.
+        .when(live, |row| {
+            row.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Theme, banner_edge};
+
+    #[test]
+    fn a_click_on_the_loading_continuation_row_does_not_reach_the_card() {
+        use gpui::{Context, Modifiers, MouseButton, Render, TestAppContext, Window, point};
+        use gpui::{div, prelude::*, px};
+        use std::{cell::Cell, rc::Rc};
+
+        struct Card(Rc<Cell<bool>>);
+
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicked = self.0.clone();
+                div()
+                    .w(px(300.))
+                    .h(px(60.))
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| clicked.set(true))
+                    .child(super::web_continuation_row(
+                        0,
+                        0xffffff,
+                        "Opening simple view…",
+                        true,
+                    ))
+            }
+        }
+
+        let clicked = Rc::new(Cell::new(false));
+        let mut app = TestAppContext::single();
+        let (_, cx) = app.add_window_view(|_, _| Card(clicked.clone()));
+        cx.simulate_click(point(px(20.), px(15.)), Modifiers::default());
+        assert!(!clicked.get());
+        cx.simulate_click(point(px(20.), px(45.)), Modifiers::default());
+        assert!(clicked.get());
+    }
 
     #[test]
     fn dark_newsletter_edge_is_darker_than_the_banner() {

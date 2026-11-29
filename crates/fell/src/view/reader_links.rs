@@ -260,6 +260,7 @@ impl Inbox {
 
     fn link_bodies_settled(&self) -> bool {
         self.body_refresh.is_empty()
+            && !self.web_mail.awaiting_snapshot_links()
             && self
                 .session
                 .messages

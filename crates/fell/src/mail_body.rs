@@ -27,7 +27,7 @@ use fell_render::{FoldedDocument, MailHeaders, fold_history, prepare};
 use gpui::RenderImage;
 
 use crate::present::{ConvMessage, Rich};
-use crate::render::{ImageGallery, Palette, webview::MAX_FALLBACK_LINKS};
+use crate::render::{ImageGallery, Palette};
 use crate::text_render::{RenderedBody, render_stored_body};
 use crate::theme::Theme;
 
@@ -36,7 +36,6 @@ pub struct HtmlBody {
     pub folded: FoldedDocument,
     pub suggested: fell_render::RenderMode,
     pub web: Arc<fell_render::WebMail>,
-    pub web_links: Vec<fell_render::Block>,
     pub sender_attestation: Option<String>,
     /// Lines of text in each section, for a folded section's label.
     pub fold_lines: Vec<usize>,
@@ -171,144 +170,14 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
         .iter()
         .map(|text| crate::render::is_right_to_left(text))
         .collect();
-    let web_links = if web.has_author_colors() {
-        web_link_blocks(&folded.document.blocks)
-    } else {
-        Vec::new()
-    };
     HtmlBody {
         folded,
         suggested,
         web,
-        web_links,
         sender_attestation,
         fold_lines,
         rtl,
         gallery,
-    }
-}
-
-// Snapshots with author colors keep a native link list.
-fn web_link_blocks(blocks: &[fell_render::Block]) -> Vec<fell_render::Block> {
-    use fell_render::{Block, Inline};
-
-    let mut links = Vec::new();
-    collect_web_links(blocks, &mut links, &mut HashMap::new());
-    let single = links.len() == 1;
-    links
-        .into_iter()
-        .map(|link| {
-            let label = if let Some(text) = link.text {
-                if single { "Open link".into() } else { text }
-            } else {
-                link.alt.unwrap_or_else(|| "Open link".into())
-            };
-            Block::Paragraph {
-                inlines: vec![Inline::Link {
-                    href: link.href,
-                    children: vec![Inline::Text(label)],
-                }],
-            }
-        })
-        .collect()
-}
-
-struct WebLink {
-    href: String,
-    text: Option<String>,
-    alt: Option<String>,
-}
-
-fn collect_web_links(
-    blocks: &[fell_render::Block],
-    links: &mut Vec<WebLink>,
-    seen: &mut HashMap<String, usize>,
-) {
-    use fell_render::{Block, Inline};
-
-    fn label(inlines: &[Inline], text: &mut String, alt: &mut Option<String>) {
-        for inline in inlines {
-            match inline {
-                Inline::Text(part) | Inline::Code(part) => text.push_str(part),
-                Inline::Emphasis(children)
-                | Inline::Strong(children)
-                | Inline::Strike(children) => label(children, text, alt),
-                Inline::LineBreak => text.push(' '),
-                Inline::Image { alt: part, .. } if alt.as_ref().is_none_or(String::is_empty) => {
-                    *alt = Some(part.trim().into());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn visit(inlines: &[Inline], links: &mut Vec<WebLink>, seen: &mut HashMap<String, usize>) {
-        for inline in inlines {
-            if links.len() == MAX_FALLBACK_LINKS {
-                break;
-            }
-            match inline {
-                Inline::Link { href, children } => {
-                    let Some(target) = fell_render::reader_link_target(href) else {
-                        continue;
-                    };
-                    let (scheme, rest) = target.split_once(':').expect("validated link");
-                    let key = format!("{}:{rest}", scheme.to_ascii_lowercase());
-                    let mut text = String::new();
-                    let mut alt = None;
-                    label(children, &mut text, &mut alt);
-                    if text.trim().is_empty() && alt.is_none() {
-                        continue;
-                    }
-                    let index = *seen.entry(key).or_insert(links.len());
-                    if index == links.len() {
-                        links.push(WebLink {
-                            href: target,
-                            text: None,
-                            alt: None,
-                        });
-                    }
-                    let link = &mut links[index];
-                    if link.text.is_none() && !text.trim().is_empty() {
-                        link.text = Some(text.trim().into());
-                    }
-                    if link.alt.is_none() {
-                        link.alt = alt.filter(|alt| !alt.is_empty());
-                    }
-                }
-                Inline::Emphasis(children)
-                | Inline::Strong(children)
-                | Inline::Strike(children) => {
-                    visit(children, links, seen);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    for block in blocks {
-        if links.len() == MAX_FALLBACK_LINKS {
-            break;
-        }
-        match block {
-            Block::Paragraph { inlines } | Block::Heading { inlines, .. } => {
-                visit(inlines, links, seen)
-            }
-            Block::Quote { blocks } | Block::Small { blocks } | Block::ReplyHeader { blocks } => {
-                collect_web_links(blocks, links, seen);
-            }
-            Block::List { items, .. } => {
-                for item in items {
-                    collect_web_links(&item.blocks, links, seen);
-                }
-            }
-            Block::Table { header, rows, .. } => {
-                for cell in header.iter().chain(rows.iter().flatten()) {
-                    collect_web_links(cell, links, seen);
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -698,37 +567,6 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn one_web_link_shows_a_single_action_below_its_caption() {
-        let doc = fell_render::html_to_document(
-            r#"<a href="https://example.test">Harbor office</a>
-                <a href="https://example.test">Office hours</a>"#,
-        );
-        let links = super::web_link_blocks(&doc.blocks);
-        assert_eq!(
-            fell_render::StyledDocument::blocks_text(&links),
-            "Open link"
-        );
-    }
-
-    #[test]
-    fn web_links_prefer_text_and_keep_one_control_for_each_image_destination() {
-        let html = r#"<p><a href="https://example.test/route"><img src="https://example.test/image" alt="Map"></a>
-            <a href="https://example.test/route"><strong>The route</strong></a>
-            <a href="https://example.test/route">Map again</a>
-            <a href="https://example.test/shops"><img src="https://example.test/logo" alt="Logo">Shops</a>
-            <a href="HTTPS://example.test/ferry"><img src="https://example.test/ferry.png" alt="Ferry timetable"></a>
-            <a href="https://example.test/ferry"><img src="https://example.test/ferry2.png" alt="Duplicate"></a>
-            <a href="https://example.test/harbor"><img src="https://example.test/harbor.png"></a></p>"#;
-        let doc = fell_render::prepare(html, &Default::default()).document;
-        let links = super::web_link_blocks(&doc.blocks);
-        assert_eq!(
-            fell_render::StyledDocument::blocks_text(&links),
-            "The route\nShops\nFerry timetable\nOpen link"
-        );
-    }
-
     use super::*;
     use fell_core::{
         Account, Address, BackendKind, FolderRoles, Message, MessageHeaders, MessageId,

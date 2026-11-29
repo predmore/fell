@@ -20,6 +20,7 @@ use super::WebMail;
 const MAX_ESTIMATED_HEIGHT: f32 = 8_192.;
 // Allow for font metrics and line rounding across WebKit installations.
 const HEIGHT_ALLOWANCE: f32 = 12.;
+const FIT_ROUNDING_ALLOWANCE: f32 = 1.;
 
 pub(super) const BODY_PAD_X: f32 = 14.;
 pub(super) const BODY_PAD_Y: f32 = 12.;
@@ -77,19 +78,26 @@ impl Estimate {
             relative_size: !author_colors,
         };
         let build = |styles: &LayoutStyles| {
-            if styles.breakpoints.len() <= 8 {
-                std::iter::once(1)
-                    .chain(styles.breakpoints.iter().copied())
-                    .map(|width| {
-                        (
-                            width,
-                            Layout::from_node(root, styles, Some(width), font, false),
-                        )
-                    })
-                    .collect()
-            } else {
-                vec![(1, Layout::from_node(root, styles, None, font, false))]
-            }
+            // Exact intervals are cheap for typical mail. Bound the number
+            // of box trees for a large DOM or a long list of media queries.
+            // A rule outside a merged interval still cannot affect it.
+            let nodes = layout_dom.root_element().descendants().count().max(1);
+            let budget = (60_000 / nodes).clamp(9, 32);
+            let starts: Vec<_> = std::iter::once(1)
+                .chain(styles.breakpoints.iter().copied())
+                .step_by((styles.breakpoints.len() + 1).div_ceil(budget))
+                .collect();
+            starts
+                .iter()
+                .enumerate()
+                .map(|(i, &min)| {
+                    let max = starts.get(i + 1).map_or(i32::MAX, |next| next - 1);
+                    (
+                        min,
+                        Layout::from_node(root, styles, Some((min, max)), font, false, false),
+                    )
+                })
+                .collect()
         };
         let layouts = build(&styles);
         let collapsed_layouts = if mapped_history && !author_colors {
@@ -125,7 +133,9 @@ impl Estimate {
         body_inset: bool,
         native_line: bool,
     ) -> Option<f32> {
+        let width = width.max(1.);
         let style = MeasureStyle {
+            viewport: width,
             image_limit,
             font_scale: if self.author_colors {
                 1.
@@ -142,22 +152,17 @@ impl Estimate {
         } else {
             &self.layouts
         };
-        let width = width.max(1.);
         let index = layouts.partition_point(|(min, _)| *min <= width.round() as i32);
         let Some(layout) = layouts[index.saturating_sub(1)].1.as_ref() else {
             return Some(HEIGHT_ALLOWANCE);
         };
-        // WebKit excludes the trailing body padding from an overflowing
-        // scroll width. Check that width before allowing for the paper edge.
-        let trailing_inset = if style.body_inset { BODY_PAD_X } else { 0. };
-        let outer_width = layout.overflow_width(width, style.body_inset);
+        // Overflow ends at the last painted box, before trailing body
+        // spacing. Match the extra paper WebKit's capture needs on each side.
+        let [leading_inset, trailing_inset] = layout.paper_insets(width, style);
+        let outer_width = layout.overflow_width(width, style);
         let scroll_width = outer_width - trailing_inset;
         let limit = super::WEB_SNAPSHOT_WIDTH_LIMIT as f32;
         if scroll_width.round() > limit {
-            return None;
-        }
-        let raster_width = outer_width.min(limit).max(width);
-        if raster_width.round() > super::web_snapshot_readable_width(width) {
             return None;
         }
         let footer = if style.native_line_height.is_some() && self.native_body_inset && !body_inset
@@ -166,8 +171,35 @@ impl Estimate {
         } else {
             0.
         };
-        let height = (layout.measure(width, style).outer_height() + footer) * width / raster_width;
-        let allowance = if collapsed { 0. } else { HEIGHT_ALLOWANCE };
+        let measured = layout.measure(width, style).outer_height() + footer;
+        let clipped = measured > MAX_ESTIMATED_HEIGHT;
+        let raster_width = if scroll_width.round() > width && !clipped {
+            let left = (BODY_PAD_X - leading_inset.round()).clamp(0., BODY_PAD_X);
+            (scroll_width + left + BODY_PAD_X).min(limit)
+        } else {
+            width.max(scroll_width)
+        };
+        if raster_width.round() > super::web_snapshot_readable_width(width) {
+            return None;
+        }
+        // Above the capture-height limit WebKit paints the visible viewport
+        // at the reader width. There is no full-width raster to fit down.
+        if clipped {
+            return Some(MAX_ESTIMATED_HEIGHT);
+        }
+        let height = measured * width / raster_width;
+        let allowance = if collapsed {
+            0.
+        } else {
+            // The second WebKit layout and the fitted raster each round
+            // dimensions. Leave one logical pixel for their combined error.
+            HEIGHT_ALLOWANCE
+                + if raster_width > width {
+                    FIT_ROUNDING_ALLOWANCE
+                } else {
+                    0.
+                }
+        };
         Some((height + allowance).min(MAX_ESTIMATED_HEIGHT))
     }
 }
@@ -481,13 +513,11 @@ impl MediaQuery {
         query
     }
 
-    fn applies(&self, width: Option<i32>) -> Applicability {
-        if self.max < self.min
-            || self.max < 1
-            || width.is_some_and(|width| !(self.min..=self.max).contains(&width))
-        {
+    fn applies(&self, width: Option<(i32, i32)>) -> Applicability {
+        let (min, max) = width.unwrap_or((1, i32::MAX));
+        if self.max < self.min || self.max < min || self.min > max {
             Applicability::No
-        } else if self.unknown || width.is_none() && (self.min > i32::MIN || self.max < i32::MAX) {
+        } else if self.unknown || self.min > min || self.max < max {
             Applicability::Uncertain
         } else {
             Applicability::Yes
@@ -756,7 +786,7 @@ impl LayoutStyles {
     fn cascade(
         &self,
         node: scraper::ElementRef<'_>,
-        width: Option<i32>,
+        width: Option<(i32, i32)>,
     ) -> (Vec<Declaration>, bool) {
         let element = node.value();
         let keys = std::iter::once(SelectorAtom::Tag(element.name().into()))
@@ -854,7 +884,7 @@ fn can_model(declaration: &Declaration) -> bool {
         "font" => shorthand_font(value).is_some(),
         "line-height" => LineHeight::parse(value, 16.).is_some(),
         "width" | "min-width" | "max-width" => {
-            matches!(value, "auto" | "none") || Length::parse(value).is_some()
+            matches!(value, "auto" | "none") || BoxWidth::parse(value).is_some()
         }
         "height" | "min-height" | "max-height" => {
             matches!(value, "auto" | "none")
@@ -864,6 +894,7 @@ fn can_model(declaration: &Declaration) -> bool {
         "flex-wrap" => matches!(value, "nowrap" | "wrap" | "wrap-reverse"),
         "box-sizing" => matches!(value, "border-box" | "content-box"),
         "border-collapse" => matches!(value, "collapse" | "separate"),
+        "table-layout" => matches!(value, "auto" | "fixed"),
         "gap" | "row-gap" | "column-gap" | "border-spacing" => {
             value == "normal"
                 || value
@@ -1034,10 +1065,6 @@ impl Length {
         (number.is_finite() && number >= 0.).then(|| unit(number))
     }
 
-    fn is_fixed(self) -> bool {
-        !matches!(self, Self::Percent(_))
-    }
-
     fn resolve(self, width: f32, font: f32) -> f32 {
         match self {
             Self::Px(pixels) => pixels,
@@ -1048,6 +1075,34 @@ impl Length {
 }
 
 const ZERO: Length = Length::Px(0.);
+
+#[derive(Clone, Copy, Debug)]
+enum BoxWidth {
+    Length(Length),
+    Viewport(f32),
+}
+
+impl BoxWidth {
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if let Some(length) = Length::parse(value) {
+            return Some(Self::Length(length));
+        }
+        let vw = value.strip_suffix("vw")?.parse::<f32>().ok()?;
+        (vw.is_finite() && vw >= 0.).then_some(Self::Viewport(vw * 0.01))
+    }
+
+    fn is_fixed(self) -> bool {
+        !matches!(self, Self::Length(Length::Percent(_)))
+    }
+
+    fn resolve(self, width: f32, font: f32, viewport: f32) -> f32 {
+        match self {
+            Self::Length(length) => length.resolve(width, font),
+            Self::Viewport(ratio) => ratio * viewport,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum LineHeight {
@@ -1200,8 +1255,7 @@ enum Layout {
         inline: bool,
         padding: [Length; 4],
         margin: [Length; 4],
-        border: [f32; 4],
-        font: f32,
+        border: Borders,
     },
     Flow(Box<Flow>),
 }
@@ -1222,14 +1276,13 @@ enum FlowKind {
 struct Flow {
     children: Vec<Layout>,
     kind: FlowKind,
-    width: Option<Length>,
-    min_width: Option<Length>,
-    max_width: Option<Length>,
-    font: f32,
+    width: Option<BoxWidth>,
+    min_width: Option<BoxWidth>,
+    max_width: Option<BoxWidth>,
     padding: [Length; 4],
     default_body_padding: bool,
     margin: [Length; 4],
-    border: [f32; 4],
+    border: Borders,
     gap: [Length; 2],
     /// Height hints include the element's own padding and border in border-box.
     border_box: bool,
@@ -1244,6 +1297,7 @@ struct Flow {
 
 #[derive(Clone, Copy)]
 struct MeasureStyle {
+    viewport: f32,
     image_limit: f32,
     font_scale: f32,
     body_inset: bool,
@@ -1503,12 +1557,12 @@ fn serif_family(names: &str) -> bool {
     .any(|name| first.eq_ignore_ascii_case(name))
 }
 
-fn border_length(value: &str) -> Option<f32> {
+fn border_length(value: &str) -> Option<Length> {
     match value {
-        "thin" => Some(1.),
-        "medium" => Some(3.),
-        "thick" => Some(5.),
-        _ => css_pixels(value),
+        "thin" => Some(Length::Px(1.)),
+        "medium" => Some(Length::Px(3.)),
+        "thick" => Some(Length::Px(5.)),
+        _ => Length::parse(value).filter(|length| !matches!(length, Length::Percent(_))),
     }
 }
 
@@ -1522,7 +1576,30 @@ fn border_style(value: &str) -> Option<bool> {
     }
 }
 
-fn border_edges(style: &[Declaration]) -> [f32; 4] {
+#[derive(Clone, Copy, Debug)]
+struct Borders {
+    widths: [Length; 4],
+    size: f32,
+    relative_size: bool,
+}
+
+impl Borders {
+    fn font_size(self, style: MeasureStyle) -> f32 {
+        self.size
+            * if self.relative_size {
+                style.font_scale
+            } else {
+                1.
+            }
+    }
+
+    fn pixels(self, style: MeasureStyle) -> [f32; 4] {
+        let size = self.font_size(style);
+        self.widths.map(|width| width.resolve(0., size))
+    }
+}
+
+fn border_edges(style: &[Declaration], font: Font) -> Borders {
     let mut widths = [None; 4];
     let mut drawn = [None; 4];
     for declaration in style {
@@ -1550,7 +1627,10 @@ fn border_edges(style: &[Declaration]) -> [f32; 4] {
                 important,
             );
         } else if !axis.ends_with("color") {
-            let width = words.clone().find_map(border_length).unwrap_or(3.);
+            let width = words
+                .clone()
+                .find_map(border_length)
+                .unwrap_or(Length::Px(3.));
             let visible = words.filter_map(border_style).next().unwrap_or(false);
             update_edges(
                 &mut widths,
@@ -1564,22 +1644,27 @@ fn border_edges(style: &[Declaration]) -> [f32; 4] {
             );
         }
     }
-    std::array::from_fn(|edge| {
-        if drawn[edge].is_some_and(|(_, drawn)| drawn) {
-            widths[edge].map_or(3., |(_, width)| width)
-        } else {
-            0.
-        }
-    })
+    Borders {
+        widths: std::array::from_fn(|edge| {
+            if drawn[edge].is_some_and(|(_, drawn)| drawn) {
+                widths[edge].map_or(Length::Px(3.), |(_, width)| width)
+            } else {
+                ZERO
+            }
+        }),
+        size: font.size,
+        relative_size: font.relative_size,
+    }
 }
 
 impl Layout {
     fn from_node(
         node: ego_tree::NodeRef<'_, Node>,
         styles: &LayoutStyles,
-        width: Option<i32>,
+        width: Option<(i32, i32)>,
         inherited: Font,
         inherited_uncertainty: bool,
+        fixed_columns: bool,
     ) -> Option<Self> {
         let element = match node.value() {
             Node::Text(text) if inherited.size > 0. => {
@@ -1669,7 +1754,7 @@ impl Layout {
                     })
                 })
         });
-        let border = border_edges(&style);
+        let border = border_edges(&style, font);
         let cell = matches!(name, "td" | "th");
         let default_body_padding = name == "body" && styles.native_body_inset;
         let default_padding = if default_body_padding {
@@ -1748,7 +1833,6 @@ impl Layout {
                 padding,
                 margin,
                 border,
-                font: font.size,
             });
         }
 
@@ -1781,11 +1865,34 @@ impl Layout {
             kind,
             FlowKind::Block | FlowKind::InlineBlock | FlowKind::Cell | FlowKind::BlockCell
         );
+        let authored_width = match html::declared_value(&style, "width") {
+            Some(width) => BoxWidth::parse(width),
+            None if matches!(
+                name,
+                "table" | "td" | "th" | "col" | "colgroup" | "hr" | "svg"
+            ) =>
+            {
+                element.attr("width").and_then(|width| {
+                    html_pixels(width)
+                        .map(|width| BoxWidth::Length(Length::Px(width)))
+                        .or_else(|| BoxWidth::parse(width))
+                })
+            }
+            None => None,
+        };
+        let fixed_columns = if kind == FlowKind::Table {
+            authored_width.is_some()
+                && html::declared_value(&style, "table-layout") == Some("fixed")
+        } else {
+            fixed_columns
+        };
         let mut children: Vec<Self> = Vec::new();
         for child in node
             .children()
             .filter(|_| name != "svg")
-            .filter_map(|child| Self::from_node(child, styles, width, font, uncertain))
+            .filter_map(|child| {
+                Self::from_node(child, styles, width, font, uncertain, fixed_columns)
+            })
         {
             match (children.last_mut(), child) {
                 (
@@ -1880,24 +1987,15 @@ impl Layout {
         Some(Self::Flow(Box::new(Flow {
             children,
             kind,
-            width: match html::declared_value(&style, "width") {
-                Some(width) => Length::parse(width),
-                None if matches!(
-                    name,
-                    "table" | "td" | "th" | "col" | "colgroup" | "hr" | "svg"
-                ) =>
-                {
-                    element.attr("width").and_then(|width| {
-                        html_pixels(width)
-                            .map(Length::Px)
-                            .or_else(|| Length::parse(width))
-                    })
-                }
-                None => None,
+            width: authored_width,
+            // Fixed columns use the table width and column hints. WebKit
+            // ignores a cell's min-width when assigning it a column.
+            min_width: if fixed_columns && kind == FlowKind::Cell {
+                None
+            } else {
+                html::declared_value(&style, "min-width").and_then(BoxWidth::parse)
             },
-            min_width: html::declared_value(&style, "min-width").and_then(Length::parse),
-            max_width: html::declared_value(&style, "max-width").and_then(Length::parse),
-            font: font.size,
+            max_width: html::declared_value(&style, "max-width").and_then(BoxWidth::parse),
             padding,
             default_body_padding,
             margin,
@@ -1914,11 +2012,25 @@ impl Layout {
         })))
     }
 
-    fn overflow_width(&self, width: f32, body_inset: bool) -> f32 {
+    fn overflow_width(&self, width: f32, style: MeasureStyle) -> f32 {
         match self {
-            Self::Flow(flow) => flow.overflow_width(width, body_inset),
+            Self::Flow(flow) => flow.overflow_width(width, style),
             _ => 0., // The wrapper fits images and wraps otherwise unbreakable text.
         }
+    }
+
+    fn paper_insets(&self, width: f32, style: MeasureStyle) -> [f32; 2] {
+        let Self::Flow(root) = self else {
+            return [0.; 2];
+        };
+        // from_node skips head and its children. The first box under html is body.
+        let Some(Self::Flow(body)) = root.children.first() else {
+            return [0.; 2];
+        };
+        let padding = body.padding(style);
+        let font = body.border.font_size(style);
+        [3, 1]
+            .map(|edge| padding[edge].resolve(width, font) + body.margin[edge].resolve(width, font))
     }
 
     fn measure(&self, width: f32, style: MeasureStyle) -> Measured {
@@ -1955,10 +2067,11 @@ impl Layout {
                 padding,
                 margin,
                 border,
-                font,
                 ..
             } => {
-                let [top, right, bottom, left] = insets(*padding, *border, width, *font);
+                let font = border.font_size(style);
+                let [top, right, bottom, left] =
+                    insets(*padding, border.pixels(style), width, font);
                 let available = (width - left - right).max(1.);
                 let drawn = width_percent.map_or(*natural, |percent| width * percent);
                 Measured {
@@ -1967,8 +2080,8 @@ impl Layout {
                         .min(style.image_limit)
                         + top
                         + bottom,
-                    above: margin[0].resolve(width, *font),
-                    below: margin[2].resolve(width, *font),
+                    above: margin[0].resolve(width, font),
+                    below: margin[2].resolve(width, font),
                 }
             }
             Self::Flow(flow) => flow.measure(width, style, false),
@@ -1993,7 +2106,7 @@ impl Layout {
         }
     }
 
-    fn inline_box_width(&self, width: f32) -> Option<f32> {
+    fn inline_box_width(&self, width: f32, style: MeasureStyle) -> Option<f32> {
         if let Self::Image {
             width: natural,
             width_percent,
@@ -2001,13 +2114,13 @@ impl Layout {
             padding,
             margin,
             border,
-            font,
             ..
         } = self
         {
-            let [_, right, _, left] = insets(*padding, *border, width, *font);
+            let font = border.font_size(style);
+            let [_, right, _, left] = insets(*padding, border.pixels(style), width, font);
             let drawn = width_percent.map_or(*natural, |percent| width * percent);
-            let margins = margin[1].resolve(width, *font) + margin[3].resolve(width, *font);
+            let margins = margin[1].resolve(width, font) + margin[3].resolve(width, font);
             return Some((drawn + left + right).min(width) + margins);
         }
         let Self::Flow(flow) = self else {
@@ -2016,12 +2129,13 @@ impl Layout {
         if flow.kind != FlowKind::InlineBlock {
             return None;
         }
-        let resolve = |length: Length| length.resolve(width, flow.font);
+        let font = flow.border.font_size(style);
+        let resolve = |length: BoxWidth| length.resolve(width, font, style.viewport);
         let declared = resolve(flow.width?)
             .min(flow.max_width.map_or(f32::INFINITY, resolve))
             .max(flow.min_width.map_or(0., resolve));
-        let [_, right, _, left] = insets(flow.padding, flow.border, width, flow.font);
-        let margins = resolve(flow.margin[1]) + resolve(flow.margin[3]);
+        let [_, right, _, left] = flow.box_insets(width, style);
+        let margins = flow.margin[1].resolve(width, font) + flow.margin[3].resolve(width, font);
         Some(declared + margins + if flow.border_box { 0. } else { left + right })
     }
 }
@@ -2080,43 +2194,60 @@ fn authored_gap(
 }
 
 impl Flow {
-    fn fixed_cell_width(child: &Layout, width: f32, body_inset: bool) -> Option<f32> {
+    fn fixed_cell_width(child: &Layout, width: f32, style: MeasureStyle) -> Option<f32> {
         let Layout::Flow(cell) = child else {
             return None;
         };
-        (cell.kind == FlowKind::Cell && cell.width.is_some_and(Length::is_fixed)).then(|| {
-            let (preferred, _, edges) = cell.horizontal_size(width, body_inset);
-            (preferred + edges).max(cell.overflow_width(width, body_inset))
-        })
+        if cell.kind != FlowKind::Cell {
+            return None;
+        }
+        let fixed = cell.width.is_some_and(BoxWidth::is_fixed);
+        if !fixed && !cell.min_width.is_some_and(BoxWidth::is_fixed) {
+            return None;
+        }
+        let (preferred, required, edges) = cell.horizontal_size(width, style);
+        Some(
+            ((if fixed { preferred } else { required }) + edges)
+                .max(cell.overflow_width(width, style)),
+        )
     }
 
-    fn effective_max_width(&self) -> Option<Length> {
+    fn effective_max_width(&self) -> Option<BoxWidth> {
         self.max_width.filter(|max| {
             // WebKit honors an absolute table maximum, but a percentage
             // does not constrain an otherwise fixed auto-layout table.
             !(self.kind == FlowKind::Table
-                && self.width.is_some_and(Length::is_fixed)
-                && matches!(max, Length::Percent(_)))
+                && self.width.is_some_and(BoxWidth::is_fixed)
+                && matches!(max, BoxWidth::Length(Length::Percent(_))))
         })
     }
 
-    fn box_insets(&self, width: f32, body_inset: bool) -> [f32; 4] {
-        let padding = if self.default_body_padding && !body_inset {
+    fn padding(&self, style: MeasureStyle) -> [Length; 4] {
+        if self.default_body_padding && !style.body_inset {
             [ZERO; 4]
         } else {
             self.padding
-        };
-        insets(padding, self.border, width, self.font)
+        }
     }
 
-    fn horizontal_size(&self, width: f32, body_inset: bool) -> (f32, f32, f32) {
-        let [_, right, _, left] = self.box_insets(width, body_inset);
-        let margins =
-            self.margin[1].resolve(width, self.font) + self.margin[3].resolve(width, self.font);
+    fn box_insets(&self, width: f32, style: MeasureStyle) -> [f32; 4] {
+        insets(
+            self.padding(style),
+            self.border.pixels(style),
+            width,
+            self.border.font_size(style),
+        )
+    }
+
+    fn horizontal_size(&self, width: f32, style: MeasureStyle) -> (f32, f32, f32) {
+        let [_, right, _, left] = self.box_insets(width, style);
+        let font = self.border.font_size(style);
+        let margins = self.margin[1].resolve(width, font) + self.margin[3].resolve(width, font);
         let inset = left + right;
         let natural = (width - inset - margins).max(1.);
-        let declared = |hint: Length| {
-            (hint.resolve(width, self.font) - if self.border_box { inset } else { 0. }).max(0.)
+        let declared = |hint: BoxWidth| {
+            (hint.resolve(width, font, style.viewport) - if self.border_box { inset } else { 0. })
+                .max(0.)
         };
         let maximum = self.effective_max_width().map_or(f32::INFINITY, declared);
         let minimum = self.min_width.map_or(0., declared);
@@ -2125,7 +2256,8 @@ impl Flow {
             .map_or(natural, declared)
             .min(maximum)
             .max(minimum);
-        let required = if self.kind != FlowKind::Cell && self.width.is_some_and(Length::is_fixed) {
+        let required = if self.kind != FlowKind::Cell && self.width.is_some_and(BoxWidth::is_fixed)
+        {
             preferred
         } else {
             self.min_width
@@ -2135,10 +2267,10 @@ impl Flow {
         (preferred, required, inset + margins)
     }
 
-    fn overflow_width(&self, width: f32, body_inset: bool) -> f32 {
-        let (preferred, required, edges) = self.horizontal_size(width, body_inset);
+    fn overflow_width(&self, width: f32, style: MeasureStyle) -> f32 {
+        let (preferred, required, edges) = self.horizontal_size(width, style);
         let spacing = if self.kind == FlowKind::Table {
-            2. * self.gap[1].resolve(preferred, self.font)
+            2. * self.gap[1].resolve(preferred, self.border.font_size(style))
         } else {
             0.
         };
@@ -2151,12 +2283,12 @@ impl Flow {
         {
             self.children
                 .iter()
-                .map(|child| child.overflow_width(space / self.children.len() as f32, body_inset))
+                .map(|child| child.overflow_width(space / self.children.len() as f32, style))
                 .sum()
         } else {
             self.children
                 .iter()
-                .map(|child| child.overflow_width(space, body_inset))
+                .map(|child| child.overflow_width(space, style))
                 .fold(0., f32::max)
         };
         required.max(children + spacing) + edges
@@ -2167,12 +2299,12 @@ impl Flow {
         std::iter::from_fn(move || {
             let child = children.next()?;
             let line = child.measure(width, style);
-            let Some(mut used) = child.inline_box_width(width) else {
+            let Some(mut used) = child.inline_box_width(width, style) else {
                 return Some(line);
             };
             let mut tallest = line.outer_height();
             while let Some(next) = children.peek()
-                && let Some(next_width) = next.inline_box_width(width)
+                && let Some(next_width) = next.inline_box_width(width, style)
                 && used + next_width <= width
             {
                 used += next_width;
@@ -2187,9 +2319,10 @@ impl Flow {
     }
 
     fn measure(&self, width: f32, style: MeasureStyle, in_table_row: bool) -> Measured {
-        let [top, right, bottom, left] = self.box_insets(width, style.body_inset);
+        let [top, right, bottom, left] = self.box_insets(width, style);
+        let font = self.border.font_size(style);
         let [mut above, margin_right, mut below, margin_left] =
-            self.margin.map(|edge| edge.resolve(width, self.font));
+            self.margin.map(|edge| edge.resolve(width, font));
         if style.native_line_height.is_some() {
             let gap = super::reader_paragraph_gap(BODY_FONT_SIZE * style.font_scale);
             if let Some(visible) = self.reader_spacer {
@@ -2204,9 +2337,9 @@ impl Flow {
             }
         }
         let natural_width = (width - left - right - margin_left - margin_right).max(1.);
-        let content_width = |hint: Length| {
+        let content_width = |hint: BoxWidth| {
             let inset = if self.border_box { left + right } else { 0. };
-            (hint.resolve(width, self.font) - inset).max(1.)
+            (hint.resolve(width, font, style.viewport) - inset).max(1.)
         };
         let maximum = self
             .effective_max_width()
@@ -2225,15 +2358,10 @@ impl Flow {
         if self.kind == FlowKind::Table {
             // A fixed descendant or a cell's minimum can enlarge a table,
             // including one whose own width is a percentage or auto.
-            available = available.max(
-                self.overflow_width(width, style.body_inset)
-                    - left
-                    - right
-                    - margin_left
-                    - margin_right,
-            );
+            available = available
+                .max(self.overflow_width(width, style) - left - right - margin_left - margin_right);
         }
-        let [row_gap, column_gap] = self.gap.map(|gap| gap.resolve(available, self.font));
+        let [row_gap, column_gap] = self.gap.map(|gap| gap.resolve(available, font));
         let mut measured = Measured {
             height: 0.,
             above,
@@ -2261,7 +2389,7 @@ impl Flow {
                     .map(|child| child.inline_width(style.font_scale))
                     .sum();
                 let equal = width / count.max(1) as f32;
-                let fixed_width = |child| Self::fixed_cell_width(child, equal, style.body_inset);
+                let fixed_width = |child| Self::fixed_cell_width(child, equal, style);
                 let (fixed_count, fixed_total) = if self.kind == FlowKind::TableRow {
                     self.children
                         .iter()
@@ -2454,6 +2582,12 @@ fn fixed_table_widths_are_measured_before_scaling_to_the_pane() {
         ("width='600'", "", 628.),
         ("style='width:600px'", "", 628.),
         ("style='min-width:600px'", "", 628.),
+        ("", "style='min-width:600px'", 630.),
+        (
+            "style='width:480px;table-layout:fixed'",
+            "style='min-width:600px'",
+            508.,
+        ),
         ("", "style='width:598px'", 480.),
         ("style='width:600px;max-width:100%'", "", 628.),
         ("style='width:600px;max-width:500px'", "", 528.),
@@ -2462,9 +2596,104 @@ fn fixed_table_widths_are_measured_before_scaling_to_the_pane() {
         ("style='min-width:100000%'", "", 480.),
     ] {
         let mail = WebMail::prepare(&body.replace("{table}", table).replace("{cell}", cell));
-        let expected = (422. + 2. * BODY_PAD_Y) * (480. / outer_width) + HEIGHT_ALLOWANCE;
-        assert_eq!(mail.estimated_height(480.), expected, "{table} {cell}");
+        let allowance = HEIGHT_ALLOWANCE
+            + if outer_width > 480. {
+                FIT_ROUNDING_ALLOWANCE
+            } else {
+                0.
+            };
+        let expected = (422. + 2. * BODY_PAD_Y) * (480. / outer_width) + allowance;
+        assert!(
+            (mail.estimated_height(480.) - expected).abs() < 0.001,
+            "{table} {cell}: expected {expected}, got {}",
+            mail.estimated_height(480.)
+        );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn logical_border_shorthand_resolves_em_on_both_edges() {
+    let estimate = |border| {
+        WebMail::prepare(&format!(
+            "<div style='font-size:22px;height:120px;{border}'>Story</div>"
+        ))
+        .estimated_height(440.)
+    };
+    assert_eq!(estimate("border-block:1em solid") - estimate(""), 44.);
+    let style = super::WebTextStyle {
+        family: None,
+        size: 19.,
+        foreground: 0,
+        link: 0,
+        border: 0,
+        inset: true,
+    };
+    let estimate = |border| {
+        WebMail::prepare(&format!("<div style='height:120px;{border}'>Story</div>"))
+            .estimated_height_with_style(440., Some(&style))
+            .unwrap()
+    };
+    assert_eq!(estimate("border-block:1em solid") - estimate(""), 38.);
+    let wide = WebMail::prepare("<div style='width:40em;height:120px'>Story</div>");
+    assert!(wide.estimated_height_with_style(440., None).is_some());
+    assert_eq!(wide.estimated_height_with_style(440., Some(&style)), None);
+}
+
+#[cfg(test)]
+#[test]
+fn many_media_breakpoints_keep_exact_widths_for_an_ordinary_newsletter() {
+    use std::fmt::Write;
+
+    let mut html = String::from("<style>");
+    for i in 0..12 {
+        let min = 200 + i * 50;
+        let height = 100 + i * 20;
+        write!(
+            html,
+            "@media (min-width:{min}px) and (max-width:{}px) {{ .story {{ height:{height}px }} }}",
+            min + 49,
+        )
+        .unwrap();
+    }
+    html.push_str("</style><div class='story'>Harbor news</div>");
+    let mail = WebMail::prepare(&html);
+    for (width, height) in [(249., 100.), (250., 120.), (460., 200.), (750., 320.)] {
+        assert_eq!(
+            mail.estimated_height(width),
+            height + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nested_viewport_widths_resolve_against_the_reader() {
+    let mail = WebMail::prepare(concat!(
+        "<div style='width:200px'>",
+        "<div style='min-width:200vw;height:300px'>Harbor news</div></div>"
+    ));
+    assert_eq!(mail.estimated_height_with_style(480., None), None);
+
+    let mail = WebMail::prepare(concat!(
+        "<div style='width:200px'>",
+        "<div style='min-width:140vw;height:300px'>Harbor news</div></div>"
+    ));
+    let expected = (300. + 2. * BODY_PAD_Y) * 480. / (480. * 1.4 + 2. * BODY_PAD_X);
+    assert!(
+        (mail.estimated_height(480.) - expected - HEIGHT_ALLOWANCE - FIT_ROUNDING_ALLOWANCE).abs()
+            < 0.001
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn overflowing_mail_keeps_authored_leading_spacing() {
+    let mail = WebMail::prepare(
+        "<body style='padding:20px;margin:5px'><div style='width:600px;height:420px'>Story</div></body>",
+    );
+    let expected = 470. * 440. / 639. + HEIGHT_ALLOWANCE + FIT_ROUNDING_ALLOWANCE;
+    assert!((mail.estimated_height(440.) - expected).abs() < 0.001);
 }
 
 #[cfg(test)]
@@ -2530,14 +2759,18 @@ fn height_estimates_cap_image_hints_and_total_layout() {
         inline: true,
         padding: [ZERO; 4],
         margin: [ZERO; 4],
-        border: [0.; 4],
-        font: 16.,
+        border: Borders {
+            widths: [ZERO; 4],
+            size: 16.,
+            relative_size: false,
+        },
     };
     assert_eq!(
         image
             .measure(
                 440.,
                 MeasureStyle {
+                    viewport: 440.,
                     image_limit: WebMail::image_height_limit(440.),
                     font_scale: 1.,
                     body_inset: true,
@@ -2560,6 +2793,11 @@ fn height_estimates_cap_image_hints_and_total_layout() {
     assert_eq!(
         WebMail::prepare(&"<p>Another line</p>".repeat(500)).estimated_height(440.),
         MAX_ESTIMATED_HEIGHT
+    );
+    assert_eq!(
+        WebMail::prepare("<div style='width:600px;height:9000px'>Story</div>")
+            .estimated_height_with_style(440., None),
+        Some(MAX_ESTIMATED_HEIGHT)
     );
 }
 

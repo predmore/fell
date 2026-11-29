@@ -570,6 +570,7 @@ mod tests {
                 height: 80.,
                 clipped: false,
                 document_height: 80.,
+                resume_heading: None,
                 last_row_color: None,
                 links: Arc::new([crate::render::webview::WebLink {
                     href: href.into(),
@@ -596,6 +597,7 @@ mod tests {
                         palette.surface,
                         palette.dimmed,
                         Some((id, palette.accent)),
+                        None,
                     )
                 };
                 div()
