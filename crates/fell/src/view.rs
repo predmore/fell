@@ -14030,7 +14030,7 @@ fn overlay_live_draft(
     draft.cc = cc;
     draft.bcc = bcc;
     draft.subject = snap.subject;
-    draft.missing_attachments = snap
+    draft.unavailable_attachments = snap
         .attachments
         .into_iter()
         .filter_map(|file| file.missing.then_some(file.path))
@@ -16352,7 +16352,7 @@ mod tests {
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,
-            missing_attachments: Vec::new(),
+            unavailable_attachments: Vec::new(),
             saved_text_digest: None,
             reply_context: None,
             forwarded: None,

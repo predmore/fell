@@ -69,8 +69,8 @@ pub struct DraftSummary {
     pub server_save_failed: bool,
     /// The writer rejected the save before it reached the outbox.
     pub local_server_save_failed: bool,
-    /// References with no attachment bytes for this revision.
-    pub missing_attachments: Vec<String>,
+    /// References whose bytes are unavailable in this saved revision.
+    pub unavailable_attachments: Vec<String>,
     /// The exact Markdown and frontmatter saved in the mailbox.
     pub saved_text_digest: Option<[u8; 32]>,
     /// What a reply answers, when the mailbox still holds the original.
@@ -886,7 +886,7 @@ impl Store {
                         not_on_server: false,
                         server_save_failed: false,
                         local_server_save_failed: false,
-                        missing_attachments: Vec::new(),
+                        unavailable_attachments: Vec::new(),
                         saved_text_digest: None,
                         reply_context: None,
                         forwarded: None,
@@ -940,7 +940,7 @@ impl Store {
                         .as_ref()
                         .and_then(|draft| draft.saved_attachments(review.as_ref()))
                 {
-                    draft.missing_attachments = attachments.missing;
+                    draft.unavailable_attachments = attachments.unavailable;
                 }
                 draft.server_save_failed = server_failed || failed_locally;
                 draft.local_server_save_failed = failed_locally && !server_failed;

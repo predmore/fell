@@ -635,12 +635,16 @@ pub fn draft_rows(drafts: &[DraftSummary]) -> Vec<ThreadRow> {
                 not_on_server: draft.not_on_server,
                 server_save_failed: draft.server_save_failed,
                 draft_attachment_notice: draft
-                    .missing_attachments
+                    .unavailable_attachments
                     .first()
                     .filter(|_| draft.server_save_failed)
                     .map(|path| {
                         Box::new(crate::model::Toast::plain(
-                            format!("{} · {}", DRAFT_SAVE_PREFIX, missing_attachment_label(path)),
+                            format!(
+                                "{} · {}",
+                                DRAFT_SAVE_PREFIX,
+                                unavailable_attachment_label(path)
+                            ),
                             true,
                         ))
                     }),
@@ -708,11 +712,11 @@ pub fn draft_conversation(draft: &DraftSummary, me: &str, now: i64) -> Vec<ConvM
             Vec::new()
         };
         message.expanded = true;
-        if let Some(body) = draft_reader_body_with_missing(
+        if let Some(body) = draft_reader_body_with_unavailable(
             &draft.body,
             &draft.subject,
             !draft.owner.trim().is_empty(),
-            &draft.missing_attachments,
+            &draft.unavailable_attachments,
         ) {
             message.body = body;
         }
@@ -764,19 +768,19 @@ pub fn draft_context(draft: &DraftSummary, me: &str, now: i64) -> Option<String>
 }
 
 pub(crate) fn draft_reader_body(body: &str, subject: &str, agent: bool) -> Option<RenderedBody> {
-    draft_reader_body_with_missing(body, subject, agent, &[])
+    draft_reader_body_with_unavailable(body, subject, agent, &[])
 }
 
-fn draft_reader_body_with_missing(
+fn draft_reader_body_with_unavailable(
     body: &str,
     subject: &str,
     agent: bool,
-    missing: &[String],
+    unavailable: &[String],
 ) -> Option<RenderedBody> {
     (!body.trim().is_empty()).then(|| {
         let mut doc = draft_preview_document(body, subject);
-        if !missing.is_empty() {
-            mark_missing_images(&mut doc.blocks, missing);
+        if !unavailable.is_empty() {
+            mark_unavailable_images(&mut doc.blocks, unavailable);
         }
         RenderedBody {
             blocks: vec![BodyBlock::Markdown {
@@ -787,23 +791,23 @@ fn draft_reader_body_with_missing(
     })
 }
 
-fn missing_attachment_label(path: &str) -> String {
+fn unavailable_attachment_label(path: &str) -> String {
     format!(
-        "{} missing",
+        "{} unavailable",
         display_safe(fell_core::compose::attachment_basename(path))
     )
 }
 
-fn mark_missing_images(blocks: &mut [fell_core::compose::Block], missing: &[String]) {
+fn mark_unavailable_images(blocks: &mut [fell_core::compose::Block], unavailable: &[String]) {
     use fell_core::compose::{BlockBody, Inline};
 
-    fn mark_inlines(inlines: &mut [Inline], missing: &[String]) {
+    fn mark_inlines(inlines: &mut [Inline], unavailable: &[String]) {
         for inline in inlines {
             match inline {
-                Inline::Image { src, .. } if missing.contains(src) => {
-                    *inline = Inline::Text(format!(" [{}] ", missing_attachment_label(src)));
+                Inline::Image { src, .. } if unavailable.contains(src) => {
+                    *inline = Inline::Text(format!(" [{}] ", unavailable_attachment_label(src)));
                 }
-                Inline::Strong(inner) | Inline::Em(inner) => mark_inlines(inner, missing),
+                Inline::Strong(inner) | Inline::Em(inner) => mark_inlines(inner, unavailable),
                 _ => {}
             }
         }
@@ -812,19 +816,19 @@ fn mark_missing_images(blocks: &mut [fell_core::compose::Block], missing: &[Stri
     for block in blocks {
         match &mut block.body {
             BlockBody::Heading { inlines, .. } | BlockBody::Paragraph { inlines } => {
-                mark_inlines(inlines, missing);
+                mark_inlines(inlines, unavailable);
             }
             BlockBody::List { items, .. } => {
                 for item in items {
-                    mark_inlines(item, missing);
+                    mark_inlines(item, unavailable);
                 }
             }
-            BlockBody::Quote { blocks } => mark_missing_images(blocks, missing),
-            BlockBody::Image { src, .. } if missing.contains(src) => {
+            BlockBody::Quote { blocks } => mark_unavailable_images(blocks, unavailable),
+            BlockBody::Image { src, .. } if unavailable.contains(src) => {
                 block.body = BlockBody::Paragraph {
-                    inlines: vec![Inline::Em(vec![Inline::Text(missing_attachment_label(
-                        src,
-                    ))])],
+                    inlines: vec![Inline::Em(vec![Inline::Text(
+                        unavailable_attachment_label(src),
+                    )])],
                 };
             }
             _ => {}
@@ -1903,11 +1907,11 @@ mod tests {
         let mut summary = draft("Plan the east pier stop.![chart](charts/chart.png)");
         summary.not_on_server = true;
         summary.server_save_failed = true;
-        summary.missing_attachments = vec!["charts/chart.png".into()];
+        summary.unavailable_attachments = vec!["charts/chart.png".into()];
         let rows = draft_rows(std::slice::from_ref(&summary));
         assert_eq!(
             rows[0].draft_attachment_notice.as_ref().unwrap().text,
-            "Draft not on server · chart.png missing",
+            "Draft not on server · chart.png unavailable",
         );
 
         let reader = draft_conversation(&summary, "me@example.test", 0);
@@ -1917,7 +1921,7 @@ mod tests {
         let BlockBody::Paragraph { inlines } = &doc.blocks[0].body else {
             panic!("expected a paragraph");
         };
-        assert!(inlines.contains(&Inline::Text(" [chart.png missing] ".into())));
+        assert!(inlines.contains(&Inline::Text(" [chart.png unavailable] ".into())));
     }
 
     fn draft(body: &str) -> DraftSummary {
@@ -1935,7 +1939,7 @@ mod tests {
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,
-            missing_attachments: Vec::new(),
+            unavailable_attachments: Vec::new(),
             saved_text_digest: None,
             reply_context: None,
             forwarded: None,

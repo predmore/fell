@@ -85,7 +85,7 @@ impl Store {
             return Ok(Some(draft.saved_edit_digest(review.as_ref())));
         };
         let total = draft.files.iter().map(|file| file.bytes.len() as u64).sum();
-        if !attachments.missing.is_empty()
+        if !attachments.unavailable.is_empty()
             || !workspace::limit_issues(draft.files.len(), total).is_empty()
         {
             return Ok(Some(draft.saved_edit_digest(review.as_ref())));
@@ -99,7 +99,7 @@ impl Store {
 
 pub(super) struct SavedAttachments {
     inline: Vec<String>,
-    pub(super) missing: Vec<String>,
+    pub(super) unavailable: Vec<String>,
 }
 
 impl StoredCompose {
@@ -116,7 +116,7 @@ impl StoredCompose {
         });
         let inline = workspace::inline_image_paths(&self.body);
         let mut seen = HashSet::new();
-        let missing = declared
+        let unavailable = declared
             .iter()
             .map(|file| &file.path)
             .chain(&inline)
@@ -125,7 +125,10 @@ impl StoredCompose {
             })
             .cloned()
             .collect();
-        Some(SavedAttachments { inline, missing })
+        Some(SavedAttachments {
+            inline,
+            unavailable,
+        })
     }
 }
 
