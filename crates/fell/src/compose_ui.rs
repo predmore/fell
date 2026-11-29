@@ -2582,6 +2582,7 @@ impl Render for ComposeView {
                         deferred(which_key(
                             colors,
                             window.viewport_size().width,
+                            self.preview,
                             &crate::keymap::binding_key_label(
                                 crate::keymap::KeyId::Leader,
                                 &self.keymap,
@@ -5184,7 +5185,7 @@ fn source_pieces(
             .flatten();
         if folds(span.kind, show_markers, urls) {
             if span.start == 0 && span.kind == StyleKind::Marker {
-                pieces.drawn(folded_marker(line, colors));
+                pieces.drawn(folded_marker(line, slice, colors));
             }
             if let Some(note) = note {
                 pieces.note(note, quiet);
@@ -5474,7 +5475,7 @@ impl Source<'_> {
     }
 }
 
-fn folded_marker(line: &str, colors: Palette) -> gpui::Div {
+fn folded_marker(line: &str, source: &str, colors: Palette) -> gpui::Div {
     let trimmed = line.trim_start();
     let indent = " ".repeat(line.len() - trimmed.len());
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
@@ -5494,13 +5495,21 @@ fn folded_marker(line: &str, colors: Palette) -> gpui::Div {
         );
     }
     if trimmed.starts_with('>') {
-        return styled_span(
-            "│ ",
-            colors.dim,
-            FontWeight(400.),
-            StyleKind::Plain,
-            colors.code,
-        );
+        // Reserve the raw prefix's width in the current font so showing
+        // the Markdown marker leaves the quote text in place.
+        return div()
+            .relative()
+            .whitespace_nowrap()
+            .font_weight(FontWeight::NORMAL)
+            .child(div().opacity(0.).child(source.to_owned()))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .text_color(rgb(colors.dim))
+                    .child("│"),
+            );
     }
     div()
 }
@@ -6790,7 +6799,7 @@ fn fit_words(text: &str, max_px: f32, measure: &dyn Fn(&str) -> f32) -> String {
     fit_px(text, max_px, measure)
 }
 
-fn which_key(colors: Palette, width: Pixels, leader: &str) -> gpui::Div {
+fn which_key(colors: Palette, width: Pixels, preview: bool, leader: &str) -> gpui::Div {
     let group = |name: &str, keys: &[&'static str]| {
         div().child(format!("{leader} {name}")).child(
             div()
@@ -6801,11 +6810,19 @@ fn which_key(colors: Palette, width: Pixels, leader: &str) -> gpui::Div {
                 .children(keys.iter().map(|key| div().whitespace_nowrap().child(*key))),
         )
     };
+    // Align to the edit's edges in the editor and sit inside the frame
+    // when the HTML preview is open.
+    let (left, right, bottom) = if preview {
+        let inset = 2. * PREVIEW_INSET;
+        (inset, inset, inset)
+    } else {
+        (10., 20., 12.)
+    };
     div()
         .absolute()
-        .bottom_3()
-        .left_5()
-        .max_w((width - px(40.)).max(px(0.)))
+        .bottom(px(bottom))
+        .left(px(left))
+        .max_w((width - px(left + right)).max(px(0.)))
         .flex()
         .flex_col()
         .gap_1()
@@ -6920,7 +6937,7 @@ fn preview_panel(snap: &Snapshot, colors: Palette, text_px: f32) -> impl IntoEle
             .absolute()
             .inset_0()
             .bg(rgb(colors.bg))
-            .p(px(12.))
+            .p(px(PREVIEW_INSET))
             .child(
                 div()
                     .id("html-preview")
@@ -6946,6 +6963,8 @@ fn preview_panel(snap: &Snapshot, colors: Palette, text_px: f32) -> impl IntoEle
             ),
     )
 }
+
+const PREVIEW_INSET: f32 = 12.;
 
 /// How much of the page colour the scrim behind an overlay lays down.
 const SCRIM_ALPHA: u32 = 0x99;
