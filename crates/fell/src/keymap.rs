@@ -103,6 +103,7 @@ pub enum Action {
     UndoAgentRevoke,
     OpenDiagnosticLog,
     OpenCrashReport,
+    ToggleFrameTimes,
     ToggleAgentNote,
     DismissAgentNote,
     NextAgentNote,
@@ -188,6 +189,7 @@ impl Action {
             Self::UndoAgentRevoke => "Undo agent revoke",
             Self::OpenDiagnosticLog => "Open diagnostic log",
             Self::OpenCrashReport => "Open crash report",
+            Self::ToggleFrameTimes => "Toggle frame times",
             Self::ToggleAgentNote => "Expand or collapse agent note",
             Self::DismissAgentNote => "Dismiss agent note",
             Self::NextAgentNote => "Next agent note",
@@ -334,6 +336,7 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::Setting(SettingsRow::RemoveModel),
             Action::OpenDiagnosticLog,
             Action::OpenCrashReport,
+            Action::ToggleFrameTimes,
             Action::About,
         ],
     ),
@@ -498,6 +501,7 @@ fn default_bindings() -> Vec<Binding> {
         ('?', Action::Help),
         ('l', Action::OpenDiagnosticLog),
         ('c', Action::OpenCrashReport),
+        ('p', Action::ToggleFrameTimes),
     ] {
         bind(
             &[KeyId::Leader, KeyId::Char('?'), KeyId::Char(key)],
@@ -1019,6 +1023,7 @@ mod tests {
             ('?', Action::Help),
             ('c', Action::OpenCrashReport),
             ('l', Action::OpenDiagnosticLog),
+            ('p', Action::ToggleFrameTimes),
         ] {
             assert_eq!(
                 match_seq(&keymap, &[help[0], help[1], KeyId::Char(key)]),
