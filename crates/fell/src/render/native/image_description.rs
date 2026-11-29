@@ -2,7 +2,8 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     AnyElement, AnyTooltip, App, AvailableSpace, Bounds, Context, Div, ElementId, FocusHandle,
-    MouseButton, Pixels, Render, ScrollHandle, SharedString, Window, div, point, prelude::*, px,
+    Font, MouseButton, Pixels, Render, ScrollHandle, SharedString, Window, div, point, prelude::*,
+    px,
 };
 
 use super::{Palette, paint};
@@ -15,6 +16,7 @@ thread_local! {
 
 struct Description {
     text: SharedString,
+    font: Font,
     palette: Palette,
     scroll: ScrollHandle,
     pointer_offset: bool,
@@ -39,6 +41,7 @@ impl Render for Description {
                     .border_color(paint(self.palette.border))
                     .bg(paint(self.palette.surface))
                     .text_color(paint(self.palette.foreground))
+                    .font(self.font.clone())
                     .text_sm()
                     .whitespace_normal()
                     .child(self.text.clone()),
@@ -146,11 +149,13 @@ pub(super) fn with_description(
                     let focused = handle.is_focused(window);
                     let tooltip = {
                         let scroll = scroll.clone();
+                        let font = window.text_style().font();
                         move |pointer_offset, cx: &mut App| {
                             let text = text.clone();
                             let scroll = scroll.clone();
                             cx.new(|_| Description {
                                 text,
+                                font: font.clone(),
                                 palette,
                                 scroll,
                                 pointer_offset,

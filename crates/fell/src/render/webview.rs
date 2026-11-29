@@ -493,7 +493,8 @@ fn wait_for_images(
                         const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
                         return a === 255 ? r * 65536 + g * 256 + b : null;
                     };
-                    paper = [color(style.backgroundColor), color(getComputedStyle(root).backgroundColor)];
+                    const bodyPaper = color(style.backgroundColor);
+                    paper = [bodyPaper, bodyPaper ?? color(getComputedStyle(root).backgroundColor)];
                 }
             }
             if (!clipped && width + leftGutter + rightGutter > readableWidth) return -1;
@@ -2197,8 +2198,10 @@ mod tests {
         assert!(picture.width >= picture.css_width);
         let bytes = picture.image.as_bytes(0).unwrap();
         let stride = picture.width as usize * 4;
-        assert_eq!(&bytes[..4], &[0xe2, 0xec, 0xf0, 0xff]);
-        assert_eq!(&bytes[stride - 4..stride], &[255; 4]);
+        // Both synthetic gutters continue the author's #f0ece2 paper.
+        let paper = [0xe2, 0xec, 0xf0, 0xff];
+        assert_eq!(&bytes[..4], &paper);
+        assert_eq!(&bytes[stride - 4..stride], &paper);
         let anchors: Vec<_> = picture
             .links
             .iter()
