@@ -1302,7 +1302,12 @@ impl State {
         }
         // Controls among the text (folds, files, buttons) are not text: a
         // gesture starts only on a text element.
-        let Some(at) = self.leaf_at(event.position, window) else {
+        // In the gap between two paragraphs, where the pointer is already
+        // an I-beam, a press starts at the nearer paragraph's edge.
+        let Some(at) = self
+            .leaf_at(event.position, window)
+            .or_else(|| self.leaf_in_gap(event.position))
+        else {
             self.press = Some(Press {
                 origin: event.position,
                 dragging: false,
@@ -1345,6 +1350,51 @@ impl State {
 
     /// A new selection replaces the old one in place: the old highlight
     /// fades out under the new one.
+    /// The nearer of two text elements of one message that `position`
+    /// lies between, within the I-beam's reach of both: a gap between
+    /// paragraphs, not the space beside an image or a control.
+    fn leaf_in_gap(&self, position: Point<Pixels>) -> Option<usize> {
+        // The two bands of I-beam either side of a gap meet across it.
+        let reach = px(2. * CURSOR_BAND_PX);
+        let within_x =
+            |bounds: Bounds<Pixels>| position.x >= bounds.left() && position.x <= bounds.right();
+        let nearest = |above: bool| {
+            (0..self.leaves.len())
+                .filter(|&at| {
+                    let leaf = &self.leaves[at];
+                    let gap = if above {
+                        position.y - leaf.bounds.bottom()
+                    } else {
+                        leaf.bounds.top() - position.y
+                    };
+                    leaf.keyed() && within_x(leaf.bounds) && gap >= px(0.) && gap <= reach
+                })
+                .min_by(|&a, &b| {
+                    let gap = |at: usize| {
+                        let bounds = self.leaves[at].bounds;
+                        f32::from(if above {
+                            position.y - bounds.bottom()
+                        } else {
+                            bounds.top() - position.y
+                        })
+                    };
+                    gap(a).total_cmp(&gap(b))
+                })
+        };
+        let (above, below) = (nearest(true)?, nearest(false)?);
+        let (upper, lower) = (self.leaves[above].bounds, self.leaves[below].bounds);
+        if self.leaves[above].group != self.leaves[below].group
+            || lower.top() - upper.bottom() > reach
+        {
+            return None;
+        }
+        Some(if position.y - upper.bottom() <= lower.top() - position.y {
+            above
+        } else {
+            below
+        })
+    }
+
     /// Select the word under `position`, if it is over text.
     fn select_word_at(&mut self, position: Point<Pixels>, window: &Window) {
         let Some(at) = self.leaf_at(position, window) else {

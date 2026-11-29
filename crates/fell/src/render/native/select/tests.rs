@@ -1794,3 +1794,84 @@ fn paging_moves_the_head_by_distance_on_screen() {
     let moved = window.update(|window, _| state.visual_page(px(-10_000.), window));
     assert_eq!(moved.map(|(_, after)| after.top()), Some(leaves[0].top()));
 }
+
+#[test]
+fn a_drag_from_the_gap_between_paragraphs_selects_from_the_nearer_one() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
+    let leaves = leaf_bounds(&state);
+    assert!(
+        leaves[1].top() - leaves[0].bottom() > px(4.),
+        "a gap to press in"
+    );
+    // Just under the first paragraph: it starts at that paragraph's end.
+    let in_gap = point(leaves[0].left() + px(4.), leaves[0].bottom() + px(2.));
+    let to = point(x_of(&mut window, &state, 1, 6), leaves[1].top() + px(4.));
+    drag(&mut window, in_gap, to);
+    assert_eq!(state.text().as_deref(), Some("\n\nSecond"));
+}
+
+#[test]
+fn a_press_beside_text_outside_a_gap_starts_nothing() {
+    let (_app, mut window, state) = reader("<p>Only paragraph.</p>");
+    let leaf = leaf_bounds(&state)[0];
+    // Below the last paragraph there is no second one: not a gap.
+    let below = point(leaf.left() + px(4.), leaf.bottom() + px(4.));
+    drag(
+        &mut window,
+        below,
+        point(leaf.left() + px(40.), leaf.bottom() + px(8.)),
+    );
+    assert_eq!(state.text(), None);
+}
+
+#[test]
+fn paging_down_a_grid_table_keeps_to_the_column() {
+    let rows: String = (0..6)
+        .map(|row| format!("<tr><td>Left {row}</td><td>Right {row}</td></tr>"))
+        .collect();
+    let (_app, mut window, state) = reader(&format!("<table>{rows}</table>"));
+    let right = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .position(|leaf| leaf.text.as_ref() == "Right 0")
+            .unwrap()
+    };
+    let leaves = leaf_bounds(&state);
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // From "Left 0" over to "Right 0".
+    moved(&mut window, &state, Move::WordNext, 2);
+    assert_eq!(state.text().as_deref(), Some("Left 0\tR"));
+    let row = leaves[right + 2].top() - leaves[right].top();
+    let moved = window.update(|window, _| state.visual_page(row * 2., window));
+    assert!(moved.is_some());
+    // Two rows down, still in the right column.
+    let text = state.text().unwrap();
+    assert!(text.ends_with("Left 2\tR"), "{text:?}");
+}
+
+#[test]
+fn j_keeps_to_a_grid_column_from_a_cells_second_paragraph() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td>A</td><td><p>One</p><p>Two</p></td></tr>\
+         <tr><td>B</td><td></td></tr>\
+         <tr><td>C</td><td>Three</td></tr></table>",
+    );
+    let two = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .position(|leaf| leaf.text.as_ref() == "Two")
+            .unwrap()
+    };
+    let viewport = leaf_bounds(&state)[two];
+    assert!(state.start_visual("message", viewport));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("T"));
+    moved(&mut window, &state, Move::Down, 1);
+    // Down the right column to "Three", not across into "B".
+    assert!(state.text().unwrap().ends_with("\tT"), "{:?}", state.text());
+}

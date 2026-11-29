@@ -35,6 +35,7 @@ impl Inbox {
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
         if stroke.key == "c" && modifiers.control && !modifiers.alt && !modifiers.platform {
+            self.visual_g = false;
             return self.copy_reader_selection(cx);
         }
         if self.reader_selection.visual().is_some() && self.session.pane == Pane::Conversation {
@@ -380,11 +381,11 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // `gg`: the first `g` waits for the second; any other key drops it.
+        let g_pending = std::mem::take(&mut self.visual_g);
         let Some(key) = key_from(&event.keystroke) else {
             return true;
         };
-        // `gg`: the first `g` waits for the second; any other key drops it.
-        let g_pending = std::mem::take(&mut self.visual_g);
         // The leader opens which-key as usual, whatever key it is.
         if key == self.session.keymap.leader {
             self.visual_count = 0;
@@ -486,6 +487,9 @@ impl Inbox {
     /// Scroll the conversation by `moved`, as far as the head moved, then
     /// enough more to keep its line, `line` before the scroll, in view.
     fn scroll_reader_with_head(&mut self, moved: gpui::Pixels, line: gpui::Bounds<gpui::Pixels>) {
+        // The keys move the reader now: a held message landing lets go, as
+        // it does when the reader pages.
+        self.release_landing();
         let view = self.conv_scroll.bounds();
         let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
         let offset = f32::from(self.conv_scroll.offset().y);
@@ -513,6 +517,7 @@ impl Inbox {
 
     /// Glide the conversation so the visual head's line stays in view.
     fn reveal_reader_line(&mut self, line: gpui::Bounds<gpui::Pixels>) {
+        self.release_landing();
         let view = self.conv_scroll.bounds();
         let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
         let delta = if line.bottom() > view.bottom() - margin {

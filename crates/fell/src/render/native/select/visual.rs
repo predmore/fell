@@ -591,41 +591,54 @@ impl State {
         let top = from.bounds.top() + from.line_height * line as f32;
         let target = top + distance;
         let down = distance > px(0.);
-        let mut best: Option<(usize, usize, Pixels)> = None;
-        let mut edge: Option<(usize, usize, Pixels)> = None;
+        let mut best: Option<(usize, usize, Pixels, Pixels)> = None;
+        let mut edge: Option<(usize, usize, Pixels, Pixels)> = None;
+        // Lines on one row (table cells side by side): the one under the
+        // column the head keeps.
+        let off_column = |leaf: &Leaf| {
+            if goal < leaf.bounds.left() {
+                leaf.bounds.left() - goal
+            } else if goal > leaf.bounds.right() {
+                goal - leaf.bounds.right()
+            } else {
+                px(0.)
+            }
+        };
         for other in self.siblings(at) {
             let leaf = &self.leaves[other];
+            let aside = off_column(leaf);
             for index in 0..leaf.line_count() {
                 let line_top = leaf.bounds.top() + leaf.line_height * index as f32;
-                // The farthest line in this direction, if none is far enough.
-                let farther = |known: Pixels| {
-                    if down {
+                let same_row = |known: Pixels| (line_top - known).abs() < leaf.line_height / 2.;
+                // Beyond `known` in this direction, or on its row and nearer
+                // the column.
+                let beyond = |known: Pixels, known_aside: Pixels, outward: bool| {
+                    if same_row(known) {
+                        aside < known_aside
+                    } else if down == outward {
                         line_top > known
                     } else {
                         line_top < known
                     }
                 };
-                if edge.is_none_or(|(_, _, known)| farther(known)) {
-                    edge = Some((other, index, line_top));
+                // The farthest line in this direction, if none is far enough.
+                if edge.is_none_or(|(_, _, known, known_aside)| beyond(known, known_aside, true)) {
+                    edge = Some((other, index, line_top, aside));
                 }
                 let reached = if down {
                     line_top >= target
                 } else {
                     line_top <= target
                 };
-                let nearer = |known: Pixels| {
-                    if down {
-                        line_top < known
-                    } else {
-                        line_top > known
-                    }
-                };
-                if reached && best.is_none_or(|(_, _, known)| nearer(known)) {
-                    best = Some((other, index, line_top));
+                if reached
+                    && best
+                        .is_none_or(|(_, _, known, known_aside)| beyond(known, known_aside, false))
+                {
+                    best = Some((other, index, line_top, aside));
                 }
             }
         }
-        let (leaf, index, _) = best.or(edge)?;
+        let (leaf, index, ..) = best.or(edge)?;
         Some(self.on_line(leaf, index, goal, window))
     }
 
@@ -645,17 +658,25 @@ impl State {
         let bottom = top + from.line_height;
         let cell = from.ctx.cell;
         let siblings = self.siblings(at);
-        // A table laid out as a grid: another cell of this row sits beside
-        // this one. Stacked on a narrow screen, its cells read top to
-        // bottom like paragraphs.
-        let grid = cell.is_some_and(|(table, row, column)| {
-            siblings.iter().any(|&other| {
-                let leaf = &self.leaves[other];
-                leaf.ctx
-                    .cell
-                    .is_some_and(|(t, r, c)| t == table && r == row && c != column)
-                    && leaf.bounds.bottom() > from.bounds.top()
-                    && leaf.bounds.top() < from.bounds.bottom()
+        // A table laid out as a grid: somewhere in it, two cells of one row
+        // sit side by side. Stacked on a narrow screen, its cells read top
+        // to bottom like paragraphs.
+        let grid = cell.is_some_and(|(table, ..)| {
+            let in_table: Vec<(u32, u32, Bounds<Pixels>)> = siblings
+                .iter()
+                .filter_map(|&other| {
+                    let leaf = &self.leaves[other];
+                    let (t, row, column) = leaf.ctx.cell?;
+                    (t == table).then_some((row, column, leaf.bounds))
+                })
+                .collect();
+            in_table.iter().any(|&(row, column, bounds)| {
+                in_table.iter().any(|&(other_row, other_column, other)| {
+                    other_row == row
+                        && other_column != column
+                        && other.bottom() > bounds.top()
+                        && other.top() < bounds.bottom()
+                })
             })
         });
         let same_cell = |other: usize| cell.is_some() && self.leaves[other].ctx.cell == cell;
