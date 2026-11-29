@@ -214,17 +214,31 @@ fn continuation_landing(
     let mapped = native.size.height * fraction;
     let fallback = (mapped - px(24.)).max(px(0.));
     let mut exact: Option<Pixels> = None;
+    let mut match_count = 0;
     let mut nearby: Option<Pixels> = None;
     for (top, matched) in headings {
         let y = top - native.top();
-        if matched && exact.is_none_or(|prior| (y - mapped).abs() < (prior - mapped).abs()) {
-            exact = Some(y);
+        if matched {
+            match_count += 1;
+            if exact.is_none_or(|prior| (y - mapped).abs() < (prior - mapped).abs()) {
+                exact = Some(y);
+            }
         }
         if y >= fallback && y <= mapped + view.size.height {
             nearby = Some(nearby.map_or(y, |prior| prior.min(y)));
         }
     }
-    let into_body = exact.or(nearby).unwrap_or(fallback);
+    // Uneven reflow can move a unique title quite far. A repeated title is
+    // weaker evidence and needs to be within half a viewport of the estimate.
+    let match_window = if match_count == 1 {
+        view.size.height.max(native.size.height * 0.1)
+    } else {
+        view.size.height * 0.5
+    };
+    let into_body = exact
+        .filter(|y| (*y - mapped).abs() <= match_window)
+        .or(nearby)
+        .unwrap_or(fallback);
     // The scroll area's bounds start after the subject and any pinned header.
     offset_to_hold(view, body, px(8.) - into_body)
 }
@@ -681,6 +695,45 @@ mod tests {
             );
             assert_eq!(body.top() + px(5_976.) + offset, view.top() + px(8.));
         }
+    }
+
+    #[test]
+    fn continuation_ignores_distant_copies_of_a_repeated_heading() {
+        let view = vertical_bounds(100., 600.);
+        let body = vertical_bounds(250., 12_000.);
+        let headings = [(5_450., true), (6_072., false), (8_000., true)];
+        for (headings, expected) in [
+            (&headings[..], 6_072.),
+            (&[headings[0], headings[2]][..], 5_976.),
+        ] {
+            let offset = continuation_landing(
+                view,
+                body,
+                body,
+                0.5,
+                headings
+                    .iter()
+                    .map(|&(y, matched)| (body.top() + px(y), matched)),
+            );
+            assert_eq!(body.top() + px(expected) + offset, view.top() + px(8.));
+        }
+    }
+
+    #[test]
+    fn continuation_gives_a_unique_heading_room_for_uneven_reflow() {
+        let view = vertical_bounds(100., 400.);
+        let body = vertical_bounds(250., 12_000.);
+        let headings = [(5_300., true), (6_072., false)];
+        let offset = continuation_landing(
+            view,
+            body,
+            body,
+            0.5,
+            headings
+                .into_iter()
+                .map(|(y, matched)| (body.top() + px(y), matched)),
+        );
+        assert_eq!(body.top() + px(5_300.) + offset, view.top() + px(8.));
     }
 
     #[test]

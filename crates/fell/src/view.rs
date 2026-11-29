@@ -12090,6 +12090,7 @@ fn web_message_body(
                     } else {
                         "Continue in simple view"
                     },
+                    live,
                 )
                 .id("continue-in-simple-view")
                 .gap(px(6.))
@@ -12103,7 +12104,6 @@ fn web_message_body(
                 .when(live && !web.preparing_continuation, |row| {
                     row.cursor(gpui::CursorStyle::PointingHand)
                         .hover(|row| row.text_color(rgb(theme.foreground)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |inbox, _, window, cx| {
                             window.focus(&inbox.focus);
                             inbox.click_html_action(&id, Action::ToggleWebView, cx);

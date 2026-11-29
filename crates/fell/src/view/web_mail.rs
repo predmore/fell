@@ -1554,8 +1554,16 @@ pub(super) fn reading_key_chip(theme: &Theme, key: String) -> gpui::Div {
 }
 
 impl Inbox {
+    fn can_use_html_action(&self, id: &str, action: Action) -> bool {
+        self.search_conversation_live()
+            && self.open_thread == self.session.cursor_id
+            // Clicking a row normally takes over the reader before it runs
+            // the action. A repeat must leave the pending continuation alone.
+            && (action != Action::ToggleWebView || !self.web_mail.continue_at.contains_key(id))
+    }
+
     pub(super) fn click_html_action(&mut self, id: &str, action: Action, cx: &mut Context<Self>) {
-        if !self.search_conversation_live() || self.open_thread != self.session.cursor_id {
+        if !self.can_use_html_action(id, action) {
             return;
         }
         if let Some(index) = self
@@ -1579,7 +1587,7 @@ impl Inbox {
     }
 
     fn html_reading_action(&mut self, id: &str, action: Action, cx: &mut Context<Self>) {
-        if !self.search_conversation_live() || self.open_thread != self.session.cursor_id {
+        if !self.can_use_html_action(id, action) {
             return;
         }
         let Some(index) = self
@@ -1648,16 +1656,6 @@ impl Inbox {
             {
                 self.landing
                     .hold_position(&self.session.messages[selected].id, anchor.y);
-            }
-            if self.web_mail.continue_at.contains_key(id)
-                && matches!(
-                    self.web_mail.shown.get(id).map(|shown| &shown.body),
-                    Some(Body::Web(_))
-                )
-            {
-                self.web_mail.clear_native_override(id);
-                cx.notify();
-                return;
             }
             if let Some(position) = self.web_mail.continuation_position(
                 id,
@@ -2449,7 +2447,8 @@ mod tests {
     fn the_continuation_key_frame_keeps_the_web_body_until_warming_finishes() {
         super::super::tests::with_pending_inbox(|inbox, cx| {
             split_view(inbox);
-            let now = Instant::now();
+            inbox.session.pane = Pane::Conversation;
+            inbox.session.message_cursor = 1;
             let source = "<p>Harbour almanac</p>".repeat(CONTINUATION_BATCH * 2 + 3);
             let body = Arc::new(crate::mail_body::prepare_html(&source, &[]));
             let message = &mut inbox.session.messages[1];
@@ -2461,18 +2460,18 @@ mod tests {
                 ..snapshot()
             };
             let mail = Arc::downgrade(&body.web);
-            inbox.web_mail.shown.insert(
-                id.clone(),
-                Shown::new(mail, Some(picture), false, false, None),
-            );
-            inbox
-                .web_mail
-                .continue_in_native(&id, &body.web, (0.5, None), now);
-            let mut render = || {
+            let shown = Shown::new(mail, Some(picture), false, false, None);
+            let height = webview::SNAPSHOT_HEIGHT_LIMIT as f32;
+            let top = f32::from(inbox.conv_scroll.bounds().top());
+            shown.snapshot_geometry.set(Some((top - height, height)));
+            inbox.web_mail.shown.insert(id.clone(), shown);
+            inbox.html_reading_key_action(Action::ToggleWebView, cx);
+            let requested = inbox.web_mail.continue_at[&id].requested;
+            let render = |inbox: &mut Inbox, cx: &mut Context<Inbox>, now| {
                 inbox
                     .web_mail
                     .frames(
-                        std::slice::from_ref(message),
+                        std::slice::from_ref(&inbox.session.messages[1]),
                         (Some(0), &[true], &HashSet::new()),
                         &inbox.theme,
                         440.,
@@ -2482,14 +2481,22 @@ mod tests {
                     .remove(&id)
                     .unwrap()
             };
-            let first = render();
+            let first = render(inbox, cx, requested);
             assert!(matches!(first.body, Body::Web(_)));
             assert!(first.warming_native);
             assert!(!first.preparing_continuation);
             assert!(first.continuation_batch.is_none());
+            inbox.click_html_action(&id, Action::ToggleWebView, cx);
+            assert_eq!(inbox.web_mail.continue_at[&id].requested, requested);
+            assert!(inbox.web_mail.continue_at[&id].acknowledged);
+            let loading_at = requested + CONTINUATION_FEEDBACK;
+            let loading = render(inbox, cx, loading_at);
+            assert!(loading.preparing_continuation);
+            inbox.html_reading_key_action(Action::ToggleWebView, cx);
+            assert_eq!(inbox.web_mail.continue_at[&id].requested, requested);
             let mut warmed = 0;
             loop {
-                let frame = render();
+                let frame = render(inbox, cx, loading_at);
                 let Some(batch) = frame.continuation_batch else {
                     assert!(matches!(frame.body, Body::Native));
                     assert!(frame.continuation.is_some());
@@ -2502,6 +2509,13 @@ mod tests {
                 batch.prepared.set(warmed);
             }
             assert_eq!(warmed, body.folded.document.blocks.len());
+            inbox.html_reading_key_action(Action::ToggleWebView, cx);
+            assert!(!inbox.web_mail.show_native_for.contains(&id));
+            assert!(
+                inbox
+                    .web_mail
+                    .prefers_web(&id, Some("newer@example.test"), &body)
+            );
         });
     }
 
