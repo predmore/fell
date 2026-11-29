@@ -36,6 +36,17 @@ pub struct StoredCompose {
     pub reply: ReplyParts,
 }
 
+impl StoredCompose {
+    pub(crate) fn saved_edit_digest(&self, review: Option<&StoredReview>) -> [u8; 32] {
+        if let Some(review) = review {
+            return super::digest::sha256(review.text.as_bytes());
+        }
+        // Older drafts can predate compose_review. Use the same source a
+        // reopened editor reconstructs from the locally stored draft.
+        super::digest::sha256(write_draft(&self.fields, &self.body).as_bytes())
+    }
+}
+
 /// One compose draft as the inbox's drafts list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftSummary {
@@ -888,14 +899,19 @@ impl Store {
         let mut drafts = Vec::with_capacity(rows.len());
         for (in_reply_to, quote_text, attempted, local_failure, mut draft) in rows {
             if !draft.maybe_sent {
-                let status = if attempted && let Some(current) = self.load_compose(&draft.id)? {
-                    let digest = super::server::digest(&current, &current.files);
+                let current = if attempted || local_failure.is_some() {
+                    self.load_compose(&draft.id)?
+                } else {
+                    None
+                };
+                let status = if attempted && let Some(current) = &current {
+                    let digest = super::server::digest(current, &current.files);
                     crate::outbox::drafts::save_status(
                         self,
                         account_id,
                         &draft.id,
                         &digest,
-                        super::server::has_content(&current),
+                        super::server::has_content(current),
                     )?
                 } else {
                     None
@@ -906,8 +922,10 @@ impl Store {
                 let saved_text_digest = if server_failed
                     || (status != Some(DraftSaveStatus::Server) && local_failure.is_some())
                 {
-                    self.load_compose_review(&draft.id)?
-                        .map(|review| super::digest::sha256(review.text.as_bytes()))
+                    let review = self.load_compose_review(&draft.id)?;
+                    current
+                        .as_ref()
+                        .map(|draft| draft.saved_edit_digest(review.as_ref()))
                 } else {
                     None
                 };

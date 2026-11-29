@@ -6133,7 +6133,17 @@ fn undo_after_server_draft_expunge_replaces_the_local_failure() {
 
     queue_draft_body(&hub, "Original");
     assert!(fx.replay().draft_copy_placed);
-    queue_draft_body(&hub, "Hi ![chart](chart.png)");
+    fx.store.set_write_back(&fx.account.id, false).unwrap();
+    queue_draft_body(&hub, "Updated text");
+    fx.store.set_write_back(&fx.account.id, true).unwrap();
+    let current = fx.store.load_compose("draft-test").unwrap().unwrap();
+    let review = fx.store.load_compose_review("draft-test").unwrap().unwrap();
+    crate::outbox::drafts::record_local_failure(
+        fx.store.connection(),
+        "draft-test",
+        Some(current.saved_edit_digest(Some(&review))),
+    )
+    .unwrap();
     let failed = read();
     assert!(failed.server_save_failed);
 
@@ -6155,6 +6165,50 @@ fn undo_after_server_draft_expunge_replaces_the_local_failure() {
     )
     .unwrap();
     assert!(!read().not_on_server);
+}
+
+#[test]
+fn undo_keeps_a_server_draft_with_missing_attachments_local() {
+    for legacy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+        let hub = draft_hub(&dir.path().join("drafts"), &fx);
+
+        queue_draft_body(&hub, "Original");
+        assert!(fx.replay().draft_copy_placed);
+        let incomplete = "Hi ![chart](chart.png)";
+        queue_draft_body(&hub, incomplete);
+        if legacy {
+            // Emulate a draft that predates stored review and failure data.
+            let conn = fx.store.connection();
+            for table in ["compose_review", "server_draft_failures"] {
+                conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
+            }
+        }
+
+        fx.store
+            .discard_compose_drafts(&fx.account.id, &["draft-test".into()])
+            .unwrap();
+        assert_eq!(fx.replay().sent, 1);
+        assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+        fx.store.undo(&fx.account.id).unwrap();
+
+        let read = || {
+            fx.store
+                .unsent_compose_drafts(&fx.account.id)
+                .unwrap()
+                .remove(0)
+        };
+        let restored = read();
+        assert_eq!(restored.body.trim_end(), incomplete);
+        assert!(restored.not_on_server && restored.server_save_failed);
+        assert_eq!(fx.replay().sent, 0);
+        assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+
+        queue_draft_body(&hub, "Hi");
+        assert!(fx.replay().draft_copy_placed);
+        assert!(!read().not_on_server);
+    }
 }
 
 #[test]

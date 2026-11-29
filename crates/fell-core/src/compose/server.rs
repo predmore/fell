@@ -70,6 +70,39 @@ impl Store {
     ) -> Result<Option<DraftSaveStatus>> {
         outbox::drafts::save_status(self, account, draft, digest, false)
     }
+
+    /// Undo only has the durable draft. Validate its references against the
+    /// attachment bytes saved with that revision before building an APPEND.
+    pub(crate) fn restored_attachment_failure(
+        &self,
+        draft: &mut StoredCompose,
+    ) -> Result<Option<[u8; 32]>> {
+        let review = self.load_compose_review(&draft.id)?;
+        let parsed = review
+            .as_ref()
+            .map(|review| super::frontmatter::parse_draft(&review.text))
+            .transpose();
+        let Ok(parsed) = parsed else {
+            return Ok(Some(draft.saved_edit_digest(review.as_ref())));
+        };
+        let declared = parsed.as_ref().map_or(&draft.fields.attachments, |parsed| {
+            &parsed.fields.attachments
+        });
+        let inline = workspace::inline_image_paths(&draft.body);
+        let missing = declared
+            .iter()
+            .map(|file| &file.path)
+            .chain(&inline)
+            .any(|path| !draft.files.iter().any(|file| &file.path == path));
+        let total = draft.files.iter().map(|file| file.bytes.len() as u64).sum();
+        if missing || !workspace::limit_issues(draft.files.len(), total).is_empty() {
+            return Ok(Some(draft.saved_edit_digest(review.as_ref())));
+        }
+        for file in &mut draft.files {
+            file.inline = inline.contains(&file.path);
+        }
+        Ok(None)
+    }
 }
 
 const DEBOUNCE_MS: u64 = 5_000;
