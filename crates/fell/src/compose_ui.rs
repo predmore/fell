@@ -8973,7 +8973,7 @@ mod tests {
         let hub = std::sync::Arc::new(fell_core::compose::DraftHub::new());
         let mut app = gpui::TestAppContext::single();
         let (view, cx) = app.add_window_view(|_, cx| {
-            super::ComposeView::new(hub, "draft".into(), folder.path().into(), cx)
+            super::ComposeView::new(hub, "draft", folder.path().into(), cx)
         });
         view.update(cx, |view, cx| {
             view.status = "kept the edit".into();
