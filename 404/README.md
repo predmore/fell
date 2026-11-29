@@ -10,10 +10,11 @@ Demo mailbox in headless Sway (fell-dev), 1440 × 900 and a 760 × 900 narrow wi
 | `narrow-rewrap.png` | At 520 px the text rewraps ("shared sheet" moves to the next line) and the selection follows its text. |
 | `dark-copied.png` | Ctrl-c: the "Copied" notice in the status bar. |
 | `dark-word.png`, `dark-paragraph.png` | A double-click selects "Heron". A triple-click selects the two-line paragraph. |
-| `dark-menu.png`, `light-menu.png` | Right-click over a selection: Copy (ctrl-c). |
+| `dark-menu.png`, `light-menu.png` | Right-click over a selection: Copy (ctrl-c), in the app's popup colours. |
+| `dark-menu-hover.png` | The same row under the pointer. |
 | `copied.txt` | What Ctrl-c put on the clipboard for the drag. `wl-paste -p` returned the same text from the primary selection. |
 
-Selected text is recoloured to reach WCAG AA on the highlight (dimmed history and links included), blended with the highlight's fade.
+Selected text is recoloured to reach WCAG AA on the highlight (dimmed history and links included), blended with the highlight's fade. Each line is painted in its own colours outside the selected glyphs and in the recoloured ones inside them, so the shaping cache is untouched. The motion strips were taken one build earlier, before this painting change; the fades are the same.
 
 ## Motion strips (1/10 clock)
 
