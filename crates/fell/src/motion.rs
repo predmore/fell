@@ -379,6 +379,31 @@ impl LayerSwap {
     }
 }
 
+/// One piece of content replacing another in the same place, such as a
+/// setting's value. The new layer arrives from [`ARRIVE_FROM`] over
+/// [`FADE`] while the old one fades out over [`QUICK`] on top of it, so the
+/// slot never shows an empty frame and the old text is gone early.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrossFade {
+    started: Instant,
+}
+
+impl CrossFade {
+    /// `None` when motion is reduced: the new content shows at once.
+    pub fn start(motion: Motion, now: Instant) -> Option<Self> {
+        motion.start(FADE, now).map(|_| Self { started: now })
+    }
+
+    /// The outgoing and incoming opacities, or `None` once settled.
+    pub fn frame(self, now: Instant) -> Option<(f32, f32)> {
+        let incoming = Transition::new(self.started, FADE);
+        incoming.running(now).then(|| {
+            let outgoing = Transition::new(self.started, QUICK).remaining(now);
+            (outgoing, lerp(ARRIVE_FROM, 1.0, incoming.progress(now)))
+        })
+    }
+}
+
 /// Eased progress of an optional transition: 1 (the end state) when there is none.
 pub fn progress(transition: Option<&Transition>, now: Instant) -> f32 {
     transition.map_or(1.0, |transition| transition.progress(now))
@@ -1102,6 +1127,25 @@ impl<R: Clone> ListShift<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cross_fade_never_passes_through_an_empty_frame() {
+        let start = Instant::now();
+        assert!(CrossFade::start(Motion::new(false), start).is_none());
+        let fade = CrossFade::start(Motion::new(true), start).unwrap();
+        assert_eq!(fade.frame(start), Some((1.0, ARRIVE_FROM)));
+        let mut last_incoming = 0.0;
+        for ms in 0..120 {
+            let (outgoing, incoming) = fade.frame(start + Duration::from_millis(ms)).unwrap();
+            assert!(incoming >= ARRIVE_FROM && incoming >= last_incoming);
+            assert!(outgoing.max(incoming) >= ARRIVE_FROM);
+            if ms >= 80 {
+                assert_eq!(outgoing, 0.0);
+            }
+            last_incoming = incoming;
+        }
+        assert_eq!(fade.frame(start + FADE), None);
+    }
 
     #[test]
     fn first_row_arrival_opens_the_gap_from_the_first_painted_frame() {

@@ -21,7 +21,7 @@ use super::{FontOpt, Inbox};
 use crate::keymap::KeyId;
 use crate::model::Overlay;
 use crate::model::settings::{self as nav, Availability, Page, Request, Row, Section};
-use crate::motion::{self, Glide, LayerSwap, Motion, SwapFrame, Transition};
+use crate::motion::{self, CrossFade, Glide, Motion, Transition};
 use crate::onboarding::SetupTarget;
 use crate::settings::{self, Edit, Snapshot, Values};
 use crate::{embeddings, mailbox, theme};
@@ -90,7 +90,7 @@ pub(super) struct View {
     edits: Option<mpsc::UnboundedSender<Edit>>,
     scroll: ScrollHandle,
     scroll_glide: Option<Glide>,
-    fade: Option<(Snapshot, LayerSwap)>,
+    fade: Option<(Snapshot, CrossFade)>,
     notice_generation: Option<u64>,
     reveal_index_selection: bool,
     selection: Option<(Page, usize)>,
@@ -543,10 +543,7 @@ impl View {
 
     fn value_fade(&self, now: Instant) -> Option<(&Snapshot, f32, f32)> {
         let (old, fade) = self.fade.as_ref()?;
-        let (outgoing, incoming) = match fade.frame(now)? {
-            SwapFrame::Leaving(opacity) => (opacity, 0.),
-            SwapFrame::Arriving(opacity) => (0., opacity),
-        };
+        let (outgoing, incoming) = fade.frame(now)?;
         Some((old, outgoing, incoming))
     }
 
@@ -735,10 +732,8 @@ impl Inbox {
         if self.session.overlay == Overlay::Settings
             && let Some(old) = old
         {
-            let half = motion::FADE / 2;
             self.settings_view.fade =
-                LayerSwap::start(next_motion, self.motion.clock.now(), half, half)
-                    .map(|fade| (old, fade));
+                CrossFade::start(next_motion, self.motion.clock.now()).map(|fade| (old, fade));
         }
         if before.notifications != next.notifications {
             self.session.notification_mode = Some(next.notifications);
