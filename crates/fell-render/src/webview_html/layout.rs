@@ -1378,6 +1378,7 @@ enum Layout {
         height: f32,
         min_height: f32,
         inline: bool,
+        reader_caption: bool,
         padding: [Length; 4],
         margin: [Length; 4],
         border: Borders,
@@ -1994,6 +1995,7 @@ impl Layout {
                     min_height
                 },
                 inline: !matches!(display, Some("block")),
+                reader_caption: element.attr("data-fell-reader-image-line").is_some(),
                 padding,
                 margin,
                 border,
@@ -2229,6 +2231,7 @@ impl Layout {
                 width_percent,
                 height,
                 min_height,
+                reader_caption,
                 padding,
                 margin,
                 border,
@@ -2239,12 +2242,15 @@ impl Layout {
                     insets(*padding, border.pixels(style), width, font);
                 let available = (width - left - right).max(1.);
                 let drawn = width_percent.map_or(*natural, |percent| width * percent);
-                Measured {
-                    height: (height * (drawn.min(available) / natural))
+                let height = if *reader_caption && let Some(line) = style.native_line_height {
+                    line
+                } else {
+                    (height * (drawn.min(available) / natural))
                         .max(*min_height)
                         .min(style.image_limit)
-                        + top
-                        + bottom,
+                };
+                Measured {
+                    height: height + top + bottom,
                     above: margin[0].resolve(width, font),
                     below: margin[2].resolve(width, font),
                 }
@@ -2973,6 +2979,7 @@ fn height_estimates_cap_image_hints_and_total_layout() {
         height: 10_000_000.,
         min_height: 0.,
         inline: true,
+        reader_caption: false,
         padding: [ZERO; 4],
         margin: [ZERO; 4],
         border: Borders {
