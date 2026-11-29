@@ -1,13 +1,18 @@
 //! Copying reader text: `Ctrl-c` and `Ctrl-Shift-c`, `Esc` to let go of a
-//! selection, and the right-click menu. The selection itself lives in
-//! [`crate::render::ReaderSelection`].
+//! selection, the right-click menu, and keyboard visual mode (`v`). The
+//! selection itself lives in [`crate::render::ReaderSelection`].
 
 use gpui::{
     ClipboardItem, Context, KeyDownEvent, MouseButton, Window, anchored, deferred, div, prelude::*,
     px, rgb,
 };
 
-use super::{Inbox, Overlay, Pane};
+use super::{Inbox, Overlay, Pane, key_from};
+use crate::keymap::KeyId;
+use crate::render::{SelectionMove as Move, VisualKind};
+
+/// Space kept between the visual head's line and the reader's edges.
+const REVEAL_MARGIN_PX: f32 = 48.;
 
 /// Pixels the menu rises through as it fades in.
 const MENU_RISE_PX: f32 = 3.;
@@ -18,6 +23,7 @@ impl Inbox {
     pub(super) fn reader_selection_key(
         &mut self,
         event: &KeyDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.session.overlay != Overlay::None || !self.session.chord.is_empty() {
@@ -27,6 +33,9 @@ impl Inbox {
         let modifiers = stroke.modifiers;
         if stroke.key == "c" && modifiers.control && !modifiers.alt && !modifiers.platform {
             return self.copy_reader_selection(cx);
+        }
+        if self.reader_selection.visual().is_some() && self.session.pane == Pane::Conversation {
+            return self.reader_visual_key(event, window, cx);
         }
         // Esc lets go of a selection while the reader has the keys.
         if stroke.key == "escape"
@@ -152,4 +161,112 @@ pub(crate) fn menu_text(theme: &crate::theme::Theme, hovered: bool) -> (u32, u32
     let readable = |color| crate::theme::ensure_all(color, &[fill], crate::theme::TEXT_CONTRAST);
     // The key starts from the dimmed colour so it stays behind the label.
     (readable(label), readable(theme.dimmed))
+}
+
+impl Inbox {
+    /// `v`: select text in the focused message from the keyboard.
+    pub(super) fn start_reader_visual(&mut self, cx: &mut Context<Self>) {
+        self.visual_count = 0;
+        let Some(message) = self.session.messages.get(self.session.message_cursor) else {
+            return;
+        };
+        let viewport = self.conv_scroll.bounds();
+        if !self.reader_selection.start_visual(&message.id, viewport) {
+            self.session
+                .show_toast("No text to select in this message", false);
+            self.expire_action_notice(cx);
+        }
+        cx.notify();
+    }
+
+    /// Keys while visual mode is on: motions (with a count), `o`, `v` and
+    /// `V`, `y` to copy, `Esc` to leave. Reply keys, the leader, the
+    /// palette and paging keep working; anything else is held so a stray
+    /// key cannot act on the conversation.
+    fn reader_visual_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(key) = key_from(&event.keystroke) else {
+            return true;
+        };
+        let count = self.visual_count.max(1);
+        let motion = match key {
+            KeyId::Char(digit @ '1'..='9') => {
+                self.visual_count =
+                    self.visual_count.saturating_mul(10) + digit.to_digit(10).unwrap_or(0) as usize;
+                return true;
+            }
+            KeyId::Char('0') if self.visual_count > 0 => {
+                self.visual_count = self.visual_count.saturating_mul(10);
+                return true;
+            }
+            KeyId::Char('h') | KeyId::Left => Some(Move::Left),
+            KeyId::Char('l') | KeyId::Right => Some(Move::Right),
+            KeyId::Char('w') => Some(Move::WordNext),
+            KeyId::Char('b') => Some(Move::WordBack),
+            KeyId::Char('e') => Some(Move::WordEnd),
+            KeyId::Char('j') | KeyId::Down => Some(Move::Down),
+            KeyId::Char('k') | KeyId::Up => Some(Move::Up),
+            KeyId::Char('0') | KeyId::Home => Some(Move::LineStart),
+            KeyId::Char('$') | KeyId::End => Some(Move::LineEnd),
+            KeyId::Char('}') => Some(Move::ParagraphNext),
+            KeyId::Char('{') => Some(Move::ParagraphBack),
+            KeyId::Char('o') => Some(Move::SwapEnds),
+            _ => None,
+        };
+        self.visual_count = 0;
+        if let Some(motion) = motion {
+            if let Some(line) = self.reader_selection.visual_move(motion, count, window) {
+                self.reveal_reader_line(line);
+            }
+            cx.notify();
+            return true;
+        }
+        match key {
+            KeyId::Char('y') => {
+                self.copy_reader_selection(cx);
+                self.reader_selection.end_visual();
+            }
+            KeyId::Escape => self.reader_selection.end_visual(),
+            KeyId::Char('v') => match self.reader_selection.visual() {
+                Some(VisualKind::Char) => self.reader_selection.end_visual(),
+                _ => self.reader_selection.set_visual_kind(VisualKind::Char),
+            },
+            KeyId::Char('V') => match self.reader_selection.visual() {
+                Some(VisualKind::Line) => self.reader_selection.end_visual(),
+                _ => self.reader_selection.set_visual_kind(VisualKind::Line),
+            },
+            // Replies, the palette, the leader and paging act as usual.
+            KeyId::Char('r' | 'R' | 'f' | ':')
+            | KeyId::Ctrl(_)
+            | KeyId::CtrlShiftP
+            | KeyId::Space
+            | KeyId::Leader => return false,
+            _ => {}
+        }
+        cx.notify();
+        true
+    }
+
+    /// Glide the conversation so the visual head's line stays in view.
+    fn reveal_reader_line(&mut self, line: gpui::Bounds<gpui::Pixels>) {
+        let view = self.conv_scroll.bounds();
+        let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
+        let delta = if line.bottom() > view.bottom() - margin {
+            line.bottom() - (view.bottom() - margin)
+        } else if line.top() < view.top() + margin {
+            line.top() - (view.top() + margin)
+        } else {
+            return;
+        };
+        let offset = f32::from(self.conv_scroll.offset().y);
+        let max = f32::from(self.conv_scroll.max_offset().height);
+        let target = (offset - f32::from(delta)).clamp(-max, 0.);
+        if target != offset {
+            self.glide_conversation(offset, target);
+        }
+    }
 }

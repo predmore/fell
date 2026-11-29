@@ -24,8 +24,8 @@ mod select;
 pub(crate) use links::SnapshotLinks;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
 pub(crate) use select::{
-    Lead, ReaderSelection, Scope as SelectionScope, TextCtx, group as selection_group,
-    release as selection_release,
+    Lead, Move as SelectionMove, ReaderSelection, Scope as SelectionScope, TextCtx, VisualKind,
+    group as selection_group, release as selection_release,
 };
 
 /// Decoded inline images for one message.

@@ -3585,7 +3585,8 @@ impl Session {
                     ..Step::default()
                 };
             }
-            Action::FocusLinks => {
+            Action::CopySelection => self.count.clear(),
+            Action::ReaderVisual | Action::FocusLinks => {
                 self.count.clear();
                 self.leave_attachments();
                 if self.pane == Pane::List

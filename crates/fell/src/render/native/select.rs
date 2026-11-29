@@ -505,6 +505,23 @@ impl Leaf {
         }
     }
 
+    /// The visual line holding `offset`, and its byte range.
+    fn line_of(&self, offset: usize) -> (usize, Range<usize>) {
+        let count = self.line_count();
+        let mut line = 0;
+        for at in 0..count {
+            if self.line_range(at).start <= offset {
+                line = at;
+            } else {
+                break;
+            }
+        }
+        if count == 0 {
+            return (0, offset..offset);
+        }
+        (line, self.line_range(line))
+    }
+
     fn rtl(&self) -> bool {
         matches!(self.lines, Lines::Mail { rtl: true, .. })
     }
@@ -647,6 +664,8 @@ enum Unit {
     Char,
     Word,
     Paragraph,
+    /// Whole visual lines: keyboard `V`.
+    Line,
 }
 
 #[derive(Clone, Debug)]
@@ -656,6 +675,9 @@ struct Selection {
     anchor: (TextPoint, TextPoint),
     head: TextPoint,
     unit: Unit,
+    /// The character at the far end is selected too, as a keyboard
+    /// cursor sits on a character: vim's visual mode.
+    inclusive: bool,
 }
 
 /// Leaf indices and offsets of a selection's ends this frame.
@@ -704,6 +726,10 @@ struct State {
     pointer: Option<Point<Pixels>>,
     menu: Option<Menu>,
     menu_leaving: Option<(Point<Pixels>, f32, Option<Transition>)>,
+    /// Keyboard visual mode, while on.
+    visual: Option<visual::Visual>,
+    /// `v` before the reader drew: start in this message on the next frame.
+    visual_request: Option<SharedString>,
     now: Option<Instant>,
     motion: Option<Motion>,
     color: u32,
@@ -835,6 +861,8 @@ impl ReaderSelection {
         state.press = None;
         state.menu = None;
         state.menu_leaving = None;
+        state.visual = None;
+        state.visual_request = None;
     }
 
     /// Drop the context menu at once: something now covers it.
@@ -920,13 +948,19 @@ impl State {
         let a0 = self.resolve(&selection.anchor.0)?;
         let a1 = self.resolve(&selection.anchor.1)?;
         let head = self.resolve(&selection.head)?;
-        Some(if head < a0 {
+        let (start, (last, end)) = if head < a0 {
             (self.widen(head, selection.unit, true), a1)
         } else if head > a1 {
             (a0, self.widen(head, selection.unit, false))
         } else {
             (a0, a1)
-        })
+        };
+        let end = if selection.inclusive {
+            visual::next_grapheme(&self.leaves[last].text, end)
+        } else {
+            end
+        };
+        Some((start, (last, end)))
     }
 
     fn has_text(&self) -> bool {
@@ -955,6 +989,7 @@ impl State {
                 word_at(text, floor_char(text, probe))
             }
             Unit::Paragraph => paragraph_at(text, offset),
+            Unit::Line => self.leaves[at].line_of(offset).1,
         };
         (at, if start { range.start } else { range.end })
     }
@@ -1041,6 +1076,8 @@ impl State {
     fn press(&mut self, event: &MouseDownEvent, window: &Window) {
         DRAGGED.set(false);
         self.close_menu();
+        // The mouse takes over from the keyboard.
+        self.visual = None;
         self.pointer = Some(event.position);
         // Shift-click extends within the selection's own message.
         if event.modifiers.shift
@@ -1100,6 +1137,7 @@ impl State {
             head: anchor.1.clone(),
             anchor,
             unit,
+            inclusive: false,
         });
         self.press = Some(Press {
             origin: event.position,
@@ -1136,6 +1174,7 @@ impl State {
                 anchor: (start.clone(), start.clone()),
                 head: start,
                 unit: Unit::Char,
+                inclusive: false,
             });
         }
         self.follow_pointer(window)
@@ -1205,7 +1244,7 @@ impl State {
 
     /// After the leaves registered: find the selection's ends among them.
     /// A selection whose text is no longer drawn is gone.
-    fn settle(&mut self, window: &mut Window) {
+    fn settle(&mut self, window: &mut Window, viewport: Bounds<Pixels>) {
         self.follow_pointer(window);
         self.current_span = self
             .current
@@ -1225,6 +1264,14 @@ impl State {
         {
             self.current = None;
             self.arriving = None;
+            self.visual = None;
+        }
+        if let Some(group) = self.visual_request.take() {
+            self.start_visual(&group, viewport);
+            self.current_span = self
+                .current
+                .as_ref()
+                .and_then(|current| self.span_of(current));
         }
         self.leaving_span = self
             .leaving
@@ -1698,7 +1745,7 @@ impl Element for Scope {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.state.0.borrow_mut().settle(window);
+        self.state.0.borrow_mut().settle(window, hitbox.bounds);
         let child = &mut self.child;
         with_active(&self.state, None, || child.paint(window, cx));
         let dragging = {
@@ -1835,6 +1882,9 @@ fn write_primary(state: &ReaderSelection, cx: &mut App) {
         cx.write_to_primary(ClipboardItem::new_string(text));
     }
 }
+
+mod visual;
+pub(crate) use visual::{Move, VisualKind};
 
 #[cfg(test)]
 mod tests;

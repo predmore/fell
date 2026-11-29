@@ -631,3 +631,83 @@ fn a_nested_list_and_inline_code_copy_as_they_read() {
         Some("1. Keep Compact behind a setting.\n  1. Only if someone asks.\n2. Drop Roomy.")
     );
 }
+
+fn whole() -> Bounds<Pixels> {
+    Bounds {
+        origin: point(px(0.), px(0.)),
+        size: gpui::size(px(4000.), px(4000.)),
+    }
+}
+
+fn moved(window: &mut VisualTestContext, state: &ReaderSelection, motion: Move, count: usize) {
+    window.update(|window, _| {
+        state.visual_move(motion, count, window);
+    });
+}
+
+#[test]
+fn visual_mode_starts_on_a_character_and_moves_by_words() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("S"));
+    moved(&mut window, &state, Move::WordNext, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships o"));
+    moved(&mut window, &state, Move::WordEnd, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships on"));
+    moved(&mut window, &state, Move::WordNext, 2);
+    assert_eq!(state.text().as_deref(), Some("Ships on Monday f"));
+    moved(&mut window, &state, Move::WordBack, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships on M"));
+    moved(&mut window, &state, Move::LineEnd, 1);
+    assert_eq!(
+        state.text().as_deref(),
+        Some("Ships on Monday from the harbour.")
+    );
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::Right, 6);
+    assert_eq!(state.text().as_deref(), Some("on Monday from the harbour."));
+    state.end_visual();
+    assert_eq!(state.visual(), None);
+    assert_eq!(state.text(), None);
+}
+
+#[test]
+fn visual_lines_and_paragraphs_cross_blocks_within_the_message() {
+    let (_app, mut window, state) =
+        reader("<p>First paragraph here.</p><p>Second one.</p><p>Third and last.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::Down, 1);
+    let text = state.text().unwrap();
+    assert!(text.starts_with("First paragraph here.\n\nS"), "{text:?}");
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with("\n\nT"));
+    state.set_visual_kind(VisualKind::Line);
+    assert_eq!(
+        state.text().as_deref(),
+        Some("First paragraph here.\n\nSecond one.\n\nThird and last.")
+    );
+    moved(&mut window, &state, Move::Up, 2);
+    assert_eq!(state.text().as_deref(), Some("First paragraph here."));
+    // A motion past the message's last character stays on it.
+    moved(&mut window, &state, Move::Down, 9);
+    assert!(state.text().unwrap().ends_with("Third and last."));
+}
+
+#[test]
+fn a_mouse_selection_carries_into_visual_mode_and_a_press_ends_it() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let to = point(x_of(&mut window, &state, 0, 5), y);
+    drag(&mut window, point(leaf.left(), y), to);
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    assert!(state.start_visual("message", whole()));
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    moved(&mut window, &state, Move::WordNext, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships o"));
+    click(&mut window, point(leaf.right() - px(2.), y), 1);
+    assert_eq!(state.visual(), None);
+}

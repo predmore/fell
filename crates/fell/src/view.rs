@@ -885,6 +885,8 @@ struct Inbox {
     native_scroll_adjustment: Rc<Cell<Option<gpui::Pixels>>>,
     /// Text selected in the reader.
     reader_selection: crate::render::ReaderSelection,
+    /// A count typed in reader visual mode, as in `3w`.
+    visual_count: usize,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1186,6 +1188,7 @@ impl Inbox {
             conv_scroll: ScrollHandle::new(),
             native_scroll_adjustment: Rc::default(),
             reader_selection: crate::render::ReaderSelection::default(),
+            visual_count: 0,
             preview_padding: false,
             preview_laid_out: false,
             renderer_tail: None,
@@ -5519,7 +5522,7 @@ impl Inbox {
             window.defer(cx, |window, cx| window.draw(cx).clear());
             return;
         }
-        if self.reader_selection_key(event, cx) {
+        if self.reader_selection_key(event, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -5794,6 +5797,15 @@ impl Inbox {
             && self.session.overlay == Overlay::None
         {
             self.queue_link_focus(false);
+        }
+        if step.action == Some(Action::ReaderVisual)
+            && self.session.pane == Pane::Conversation
+            && self.session.overlay == Overlay::None
+        {
+            self.start_reader_visual(cx);
+        }
+        if step.action == Some(Action::CopySelection) {
+            self.copy_reader_selection(cx);
         }
         if step.toggle_frame_times {
             self.toggle_frame_times(cx);
@@ -7207,6 +7219,7 @@ impl Render for Inbox {
             };
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
         status_labels.image_failure = image_failure;
+        status_labels.reader_visual = self.reader_selection.visual().is_some();
         status_labels.pan_focused = self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.web_mail.pan_focused();
@@ -15083,6 +15096,8 @@ struct StatusLabels {
 
 struct StatusLabelsFrame {
     pan_focused: bool,
+    /// Keyboard visual mode is selecting reader text.
+    reader_visual: bool,
     image_failure: Option<web_mail::ImageFailurePaint>,
     current: StatusLabel,
     outgoing: Option<(StatusLabel, f32)>,
@@ -15120,6 +15135,7 @@ impl StatusLabels {
         }
         StatusLabelsFrame {
             pan_focused: false,
+            reader_visual: false,
             image_failure: None,
             current: next,
             count_fade: self
@@ -15224,6 +15240,8 @@ fn status_bar(
     let width = width - readout_room;
     let mode = if labels.pan_focused {
         "wide"
+    } else if labels.reader_visual {
+        "visual"
     } else {
         session.mode_label()
     };
