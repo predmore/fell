@@ -80,6 +80,12 @@ struct ImageFeedback {
     failure_until: Rc<Cell<Option<Instant>>>,
 }
 
+impl ImageFeedback {
+    fn matches(&self, id: &str, mail: &Arc<WebMail>) -> bool {
+        self.id == id && Weak::ptr_eq(&self.mail, &Arc::downgrade(mail))
+    }
+}
+
 pub(super) struct ImageNotice {
     pub toast: Toast,
     pub failure_paint: Option<ImageFailurePaint>,
@@ -1448,9 +1454,8 @@ impl Reader {
     ) -> Option<ImageNotice> {
         let feedback = self.image_feedback.take()?;
         if !session.messages.iter().any(|message| {
-            message.id == feedback.id
-                && message.expanded
-                && matches!(&message.rich, Rich::Html(body) if Weak::ptr_eq(&feedback.mail, &Arc::downgrade(&body.web)))
+            message.expanded
+                && matches!(&message.rich, Rich::Html(body) if feedback.matches(&message.id, &body.web))
         }) {
             return None;
         }
@@ -2129,10 +2134,16 @@ impl Reader {
                 Prompt::Blocked { verified }
             } else if !web {
                 Prompt::Native { always }
+            } else if entry.is_none()
+                && (!always
+                    || self
+                        .image_feedback
+                        .as_ref()
+                        .is_some_and(|feedback| feedback.matches(&key.id, &key.mail)))
+            {
+                Prompt::Loading { verified, always }
             } else if always {
                 Prompt::AllowedSender
-            } else if entry.is_none() {
-                Prompt::Loading { verified, always }
             } else {
                 Prompt::AllowedOnce { verified }
             }
@@ -2959,6 +2970,71 @@ mod tests {
                 (Some(message.email.clone()), Arc::downgrade(&body.web)),
             );
             assert!(key(reader).images);
+        });
+    }
+
+    #[test]
+    fn sender_image_action_reports_the_pending_web_snapshot() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.html_reading_action("newer", Action::ToggleWebView, cx);
+            inbox.html_reading_action("newer", Action::AllowSenderImages, cx);
+            let reader = &mut inbox.web_mail;
+            let message = &inbox.session.messages[1];
+            let Rich::Html(body) = &message.rich else {
+                panic!("HTML fixture")
+            };
+            assert!(reader.prefers_message_web(message));
+            let key = reader.key(message, body, &inbox.theme, 600, false);
+            assert!(key.images);
+            let pending = reader.image_prompt(&key, true, true, true);
+            assert!(matches!(
+                pending,
+                Some(Prompt::Loading {
+                    verified: true,
+                    always: true,
+                })
+            ));
+
+            let mut other = key.clone();
+            other.id = "older".into();
+            assert!(matches!(
+                reader.image_prompt(&other, true, true, true),
+                Some(Prompt::AllowedSender)
+            ));
+
+            let mut shown = Shown::new(Arc::downgrade(&body.web), None, false, false, pending);
+            shown.image_consent = true;
+            let now = Instant::now();
+            let session = &inbox.session;
+            let mut frames = HashMap::from([(key.id.clone(), shown.frame(now))]);
+            let visible = reader
+                .image_feedback
+                .as_ref()
+                .unwrap()
+                .banner_visible
+                .clone();
+            visible.set(Some(true));
+            assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
+            visible.set(Some(false));
+            assert_eq!(
+                reader
+                    .image_notice(session, &mut frames, now, cx)
+                    .map(|notice| notice.toast),
+                Some(Toast::plain("Loading images…", false)),
+            );
+
+            reader.cache.push_back(Cached {
+                key: key.clone(),
+                picture: Some(snapshot()),
+                overflow: None,
+                image_failure: None,
+            });
+            shown.prompt = reader.image_prompt(&key, true, true, true);
+            assert!(matches!(shown.prompt, Some(Prompt::AllowedSender)));
+            frames.insert(key.id, shown.frame(now));
+            assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
+            assert!(reader.image_feedback.is_none());
         });
     }
 
