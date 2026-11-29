@@ -2150,6 +2150,10 @@ impl Reader {
                     let position = shown.web_position.get_or_insert_with(Default::default);
                     frame.web_probes = Some(position.frame(
                         picture,
+                        frame.outgoing.as_ref().and_then(|body| match body {
+                            Body::Web(picture) => Some(picture),
+                            _ => None,
+                        }),
                         card_width,
                         image_replacement,
                         frame.height_progress,
