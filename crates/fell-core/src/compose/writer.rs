@@ -9,7 +9,7 @@
 //! When several saves queue up, only the newest is written.
 
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -369,16 +369,25 @@ impl DraftDisk {
     /// Only return content if it differs from Fell's current publication.
     /// A missing file is reported as `NotFound`.
     pub fn read_outside_edit(&self) -> io::Result<Option<String>> {
+        self.read_outside_edit_after_open(|| {})
+    }
+
+    fn read_outside_edit_after_open(
+        &self,
+        after_open: impl FnOnce(),
+    ) -> io::Result<Option<String>> {
+        let path = self.folder.join("draft.md");
         let (mut file, published) = {
             let published = self.published.lock().expect("draft file");
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(self.folder.join("draft.md"))?;
+                .open(&path)?;
             (file, Arc::clone(&published))
         };
-        // The open file survives a later atomic replacement of its path.
-        if !file.metadata()?.is_file() {
+        after_open();
+        let opened = file.metadata()?;
+        if !opened.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "draft.md is not a file",
@@ -386,10 +395,47 @@ impl DraftDisk {
         }
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        Ok((text != published.as_ref()).then_some(text))
+        if text == published.as_ref() {
+            return Ok(None);
+        }
+        // An outside write can change the open inode before a newer save
+        // replaces the path. Let the event for that replacement observe it.
+        let current = match std::fs::symlink_metadata(&path) {
+            Ok(current) => current,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok((opened.dev() == current.dev() && opened.ino() == current.ino()).then_some(text))
     }
 
     pub(crate) fn same_writer(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.published, &other.published)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_superseded_inode_cannot_supply_an_outside_edit() {
+        let folder = tempfile::tempdir().unwrap();
+        let disk = DraftDisk {
+            folder: folder.path().into(),
+            published: Arc::new(Mutex::new("".into())),
+        };
+        let path = folder.path().join("draft.md");
+        disk.publish("original publication".into()).unwrap();
+
+        let read = disk.read_outside_edit_after_open(|| {
+            // The outside write changes the open inode, then Fell replaces
+            // the path with a newer inode before the watcher reads.
+            std::fs::write(&path, "stale outside text").unwrap();
+            disk.publish("newer publication".into()).unwrap();
+        });
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer publication");
+        assert_eq!(read.unwrap(), None);
+        assert_eq!(disk.read_outside_edit().unwrap(), None);
     }
 }
