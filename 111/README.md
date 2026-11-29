@@ -27,3 +27,27 @@ The timing run used an otherwise unchanged copy of the demo in which the Lakesid
 The cold Enter frame cost about 3.9 times as much UI-thread CPU as the cached one. The preceding thread's title was still visible on the first reader frame in the recording, followed by the newsletter header and stored snippet one frame later. The WebKit snapshot installed about 1.62 seconds after the key. The VM sample did not meet the same-frame or 100 ms acceptance targets. Supported-hardware confirmation remains open, including the cached 50-message budget.
 
 [Recording](timing/timing-cold-warm.mp4) · [First 24 presented frames](timing/timing-first-strip.png) · [App frame log](timing/timing-frames.jsonl) · [Presentation trace](timing/timing-trace.jsonl) · [Video timestamps](timing/timing-pts.csv) · [Active build slots](timing/timing-slots.txt)
+
+## Revised capture
+
+| Scenario | Tokyo Night | Catppuccin Latte | Narrow |
+| --- | --- | --- | --- |
+| Native personal reply | [Dark](revised/dark-personal.png) | [Light](revised/light-personal.png) | [490 px](revised/narrow-personal.png) |
+| Newsletter in WebKit | [Dark](revised/dark-newsletter.png) | [Light](revised/light-newsletter.png) | [490 px](revised/narrow-newsletter.png) |
+| Blocked image prompt | [Dark](revised/dark-blocked.png) | [Light](revised/light-blocked.png) | [490 px](revised/narrow-blocked.png) |
+| Folded Outlook chain | [Dark](revised/dark-outlook.png) | [Light](revised/light-outlook.png) | [490 px](revised/narrow-outlook.png) |
+
+The additional Outlook fixture removes the first reply-header block but retains `#appendonsend`, the divider, and the earlier messages. The earlier messages land in the six-line quote fold. [Divider-only fixture](revised/appendonsend-only.png)
+
+The logo caption ellipsizes on one line in the newsletter. A failed download labels the tile “Image unavailable” alongside the retry prompt. For an unattested sender, Shift+i names the key that loads images for just this message. [Failed image](revised/image-failed.png) · [Unverified sender](revised/sender-unverified.png)
+
+The positive consent run used a throwaway demo profile, a simulated trusted receiving gateway, and an image server bound to loopback in a private network namespace. The app's motion clock advanced at 1/10 speed. `i` displayed the map without writing a sender grant. Shift+i persisted the trust choice for Ada, and `Space t B` cleared it. The renderer change when loading a personal message is visible in both the recording and the sheet.
+
+- [Blocked with a verified sender](revised/verified-blocked.png) · [One-time load](revised/one-time-loaded.png)
+- [Sender grant](revised/sender-allowed.png) · [Revoked](revised/sender-revoked.png) · [Keyboard recording](revised/sender-keyboard.mp4) · [SQLite check](revised/sender-preference-check.txt)
+- [Slowed `w` recording](revised/w-slow.mp4) · [Frames](revised/w-slow-frames.png) · [Video timestamps](revised/w-slow-pts.csv)
+- [Slowed `i` recording](revised/i-slow.mp4) · [Frames](revised/i-slow-frames.png) · [Video timestamps](revised/i-slow-pts.csv)
+
+The `w` sheet shows source video frames 1, 6–14, 17, and 20. The `i` sheet shows every source frame.
+
+The second independent Opus 5.5 review scored **9.0/10**. The stills passed its visual checks. The review identified a low-opacity seam during renderer swaps and overlapping native and web text during image loading. Those smaller findings drove another round. Keeping personal mail native while loading images remains tracked in #352.

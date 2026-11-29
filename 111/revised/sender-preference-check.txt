@@ -1,0 +1,3 @@
+After i: (0, 0)
+After I: (0, 1)
+After revocation: (0, 0)
