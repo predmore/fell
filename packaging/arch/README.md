@@ -47,7 +47,7 @@ arch=$(uname -m)
 gh release download --repo predmore/fell \
   --pattern "fell-*-$arch.pkg.tar.zst" --pattern "fell-*-$arch.pkg.tar.zst.sig" --pattern SHA256SUMS &&
   sha256sum --ignore-missing -c SHA256SUMS &&
-  pacman-key --verify fell-*-"$arch".pkg.tar.zst.sig &&
+  sudo pacman-key --verify fell-*-"$arch".pkg.tar.zst.sig &&
   sudo pacman -U fell-*-"$arch".pkg.tar.zst
 ```
 
