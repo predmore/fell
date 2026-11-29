@@ -1363,3 +1363,63 @@ fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
     assert!(text.contains("Native second line."), "{text:?}");
     assert!(text.contains("Web"), "{text:?}");
 }
+
+#[test]
+fn shift_click_before_a_visual_anchor_keeps_the_anchor_character() {
+    let (_app, mut window, state) = reader("<p>ABCDE</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // Anchor on "C", head on "A".
+    moved(&mut window, &state, Move::Right, 2);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::Left, 2);
+    assert_eq!(state.text().as_deref(), Some("ABC"));
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let before_b = point(x_of(&mut window, &state, 0, 1), y);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: before_b,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: before_b,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+    });
+    // "C", the anchor's character, stays.
+    assert_eq!(state.text().as_deref(), Some("BC"));
+}
+
+#[test]
+fn a_visual_start_that_waited_for_its_text_asks_to_be_revealed_once() {
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shown = Rc::new(Cell::new(false));
+    let (shared, toggle) = (state.clone(), shown.clone());
+    let window = app.add_window(move |_, _| Collapsible {
+        doc: html_to_document("<p>Ships on Monday.</p>"),
+        state: shared,
+        shown: toggle,
+    });
+    let mut window = VisualTestContext::from_window(window.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    // Nothing drawn yet: the start waits for the text.
+    assert!(state.start_visual("message", whole()));
+    shown.set(true);
+    window.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear();
+    });
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert!(state.take_visual_reveal());
+    assert!(!state.take_visual_reveal());
+    // A start on text already drawn glides at once and asks for nothing.
+    state.end_visual();
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(!state.take_visual_reveal());
+}

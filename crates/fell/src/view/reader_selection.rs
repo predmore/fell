@@ -198,6 +198,14 @@ impl Inbox {
     /// After a draw: start a `v` that waited for the reader to open, or
     /// leave visual mode once the conversation no longer has the keys.
     pub(super) fn update_reader_visual(&mut self, cx: &mut Context<Self>) {
+        // A `v` that waited for its text started on the last frame: glide
+        // its line into view, as a motion does.
+        if self.reader_selection.take_visual_reveal()
+            && let Some(line) = self.reader_selection.head_line()
+        {
+            self.reveal_reader_line(line);
+            cx.notify();
+        }
         let reader_has_keys =
             self.session.pane == Pane::Conversation && self.session.overlay == Overlay::None;
         if self.session.pane != Pane::Conversation && self.reader_selection.visual().is_some() {

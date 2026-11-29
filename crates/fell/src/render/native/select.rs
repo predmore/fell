@@ -782,6 +782,8 @@ struct State {
     visual_request: Option<(SharedString, u8)>,
     /// A `v` found no text in its message once it was drawn.
     visual_missed: bool,
+    /// A `v` started once its message was drawn: its line wants revealing.
+    visual_reveal: bool,
     now: Option<Instant>,
     motion: Option<Motion>,
     color: u32,
@@ -925,6 +927,7 @@ impl ReaderSelection {
         state.visual = None;
         state.visual_request = None;
         state.visual_missed = false;
+        state.visual_reveal = false;
     }
 
     /// Drop the context menu at once: something now covers it.
@@ -1164,14 +1167,29 @@ impl State {
                 if !keyed {
                     self.visual = None;
                 }
+                // The pointer sets a caret, not a character. A visual
+                // selection's anchor is a character: before giving up
+                // `inclusive`, the anchor becomes that character's range,
+                // so a caret on either side of it keeps the character.
+                let anchor = self
+                    .current
+                    .as_ref()
+                    .filter(|current| current.unit == Unit::Char && current.inclusive)
+                    .and_then(|current| self.resolve(&current.anchor.0))
+                    .map(|(leaf, offset)| {
+                        let after = visual::next_grapheme(&self.leaves[leaf].text, offset);
+                        (self.point(leaf, offset), self.point(leaf, after))
+                    });
                 if let Some(current) = self.current.as_mut() {
                     current.head = head;
                     if !keyed && current.unit == Unit::Line {
                         current.unit = Unit::Char;
                     }
-                    // The pointer sets a caret, not a character.
                     if current.unit == Unit::Char {
                         current.inclusive = false;
+                    }
+                    if let Some(anchor) = anchor {
+                        current.anchor = anchor;
                     }
                 }
                 // The press belongs to the selection: a link under it stays shut.
@@ -1368,6 +1386,7 @@ impl State {
                 .any(|leaf| leaf.group.as_ref() == Some(&group));
             if drawn || waited >= VISUAL_WAIT_FRAMES {
                 self.visual_missed = !self.start_visual(&group, viewport);
+                self.visual_reveal = !self.visual_missed;
                 self.current_span = self
                     .current
                     .as_ref()

@@ -124,6 +124,12 @@ impl ReaderSelection {
         std::mem::take(&mut self.0.borrow_mut().visual_missed)
     }
 
+    /// Whether a `v` that waited for its message has just started, once:
+    /// its line may be out of view.
+    pub(crate) fn take_visual_reveal(&self) -> bool {
+        std::mem::take(&mut self.0.borrow_mut().visual_reveal)
+    }
+
     /// Forget a `v` still waiting for its message to be drawn.
     pub(crate) fn cancel_visual_request(&self) {
         self.0.borrow_mut().visual_request = None;
