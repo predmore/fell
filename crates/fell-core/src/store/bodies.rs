@@ -227,7 +227,7 @@ pub(super) fn queue_stored_mail(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const CODEC_DEFLATE: i64 = 1;
+pub(super) const CODEC_DEFLATE: i64 = 1;
 
 /// Balanced: about as fast as zstd's default on mail HTML, a little larger.
 const DEFLATE_LEVEL: u8 = 6;
@@ -1342,7 +1342,9 @@ fn sync_snippet_terms(
     new: &str,
 ) -> Result<()> {
     // Search indexes the snippet until the full text is stored.
-    if let Some(row) = super::arrival_without_body(conn, account, message)? {
+    if let Some(row) = super::arrival_without_body(conn, account, message)?
+        && row.keyword_body.is_none()
+    {
         let old = terms_for_indexed(row.indexed_text(old));
         let new = terms_for_indexed(row.indexed_text(new));
         sync_terms(conn, account, &old, &new)?;
@@ -1532,7 +1534,7 @@ fn compress(text: &str) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec(text.as_bytes(), DEFLATE_LEVEL)
 }
 
-fn decompress(bytes: &[u8]) -> Result<String> {
+pub(super) fn decompress(bytes: &[u8]) -> Result<String> {
     let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, MAX_PART_BYTES)
         .map_err(|err| Error::Backend(format!("stored body does not inflate: {err}")))?;
     String::from_utf8(raw).map_err(|_| Error::Backend("stored body is not UTF-8".into()))

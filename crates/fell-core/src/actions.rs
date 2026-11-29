@@ -298,6 +298,7 @@ struct SavedRow {
     date_from_arrival: Option<bool>,
     snippet: String,
     body_text: Option<String>,
+    keyword_body: Option<String>,
     unread: i64,
     folders: String,
     labels: String,
@@ -1763,6 +1764,7 @@ fn replace_message_row(
             date_unix = ?9,
             snippet = ?10,
             body_text = ?11,
+            keyword_body = NULL,
             unread = ?12,
             folders = ?13,
             labels = ?14,
@@ -2116,7 +2118,11 @@ fn terms_with(row: &SavedRow, folders: &str, labels: &str) -> HashSet<String> {
         subject: &row.subject,
         from_name: row.from_name.as_deref(),
         from_email: &row.from_email,
-        body: row.body_text.as_deref().unwrap_or(&row.snippet),
+        body: row
+            .keyword_body
+            .as_deref()
+            .or(row.body_text.as_deref())
+            .unwrap_or(&row.snippet),
         to_line: &row.to_line,
         cc_line: &row.cc_line,
         bcc_line: &row.bcc_line,
@@ -2131,7 +2137,7 @@ fn load_thread(
     thread_id: &ThreadId,
 ) -> Result<Vec<SavedRow>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {SELECT_SAVED} FROM messages
+        "SELECT {SELECT_SAVED}, keyword_body FROM messages
          WHERE account_id = ?1 AND thread_id = ?2
          ORDER BY date_unix ASC, message_id ASC"
     ))?;
@@ -2151,7 +2157,7 @@ fn load_one(
     let row = conn
         .query_row(
             &format!(
-                "SELECT {SELECT_SAVED} FROM messages
+                "SELECT {SELECT_SAVED}, keyword_body FROM messages
                  WHERE account_id = ?1 AND message_id = ?2"
             ),
             params![account_id.as_str(), message_id],
@@ -2233,7 +2239,9 @@ fn read_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<Snapshot> {
 }
 
 fn read_saved(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedRow> {
-    read_saved_from(row, 0)
+    let mut saved = read_saved_from(row, 0)?;
+    saved.keyword_body = row.get("keyword_body")?;
+    Ok(saved)
 }
 
 fn read_saved_from(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<SavedRow> {
@@ -2250,6 +2258,7 @@ fn read_saved_from(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Saved
         date_unix: row.get(at + 9)?,
         snippet: row.get(at + 10)?,
         body_text: row.get(at + 11)?,
+        keyword_body: None,
         unread: row.get(at + 12)?,
         folders: row.get(at + 13)?,
         labels: row.get(at + 14)?,
@@ -3154,6 +3163,23 @@ mod tests {
 
     fn text<T: std::fmt::Debug>(result: Result<T>) -> String {
         result.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn archive_a_message_with_known_date_provenance() {
+        let store = open(&[("a1", "a@x")]);
+        let mut message = sample("a1", "dated@x", "Hello", "Plain message");
+        message.headers.date_unix = 10;
+        let thread = store.upsert_message(&message).unwrap();
+        store
+            .connection()
+            .execute("UPDATE messages SET date_from_arrival = 0", [])
+            .unwrap();
+        let action = store
+            .archive_thread(&account("a1"), &thread, "INBOX")
+            .unwrap();
+        assert_eq!(action.kind, ActionKind::Archive);
+        assert_eq!(messages(&store, "a1", &thread)[0].folders, [FOLDER_ARCHIVE]);
     }
 
     #[test]
@@ -4080,6 +4106,7 @@ mod tests {
                     date_from_arrival: None,
                     snippet: "old body".into(),
                     body_text: Some("old body".into()),
+                    keyword_body: None,
                     unread: 0,
                     folders: "Sent".into(),
                     labels: String::new(),
@@ -4562,6 +4589,47 @@ mod tests {
             [crate::BodyState::TooLarge]
         );
         assert!(!queued(&store, "note@x"));
+    }
+
+    #[test]
+    fn undo_restores_html_keyword_index_after_the_backfill_has_finished() {
+        let store = open(&[("a1", "a@x")]);
+        let html = "<h1>Quasar</h1><p>Junction report</p>";
+        let flat = mail_parser::decoders::html::html_to_text(html);
+        let mut note = sample("a1", "note@x", "Field notes", &flat);
+        note.parts = Some(crate::MessageParts {
+            html: Some(html.into()),
+            ..Default::default()
+        });
+        let thread = store.upsert_message(&note).unwrap();
+        while store.maintain_html_keywords().unwrap() {}
+
+        let junction_hits = || {
+            store
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'junction'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(junction_hits(), 1);
+        expunge(&store, &thread);
+        assert_eq!(junction_hits(), 0);
+
+        store.undo(&account("a1")).unwrap();
+        while store.maintain_html_keywords().unwrap() {}
+        assert_eq!(junction_hits(), 1);
+        let frequency: i64 = store
+            .connection()
+            .query_row(
+                "SELECT df FROM search_terms WHERE account_id = 'a1' AND term = 'junction'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(frequency, 1);
     }
 
     #[test]

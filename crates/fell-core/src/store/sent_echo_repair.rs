@@ -197,6 +197,7 @@ fn repair_account(conn: &Connection, account_id: &AccountId, roles: &FolderRoles
             &echo.row,
             &keeper,
             echo.row.date_from_arrival,
+            echo.row.keyword_body.as_deref(),
             &mut merge_roles,
         )?;
         changed = true;

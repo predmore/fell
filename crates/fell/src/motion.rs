@@ -42,6 +42,10 @@ pub const PANE: Duration = Duration::from_millis(160);
 pub const FADE: Duration = Duration::from_millis(120);
 /// A batch leaves a short trace of the old ink under the incoming rows.
 const BATCH_GHOST_INK: Duration = Duration::from_millis(40);
+/// Let the ink dim before a multi-row slide can reach a departing slot.
+const BATCH_INK_LEAD: Duration = Duration::from_millis(24);
+/// Departures start dimming as soon as Move is confirmed.
+const PICKER_HELD_INK: f32 = 0.62;
 
 /// Reading mode fades between two fixed measures and moves their shared slot.
 pub const READING_REFLOW: Duration = Duration::from_millis(160);
@@ -187,6 +191,8 @@ pub const RISE_PX: f32 = 6.0;
 pub const NOTICE_RISE_PX: f32 = 3.0;
 /// How far a pane that comes into view slides in from its side, in pixels.
 pub const PANE_SLIDE_PX: f32 = 24.0;
+/// Leave the narrow list's first letters visible while it enters.
+pub const LIST_ENTRY_PX: f32 = 14.0;
 /// Another thread's messages, and another folder's rows, arrive at this
 /// opacity and settle to full over [`QUICK`], so switching softens instead
 /// of blinking through empty.
@@ -501,6 +507,7 @@ pub struct Glide {
     transition: Transition,
     /// On the gentler [`ease_out_quad`] curve: a long glide.
     gentle: bool,
+    landing: Option<Transition>,
 }
 
 impl Glide {
@@ -519,7 +526,8 @@ impl Glide {
         if (to - from).abs() < 0.5 {
             return None;
         }
-        let from = if reach > 0.0 {
+        let capped = reach > 0.0 && (to - from).abs() > reach;
+        let from = if capped {
             to + (from - to).clamp(-reach, reach)
         } else {
             from
@@ -529,6 +537,7 @@ impl Glide {
             to,
             transition: motion.start(duration, now)?,
             gentle: false,
+            landing: capped.then(|| Transition::new(now, QUICK)),
         })
     }
 
@@ -551,6 +560,22 @@ impl Glide {
 
     pub fn running(&self, now: Instant) -> bool {
         self.transition.running(now)
+    }
+
+    pub fn landing_opacity(&self, now: Instant) -> f32 {
+        self.landing
+            .map_or(1.0, |fade| lerp(ARRIVE_FROM, 1.0, fade.progress(now)))
+    }
+
+    /// Nearby destinations in the same direction share the first landing
+    /// fade. A farther jump can skip content even while paging toward it.
+    pub fn continue_landing(mut self, previous: Glide, reach: f32) -> Self {
+        if (self.to - previous.to).abs() <= reach
+            && (self.to - self.from).signum() == (previous.to - previous.from).signum()
+        {
+            self.landing = previous.landing;
+        }
+        self
     }
 
     /// Keep the destination in viewport coordinates after its origin moves.
@@ -596,11 +621,20 @@ pub struct Ghost<R> {
     pub top: f32,
     transition: Transition,
     short_ink: bool,
+    opacity_from: f32,
+    picker_exit: Option<Transition>,
 }
 
 impl<R> Ghost<R> {
+    fn starting_opacity(&self, now: Instant) -> f32 {
+        self.opacity_from
+            * self
+                .picker_exit
+                .map_or(1.0, |fade| lerp(1.0, PICKER_HELD_INK, fade.progress(now)))
+    }
+
     pub fn opacity(&self, now: Instant) -> f32 {
-        self.transition.remaining(now)
+        self.starting_opacity(now) * self.transition.remaining(now)
     }
 
     pub fn running(&self, now: Instant) -> bool {
@@ -609,10 +643,21 @@ impl<R> Ghost<R> {
 
     pub fn ink_opacity(&self, now: Instant) -> f32 {
         if self.short_ink {
-            Transition::new(self.transition.started, BATCH_GHOST_INK).remaining(now)
+            self.starting_opacity(now)
+                * Transition::new(self.transition.started, BATCH_GHOST_INK).remaining(now)
         } else {
             self.opacity(now)
         }
+    }
+
+    /// Undo can reuse the painted position until the slot starts closing.
+    pub fn can_restore(&self, now: Instant) -> bool {
+        let lead = if self.short_ink {
+            BATCH_INK_LEAD
+        } else {
+            Duration::ZERO
+        };
+        self.opacity_from == 1.0 && now <= self.transition.started + lead
     }
 }
 
@@ -636,6 +681,7 @@ pub enum ListChange {
 #[derive(Clone, Debug)]
 pub struct ListShift<R> {
     transition: Transition,
+    paused_at: Option<Instant>,
     opening_top: bool,
     /// Rows arriving in place, from [`ARRIVE_FROM`]: never from empty.
     /// Its clock starts on the first frame that draws them, so a late
@@ -647,13 +693,13 @@ pub struct ListShift<R> {
     /// whose painted starts would overlap a survivor.
     waiting_arrivals: HashSet<String>,
     /// Newly visible tail rows that fade while they move.
-    sliding_arrivals: HashSet<String>,
+    sliding_arrivals: HashMap<String, f32>,
     /// Anchor the transition at its first paint, keeping carried ghosts
     /// on their original clock.
     first_frame: Option<usize>,
     first_new_ghost: usize,
-    /// Cursor highlight traveling between list positions in content pixels.
-    selection: Option<(String, f32, f32)>,
+    restored_marks: Option<(HashSet<String>, Transition)>,
+    picker_cursor_fade: bool,
     /// Row id → its top before the change, in viewport pixels.
     before: HashMap<String, f32>,
     /// Row id → how far it is drawn from its slot when the shift starts,
@@ -675,9 +721,9 @@ impl<R: Clone> ListShift<R> {
     /// with their top in list content as of now. `carried`: ghosts of an
     /// earlier shift still fading, kept so a quick second change does not
     /// cut them off. A replacement fades in the new list. A batch leave
-    /// keeps its ghosts even when every tracked row leaves and only slides
-    /// rows within three row heights of their slots, unless the viewport
-    /// itself scrolled.
+    /// keeps its ghosts even when every tracked row leaves. Its default
+    /// reach is three row heights, extended for long slides by
+    /// [`Self::with_slide_offsets`].
     pub fn start(
         motion: &Motion,
         before: Vec<(String, f32)>,
@@ -707,18 +753,22 @@ impl<R: Clone> ListShift<R> {
                 top,
                 transition: fade,
                 short_ink: batch_leave,
+                opacity_from: 1.0,
+                picker_exit: None,
             }));
         }
         Some(ListShift {
             transition,
+            paused_at: None,
             opening_top: false,
             arrive: None,
             batch_fades: HashMap::new(),
             waiting_arrivals: HashSet::new(),
-            sliding_arrivals: HashSet::new(),
+            sliding_arrivals: HashMap::new(),
             first_frame: batch_leave.then_some(first_new_ghost),
             first_new_ghost,
-            selection: None,
+            restored_marks: None,
+            picker_cursor_fade: false,
             before: before.into_iter().collect(),
             resolved: HashMap::new(),
             ghosts,
@@ -729,22 +779,21 @@ impl<R: Clone> ListShift<R> {
         })
     }
 
-    /// When a batch scrolls or interrupts another shift, allow offsets
-    /// up to one viewport. Use the gentler curve for any long slide.
+    /// Allow a batch to slide rows up to one viewport. Use the gentler
+    /// curve when a row travels more than three heights within reach.
     pub fn with_slide_offsets(
         mut self,
         row_height: f32,
         batch_viewport: Option<f32>,
         offsets: impl Iterator<Item = f32>,
     ) -> Self {
-        if let Some(viewport) = batch_viewport {
-            self.reach = viewport * GLIDE_MAX_VIEWPORTS;
-        }
+        let reach = batch_viewport.map_or(self.reach, |viewport| viewport * GLIDE_MAX_VIEWPORTS);
         self.gentle = !self.replaced
             && offsets
                 .map(f32::abs)
-                .any(|dy| dy > 3.0 * row_height && dy <= self.reach);
+                .any(|dy| dy > 3.0 * row_height && dy <= reach);
         if self.gentle {
+            self.reach = reach;
             self.transition.duration = PANE;
             self.first_frame.get_or_insert(self.ghosts.len());
         }
@@ -752,15 +801,18 @@ impl<R: Clone> ListShift<R> {
     }
 
     pub fn with_waiting_arrivals(mut self, ids: HashSet<String>) -> Self {
+        if !ids.is_empty() {
+            self.first_frame.get_or_insert(self.ghosts.len());
+        }
         self.waiting_arrivals = ids;
         self
     }
 
-    pub fn with_sliding_arrivals(mut self, ids: HashSet<String>) -> Self {
-        if !ids.is_empty() {
+    pub fn with_sliding_arrivals(mut self, arrivals: HashMap<String, f32>) -> Self {
+        if !arrivals.is_empty() {
             self.first_frame.get_or_insert(self.ghosts.len());
         }
-        self.sliding_arrivals = ids;
+        self.sliding_arrivals = arrivals;
         self
     }
 
@@ -776,11 +828,15 @@ impl<R: Clone> ListShift<R> {
         }
     }
 
-    /// Keep the old positions and departing ink while a card fades away.
-    pub fn after_overlay(mut self, start: Instant) -> Self {
+    /// Hold the old positions while departing ink dims with the card.
+    pub fn after_overlay(mut self, start: Instant, fade_cursor: bool) -> Self {
+        let from = self.transition.started;
+        let exit = Transition::new(from, start.saturating_duration_since(from));
         self.transition.started = start;
         self.first_frame = Some(self.first_new_ghost);
+        self.picker_cursor_fade = fade_cursor;
         for ghost in &mut self.ghosts[self.first_new_ghost..] {
+            ghost.picker_exit = Some(exit);
             ghost.transition.started = start;
         }
         self
@@ -790,36 +846,92 @@ impl<R: Clone> ListShift<R> {
         now < self.transition.started
     }
 
+    /// Keep the last painted positions while a picker Move is being undone.
+    pub fn pause_for_picker_undo(&mut self, painted: Instant) {
+        if self.picker_cursor_fade {
+            self.paused_at.get_or_insert(painted);
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    pub fn paint_time(&self, now: Instant) -> Instant {
+        self.paused_at.unwrap_or(now)
+    }
+
+    /// Resume every layer from the same frame, including the ghost ink.
+    pub fn resume(&mut self, now: Instant) -> bool {
+        let Some(paused) = self.paused_at.take() else {
+            return false;
+        };
+        let delay = now.saturating_duration_since(paused);
+        self.transition.started += delay;
+        for fade in self
+            .arrive
+            .iter_mut()
+            .chain(self.batch_fades.values_mut().flatten())
+        {
+            fade.started += delay;
+        }
+        for ghost in &mut self.ghosts {
+            ghost.transition.started += delay;
+            if let Some(exit) = &mut ghost.picker_exit {
+                exit.started += delay;
+            }
+        }
+        if let Some((_, fade)) = &mut self.restored_marks {
+            fade.started += delay;
+        }
+        true
+    }
+
+    /// Apply the handoff to whichever row is selected when the hold ends.
+    pub fn cursor_fill(&self, now: Instant) -> f32 {
+        if self.picker_cursor_fade {
+            Transition::new(self.transition.started, QUICK).progress(self.paint_time(now))
+        } else {
+            1.0
+        }
+    }
+
+    pub fn with_restored_marks(mut self, marks: HashSet<String>, now: Instant) -> Self {
+        if !marks.is_empty() {
+            self.restored_marks = Some((marks, Transition::new(now, QUICK)));
+        }
+        self
+    }
+
+    /// The row's own opacity applies to its restored mark and text together.
+    pub fn restored_mark_fill(&self, id: &str, now: Instant) -> Option<f32> {
+        self.restored_marks
+            .as_ref()
+            .filter(|(ids, fade)| fade.running(now) && ids.contains(id))
+            .map(|(_, fade)| fade.remaining(now))
+    }
+
     /// A leading arrival opens its slot from the first frame that paints it.
     pub fn top_arrival(mut self) -> Self {
         self.opening_top = true;
         self
     }
 
-    pub fn with_restored_selection(mut self, id: String, from: f32, to: f32) -> Self {
-        self.selection = Some((id, from, to));
-        self.first_frame.get_or_insert(self.ghosts.len());
-        self
-    }
-
-    pub fn selection_band(&self, now: Instant) -> Option<(&str, f32)> {
-        let (id, from, to) = self.selection.as_ref()?;
-        Some((id, lerp(*from, *to, self.slide_progress(now))))
-    }
-
     /// The list was replaced (another folder): the old list's rows below
     /// the new list's last row, with their top in list content, have no
     /// row arriving over them, so they fade out where they were over
-    /// [`FADE`] instead of vanishing in one frame. A shift that is not a
+    /// [`QUICK`], starting at the arriving list's opacity. A shift that is not a
     /// replacement already fades the rows that left; this does nothing.
     pub fn fading_below(mut self, rows: Vec<(R, f32)>) -> ListShift<R> {
         if self.replaced {
-            let fade = Transition::new(self.transition.started, FADE);
+            let fade = Transition::new(self.transition.started, QUICK);
             self.ghosts.extend(rows.into_iter().map(|(row, top)| Ghost {
                 row,
                 top,
                 transition: fade,
                 short_ink: false,
+                opacity_from: ARRIVE_FROM,
+                picker_exit: None,
             }));
         }
         self
@@ -856,11 +968,20 @@ impl<R: Clone> ListShift<R> {
 
     fn slide_progress(&self, now: Instant) -> f32 {
         if self.first_frame.is_some() || self.opening_top {
-            0.0
-        } else if self.gentle {
-            ease_out_quad(self.transition.linear(now))
+            return 0.0;
+        }
+        let transition = if self.batch_leave && self.ghosts.len() > self.first_new_ghost {
+            Transition::new(
+                self.transition.started + BATCH_INK_LEAD,
+                self.transition.duration - BATCH_INK_LEAD,
+            )
         } else {
-            self.transition.progress(now)
+            self.transition
+        };
+        if self.gentle {
+            ease_out_quad(transition.linear(now))
+        } else {
+            transition.progress(now)
         }
     }
 
@@ -882,9 +1003,9 @@ impl<R: Clone> ListShift<R> {
     }
 
     pub fn slid_in_opacity(&self, id: &str, now: Instant) -> f32 {
-        if self.sliding_arrivals.contains(id) {
+        if let Some(&from) = self.sliding_arrivals.get(id) {
             let fade = Transition::new(self.transition.started, FADE);
-            lerp(ARRIVE_FROM, 1.0, fade.progress(now))
+            lerp(from, 1.0, fade.progress(now))
         } else {
             1.0
         }
@@ -1024,7 +1145,17 @@ impl<R: Clone> ListShift<R> {
     }
 
     pub fn batch_arrivals(&self) -> bool {
-        self.batch_leave || !self.waiting_arrivals.is_empty() || self.selection.is_some()
+        self.batch_leave || !self.waiting_arrivals.is_empty()
+    }
+
+    pub fn layers_departures(&self, now: Instant) -> bool {
+        !self.replaced && self.ghosts.iter().any(|ghost| ghost.running(now))
+    }
+
+    /// A restored or interrupted arrival can show its ink as soon as
+    /// the neighboring ink clears, even while row padding still overlaps.
+    pub fn waits_for_ink(&self, id: &str) -> bool {
+        self.waiting_arrivals.contains(id)
     }
 
     pub fn waits_for_slot(&self, id: &str) -> bool {
@@ -1083,13 +1214,17 @@ impl<R: Clone> ListShift<R> {
                 None => now <= self.transition.started + self.transition.duration + MAX_STEP,
             })
             || self.ghosts.iter().any(|ghost| ghost.running(now))
+            || self
+                .restored_marks
+                .as_ref()
+                .is_some_and(|(_, fade)| fade.running(now))
     }
 
     /// Every row drawn so far sits in its slot and nothing fades: the
     /// change moved nothing on screen, so no more frames are needed.
     pub fn is_still(&self) -> bool {
         !self.resolved.is_empty()
-            && self.selection.is_none()
+            && self.restored_marks.is_none()
             && self.sliding_arrivals.is_empty()
             && self.ghosts.is_empty()
             && self
@@ -1244,6 +1379,125 @@ mod tests {
         assert_eq!(glide.value(at(start, 120)), -3000.0);
         assert!(glide.value(at(start, 40)) < -2400.0);
         assert!(Glide::start(&motion, -10.0, -10.2, 600.0, SLIDE, start).is_none());
+    }
+
+    #[test]
+    fn a_capped_list_landing_fades_while_a_nearby_glide_stays_opaque() {
+        let start = Instant::now();
+        let motion = Motion::new(true);
+        for (from, initial) in [(-1600.0, ARRIVE_FROM), (-400.0, 1.0)] {
+            let glide = Glide::start(&motion, from, 0.0, 400.0, SLIDE, start).unwrap();
+            assert_eq!(glide.value(start), -400.0);
+            assert_eq!(glide.landing_opacity(start), initial);
+            assert!(glide.landing_opacity(start + QUICK / 2) >= initial);
+            assert_eq!(glide.landing_opacity(start + QUICK), 1.0);
+            assert_eq!(glide.value(start + SLIDE), 0.0);
+        }
+    }
+
+    #[test]
+    fn repeated_pages_stay_opaque_and_a_repeated_jump_keeps_its_fade() {
+        let start = Instant::now();
+        let motion = Motion::new(true);
+        let repeat = start + Duration::from_millis(33);
+        let page = Glide::start(&motion, 0.0, -640.0, 680.0, SLIDE, start).unwrap();
+        let next =
+            Glide::start(&motion, page.value(repeat), -1280.0, 680.0, SLIDE, repeat).unwrap();
+        assert_eq!(next.landing_opacity(repeat), ARRIVE_FROM);
+        assert_eq!(
+            next.continue_landing(page, 680.0).landing_opacity(repeat),
+            1.0
+        );
+
+        let jump = Glide::start(&motion, -2600.0, 0.0, 680.0, SLIDE, start).unwrap();
+        let next = Glide::start(&motion, jump.value(repeat), 0.0, 680.0, SLIDE, repeat)
+            .unwrap()
+            .continue_landing(jump, 680.0);
+        assert_eq!(next.landing_opacity(repeat), jump.landing_opacity(repeat));
+        assert_eq!(next.landing_opacity(start + QUICK), 1.0);
+    }
+
+    #[test]
+    fn a_far_jump_starts_its_own_landing_after_a_page() {
+        let start = Instant::now();
+        let motion = Motion::new(true);
+        let repeat = start + Duration::from_millis(33);
+        let reach = 680.0;
+        let page = Glide::start(&motion, 0.0, -640.0, reach, SLIDE, start).unwrap();
+        let jump = Glide::start(&motion, page.value(repeat), -2600.0, reach, SLIDE, repeat)
+            .unwrap()
+            .continue_landing(page, reach);
+        assert_eq!(jump.landing_opacity(repeat), ARRIVE_FROM);
+        assert_eq!(jump.landing_opacity(repeat + QUICK), 1.0);
+    }
+
+    #[test]
+    fn a_batch_dims_departures_before_long_survivors_reach_them() {
+        let start = Instant::now();
+        let h = 68.0;
+        let mut shift = ListShift::start(
+            &Motion::new(true),
+            vec![("survivor".into(), 3.0 * h)],
+            vec![((), 2.0 * h)],
+            vec![],
+            640.0,
+            ListChange::BatchLeave { row_height: h },
+            start,
+        )
+        .unwrap();
+        shift.begin_frame(start);
+        let pre_slide = start + Duration::from_millis(16);
+        assert_eq!(shift.offset_of("survivor", 0.0, pre_slide), 3.0 * h);
+        assert!(shift.ghosts()[0].ink_opacity(pre_slide) < 0.5);
+        assert!(shift.ghosts()[0].can_restore(pre_slide));
+        let in_slide = start + Duration::from_millis(32);
+        assert!(shift.offset_of("survivor", 0.0, in_slide) < 3.0 * h);
+        assert!(shift.ghosts()[0].ink_opacity(in_slide) < 0.1);
+        assert!(!shift.ghosts()[0].can_restore(in_slide));
+        assert_eq!(shift.offset_of("survivor", 0.0, start + SLIDE), 0.0);
+    }
+
+    #[test]
+    fn a_picker_hold_keeps_long_survivors_and_hands_off_the_selection() {
+        let start = Instant::now();
+        let exit = start + QUICK;
+        let h = 68.0;
+        let mut shift = ListShift::start(
+            &Motion::new(true),
+            vec![("survivor".into(), 5.0 * h)],
+            vec![((), 0.0)],
+            vec![],
+            640.0,
+            ListChange::BatchLeave { row_height: h },
+            start,
+        )
+        .unwrap()
+        .with_slide_offsets(h, Some(640.0), [5.0 * h].into_iter())
+        .after_overlay(exit, true);
+        let first = exit + Duration::from_millis(6);
+        for now in [start, exit - Duration::from_millis(1), first] {
+            shift.begin_frame(now);
+            let frame = shift.row("survivor", 0.0, h, None, now);
+            assert_eq!(frame.dy, 5.0 * h);
+            assert_eq!(frame.opacity, 1.0);
+            assert_eq!(shift.cursor_fill(now), 0.0);
+            assert!(shift.ghosts()[0].can_restore(now));
+        }
+        assert_eq!(shift.ghosts()[0].ink_opacity(start), 1.0);
+        assert_eq!(shift.ghosts()[0].ink_opacity(first), PICKER_HELD_INK);
+        assert_eq!(shift.cursor_fill(first + QUICK), 1.0);
+        assert!(shift.row("survivor", 0.0, h, None, first + QUICK).dy < 5.0 * h);
+
+        let undo = start + QUICK / 2;
+        let shift = shift.with_restored_marks(["second".into()].into(), undo);
+        assert_eq!(shift.restored_mark_fill("second", undo), Some(1.0));
+        assert_eq!(shift.restored_mark_fill("another", undo), None);
+        assert!(
+            shift
+                .restored_mark_fill("second", undo + QUICK / 2)
+                .is_some_and(|alpha| (0.0..1.0).contains(&alpha))
+        );
+        assert_eq!(shift.restored_mark_fill("second", undo + QUICK), None);
     }
 
     fn shift<'a>(
@@ -1421,11 +1675,78 @@ mod tests {
             assert_eq!(ghost.ink_opacity(start), 1.0);
             assert_eq!(ghost.ink_opacity(at(start, 20)), 0.25);
             assert_eq!(ghost.ink_opacity(at(start, 40)), 0.0);
-            assert!(ghost.opacity(mid) > 0.0, "the selection still fades");
+            assert!(
+                ghost.running(mid),
+                "the departure stays tracked during the slide"
+            );
         }
         let end = start + FADE;
         assert_eq!(shift.row("far", 0.0, h, None, end), RowMotion::STILL);
         assert!(!shift.running(end));
+    }
+
+    #[test]
+    fn picker_undo_keeps_the_painted_slide_and_ink_until_the_reply() {
+        let start = Instant::now();
+        let motion = Motion::new(true);
+        let height = 68.0;
+        let exit = start + QUICK;
+        for elapsed in [10, 60] {
+            let mut shift = ListShift::start(
+                &motion,
+                vec![("next".into(), height)],
+                vec![((), 0.0)],
+                vec![],
+                640.0,
+                ListChange::BatchLeave { row_height: height },
+                start,
+            )
+            .unwrap()
+            .after_overlay(exit, true);
+            shift.begin_frame(exit);
+            let painted = at(exit, elapsed);
+            let before = shift.batch_row("next", 0.0, false, painted);
+            let ghost = shift.ghosts()[0].ink_opacity(painted);
+            let cursor = shift.cursor_fill(painted);
+            shift.pause_for_picker_undo(painted);
+            let reply = painted + Duration::from_millis(500);
+            assert!(shift.is_paused());
+            assert_eq!(shift.paint_time(reply), painted);
+            assert_eq!(shift.cursor_fill(reply), cursor);
+            assert!(shift.resume(reply));
+            assert!(!shift.is_paused());
+            assert_eq!(shift.batch_row("next", 0.0, false, reply), before);
+            assert_eq!(shift.ghosts()[0].ink_opacity(reply), ghost);
+            assert_eq!(shift.cursor_fill(reply), cursor);
+            assert!(shift.batch_row("next", 0.0, false, reply + SLIDE).dy.abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn a_short_viewport_keeps_the_default_batch_slide_reach() {
+        let now = Instant::now();
+        let height = 68.0;
+        let travel = 3.0 * height;
+        let viewport = 150.0;
+        let mut shift = ListShift::<()>::start(
+            &Motion::new(true),
+            vec![("survivor".into(), travel)],
+            vec![],
+            vec![],
+            viewport,
+            ListChange::BatchLeave { row_height: height },
+            now,
+        )
+        .unwrap()
+        .with_slide_offsets(height, Some(viewport), [travel].into_iter());
+        shift.begin_frame(now);
+        assert_eq!(
+            shift.batch_row("survivor", 0.0, false, now),
+            RowMotion {
+                dy: travel,
+                ..RowMotion::STILL
+            }
+        );
     }
 
     #[test]
@@ -1457,10 +1778,13 @@ mod tests {
             assert_eq!(shift.ghosts()[0].ink_opacity(first_paint), 1.0);
             for ms in 0..=160 {
                 let now = at(first_paint, ms);
+                let elapsed = Duration::from_millis(ms).saturating_sub(BATCH_INK_LEAD);
+                let progress =
+                    ease_out_quad(elapsed.as_secs_f32() / (PANE - BATCH_INK_LEAD).as_secs_f32());
                 let mut previous = f32::NEG_INFINITY;
                 for (id, slot, dy) in rows {
                     let row = shift.batch_row(id, slot, false, now);
-                    let expected = dy * (1.0 - ease_out_quad(ms as f32 / 160.0));
+                    let expected = dy * (1.0 - progress);
                     assert!((row.dy - expected).abs() < 0.001, "{id} at {ms} ms");
                     assert_eq!(row.dy, shift.offset_of(id, slot, now));
                     assert_eq!(row.opacity, 1.0);
@@ -1831,18 +2155,18 @@ mod tests {
         // Sent's rows arrive in place; the inbox's last two fade below them.
         let fading = switched.ghosts_for_slot(68.0, f32::INFINITY, false, start);
         assert_eq!(fading.len(), 2);
-        assert!(fading.iter().all(|(_, _, opacity)| *opacity == 1.0));
+        assert!(fading.iter().all(|(_, _, opacity)| *opacity == ARRIVE_FROM));
         let row = switched.row("s1", 0.0, 68.0, None, start);
-        assert!(row.opacity < 1.0, "Sent's rows arrive");
+        assert_eq!(row.opacity, ARRIVE_FROM);
         let mid = switched.ghosts_for_slot(68.0, f32::INFINITY, false, at(start, 60));
         assert!(
             mid.iter()
-                .all(|(_, _, opacity)| *opacity > 0.0 && *opacity < 1.0)
+                .all(|(_, _, opacity)| *opacity > 0.0 && *opacity < ARRIVE_FROM)
         );
         assert!(switched.running(at(start, 100)));
         assert!(
             switched
-                .ghosts_for_slot(68.0, f32::INFINITY, false, at(start, 120))
+                .ghosts_for_slot(68.0, f32::INFINITY, false, at(start, 80))
                 .is_empty()
         );
         // Not a replacement: nothing is added (rows that left are ghosts already).
