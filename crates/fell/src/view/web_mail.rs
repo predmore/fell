@@ -368,6 +368,7 @@ struct Shown {
     native_wrapping: Option<NativeWrapping>,
     native_images: Option<native_images::Frame>,
     native_position: Option<crate::scroll_anchor::NativeBodyPosition>,
+    web_position: Option<crate::scroll_anchor::WebBodyPosition>,
     raster_limit: Option<Key>,
 }
 
@@ -441,6 +442,7 @@ impl Shown {
             native_wrapping: None,
             native_images: None,
             native_position: None,
+            web_position: None,
             raster_limit: None,
         }
     }
@@ -753,6 +755,7 @@ impl Shown {
             image_consent: self.image_consent,
             native_images,
             native_probes,
+            web_probes: None,
         }
     }
 
@@ -854,6 +857,7 @@ pub(super) struct Frame {
     pub image_consent: bool,
     native_images: Option<native_images::Frame>,
     pub native_probes: Option<crate::scroll_anchor::NativeBodyProbes>,
+    pub web_probes: Option<crate::scroll_anchor::WebBodyProbes>,
 }
 
 impl Frame {
@@ -880,6 +884,7 @@ impl Frame {
             continuation: None,
             continuation_batch: None,
             height: None,
+            web_probes: None,
             ..self.clone()
         }
     }
@@ -2023,7 +2028,14 @@ impl Reader {
                 shown.picture_key = None;
                 shown.finish_body_fade();
             }
+            let mut image_replacement = false;
             let next = if let Some((image, picture_key)) = image {
+                image_replacement = picture_key.images
+                    && shown
+                        .picture_key
+                        .as_ref()
+                        .is_some_and(|prior| prior.same_page(&picture_key))
+                    && matches!(&shown.body, Body::Web(old) if old.image.id != image.image.id);
                 shown.picture_key = Some(picture_key);
                 Body::Web(image)
             } else if web
@@ -2071,6 +2083,19 @@ impl Reader {
                 self.pan_focus = None;
             }
             let mut frame = shown.frame(now);
+            if let Body::Web(picture) = &frame.body {
+                if key.mail.has_remote_images() {
+                    let position = shown.web_position.get_or_insert_with(Default::default);
+                    frame.web_probes = Some(position.frame(
+                        picture,
+                        card_width,
+                        image_replacement,
+                        frame.height_progress,
+                    ));
+                }
+            } else if let Some(position) = &shown.web_position {
+                position.clear();
+            }
             frame.pan_focused = can_pan && self.pan_focus.as_deref() == Some(&message.id);
             frame.panning = panning;
             frame.offer_wide = offer_wide;
@@ -3421,6 +3446,7 @@ mod tests {
             last_row_color: Some(0),
             links: Arc::default(),
             fallback_links: Arc::default(),
+            scroll_anchors: Arc::default(),
         }
     }
 
@@ -3442,6 +3468,107 @@ mod tests {
     #[test]
     fn loading_images_keeps_the_selected_header_in_place() {
         check_web_view_landing(1, "i", false);
+    }
+
+    #[test]
+    fn loading_images_in_web_view_keeps_the_text_at_the_viewport_top() {
+        for animate in [false, true] {
+            check_web_image_landing(animate);
+        }
+    }
+
+    fn check_web_image_landing(animate: bool) {
+        let (mut app, window) = super::super::tests::pending_inbox();
+        window
+            .update(&mut app, |inbox, window, cx| {
+                split_view(inbox);
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.loading = false;
+                inbox.session.messages[1].expanded = false;
+                inbox.session.message_cursor = 0;
+                inbox
+                    .web_mail
+                    .preferences
+                    .insert("older@example.test".into(), (Some(true), false));
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        let put_snapshot = |inbox: &mut Inbox, height, images| {
+            let message = &inbox.session.messages[0];
+            let Rich::Html(body) = &message.rich else {
+                panic!("HTML fixture");
+            };
+            let width = inbox.painted_reader.unwrap().columns.header.width.round() as i32;
+            let mut key = inbox
+                .web_mail
+                .key(message, body, &inbox.theme, width, false);
+            key.images = images;
+            let mut picture = snapshot_with_size(width as u32, height);
+            let y = if images { 340. } else { 100. };
+            picture.scroll_anchors = Arc::new([webview::WebAnchor {
+                text: true,
+                lines: vec![[y, y + 20.]],
+            }]);
+            inbox.web_mail.cache.push_back(Cached {
+                key,
+                picture: Some(picture),
+                overflow: None,
+                image_failure: None,
+            });
+        };
+        window
+            .update(&mut app, |inbox, _, cx| {
+                put_snapshot(inbox, 1600, false);
+                inbox.motion.motion = Motion::new(false);
+                cx.notify();
+            })
+            .unwrap();
+        window
+            .update(&mut app, |inbox, _, cx| {
+                inbox.release_landing();
+                inbox.conv_scroll.set_offset(gpui::point(px(0.), px(-400.)));
+                cx.notify();
+            })
+            .unwrap();
+        let initial_height = window
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.conv_scroll.offset().y, px(-400.));
+                assert!(matches!(inbox.web_mail.shown["older"].body, Body::Web(_)));
+                put_snapshot(inbox, 1840, true);
+                inbox.motion.motion = Motion::new(animate);
+                inbox.conv_scroll.bounds_for_item(0).unwrap().size.height
+            })
+            .unwrap();
+        app.dispatch_keystroke(window.into(), gpui::Keystroke::parse("i").unwrap());
+        if animate {
+            for fraction in [0.25, 0.5, 1.] {
+                window
+                    .update(&mut app, |inbox, _, cx| {
+                        let now = inbox.motion.clock.now();
+                        let duration = motion::FADE;
+                        let shown = inbox.web_mail.shown.get_mut("older").unwrap();
+                        shown.fade =
+                            Some(Transition::new(now - duration.mul_f32(fraction), duration));
+                        cx.notify();
+                    })
+                    .unwrap();
+                window
+                    .update(&mut app, |inbox, _, _| {
+                        let height = inbox.conv_scroll.bounds_for_item(0).unwrap().size.height;
+                        let growth = height - initial_height;
+                        assert!(growth > px(0.));
+                        assert!((inbox.conv_scroll.offset().y + px(400.) + growth).abs() <= px(1.));
+                    })
+                    .unwrap();
+            }
+        }
+        window.update(&mut app, |_, _, cx| cx.notify()).unwrap();
+        window
+            .update(&mut app, |inbox, _, _| {
+                assert!((inbox.conv_scroll.offset().y - px(-640.)).abs() <= px(1.));
+            })
+            .unwrap();
     }
 
     #[test]

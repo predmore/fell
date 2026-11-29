@@ -658,6 +658,7 @@ pub(super) mod tests {
                     rects: vec![[0., 0., 130., 22.]],
                 }]),
                 fallback_links: Arc::new([]),
+                scroll_anchors: Arc::default(),
             }
         }
 

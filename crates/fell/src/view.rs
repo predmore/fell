@@ -76,8 +76,8 @@ use crate::render::reading_measure;
 use crate::reply_check::{ReplyCheck, ReplyChecks};
 use crate::row_widths::{self, RowFrame, RowWidths};
 use crate::scroll_anchor::{
-    Continuation, LandingGlide, LandingHold, LayoutProbe, LayoutSlot, MessageProbes,
-    NativeBodyProbes, NativeElementProbes, NativeScrollHold, ReaderLanding, Reveal, RevealPhase,
+    BodyScrollHold, Continuation, LandingGlide, LandingHold, LayoutProbe, LayoutSlot,
+    MessageProbes, NativeBodyProbes, NativeElementProbes, ReaderLanding, Reveal, RevealPhase,
     ScrollAnchor, clamped_offset,
 };
 use crate::store_actor::StoreClient;
@@ -7093,22 +7093,29 @@ impl Render for Inbox {
             .values()
             .filter_map(|frame| frame.native_probes.clone())
             .collect();
-        let native_scroll = (!native_bodies.is_empty()).then(|| NativeScrollHold {
-            bodies: native_bodies,
-            glide_adjustment: self
-                .motion
-                .conv_glide
-                .as_ref()
-                .map(|_| self.native_scroll_adjustment.clone()),
-            held_header,
-            keep_position: reader_current
-                && preview_current
-                && self.conv_layout_current
-                && !viewing_note
-                && !reveal_attachment
-                && reflow.is_none()
-                && (!scrolling_to_target || self.reveal == (Reveal::Reading { selected: false })),
-        });
+        let web_bodies: Vec<_> = web
+            .values()
+            .filter_map(|frame| frame.web_probes.clone())
+            .collect();
+        let body_scroll =
+            (!native_bodies.is_empty() || !web_bodies.is_empty()).then(|| BodyScrollHold {
+                native: native_bodies,
+                web: web_bodies,
+                glide_adjustment: self
+                    .motion
+                    .conv_glide
+                    .as_ref()
+                    .map(|_| self.native_scroll_adjustment.clone()),
+                held_header,
+                keep_position: reader_current
+                    && preview_current
+                    && self.conv_layout_current
+                    && !viewing_note
+                    && !reveal_attachment
+                    && reflow.is_none()
+                    && (!scrolling_to_target
+                        || self.reveal == (Reveal::Reading { selected: false })),
+            });
         let conv = ConvFrame {
             warm_card: None,
             opening_card: opening_title.map(|_| OpeningCard {
@@ -7129,7 +7136,7 @@ impl Render for Inbox {
             }),
             account_opacity: self.account_reader_opacity(real, now),
             web,
-            native_scroll,
+            body_scroll,
             continuation_key,
             syncing: self.pending_bodies.downloading(&self.session.sync),
             missing_fade: self.pending_bodies.fade(now),
@@ -7757,7 +7764,7 @@ struct ConvFrame {
     account_opacity: Option<f32>,
     web: HashMap<String, web_mail::Frame>,
     continuation_key: Option<(String, String)>,
-    native_scroll: Option<NativeScrollHold>,
+    body_scroll: Option<BodyScrollHold>,
     agent_note: Option<agent_notes::NoteFrame>,
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
@@ -12367,7 +12374,7 @@ fn conversation(
                             })
                             .flatten()
                             .or_else(|| chip_probe.map(BodyLanding::Attachment)),
-                        frame.native_scroll.clone(),
+                        frame.body_scroll.clone(),
                     ),
                     padding,
                     arrival,
@@ -12470,7 +12477,7 @@ fn conversation_body(
     children: impl IntoIterator<Item = gpui::AnyElement>,
     scroll: Option<ScrollHandle>,
     hold: Option<MessageProbes>,
-    (landing, native): (Option<BodyLanding>, Option<NativeScrollHold>),
+    (landing, bodies): (Option<BodyLanding>, Option<BodyScrollHold>),
     tail_padding: Option<&ReaderTailPadding>,
     arrival: f32,
     frames: Option<SharedFrameLog>,
@@ -12513,10 +12520,10 @@ fn conversation_body(
         (_, Some(BodyLanding::Attachment(probe))) => {
             LandingHold::reveal(body, scroll, probe, frames)
         }
-        _ if native.is_some() => LandingHold::reveal(body, scroll, LayoutSlot::default(), frames),
+        _ if bodies.is_some() => LandingHold::reveal(body, scroll, LayoutSlot::default(), frames),
         _ => return body,
     };
-    landing.native = native;
+    landing.bodies = bodies;
     landing.into_any_element()
 }
 
@@ -13975,16 +13982,27 @@ fn web_message_body(
     } else {
         incoming
     };
-    if let Some(outgoing) = &web.outgoing {
+    let body = if let Some(outgoing) = &web.outgoing {
         disclosure::body_transition(
             folds.columns.pane_right,
             web.body_alpha,
             web.height_progress,
             web.from_height,
             [layer(outgoing, false, None), incoming],
+            web.web_probes
+                .as_ref()
+                .map(|probes| probes.layer_offsets.clone()),
         )
     } else {
         incoming
+    };
+    match &web.web_probes {
+        Some(probes) => LayoutProbe {
+            inner: body,
+            slot: probes.body.clone(),
+        }
+        .into_any_element(),
+        None => body,
     }
 }
 
