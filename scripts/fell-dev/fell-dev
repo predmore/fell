@@ -86,7 +86,12 @@ clone_reclaim_lock() {
     rmdir "$lock" 2>/dev/null || true
     return 0
   fi
-  mv "$claim" "$lock/pid" 2>/dev/null || true
+  # A newer holder may already have written this path. Never replace that pid.
+  if [[ ! -e $lock/pid ]]; then
+    mv "$claim" "$lock/pid" 2>/dev/null || rm -f "$claim"
+  else
+    rm -f "$claim"
+  fi
   return 1
 }
 
@@ -305,7 +310,9 @@ mac_main() {
           if clone_lock; then
             now=$(cat "$STATE/$m/info" 2>/dev/null || true)
             current=$(orb list -q) || current="?"
-            pid=$(sed -n 's/^pid=//p' "$STATE/$m/info")
+            # Read from the snapshot we already loaded. sed on the deleted
+            # path exits under set -e and skips the lock release.
+            pid=$(printf '%s\n' "$now" | sed -n 's/^pid=//p' || true)
             if [[ $now == "$snapshot" && -n $snapshot && $current != "?" ]] \
                 && ! grep -qx -- "$m" <<<"$current" \
                 && ! { [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; }; then
