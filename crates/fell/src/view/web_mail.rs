@@ -47,6 +47,7 @@ const CONTINUATION_FEEDBACK: Duration = Duration::from_millis(100);
 #[derive(Default)]
 pub(super) struct Reader {
     pub reading: ReadingDefaults,
+    pub viewport_width: Option<i32>,
     pub trusted_delivery: bool,
     pub preferences: HashMap<String, (Option<bool>, bool)>,
     allowed_once: HashMap<String, (Option<String>, Weak<WebMail>)>,
@@ -273,6 +274,7 @@ struct Shown {
     height: Rc<Cell<Option<f32>>>,
     from_height: Option<f32>,
     placeholder_height: f32,
+    placeholder_resize: Option<(f32, Transition)>,
     prompt: Option<Prompt>,
     outgoing_prompts: Vec<(Prompt, f32)>,
     prompt_from: f32,
@@ -323,6 +325,7 @@ impl Shown {
             height: Rc::default(),
             from_height: None,
             placeholder_height: 100.,
+            placeholder_resize: None,
             prompt,
             outgoing_prompts: Vec::new(),
             prompt_from: 0.,
@@ -346,6 +349,10 @@ impl Shown {
     ) {
         self.reserves_tag |= web;
         if !self.body.same_as(&body) {
+            if self.placeholder_resize.is_some() && matches!(self.body, Body::Placeholder) {
+                self.placeholder_height = self.placeholder_height(now);
+                self.placeholder_resize = None;
+            }
             let renderer_change = self.body.is_web() != body.is_web();
             self.outgoing = Some(std::mem::replace(&mut self.body, body));
             self.from_height = self.height.get();
@@ -468,6 +475,34 @@ impl Shown {
         self.body.is_colorless() || self.outgoing.as_ref().is_some_and(Body::is_colorless)
     }
 
+    fn placeholder_height(&self, now: Instant) -> f32 {
+        self.placeholder_resize
+            .map_or(self.placeholder_height, |(from, resize)| {
+                motion::lerp(
+                    from,
+                    self.placeholder_height,
+                    motion::ease_out(resize.linear(now)),
+                )
+            })
+    }
+
+    fn reserve_placeholder(&mut self, height: f32, motion: Motion, now: Instant) {
+        if !motion.enabled() {
+            self.placeholder_resize = None;
+        }
+        if self.placeholder_height == height {
+            return;
+        }
+        let from = self.placeholder_height(now);
+        self.placeholder_height = height;
+        self.placeholder_resize =
+            if matches!(self.body, Body::Placeholder) && self.height.get().is_some() {
+                motion.start(motion::FADE, now).map(|resize| (from, resize))
+            } else {
+                None
+            };
+    }
+
     fn frame(&self, now: Instant) -> Frame {
         let linear = if self.renderer_painted.is_some() {
             0.
@@ -542,7 +577,11 @@ impl Shown {
                 .then(|| motion::lerp(previous_tag, current_tag, progress)),
             height: Some(self.height.clone()),
             from_height: self.from_height,
-            placeholder_height: self.placeholder_height,
+            placeholder_height: self.placeholder_height(now),
+            placeholder_resizing: matches!(self.body, Body::Placeholder)
+                && self
+                    .placeholder_resize
+                    .is_some_and(|(_, resize)| resize.running(now)),
             image_consent: self.image_consent,
         }
     }
@@ -638,6 +677,7 @@ pub(super) struct Frame {
     pub height: Option<Rc<Cell<Option<f32>>>>,
     pub from_height: Option<f32>,
     pub placeholder_height: f32,
+    placeholder_resizing: bool,
     pub image_consent: bool,
 }
 
@@ -662,7 +702,7 @@ impl Frame {
     }
 
     pub(super) fn body_animating(&self) -> bool {
-        self.height_progress < 1.0
+        self.height_progress < 1.0 || self.placeholder_resizing
     }
 
     pub(super) fn owns_body(&self) -> bool {
@@ -673,6 +713,7 @@ impl Frame {
         self.panning
             || self.warming_native
             || self.fading
+            || self.placeholder_resizing
             || self
                 .prompt
                 .as_ref()
@@ -1185,9 +1226,10 @@ impl Reader {
             let width = fetch.width;
             let background = fetch.background;
             let wide_device_scale = fetch.wide_device_scale;
-            let (html, image_failure) = cx
+            let (html, image_failure, refined) = cx
                 .background_spawn(async move {
-                    if fetch.images {
+                    let refined = fetch.mail.prepare_width(width);
+                    let (html, image_failure) = if fetch.images {
                         let (html, result) = remote_images::inline_page(
                             &fetch.mail,
                             fetch.scheme,
@@ -1202,9 +1244,13 @@ impl Reader {
                                 .page_with_style(fetch.scheme, fetch.text.as_ref(), |_| None),
                             None,
                         )
-                    }
+                    };
+                    (html, image_failure, refined)
                 })
                 .await;
+            if refined {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
             let picture = render(WebRequest {
                 html,
                 width,
@@ -1599,7 +1645,7 @@ impl Reader {
                 Body::Native
             };
             if let Some(height) = placeholder_height {
-                shown.placeholder_height = height;
+                shown.reserve_placeholder(height, motion, now);
             }
             shown.start_painted_fade(motion, now, real);
             shown.update(next, prompt, web, motion, now);
@@ -2987,6 +3033,30 @@ mod tests {
                     .prefers_web(&id, Some("newer@example.test"), &body)
             );
         });
+    }
+
+    #[test]
+    fn a_refined_placeholder_resizes_from_the_painted_height() {
+        let now = Instant::now();
+        let mut shown = Shown::new(Weak::new(), None, true, false, None);
+        let motion = Motion::new(true);
+        shown.reserve_placeholder(200., motion, now);
+        assert_eq!(shown.frame(now).placeholder_height, 200.);
+
+        shown.height.set(Some(200.));
+        shown.reserve_placeholder(700., motion, now);
+        let start = shown.frame(now);
+        assert_eq!(start.placeholder_height, 200.);
+        assert!(start.body_animating());
+        let middle = now + motion::FADE / 2;
+        let height = shown.frame(middle).placeholder_height;
+        assert!((200. ..700.).contains(&height));
+
+        shown.reserve_placeholder(500., motion, middle);
+        assert_eq!(shown.frame(middle).placeholder_height, height);
+        shown.reserve_placeholder(500., Motion::new(false), middle);
+        assert_eq!(shown.frame(middle).placeholder_height, 500.);
+        assert!(!shown.frame(middle).body_animating());
     }
 
     #[test]
