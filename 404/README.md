@@ -12,9 +12,10 @@ Demo mailbox in headless Sway (fell-dev), 1440 × 900 and a 760 × 900 narrow wi
 | `dark-word.png`, `dark-paragraph.png` | A double-click selects "Heron". A triple-click selects the two-line paragraph. |
 | `dark-menu.png`, `light-menu.png` | Right-click over a selection: Copy (ctrl-c), in the app's popup colours. |
 | `dark-menu-hover.png`, `light-menu-hover.png` | The same row under the pointer: "ctrl-c" stays at AA on the hover fill. |
+| `dark-table-code.png`, `light-table-code.png` | A drag from inside a table through a nested numbered list with inline code to a link. `table-code.txt` is what Ctrl-c copied: tab-separated rows, list markers, the nested item on its own line, code without its padding. |
 | `copied.txt` | What Ctrl-c put on the clipboard for the drag. `wl-paste -p` returned the same text from the primary selection. |
 
-Selected text is recoloured to reach WCAG AA on the highlight (dimmed history and links included), blended with the highlight's fade. Each line is painted in its own colours outside the selected glyphs and in the recoloured ones inside them, so the shaping cache is untouched. A line is painted in its own colours first and the recoloured line only over the selected glyphs, so italic overhangs keep their ink.
+Selected text is recoloured to reach WCAG AA on the highlight (dimmed history and links included), blended with the highlight's fade. Each line is painted in its own colours outside the selected glyphs and in the recoloured ones inside them, so the shaping cache is untouched. At rest a line is painted in its own colours first and the recoloured line only over the selected glyphs, so italic overhangs keep their ink; while the highlight fades, the original line is clipped to the gaps instead, so the fill is never doubled and nothing turns bold mid-fade.
 
 ## Motion strips (1/10 clock)
 

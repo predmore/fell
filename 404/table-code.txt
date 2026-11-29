@@ -1,0 +1,11 @@
+52 px	16	Who, then subject and snippet
+Roomy	64 px	13	Feels slow with j held down
+
+What I'd do, in order:
+
+1. Ship Default.
+2. Keep Compact behind a setting.
+  1. Only if someone asks.
+3. Drop Roomy.
+
+The paperclip is the diagram; the spec is on the wiki
