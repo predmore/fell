@@ -15,7 +15,8 @@ Round 3, at head 8a2a90e1. A 2 px accent bar marks the head, the end that moves.
 - `dark-yanked.png`: then `y`. "Copied" shows and the status returns to normal. [`yanked.txt`](yanked.txt) is what `wl-paste` returned.
 - `glide-before.png`, `glide-after.png`: at 1440 × 520, `v` then `12j`. The reader glides so the head ("wrote:") stays in view, 48 px from the edge.
 - `dark-drag-in-visual.png`: a mouse drag in visual mode replaces the selection and stays in visual mode, with the bar at the drag's end.
-- `dark-no-text.png`: `v` on a web-view message says "Text selects in the native view · w to switch". A native message with no text says "No text to select in this message".
+- `dark-no-text.png`: `v` on a web-view message says "Text selects in the native view · w to switch". (A native message with no text says "No text to select in this message"; the demo mailbox has none to show.)
+- `dark-v-from-list.png`: `v` pressed in the list opens the reader and starts visual mode on "H".
 - `light-char.png`, `light-lines.png`: Catppuccin Latte, `v j w w e` and then `$ 3j V`.
 - `narrow-760-*.png`, `narrow-520-*.png`: narrow windows.
 - `palette.png`: `:` and "select" list "Select text v" and "Copy selection ctrl-c".
