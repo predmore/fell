@@ -18515,6 +18515,8 @@ mod tests {
     fn a_cold_open_paints_the_selected_subject_before_laying_out_its_body() {
         use std::sync::atomic::Ordering;
 
+        use crate::model::search::{Hit, SearchReply};
+
         const TITLE: &str = "A different newsletter";
         for (reply_is_ready, refreshing_search, reopen) in [
             (false, false, false),
@@ -18539,15 +18541,36 @@ mod tests {
                     row.id = "cold-newsletter".into();
                     row.subject = TITLE.into();
                     row.snippet = "Stored newsletter preview".into();
-                    row.unread = false;
-                    rows.push(row.clone());
-                    inbox.session.set_threads(rows);
-                    inbox.session.cursor_id = Some(row.id.clone());
+                    row.unread = refreshing_search;
                     if refreshing_search {
-                        let mut search = crate::model::search::Search::default();
-                        search.query = "newsletter".into();
-                        inbox.session.search = Some(search);
+                        inbox.session.on_key(KeyId::Char('/'), 10);
+                        inbox.session.type_search("newsletter");
+                        let mut reply = SearchReply {
+                            rows: vec![row.clone()],
+                            hits: [(
+                                row.id.clone(),
+                                Hit {
+                                    message: fell_core::MessageId("cold-newsletter-body".into()),
+                                    related: false,
+                                    preview: None,
+                                    folder: Some("INBOX".into()),
+                                },
+                            )]
+                            .into(),
+                            correction: None,
+                            error: None,
+                        };
+                        assert!(
+                            inbox
+                                .session
+                                .apply_search_reply(inbox.session.search_generation, &mut reply)
+                        );
+                        inbox.session.search.as_mut().unwrap().editing = false;
+                    } else {
+                        rows.push(row.clone());
+                        inbox.session.set_threads(rows);
                     }
+                    inbox.session.cursor_id = Some(row.id.clone());
                     window.focus(&inbox.focus);
                     cx.notify();
                 })
@@ -18598,8 +18621,8 @@ mod tests {
                     }
                     let ready = inbox.session.messages.clone();
                     inbox.apply_step(step, before, cx);
-                    if let Some(search) = &mut inbox.session.search {
-                        search.pending = true;
+                    if refreshing_search {
+                        assert!(!inbox.session.search_results_current());
                     }
                     if reply_is_ready && !reopen {
                         receive(inbox, ready, cx);
