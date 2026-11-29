@@ -9258,6 +9258,32 @@ mod tests {
     }
 
     #[test]
+    fn repeated_references_do_not_exhaust_the_sent_echo_walk() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        let mut parents = Vec::new();
+        for (prefix, copy) in [("sent", &mut sent), ("list", &mut echo)] {
+            let mut references = Vec::<MessageId>::new();
+            for index in 0..20 {
+                let id = format!("{prefix}-ancestor-{index}@x");
+                let mut parent = msg(&id, None, None, "Patch", &id);
+                parent.headers.in_reply_to = references.last().cloned();
+                parent.headers.references.clone_from(&references);
+                references.push(MessageId::new(id));
+                parents.push(parent);
+            }
+            copy.headers.in_reply_to = references.last().cloned();
+            copy.headers.references = references;
+        }
+        parents.extend([sent, echo]);
+        echo_delta(&store, parents);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert!(message_row_present(&store, "echo@x"));
+        assert!(message_row_present(&store, "sent@x"));
+    }
+
+    #[test]
     fn same_parent_list_copies_keep_joining_without_sent() {
         for from_two_lists in [true, false] {
             let store = Store::open_in_memory().unwrap();
@@ -9404,10 +9430,10 @@ mod tests {
             let root = msg("patch@x", None, None, "Patch", "Patch original");
             let other = msg("patch-list@x", None, None, "Patch", "Another patch");
             echo_delta(&store, vec![root, sent, echo]);
-            let (uid, surviving_folder) = if lost_folder == "INBOX" {
-                (3, "Sent")
+            let (uid, gone, surviving_id, surviving_folder, parent) = if lost_folder == "INBOX" {
+                (3, "echo@x", "sent@x", "Sent", "patch@x")
             } else {
-                (2, "INBOX")
+                (2, "sent@x", "echo@x", "INBOX", "patch-list@x")
             };
             store
                 .apply_delta(
@@ -9428,12 +9454,19 @@ mod tests {
                 .unwrap();
             echo_delta(&store, vec![other]);
 
-            assert!(!message_row_present(&store, "echo@x"));
-            let sent = store
-                .message(&account().id, &MessageId::new("sent@x"))
+            assert!(
+                store
+                    .message(&account().id, &MessageId::new(gone))
+                    .unwrap()
+                    .is_none()
+            );
+            let survivor = store
+                .message(&account().id, &MessageId::new(surviving_id))
                 .unwrap()
                 .unwrap();
-            assert_eq!(sent.folders, [surviving_folder]);
+            assert_eq!(survivor.headers.message_id.as_str(), surviving_id);
+            assert_eq!(survivor.headers.in_reply_to, Some(MessageId::new(parent)));
+            assert_eq!(survivor.folders, [surviving_folder]);
         }
     }
 

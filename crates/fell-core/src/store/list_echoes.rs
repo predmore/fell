@@ -133,13 +133,12 @@ const MAX_PARENT_IDS: usize = 128;
 struct Chain {
     ids: HashSet<String>,
     dependencies: HashSet<String>,
-    truncated: bool,
 }
 
 fn trace(
     conn: &Connection,
     account: &AccountId,
-    mut parents: Vec<MessageId>,
+    parents: Vec<MessageId>,
     excluded: [&str; 2],
 ) -> Result<Chain> {
     let mut chain = Chain::default();
@@ -152,13 +151,10 @@ fn trace(
            ON s.account_id = p.account_id AND s.message_id = m.message_id
          WHERE m.account_id = ?1 AND m.message_id = ?2",
     )?;
-    chain.truncated = parents.len() > MAX_PARENT_IDS;
-    parents.truncate(MAX_PARENT_IDS);
-    parents.reverse();
-    for _ in 0..MAX_PARENT_IDS {
-        let Some(parent) = parents.pop() else {
-            break;
-        };
+    let mut queued = HashSet::new();
+    let mut todo = Vec::new();
+    queue_parents(&mut chain, &mut queued, &mut todo, parents, excluded);
+    while let Some(parent) = todo.pop() {
         let id = parent.as_str();
         if id.is_empty() || excluded.contains(&id) || chain.ids.contains(id) {
             continue;
@@ -184,13 +180,44 @@ fn trace(
         chain.dependencies.extend(pending_alias);
         // The current message's other References remain candidates if this
         // parent is missing its own headers.
-        let next = parent_ids(parent.as_deref(), &references);
-        let room = MAX_PARENT_IDS.saturating_sub(parents.len());
-        chain.truncated |= next.len() > room;
-        parents.extend(next.into_iter().take(room).rev());
+        queue_parents(
+            &mut chain,
+            &mut queued,
+            &mut todo,
+            parent_ids(parent.as_deref(), &references),
+            excluded,
+        );
     }
-    chain.truncated |= !parents.is_empty();
     Ok(chain)
+}
+
+fn queue_parents(
+    chain: &mut Chain,
+    queued: &mut HashSet<MessageId>,
+    todo: &mut Vec<MessageId>,
+    parents: Vec<MessageId>,
+    excluded: [&str; 2],
+) {
+    let start = todo.len();
+    for parent in parents {
+        let id = parent.as_str();
+        if id.is_empty()
+            || excluded.contains(&id)
+            || chain.ids.contains(id)
+            || queued.contains(&parent)
+        {
+            continue;
+        }
+        if queued.len() == MAX_PARENT_IDS {
+            // A capped prefix is inconclusive. Watch the first unresolved
+            // part of this branch so a later header change can recheck it.
+            chain.dependencies.insert(parent.0);
+            break;
+        }
+        queued.insert(parent.clone());
+        todo.push(parent);
+    }
+    todo[start..].reverse();
 }
 
 fn parent_ids(in_reply_to: Option<&str>, references: &str) -> Vec<MessageId> {
@@ -225,8 +252,6 @@ fn compatible(
     if left.ids.is_disjoint(&right.ids)
         && left.dependencies.is_empty()
         && right.dependencies.is_empty()
-        && !left.truncated
-        && !right.truncated
     {
         return Ok(None);
     }
@@ -575,10 +600,11 @@ fn split_echo(
         .cloned()
         .collect();
     folders.keeper.extend(additional);
-    for (copy, owned) in [(&mut keeper, folders.keeper), (&mut alias, folders.alias)] {
-        // A previously visible copy with no remaining membership was removed
-        // while folded. Keep the existing live row instead of creating an
-        // empty-folder row, which Fell would show in Inbox.
+    let mut gone = Vec::new();
+    for (copy, owned, has_copy) in [
+        (&mut keeper, folders.keeper, folders.keeper_has_copy),
+        (&mut alias, folders.alias, folders.alias_has_copy),
+    ] {
         let was_visible = !copy.folders.is_empty();
         copy.folders = current_folders
             .iter()
@@ -586,7 +612,12 @@ fn split_echo(
             .cloned()
             .collect();
         if was_visible && copy.folders.is_empty() {
-            return Ok(());
+            // A hidden or locally filed copy may still be live. Keep its
+            // existing representation when we can't place it independently.
+            if has_copy || crate::imap::parse_remote_id(&copy.remote_id.0).is_none() {
+                return Ok(());
+            }
+            gone.push(copy.headers.message_id.clone());
         }
         copy.labels.retain(|label| current_labels.contains(label));
         copy.labels.extend(
@@ -597,6 +628,9 @@ fn split_echo(
         );
         copy.archived = current.archived;
         copy.snooze_until = current.snooze_until;
+    }
+    if gone.len() == 2 {
+        return Ok(());
     }
     split_copies(conn, &account, &keeper_id, &alias_id)?;
     for action in actions {
@@ -661,12 +695,18 @@ fn split_echo(
         "DELETE FROM message_aliases WHERE account_id = ?1 AND message_id = ?2",
         params![account.as_str(), alias_id],
     )?;
+    for id in &gone {
+        super::delete_stored(conn, &account, id)?;
+    }
     // Reassign the recovered rows individually. Leaving the keeper on the
     // joined thread would give rethreading an edge joining both parents.
     let mut assign = conn.prepare_cached(
         "UPDATE messages SET thread_id = ?3 WHERE account_id = ?1 AND message_id = ?2",
     )?;
     for copy in [&keeper, &alias] {
+        if gone.contains(&copy.headers.message_id) {
+            continue;
+        }
         let thread = super::threads::initial_thread(conn, &account, &copy.headers)?;
         assign.execute(params![
             account.as_str(),
@@ -785,6 +825,8 @@ fn split_copies(conn: &Connection, account: &AccountId, keeper: &str, alias: &st
 struct SplitFolders {
     keeper: HashSet<String>,
     alias: HashSet<String>,
+    keeper_has_copy: bool,
+    alias_has_copy: bool,
 }
 
 fn echo_folders(
@@ -794,19 +836,28 @@ fn echo_folders(
     alias: &str,
 ) -> Result<SplitFolders> {
     let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT c.folder, c.source_message_id IS ?3 FROM message_copies c
+        "SELECT DISTINCT c.folder, c.source_message_id IS ?3, v.mailbox IS NULL
+         FROM message_copies c
          LEFT JOIN mailbox_views v ON v.account_id = c.account_id AND v.mailbox = c.mailbox
-         WHERE c.account_id = ?1 AND c.message_id = ?2 AND v.mailbox IS NULL",
+         WHERE c.account_id = ?1 AND c.message_id = ?2",
     )?;
     let mut folders = SplitFolders::default();
     for row in stmt.query_map(params![account.as_str(), keeper, alias], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
     })? {
-        let (folder, on_alias) = row?;
-        if on_alias {
-            folders.alias.insert(folder);
+        let (folder, on_alias, physical) = row?;
+        let (owned, has_copy) = if on_alias {
+            (&mut folders.alias, &mut folders.alias_has_copy)
         } else {
-            folders.keeper.insert(folder);
+            (&mut folders.keeper, &mut folders.keeper_has_copy)
+        };
+        *has_copy = true;
+        if physical {
+            owned.insert(folder);
         }
     }
     Ok(folders)
@@ -949,7 +1000,7 @@ mod tests {
             vec![MessageId::new("root@x")],
         )
         .unwrap();
-        assert!(match_result.is_some());
+        assert!(match_result.is_some_and(|dependencies| !dependencies.is_empty()));
     }
 
     #[test]
