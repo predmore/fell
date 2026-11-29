@@ -44,6 +44,7 @@ pub use triage::{MUTED, SNOOZED};
 pub(crate) mod views;
 mod write_lock;
 
+pub(crate) use bodies::html_excerpt_text;
 pub use bodies::{BodyRequest, PartKinds, PartStamp};
 pub use intents::PendingFlags;
 pub(crate) use summaries::folder_names as message_folder_names;
@@ -7110,6 +7111,60 @@ mod tests {
         assert_eq!(operator_only.len(), 1);
         assert_eq!(operator_only[0].message, filtered[0].message);
         assert!(operator_only[0].preview.is_none());
+    }
+
+    #[test]
+    fn cached_html_search_excerpts_keep_block_spacing_and_highlights() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mail.db");
+        let account = account();
+        let html = "<h1>From the café</h1><p>The latest survey is ready.</p>";
+        let legacy_body = mail_parser::decoders::html::html_to_text(html);
+        assert!(legacy_body.contains("caféThe"));
+        let mut message = msg("html-excerpt@msg", None, None, "Field notes", &legacy_body);
+        message.snippet = "From the café The latest survey is ready.".into();
+        message.parts = Some(crate::MessageParts {
+            html: Some(html.into()),
+            ..Default::default()
+        });
+        let id = &message.headers.message_id;
+        let thread = {
+            let store = Store::open(&path).unwrap();
+            store.upsert_account(&account).unwrap();
+            store.upsert_message(&message).unwrap()
+        };
+
+        let store = Store::open(&path).unwrap();
+        let previews = |query| {
+            store
+                .search_previews(&account.id, query, std::slice::from_ref(id))
+                .unwrap()
+                .remove(id)
+                .unwrap()
+        };
+        let preview = previews("survey");
+        assert_eq!(preview.text.trim_end(), message.snippet);
+        assert_eq!(preview.highlights.len(), 1);
+        assert_eq!(&preview.text[preview.highlights[0].clone()], "survey");
+        let inside_thread = store
+            .search_thread_matches(&account.id, "survey", &thread)
+            .unwrap();
+        assert_eq!(inside_thread[0].preview.as_ref(), Some(&preview));
+
+        let subject = previews("subject:field");
+        assert_eq!(subject.text, "Field notes");
+        assert_eq!(subject.highlights, vec![0..5]);
+        let (body, fingerprint): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT body_text, body_fingerprint FROM messages
+                 WHERE account_id = ?1 AND message_id = ?2",
+                params![account.id.as_str(), id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(body, legacy_body);
+        assert_eq!(fingerprint, fingerprint_of(Some(&legacy_body)));
     }
 
     #[test]

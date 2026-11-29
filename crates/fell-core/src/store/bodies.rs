@@ -1311,6 +1311,14 @@ fn decompress(bytes: &[u8]) -> Result<String> {
     String::from_utf8(raw).map_err(|_| Error::Backend("stored body is not UTF-8".into()))
 }
 
+/// The native text provides block boundaries for a cached HTML search excerpt.
+pub(crate) fn html_excerpt_text(codec: i64, html: &[u8]) -> Option<String> {
+    if codec != CODEC_DEFLATE {
+        return None;
+    }
+    html_snippet_text(&decompress(html).ok()?)
+}
+
 fn encode_headers(headers: &[(String, String)]) -> String {
     headers
         .iter()
