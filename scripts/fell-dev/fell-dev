@@ -174,15 +174,23 @@ vnc_lock_acquire() {
   go=$(mktemp -u "$STATE/ports/.scratch/go.XXXXXX")
   stop=$(mktemp -u "$STATE/ports/.scratch/stop.XXXXXX")
   mkfifo "$go" "$stop"
+  # This shell's pid, including a subshell ($$ is the top-level shell).
+  # Pass it in: if the helper is orphaned before it runs, getppid() is 1
+  # and must not be recorded as the parent.
+  # exec replaces the command-substitution shell, so PPID is this shell.
+  mypid=$(exec sh -c 'echo $PPID')
   # The helper polls its parent. A killed waiter must not sit in flock or a
   # blocking fifo open: that would hold the lock after the shell is gone.
   python3 -c '
 import errno, fcntl, os, sys, time
-lock_path, go_path, stop_path = sys.argv[1:4]
-parent = os.getppid()
+lock_path, go_path, stop_path, parent = sys.argv[1:5]
 
 def parent_alive():
-    return os.getppid() == parent
+    try:
+        want = int(parent)
+    except ValueError:
+        return False
+    return want > 1 and os.getppid() == want
 
 lock = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
 while True:
@@ -221,15 +229,18 @@ while parent_alive():
     if got:
         break
 sys.exit(0)
-' "$STATE/ports/.lock" "$go" "$stop" &
+' "$STATE/ports/.lock" "$go" "$stop" "$mypid" &
   VNC_LOCK_PY=$!
-  if ! read -r _ < "$go"; then
-    kill "$VNC_LOCK_PY" 2>/dev/null || true
-    wait "$VNC_LOCK_PY" 2>/dev/null || true
-    VNC_LOCK_PY=
-    rm -f "$go" "$stop"
-    return 1
-  fi
+  # read can fail with EINTR when another clone is started. Retry while the
+  # helper is alive; a dead helper must not leave us blocked on the fifo.
+  while ! read -r _ < "$go"; do
+    if ! kill -0 "$VNC_LOCK_PY" 2>/dev/null; then
+      wait "$VNC_LOCK_PY" 2>/dev/null || true
+      VNC_LOCK_PY=
+      rm -f "$go" "$stop"
+      return 1
+    fi
+  done
   exec 8>"$stop"
   rm -f "$go" "$stop"
 }
@@ -395,8 +406,41 @@ vnc_claim_clone_record() {
   if grep -Fqx -- "$m" <<<"$machines"; then return 1; fi
   if [[ -e $STATE/$m/info ]]; then return 1; fi
   mkdir -p "$STATE/$m" || return 1
+  # id makes a replacement record differ even when the checkout and port match.
+  local id
+  id=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
   (set -o noclobber
-    printf 'machine=%s\ncheckout=%s\nport=%s\n' "$m" "$root" "$port" > "$STATE/$m/info")
+    printf 'machine=%s\ncheckout=%s\nport=%s\nid=%s\n' "$m" "$root" "$port" "$id" > "$STATE/$m/info")
+}
+
+# Delete machine $1 only while info still equals $2 (the record observed
+# before this lock). A replacement clone publishes a new record before its
+# VM exists, so a stale destroy must not orb-delete that name.
+vnc_destroy_machine() {
+  local m=$1 snapshot=$2 now machines checkout gd
+  [[ $m =~ ^[A-Za-z0-9-]+$ && $m != ports ]] || return 1
+  if vnc_owner_pid_alive "$m"; then return 1; fi
+  now=$(cat "$STATE/$m/info" 2>/dev/null || true)
+  if [[ -n $snapshot && $now != "$snapshot" ]]; then return 1; fi
+  machines=$(vnc_machine_list) || return 1
+  if grep -Fqx -- "$m" <<<"$machines"; then
+    if ! orb delete -f "$m" >/dev/null; then return 1; fi
+    machines=$(vnc_machine_list) || return 1
+    if grep -Fqx -- "$m" <<<"$machines"; then return 1; fi
+  fi
+  now=$(cat "$STATE/$m/info" 2>/dev/null || true)
+  if [[ -n $snapshot && $now != "$snapshot" ]]; then return 1; fi
+  if vnc_owner_pid_alive "$m"; then return 1; fi
+  checkout=$(sed -n 's/^checkout=//p' "$STATE/$m/info" 2>/dev/null || true)
+  rm -rf "${STATE:?}/$m"
+  vnc_release_owner_unlocked "$m"
+  if [[ -n $checkout && -d $checkout ]]; then
+    gd=$(git -C "$checkout" rev-parse --absolute-git-dir 2>/dev/null || true)
+    if [[ -n $gd && $(cat "$gd/fell-dev-machine" 2>/dev/null) == "$m" ]]; then
+      rm -f "$gd/fell-dev-machine"
+    fi
+  fi
+  return 0
 }
 
 # Print a free port above $2 reserved for machine $1.
@@ -534,16 +578,13 @@ mac_main() {
     [[ $1 == "$BASE-"* && $rest =~ $re ]]
   }
   destroy() {
-    local m=$1 machines
+    local m=$1 snapshot
     clone_name "$m" || die "refusing to delete $m: only $BASE-<letters, digits, -> clones are managed here"
-    # Keep the records unless this delete is known to have removed the machine.
-    # A failed delete must not free the port, and a clone created after the
-    # first listing must not lose the record this command already skipped.
-    machines=$(orb list -q) || return 1
-    if grep -qx -- "$m" <<<"$machines"; then
-      if ! orb delete -f "$m" >/dev/null; then return 1; fi
-    fi
-    if ! vnc_with_lock vnc_drop_clone_record "$m"; then return 1; fi
+    # Snapshot the record before taking the lock. A replacement publishes a
+    # new one before its VM exists; orb delete then runs only if this
+    # snapshot still matches.
+    snapshot=$(cat "$STATE/$m/info" 2>/dev/null || true)
+    if ! vnc_with_lock vnc_destroy_machine "$m" "$snapshot"; then return 1; fi
     echo "deleted $m"
   }
 
