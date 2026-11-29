@@ -777,6 +777,10 @@ impl Inbox {
                 self.set_list_offset(glide.to);
             }
             self.motion.list = None;
+            // The Move picker's exit holds the old list and reader; let
+            // both go with the rows they belong to.
+            self.motion.finish_move_picker_hold();
+            self.picker_reader = None;
             changed = true;
             self.density_shift = motion
                 .start(motion::SLIDE, now)
