@@ -1,5 +1,7 @@
 //! Shared layout and fade-through for conversation disclosures.
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Edges, Element, ElementId,
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels,
@@ -202,9 +204,11 @@ pub(super) fn body_transition(
     height_progress: f32,
     from_height: Option<f32>,
     layers: [AnyElement; 2],
+    offsets: Option<Rc<Cell<[Pixels; 2]>>>,
 ) -> AnyElement {
     let mut fade = layer_pair(width, layers, alpha, [height_progress; 2], [true; 2], true);
     fade.from_height = from_height;
+    fade.offsets = offsets;
     fade.into_any_element()
 }
 
@@ -267,6 +271,7 @@ fn layer_pair(
         clipped,
         from_height: None,
         edge_fade: None,
+        offsets: None,
     }
 }
 
@@ -277,6 +282,7 @@ struct Layered {
     clipped: [bool; 2],
     from_height: Option<f32>,
     edge_fade: Option<[TableEdgeFade; 2]>,
+    offsets: Option<Rc<Cell<[Pixels; 2]>>>,
 }
 
 impl IntoElement for Layered {
@@ -335,10 +341,14 @@ impl Element for Layered {
     ) {
         for (index, layer) in self.layers.iter_mut().enumerate() {
             if self.alpha[index] > 0.0 {
+                let mut origin = bounds.origin;
+                if let Some(offsets) = &self.offsets {
+                    origin.y += offsets.get()[index];
+                }
                 window.with_content_mask(
                     self.clipped[index].then_some(ContentMask { bounds }),
                     |window| {
-                        layer.prepaint_at(bounds.origin, window, cx);
+                        layer.prepaint_at(origin, window, cx);
                     },
                 );
             }
@@ -412,6 +422,7 @@ mod tests {
                             div().h(px(self.from)).into_any_element(),
                             div().h(px(self.to)).into_any_element(),
                         ],
+                        None,
                     ))
             }
         }
