@@ -1,0 +1,6 @@
+dark, text above: pixel-identical (crop 740:242:520:222)
+dark, text below: pixel-identical (crop 740:42:520:809)
+light, text above: pixel-identical (crop 740:242:520:222)
+light, text below: pixel-identical (crop 740:42:520:809)
+narrow, text above: pixel-identical (crop 430:314:31:220)
+narrow, text below: pixel-identical (crop 430:28:31:840)

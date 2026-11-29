@@ -1,0 +1,8 @@
+Serving HTTP on 93.184.216.34 port 18881 (http://93.184.216.34:18881/) ...
+93.184.216.34 - - [28/Nov/2026 20:04:33] code 404, message File not found
+93.184.216.34 - - [28/Nov/2026 20:04:33] "GET /absent.png HTTP/1.1" 404 -
+Serving HTTP on 93.184.216.34 port 18881 (http://93.184.216.34:18881/) ...
+93.184.216.34 - - [28/Nov/2026 20:06:47] code 404, message File not found
+93.184.216.34 - - [28/Nov/2026 20:06:47] "GET /absent.png HTTP/1.1" 404 -
+93.184.216.34 - - [28/Nov/2026 20:06:56] code 404, message File not found
+93.184.216.34 - - [28/Nov/2026 20:06:56] "GET /absent.png HTTP/1.1" 404 -
