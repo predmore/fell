@@ -124,6 +124,7 @@ impl Render for Reader {
 fn check_scroll_during_image_growth(
     group: Block,
     fold: Option<Fold>,
+    reading_top: impl FnOnce(&NativeBodyPosition) -> (Option<Pixels>, Pixels),
     expected_offset_change: impl Fn(Pixels) -> Pixels,
 ) -> Pixels {
     let mut png = Cursor::new(Vec::new());
@@ -135,9 +136,10 @@ fn check_scroll_during_image_growth(
 
     let mut app = TestAppContext::single();
     let scroll = ScrollHandle::new();
+    let position = NativeBodyPosition::default();
     let (reader, cx) = app.add_window_view(|_, _| Reader {
         scroll: scroll.clone(),
-        position: NativeBodyPosition::default(),
+        position: position.clone(),
         group,
         pictures: Arc::new(pictures),
         progress: 0.,
@@ -145,9 +147,13 @@ fn check_scroll_during_image_growth(
     });
     cx.run_until_parked();
     let initial_height = scroll.bounds_for_item(0).unwrap().size.height;
-    // The entire body is the group under test. At 100 px the top lies
-    // below the 20 px loading slot but well inside the group's text.
-    let initial_offset = px(-100.);
+    let (before_scroll, top) = reading_top(&position);
+    if let Some(top) = before_scroll {
+        scroll.set_offset(point(px(0.), -top));
+        reader.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+    let initial_offset = -top;
     assert!(initial_height > -initial_offset + scroll.bounds().size.height);
     scroll.set_offset(point(px(0.), initial_offset));
     let mut growth = px(0.);
@@ -168,7 +174,9 @@ fn check_scroll_during_image_growth(
 }
 
 fn stays_at_the_visible_text(group: Block, fold: Option<Fold>) {
-    let growth = check_scroll_during_image_growth(group, fold, |growth| -growth);
+    // At 100 px the top lies below the loading slot, inside the text.
+    let growth =
+        check_scroll_during_image_growth(group, fold, |_| (None, px(100.)), |growth| -growth);
     assert!(growth > px(100.), "the unsized image grew by {growth:?}");
 }
 
@@ -230,10 +238,40 @@ fn holds_text_beside_a_growing_image_in_a_table_row() {
             align: vec![Align::Start; 2],
         },
         None,
+        |_| (None, px(100.)),
         |_| px(0.),
     );
     // The two cells fit side by side and the text determines the row height.
     assert_eq!(growth, px(0.));
+}
+
+#[test]
+fn holds_the_right_column_when_scrolling_into_a_table_cell_gap() {
+    let right = |index| [0, 1, 1, index];
+    let left = |index| [0, 1, 0, index];
+    check_scroll_during_image_growth(
+        Block::Table {
+            header: Vec::new(),
+            rows: vec![vec![
+                std::iter::once(map()).chain(paragraphs().take(2)).collect(),
+                paragraphs().collect(),
+            ]],
+            align: vec![Align::Start; 2],
+        },
+        None,
+        |position| {
+            let (_, image_end) = position.element_bounds(&left(0));
+            let (left_start, left_end) = position.element_bounds(&left(1));
+            let (right_start, right_end) = position.element_bounds(&right(0));
+            let (next_right, _) = position.element_bounds(&right(1));
+            let reading = image_end.max(right_start) + px(1.);
+            let gap = left_start.max(right_end) + px(1.);
+            assert!(reading < left_start.min(right_end));
+            assert!(gap < next_right.min(left_end));
+            (Some(reading), gap)
+        },
+        |_| px(0.),
+    );
 }
 
 #[test]

@@ -1398,6 +1398,9 @@ fn render_table(
                         .into_any_element();
                     TableCell {
                         content,
+                        probe: cell_probes
+                            .as_ref()
+                            .map(NativeElementProbes::table_cell_slot),
                         lines,
                         bold: blocks_are_bold(blocks),
                     }
@@ -1443,6 +1446,7 @@ fn render_table(
 
 struct TableCell {
     content: AnyElement,
+    probe: Option<crate::scroll_anchor::LayoutSlot>,
     lines: Vec<String>,
     bold: bool,
 }
@@ -1735,7 +1739,16 @@ impl TableElement {
                     Align::Center => slot.text_align(TextAlign::Center),
                     Align::End => slot.text_align(TextAlign::Right),
                 };
-                line = line.child(slot.children(cells.next().map(|cell| cell.content)));
+                line = line.child(slot.children(cells.next().map(|cell| {
+                    match cell.probe {
+                        Some(probe) => crate::scroll_anchor::LayoutProbe {
+                            inner: cell.content,
+                            slot: probe,
+                        }
+                        .into_any_element(),
+                        None => cell.content,
+                    }
+                })));
             }
             table = table.child(line);
         }
