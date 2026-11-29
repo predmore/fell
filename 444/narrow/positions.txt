@@ -1,0 +1,17 @@
+tolerance=20
+[before-after] shared=7 max_abs=0
+milestone 10 before=125 after=125 delta=0
+milestone 11 before=237 after=237 delta=0
+milestone 12 before=349 after=349 delta=0
+milestone 13 before=461 after=461 delta=0
+milestone 14 before=573 after=573 delta=0
+milestone 15 before=685 after=685 delta=0
+milestone 16 before=797 after=797 delta=0
+[before-holding] shared=7 max_abs=0
+milestone 10 before=125 after=125 delta=0
+milestone 11 before=237 after=237 delta=0
+milestone 12 before=349 after=349 delta=0
+milestone 13 before=461 after=461 delta=0
+milestone 14 before=573 after=573 delta=0
+milestone 15 before=685 after=685 delta=0
+milestone 16 before=797 after=797 delta=0
