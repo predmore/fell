@@ -8,3 +8,5 @@ Captured in Fell's demo mailbox in the isolated `fell-dev` Sway session. The wid
 - `dark-gap-drag.png` shows a drag starting between the first two paragraphs of Teo's message. It starts with a small move down, reverses, and only selects “Ines,”. See `gap-drag-clipboard.txt` for the copied bytes.
 - `help-narrow-before.png`, `help-narrow-after.png` and `light-help-after.png` show the visual-mode key list.
 - `light-code-ibeam.png` and `light-image-arrow.png` show the cursor over a code block and beside a blocked image, respectively.
+- `short-image-drag.png` shows the cursor beside a 12 × 4 image and while dragging into the next line. The exact case uses a temporary demo fixture. `short-image-primary.txt` confirms the primary clipboard retained its initial text after release.
+- `dark-palette-after.png` shows the paired selection commands.
