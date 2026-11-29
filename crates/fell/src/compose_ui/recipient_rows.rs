@@ -925,7 +925,7 @@ mod tests {
             |window, _| {
                 let mut row = RowHeight::default();
                 let colors = super::super::palette(super::super::ThemeKind::Dark);
-                let view = value_view(
+                let _view = value_view(
                     "To",
                     RecipientLine {
                         value: &value,
@@ -946,7 +946,7 @@ mod tests {
                     |_, _| {},
                 );
                 assert_eq!(row.hidden_fresh, 1);
-                view
+                gpui::div()
             },
         );
     }
