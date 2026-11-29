@@ -45,6 +45,7 @@ pub(super) struct SearchView {
     rows_previews: u64,
     rows_were_current: bool,
     arrival: Option<motion::Transition>,
+    pub(super) image_key_fade: Option<motion::Transition>,
     settling_reply: Option<SearchReply>,
     pub(super) refresh_open_after_reply: bool,
     quiet_preview: Option<u64>,
@@ -161,6 +162,7 @@ impl SearchView {
         self.arrival
             .as_ref()
             .is_some_and(|arrival| arrival.running(now))
+            || self.image_key_fade.is_some_and(|fade| fade.running(now))
     }
 
     pub(super) fn defer_folder_read(&mut self, intent: ReadIntent) {

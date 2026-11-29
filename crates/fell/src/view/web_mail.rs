@@ -2621,11 +2621,18 @@ impl Inbox {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PromptKeys<'a> {
+    pub(super) keymap: &'a keymap::Keymap,
+    /// In search, the chip occupies the same slot even while the field is editing.
+    pub(super) search_alpha: Option<f32>,
+}
+
 pub(super) fn prompt(
     frame: &PromptFrame,
     theme: &Theme,
     message_id: &str,
-    (live, target_keys): (bool, Option<&keymap::Keymap>),
+    (live, target_keys): (bool, Option<PromptKeys<'_>>),
     width: f32,
     cx: &mut Context<Inbox>,
 ) -> AnyElement {
@@ -2716,7 +2723,7 @@ fn prompt_layer(
     prompt: &Prompt,
     theme: &Theme,
     message_id: &str,
-    (live, target_keys): (bool, Option<&keymap::Keymap>),
+    (live, target_keys): (bool, Option<PromptKeys<'_>>),
     (width, raster_limited): (f32, bool),
     cx: &mut Context<Inbox>,
 ) -> gpui::Div {
@@ -2844,16 +2851,23 @@ fn prompt_layer(
         label
     };
     let button = |(label, action): (&'static str, Action), cx: &mut Context<Inbox>| {
+        let search_alpha = target_keys.and_then(|keys| keys.search_alpha);
         let key = target_keys
             .filter(|_| action != Action::BlockSenderImages)
-            .and_then(|keys| reading_binding(keys, action));
+            .and_then(|keys| reading_binding(keys.keymap, action));
         let label = match (action, width, key.is_some()) {
             (Action::AllowMessageImages, width, _)
                 if width < COMPACT_PROMPT_WIDTH && label == "Load images" =>
             {
                 "Load"
             }
-            (Action::AllowSenderImages, width, true) if width < COMPACT_PROMPT_WIDTH => "",
+            (Action::AllowSenderImages, width, true) if width < COMPACT_PROMPT_WIDTH => {
+                if search_alpha.is_some() {
+                    "Allow"
+                } else {
+                    ""
+                }
+            }
             _ => label,
         };
         div()
@@ -2884,7 +2898,9 @@ fn prompt_layer(
                     }))
             })
             .children((!label.is_empty()).then_some(label))
-            .children(key.map(|key| reading_key_chip(theme, key)))
+            .children(
+                key.map(|key| reading_key_chip(theme, key).opacity(search_alpha.unwrap_or(1.))),
+            )
     };
     div()
         .absolute()
