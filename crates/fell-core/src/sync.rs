@@ -666,6 +666,7 @@ struct FetchedParts {
     copy: Option<RemoteId>,
     original: Option<MessageId>,
     parts: Option<MessageParts>,
+    checked_missing: Option<Vec<RemoteId>>,
 }
 
 impl FetchedParts {
@@ -675,6 +676,7 @@ impl FetchedParts {
             parts: self.parts.as_ref(),
             copy: self.copy.as_ref(),
             original: self.original.as_ref(),
+            checked_missing: self.checked_missing.as_deref(),
         }
     }
 }
@@ -715,6 +717,7 @@ fn collect_bodies(
                         copy: Some(asked.clone()),
                         original,
                         parts: Some(parts),
+                        checked_missing: None,
                     });
                 }
                 Some(None) if round + 1 < request.copies.len() => next.push(request),
@@ -723,6 +726,7 @@ fn collect_bodies(
                     copy: None,
                     original: None,
                     parts: None,
+                    checked_missing: Some(request.copies.clone()),
                 }),
                 None => capped = true,
             }
@@ -839,6 +843,43 @@ mod tests {
         ) -> Result<crate::send::SentMessage> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn missing_body_response_does_not_retire_a_replacement_copy() {
+        let store = Store::open_in_memory().unwrap();
+        let account = Account {
+            id: AccountId("a1".into()),
+            display_name: "Reader".into(),
+            email: "reader@example.test".into(),
+            backend_kind: BackendKind::Imap,
+        };
+        store.upsert_account(&account).unwrap();
+        let raw = b"From: sender@example.test\r\nMessage-ID: <m@example.test>\r\n\r\nBody";
+        let mut message = crate::imap::to_message(&account.id, "INBOX", "INBOX", 1, 1, &[], raw);
+        message.parts = None;
+        store.upsert_message(&message).unwrap();
+        let id = &message.headers.message_id;
+        let request = store.body_request(&account.id, id).unwrap().unwrap();
+        let fetched = collect_bodies(&[request], false, |copies| {
+            store
+                .conn
+                .execute("UPDATE message_copies SET uid = 33", [])?;
+            Ok(vec![crate::backend::FetchedBody {
+                remote_id: copies[0].clone(),
+                raw: None,
+            }])
+        })
+        .unwrap();
+        let report = store
+            .store_fetched_parts_from(&account.id, fetched.iter().map(FetchedParts::borrow), false)
+            .unwrap();
+        assert_eq!(report.recorded, 0);
+        assert!(store.message_body(&account.id, id).unwrap().is_none());
+        assert_eq!(
+            store.body_request(&account.id, id).unwrap().unwrap().copies,
+            [RemoteId("imap:1:33:INBOX".into())]
+        );
     }
 
     #[test]

@@ -406,6 +406,7 @@ pub(crate) struct FetchedPartsInput<'a> {
     pub(crate) parts: Option<&'a crate::MessageParts>,
     pub(crate) copy: Option<&'a RemoteId>,
     pub(crate) original: Option<&'a MessageId>,
+    pub(crate) checked_missing: Option<&'a [RemoteId]>,
 }
 
 #[derive(Default)]
@@ -1876,6 +1877,7 @@ impl Store {
                     parts: parts.as_ref(),
                     copy: None,
                     original: None,
+                    checked_missing: None,
                 }),
                 foreground,
             )?
@@ -2628,6 +2630,12 @@ fn fetched_parts_target(
     let Some(canonical) = canonical_id_on(conn, account, input.requested)? else {
         return Ok(None);
     };
+    if let Some(checked) = input.checked_missing
+        && (canonical != input.requested.as_str()
+            || bodies::copies_of(conn, account, &canonical)? != checked)
+    {
+        return Ok(None);
+    }
     if let Some(copy) = input.copy {
         // A MOVE may retire the fetched UID. The fetched Message-ID must
         // still name this row, or a split could give it the other body.
@@ -10615,6 +10623,7 @@ mod tests {
                         parts: Some(&parts),
                         copy: request.copies.first(),
                         original: Some(&echo.headers.message_id),
+                        checked_missing: None,
                     }),
                     false,
                 )
@@ -10670,6 +10679,7 @@ mod tests {
                         parts: Some(&parts),
                         copy: Some(&echo.remote_id),
                         original: Some(&echo.headers.message_id),
+                        checked_missing: None,
                     }),
                     false,
                 )
