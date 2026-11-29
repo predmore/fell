@@ -5212,7 +5212,7 @@ impl Inbox {
         self.open_thread = Some(id);
     }
 
-    fn start_opening_reader(&mut self) {
+    fn start_opening_reader(&mut self, cx: &mut Context<Self>) {
         if self.open_thread == self.session.cursor_id || !self.session.search_results_current() {
             return;
         }
@@ -5229,7 +5229,13 @@ impl Inbox {
             return;
         }
         let id = row.id.clone();
+        let previous = std::mem::take(&mut self.session.messages);
         self.clear_open_message();
+        if !previous.is_empty() {
+            cx.background_executor()
+                .spawn(async move { drop(previous) })
+                .detach();
+        }
         self.motion
             .show_thread(&mut self.session, Vec::new(), motion::QUICK);
         self.motion.conv_glide = None;
@@ -5580,7 +5586,7 @@ impl Inbox {
         }
         if pane_before != Pane::Conversation && self.session.pane == Pane::Conversation {
             self.reader_entered_conversation();
-            self.start_opening_reader();
+            self.start_opening_reader(cx);
         }
         if self.session.pane != Pane::Conversation {
             self.web_mail.pan_focus = None;
