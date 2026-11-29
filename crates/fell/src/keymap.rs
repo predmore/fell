@@ -53,6 +53,8 @@ pub enum Action {
     ReplyAll,
     Forward,
     FocusLinks,
+    ReaderVisual,
+    CopySelection,
     FocusAttachments,
     PreviousAttachment,
     NextAttachment,
@@ -138,6 +140,8 @@ impl Action {
             Self::ReplyAll => "Reply all",
             Self::Forward => "Forward",
             Self::FocusLinks => "Focus message links",
+            Self::ReaderVisual => "Select text",
+            Self::CopySelection => "Copy selection",
             Self::FocusAttachments => "Focus attachments",
             Self::PreviousAttachment => "Previous attachment",
             Self::NextAttachment => "Next attachment",
@@ -255,6 +259,8 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::AllowSenderImages,
             Action::BlockSenderImages,
             Action::FocusLinks,
+            Action::ReaderVisual,
+            Action::CopySelection,
         ],
     ),
     (
@@ -471,6 +477,8 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('R')], Action::ReplyAll, None);
     bind(&[KeyId::Char('f')], Action::Forward, None);
     bind(&[KeyId::Tab], Action::FocusLinks, None);
+    bind(&[KeyId::Char('v')], Action::ReaderVisual, None);
+    bind(&[KeyId::Ctrl('c')], Action::CopySelection, None);
     bind(&[KeyId::Left], Action::PanWebLeft, None);
     bind(&[KeyId::Right], Action::PanWebRight, None);
     bind(&[KeyId::Char('a')], Action::FocusAttachments, None);
@@ -495,7 +503,12 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('#')], Action::Delete, None);
     bind(&[KeyId::Char('!')], Action::Spam, None);
     bind(&[KeyId::Char('u')], Action::Undo, None);
-    for (key, action) in [('s', Action::SplitThread), ('m', Action::MergeThreads)] {
+    for (key, action) in [
+        ('s', Action::SplitThread),
+        ('m', Action::MergeThreads),
+        ('v', Action::ReaderVisual),
+        ('y', Action::CopySelection),
+    ] {
         bind(
             &[KeyId::Leader, KeyId::Char('c'), KeyId::Char(key)],
             action,

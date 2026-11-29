@@ -25,8 +25,8 @@ pub(crate) use links::SnapshotOverlay;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
 pub(super) use select::Marker;
 pub(crate) use select::{
-    Lead, ReaderSelection, Scope as SelectionScope, TextCtx, group as selection_group,
-    release as selection_release,
+    Lead, Move as SelectionMove, ReaderSelection, Scope as SelectionScope, TextCtx, VisualKind,
+    group as selection_group, release as selection_release,
 };
 
 /// Decoded inline images for one message.
@@ -2863,6 +2863,15 @@ impl Element for MailText {
                     self.rtl,
                     window,
                 );
+                highlight.paint_head(
+                    &self.text,
+                    line.range.clone(),
+                    None,
+                    origin,
+                    self.line_height,
+                    self.rtl,
+                    window,
+                );
             });
         }
         // Selected text is recoloured to stay readable on the highlight.
@@ -2920,6 +2929,15 @@ impl Element for MailText {
                         };
                         let _ = line.paint(origin, self.line_height, align, None, window, cx);
                     },
+                );
+                highlight.paint_head(
+                    &self.text,
+                    line.range.clone(),
+                    Some(&*shaped.unwrapped_layout),
+                    origin,
+                    self.line_height,
+                    self.rtl,
+                    window,
                 );
             },
         );
@@ -3549,6 +3567,15 @@ impl Element for PreText {
                         false,
                         window,
                     );
+                    highlight.paint_head(
+                        &text,
+                        range.clone(),
+                        None,
+                        origin,
+                        line_height,
+                        false,
+                        window,
+                    );
                 }
                 continue;
             }
@@ -3585,6 +3612,15 @@ impl Element for PreText {
                 };
                 let _ = row.paint(origin, line_height, window, cx);
             });
+            highlight.paint_head(
+                &text,
+                range.clone(),
+                Some(&*shaped),
+                origin,
+                line_height,
+                false,
+                window,
+            );
         }
     }
 }

@@ -1041,6 +1041,14 @@ mod tests {
                 contrast(highlight, theme.surface) >= 1.39,
                 "{name}: the highlight shows on the card"
             );
+            // Visual mode's mark on the head stands out as a control does.
+            let head = crate::view::reader_selection_head_color(&theme);
+            for fill in [highlight, theme.surface] {
+                assert!(
+                    contrast(head, fill) >= 3.0,
+                    "{name}: head mark {head:06x} on {fill:06x}"
+                );
+            }
             // Body, dimmed history, and links, as the reader recolours them.
             let palette = crate::mail_body::palette(&theme);
             let history = crate::mail_body::history_palette(&theme);
