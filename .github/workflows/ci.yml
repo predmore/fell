@@ -183,7 +183,8 @@ jobs:
           "$RUNNER_TEMP/fell-store-bench/fell-bench" --seed "$RUNNER_TEMP/fell-100k.db"
       - name: Enforce startup and presentation budgets
         env:
-          FELL_UI_CI_FACTOR: '7'
+          # See the hosted calibration table in bench/README.md.
+          FELL_UI_CI_FACTOR: '6'
         run: |
           app="$RUNNER_TEMP/fell-inbox-app/fell"
           chmod +x "$app"

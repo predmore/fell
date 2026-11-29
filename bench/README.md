@@ -79,4 +79,12 @@ To check a runner against a calibrated tolerance, pass `--ci-factor FACTOR`. The
 
 **100k-message inbox replay budgets** runs on PRs and pushes to `main`. It downloads the release app and fixture seeder built in the shared performance benchmark job, generates a fresh 100,000-message mailbox, and measures 211 scripted actions. The workflow selects Mesa's Lavapipe Vulkan driver. The `--software-ci` profile uses a 480 × 360 Weston viewport under Xvfb with Pixman, two software raster threads, immediate presentation, and reduced motion. It spaces navigation keys 125 ms apart. A separate demo process primes Mesa's shader cache before the measured process opens its own disposable 100,000-message store with a fresh profile.
 
+The calibrated factor is **6**, giving limits of **48 ms** for key-to-presentation p95 and **1,800 ms** for startup. These paired calibration runs all returned presentation feedback for the 211 keys. Both builds used the same runner, with a separate software-rendered session for each. [Hosted calibration](https://github.com/predmore/fell/actions/runs/46204957762)
+
+| Runner CPU | Clean startup | Clean key p95 | 30 ms delay key p95 |
+| --- | ---: | ---: | ---: |
+| Intel Xeon 8573C | 296.3 ms | 35.3 ms | 57.5 ms |
+| Intel Xeon 6975P-C | 599.2 ms | 36.2 ms | 54.9 ms |
+| AMD EPYC 9V45 | 349.3 ms | 37.1 ms | 54.2 ms |
+
 The job uploads the JSONL trace and process logs as `fell-inbox-replay`, including on budget failures. The CI multiplier is set in [the workflow](../.github/workflows/ci.yml). Native Wayland measurements on supported hardware are tracked by [#83](https://github.com/predmore/fell/issues/83).
