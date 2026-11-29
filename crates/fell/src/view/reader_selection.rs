@@ -238,7 +238,7 @@ impl Inbox {
                 crate::keymap::Action::ToggleWebView,
             );
             let key = keys.split(" · ").next().unwrap_or(&keys).to_owned();
-            crate::model::Toast::with_hint("Text selects in the native view", key, " to switch")
+            crate::model::Toast::with_hint("Visual mode needs the native view", key, " to switch")
         } else {
             crate::model::Toast::plain("No text to select in this message", false)
         }

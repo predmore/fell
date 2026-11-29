@@ -1080,3 +1080,168 @@ fn v_with_the_viewport_between_paragraphs_starts_on_the_nearer_line() {
         Some(leaves[2].top())
     );
 }
+
+#[test]
+fn a_drag_from_snapshot_text_or_a_link_selects_without_opening_the_link() {
+    for wide in [false, true] {
+        check_snapshot_selection(wide);
+    }
+}
+
+fn check_snapshot_selection(wide: bool) {
+    use crate::render::{
+        native::links::tests::OpenedLinks,
+        web_snapshot,
+        webview::{Snapshot, SnapshotText, WebLink},
+    };
+    use std::sync::Arc;
+
+    const TARGET: &str = "https://example.test/tracking";
+    struct WebReader {
+        state: ReaderSelection,
+        picture: Snapshot,
+    }
+
+    impl gpui::Render for WebReader {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let body = web_snapshot(
+                &self.picture,
+                240.,
+                0xffffff,
+                0x222222,
+                Some(("message", 0x2244cc)),
+                None,
+                (300., None),
+            );
+            div().size_full().p(px(20.)).child(Scope::new(
+                self.state.clone(),
+                group("message", body.into_any_element()).into_any_element(),
+                (Instant::now(), Motion::new(false)),
+                0x99bbff,
+                None,
+            ))
+        }
+    }
+
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shared = state.clone();
+    let handle = app.add_window(move |_, cx| {
+        cx.set_global(OpenedLinks::default());
+        WebReader {
+            state: shared,
+            picture: Snapshot {
+                image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                    image::Frame::new(image::RgbaImage::new(2, 2))
+                ])),
+                width: 800.,
+                height: 220.,
+                css_width: 800.,
+                wide,
+                clipped: false,
+                document_height: 220.,
+                resume_heading: None,
+                last_row_color: None,
+                links: Arc::new([WebLink {
+                    href: TARGET.into(),
+                    label: "Café".into(),
+                    rects: vec![[400., 20., 56., 24.]],
+                }]),
+                text: Some(Arc::new(SnapshotText::fixture(
+                    r#"[
+                    {"quote":0,"list":0,"line":false,"runs":[
+                        {"before":"","text":"Café","rects":[[400,20,56,24]],"rtl":false},
+                        {"before":" ","text":"tracking","rects":[[462,20,100,24]],"rtl":false}
+                    ]},
+                    {"quote":1,"list":0,"line":false,"runs":[
+                        {"before":"","text":"Arrives","rects":[[400,65,80,24]],"rtl":false},
+                        {"before":" ","text":"Monday","rects":[[484,65,90,24]],"rtl":false},
+                        {"before":" ","text":"Elsewhere","rects":[[794,65,6,24]],"rtl":false}
+                    ]}
+                ]"#,
+                ))),
+                fallback_links: Arc::new([]),
+                scroll_anchors: Arc::default(),
+            },
+        }
+    });
+    let mut window = VisualTestContext::from_window(handle.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    let body = leaf_bounds(&state)[0];
+    let scale = f32::from(body.size.width) / 800.;
+    let at = |x, y| body.origin + point(px(x) * scale, px(y) * scale);
+    let start = at(405., 32.);
+    let end = at(568., 77.);
+    drag(&mut window, at(474., 32.), at(499., 32.));
+    let within = state.text();
+    drag(&mut window, at(443., 32.), at(487., 32.));
+    let across = state.text();
+    assert_eq!(
+        [within.as_deref(), across.as_deref()],
+        [Some("ra"), Some("é tr")],
+    );
+    drag(&mut window, at(487., 32.), at(443., 32.));
+    assert_eq!(state.text().as_deref(), Some("é tr"));
+    {
+        let state = state.0.borrow();
+        let Lines::Snapshot(layout) = &state.leaves[0].lines else {
+            panic!("snapshot selection leaf");
+        };
+        let part = layout
+            .map
+            .between(20., 44.)
+            .iter()
+            .find(|part| &layout.map.text[part.range.clone()] == "tracking")
+            .unwrap();
+        let selected = part.range.start + 1..part.range.start + 3;
+        assert_eq!(
+            layout.selection_rects(part, &[(selected, 1.)]).as_slice(),
+            &[([474.5, 20., 25., 24.], 1.)],
+        );
+    }
+
+    drag(&mut window, at(466., 32.), end);
+    assert_eq!(
+        state.text().as_deref(),
+        Some("tracking\n\n> Arrives Monday")
+    );
+
+    drag(&mut window, start, end);
+    let expected = "Café tracking\n\n> Arrives Monday";
+    assert_eq!(state.text().as_deref(), Some(expected));
+    assert_eq!(
+        window
+            .update(|_, cx| cx.read_from_primary())
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(expected)
+    );
+    window.update(|_, cx| assert!(cx.global::<OpenedLinks>().0.is_empty()));
+
+    if wide {
+        for y in [77., 221.] {
+            drag(&mut window, start, at(820., y));
+            assert_eq!(
+                state.text().as_deref(),
+                Some(expected),
+                "offscreen text is not a drag endpoint at y={y}"
+            );
+        }
+    }
+
+    click(&mut window, at(480., 32.), 2);
+    assert_eq!(state.text().as_deref(), Some("tracking"));
+    // Visual mode walks native lines only: web view text keeps to the
+    // mouse, and `v` leaves its selection alone rather than failing on it.
+    assert!(!state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.visual(), None);
+    assert_eq!(state.text().as_deref(), Some("tracking"));
+    click(&mut window, at(480., 32.), 3);
+    assert_eq!(state.text().as_deref(), Some("Café tracking"));
+    click(&mut window, at(315., 32.), 2);
+    assert_eq!(state.text(), None, "blank paper does not start a selection");
+
+    click(&mut window, start, 1);
+    window.update(|_, cx| assert_eq!(cx.global::<OpenedLinks>().0[0].as_ref(), TARGET));
+}

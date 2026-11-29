@@ -190,6 +190,9 @@ impl State {
             .as_ref()
             .and_then(|current| self.resolve(&current.head))?;
         let leaf = &self.leaves[at];
+        if !leaf.keyed() {
+            return None;
+        }
         let line = leaf.line_of(offset).0;
         Some(Bounds {
             origin: point(
@@ -211,6 +214,13 @@ impl State {
     /// and move it, with the head on its last character as a keyboard
     /// cursor sits. Whole lines stay whole lines.
     pub(super) fn adopt_visual(&mut self) -> bool {
+        // Only native text: web view text has no lines for the keys.
+        if let Some(current) = self.current.as_ref()
+            && let Some(((first, _), (last, _))) = self.span_of(current)
+            && !(self.leaves[first].keyed() && self.leaves[last].keyed())
+        {
+            return false;
+        }
         if let Some(current) = self.current.clone()
             && current.unit == Unit::Line
             && self.span_of(&current).is_some()
@@ -262,10 +272,11 @@ impl State {
     fn start_visual_in(&mut self, group: &str, viewport: Bounds<Pixels>) -> bool {
         let ours: Vec<usize> = (0..self.leaves.len())
             .filter(|&at| {
-                self.leaves[at]
-                    .group
-                    .as_ref()
-                    .is_some_and(|known| known.as_ref() == group)
+                self.leaves[at].keyed()
+                    && self.leaves[at]
+                        .group
+                        .as_ref()
+                        .is_some_and(|known| known.as_ref() == group)
             })
             .collect();
         let Some(&first) = ours.first() else {
@@ -351,7 +362,7 @@ impl State {
     fn siblings(&self, at: usize) -> Vec<usize> {
         let group = &self.leaves[at].group;
         (0..self.leaves.len())
-            .filter(|&other| &self.leaves[other].group == group)
+            .filter(|&other| self.leaves[other].keyed() && &self.leaves[other].group == group)
             .collect()
     }
 

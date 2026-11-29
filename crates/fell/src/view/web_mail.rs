@@ -3445,6 +3445,7 @@ mod tests {
             resume_heading: None,
             last_row_color: Some(0),
             links: Arc::default(),
+            text: None,
             fallback_links: Arc::default(),
             scroll_anchors: Arc::default(),
         }

@@ -29,6 +29,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{LIST_BULLETS, PRE_CONTINUATION_PX, SOFT_HYPHEN, WrappedMail};
 use crate::motion::{self, Motion, Transition};
 
+mod snapshot;
+pub(super) use snapshot::SnapshotLayout;
+
 /// How a leaf joins the text copied before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Lead {
@@ -44,6 +47,7 @@ pub(crate) enum Lead {
 pub(crate) enum Marker {
     Bullet(usize),
     Ordinal(ListLabelStyle, u64),
+    SignedDecimal(i64),
 }
 
 impl Marker {
@@ -51,6 +55,7 @@ impl Marker {
         match self {
             Self::Bullet(depth) => LIST_BULLETS[depth % LIST_BULLETS.len()].to_owned(),
             Self::Ordinal(style, value) => style.label(value),
+            Self::SignedDecimal(value) => format!("{value}."),
         }
     }
 }
@@ -441,6 +446,7 @@ pub(super) enum Lines {
         font: gpui::Font,
         font_size: Pixels,
     },
+    Snapshot(SnapshotLayout),
 }
 
 enum Shaped {
@@ -491,10 +497,17 @@ pub(super) struct LeafParts {
 }
 
 impl Leaf {
+    /// Text drawn natively, as lines the keyboard can walk. A web view's
+    /// snapshot text selects with the mouse only.
+    fn keyed(&self) -> bool {
+        !matches!(self.lines, Lines::Snapshot(_))
+    }
+
     fn line_count(&self) -> usize {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines.len(),
             Lines::Pre { rows, .. } => rows.len(),
+            Lines::Snapshot(_) => unreachable!("snapshot uses measured rectangles"),
         }
     }
 
@@ -502,6 +515,7 @@ impl Leaf {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines[line].range.clone(),
             Lines::Pre { rows, .. } => rows[line].0.clone(),
+            Lines::Snapshot(_) => unreachable!("snapshot uses measured rectangles"),
         }
     }
 
@@ -567,12 +581,18 @@ impl Leaf {
                     };
                 (Shaped::Pre(shaped), point(x, top))
             }
+            Lines::Snapshot(_) => unreachable!("snapshot uses measured rectangles"),
         }
     }
 
     /// The caret and the character under `position`. Above the leaf is its
     /// start and below it its end.
     fn hit(&self, position: Point<Pixels>, window: &Window) -> LineHit {
+        if let Lines::Snapshot(layout) = &self.lines {
+            return layout
+                .hit(position, false)
+                .unwrap_or(LineHit { caret: 0, under: 0 });
+        }
         let count = self.line_count();
         if count == 0 || position.y < self.bounds.top() {
             return LineHit { caret: 0, under: 0 };
@@ -615,6 +635,32 @@ impl Leaf {
             under: floor_char(&self.text, under),
         }
     }
+
+    fn paragraph_at(&self, offset: usize) -> Range<usize> {
+        match &self.lines {
+            Lines::Snapshot(layout) => layout.paragraph_at(offset),
+            _ => paragraph_at(&self.text, offset),
+        }
+    }
+
+    fn word_at(&self, offset: usize) -> Range<usize> {
+        match &self.lines {
+            Lines::Snapshot(layout) => layout.map.word_at(offset),
+            _ => word_at(&self.text, offset),
+        }
+    }
+
+    fn on_text(&self, position: Point<Pixels>, window: &Window) -> bool {
+        let hovered = match &self.hitbox {
+            Some(hitbox) => hitbox.is_hovered(window),
+            None => self.bounds.contains(&position),
+        };
+        hovered
+            && match &self.lines {
+                Lines::Snapshot(layout) => layout.hit(position, true).is_some(),
+                _ => true,
+            }
+    }
 }
 
 pub(super) fn pre_row(
@@ -645,10 +691,11 @@ pub(super) fn pre_row(
 struct LeafId(u64);
 
 impl LeafId {
-    fn of(id: &GlobalElementId) -> Self {
+    fn of(id: &GlobalElementId, version: Option<u64>) -> Self {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut hasher);
+        version.hash(&mut hasher);
         Self(hasher.finish())
     }
 }
@@ -787,19 +834,20 @@ impl ReaderSelection {
         if (first, start) == (last, end) {
             return None;
         }
-        let pieces: Vec<Piece> = (first..=last)
-            .map(|at| {
-                let leaf = &state.leaves[at];
-                let from = if at == first { start } else { 0 };
-                let to = if at == last { end } else { leaf.text.len() };
-                Piece {
+        let mut pieces = Vec::new();
+        for (at, leaf) in state.leaves.iter().enumerate().take(last + 1).skip(first) {
+            let from = if at == first { start } else { 0 };
+            let to = if at == last { end } else { leaf.text.len() };
+            match &leaf.lines {
+                Lines::Snapshot(layout) => pieces.extend(layout.pieces(from..to)),
+                _ => pieces.push(Piece {
                     text: &leaf.text,
                     range: from..to,
                     ctx: leaf.ctx,
                     skip: &leaf.skip,
-                }
-            })
-            .collect();
+                }),
+            }
+        }
         Some(plain_text(&pieces)).filter(|text| !text.is_empty())
     }
 
@@ -1006,9 +1054,9 @@ impl State {
                 } else {
                     offset.saturating_sub(1)
                 };
-                word_at(text, floor_char(text, probe))
+                self.leaves[at].word_at(floor_char(text, probe))
             }
-            Unit::Paragraph => paragraph_at(text, offset),
+            Unit::Paragraph => self.leaves[at].paragraph_at(offset),
             Unit::Line => self.leaves[at].line_of(offset).1,
         };
         (at, if start { range.start } else { range.end })
@@ -1057,10 +1105,9 @@ impl State {
     /// The leaf under the pointer, if any: only the part of it that shows,
     /// not text clipped away or covered by something drawn over it.
     fn leaf_at(&self, position: Point<Pixels>, window: &Window) -> Option<usize> {
-        self.leaves.iter().position(|leaf| match &leaf.hitbox {
-            Some(hitbox) => hitbox.is_hovered(window),
-            None => leaf.bounds.contains(&position),
-        })
+        self.leaves
+            .iter()
+            .position(|leaf| leaf.on_text(position, window))
     }
 
     fn hit(
@@ -1140,11 +1187,10 @@ impl State {
         };
         let hit = self.leaves[at].hit(event.position, window);
         let group = self.leaves[at].group.clone();
-        let text = &self.leaves[at].text;
         let (unit, range) = match event.click_count {
             0 | 1 => (Unit::Char, hit.caret..hit.caret),
-            2 => (Unit::Word, word_at(text, hit.under)),
-            _ => (Unit::Paragraph, paragraph_at(text, hit.under)),
+            2 => (Unit::Word, self.leaves[at].word_at(hit.under)),
+            _ => (Unit::Paragraph, self.leaves[at].paragraph_at(hit.under)),
         };
         if unit == Unit::Char {
             self.press = Some(Press {
@@ -1233,8 +1279,10 @@ impl State {
             return false;
         };
         if press.dragging {
-            if self.visual.is_some() {
-                self.adopt_visual();
+            // A drag into web view text leaves visual mode: it has no lines
+            // for the keys to walk. The selection stays.
+            if self.visual.is_some() && !self.adopt_visual() {
+                self.visual = None;
             }
             return true;
         }
@@ -1383,10 +1431,31 @@ pub(super) fn active() -> bool {
 /// Register a leaf drawn inside the active [`Scope`]. Returns its index for
 /// [`Highlight::for_leaf`] when it paints.
 pub(super) fn register(id: &GlobalElementId, parts: impl FnOnce() -> LeafParts) -> Option<usize> {
+    register_leaf(LeafId::of(id, None), parts)
+}
+
+pub(super) fn register_snapshot(
+    id: &GlobalElementId,
+    layout: SnapshotLayout,
+    window: &mut Window,
+) -> Option<usize> {
+    register_leaf(LeafId::of(id, Some(layout.map.fingerprint)), || LeafParts {
+        text: layout.map.text.clone(),
+        ctx: TextCtx::default(),
+        skip: Vec::new(),
+        bounds: layout.bounds,
+        // Normal text-band and link hitboxes can hover alongside this one.
+        // A blocking overlay can still prevent selection beneath it.
+        hitbox: Some(window.insert_hitbox(layout.bounds, gpui::HitboxBehavior::Normal)),
+        line_height: px(0.),
+        lines: Lines::Snapshot(layout),
+    })
+}
+
+fn register_leaf(leaf: LeafId, parts: impl FnOnce() -> LeafParts) -> Option<usize> {
     ACTIVE.with_borrow(|active| {
         let (selection, group) = active.as_ref()?;
         let mut state = selection.0.borrow_mut();
-        let leaf = LeafId::of(id);
         if state.index.contains_key(&leaf) {
             return None;
         }
