@@ -1200,6 +1200,24 @@ fn check_snapshot_selection(wide: bool) {
         !menu.has_text,
         "a link can have geometry without selectable text"
     );
+    let links = handle
+        .update(&mut app, |reader, _, cx| {
+            cx.notify();
+            std::mem::take(&mut reader.picture.links)
+        })
+        .unwrap();
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(
+        !state.menu_open(),
+        "a menu closes when its only link is gone"
+    );
+    handle
+        .update(&mut app, |reader, _, cx| {
+            reader.picture.links = links;
+            cx.notify();
+        })
+        .unwrap();
+    window.update(|window, cx| window.draw(cx).clear());
     right_click(&mut window, start);
     let (menu, _) = state
         .menu_frame(Instant::now(), Motion::new(false))

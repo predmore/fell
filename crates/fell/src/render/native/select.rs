@@ -1595,12 +1595,19 @@ impl State {
             .current
             .as_ref()
             .and_then(|current| self.span_of(current));
-        // The reader shows text, but not this selection's: its message
-        // collapsed, its text changed, or another thread opened. A frame
-        // drawing no text at all (a card still opening) keeps it.
-        if self.current_span.is_none()
-            && self.menu.as_ref().is_some_and(|menu| menu.target.has_text)
-        {
+        // A collapsed or replaced card can take the menu's target away.
+        // A link-only menu belongs at the link where it was opened.
+        let menu_lost = self.menu.as_ref().is_some_and(|menu| {
+            if menu.target.has_text {
+                self.current_span.is_none()
+            } else {
+                !self.link_hitboxes.iter().any(|(hitbox, link)| {
+                    menu.target.link.as_ref() == Some(link)
+                        && hitbox.bounds.contains(&menu.target.at)
+                })
+            }
+        });
+        if menu_lost {
             self.close_menu();
             window.request_animation_frame();
         }
