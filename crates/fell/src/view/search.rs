@@ -403,10 +403,15 @@ impl Inbox {
             } else if let Some((scroll, height)) = self.search_view.folder_scroll.take() {
                 self.list_scroll = scroll;
                 // Density changed during the search: keep the same row at
-                // the top of the restored list.
+                // the top of the restored list, within its new end.
                 if height != self.rows.height {
-                    let offset = self.list_offset();
-                    self.set_list_offset(offset / height * self.rows.height);
+                    let offset = restored_offset(
+                        self.list_offset(),
+                        (height, self.rows.height),
+                        self.session.threads.len(),
+                        self.list_viewport(),
+                    );
+                    self.set_list_offset(offset);
                 }
             }
         }
@@ -1669,6 +1674,15 @@ pub(super) fn rows(
     .track_scroll(scroll)
 }
 
+/// A folder list's offset after its rows went from `from` to `to` pixels
+/// tall while a search showed: the same row stays at the top, and the list
+/// never scrolls past its last row in its `viewport`.
+fn restored_offset(offset: f32, (from, to): (f32, f32), count: usize, viewport: Option<f32>) -> f32 {
+    viewport.map_or(offset / from * to, |viewport| {
+        crate::density::anchored_offset(0.0, offset, (from, to), count, viewport)
+    })
+}
+
 const ROW_GAP: f32 = 8.0;
 const ROW_META_GAP: f32 = 6.0;
 const MIN_SUBJECT: f32 = 72.0;
@@ -2331,6 +2345,23 @@ impl MatchLineFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_density_change_during_search_restores_the_folder_within_its_end() {
+        // Spacious, `G` in a 40-row folder with an 800 px viewport, then
+        // Compact while the search shows.
+        let (spacious, compact, rows, viewport) = (80.0, 56.0, 40, 800.0);
+        let end = -(rows as f32 * spacious - viewport);
+        let restored = restored_offset(end, (spacious, compact), rows, Some(viewport));
+        assert_eq!(restored, -(rows as f32 * compact - viewport));
+        // Scaling alone would leave 240 px of blank space below the last row.
+        assert_eq!(end / spacious * compact - restored, -240.0);
+        // Away from the ends the same row stays at the top.
+        assert_eq!(restored_offset(-800.0, (spacious, compact), rows, Some(viewport)), -560.0);
+        assert_eq!(restored_offset(-800.0, (spacious, compact), rows, None), -560.0);
+        // A folder shorter than the viewport rests at the top.
+        assert_eq!(restored_offset(-100.0, (56.0, 80.0), 5, Some(viewport)), 0.0);
+    }
 
     #[test]
     fn cached_search_preview_keeps_the_match_line_after_the_fade() {

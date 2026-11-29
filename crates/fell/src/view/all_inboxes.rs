@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::rc::Rc;
 
 use fell_core::{
     AccountId, FlagChange, FolderRole, FolderRoles, FolderSpan, ListKey, Store, ThreadId,
@@ -530,7 +531,7 @@ impl Inbox {
             self.waiting_all_reader = self.take_painted_reader().map(|snapshot| {
                 let now = self.motion.clock.now();
                 super::WaitingReader {
-                    snapshot,
+                    snapshot: Rc::new(snapshot),
                     dim: self.motion.motion.start(crate::motion::QUICK, now),
                 }
             });
