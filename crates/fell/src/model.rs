@@ -2168,10 +2168,19 @@ impl Session {
     }
 
     pub fn on_key(&mut self, key: KeyId, page_rows: usize) -> Step {
+        self.on_reader_key(key, page_rows, false)
+    }
+
+    pub(crate) fn on_reader_key(
+        &mut self,
+        key: KeyId,
+        page_rows: usize,
+        reopening_search_hit: bool,
+    ) -> Step {
         if key == KeyId::Escape {
             self.startup_crash_notice = None;
         }
-        self.apply_input(|session| session.handle_key(key, page_rows))
+        self.apply_input(|session| session.handle_key(key, page_rows, reopening_search_hit))
     }
 
     fn apply_input(&mut self, apply: impl FnOnce(&mut Self) -> Step) -> Step {
@@ -2195,7 +2204,7 @@ impl Session {
         self.deferred_read = None;
     }
 
-    fn handle_key(&mut self, key: KeyId, page_rows: usize) -> Step {
+    fn handle_key(&mut self, key: KeyId, page_rows: usize, reopening_search_hit: bool) -> Step {
         if let Some((target, notice)) = self.confirm_attachment.take()
             && notice == self.toast_generation
             && self.focused_attachment() == Some(&target)
@@ -2293,7 +2302,10 @@ impl Session {
             step.arm_which = true;
             return step;
         }
-        if key == KeyId::Escape && self.end_search() {
+        if key == KeyId::Escape
+            && !(reopening_search_hit && self.pane == Pane::Conversation)
+            && self.end_search()
+        {
             self.count.clear();
             return step;
         }
@@ -2318,12 +2330,22 @@ impl Session {
         match keymap::match_seq(&self.keymap, &seq) {
             SeqMatch::Action(action) => {
                 self.clear_chord();
+                // This hit already has a conversation read in flight. Reopen
+                // its reader without marking or requesting stale results.
+                let action_step =
+                    if reopening_search_hit && self.pane == Pane::List && action == Action::Open {
+                        self.count.clear();
+                        self.pane = Pane::Conversation;
+                        Step::default()
+                    } else {
+                        self.run(action, page_rows)
+                    };
                 // Everything the action asked for, so a new Step field cannot
                 // be dropped here (sync_now was, so `space s` did nothing).
                 step = Step {
                     action: Some(action),
                     arm_which: true,
-                    ..self.run(action, page_rows)
+                    ..action_step
                 };
             }
             SeqMatch::Prefix => {

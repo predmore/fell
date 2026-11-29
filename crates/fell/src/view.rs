@@ -5217,12 +5217,9 @@ impl Inbox {
     }
 
     fn start_opening_reader(&mut self, cx: &mut Context<Self>) {
-        if self.open_thread == self.session.cursor_id || !self.session.search_results_current() {
+        if self.open_thread == self.session.cursor_id {
             return;
         }
-        let Some(row) = self.session.cursor_thread() else {
-            return;
-        };
         if self.active_opening_reader().is_some()
             && let Some(opening) = &mut self.opening_reader
         {
@@ -5230,6 +5227,12 @@ impl Inbox {
             opening.first_frame = true;
             return;
         }
+        if !self.session.search_results_current() {
+            return;
+        }
+        let Some(row) = self.session.cursor_thread() else {
+            return;
+        };
         let id = row.id.clone();
         let subject = row.subject.clone();
         let query = self
@@ -5517,7 +5520,7 @@ impl Inbox {
                 ..Step::default()
             }
         } else {
-            self.session.on_key(key, page)
+            self.reader_key(key, page)
         };
         self.session
             .dismiss_key_notice(previous_notice, step.undo || self.undo_in_progress());
@@ -5526,6 +5529,21 @@ impl Inbox {
         }
         self.apply_step_with_input(step, before, key == KeyId::Enter, cx);
         cx.stop_propagation();
+    }
+
+    fn reader_key(&mut self, key: KeyId, page: usize) -> Step {
+        if self.open_thread.is_none()
+            && self
+                .session
+                .search
+                .as_ref()
+                .is_some_and(|search| search.pending && search.refresh_started.is_some())
+            && self.active_opening_reader().is_some()
+        {
+            self.session.on_reader_key(key, page, true)
+        } else {
+            self.session.on_key(key, page)
+        }
     }
 
     fn swallow_switch_enter(&self, held: bool, now: Instant) -> bool {
@@ -18536,6 +18554,7 @@ mod tests {
             (true, false, false),
             (true, true, false),
             (true, false, true),
+            (true, true, true),
         ] {
             let (mut app, window) = pending_inbox();
             if reopen {
@@ -18610,7 +18629,34 @@ mod tests {
                     cx,
                 );
             };
-            if reopen {
+            let mut reopen_reply = None;
+            if reopen && refreshing_search {
+                reopen_reply = Some(
+                    window
+                        .update(&mut app, |inbox, _, cx| {
+                            let messages = inbox.session.messages.clone();
+                            let before = inbox.before_step();
+                            let step = inbox.reader_key(KeyId::Enter, 10);
+                            inbox.apply_step(step, before, cx);
+                            assert!(!inbox.session.search_results_current());
+                            messages
+                        })
+                        .unwrap(),
+                );
+                window
+                    .update(&mut app, |inbox, _, cx| {
+                        let opening = inbox.active_opening_reader().unwrap();
+                        assert!(
+                            !opening.first_frame,
+                            "the first reader frame already painted"
+                        );
+                        let before = inbox.before_step();
+                        let step = inbox.reader_key(KeyId::Escape, 10);
+                        inbox.apply_step(step, before, cx);
+                        assert_eq!(inbox.session.pane, Pane::List);
+                    })
+                    .unwrap();
+            } else if reopen {
                 window
                     .update(&mut app, |inbox, _, cx| {
                         let messages = inbox.session.messages.clone();
@@ -18628,17 +18674,23 @@ mod tests {
             window
                 .update(&mut app, |inbox, _, cx| {
                     let before = inbox.before_step();
-                    let step = inbox.session.on_key(KeyId::Enter, 10);
-                    if reopen {
+                    let step = inbox.reader_key(KeyId::Enter, 10);
+                    if reopen && !refreshing_search {
                         assert!(inbox.active_opening_reader().unwrap().reply.is_some());
                     }
-                    let ready = inbox.session.messages.clone();
+                    let ready = reopen_reply.unwrap_or_else(|| inbox.session.messages.clone());
                     inbox.apply_step(step, before, cx);
+                    assert_eq!(inbox.session.pane, Pane::Conversation);
                     if refreshing_search {
                         assert!(!inbox.session.search_results_current());
                     }
-                    if reply_is_ready && !reopen {
+                    if reply_is_ready && (!reopen || refreshing_search) {
                         receive(inbox, ready, cx);
+                        assert!(
+                            inbox.session.messages.is_empty(),
+                            "layout ran on the open frame"
+                        );
+                        assert!(inbox.active_opening_reader().unwrap().reply.is_some());
                     }
                     assert!(inbox.session.messages.is_empty());
                 })
