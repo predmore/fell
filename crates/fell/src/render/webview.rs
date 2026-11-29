@@ -1148,6 +1148,8 @@ mod tests {
                 check_gmail_reply();
                 check_thunderbird_paragraphs();
                 check_colorless_reader_rhythm();
+                check_authored_paragraph_end_height();
+                check_standalone_image_rhythm();
                 check_gmail_list_rhythm();
             },
         );
@@ -2330,13 +2332,21 @@ mod tests {
 
         let ordered = html.replace("<ul>", "<ol>").replace("</ul>", "</ol>");
         let numbered = ordered.replace("<ol>", "<ol start='100'>");
+        let inline =
+            numbered
+                .replacen("<div><a", "<a", 1)
+                .replacen("Saturday.</div>", "Saturday.", 1);
+        let gmail_font = numbered.replacen(
+            "<div><a",
+            "<div class='gmail_default' style='font-family:inherit'><a",
+            1,
+        );
         let spacer = html.replace("<ul>", "<div><br></div><ul>");
         let reset = format!("<style>* {{ margin: 0 }}</style>{html}");
         let authored =
             format!("<style>ul {{ padding-inline-start: 52px; margin-top: 12px }}</style>{html}");
         for (source, indent, gap) in [
-            (&ordered, 40., 46.),
-            (&numbered, 40., 46.),
+            (&ordered, 24., 46.),
             (&spacer, 24., 46.),
             (&reset, 24., 22.),
             (&authored, 52., 34.),
@@ -2348,7 +2358,126 @@ mod tests {
             );
             let [intro_x, intro_y, ..] = css_rect(&shot, shot.links[0].rects[0]);
             let [item_x, item_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
-            assert_eq!((item_x - intro_x, item_y - intro_y), (indent, gap));
+            assert!((item_x - intro_x - indent).abs() <= 1.);
+            assert_eq!(item_y - intro_y, gap);
         }
+        for width in [430, 600] {
+            for source in [&numbered, &inline, &gmail_font] {
+                let body = prepare(source);
+                assert!(body.web.mapped_history());
+                let shot = colorless_snapshot(
+                    body.web.page_with_style("light", Some(&style), |_| None),
+                    width,
+                );
+                let [intro_x, intro_y, ..] = css_rect(&shot, shot.links[0].rects[0]);
+                let [item_x, item_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
+                assert!((42. ..=43.).contains(&(item_x - intro_x)));
+                assert_eq!(item_y - intro_y, 46.);
+                let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, width as f32);
+                assert_eq!(native, web, "{width}px");
+            }
+        }
+        let big = fell_render::WebTextStyle { size: 22., ..style };
+        let numbered = numbered.replace(
+            "Bring a spare lantern and the paper tide chart.",
+            "<a href='https://harbor.test/lantern'>Bring a spare lantern and the paper tide chart.</a>",
+        );
+        let body = prepare(&numbered);
+        let shot = colorless_snapshot(body.web.page_with_style("light", Some(&big), |_| None), 600);
+        let [text_x, ..] = css_rect(&shot, shot.links[1].rects[0]);
+        assert!(
+            (58. ..=60.).contains(&text_x),
+            "large marker gutter {text_x}"
+        );
+        let literal = format!(
+            "<style>ol {{ padding-inline-start: {text_x}px }}
+                ol > li {{ position: relative; list-style: none }}
+                ol > li::before {{ position: absolute; inset-inline-end: calc(100% + 6px);
+                    top: 0; white-space: nowrap; font-variant-numeric: tabular-nums }}
+                ol > li:first-child::before {{ content: '100.' }}
+                ol > li:nth-child(2)::before {{ content: '101.' }}</style>{numbered}"
+        );
+        let literal = prepare(&literal);
+        let reference = colorless_snapshot(
+            literal.web.page_with_style("light", Some(&big), |_| None),
+            600,
+        );
+        let marker = |picture: &Snapshot, link: usize| {
+            let [x, y, ..] = css_rect(picture, picture.links[link].rects[0]);
+            picture
+                .image
+                .as_bytes(0)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .chunks_exact(picture.width as usize)
+                .skip(y as usize)
+                .take(25)
+                .flat_map(|row| row[..x as usize - 6].iter().map(|pixel| pixel[3]))
+                .collect::<Vec<_>>()
+        };
+        for link in [1, 2] {
+            let pixels = marker(&shot, link);
+            assert!(pixels.iter().filter(|alpha| **alpha > 0).count() > 100);
+            assert!(pixels == marker(&reference, link), "marker {}.", 99 + link);
+        }
+    }
+
+    fn check_authored_paragraph_end_height() {
+        let style = fell_render::WebTextStyle {
+            family: None,
+            size: 15.,
+            foreground: 0x4c4f69,
+            link: 0x1758ad,
+            border: 0x414868,
+            inset: false,
+        };
+        let paragraphs = "<p>First paragraph.</p><p>Second paragraph.</p>";
+        let reset = format!("<style>* {{ margin: 0 }}</style>{paragraphs}");
+        let [[plain, plain_estimate], [reset, reset_estimate]] =
+            [paragraphs, &reset].map(|source| {
+                let mail = fell_render::WebMail::prepare(source);
+                let shot =
+                    colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 430);
+                let estimate = mail
+                    .estimated_height_with_style(430., Some(&style))
+                    .unwrap();
+                [shot.display_height(430.), estimate]
+            });
+        assert!(plain - reset >= 24.);
+        // The estimator adds the same safety allowance to each uncollapsed page.
+        assert_eq!(plain - reset, plain_estimate - reset_estimate);
+    }
+
+    fn check_standalone_image_rhythm() {
+        let style = fell_render::WebTextStyle {
+            family: None,
+            size: 15.,
+            foreground: 0x4c4f69,
+            link: 0x1758ad,
+            border: 0x414868,
+            inset: false,
+        };
+        let source = concat!(
+            "<div>Look at the pier map.</div><div><br></div>",
+            "<div><a href='https://harbor.test/map'><img src='https://harbor.test/pier.png' width='120' height='80'></a></div>",
+            "<div><br></div><div><a href='https://harbor.test/next'>Meet at the gate.</a></div>",
+        );
+        let block = source.replace("<img ", "<img style='display:block' ");
+        let baseline = source.replace("<img ", "<img style='vertical-align:baseline' ");
+        let layout = |html| {
+            let mail = fell_render::WebMail::prepare(html);
+            let shot =
+                colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 430);
+            let image = css_rect(&shot, shot.links[0].rects[0]);
+            let [_, text_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
+            (image, text_y)
+        };
+        let auto = layout(source);
+        assert_eq!(auto, layout(&block));
+        assert_eq!(&auto.0[2..], &[120., 80.]);
+        assert!(auto.1 < layout(&baseline).1);
+        let centered = format!("<div style='text-align:center'>{source}</div>");
+        assert_eq!(layout(&centered).0, [155., auto.0[1], 120., 80.]);
     }
 }

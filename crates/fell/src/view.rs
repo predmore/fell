@@ -884,7 +884,10 @@ struct Inbox {
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
     preview_laid_out: bool,
-    preview_card_height: Rc<Cell<gpui::Pixels>>,
+    // Retain the scroll range after reader input releases the header anchor.
+    // Removing it on a click or scroll would clamp the shorter card and jump.
+    renderer_tail: Option<(String, gpui::Pixels)>,
+    tail_card_height: Rc<Cell<gpui::Pixels>>,
     palette_scroll: ScrollHandle,
     folder_scroll: ScrollHandle,
     agents_scroll: ScrollHandle,
@@ -1179,7 +1182,8 @@ impl Inbox {
             native_scroll_adjustment: Rc::default(),
             preview_padding: false,
             preview_laid_out: false,
-            preview_card_height: Rc::default(),
+            renderer_tail: None,
+            tail_card_height: Rc::default(),
             palette_scroll: ScrollHandle::new(),
             folder_scroll: ScrollHandle::new(),
             agents_scroll: ScrollHandle::new(),
@@ -3524,9 +3528,11 @@ impl Inbox {
                     let bottom = preview || inbox.conversation_at_bottom();
                     let padding = inbox.preview_padding;
                     let laid_out = inbox.preview_laid_out;
+                    let renderer_tail = inbox.renderer_tail.take();
                     inbox.invalidate_conversation_layout();
                     inbox.preview_padding = padding;
                     inbox.preview_laid_out = laid_out;
+                    inbox.renderer_tail = renderer_tail;
                     let follow = inbox.session.refresh_messages(view, bottom);
                     inbox.finish_body_refresh(generation, true);
                     if preview {
@@ -6144,6 +6150,11 @@ impl Inbox {
         self.reveal != (Reveal::Reading { selected: false })
     }
 
+    fn renderer_tail_y(&self) -> Option<gpui::Pixels> {
+        let (id, y) = self.renderer_tail.as_ref()?;
+        (&self.session.messages.last()?.id == id).then_some(*y)
+    }
+
     fn invalidate_conversation_layout(&mut self) {
         self.native_scroll_adjustment.set(None);
         self.body_refresh = BodyRefresh::default();
@@ -6153,6 +6164,7 @@ impl Inbox {
         self.regroup_motion = None;
         self.preview_padding = false;
         self.preview_laid_out = false;
+        self.renderer_tail = None;
         if self.reveal == Reveal::Preview {
             self.reveal = Reveal::Waiting;
         }
@@ -6199,15 +6211,14 @@ impl Inbox {
             .is_some_and(|message| refresh.rich.contains_key(&message.id));
         let layout_current = self.conv_layout_current;
         let scroll = &self.conv_scroll;
-        let padded_last = self
-            .preview_padding
+        let padded_last = (self.preview_padding || self.renderer_tail_y().is_some())
             .then(|| self.session.messages.len().saturating_sub(1));
         let height = |index| {
             if !layout_current {
                 return None;
             }
             let height = if padded_last == Some(index) {
-                self.preview_card_height.get()
+                self.tail_card_height.get()
             } else {
                 scroll
                     .bounds_for_item(index + usize::from(self.conv_note_slot))?
@@ -6853,7 +6864,7 @@ impl Render for Inbox {
         }
         let returning = self.note_return(now);
         let viewing_note = visiting && returning.is_none();
-        let preview_padding = self.preview_padding.then(|| PreviewPadding {
+        let preview_padding = self.preview_padding.then(|| ReaderTailPadding {
             // The previous scroll bounds can still belong to a different
             // thread, or be empty when a narrow reader has never opened.
             // Start with an upper bound and trim the slack after layout.
@@ -6862,7 +6873,8 @@ impl Render for Inbox {
             } else {
                 window.viewport_size().height
             },
-            newest_height: self.preview_card_height.clone(),
+            held_y: None,
+            newest_height: self.tail_card_height.clone(),
         });
         let first_preview_layout = self.first_preview_layout(panes.1);
         let mut held_header = None;
@@ -6889,6 +6901,14 @@ impl Render for Inbox {
                     })
                 })
         };
+        let tail_padding = preview_padding.or_else(|| {
+            let y = self.renderer_tail_y()?;
+            Some(ReaderTailPadding {
+                viewport: self.conv_scroll.bounds().size.height,
+                held_y: Some(y),
+                newest_height: self.tail_card_height.clone(),
+            })
+        });
         let note_details_only = self.note_visit.as_ref().is_some_and(|visit| {
             agent_note
                 .as_ref()
@@ -7118,7 +7138,7 @@ impl Render for Inbox {
             now: Some(now),
             heights: self.motion.body_heights(now),
             outgoing_placeholders: self.motion.body_placeholders(),
-            preview_padding,
+            tail_padding,
             disclosures: self.motion.disclosures(&self.session, now),
             anchor: returning.map(|(anchor, _)| anchor).or(anchor),
             frames: self.frames.clone(),
@@ -7733,7 +7753,7 @@ struct ConvFrame {
     regroup: Option<threading::RegroupFrame>,
     heights: HashMap<String, (f32, f32)>,
     outgoing_placeholders: HashMap<String, bool>,
-    preview_padding: Option<PreviewPadding>,
+    tail_padding: Option<ReaderTailPadding>,
     disclosures: Disclosures,
     /// The message held at its previous viewport position, or at the top on open.
     anchor: Option<ScrollAnchor>,
@@ -7817,18 +7837,24 @@ impl ConvFrame {
     }
 }
 
-struct PreviewPadding {
+struct ReaderTailPadding {
     viewport: gpui::Pixels,
+    held_y: Option<gpui::Pixels>,
     newest_height: Rc<Cell<gpui::Pixels>>,
 }
 
-impl PreviewPadding {
+impl ReaderTailPadding {
+    fn bottom_padding(&self) -> gpui::Pixels {
+        self.held_y.map_or(px(0.), |_| px(CONVERSATION_BOTTOM_PX))
+    }
+
     fn wrap_newest(&self, card: gpui::AnyElement) -> gpui::AnyElement {
         let height = self.newest_height.clone();
         // The difference between the pane and the card becomes space after
         // the card in the same layout pass, even while the body is growing.
+        let minimum = self.viewport - self.held_y.unwrap_or(px(0.)) - self.bottom_padding();
         div()
-            .min_h(self.viewport)
+            .min_h(minimum.max(px(0.)))
             .child(card)
             .on_children_prepainted(move |bounds, _, _| height.set(bounds[0].size.height))
             .into_any_element()
@@ -12021,7 +12047,7 @@ fn conversation(
             },
         )
     };
-    let padding = frame.preview_padding.as_ref().filter(|_| scroll.is_some());
+    let padding = frame.tail_padding.as_ref().filter(|_| scroll.is_some());
     let split_key = (leaving.is_none() && session.pane == Pane::Conversation)
         .then(|| keymap::binding_text(&session.keymap, Action::SplitThread));
     let regroup = frame.regroup.as_ref().filter(|_| leaving.is_none());
@@ -12309,7 +12335,7 @@ fn conversation(
                             .or_else(|| chip_probe.map(BodyLanding::Attachment)),
                         frame.native_scroll.clone(),
                     ),
-                    padding.map(|padding| padding.viewport),
+                    padding,
                     arrival,
                     frame.frames.clone(),
                 );
@@ -12400,16 +12426,17 @@ fn conversation_body(
     scroll: Option<ScrollHandle>,
     hold: Option<MessageProbes>,
     (landing, native): (Option<BodyLanding>, Option<NativeScrollHold>),
-    preview_viewport: Option<gpui::Pixels>,
+    tail_padding: Option<&ReaderTailPadding>,
     arrival: f32,
     frames: Option<SharedFrameLog>,
 ) -> gpui::AnyElement {
-    let bottom = px(if preview_viewport.is_some() {
-        0.
-    } else {
-        CONVERSATION_BOTTOM_PX
-    });
-    let resize = preview_viewport.zip(scroll.clone());
+    let bottom = tail_padding.map_or(
+        px(CONVERSATION_BOTTOM_PX),
+        ReaderTailPadding::bottom_padding,
+    );
+    let resize = tail_padding
+        .map(|padding| padding.viewport)
+        .zip(scroll.clone());
     let body = div()
         .when_some(resize, |body, (height, scroll)| {
             body.on_children_prepainted(move |_, window, _| {
@@ -12507,30 +12534,37 @@ impl GroupingMarker<'_> {
         shape: impl Fn(&str) -> Option<gpui::ShapedLine>,
         paint: impl Fn(gpui::ShapedLine) -> E,
     ) -> Option<(gpui::Div, f32)> {
-        let current = self.current.and_then(&shape);
-        let previous = self
-            .previous
-            .filter(|_| self.progress < 1.)
-            .and_then(&shape);
-        let width = |line: &gpui::ShapedLine| f32::from(line.width).ceil();
+        self.render_layers(|text| {
+            let line = shape(text)?;
+            let width = f32::from(line.width).ceil();
+            Some((paint(line).into_any_element(), width))
+        })
+    }
+
+    fn render_layers(
+        &self,
+        fit: impl Fn(&str) -> Option<(gpui::AnyElement, f32)>,
+    ) -> Option<(gpui::Div, f32)> {
+        let current = self.current.and_then(&fit);
+        let previous = self.previous.filter(|_| self.progress < 1.).and_then(&fit);
         let slot = motion::lerp(
-            previous.as_ref().map_or(0., width),
-            current.as_ref().map_or(0., width),
+            previous.as_ref().map_or(0., |(_, width)| *width),
+            current.as_ref().map_or(0., |(_, width)| *width),
             self.progress,
         );
         let label = div().relative().w(px(slot)).flex_none().overflow_hidden();
         let label = match (current, previous) {
-            (Some(current), previous) => label
-                .child(div().opacity(self.progress).child(paint(current)))
-                .children(previous.map(|line| {
+            (Some((current, _)), previous) => label
+                .child(div().opacity(self.progress).child(current))
+                .children(previous.map(|(line, _)| {
                     div()
                         .absolute()
                         .top_0()
                         .left_0()
                         .opacity(1. - self.progress)
-                        .child(paint(line))
+                        .child(line)
                 })),
-            (None, Some(previous)) => label.opacity(1. - self.progress).child(paint(previous)),
+            (None, Some((previous, _))) => label.opacity(1. - self.progress).child(previous),
             (None, None) => return None,
         };
         Some((label, slot))
@@ -12809,6 +12843,11 @@ fn expanded_header_gaps([sender, email, ..]: [f32; 4]) -> f32 {
 }
 
 fn expanded_header_widths(width: f32, fields: [f32; 4]) -> [f32; 4] {
+    // Subtracting a fractional badge width can put a fully fitting address
+    // just under its measured width, where rounding down would truncate it.
+    if width >= fields.iter().sum::<f32>() + expanded_header_gaps(fields) {
+        return fields;
+    }
     let [sender, email, triage, date] = fields;
     let date = date.min(width);
     let room = (width - date - expanded_header_gaps([sender, 0., triage, date])).max(0.0);
@@ -12882,6 +12921,68 @@ struct WebHeaderAction {
     inbox: gpui::WeakEntity<Inbox>,
 }
 
+fn fit_header_grouping(
+    text: &str,
+    room: [f32; 2],
+    web_alpha: f32,
+    line_height: gpui::Pixels,
+    shape: impl Fn(&str) -> Option<gpui::ShapedLine>,
+) -> Option<(gpui::AnyElement, f32)> {
+    let full = shape(text)?;
+    let width = |line: &gpui::ShapedLine| f32::from(line.width).ceil();
+    let short = (width(&full) > room[1])
+        .then(|| text.split_once(" · ").and_then(|(label, _)| shape(label)))
+        .flatten();
+    let fit = |room| {
+        if width(&full) <= room {
+            Some(&full)
+        } else {
+            short.as_ref().filter(|line| width(line) <= room)
+        }
+    };
+    let [native, web] = room.map(fit);
+    let (line, width, opacity, suffix) = match (native, web) {
+        (Some(line), _) if web_alpha == 0. => (line, width(line), 1., None),
+        (_, Some(line)) if web_alpha == 1. => (line, width(line), 1., None),
+        (Some(native), Some(web)) if width(native) > width(web) => (
+            web,
+            motion::lerp(width(native), width(web), web_alpha),
+            1.,
+            Some(native),
+        ),
+        (Some(line), Some(_)) => (line, width(line), 1., None),
+        (Some(line), None) if web_alpha < 1. => {
+            (line, width(line) * (1. - web_alpha), 1. - web_alpha, None)
+        }
+        _ => return None,
+    };
+    let prefix = line.width;
+    let label = div()
+        .relative()
+        .w(px(width))
+        .h(line_height)
+        .overflow_hidden()
+        .opacity(opacity)
+        .child(paint_shaped_text(line.clone(), line_height, false))
+        .children(suffix.map(|full| {
+            // Keep the shared prefix solid while the optional hint fades.
+            div()
+                .absolute()
+                .left(prefix)
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .overflow_hidden()
+                .opacity(1. - web_alpha)
+                .child(div().absolute().left(-prefix).child(paint_shaped_text(
+                    full.clone(),
+                    line_height,
+                    false,
+                )))
+        }));
+    Some((label.into_any_element(), width))
+}
+
 fn expanded_message_header(
     theme: &Theme,
     (message, snoozed_folder): (&ConvMessage, bool),
@@ -12904,29 +13005,36 @@ fn expanded_message_header(
     let now = now_unix();
     let date = present::relative_date(now, message.date_unix);
     let date_width = line_px_with_style(window, &sender_style, &date, FontWeight::NORMAL).ceil();
-    let web_alpha = web_action.as_ref().map(|_| 1.).or(web_alpha);
-    let web = web_alpha.and_then(|_| {
-        shape_ui_line(
-            window,
-            &style,
-            web_action.as_ref().map_or("web", |action| action.label),
-            FontWeight::NORMAL,
-            Some(if web_action.is_some() {
-                crate::theme::ensure_all(theme.accent, &[fill], crate::theme::LINK_TEXT_CONTRAST)
-            } else {
-                crate::theme::note_text(theme.dimmed, fill)
-            }),
-        )
-    });
+    let web_alpha = web_action.as_ref().map(|_| 1.).or(web_alpha).unwrap_or(0.);
+    let web = (web_alpha > 0.)
+        .then(|| {
+            shape_ui_line(
+                window,
+                &style,
+                web_action.as_ref().map_or("web", |action| action.label),
+                FontWeight::NORMAL,
+                Some(if web_action.is_some() {
+                    crate::theme::ensure_all(
+                        theme.accent,
+                        &[fill],
+                        crate::theme::LINK_TEXT_CONTRAST,
+                    )
+                } else {
+                    crate::theme::note_text(theme.dimmed, fill)
+                }),
+            )
+        })
+        .flatten();
     let action_width = web_action.as_ref().map(|_| {
         [web_mail::SIMPLE_VIEW, web_mail::WIDE_VIEW]
             .into_iter()
             .map(|label| line_px_with_style(window, &style, label, FontWeight::NORMAL).ceil())
             .fold(0., f32::max)
     });
-    let web_width = web.as_ref().map_or(0., |line| {
+    let full_web_width = web.as_ref().map_or(0., |line| {
         action_width.unwrap_or_else(|| f32::from(line.width).ceil()) + MESSAGE_HEADER_GAP_PX
     });
+    let web_width = full_web_width * web_alpha;
     let status_width = status.map_or(0.0, |(_, retry)| {
         reader_status_width(
             theme,
@@ -13002,27 +13110,18 @@ fn expanded_message_header(
         - widths.iter().sum::<f32>()
         - expanded_header_gaps(widths)
         - MESSAGE_HEADER_GAP_PX;
-    let marker = marker.render(
-        |text| {
-            if marker_room <= 0. {
-                return None;
-            }
-            let fit_marker = |text| {
-                shape_ui_line(window, &style, text, FontWeight::NORMAL, Some(theme.dimmed))
-                    .filter(|line| f32::from(line.width).ceil() <= marker_room)
-            };
-            fit_marker(text).or_else(|| {
-                text.split_once(" · ")
-                    .and_then(|(label, _)| fit_marker(label))
-            })
-        },
-        |line| {
-            div()
-                .text_size(px(theme.ui_px - 1.))
-                .text_color(rgb(theme.dimmed))
-                .child(shaped_text(line, window))
-        },
-    );
+    let marker = marker.render_layers(|text| {
+        fit_header_grouping(
+            text,
+            [
+                marker_room + web_width,
+                marker_room + web_width - full_web_width,
+            ],
+            web_alpha,
+            line_height,
+            |text| shape_ui_line(window, &style, text, FontWeight::NORMAL, Some(theme.dimmed)),
+        )
+    });
     if let Some((_, width)) = &marker {
         widths[3] += width + MESSAGE_HEADER_GAP_PX;
     }
@@ -13076,9 +13175,9 @@ fn expanded_message_header(
     );
     // Only the leading clip changes width. The date sits at the padded
     // card edge throughout the slide, independently of either header measure.
-    let web = web.zip(web_alpha).map(|(tag, alpha)| {
+    let web = web.map(|tag| {
         let tag = div()
-            .opacity(alpha)
+            .opacity(web_alpha)
             .when_some(action_width, |tag, width| {
                 tag.w(px(width)).flex().justify_end()
             })
@@ -13120,8 +13219,25 @@ fn expanded_message_header(
                 .overflow_hidden()
                 .children(status.map(|slot| reader_status_text(theme, slot, status_width)))
                 .children(marker.map(|(label, _)| label))
-                .children(web)
-                .child(paint_shaped_text(line, line_height, false))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .children(web.map(|tag| {
+                            div()
+                                .relative()
+                                .w(px(web_width))
+                                .h(line_height)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .right(px(MESSAGE_HEADER_GAP_PX * web_alpha))
+                                        .child(tag),
+                                )
+                        }))
+                        .child(paint_shaped_text(line, line_height, false)),
+                )
         }),
     )
 }
@@ -13758,7 +13874,9 @@ fn web_message_body(
         let palette = mail_body::palette(theme);
         let gap = fell_render::reader_paragraph_gap(theme.ui_px);
         let blocks = &body.folded.document.blocks[batch.blocks.clone()];
-        let markers = markers.with_top_level_lists(&body.folded.document.blocks);
+        let markers = markers
+            .with_reader_decimal_lists(body.web.has_reader_decimal_lists())
+            .with_top_level_lists(&body.folded.document.blocks);
         div()
             .child(incoming)
             .child(
@@ -14041,7 +14159,9 @@ fn html_sections(
     let quiet = mail_body::history_palette(theme);
     let line = px(fell_render::reader_line_height(theme.ui_px));
     let folded = &body.folded;
-    let top_level_markers = markers.with_top_level_lists(&folded.document.blocks);
+    let top_level_markers = markers
+        .with_reader_decimal_lists(body.web.has_reader_decimal_lists())
+        .with_top_level_lists(&folded.document.blocks);
     let columns = folds.columns;
     let first_fold = folded
         .sections
@@ -20536,7 +20656,7 @@ mod tests {
     #[ignore = "requires an isolated nested Wayland compositor"]
     fn opening_landings_use_the_real_conversation_end_probe() {
         use super::{
-            MessageProbes, PreviewPadding, ReaderLanding, ScrollAnchor, conversation_body,
+            MessageProbes, ReaderLanding, ReaderTailPadding, ScrollAnchor, conversation_body,
         };
         use gpui::{App, Context, IntoElement, Render, ScrollHandle, Window, div, prelude::*, px};
         use std::cell::Cell;
@@ -20562,8 +20682,9 @@ mod tests {
                     .children(self.0.iter().enumerate().map(|(index, case)| {
                         let mut landing = ReaderLanding::default();
                         landing.hold(Some("newest"));
-                        let padding = case.automatic.then(|| PreviewPadding {
+                        let padding = case.automatic.then(|| ReaderTailPadding {
                             viewport: px(340.),
+                            held_y: None,
                             newest_height: case.newest_height.clone(),
                         });
                         let anchor = landing
@@ -20605,7 +20726,7 @@ mod tests {
                                 Some(case.scroll.clone()),
                                 Some(probes),
                                 (None, None),
-                                padding.map(|padding| padding.viewport),
+                                padding.as_ref(),
                                 1.,
                                 None,
                             ))
@@ -20748,6 +20869,50 @@ mod tests {
         assert_eq!(folders, 223.0);
         assert!(sender > 0.0 && email > 0.0);
         assert_eq!(date, 40.0);
+    }
+
+    #[test]
+    fn expanded_header_reclaims_the_grouping_hint_as_the_web_tag_leaves() {
+        use gpui::{VisualTestContext, point, px, size};
+
+        let (app, inbox) = pending_inbox();
+        let mut app = VisualTestContext::from_window(*inbox, &app);
+        app.draw(
+            point(px(0.), px(0.)),
+            size(px(600.), px(100.)),
+            |window, _| {
+                let style = window.text_style();
+                let shape = |text: &str| {
+                    super::shape_ui_line(window, &style, text, gpui::FontWeight::NORMAL, None)
+                };
+                let full = "joined by subject · space c s";
+                let full_width = f32::from(shape(full).unwrap().width).ceil();
+                let short_width = f32::from(shape("joined by subject").unwrap().width).ceil();
+                for (web_alpha, expected) in [
+                    (0., full_width),
+                    (0.5, (full_width + short_width) / 2.),
+                    (1., short_width),
+                ] {
+                    let (_, width) = super::fit_header_grouping(
+                        full,
+                        [full_width, short_width],
+                        web_alpha,
+                        px(20.),
+                        shape,
+                    )
+                    .unwrap();
+                    assert_eq!(width, expected);
+                }
+                div()
+            },
+        );
+    }
+
+    #[test]
+    fn expanded_header_keeps_the_full_address_when_a_fractional_badge_fits() {
+        let fields = [32., 94., 0., 193.0099];
+        let full_width = fields.iter().sum::<f32>() + super::expanded_header_gaps(fields);
+        assert_eq!(expanded_header_widths(full_width, fields), fields);
     }
 
     #[test]

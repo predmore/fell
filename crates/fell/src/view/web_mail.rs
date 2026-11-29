@@ -2417,6 +2417,16 @@ impl Inbox {
                 return;
             }
             let next = !self.web_mail.prefers_web(id, sender.as_deref(), &body);
+            // Reserve room for a visible header. Deep inside a long card,
+            // the shorter renderer may have no content at the saved offset.
+            if !self.preview_padding
+                && index == self.session.message_cursor
+                && index + 1 == self.session.messages.len()
+                && let Some(y) = self.landing.position().map(|position| position.get())
+                && y >= px(0.)
+            {
+                self.renderer_tail = Some((id.to_owned(), y));
+            }
             self.web_mail.show_web_for.remove(id);
             self.web_mail.clear_native_override(id);
             if let Some(sender) = sender {
@@ -3340,17 +3350,22 @@ mod tests {
 
     #[test]
     fn toggling_to_a_taller_web_view_keeps_the_selected_header_in_place() {
-        check_taller_web_view_landing(1, "w");
+        check_web_view_landing(1, "w", false);
     }
 
     #[test]
     fn toggling_to_a_taller_web_view_keeps_the_first_card_in_place() {
-        check_taller_web_view_landing(0, "w");
+        check_web_view_landing(0, "w", false);
+    }
+
+    #[test]
+    fn toggling_to_a_shorter_web_view_keeps_the_selected_header_in_place() {
+        check_web_view_landing(1, "w", true);
     }
 
     #[test]
     fn loading_images_keeps_the_selected_header_in_place() {
-        check_taller_web_view_landing(1, "i");
+        check_web_view_landing(1, "i", false);
     }
 
     #[test]
@@ -3436,7 +3451,7 @@ mod tests {
         }
     }
 
-    fn check_taller_web_view_landing(selected: usize, binding: &str) {
+    fn check_web_view_landing(selected: usize, binding: &str, shorter: bool) {
         let loads_images = binding == "i";
         let (mut app, window) = super::super::tests::pending_inbox();
         // GPUI draws notified test windows synchronously. Keep the executor
@@ -3503,7 +3518,9 @@ mod tests {
                     .web_mail
                     .key(message, body, &inbox.theme, width, false);
                 key.images = loads_images;
-                let picture_height = if loads_images {
+                let picture_height = if shorter {
+                    48
+                } else if loads_images {
                     f32::from(inbox.conv_scroll.bounds().size.height).ceil() as u32 + 160
                 } else {
                     f32::from(height).ceil() as u32 + 160
@@ -3542,8 +3559,43 @@ mod tests {
             window
                 .update(&mut app, |inbox, _, _| {
                     let (y, height) = geometry(inbox);
-                    assert!(height > original_height);
+                    if !shorter {
+                        assert!(height > original_height);
+                    }
                     assert_eq!(y, original_y);
+                })
+                .unwrap();
+        }
+        if shorter {
+            // The shorter card is already at the end. An ordinary scroll
+            // key releases the anchor but must keep the same scroll range.
+            app.dispatch_keystroke(window.into(), gpui::Keystroke::parse("down").unwrap());
+            window
+                .update(&mut app, |inbox, _, _| {
+                    assert!(!inbox.landing.preserves_position());
+                    assert_eq!(geometry(inbox).0, original_y);
+                })
+                .unwrap();
+            // Address the same card even if the scroll key changed the
+            // reading cursor. The live keyboard round trip is also captured.
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    inbox.click_html_action(&message_id, Action::ToggleWebView, cx);
+                })
+                .unwrap();
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    let now = inbox.motion.clock.now();
+                    let shown = inbox.web_mail.shown.get_mut(&message_id).unwrap();
+                    assert!(matches!(shown.body, Body::Native));
+                    shown.renderer_painted = None;
+                    shown.fade = Some(Transition::new(now - RENDERER_CHANGE, RENDERER_CHANGE));
+                    cx.notify();
+                })
+                .unwrap();
+            window
+                .update(&mut app, |inbox, _, _| {
+                    assert_eq!(geometry(inbox), (original_y, original_height));
                 })
                 .unwrap();
         }

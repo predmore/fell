@@ -28,6 +28,12 @@ pub const READER_LIST_GAP: f32 = 4.;
 
 /// Default marker column and gap, measured to the start of the item text.
 pub const READER_LIST_INDENT: f32 = 24.;
+pub const READER_MARKER_GAP: f32 = 6.;
+
+/// A tabular digit for each character of the decimal label, including its dot.
+pub fn reader_decimal_indent(digits: u32, digit_width: f32) -> f32 {
+    READER_LIST_INDENT.max(((digits as f32 + 1.) * digit_width).ceil() + READER_MARKER_GAP)
+}
 
 /// Typography and colors shared with the native reader for colorless mail.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,7 +79,7 @@ fn web_page(content: &str, scheme: &str, body_css: &str, link_css: &str) -> Stri
   span[data-fell-image-tile] {{
     display: inline-block;
     position: relative;
-    vertical-align: baseline;
+    vertical-align: var(--fell-reader-image-align, baseline);
     text-decoration: none;
     overflow: hidden;
     width: min(100%, var(--fell-tile-width, 120px));
@@ -116,6 +122,8 @@ pub struct WebMail {
     layout: layout::Estimate,
     source_bytes: usize,
     mapped_history: bool,
+    decimal_lists: u16,
+    root_decimal_digits: u32,
 }
 
 #[derive(Debug)]
@@ -136,6 +144,9 @@ enum Slot {
 struct PageImages {
     resources: Vec<(usize, Slot)>,
     tags: Vec<(usize, Slot)>,
+    plain_lists: bool,
+    decimal_lists: u16,
+    root_decimal_digits: u32,
 }
 
 struct HistoryStyles<'a> {
@@ -190,7 +201,15 @@ impl WebMail {
             styles: Vec::new(),
         });
         let mut content = String::new();
-        let mut images = PageImages::default();
+        let plain_lists = !dom
+            .root_element()
+            .descendants()
+            .filter_map(scraper::ElementRef::wrap)
+            .any(|node| node.value().name() == "style" && style_applies(node.value()));
+        let mut images = PageImages {
+            plain_lists,
+            ..PageImages::default()
+        };
         // Keep the body's presentation attributes while replacing its wrapper.
         let mut author_background = false;
         if let Some(element) = dom
@@ -254,8 +273,13 @@ impl WebMail {
                 node.attr("background")
                     .is_some_and(|url| !url.trim().is_empty())
             });
-        let layout =
-            layout::Estimate::prepare(&layout_dom, metrics, author_background, history.is_some());
+        let layout = layout::Estimate::prepare(
+            &layout_dom,
+            metrics,
+            author_background,
+            history.is_some(),
+            images.root_decimal_digits,
+        );
         let has_remote_images = !images.resources.is_empty();
         let mut slots = images.tags;
         slots.extend(images.resources);
@@ -275,11 +299,17 @@ impl WebMail {
             layout,
             source_bytes: html.len(),
             mapped_history: nodes.is_some(),
+            decimal_lists: images.decimal_lists,
+            root_decimal_digits: images.root_decimal_digits,
         }
     }
 
     pub fn mapped_history(&self) -> bool {
         self.mapped_history
+    }
+
+    pub fn has_reader_decimal_lists(&self) -> bool {
+        self.decimal_lists != 0 && !self.has_author_colors()
     }
 
     pub fn source_bytes(&self) -> usize {
@@ -410,22 +440,43 @@ impl WebMail {
                     link_css,
                     "a:any-link {{ color: #{:06x}; }}
                      hr {{ border: 0; border-top: 1px solid #{:06x}; }}
-                     :is(p, ul, ol) {{ margin-block-end: {paragraph_gap}px; }}
-                     :where(p, ul, ol) {{ margin-block-start: 0; }}
-                     :is(p, ul, ol):where(:last-child) {{ margin-bottom: 0; }}
-                     :where([data-fell-reader-prose]:not(body[data-fell-collapsed] [data-fell-folded]) + :is(ul, ol)) {{ margin-block-start: {paragraph_gap}px; }}
+                     :where(p, ul, ol) {{ margin-block: 0 {paragraph_gap}px; }}
+                     :where(:is(p, ul, ol):last-child) {{ margin-block-end: 0; }}
+                     :where([data-fell-reader-list-intro], [data-fell-reader-prose]:not(body[data-fell-collapsed] [data-fell-folded]) + :is(ul, ol)) {{ margin-block-start: {paragraph_gap}px; }}
                      :where([data-fell-reader-compact-list]) {{ padding-inline-start: {READER_LIST_INDENT}px; }}
+                     :where(img[data-fell-reader-image]) {{ vertical-align: top; }}
+                     :where(span[data-fell-reader-image]) {{ --fell-reader-image-align: top; }}
                      li + li {{ margin-top: {READER_LIST_GAP}px; }}
                      li > :is(ul, ol) {{ margin-block: 8px 0; }}
                      [data-fell-reader-extra-break] {{ display: none; }}
                      [data-fell-reader-spacer] {{ height: {paragraph_gap}px; margin: 0; overflow: hidden; }}
                      [data-fell-reader-spacer=\"hidden\"] {{ display: none; }}
-                     body > :first-child, p:first-child {{ margin-top: 0; }}
+                     body > :first-child:where(:not([data-fell-reader-list-intro])), p:first-child {{ margin-top: 0; }}
                      div:has(> br:only-child:where(:not([data-fell-folded]))) {{ min-height: {paragraph_gap}px; }}",
                     text.link,
                     text.border,
                 )
                 .unwrap();
+                if self.decimal_lists != 0 {
+                    link_css.push_str(
+                        " :where(ol[data-fell-reader-decimal]) { font-variant-numeric: tabular-nums; }
+                          :where(ol[data-fell-reader-decimal] > li) { position: relative; list-style: none; font-variant-numeric: normal; }
+                          :where(ol[data-fell-reader-decimal] > li)::before {
+                            content: counter(list-item) '.';
+                            position: absolute; inset-inline-end: calc(100% + 6px); top: 0;
+                            white-space: nowrap; font-variant-numeric: tabular-nums;
+                          }",
+                    );
+                    for digits in (1..=10).filter(|digits| self.decimal_lists & (1 << digits) != 0)
+                    {
+                        let cells = digits + 1;
+                        write!(link_css, " :where(ol[data-fell-reader-decimal='{digits}']) {{ padding-inline-start: max({READER_LIST_INDENT}px, calc(round(up, {cells}ch, 1px) + {READER_MARKER_GAP}px)); }}").unwrap();
+                    }
+                    if self.root_decimal_digits > 0 {
+                        let cells = self.root_decimal_digits + 1;
+                        write!(link_css, " :where([data-fell-reader-root-list]) {{ padding-inline-start: max({READER_LIST_INDENT}px, calc(round(up, {cells}ch, 1px) + {READER_MARKER_GAP}px)); }}").unwrap();
+                    }
+                }
             }
         }
         if self.body_inset(text) {
@@ -450,7 +501,7 @@ impl WebMail {
             content.push_str(" data-fell-collapsed");
             link_css.push_str(
                 " body[data-fell-collapsed] [data-fell-folded] { display: none !important; }
-                  body[data-fell-collapsed] :is(p, ul, ol):where(:nth-last-child(1 of :not([data-fell-folded]))) { margin-bottom: 0; }",
+                  :where(body[data-fell-collapsed] :is(p, ul, ol):nth-last-child(1 of :not([data-fell-folded]))) { margin-block-end: 0; }",
             );
         }
         let mut offset = 0;
@@ -622,7 +673,8 @@ fn history_nodes(
     let mut hidden: Vec<Range<usize>> = Vec::new();
     let mut folded_rules = HashMap::new();
     for section in &folded.sections {
-        let text = crate::StyledDocument::blocks_text(folded.blocks(section));
+        let blocks = folded.blocks(section);
+        let text = crate::StyledDocument::blocks_text(blocks);
         let text: String = normalized(&text).collect();
         let start = at;
         let rest = &source[at..];
@@ -633,10 +685,16 @@ fn history_nodes(
         if skip_signature_delimiter && !rest.starts_with(&text) && rest.starts_with("--") {
             at += 2;
         }
-        if !source[at..].starts_with(&text) {
-            return None;
-        }
-        let blocks = folded.blocks(section);
+        let with_numbers = source[at..].starts_with(&text);
+        let text = if with_numbers {
+            text
+        } else {
+            // An HTML list's marker is painted by the renderer. Word-style
+            // lists may instead have the number literally in the source.
+            let without = crate::StyledDocument::blocks_text_with_numbers(blocks, false);
+            let without: String = normalized(&without).collect();
+            source[at..].starts_with(&without).then_some(without)?
+        };
         if section
             .fold
             .is_some_and(|fold| fold != crate::Fold::Signature)
@@ -649,7 +707,10 @@ fn history_nodes(
                 if matches!(block, crate::Block::ThematicBreak) {
                     *folded_rules.entry(offset).or_insert(0) += 1;
                 }
-                let text = crate::StyledDocument::blocks_text(std::slice::from_ref(block));
+                let text = crate::StyledDocument::blocks_text_with_numbers(
+                    std::slice::from_ref(block),
+                    with_numbers,
+                );
                 offset += normalized(&text).map(char::len_utf8).sum::<usize>();
             }
         }
@@ -821,8 +882,13 @@ fn hide_reader_spacer(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u
 fn reader_prose_before_list(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u32) -> bool {
     node.value().as_element().is_some_and(|element| {
         element.name() == "div"
-            && element.attr("style").is_none()
-            && element.attr("class").is_none()
+            && match element.attr("class") {
+                None => element.attr("style").is_none(),
+                Some("gmail_default") => html::style_declarations(element)
+                    .iter()
+                    .all(|rule| matches!(rule.name.as_str(), "font" | "font-family" | "font-size")),
+                Some(_) => false,
+            }
             && element.attr("id").is_none()
             && element.attr("hidden").is_none()
             && node
@@ -842,14 +908,75 @@ fn reader_prose_before_list(node: ego_tree::NodeRef<'_, scraper::node::Node>, de
     })
 }
 
+fn inline_prose_before_list(
+    node: ego_tree::NodeRef<'_, scraper::node::Node>,
+    depth: u32,
+    history: Option<&HistoryStyles<'_>>,
+) -> bool {
+    node.prev_siblings()
+        .find(reader_content)
+        .is_some_and(|before| {
+            history.is_none_or(|history| !history.nodes.contains(&before.id()))
+                && html::is_inline_node(before, depth)
+                && before.value().as_element().is_none_or(|element| {
+                    matches!(element.name(), "a" | "b" | "em" | "i" | "span" | "strong")
+                        && !reader_spacer(before, depth)
+                })
+        })
+        && !in_table(node)
+}
+
 fn compact_reader_list(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
-    // WebKit's wider gutter gives numeric and authored markers room to paint.
     node.value().as_element().is_some_and(|element| {
-        element.name() == "ul"
-            && ["type", "style", "class", "id"]
-                .iter()
-                .all(|attr| element.attr(attr).is_none())
-            && !in_table(node)
+        element.name() == "ul" && plain_list_element(element) && !in_table(node)
+    })
+}
+
+fn plain_list_element(element: &scraper::node::Element) -> bool {
+    ["type", "style", "class", "id", "hidden"]
+        .iter()
+        .all(|attr| element.attr(attr).is_none())
+}
+
+fn decimal_list_digits(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> Option<u32> {
+    let element = node.value().as_element()?;
+    if element.name() != "ol"
+        || !plain_list_element(element)
+        || element.attr("reversed").is_some()
+        || in_table(node)
+        || node
+            .ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .any(|ancestor| {
+                let element = ancestor.value();
+                element.attr("hidden").is_some()
+                    || html::style_declarations(element).iter().any(|rule| {
+                        rule.name == "list-style" || rule.name.starts_with("list-style-")
+                    })
+            })
+    {
+        return None;
+    }
+    let start: u32 = element.attr("start").unwrap_or("1").trim().parse().ok()?;
+    let mut count = 0_u32;
+    for child in node.children().filter(reader_content) {
+        let item = child.value().as_element()?;
+        if item.name() != "li" || !plain_list_element(item) || item.attr("value").is_some() {
+            return None;
+        }
+        count = count.checked_add(1)?;
+    }
+    let last = start.checked_add(count.checked_sub(1)?)?;
+    (last <= i32::MAX as u32).then(|| last.checked_ilog10().unwrap_or(0) + 1)
+}
+
+fn top_level_reader_list(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
+    !node.ancestors().any(|parent| {
+        parent.id() != node.id()
+            && parent
+                .value()
+                .as_element()
+                .is_some_and(|element| matches!(element.name(), "ul" | "ol" | "blockquote"))
     })
 }
 
@@ -859,6 +986,44 @@ fn in_table(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
             .value()
             .as_element()
             .is_some_and(|parent| parent.name() == "table")
+    })
+}
+
+fn reader_block_image(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
+    let plain = |element: &scraper::node::Element| {
+        ["style", "class", "id", "align", "hidden"]
+            .iter()
+            .all(|attr| element.attr(attr).is_none())
+    };
+    if !node.value().as_element().is_some_and(plain) {
+        return false;
+    }
+    let only_content = |parent: ego_tree::NodeRef<'_, scraper::node::Node>, child| {
+        let mut content = parent.children().filter(reader_content);
+        content.next().is_some_and(|node| node.id() == child) && content.next().is_none()
+    };
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let Some(element) = parent.value().as_element() else {
+        return false;
+    };
+    if !plain(element) || !only_content(parent, node.id()) {
+        return false;
+    }
+    let block = if element.name() == "a" {
+        let Some(block) = parent.parent() else {
+            return false;
+        };
+        if !only_content(block, parent.id()) {
+            return false;
+        }
+        block
+    } else {
+        parent
+    };
+    block.value().as_element().is_some_and(|element| {
+        matches!(element.name(), "p" | "div") && plain(element) && !in_table(block)
     })
 }
 
@@ -1003,8 +1168,32 @@ fn serialize_node(
             if prepared_page && reader_prose_before_list(node, depth) {
                 out.push_str(" data-fell-reader-prose");
             }
-            if prepared_page && compact_reader_list(node) {
-                out.push_str(" data-fell-reader-compact-list");
+            if let Some(page) = images.as_mut()
+                && matches!(name, "ul" | "ol")
+            {
+                use std::fmt::Write;
+                if inline_prose_before_list(node, depth, history.as_deref()) {
+                    out.push_str(" data-fell-reader-list-intro");
+                }
+                let bullets = compact_reader_list(node);
+                let digits = page
+                    .plain_lists
+                    .then(|| decimal_list_digits(node))
+                    .flatten();
+                if bullets {
+                    out.push_str(" data-fell-reader-compact-list");
+                }
+                if let Some(digits) = digits {
+                    write!(out, " data-fell-reader-decimal=\"{digits}\"").unwrap();
+                    page.decimal_lists |= 1 << digits;
+                }
+                if (bullets || digits.is_some()) && top_level_reader_list(node) {
+                    out.push_str(" data-fell-reader-root-list");
+                    page.root_decimal_digits = page.root_decimal_digits.max(digits.unwrap_or(0));
+                }
+            }
+            if image_tag && reader_block_image(node) {
+                out.push_str(" data-fell-reader-image");
             }
             let mut wrote_style = false;
             for (name_attr, value) in &element.attrs {
@@ -1021,6 +1210,10 @@ fn serialize_node(
                         | "data-fell-reader-extra-break"
                         | "data-fell-reader-prose"
                         | "data-fell-reader-compact-list"
+                        | "data-fell-reader-list-intro"
+                        | "data-fell-reader-decimal"
+                        | "data-fell-reader-root-list"
+                        | "data-fell-reader-image"
                 ) || (image_tag
                     && matches!(attr, "src" | "srcset" | "alt" | "role" | "aria-label"))
                 {
@@ -2390,6 +2583,13 @@ mod tests {
             estimate(&intro) - estimate(&reset),
             24. + layout::READER_BOTTOM_PAD
         );
+    }
+
+    #[test]
+    fn an_inherited_author_list_style_keeps_its_own_markers() {
+        let html = "<div style='list-style-type:lower-alpha'><ol><li>One</li></ol></div>";
+        assert!(!WebMail::prepare(html).has_reader_decimal_lists());
+        assert!(WebMail::prepare("<ol><li>One</li></ol>").has_reader_decimal_lists());
     }
 
     #[test]

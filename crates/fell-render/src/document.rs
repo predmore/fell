@@ -187,16 +187,20 @@ impl StyledDocument {
     }
 
     pub fn blocks_text(blocks: &[Block]) -> String {
+        Self::blocks_text_with_numbers(blocks, true)
+    }
+
+    pub(crate) fn blocks_text_with_numbers(blocks: &[Block], numbered: bool) -> String {
         let mut out = String::new();
         for block in blocks {
-            push_block(&mut out, block);
+            push_block(&mut out, block, numbered);
         }
         out.trim_matches(|ch: char| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000c}'))
             .to_string()
     }
 }
 
-fn push_block(out: &mut String, block: &Block) {
+fn push_block(out: &mut String, block: &Block, numbered: bool) {
     match block {
         Block::Heading { inlines, .. } | Block::Paragraph { inlines } => {
             push_inlines(out, inlines);
@@ -209,36 +213,38 @@ fn push_block(out: &mut String, block: &Block) {
             items,
         } => {
             for (index, item) in items.iter().enumerate() {
-                if *ordered {
+                if *ordered && numbered {
                     out.push_str(&style.label(start.saturating_add(index as u64)));
                     out.push(' ');
                 }
                 for child in &item.blocks {
-                    push_block(out, child);
+                    push_block(out, child, numbered);
                 }
             }
         }
         Block::Quote { blocks } => {
             for child in blocks {
-                push_block(out, child);
+                push_block(out, child, numbered);
             }
         }
         Block::Code { text, .. } => {
             out.push_str(text);
             out.push('\n');
         }
-        Block::Small { blocks } | Block::ReplyHeader { blocks } => push_blocks(out, blocks),
+        Block::Small { blocks } | Block::ReplyHeader { blocks } => {
+            push_blocks(out, blocks, numbered)
+        }
         Block::Table { header, rows, .. } => {
             if !header.is_empty() {
                 for cell in header {
-                    push_blocks(out, cell);
+                    push_blocks(out, cell, numbered);
                     out.push('\t');
                 }
                 out.push('\n');
             }
             for row in rows {
                 for cell in row {
-                    push_blocks(out, cell);
+                    push_blocks(out, cell, numbered);
                     out.push('\t');
                 }
                 out.push('\n');
@@ -254,9 +260,9 @@ fn push_block(out: &mut String, block: &Block) {
     }
 }
 
-fn push_blocks(out: &mut String, blocks: &[Block]) {
+fn push_blocks(out: &mut String, blocks: &[Block], numbered: bool) {
     for block in blocks {
-        push_block(out, block);
+        push_block(out, block, numbered);
     }
 }
 
