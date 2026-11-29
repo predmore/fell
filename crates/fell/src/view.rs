@@ -9307,6 +9307,7 @@ fn batch_arrival_layer(
     scale: f32,
 ) -> gpui::Div {
     let selection = rgb(theme.selection);
+    let fill = fill * opacity;
     slot_layer(0.0, 1.0)
         .bg(rgb(theme.background))
         .overflow_hidden()
@@ -9315,7 +9316,7 @@ fn batch_arrival_layer(
             (dy.abs() < ROW_PX).then(|| slot_layer(dy, alpha).bg(selection))
         }))
         .when(fill > 0.0, |layer| {
-            layer.child(slot_layer(0.0, fill * opacity.max(motion::ARRIVE_FROM)).bg(selection))
+            layer.child(slot_layer(0.0, fill).bg(selection))
         })
         // Opacity does not affect hit testing in GPUI.
         .children(
