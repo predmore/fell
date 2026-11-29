@@ -4101,7 +4101,7 @@ impl Inbox {
                 }
                 let late = inbox.session.visible_overlay() == Overlay::Folders;
                 let before = inbox.before_step();
-                let step = inbox.session.load_label_targets(result);
+                let step = inbox.session.load_label_targets(result, &[]);
                 if late && inbox.session.label_picker_active() {
                     let now = inbox.motion.clock.now();
                     inbox.motion.fade_label_marks(now);

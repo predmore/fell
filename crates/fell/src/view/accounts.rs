@@ -2678,6 +2678,87 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn rapid_all_inboxes_navigation_drops_the_previous_accounts_reader() {
+        use gpui::{px, size};
+
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = TestAppContext::single();
+        let accounts = ["mail", "studio", "work"];
+        let (_, window, stores) = all_inboxes_fixture(&mut app, &accounts);
+        app.simulate_window_resize(window.into(), size(px(1200.), px(780.)));
+        window
+            .update(&mut app, |view, window, cx| {
+                view.switch(ALL_INBOXES, window, cx)
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        let rows = window
+            .update(&mut app, |view, _, cx| {
+                view.active.update(cx, |inbox, cx| {
+                    let rows = accounts.map(|account| {
+                        inbox
+                            .session
+                            .threads
+                            .iter()
+                            .find(|row| row.account_label.as_deref() == Some(account))
+                            .unwrap()
+                            .clone()
+                    });
+                    assert!(inbox.session.select_if_present(&rows[0].id));
+                    inbox.request_messages(true, cx);
+                    rows
+                })
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        app.update(|cx| {
+            gpui::AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        });
+        let selected = rows.each_ref().map(|row| row.id.clone());
+        window
+            .update(&mut app, |view, _, cx| {
+                view.active.update(cx, |inbox, cx| {
+                    assert_eq!(inbox.open_thread.as_ref(), Some(&selected[0]));
+                    assert!(inbox.painted_reader.is_some());
+                    let first_subject = inbox.shown_subject();
+                    // Fix the row order after painting, since a list read can repopulate it.
+                    inbox.session.set_page(Vec::from(rows), false, false, 0);
+                    assert!(inbox.session.select_if_present(&selected[0]));
+                    // Both keys are dispatched in one update, before the first read can land.
+                    for id in &selected[1..] {
+                        let before = inbox.before_step();
+                        let step = inbox.session.on_key(KeyId::Char('j'), 10);
+                        inbox.apply_step(step, before, cx);
+                        assert_eq!(inbox.session.cursor_id.as_ref(), Some(id));
+                        assert!(inbox.session.messages.is_empty());
+                        if id == &selected[1] {
+                            let waiting = inbox.waiting_all_reader.as_ref().unwrap();
+                            assert_eq!(waiting.snapshot.subject, first_subject);
+                        }
+                    }
+                    assert_eq!(inbox.account_id.as_str(), "work");
+                    assert!(
+                        inbox.waiting_all_reader.is_none(),
+                        "the reader from two accounts ago is still held"
+                    );
+                });
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, _, cx| {
+                let inbox = view.active.read(cx);
+                assert_eq!(inbox.open_thread.as_ref(), Some(&selected[2]));
+                assert!(!inbox.session.messages.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn all_inboxes_entry_and_temporary_views_keep_the_selection() {
         use crate::keymap::KeyId;
 
@@ -3513,20 +3594,25 @@ pub(super) mod tests {
 
     #[test]
     fn merged_label_picker_keeps_marks_and_targets_when_one_store_stops() {
-        check_merged_label_lookup(LabelLookup::Labelled);
+        check_merged_label_lookup(LabelLookup::Labelled, false);
     }
 
     #[test]
     fn merged_label_picker_can_label_unlabelled_mail_when_one_store_stops() {
-        check_merged_label_lookup(LabelLookup::Unlabelled);
+        check_merged_label_lookup(LabelLookup::Unlabelled, false);
     }
 
     #[test]
     fn merged_label_picker_distinguishes_an_empty_read_from_total_failure() {
-        check_merged_label_lookup(LabelLookup::Missing);
+        check_merged_label_lookup(LabelLookup::Missing, false);
     }
 
-    fn check_merged_label_lookup(lookup: LabelLookup) {
+    #[test]
+    fn merged_label_picker_requires_a_fresh_confirm_after_a_partial_read() {
+        check_merged_label_lookup(LabelLookup::Labelled, true);
+    }
+
+    fn check_merged_label_lookup(lookup: LabelLookup, early_enter: bool) {
         use super::super::{StoreClient, all_inboxes::owner_and_thread};
         use fell_core::{AccountId, LabelChange, Store, ThreadId};
 
@@ -3590,6 +3676,13 @@ pub(super) mod tests {
                     let before = inbox.before_step();
                     let step = inbox.session.perform(Action::Label, 10);
                     inbox.apply_step(step, before, cx);
+                    if early_enter {
+                        assert_eq!(inbox.session.visible_overlay(), Overlay::None);
+                        let before = inbox.before_step();
+                        let step = inbox.session.on_key(KeyId::Enter, 10);
+                        assert!(step.labels.is_none());
+                        inbox.apply_step(step, before, cx);
+                    }
                 });
             })
             .unwrap();
@@ -3597,15 +3690,25 @@ pub(super) mod tests {
         window
             .update(&mut app, |view, _, cx| {
                 view.active.update(cx, |inbox, cx| {
-                    assert_eq!(
-                        inbox.session.status_notice().unwrap().text,
-                        "Labels unavailable · work"
-                    );
+                    if early_enter {
+                        assert!(
+                            inbox.session.label_picker_active(),
+                            "the queued choice was applied before the partial scope was shown"
+                        );
+                    }
+                    let notice = inbox.session.status_notice().unwrap();
+                    assert_eq!(notice.text, "Labels unavailable · work");
+                    assert_eq!(notice.alert, lookup == LabelLookup::Missing);
                     if lookup == LabelLookup::Missing {
                         assert!(!inbox.session.label_picker_active());
                         return;
                     }
                     assert!(inbox.session.label_picker_active());
+                    inbox.session.clear_toast();
+                    assert_eq!(
+                        inbox.session.folder_target().as_deref(),
+                        Some("1 of 2 · work unavailable")
+                    );
                     let choices = inbox.session.picker_choices();
                     let choice = choices
                         .iter()
