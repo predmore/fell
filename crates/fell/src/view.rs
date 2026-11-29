@@ -16798,7 +16798,7 @@ mod tests {
                 assert_eq!(first.dy, 4.0 * ROW_PX);
                 assert_eq!(first.opacity, 1.0);
                 let mid = shift.batch_row("8", slot, false, now + motion::PANE / 2);
-                assert!((0.0..first.dy).contains(&mid.dy));
+                assert!(mid.dy > 0.0 && mid.dy < first.dy);
                 assert_eq!(mid.opacity, 1.0);
                 assert_eq!(
                     shift.batch_row("8", slot, false, now + motion::PANE).dy,
