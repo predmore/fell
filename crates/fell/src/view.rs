@@ -3159,7 +3159,7 @@ impl Inbox {
                 // Fades in as a synced draft's messages do, so `j` between
                 // the two kinds never pops.
                 self.reveal = Reveal::Waiting;
-                let fade = self.picker_reader_fade(&id, motion::QUICK);
+                let fade = self.picker_reader_fade(&id, &shown, motion::QUICK);
                 self.motion.show_thread(&mut self.session, shown, fade);
                 self.scroll_conversation();
             }
@@ -3405,7 +3405,7 @@ impl Inbox {
                     } else {
                         motion::QUICK
                     };
-                    let fade = inbox.picker_reader_fade(&id, fade);
+                    let fade = inbox.picker_reader_fade(&id, &view, fade);
                     inbox.motion.show_thread(&mut inbox.session, view, fade);
                     if inbox.web_mail.open_thread(
                         &inbox.session.messages,
@@ -5081,12 +5081,23 @@ impl Inbox {
         }
     }
 
-    fn picker_reader_fade(&self, id: &str, duration: Duration) -> Duration {
+    fn picker_reader_fade(
+        &self,
+        id: &str,
+        messages: &[ConvMessage],
+        duration: Duration,
+    ) -> Duration {
         if self.picker_reader.as_ref().is_some_and(|reader| {
             reader.thread == id
                 && reader.at_default_landing
                 && reader.quotes.is_empty()
                 && reader.recipients.is_empty()
+                && present::same_messages(&reader.messages, messages)
+                && reader
+                    .messages
+                    .iter()
+                    .zip(messages)
+                    .all(|(held, incoming)| held.expanded == incoming.expanded)
         }) {
             Duration::ZERO
         } else {
@@ -8562,7 +8573,14 @@ fn thread_list(
                             now,
                             scale,
                         );
-                        layers.bands.extend(selection_band.map(|top| (top, 1.0)));
+                        layers.bands.extend(selection_band.map(|top| {
+                            let fill = inbox
+                                .session
+                                .cursor_id
+                                .as_deref()
+                                .map_or(1.0, |id| shift.slid_in_opacity(id, now));
+                            (top, fill)
+                        }));
                         layers
                             .bands
                             .extend(shift.restored_marks(now).filter_map(|(id, alpha)| {
@@ -9319,11 +9337,17 @@ fn ghost_row(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
+    // A slider can cover the selection fill under part of the ghost.
+    // Keep its snippet color and use the same tone for the subject.
+    let ink_theme =
+        (selected && matches!(layer, GhostLayer::Ink { over_slider: true })).then(|| {
+            let mut ink = theme.clone();
+            ink.on_selection = theme.on_selection_dim;
+            ink
+        });
     let look = RowLook {
         content_only: matches!(layer, GhostLayer::Ink { .. }),
-        // The selection fill sits below the sliders, so use the normal
-        // foreground when a slider's background is underneath the ink.
-        selected: selected && !matches!(layer, GhostLayer::Ink { over_slider: true }),
+        selected,
         fading: None,
         ghost: true,
         bar_dx,
@@ -9338,7 +9362,15 @@ fn ghost_row(
         motion::snap(top, window.scale_factor()),
         opacity,
         matches!(layer, GhostLayer::Row { cover: true }).then_some(theme.background),
-        thread_row(theme, &row, 0, &look, text_width, window, cx),
+        thread_row(
+            ink_theme.as_ref().unwrap_or(theme),
+            &row,
+            0,
+            &look,
+            text_width,
+            window,
+            cx,
+        ),
     )
     .into_any_element()
 }
@@ -16118,39 +16150,39 @@ mod tests {
         let start = Instant::now();
         let h = ROW_PX;
         let offset = -6.0 * h;
-        let viewport = 8.0 * h;
-        let threads: Vec<_> = (0..15).map(|index| row(&format!("live {index}"))).collect();
+        let viewport = 12.0 * h;
+        let threads: Vec<_> = (0..19).map(|index| row(&format!("live {index}"))).collect();
         let ghost = |id| ThreadGhost {
             row: row(id),
             selected: false,
         };
         let mut shift = ListShift::start(
             &motion::Motion::new(true),
-            vec![(threads[8].id.clone(), 14.0 * h + offset)],
-            vec![(ghost("passed"), 13.0 * h), (ghost("ahead"), 9.0 * h)],
+            vec![(threads[8].id.clone(), 18.0 * h + offset)],
+            vec![(ghost("passed"), 17.0 * h), (ghost("ahead"), 9.0 * h)],
             vec![],
             viewport,
-            ListChange::Shift,
+            ListChange::BatchLeave { row_height: h },
             start,
         )
         .unwrap()
-        .with_slide_offsets(h, Some(viewport), [6.0 * h].into_iter());
+        .with_slide_offsets(h, Some(viewport), [10.0 * h].into_iter());
         shift.begin_frame(start);
         for ms in 0..40 {
             let now = start + Duration::from_millis(ms);
             let layers =
-                BatchLayers::for_frame(&threads, 6..14, &shift, (offset, viewport), now, 1.);
+                BatchLayers::for_frame(&threads, 6..18, &shift, (offset, viewport), now, 1.);
             let ink = |id| layers.ink.iter().any(|(ghost, _, _)| ghost.row.id == id);
             assert!(ink("ahead"), "slider has yet to reach this slot at {ms} ms");
             let slider = &layers.slides[0];
             if ms == 0 {
                 assert!(ink("passed"));
-            } else if ms >= 16 {
+            } else if ms >= 32 {
                 assert!(shift.ghosts()[0].ink_opacity(now) > 0.0);
                 assert!(!ink("passed"), "covered ink returned at {ms} ms");
             }
-            if ms == 32 {
-                assert!(!overlaps_row_text(slider.painted, slider.painted, 13.0 * h));
+            if ms == 38 {
+                assert!(!overlaps_row_text(slider.painted, slider.painted, 17.0 * h));
             }
         }
     }
@@ -18106,22 +18138,41 @@ mod tests {
                     focus: 0.0,
                     message_cursor: 0,
                 });
+                let mut incoming = inbox.session.messages.clone();
                 inbox.picker_reader = inbox.take_painted_reader().map(Rc::new);
-                assert_eq!(inbox.picker_reader_fade(&id, motion::QUICK), Duration::ZERO);
                 assert_eq!(
-                    inbox.picker_reader_fade("different", motion::QUICK),
+                    inbox.picker_reader_fade(&id, &incoming, motion::QUICK),
+                    Duration::ZERO
+                );
+                assert_eq!(
+                    inbox.picker_reader_fade("different", &incoming, motion::QUICK),
                     motion::QUICK
                 );
                 Rc::get_mut(inbox.picker_reader.as_mut().unwrap())
                     .unwrap()
                     .quotes
                     .insert("quote".into());
-                assert_eq!(inbox.picker_reader_fade(&id, motion::QUICK), motion::QUICK);
+                assert_eq!(
+                    inbox.picker_reader_fade(&id, &incoming, motion::QUICK),
+                    motion::QUICK
+                );
 
                 let reader = Rc::get_mut(inbox.picker_reader.as_mut().unwrap()).unwrap();
                 reader.quotes.clear();
                 reader.at_default_landing = false;
-                assert_eq!(inbox.picker_reader_fade(&id, motion::QUICK), motion::QUICK);
+                assert_eq!(
+                    inbox.picker_reader_fade(&id, &incoming, motion::QUICK),
+                    motion::QUICK
+                );
+
+                Rc::get_mut(inbox.picker_reader.as_mut().unwrap())
+                    .unwrap()
+                    .at_default_landing = true;
+                incoming[0].expanded = !incoming[0].expanded;
+                assert_eq!(
+                    inbox.picker_reader_fade(&id, &incoming, motion::QUICK),
+                    motion::QUICK
+                );
             })
             .unwrap();
     }
