@@ -690,7 +690,7 @@ pub struct ListShift<R> {
     /// Cursor highlight traveling between list positions in content pixels.
     selection: Option<(String, f32, f32)>,
     restored_marks: Option<(HashMap<String, f32>, Transition)>,
-    picker_cursor: Option<String>,
+    picker_cursor_fade: bool,
     /// Row id → its top before the change, in viewport pixels.
     before: HashMap<String, f32>,
     /// Row id → how far it is drawn from its slot when the shift starts,
@@ -759,7 +759,7 @@ impl<R: Clone> ListShift<R> {
             first_new_ghost,
             selection: None,
             restored_marks: None,
-            picker_cursor: None,
+            picker_cursor_fade: false,
             before: before.into_iter().collect(),
             resolved: HashMap::new(),
             ghosts,
@@ -818,11 +818,12 @@ impl<R: Clone> ListShift<R> {
     }
 
     /// Hold the old positions while departing ink dims with the card.
-    pub fn after_overlay(mut self, start: Instant) -> Self {
+    pub fn after_overlay(mut self, start: Instant, fade_cursor: bool) -> Self {
         let from = self.transition.started;
         let exit = Transition::new(from, start.saturating_duration_since(from));
         self.transition.started = start;
         self.first_frame = Some(self.first_new_ghost);
+        self.picker_cursor_fade = fade_cursor;
         for ghost in &mut self.ghosts[self.first_new_ghost..] {
             ghost.picker_exit = Some(exit);
             ghost.transition.started = start;
@@ -834,13 +835,9 @@ impl<R: Clone> ListShift<R> {
         now < self.transition.started
     }
 
-    pub fn with_picker_cursor(mut self, cursor: Option<String>) -> Self {
-        self.picker_cursor = cursor;
-        self
-    }
-
-    pub fn cursor_fill(&self, id: &str, now: Instant) -> f32 {
-        if self.picker_cursor.as_deref() == Some(id) {
+    /// Apply the handoff to whichever row is selected when the hold ends.
+    pub fn cursor_fill(&self, now: Instant) -> f32 {
+        if self.picker_cursor_fade {
             Transition::new(self.transition.started, QUICK).progress(now)
         } else {
             1.0
@@ -1386,21 +1383,19 @@ mod tests {
         )
         .unwrap()
         .with_slide_offsets(h, Some(640.0), [5.0 * h].into_iter())
-        .after_overlay(exit)
-        .with_picker_cursor(Some("survivor".into()));
+        .after_overlay(exit, true);
         let first = exit + Duration::from_millis(6);
         for now in [start, exit - Duration::from_millis(1), first] {
             shift.begin_frame(now);
             let frame = shift.row("survivor", 0.0, h, None, now);
             assert_eq!(frame.dy, 5.0 * h);
             assert_eq!(frame.opacity, 1.0);
-            assert_eq!(shift.cursor_fill("survivor", now), 0.0);
+            assert_eq!(shift.cursor_fill(now), 0.0);
             assert!(shift.ghosts()[0].can_restore(now));
         }
-        assert_eq!(shift.cursor_fill("another", first), 1.0);
         assert_eq!(shift.ghosts()[0].ink_opacity(start), 1.0);
         assert_eq!(shift.ghosts()[0].ink_opacity(first), PICKER_HELD_INK);
-        assert_eq!(shift.cursor_fill("survivor", first + QUICK), 1.0);
+        assert_eq!(shift.cursor_fill(first + QUICK), 1.0);
         assert!(shift.row("survivor", 0.0, h, None, first + QUICK).dy < 5.0 * h);
 
         let undo = start + QUICK / 2;

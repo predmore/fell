@@ -2393,7 +2393,7 @@ mod tests {
                 now,
             )
             .unwrap()
-            .after_overlay(exit);
+            .after_overlay(exit, true);
             let before_exit = exit - Duration::from_millis(1);
             motion.show_thread(&mut session, Vec::new(), motion::QUICK);
             motion.hold_thread_arrival();

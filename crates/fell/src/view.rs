@@ -3021,10 +3021,7 @@ impl Inbox {
                 .with_sliding_arrivals(sliding_arrivals)
                 .with_slide_offsets(ROW_PX, batch_viewport, slide_offsets.into_iter());
             if let Some(start) = after_picker {
-                shift = shift.after_overlay(start);
-                if !undo {
-                    shift = shift.with_picker_cursor(self.session.cursor_id.clone());
-                }
+                shift = shift.after_overlay(start, !undo);
             }
             if top_arrival && !batch_leave {
                 shift.top_arrival()
@@ -8586,7 +8583,7 @@ fn thread_list(
                                 .motion
                                 .list
                                 .as_ref()
-                                .map_or(1.0, |shift| shift.cursor_fill(&row.id, now))
+                                .map_or(1.0, |shift| shift.cursor_fill(now))
                         } else {
                             0.0
                         };
@@ -8680,7 +8677,7 @@ fn thread_list(
                                     } else {
                                         motion::snap(painted - top, scale)
                                     };
-                                    let fill = shift.cursor_fill(&row.id, now);
+                                    let fill = shift.cursor_fill(now);
                                     let selected = !holding && highlighted.contains(&row.id);
                                     let look = RowLook {
                                         content_only: selection_band.is_some(),
@@ -9062,7 +9059,7 @@ impl<R: Clone> BatchLayers<R> {
             // Ink fits before the whole slot opens. Let it build contrast
             // as the normal spacing returns.
             let open = ((room - ROW_INK_PX) / (ROW_PX - ROW_INK_PX)).clamp(0.0, 1.0);
-            row.opacity *= open * open;
+            row.opacity *= open;
         }
         if row.opacity > 0.0 {
             // Live ink takes over from departures at its painted position.
@@ -16809,7 +16806,7 @@ mod tests {
                     painted - motion::QUICK,
                 )
                 .unwrap()
-                .after_overlay(painted);
+                .after_overlay(painted, true);
                 outgoing.begin_frame(painted);
                 let painted_alpha = outgoing.ghosts()[0].ink_opacity(painted);
                 assert!(!outgoing.holding(painted));
