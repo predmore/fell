@@ -1019,6 +1019,61 @@ mod tests {
     }
 
     #[test]
+    fn selected_reader_text_meets_aa_on_every_stock_theme() {
+        let fonts = Fonts {
+            ui_family: None,
+            ui_px: 15.0,
+            mono_family: None,
+            mono_px: 13.0,
+        };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stock-themes");
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let theme =
+                theme_from_palette(&fs::read_to_string(&path).unwrap(), &fonts, name.clone())
+                    .unwrap_or_else(|| panic!("palette {name}"));
+            let highlight = crate::view::reader_selection_color(&theme);
+            assert!(
+                contrast(highlight, theme.surface) >= 1.39,
+                "{name}: the highlight shows on the card"
+            );
+            // Body, dimmed history, and links, as the reader recolours them.
+            let palette = crate::mail_body::palette(&theme);
+            let history = crate::mail_body::history_palette(&theme);
+            // The right-click menu's text, as it draws it, on its own fill
+            // and on the row under the pointer.
+            for (hovered, fill) in [
+                (false, theme.recipient_surface),
+                (true, theme.recipient_selection),
+            ] {
+                let (label, key) = crate::view::reader_selection_menu_text(&theme, hovered);
+                for text in [label, key] {
+                    assert!(
+                        contrast(text, fill) >= TEXT_CONTRAST,
+                        "{name}: menu {text:06x} on {fill:06x}"
+                    );
+                }
+            }
+            for text in [
+                theme.foreground,
+                theme.dimmed,
+                palette.accent,
+                history.accent,
+            ] {
+                let shown = ensure_all(text, &[highlight], TEXT_CONTRAST + 0.05);
+                assert!(
+                    contrast(shown, highlight) >= TEXT_CONTRAST,
+                    "{name}: {text:06x} on {highlight:06x}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stock_omarchy_themes_meet_aa() {
         let fonts = Fonts {
             ui_family: None,

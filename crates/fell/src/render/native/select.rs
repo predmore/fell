@@ -1,0 +1,1840 @@
+//! Reader text selection: drag, double- and triple-click, shift-click, and
+//! copying the selection as plain text.
+//!
+//! Every live text element of a conversation (a [`super::MailText`]
+//! paragraph or a [`super::PreText`] code block) registers itself as a
+//! *leaf* while it prepaints inside a [`Scope`]. Leaves register in document
+//! order. A selection point is a leaf's element id and a byte offset into its
+//! text, so it survives rewrapping, reflow and scrolling. A point whose leaf
+//! is no longer drawn ends the selection. Each leaf paints its share of the
+//! highlight from the lines it already shapes for its glyphs, so a drag frame
+//! shapes nothing new.
+
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+    time::Instant,
+};
+
+use fell_render::ListLabelStyle;
+use gpui::{
+    AnyElement, App, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Element, ElementId,
+    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, LineLayout,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
+    SharedString, TextRun, Window, point, px, size,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::{LIST_BULLETS, PRE_CONTINUATION_PX, SOFT_HYPHEN, WrappedMail};
+use crate::motion::{self, Motion, Transition};
+
+/// How a leaf joins the text copied before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Lead {
+    /// A new paragraph: a blank line between.
+    #[default]
+    Block,
+    /// The next line: a list item, text under an image.
+    Line,
+}
+
+/// The list marker a leaf starts with, copied in front of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Marker {
+    Bullet(usize),
+    Ordinal(ListLabelStyle, u64),
+}
+
+impl Marker {
+    fn label(self) -> String {
+        match self {
+            Self::Bullet(depth) => LIST_BULLETS[depth % LIST_BULLETS.len()].to_owned(),
+            Self::Ordinal(style, value) => style.label(value),
+        }
+    }
+}
+
+/// Where a leaf sits in its message, so a selection across several of
+/// them copies with paragraph breaks, list markers and quote markers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextCtx {
+    pub quote: u8,
+    pub list: u8,
+    pub lead: Lead,
+    pub marker: Option<Marker>,
+    /// Table, row and column.
+    pub cell: Option<(u32, u32, u32)>,
+}
+
+impl TextCtx {
+    pub(crate) fn quoted(self) -> Self {
+        Self {
+            quote: self.quote.saturating_add(1),
+            ..self
+        }
+    }
+
+    /// A later child of the same block: it joins with `lead` and carries
+    /// no list marker.
+    pub(crate) fn then(self, lead: Lead) -> Self {
+        Self {
+            lead,
+            marker: None,
+            ..self
+        }
+    }
+}
+
+/// One leaf's share of a selection, for [`plain_text`].
+pub(crate) struct Piece<'a> {
+    pub text: &'a str,
+    pub range: Range<usize>,
+    pub ctx: TextCtx,
+    /// Bytes painted but not copied: the padding around inline code.
+    pub skip: &'a [Range<usize>],
+}
+
+/// The selection as plain text. Soft wraps are not line breaks. Paragraphs
+/// are a blank line apart, list items keep their markers, table cells are
+/// tab-separated and quoted lines start with `> `. A selection inside one
+/// paragraph copies just its characters.
+pub(crate) fn plain_text(pieces: &[Piece]) -> String {
+    if let [piece] = pieces {
+        return clean(piece.text, piece.range.clone(), piece.skip);
+    }
+    struct Line {
+        quote: u8,
+        indent: usize,
+        text: String,
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    let mut previous_cell = None;
+    for (at, piece) in pieces.iter().enumerate() {
+        let ctx = piece.ctx;
+        let indent = 2 * usize::from(ctx.list);
+        let line = |indent| Line {
+            quote: ctx.quote,
+            indent,
+            text: String::new(),
+        };
+        // The next cell of the same table: it comes later in reading order.
+        let cells = previous_cell
+            .zip(ctx.cell)
+            .filter(
+                |&((table, row, column), (next_table, next_row, next_column))| {
+                    at > 0
+                        && table == next_table
+                        && (next_row > row || (next_row == row && next_column >= column))
+                },
+            )
+            .map(|((_, row, column), (_, next_row, next_column))| {
+                ((row, column), (next_row, next_column))
+            });
+        previous_cell = ctx.cell;
+        if at == 0 {
+            lines.push(line(0));
+        } else if let Some(((row, column), (next_row, next_column))) = cells {
+            // Empty cells draw no text: keep their tabs and rows.
+            if (row, column) == (next_row, next_column) {
+                lines.last_mut().expect("a line was started").text.push(' ');
+            } else if next_row == row {
+                let tabs = next_column.saturating_sub(column).max(1) as usize;
+                let line = lines.last_mut().expect("a line was started");
+                line.text.extend(std::iter::repeat_n('\t', tabs));
+            } else {
+                for _ in row..next_row {
+                    lines.push(line(indent));
+                }
+                let line = lines.last_mut().expect("a line was started");
+                line.text
+                    .extend(std::iter::repeat_n('\t', next_column as usize));
+            }
+        } else {
+            match ctx.lead {
+                Lead::Block => {
+                    let quote = lines.last().map_or(0, |line| line.quote).min(ctx.quote);
+                    lines.push(Line {
+                        quote,
+                        indent: 0,
+                        text: String::new(),
+                    });
+                    lines.push(line(indent));
+                }
+                Lead::Line => lines.push(line(indent)),
+            }
+            // A table starting on an empty cell keeps the cell's place.
+            if let Some((_, _, column)) = ctx.cell {
+                let line = lines.last_mut().expect("a line was started");
+                line.text.extend(std::iter::repeat_n('\t', column as usize));
+            }
+        }
+        let current = lines.last_mut().expect("a line was started");
+        if piece.range.start == 0
+            && let Some(marker) = ctx.marker
+        {
+            if current.text.is_empty() {
+                current.indent = indent.saturating_sub(2);
+            }
+            current.text.push_str(&marker.label());
+            current.text.push(' ');
+        }
+        let text = clean(piece.text, piece.range.clone(), piece.skip);
+        for (index, part) in text.split('\n').enumerate() {
+            if index > 0 {
+                lines.push(line(indent));
+            }
+            lines
+                .last_mut()
+                .expect("a line was started")
+                .text
+                .push_str(part);
+        }
+    }
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let start = out.len();
+        for _ in 0..line.quote {
+            out.push_str("> ");
+        }
+        if line.text.is_empty() {
+            out.truncate(start + out[start..].trim_end().len());
+            continue;
+        }
+        out.extend(std::iter::repeat_n(' ', line.indent));
+        out.push_str(&line.text);
+    }
+    out
+}
+
+/// `text[range]` without soft hyphens or the bytes in `skip`.
+fn clean(text: &str, range: Range<usize>, skip: &[Range<usize>]) -> String {
+    let mut out = String::with_capacity(range.len());
+    let mut at = range.start;
+    let mut push = |part: &str| {
+        out.extend(part.chars().filter(|&ch| ch != SOFT_HYPHEN));
+    };
+    for gap in skip {
+        let from = gap.start.clamp(at, range.end);
+        let to = gap.end.clamp(at, range.end);
+        if from > at {
+            push(&text[at..from]);
+        }
+        at = at.max(to);
+    }
+    if at < range.end {
+        push(&text[at..range.end]);
+    }
+    out
+}
+
+/// The word, run of spaces or punctuation mark at `offset`, by Unicode word
+/// boundaries: a double-click never splits a grapheme.
+pub(crate) fn word_at(text: &str, offset: usize) -> Range<usize> {
+    let mut last = 0..0;
+    for (start, word) in text.split_word_bound_indices() {
+        let range = start..start + word.len();
+        if offset < range.end {
+            return range;
+        }
+        last = range;
+    }
+    last
+}
+
+/// The paragraph at `offset`: up to the blank lines on either side.
+pub(crate) fn paragraph_at(text: &str, offset: usize) -> Range<usize> {
+    let offset = offset.min(text.len());
+    let start = text[..offset].rfind("\n\n").map_or(0, |at| at + 2);
+    let end = text[offset..]
+        .find("\n\n")
+        .map_or(text.len(), |at| offset + at);
+    start..end
+}
+
+/// The nearest grapheme boundary at or before `offset` in `text`.
+fn grapheme_floor(text: &str, offset: usize) -> usize {
+    let mut floor = 0;
+    for (at, _) in text.grapheme_indices(true) {
+        if at > offset {
+            break;
+        }
+        floor = at;
+    }
+    if offset >= text.len() {
+        text.len()
+    } else {
+        floor
+    }
+}
+
+/// The source byte of `visible` in a mail line whose shaped text left out
+/// its soft hyphens.
+fn source_offset(source: &str, visible: usize) -> usize {
+    if !source.contains(SOFT_HYPHEN) {
+        return visible.min(source.len());
+    }
+    let mut seen = 0;
+    for (at, ch) in source.char_indices() {
+        if seen >= visible {
+            return at;
+        }
+        if ch != SOFT_HYPHEN {
+            seen += ch.len_utf8();
+        }
+    }
+    source.len()
+}
+
+/// A shaped line's glyphs in visual order: left edge, right edge and the
+/// byte each starts at in the shaped text.
+fn glyph_spans(layout: &LineLayout) -> Vec<(Pixels, Pixels, usize)> {
+    let mut glyphs: Vec<(Pixels, usize)> = layout
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| (glyph.position.x, glyph.index))
+        .collect();
+    glyphs.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+    (0..glyphs.len())
+        .map(|at| {
+            let right = glyphs.get(at + 1).map_or(layout.width, |next| next.0);
+            (glyphs[at].0, right.max(glyphs[at].0), glyphs[at].1)
+        })
+        .collect()
+}
+
+/// Where a point falls in a line: the caret between characters, and the
+/// character under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LineHit {
+    caret: usize,
+    under: usize,
+}
+
+fn hit_line(layout: &LineLayout, text: &str, x: Pixels, rtl: bool) -> LineHit {
+    let strong = |index: usize| text.get(index..)?.chars().next().and_then(strong_direction);
+    caret_at(&glyph_spans(layout), x, rtl, layout.len, strong)
+}
+
+/// Whether a character is strongly right to left (`Some(true)`) or left to
+/// right (`Some(false)`). Spaces, digits and punctuation take the direction
+/// of the text around them.
+fn strong_direction(ch: char) -> Option<bool> {
+    // Numbers run left to right: digits, Arabic-Indic ones included, and
+    // the Arabic thousands and decimal separators.
+    if ch.is_numeric() || matches!(ch, '\u{066B}' | '\u{066C}') {
+        Some(false)
+    } else if matches!(ch as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF) {
+        Some(true)
+    } else if ch.is_alphabetic() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// [`hit_line`] over glyph spans in visual order.
+fn caret_at(
+    spans: &[(Pixels, Pixels, usize)],
+    x: Pixels,
+    rtl: bool,
+    len: usize,
+    strong: impl Fn(usize) -> Option<bool>,
+) -> LineHit {
+    let Some(&(_, _, first)) = spans.first() else {
+        return LineHit { caret: 0, under: 0 };
+    };
+    let mut indices: Vec<usize> = spans.iter().map(|span| span.2).collect();
+    indices.sort_unstable();
+    indices.dedup();
+    let after = |index: usize| {
+        let at = indices.partition_point(|&next| next <= index);
+        indices.get(at).copied().unwrap_or(len)
+    };
+    // A glyph reads right to left when a neighbour on screen runs
+    // backward in the text: the one before it comes later, or the one
+    // after it comes earlier. Either edge of a right-to-left run shows it.
+    let backward = |at: usize| {
+        let index = spans[at].2;
+        if let Some(rtl) = strong(index) {
+            return rtl;
+        }
+        let before = at.checked_sub(1).map(|prev| spans[prev].2);
+        let after = spans.get(at + 1).map(|next| next.2);
+        if before.is_none() && after.is_none() {
+            return rtl;
+        }
+        before.is_some_and(|prev| prev > index) || after.is_some_and(|next| next < index)
+    };
+    if x < spans[0].0 {
+        let caret = if backward(0) { after(first) } else { first };
+        return LineHit {
+            caret,
+            under: first,
+        };
+    }
+    for (at, &(left, right, index)) in spans.iter().enumerate() {
+        if x < right {
+            let before = x < left + (right - left) / 2.;
+            let caret = if before != backward(at) {
+                index
+            } else {
+                after(index)
+            };
+            return LineHit {
+                caret,
+                under: index,
+            };
+        }
+    }
+    let last = spans.len() - 1;
+    let index = spans[last].2;
+    LineHit {
+        caret: if backward(last) { index } else { after(index) },
+        under: index,
+    }
+}
+
+/// The parts of a line `[start, end)` covers, as rectangles in visual
+/// order, merged where they touch.
+fn line_rects(
+    layout: &LineLayout,
+    source: &str,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    (start, end): (usize, usize),
+) -> Vec<Bounds<Pixels>> {
+    let mut rects: Vec<Bounds<Pixels>> = Vec::new();
+    for (left, right, index) in glyph_spans(layout) {
+        let byte = source_offset(source, index);
+        if byte < start || byte >= end || right <= left {
+            continue;
+        }
+        let rect = Bounds {
+            origin: point(origin.x + left, origin.y),
+            size: size(right - left, line_height),
+        };
+        match rects.last_mut() {
+            Some(previous) if (previous.right() - rect.left()).abs() < px(0.5) => {
+                previous.size.width = rect.right() - previous.left();
+            }
+            _ => rects.push(rect),
+        }
+    }
+    rects
+}
+
+/// The lines of a registered leaf.
+pub(super) enum Lines {
+    Mail {
+        wrapped: Rc<WrappedMail>,
+        runs: Rc<[TextRun]>,
+        font_size: Pixels,
+        rtl: bool,
+    },
+    Pre {
+        rows: Rc<[(Range<usize>, bool)]>,
+        font: gpui::Font,
+        font_size: Pixels,
+    },
+}
+
+enum Shaped {
+    Mail(gpui::WrappedLine),
+    Pre(gpui::ShapedLine),
+}
+
+impl Shaped {
+    fn layout(&self) -> &LineLayout {
+        match self {
+            Self::Mail(line) => &line.unwrapped_layout,
+            Self::Pre(line) => line,
+        }
+    }
+
+    /// The text that was shaped: what the layout's glyph indices point into.
+    fn text(&self) -> &str {
+        match self {
+            Self::Mail(line) => &line.text,
+            Self::Pre(line) => &line.text,
+        }
+    }
+}
+
+/// A text element drawn this frame, in document order.
+pub(super) struct Leaf {
+    id: LeafId,
+    /// The message the leaf belongs to: a drag stays in one message.
+    group: Option<SharedString>,
+    text: SharedString,
+    ctx: TextCtx,
+    skip: Vec<Range<usize>>,
+    bounds: Bounds<Pixels>,
+    /// Where the leaf can be pressed: its bounds as clipped and covered.
+    hitbox: Option<Hitbox>,
+    line_height: Pixels,
+    lines: Lines,
+}
+
+pub(super) struct LeafParts {
+    pub text: SharedString,
+    pub ctx: TextCtx,
+    pub skip: Vec<Range<usize>>,
+    pub bounds: Bounds<Pixels>,
+    pub hitbox: Option<Hitbox>,
+    pub line_height: Pixels,
+    pub lines: Lines,
+}
+
+impl Leaf {
+    fn line_count(&self) -> usize {
+        match &self.lines {
+            Lines::Mail { wrapped, .. } => wrapped.lines.len(),
+            Lines::Pre { rows, .. } => rows.len(),
+        }
+    }
+
+    fn line_range(&self, line: usize) -> Range<usize> {
+        match &self.lines {
+            Lines::Mail { wrapped, .. } => wrapped.lines[line].range.clone(),
+            Lines::Pre { rows, .. } => rows[line].0.clone(),
+        }
+    }
+
+    fn rtl(&self) -> bool {
+        matches!(self.lines, Lines::Mail { rtl: true, .. })
+    }
+
+    fn shape(&self, line: usize, window: &Window) -> (Shaped, Point<Pixels>) {
+        let top = self.bounds.top() + self.line_height * line as f32;
+        match &self.lines {
+            Lines::Mail {
+                wrapped,
+                runs,
+                font_size,
+                rtl,
+            } => {
+                let line = &wrapped.lines[line];
+                let shaped = super::shape_mail_line(
+                    window,
+                    &self.text,
+                    *font_size,
+                    runs,
+                    &line.range,
+                    line.hyphen,
+                    None,
+                );
+                let x = if *rtl {
+                    self.bounds.right() - shaped.unwrapped_layout.width
+                } else {
+                    self.bounds.left()
+                };
+                (Shaped::Mail(shaped), point(x, top))
+            }
+            Lines::Pre {
+                rows,
+                font,
+                font_size,
+            } => {
+                let (range, continuation) = &rows[line];
+                let shaped = pre_row(window, &self.text[range.clone()], font, *font_size, None);
+                let x = self.bounds.left()
+                    + if *continuation {
+                        px(PRE_CONTINUATION_PX)
+                    } else {
+                        px(0.)
+                    };
+                (Shaped::Pre(shaped), point(x, top))
+            }
+        }
+    }
+
+    /// The caret and the character under `position`. Above the leaf is its
+    /// start and below it its end.
+    fn hit(&self, position: Point<Pixels>, window: &Window) -> LineHit {
+        let count = self.line_count();
+        if count == 0 || position.y < self.bounds.top() {
+            return LineHit { caret: 0, under: 0 };
+        }
+        if position.y >= self.bounds.bottom() {
+            let len = self.text.len();
+            let under = self.text[..len]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(at, _)| at);
+            return LineHit { caret: len, under };
+        }
+        let line = (f32::from(position.y - self.bounds.top()) / f32::from(self.line_height))
+            .floor()
+            .clamp(0., (count - 1) as f32) as usize;
+        let range = self.line_range(line);
+        if range.is_empty() {
+            return LineHit {
+                caret: range.start,
+                under: range.start,
+            };
+        }
+        let (shaped, origin) = self.shape(line, window);
+        let source = &self.text[range.clone()];
+        let hit = hit_line(
+            shaped.layout(),
+            shaped.text(),
+            position.x - origin.x,
+            self.rtl(),
+        );
+        let snap = |visible: usize| {
+            let byte = source_offset(source, visible);
+            range.start + grapheme_floor(source, byte)
+        };
+        let under = snap(hit.under)
+            .min(range.end.saturating_sub(1))
+            .max(range.start);
+        LineHit {
+            caret: snap(hit.caret),
+            under: floor_char(&self.text, under),
+        }
+    }
+}
+
+pub(super) fn pre_row(
+    window: &Window,
+    row: &str,
+    font: &gpui::Font,
+    font_size: Pixels,
+    color: Option<gpui::Hsla>,
+) -> gpui::ShapedLine {
+    let run = TextRun {
+        len: row.len(),
+        font: font.clone(),
+        color: color.unwrap_or_default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(
+        SharedString::from(row.replace('\t', " ")),
+        font_size,
+        &[run],
+        None,
+    )
+}
+
+/// A leaf's element id, hashed: the same text element from frame to frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LeafId(u64);
+
+impl LeafId {
+    fn of(id: &GlobalElementId) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut hasher);
+        Self(hasher.finish())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextPoint {
+    leaf: LeafId,
+    offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit {
+    Char,
+    Word,
+    Paragraph,
+}
+
+#[derive(Clone, Debug)]
+struct Selection {
+    /// Where it started, widened to the word or paragraph a double or
+    /// triple click picked.
+    anchor: (TextPoint, TextPoint),
+    head: TextPoint,
+    unit: Unit,
+}
+
+/// Leaf indices and offsets of a selection's ends this frame.
+type Span = ((usize, usize), (usize, usize));
+
+struct Press {
+    origin: Point<Pixels>,
+    dragging: bool,
+    group: Option<SharedString>,
+    /// Where in the text it was pressed: only a press on text can start a
+    /// drag, and it starts there even if the text scrolls first.
+    anchor: Option<TextPoint>,
+}
+
+/// The right-click menu: where it opened, and its fade once drawn.
+struct Menu {
+    at: Point<Pixels>,
+    fade: Option<Transition>,
+    drawn: bool,
+    hovered: bool,
+}
+
+/// What the inbox draws of the menu this frame.
+pub(crate) struct MenuFrame {
+    pub open: Option<(Point<Pixels>, f32)>,
+    pub leaving: Option<(Point<Pixels>, f32)>,
+    pub animating: bool,
+}
+
+#[derive(Default)]
+struct State {
+    leaves: Vec<Leaf>,
+    index: std::collections::HashMap<LeafId, usize>,
+    /// The last frame drew the reader: its leaves are what is on screen.
+    scoped: bool,
+    current: Option<Selection>,
+    current_span: Option<Span>,
+    arriving: Option<Transition>,
+    leaving: Option<(Selection, f32, Transition)>,
+    leaving_span: Option<Span>,
+    /// The selection changed since the last frame: start its fade there,
+    /// on the motion clock.
+    arrive: bool,
+    leave: Option<(Selection, f32)>,
+    press: Option<Press>,
+    pointer: Option<Point<Pixels>>,
+    menu: Option<Menu>,
+    menu_leaving: Option<(Point<Pixels>, f32, Option<Transition>)>,
+    now: Option<Instant>,
+    motion: Option<Motion>,
+    color: u32,
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<(ReaderSelection, Option<SharedString>)>> =
+        const { RefCell::new(None) };
+    /// Set when the latest press dragged out a selection, so a link it
+    /// started on does not open on release.
+    static DRAGGED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a link click is the end of a selection drag or a double click,
+/// which selects instead of opening the link again.
+pub(crate) fn swallows_click(click_count: usize) -> bool {
+    click_count > 1 || DRAGGED.get()
+}
+
+/// The reader's selection, shared by the inbox and the elements that draw
+/// the conversation.
+#[derive(Clone, Default)]
+pub(crate) struct ReaderSelection(Rc<RefCell<State>>);
+
+impl ReaderSelection {
+    /// A frame starts. While the frame before it drew no reader (search or
+    /// a narrow list took its place, a pane is swapping), its selection can
+    /// be neither copied nor acted on, and a menu on it closes. The
+    /// selection stays, to show again with its text, and a press in
+    /// progress still ends with its release.
+    pub(crate) fn frame_started(&self) {
+        let mut state = self.0.borrow_mut();
+        if !state.scoped {
+            state.menu = None;
+            state.menu_leaving = None;
+        }
+        state.scoped = false;
+    }
+
+    /// The selected text, as it would be copied.
+    pub(crate) fn text(&self) -> Option<String> {
+        let state = self.0.borrow();
+        let ((first, start), (last, end)) = state.span_now()?;
+        if (first, start) == (last, end) {
+            return None;
+        }
+        let pieces: Vec<Piece> = (first..=last)
+            .map(|at| {
+                let leaf = &state.leaves[at];
+                let from = if at == first { start } else { 0 };
+                let to = if at == last { end } else { leaf.text.len() };
+                Piece {
+                    text: &leaf.text,
+                    range: from..to,
+                    ctx: leaf.ctx,
+                    skip: &leaf.skip,
+                }
+            })
+            .collect();
+        Some(plain_text(&pieces)).filter(|text| !text.is_empty())
+    }
+
+    /// A selection is showing in the reader: not an empty drag.
+    pub(crate) fn is_active(&self) -> bool {
+        let state = self.0.borrow();
+        state.scoped && state.current_span.is_some_and(|(start, end)| start != end)
+    }
+
+    /// Clear the selection; its highlight fades out.
+    pub(crate) fn clear(&self) {
+        let mut state = self.0.borrow_mut();
+        state.close_menu();
+        state.clear();
+    }
+
+    pub(crate) fn menu_open(&self) -> bool {
+        let state = self.0.borrow();
+        state.scoped && state.menu.is_some()
+    }
+
+    /// The context menu as it shows at `now` on the motion clock. Its fade
+    /// starts on the first frame that draws it.
+    pub(crate) fn menu_frame(&self, now: Instant, motion: Motion) -> MenuFrame {
+        let mut state = self.0.borrow_mut();
+        if let Some(menu) = state.menu.as_mut()
+            && !menu.drawn
+        {
+            menu.drawn = true;
+            menu.fade = motion.start(motion::QUICK, now);
+        }
+        if let Some((_, _, fade)) = state.menu_leaving.as_mut()
+            && fade.is_none()
+        {
+            *fade = motion.start(motion::FADE, now);
+        }
+        if state
+            .menu_leaving
+            .as_ref()
+            .is_some_and(|(_, _, fade)| fade.is_none_or(|fade| !fade.running(now)))
+        {
+            state.menu_leaving = None;
+        }
+        let open = state
+            .menu
+            .as_ref()
+            .map(|menu| (menu.at, motion::progress(menu.fade.as_ref(), now)));
+        let leaving = state
+            .menu_leaving
+            .as_ref()
+            .and_then(|(at, shown, fade)| Some((*at, shown * fade.as_ref()?.remaining(now))));
+        let animating = open.is_some_and(|(_, alpha)| alpha < 1.) || leaving.is_some();
+        MenuFrame {
+            open,
+            leaving,
+            animating,
+        }
+    }
+
+    /// Let go of everything at once: another thread opened.
+    pub(crate) fn reset(&self) {
+        let mut state = self.0.borrow_mut();
+        state.current = None;
+        state.current_span = None;
+        state.arriving = None;
+        state.arrive = false;
+        state.leaving = None;
+        state.leaving_span = None;
+        state.leave = None;
+        state.press = None;
+        state.menu = None;
+        state.menu_leaving = None;
+    }
+
+    /// Drop the context menu at once: something now covers it.
+    pub(crate) fn dismiss_menu(&self) {
+        let mut state = self.0.borrow_mut();
+        state.menu = None;
+        state.menu_leaving = None;
+    }
+
+    /// A highlight or the menu is fading in or out, or is about to: the
+    /// inbox keeps drawing frames and its motion clock running.
+    pub(crate) fn animating(&self, now: Instant) -> bool {
+        let state = self.0.borrow();
+        state.arrive
+            || state.leave.is_some()
+            || state.arriving.is_some_and(|fade| fade.running(now))
+            || state
+                .leaving
+                .as_ref()
+                .is_some_and(|(_, _, fade)| fade.running(now))
+            || state
+                .menu
+                .as_ref()
+                .is_some_and(|menu| !menu.drawn || menu.fade.is_some_and(|fade| fade.running(now)))
+            || state
+                .menu_leaving
+                .as_ref()
+                .is_some_and(|(_, _, fade)| fade.is_none_or(|fade| fade.running(now)))
+    }
+
+    /// The pointer is over the menu's row.
+    pub(crate) fn menu_hovered(&self) -> bool {
+        self.0
+            .borrow()
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.hovered)
+    }
+
+    pub(crate) fn set_menu_hovered(&self, hovered: bool) {
+        if let Some(menu) = self.0.borrow_mut().menu.as_mut() {
+            menu.hovered = hovered;
+        }
+    }
+
+    /// Close the context menu; it fades out.
+    pub(crate) fn close_menu(&self) {
+        self.0.borrow_mut().close_menu();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leaf_texts(&self) -> Vec<String> {
+        self.0
+            .borrow()
+            .leaves
+            .iter()
+            .map(|leaf| leaf.text.to_string())
+            .collect()
+    }
+}
+
+impl State {
+    fn close_menu(&mut self) {
+        if let Some(menu) = self.menu.take() {
+            let shown = self
+                .now
+                .map_or(1., |now| motion::progress(menu.fade.as_ref(), now));
+            self.menu_leaving = Some((menu.at, shown, None));
+        }
+    }
+
+    fn resolve(&self, point: &TextPoint) -> Option<(usize, usize)> {
+        let at = *self.index.get(&point.leaf)?;
+        let len = self.leaves[at].text.len();
+        let mut offset = point.offset.min(len);
+        while !self.leaves[at].text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        Some((at, offset))
+    }
+
+    fn span_of(&self, selection: &Selection) -> Option<Span> {
+        let a0 = self.resolve(&selection.anchor.0)?;
+        let a1 = self.resolve(&selection.anchor.1)?;
+        let head = self.resolve(&selection.head)?;
+        Some(if head < a0 {
+            (self.widen(head, selection.unit, true), a1)
+        } else if head > a1 {
+            (a0, self.widen(head, selection.unit, false))
+        } else {
+            (a0, a1)
+        })
+    }
+
+    fn has_text(&self) -> bool {
+        self.span_now().is_some_and(|(start, end)| start != end)
+    }
+
+    /// The span as of the last frame's leaves, for copying between frames.
+    fn span_now(&self) -> Option<Span> {
+        if !self.scoped {
+            return None;
+        }
+        self.span_of(self.current.as_ref()?)
+    }
+
+    /// A point moved out to the start or end of its word or paragraph.
+    fn widen(&self, (at, offset): (usize, usize), unit: Unit, start: bool) -> (usize, usize) {
+        let text = &self.leaves[at].text;
+        let range = match unit {
+            Unit::Char => return (at, offset),
+            Unit::Word => {
+                let probe = if start {
+                    offset
+                } else {
+                    offset.saturating_sub(1)
+                };
+                word_at(text, floor_char(text, probe))
+            }
+            Unit::Paragraph => paragraph_at(text, offset),
+        };
+        (at, if start { range.start } else { range.end })
+    }
+
+    fn point(&self, at: usize, offset: usize) -> TextPoint {
+        TextPoint {
+            leaf: self.leaves[at].id,
+            offset,
+        }
+    }
+
+    /// The leaf nearest `position`, in `group` when given.
+    fn nearest(&self, position: Point<Pixels>, group: Option<&SharedString>) -> Option<usize> {
+        // How far `at` is outside `near..far`.
+        let distance = |at: Pixels, near: Pixels, far: Pixels| {
+            if at < near {
+                near - at
+            } else if at >= far {
+                at - far
+            } else {
+                px(0.)
+            }
+        };
+        self.leaves
+            .iter()
+            .enumerate()
+            .filter(|(_, leaf)| group.is_none_or(|group| leaf.group.as_ref() == Some(group)))
+            .min_by(|(_, a), (_, b)| {
+                let key = |leaf: &Leaf| {
+                    let bounds = &leaf.bounds;
+                    (
+                        distance(position.y, bounds.top(), bounds.bottom()),
+                        distance(position.x, bounds.left(), bounds.right()),
+                    )
+                };
+                let (ay, ax) = key(a);
+                let (by, bx) = key(b);
+                f32::from(ay)
+                    .total_cmp(&f32::from(by))
+                    .then(f32::from(ax).total_cmp(&f32::from(bx)))
+            })
+            .map(|(at, _)| at)
+    }
+
+    /// The leaf under the pointer, if any: only the part of it that shows,
+    /// not text clipped away or covered by something drawn over it.
+    fn leaf_at(&self, position: Point<Pixels>, window: &Window) -> Option<usize> {
+        self.leaves.iter().position(|leaf| match &leaf.hitbox {
+            Some(hitbox) => hitbox.is_hovered(window),
+            None => leaf.bounds.contains(&position),
+        })
+    }
+
+    fn hit(
+        &self,
+        position: Point<Pixels>,
+        group: Option<&SharedString>,
+        window: &Window,
+    ) -> Option<(usize, LineHit)> {
+        let at = self.nearest(position, group)?;
+        Some((at, self.leaves[at].hit(position, window)))
+    }
+
+    fn clear(&mut self) {
+        if let Some(current) = self.current.take() {
+            let shown = self
+                .arriving
+                .as_ref()
+                .zip(self.now)
+                .map_or(1., |(fade, now)| fade.progress(now));
+            self.leave = Some((current, shown));
+        }
+        self.arriving = None;
+        self.current_span = None;
+    }
+
+    fn select(&mut self, selection: Selection) {
+        if self.current.is_none() {
+            self.arrive = true;
+        }
+        self.current = Some(selection);
+    }
+
+    fn press(&mut self, event: &MouseDownEvent, window: &Window) {
+        DRAGGED.set(false);
+        self.close_menu();
+        self.pointer = Some(event.position);
+        // Shift-click extends within the selection's own message.
+        if event.modifiers.shift
+            && let Some(span) = self.span_now()
+        {
+            let group = self.leaves[span.0.0].group.clone();
+            let on_group = self
+                .leaf_at(event.position, window)
+                .is_some_and(|at| self.leaves[at].group == group);
+            if on_group && let Some((at, hit)) = self.hit(event.position, group.as_ref(), window) {
+                let head = self.point(at, hit.caret);
+                if let Some(current) = self.current.as_mut() {
+                    current.head = head;
+                }
+                // The press belongs to the selection: a link under it stays shut.
+                DRAGGED.set(true);
+                self.press = Some(Press {
+                    origin: event.position,
+                    dragging: true,
+                    group,
+                    anchor: None,
+                });
+                return;
+            }
+        }
+        // Controls among the text (folds, files, buttons) are not text: a
+        // gesture starts only on a text element.
+        let Some(at) = self.leaf_at(event.position, window) else {
+            self.press = Some(Press {
+                origin: event.position,
+                dragging: false,
+                group: None,
+                anchor: None,
+            });
+            return;
+        };
+        let hit = self.leaves[at].hit(event.position, window);
+        let group = self.leaves[at].group.clone();
+        let text = &self.leaves[at].text;
+        let (unit, range) = match event.click_count {
+            0 | 1 => (Unit::Char, hit.caret..hit.caret),
+            2 => (Unit::Word, word_at(text, hit.under)),
+            _ => (Unit::Paragraph, paragraph_at(text, hit.under)),
+        };
+        if unit == Unit::Char {
+            self.press = Some(Press {
+                origin: event.position,
+                dragging: false,
+                group,
+                anchor: Some(self.point(at, hit.caret)),
+            });
+            return;
+        }
+        let anchor = (self.point(at, range.start), self.point(at, range.end));
+        self.clear_for_replacement();
+        self.select(Selection {
+            head: anchor.1.clone(),
+            anchor,
+            unit,
+        });
+        self.press = Some(Press {
+            origin: event.position,
+            dragging: true,
+            group,
+            anchor: None,
+        });
+    }
+
+    /// A new selection replaces the old one in place: the old highlight
+    /// fades out under the new one.
+    fn clear_for_replacement(&mut self) {
+        self.clear();
+        self.arrive = true;
+    }
+
+    fn drag(&mut self, position: Point<Pixels>, window: &Window) -> bool {
+        self.pointer = Some(position);
+        let Some(press) = self.press.as_mut() else {
+            return false;
+        };
+        if !press.dragging {
+            const DRAG_THRESHOLD: f32 = 3.;
+            let Some(start) = press.anchor.clone() else {
+                return false;
+            };
+            if (position - press.origin).magnitude() as f32 <= DRAG_THRESHOLD {
+                return false;
+            }
+            press.dragging = true;
+            DRAGGED.set(true);
+            self.clear_for_replacement();
+            self.select(Selection {
+                anchor: (start.clone(), start.clone()),
+                head: start,
+                unit: Unit::Char,
+            });
+        }
+        self.follow_pointer(window)
+    }
+
+    /// Move the head of a dragged selection to the pointer, which may have
+    /// stayed put while the text under it scrolled.
+    fn follow_pointer(&mut self, window: &Window) -> bool {
+        let (Some(press), Some(position)) = (self.press.as_ref(), self.pointer) else {
+            return false;
+        };
+        if !press.dragging {
+            return false;
+        }
+        let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) else {
+            return false;
+        };
+        let head = self.point(at, hit.caret);
+        match self.current.as_mut() {
+            Some(current) if current.head != head => {
+                current.head = head;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The press ended: returns the selection to put on the primary
+    /// clipboard when it made or extended one.
+    fn release(&mut self) -> bool {
+        let Some(press) = self.press.take() else {
+            return false;
+        };
+        if press.dragging {
+            return true;
+        }
+        self.clear();
+        false
+    }
+
+    fn begin_frame(&mut self, now: Instant, motion: Motion, color: u32) {
+        self.leaves.clear();
+        self.index.clear();
+        self.scoped = true;
+        self.now = Some(now);
+        self.motion = Some(motion);
+        self.color = color;
+        if std::mem::take(&mut self.arrive) {
+            self.arriving = motion.start(motion::QUICK, now);
+        }
+        if let Some((selection, shown)) = self.leave.take() {
+            self.leaving = motion
+                .start(motion::FADE, now)
+                .map(|fade| (selection, shown, fade));
+        }
+        if self.arriving.is_some_and(|fade| !fade.running(now)) {
+            self.arriving = None;
+        }
+        if self
+            .leaving
+            .as_ref()
+            .is_some_and(|(_, _, fade)| !fade.running(now))
+        {
+            self.leaving = None;
+        }
+    }
+
+    /// After the leaves registered: find the selection's ends among them.
+    /// A selection whose text is no longer drawn is gone.
+    fn settle(&mut self, window: &mut Window) {
+        self.follow_pointer(window);
+        self.current_span = self
+            .current
+            .as_ref()
+            .and_then(|current| self.span_of(current));
+        // The reader shows text, but not this selection's: its message
+        // collapsed, its text changed, or another thread opened. A frame
+        // drawing no text at all (a card still opening) keeps it.
+        if self.current_span.is_none() && self.menu.is_some() {
+            self.close_menu();
+            window.request_animation_frame();
+        }
+        if self.current.is_some()
+            && self.current_span.is_none()
+            && self.press.is_none()
+            && !self.leaves.is_empty()
+        {
+            self.current = None;
+            self.arriving = None;
+        }
+        self.leaving_span = self
+            .leaving
+            .as_ref()
+            .and_then(|(selection, _, _)| self.span_of(selection));
+    }
+
+    fn animating(&self) -> bool {
+        let Some(now) = self.now else {
+            return false;
+        };
+        self.arriving.is_some_and(|fade| fade.running(now))
+            || self
+                .leaving
+                .as_ref()
+                .is_some_and(|(_, _, fade)| fade.running(now))
+    }
+
+    /// The ranges of leaf `at` to highlight this frame, with their opacity.
+    fn highlight(&self, at: usize) -> Vec<(Range<usize>, f32)> {
+        let now = self.now.unwrap_or_else(Instant::now);
+        let mut out = Vec::new();
+        let mut add = |span: Option<Span>, alpha: f32| {
+            let Some(((first, start), (last, end))) = span else {
+                return;
+            };
+            if at < first || at > last || alpha <= 0. {
+                return;
+            }
+            let from = if at == first { start } else { 0 };
+            let to = if at == last {
+                end
+            } else {
+                self.leaves[at].text.len() + 1
+            };
+            if from < to {
+                out.push((from..to, alpha));
+            }
+        };
+        if let Some((_, shown, fade)) = &self.leaving {
+            add(self.leaving_span, shown * fade.remaining(now));
+        }
+        add(
+            self.current_span,
+            motion::progress(self.arriving.as_ref(), now),
+        );
+        out
+    }
+}
+
+fn floor_char(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+/// Whether text drawn now is inside a [`Scope`] and can be selected.
+pub(super) fn active() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
+}
+
+/// Register a leaf drawn inside the active [`Scope`]. Returns its index for
+/// [`Highlight::for_leaf`] when it paints.
+pub(super) fn register(id: &GlobalElementId, parts: impl FnOnce() -> LeafParts) -> Option<usize> {
+    ACTIVE.with_borrow(|active| {
+        let (selection, group) = active.as_ref()?;
+        let mut state = selection.0.borrow_mut();
+        let leaf = LeafId::of(id);
+        if state.index.contains_key(&leaf) {
+            return None;
+        }
+        let at = state.leaves.len();
+        state.index.insert(leaf, at);
+        let LeafParts {
+            text,
+            ctx,
+            skip,
+            bounds,
+            hitbox,
+            line_height,
+            lines,
+        } = parts();
+        state.leaves.push(Leaf {
+            id: leaf,
+            group: group.clone(),
+            text,
+            ctx,
+            skip,
+            bounds,
+            hitbox,
+            line_height,
+            lines,
+        });
+        Some(at)
+    })
+}
+
+/// What a leaf paints of the selection this frame.
+pub(super) struct Highlight {
+    ranges: Vec<(Range<usize>, f32)>,
+    color: u32,
+    tail: Pixels,
+}
+
+impl Highlight {
+    pub(super) fn for_leaf(index: Option<usize>, font_size: Pixels) -> Option<Self> {
+        let index = index?;
+        ACTIVE.with_borrow(|active| {
+            let (selection, _) = active.as_ref()?;
+            let state = selection.0.borrow();
+            let ranges = state.highlight(index);
+            (!ranges.is_empty()).then(|| Self {
+                ranges,
+                color: state.color,
+                tail: font_size * 0.3,
+            })
+        })
+    }
+
+    /// `runs` recoloured to read on the highlight: each colour pushed to
+    /// AA contrast against it, by as much as the highlight shows. The runs
+    /// keep their lengths, so their lines shape from the cache. Painted
+    /// only inside the selected glyphs ([`Highlight::paint_text`]), they
+    /// keep dimmed history and links readable on the selection colour.
+    pub(super) fn recolor_all(&self, runs: &[TextRun]) -> Vec<TextRun> {
+        runs.iter()
+            .map(|run| TextRun {
+                color: self.readable(run.color),
+                ..run.clone()
+            })
+            .collect()
+    }
+
+    /// `color` as selected text shows it on the highlight.
+    pub(super) fn readable(&self, color: gpui::Hsla) -> gpui::Hsla {
+        let alpha = self
+            .ranges
+            .iter()
+            .map(|(_, alpha)| *alpha)
+            .fold(0., f32::max);
+        readable_on(color, self.color, alpha)
+    }
+
+    /// The selected glyphs of one line, as rectangles in visual order.
+    pub(super) fn glyph_rects(
+        &self,
+        text: &str,
+        line: Range<usize>,
+        layout: &LineLayout,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+    ) -> Vec<Bounds<Pixels>> {
+        let source = &text[line.clone()];
+        let mut rects: Vec<Bounds<Pixels>> = self
+            .ranges
+            .iter()
+            .filter(|(range, alpha)| {
+                *alpha > 0. && range.start < line.end && line.start < range.end
+            })
+            .flat_map(|(range, _)| {
+                let start = range.start.saturating_sub(line.start);
+                let end = range.end.saturating_sub(line.start).min(source.len());
+                line_rects(layout, source, origin, line_height, (start, end))
+            })
+            .collect();
+        rects.sort_by(|a, b| f32::from(a.left()).total_cmp(&f32::from(b.left())));
+        let mut merged: Vec<Bounds<Pixels>> = Vec::with_capacity(rects.len());
+        for rect in rects {
+            match merged.last_mut() {
+                Some(last) if rect.left() <= last.right() => {
+                    let right = last.right().max(rect.right());
+                    last.size.width = right - last.left();
+                }
+                _ => merged.push(rect),
+            }
+        }
+        merged
+    }
+
+    /// Paint one line's glyphs so each selected glyph shows once, in its
+    /// readable colour (`paint(window, true)` paints the recoloured line).
+    /// At rest the whole line is painted, so italic overhangs keep their
+    /// ink, and the highlight and the recoloured line are painted again
+    /// over each selected rectangle. While the highlight fades, a second
+    /// fill would darken it, so the original line is clipped to the gaps
+    /// between rectangles instead.
+    pub(super) fn paint_text(
+        &self,
+        rects: &[Bounds<Pixels>],
+        (top, height): (Pixels, Pixels),
+        window: &mut Window,
+        mut paint: impl FnMut(&mut Window, bool),
+    ) {
+        let alpha = self
+            .ranges
+            .iter()
+            .map(|(_, alpha)| *alpha)
+            .fold(0., f32::max);
+        let band = |left: Pixels, right: Pixels| Bounds {
+            origin: point(left, top),
+            size: size((right - left).max(px(0.)), height),
+        };
+        let clipped = |window: &mut Window, bounds, paint: &mut dyn FnMut(&mut Window)| {
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| paint(window))
+        };
+        if rects.is_empty() {
+            paint(window, false);
+        } else if alpha >= 1. {
+            paint(window, false);
+            let fill = gpui::Hsla::from(gpui::rgb(self.color));
+            for rect in rects {
+                let bounds = band(rect.left(), rect.right());
+                window.paint_quad(gpui::fill(bounds, fill));
+                clipped(window, bounds, &mut |window| paint(window, true));
+            }
+        } else {
+            let far = px(1e6);
+            let mut left = -far;
+            for rect in rects {
+                if rect.left() > left {
+                    clipped(window, band(left, rect.left()), &mut |window| {
+                        paint(window, false)
+                    });
+                }
+                clipped(window, band(rect.left(), rect.right()), &mut |window| {
+                    paint(window, true)
+                });
+                left = left.max(rect.right());
+            }
+            clipped(window, band(left, far), &mut |window| paint(window, false));
+        }
+    }
+
+    /// Paint the selection behind one line's glyphs. A selection that runs
+    /// on past the line also covers a space's width after it, so blank lines
+    /// and line ends read as part of it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_line(
+        &self,
+        text: &str,
+        line: Range<usize>,
+        layout: Option<&LineLayout>,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        rtl: bool,
+        window: &mut Window,
+    ) {
+        for (range, alpha) in &self.ranges {
+            if range.end <= line.start || range.start > line.end {
+                continue;
+            }
+            let color = gpui::Hsla::from(gpui::rgb(self.color)).opacity(*alpha);
+            if let Some(layout) = layout {
+                let source = &text[line.clone()];
+                let start = range.start.saturating_sub(line.start);
+                let end = range.end.saturating_sub(line.start).min(source.len());
+                for rect in line_rects(layout, source, origin, line_height, (start, end)) {
+                    window.paint_quad(gpui::fill(rect, color));
+                }
+            }
+            if range.end > line.end && range.start <= line.end {
+                let width = layout.map_or(px(0.), |layout| layout.width);
+                let x = if rtl {
+                    origin.x - self.tail
+                } else {
+                    origin.x + width
+                };
+                window.paint_quad(gpui::fill(
+                    Bounds {
+                        origin: point(x, origin.y),
+                        size: size(self.tail, line_height),
+                    },
+                    color,
+                ));
+            }
+        }
+    }
+}
+
+/// `color` as it reads on the selection `background`: moved toward AA
+/// contrast by `alpha`, the share of the highlight that shows.
+fn readable_on(color: gpui::Hsla, background: u32, alpha: f32) -> gpui::Hsla {
+    let rgba = gpui::Rgba::from(color);
+    let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
+    let raw = channel(rgba.r) << 16 | channel(rgba.g) << 8 | channel(rgba.b);
+    // A little over AA, so rounding through Hsla never lands under it.
+    let readable = crate::theme::ensure_all(raw, &[background], crate::theme::TEXT_CONTRAST + 0.05);
+    let mut mixed = gpui::Hsla::from(gpui::rgb(motion::mix(raw, readable, alpha)));
+    mixed.a = color.a;
+    mixed
+}
+
+fn with_active<R>(
+    selection: &ReaderSelection,
+    group: Option<SharedString>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let previous = ACTIVE.replace(Some((selection.clone(), group)));
+    let result = f();
+    ACTIVE.set(previous);
+    result
+}
+
+/// The leaves drawn inside `child` belong to one message.
+pub(crate) struct Group {
+    id: SharedString,
+    child: AnyElement,
+}
+
+pub(crate) fn group(id: impl Into<SharedString>, child: AnyElement) -> Group {
+    Group {
+        id: id.into(),
+        child,
+    }
+}
+
+impl IntoElement for Group {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Group {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let child = &mut self.child;
+        let id = self.id.clone();
+        let active = ACTIVE.with_borrow(|active| active.as_ref().map(|(state, _)| state.clone()));
+        match active {
+            Some(state) => {
+                with_active(&state, Some(id), || child.prepaint(window, cx));
+            }
+            None => {
+                child.prepaint(window, cx);
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+/// The selectable part of the reader: it takes the mouse presses and
+/// drags over `child`, and the leaves drawn in it register with `state`.
+pub(crate) struct Scope {
+    state: ReaderSelection,
+    child: AnyElement,
+    now: Instant,
+    motion: Motion,
+    color: u32,
+    scroll: Option<ScrollHandle>,
+}
+
+impl Scope {
+    pub(crate) fn new(
+        state: ReaderSelection,
+        child: AnyElement,
+        (now, motion): (Instant, Motion),
+        color: u32,
+        scroll: Option<ScrollHandle>,
+    ) -> Self {
+        Self {
+            state,
+            child,
+            now,
+            motion,
+            color,
+            scroll,
+        }
+    }
+}
+
+impl IntoElement for Scope {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Scope {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Hitbox {
+        self.state
+            .0
+            .borrow_mut()
+            .begin_frame(self.now, self.motion, self.color);
+        let child = &mut self.child;
+        with_active(&self.state, None, || child.prepaint(window, cx));
+        let visible = bounds.intersect(&window.content_mask().bounds);
+        window.insert_hitbox(visible, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        hitbox: &mut Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.state.0.borrow_mut().settle(window);
+        let child = &mut self.child;
+        with_active(&self.state, None, || child.paint(window, cx));
+        let dragging = {
+            let state = self.state.0.borrow();
+            state.press.as_ref().is_some_and(|press| press.dragging)
+        };
+        if dragging {
+            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+            if let Some(scroll) = &self.scroll {
+                self.edge_scroll(scroll, hitbox.bounds, window);
+            }
+        }
+        if self.state.0.borrow().animating() {
+            window.request_animation_frame();
+        }
+        let state = self.state.clone();
+        let target = hitbox.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+            if phase != DispatchPhase::Capture || !target.is_hovered(window) {
+                return;
+            }
+            match event.button {
+                MouseButton::Left => {
+                    state.0.borrow_mut().press(event, window);
+                    window.refresh();
+                }
+                MouseButton::Right => {
+                    let mut state = state.0.borrow_mut();
+                    if state.has_text() && state.press.is_none() {
+                        state.menu = Some(Menu {
+                            at: event.position,
+                            fade: None,
+                            drawn: false,
+                            hovered: false,
+                        });
+                        state.menu_leaving = None;
+                        window.refresh();
+                    }
+                }
+                _ => {}
+            }
+        });
+        let state = self.state.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture || state.0.borrow().press.is_none() {
+                return;
+            }
+            if event.pressed_button != Some(MouseButton::Left) {
+                // The release happened where the window could not see it.
+                if state.0.borrow_mut().release() {
+                    write_primary(&state, cx);
+                }
+                window.refresh();
+                return;
+            }
+            if state.0.borrow_mut().drag(event.position, window) {
+                window.refresh();
+            }
+        });
+        let state = self.state.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                return;
+            }
+            let had_press = state.0.borrow().press.is_some();
+            if !had_press {
+                return;
+            }
+            if state.0.borrow_mut().release() {
+                write_primary(&state, cx);
+            }
+            window.refresh();
+        });
+    }
+}
+
+impl Scope {
+    /// While a drag is past the top or bottom of the reader, scroll toward
+    /// it, faster the farther out it is.
+    fn edge_scroll(&self, scroll: &ScrollHandle, bounds: Bounds<Pixels>, window: &mut Window) {
+        const EDGE: f32 = 12.;
+        const MAX_STEP: f32 = 40.;
+        let Some(pointer) = self.state.0.borrow().pointer else {
+            return;
+        };
+        let above = f32::from(bounds.top() - pointer.y) + EDGE;
+        let below = f32::from(pointer.y - bounds.bottom()) + EDGE;
+        let step = if above > 0. {
+            (above / 3.).clamp(1., MAX_STEP)
+        } else if below > 0. {
+            -(below / 3.).clamp(1., MAX_STEP)
+        } else {
+            return;
+        };
+        let offset = scroll.offset();
+        let max = scroll.max_offset().height;
+        let y = (offset.y + px(step)).clamp(-max, px(0.));
+        if y != offset.y {
+            scroll.set_offset(point(offset.x, y));
+            window.request_animation_frame();
+        }
+    }
+}
+
+/// Ends a reader press whose release came while no [`Scope`] was drawn
+/// to take it: a focus change can redraw the reader for a frame without
+/// its text. Drawn by the window root on every frame.
+pub(crate) fn release(state: ReaderSelection) -> impl IntoElement {
+    use gpui::Styled as _;
+    gpui::canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let state = state.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture
+                    || event.button != MouseButton::Left
+                    || state.0.borrow().press.is_none()
+                {
+                    return;
+                }
+                if state.0.borrow_mut().release() {
+                    write_primary(&state, cx);
+                }
+                window.refresh();
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+fn write_primary(state: &ReaderSelection, cx: &mut App) {
+    if let Some(text) = state.text() {
+        cx.write_to_primary(ClipboardItem::new_string(text));
+    }
+}
+
+#[cfg(test)]
+mod tests;

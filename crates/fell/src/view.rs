@@ -15,6 +15,9 @@ mod help;
 mod native_growth_tests;
 mod notification_actions;
 pub(crate) mod reader_links;
+mod reader_selection;
+#[cfg(test)]
+pub(crate) use reader_selection::menu_text as reader_selection_menu_text;
 mod search;
 mod settings;
 mod snooze;
@@ -880,6 +883,8 @@ struct Inbox {
     list_scroll: UniformListScrollHandle,
     conv_scroll: ScrollHandle,
     native_scroll_adjustment: Rc<Cell<Option<gpui::Pixels>>>,
+    /// Text selected in the reader.
+    reader_selection: crate::render::ReaderSelection,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1180,6 +1185,7 @@ impl Inbox {
             list_scroll: UniformListScrollHandle::new(),
             conv_scroll: ScrollHandle::new(),
             native_scroll_adjustment: Rc::default(),
+            reader_selection: crate::render::ReaderSelection::default(),
             preview_padding: false,
             preview_laid_out: false,
             renderer_tail: None,
@@ -5345,6 +5351,7 @@ impl Inbox {
         if self.open_thread.as_deref() != Some(&id) {
             self.web_mail.close_thread();
             self.reader_bodies.clear();
+            self.reader_selection.reset();
             let notes = &self.session.agent_notes;
             self.note_pin = agent_notes::NotePin::opened(
                 notes.current(Some(&id)).map(|note| note.id),
@@ -5510,6 +5517,10 @@ impl Inbox {
             // released the inbox entity. GPUI presents the prepared scene
             // on its normal frame callback.
             window.defer(cx, |window, cx| window.draw(cx).clear());
+            return;
+        }
+        if self.reader_selection_key(event, cx) {
+            cx.stop_propagation();
             return;
         }
         let stroke = &event.keystroke;
@@ -6628,6 +6639,7 @@ impl Render for Inbox {
         let now = self.motion.clock.frame(real);
         let previous_reading = self.motion.reading_target();
         self.frame_now = now;
+        self.reader_selection.frame_started();
         let width = f32::from(window.viewport_size().width);
         let panes = present::visible_panes(width, self.session.pane, self.session.full_width);
         let picker_exiting = self.motion.motion.enabled()
@@ -7158,6 +7170,11 @@ impl Render for Inbox {
                 (reader.snapshot.clone(), motion::lerp(1., 0.65, dim))
             }),
             picker_holds_reader,
+            selection: Some((
+                self.reader_selection.clone(),
+                reader_selection_color(&self.theme),
+                self.motion.motion,
+            )),
         };
         self.conv_layout_current = panes.1 && !picker_holds_reader;
         let agents_animating = self.agents_motion.observe(
@@ -7252,7 +7269,8 @@ impl Render for Inbox {
             | settings_animating
             | self.layout_shifting()
             | self.search_view.animating(now)
-            | (self.session.overlay == Overlay::Help && self.help_scroll.running(now));
+            | (self.session.overlay == Overlay::Help && self.help_scroll.running(now))
+            | self.reader_selection.animating(now);
         if animating || guarding_switch {
             window.request_animation_frame();
         } else {
@@ -7438,6 +7456,7 @@ impl Render for Inbox {
         let background = theme.background;
         let leaving_banner = self.motion.leaving_banner(now);
         let recipient_popup = self.search_recipient_popup(window, cx);
+        let selection_menu = self.reader_selection_menu(panes.1, window, cx);
         let account_opacity = self.account_opacity(now);
         let account_blend = self
             .session
@@ -7497,6 +7516,7 @@ impl Render for Inbox {
                 frame_readout,
                 link_preview,
                 recipient_popup,
+                selection_menu,
                 account_opacity,
                 account_blend,
                 account_header: AccountHeaderFrame {
@@ -7518,6 +7538,10 @@ impl Render for Inbox {
             window,
             cx,
         )
+        // A press in the reader can end on a frame that draws no reader.
+        .child(crate::render::selection_release(
+            self.reader_selection.clone(),
+        ))
         .when(frames.is_some() || frame_sample.is_some(), |root| {
             if let Some(frames) = &frames {
                 frames.borrow_mut().built(Instant::now());
@@ -7662,6 +7686,7 @@ struct Shown<'a> {
     frame_readout: Option<frame_readout::Frame>,
     link_preview: reader_links::PreviewFrame,
     recipient_popup: Option<gpui::Deferred>,
+    selection_menu: Option<gpui::Deferred>,
     account_opacity: f32,
     account_blend: Option<f32>,
     account_header: AccountHeaderFrame<'a>,
@@ -7767,6 +7792,8 @@ struct ConvFrame {
     quiet_preview: bool,
     match_line: search::MatchLineFrame,
     leaving: Option<(Rc<LeavingReader>, f32)>,
+    /// The reader's text selection, its highlight colour and motion.
+    selection: Option<(crate::render::ReaderSelection, u32, motion::Motion)>,
 }
 
 fn warm_card(index: usize, message: &ConvMessage) -> ConvFrame {
@@ -7944,6 +7971,7 @@ fn shell(
         frame_readout,
         link_preview,
         recipient_popup,
+        selection_menu,
         account_opacity,
         account_blend,
         account_header,
@@ -8108,6 +8136,7 @@ fn shell(
             .opacity(account_blend.unwrap_or(1.)),
         )
         .children(recipient_popup)
+        .children(selection_menu)
         .child(
             div()
                 .relative()
@@ -12319,9 +12348,14 @@ fn conversation(
                         )
                     })
                     .map(IntoElement::into_any_element);
+                let selection = frame
+                    .selection
+                    .clone()
+                    .zip(frame.now)
+                    .filter(|_| live.0 && scroll.is_some());
                 let body = conversation_body(
                     note.into_iter().chain(messages),
-                    scroll,
+                    scroll.clone(),
                     hold,
                     (
                         leaving
@@ -12339,6 +12373,17 @@ fn conversation(
                     arrival,
                     frame.frames.clone(),
                 );
+                let body = match selection {
+                    Some(((state, color, motion), now)) => crate::render::SelectionScope::new(
+                        state,
+                        body,
+                        (now, motion),
+                        color,
+                        scroll,
+                    )
+                    .into_any_element(),
+                    None => body,
+                };
                 if let Some(opening) = opening {
                     div()
                         .relative()
@@ -13403,33 +13448,36 @@ fn expanded_message(
                 message,
                 columns,
                 frame,
-                message_body(
-                    theme,
-                    message,
-                    FoldView {
-                        open: frame.leaving.as_ref().map_or_else(
-                            || session.is_open(&message.id),
-                            |(reader, _)| reader.quotes.contains(&message.id),
-                        ),
-                        columns,
-                        name_key: index
-                            == frame
-                                .leaving
-                                .as_ref()
-                                .map_or(session.message_cursor, |(reader, _)| {
-                                    reader.layout.message_cursor
-                                }),
-                        focused: cursor,
-                        fill,
-                        index,
-                        live: live.0,
-                        image_consent: frame
-                            .web_frame(&message.id)
-                            .is_some_and(|frame| frame.image_consent),
-                    },
-                    frame,
-                    window,
-                    cx,
+                selectable_body(
+                    &message.id,
+                    message_body(
+                        theme,
+                        message,
+                        FoldView {
+                            open: frame.leaving.as_ref().map_or_else(
+                                || session.is_open(&message.id),
+                                |(reader, _)| reader.quotes.contains(&message.id),
+                            ),
+                            columns,
+                            name_key: index
+                                == frame
+                                    .leaving
+                                    .as_ref()
+                                    .map_or(session.message_cursor, |(reader, _)| {
+                                        reader.layout.message_cursor
+                                    }),
+                            focused: cursor,
+                            fill,
+                            index,
+                            live: live.0,
+                            image_consent: frame
+                                .web_frame(&message.id)
+                                .is_some_and(|frame| frame.image_consent),
+                        },
+                        frame,
+                        window,
+                        cx,
+                    ),
                 ),
             ))
         })
@@ -13464,6 +13512,30 @@ fn expanded_message(
             },
         )
         .into_any_element()
+}
+
+/// A message body whose text selects as one message: a drag stays in it.
+fn selectable_body(id: &str, body: gpui::AnyElement) -> gpui::AnyElement {
+    crate::render::selection_group(id.to_owned(), body).into_any_element()
+}
+
+/// The reader's selection highlight: the theme's selection colour, kept
+/// apart from the card it lies on and under readable text.
+pub(crate) fn reader_selection_color(theme: &Theme) -> u32 {
+    let card = theme.surface;
+    let mut color = theme.selection;
+    if crate::theme::contrast(color, card) < 1.2 {
+        color = crate::theme::mix(card, theme.accent, 0.3);
+    }
+    // Selected text is recoloured to AA on the highlight, so the highlight
+    // is free to lift until it reads at a glance on large selections.
+    for _ in 0..10 {
+        if crate::theme::contrast(color, card) >= 1.4 {
+            break;
+        }
+        color = crate::theme::mix(color, theme.foreground, 0.04);
+    }
+    color
 }
 
 fn measured_message_body(
@@ -14078,7 +14150,7 @@ fn plain_message_body(
                                 BodyBlock::Text(text) => block.child(crate::render::plain_text(
                                     text,
                                     palette,
-                                    at,
+                                    (at, crate::render::TextCtx::default()),
                                     folds.live && live,
                                 )),
                                 _ => block,
@@ -14119,10 +14191,18 @@ fn plain_message_body(
                                         .flex_col()
                                         .gap(line_height)
                                         .children(texts.iter().enumerate().map(|(index, text)| {
+                                            let quoted = matches!(
+                                                body.blocks[at + index],
+                                                BodyBlock::Quote(_)
+                                            );
+                                            let select = crate::render::TextCtx {
+                                                quote: u8::from(quoted),
+                                                ..Default::default()
+                                            };
                                             crate::render::plain_text(
                                                 text,
                                                 quiet,
-                                                at + index,
+                                                (at + index, select),
                                                 folds.live && folds.open && live,
                                             )
                                         }))
@@ -14354,6 +14434,12 @@ fn history_section(
         crate::theme::strong_border(theme),
         rtl,
     );
+    // Only quoted mail copies with `> `: a signature's rule is not a quote,
+    // and a quote sharing its fold has a rule of its own.
+    let layout = match kind {
+        None | Some(fell_render::Fold::Quote) => layout,
+        Some(_) => layout.unquoted(),
+    };
     rule.text_color(rgb(theme.dimmed))
         .child(history_blocks(
             blocks,

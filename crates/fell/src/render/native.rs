@@ -20,8 +20,13 @@ use super::theme::{Palette, ink, paint};
 
 mod image_description;
 mod links;
+mod select;
 pub(crate) use links::SnapshotLinks;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
+pub(crate) use select::{
+    Lead, ReaderSelection, Scope as SelectionScope, TextCtx, group as selection_group,
+    release as selection_release,
+};
 
 /// Decoded inline images for one message.
 ///
@@ -308,6 +313,8 @@ pub(crate) struct BlockColumn<'a> {
     links: bool,
     remote_images: Option<RemoteImageFrame<'a>>,
     in_table_cell: bool,
+    /// Where the text sits, for copying a selection as plain text.
+    select: TextCtx,
 }
 
 #[derive(Clone, Copy)]
@@ -333,6 +340,7 @@ impl BlockColumn<'_> {
             links: true,
             remote_images: None,
             in_table_cell: false,
+            select: TextCtx::default(),
         }
     }
 
@@ -361,11 +369,21 @@ impl BlockColumn<'_> {
             links: true,
             remote_images: None,
             in_table_cell: false,
+            select: TextCtx::default(),
         }
     }
 
     fn with_links(self, links: bool) -> Self {
         Self { links, ..self }
+    }
+
+    pub(crate) fn with_select(self, select: TextCtx) -> Self {
+        Self { select, ..self }
+    }
+
+    /// A later block of the same column or container.
+    fn then(self, lead: Lead) -> Self {
+        self.with_select(self.select.then(lead))
     }
 
     fn indented(self, indent: f32, rtl: bool) -> Self {
@@ -439,6 +457,7 @@ impl BlockColumn<'_> {
     ) -> (gpui::Div, Self) {
         let (mut layout, edge) = self.history(indent, rule, rtl);
         layout.quote_color = Some(color);
+        layout.select = layout.select.quoted();
         (quote_rule(element, edge, indent, rule, color, rtl), layout)
     }
 
@@ -585,6 +604,27 @@ impl<'a> BlockColumns<'a> {
         }
     }
 
+    fn then(self, lead: Lead) -> Self {
+        self.map(|layout| layout.then(lead))
+    }
+
+    /// Under a history rule that marks a signature, not a quote.
+    pub fn unquoted(self) -> Self {
+        self.map(|layout| {
+            layout.with_select(TextCtx {
+                quote: layout.select.quote.saturating_sub(1),
+                ..layout.select
+            })
+        })
+    }
+
+    fn map(self, f: impl Fn(BlockColumn<'a>) -> BlockColumn<'a>) -> Self {
+        match self {
+            Self::Fixed(layout) => Self::Fixed(f(layout)),
+            Self::Reflow(layouts, frame) => Self::Reflow(layouts.map(f), frame),
+        }
+    }
+
     pub fn reflow(
         split: BlockColumn<'a>,
         reading: BlockColumn<'a>,
@@ -611,6 +651,8 @@ impl<'a> BlockColumns<'a> {
                 let (mut reading, reading_edge) = reading.history(indent, rule, rtl);
                 split.quote_color = Some(color);
                 reading.quote_color = Some(color);
+                split.select = split.select.quoted();
+                reading.select = reading.select.quoted();
                 let reading_progress = reading.reader.map_or(1.0, |reader| reader.progress);
                 let edge = split_edge
                     .zip(reading_edge)
@@ -822,7 +864,13 @@ pub(crate) fn blocks_column_with_headings<'a>(
         markers,
     };
     let mut previous: Option<&Block> = None;
+    let first = layout;
     for (start, end) in column_runs(blocks, allow_remote, gallery) {
+        let layout = if previous.is_some() {
+            first.then(Lead::Block)
+        } else {
+            first
+        };
         let run = &blocks[start..end];
         // Reflow can lay out two copies of a block. Use an outer probe
         // while it moves, and address each descendant once it settles.
@@ -921,7 +969,7 @@ fn sketch_with_caption(
         .child(render_block_at(
             caption,
             context,
-            layout,
+            layout.then(Lead::Line),
             position.map(|(probes, index)| (probes, index + 1)),
         ))
         .into_any_element()
@@ -1013,6 +1061,14 @@ fn render_child_blocks(
     probes: Option<&NativeElementProbes<'_>>,
 ) -> impl Iterator<Item = AnyElement> {
     blocks.iter().enumerate().map(move |(index, block)| {
+        // Later blocks copy a blank line apart; a nested list continues
+        // its list item on the next line.
+        let lead = if layout.select.list > 0 && matches!(block, Block::List { .. }) {
+            Lead::Line
+        } else {
+            Lead::Block
+        };
+        let layout = later(layout, index, lead);
         render_block_at(block, context, layout, probes.map(|probes| (probes, index)))
     })
 }
@@ -1121,12 +1177,17 @@ fn render_block(
                         .enumerate()
                         .map(|(index, (item, label))| {
                             let item_probes = probes.map(|probes| probes.child(index));
+                            let marker = if *ordered {
+                                select::Marker::Ordinal(*style, start.saturating_add(index as u64))
+                            } else {
+                                select::Marker::Bullet(layout.list_depth)
+                            };
                             list_item(
                                 item,
-                                label,
+                                (label, marker),
                                 marker_width,
                                 context,
-                                layout,
+                                later(layout, index, Lead::Line),
                                 item_probes.as_ref(),
                             )
                         }),
@@ -1141,7 +1202,9 @@ fn render_block(
                         .px_3()
                         .py_2()
                         .rounded(px(4.))
-                        .child(PreText::new(text, markers.mono_family.clone())),
+                        .child(
+                            PreText::new(text, markers.mono_family.clone()).placed(text, layout),
+                        ),
                 ),
             )
             .into_any_element(),
@@ -1156,7 +1219,9 @@ fn render_block(
                         .px_3()
                         .py_2()
                         .rounded(px(4.))
-                        .child(PreText::large(text, markers.mono_family.clone())),
+                        .child(
+                            PreText::large(text, markers.mono_family.clone()).placed(text, layout),
+                        ),
                 ),
             )
             .into_any_element(),
@@ -1224,9 +1289,15 @@ fn widest_top_level_marker<'a>(
     marker_width(labels.flatten().map(|label| measure(&label)))
 }
 
+/// `layout` for the first child of a block, and joined by `lead` for the
+/// children after it.
+fn later(layout: BlockColumn<'_>, at: usize, lead: Lead) -> BlockColumn<'_> {
+    if at == 0 { layout } else { layout.then(lead) }
+}
+
 fn list_item(
     item: &ListItem,
-    label: SharedString,
+    (label, marker): (SharedString, select::Marker),
     marker_width: f32,
     context: BlockPaint,
     layout: BlockColumn,
@@ -1234,6 +1305,11 @@ fn list_item(
 ) -> AnyElement {
     let nested = BlockColumn {
         list_depth: layout.list_depth + 1,
+        select: TextCtx {
+            list: layout.select.list.saturating_add(1),
+            marker: Some(marker),
+            ..layout.select
+        },
         ..layout.indented(marker_width + LIST_MARKER_GAP_PX, false)
     };
     // Top-aligned with the same line height, so the marker sits on the
@@ -1277,9 +1353,11 @@ fn render_table(
     columns: BlockColumns,
     probes: Option<&NativeElementProbes<'_>>,
 ) -> AnyElement {
+    // Tells adjacent tables apart when a copy joins their cells.
+    let table = (rows.as_ptr() as usize ^ header.as_ptr() as usize) as u32;
     let make = |layout: BlockColumn, probes: Option<&NativeElementProbes<'_>>| {
-        let row = |index, cells: &[Vec<Block>]| {
-            let row_probes = probes.map(|probes| probes.child(index));
+        let row = |row: usize, cells: &[Vec<Block>]| {
+            let row_probes = probes.map(|probes| probes.child(row));
             cells
                 .iter()
                 .enumerate()
@@ -1287,10 +1365,16 @@ fn render_table(
                     let cell_probes = row_probes.as_ref().map(|probes| probes.child(index));
                     let mut lines = Vec::new();
                     push_cell_lines(blocks, &mut lines);
+                    // Cells copy tab-separated, a row to a line. Each knows
+                    // its place, so empty cells keep their tabs and rows.
                     let column = BlockColumn {
                         links: layout.links,
                         remote_images: layout.remote_images,
                         in_table_cell: true,
+                        select: TextCtx {
+                            cell: Some((table, row as u32, index as u32)),
+                            ..layout.select
+                        },
                         ..BlockColumn::full(layout.width)
                     };
                     let content = div()
@@ -1331,6 +1415,7 @@ fn render_table(
                 links: layout.links,
                 remote_images: None,
                 in_table_cell: layout.in_table_cell,
+                select: layout.select,
             },
             alternate: None,
             ink_alpha: 1.0,
@@ -2054,11 +2139,18 @@ fn flush_text(
         *context.palette,
         context.markers.mono_family.clone(),
     );
-    if layout.links && !element.links.is_empty() {
+    // Text under an image in the same paragraph copies on the next line.
+    element.select = if out.is_empty() {
+        layout.select
+    } else {
+        layout.select.then(Lead::Line)
+    };
+    if layout.links {
         // The source inlines belong to the cached document. Images can
         // split the same paragraph into several separate text elements.
-        element.id = Some(ElementId::Name(
-            format!("mail-text-{source}-{}", out.len()).into(),
+        element.id = Some(ElementId::NamedInteger(
+            "mail-text".into(),
+            ((source as u64) << 8) ^ out.len() as u64,
         ));
     }
     out.push(
@@ -2071,7 +2163,7 @@ fn flush_text(
 pub(crate) fn plain_text(
     text: &crate::text_render::PlainText,
     palette: Palette,
-    block: usize,
+    (block, select): (usize, TextCtx),
     live: bool,
 ) -> impl IntoElement {
     let mut runs = Vec::new();
@@ -2097,7 +2189,8 @@ pub(crate) fn plain_text(
         runs.push((text.len() - at, Mark::default()));
     }
     let mut element = MailText::new(text.text.clone(), runs, palette, None);
-    if live && !element.links.is_empty() {
+    element.select = select;
+    if live {
         element.id = Some(ElementId::named_usize("plain-mail-text", block));
     }
     div().w_full().child(element)
@@ -2531,7 +2624,8 @@ struct MailText {
     wrapped: Rc<RefCell<Rc<WrappedMail>>>,
     line_height: Pixels,
     font_size: Pixels,
-    text_runs: Vec<gpui::TextRun>,
+    text_runs: Rc<[gpui::TextRun]>,
+    select: TextCtx,
 }
 
 impl MailText {
@@ -2554,9 +2648,31 @@ impl MailText {
             wrapped: Rc::default(),
             line_height: px(0.),
             font_size: px(0.),
-            text_runs: Vec::new(),
+            text_runs: Rc::new([]),
+            select: TextCtx::default(),
         }
     }
+
+    /// The padding painted either side of inline code, left out of a copy.
+    fn code_padding(&self) -> Vec<Range<usize>> {
+        let mut at = 0;
+        let mut out = Vec::new();
+        for (len, mark) in &self.runs {
+            if mark.code && !mark.mono {
+                out.push(at..at + len);
+            }
+            at += len;
+        }
+        out
+    }
+}
+
+/// What a mail text keeps from prepaint for painting.
+#[derive(Default)]
+struct MailPrepaint {
+    links: LinkControls,
+    leaf: Option<usize>,
+    hitbox: Option<gpui::Hitbox>,
 }
 
 impl IntoElement for MailText {
@@ -2569,7 +2685,7 @@ impl IntoElement for MailText {
 
 impl Element for MailText {
     type RequestLayoutState = ();
-    type PrepaintState = LinkControls;
+    type PrepaintState = MailPrepaint;
 
     fn id(&self) -> Option<ElementId> {
         self.id.clone()
@@ -2613,7 +2729,8 @@ impl Element for MailText {
                 }
                 style.to_run(*len)
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         let text = self.text.clone();
         let runs = self.text_runs.clone();
         let fonts: Vec<_> = runs.iter().map(|run| (run.len, run.font.clone())).collect();
@@ -2672,13 +2789,40 @@ impl Element for MailText {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        id.map_or_else(LinkControls::default, |id| {
+        let Some(id) = id else {
+            return MailPrepaint::default();
+        };
+        let hitbox =
+            select::active().then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal));
+        let leaf = select::register(id, || select::LeafParts {
+            text: self.text.clone(),
+            ctx: self.select,
+            skip: self.code_padding(),
+            bounds,
+            hitbox: hitbox.clone(),
+            line_height: self.line_height,
+            lines: select::Lines::Mail {
+                wrapped: self.wrapped.borrow().clone(),
+                runs: self.text_runs.clone(),
+                font_size: self.font_size,
+                rtl: self.rtl,
+            },
+        });
+        let hitbox = hitbox.filter(|_| leaf.is_some());
+        let links = if self.links.is_empty() {
+            LinkControls::default()
+        } else {
             window.with_element_state(id, |state, window| {
                 let mut state = state.unwrap_or_default();
                 let controls = link_controls(self, bounds, &mut state, window, cx);
                 (controls, state)
             })
-        })
+        };
+        MailPrepaint {
+            links,
+            leaf,
+            hitbox,
+        }
     }
 
     fn paint(
@@ -2687,34 +2831,97 @@ impl Element for MailText {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        controls: &mut Self::PrepaintState,
+        prepainted: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(hitbox) = &prepainted.hitbox {
+            window.set_cursor_style(gpui::CursorStyle::IBeam, hitbox);
+        }
+        let controls = &mut prepainted.links;
         for control in &mut controls.elements {
             control.paint(window, cx);
         }
+        let highlight = select::Highlight::for_leaf(prepainted.leaf, self.font_size);
+        if let Some(highlight) = &highlight {
+            // Blank lines have no glyphs to draw but are part of a selection.
+            self.for_blank_line(bounds, window, |line, origin, window| {
+                highlight.paint_line(
+                    &self.text,
+                    line.range.clone(),
+                    None,
+                    origin,
+                    self.line_height,
+                    self.rtl,
+                    window,
+                );
+            });
+        }
+        // Selected text is recoloured to stay readable on the highlight.
+        // Only the colours change, so its lines shape from the cache.
+        let recolored = highlight
+            .as_ref()
+            .map(|highlight| highlight.recolor_all(&self.text_runs));
+        let focused = controls.focused.clone();
         self.for_visible_line(
             bounds,
             window,
-            controls.focused.as_ref(),
-            |_, shaped, origin, window| {
+            focused.as_ref(),
+            |line, shaped, origin, window| {
                 let align = TextAlign::Left;
                 let _ = shaped.paint_background(origin, self.line_height, align, None, window, cx);
-                let _ = shaped.paint(origin, self.line_height, align, None, window, cx);
+                let (Some(highlight), Some(runs)) = (&highlight, &recolored) else {
+                    let _ = shaped.paint(origin, self.line_height, align, None, window, cx);
+                    return;
+                };
+                highlight.paint_line(
+                    &self.text,
+                    line.range.clone(),
+                    Some(&*shaped.unwrapped_layout),
+                    origin,
+                    self.line_height,
+                    self.rtl,
+                    window,
+                );
+                let rects = highlight.glyph_rects(
+                    &self.text,
+                    line.range.clone(),
+                    &shaped.unwrapped_layout,
+                    origin,
+                    self.line_height,
+                );
+                let selected = (!rects.is_empty()).then(|| {
+                    shape_mail_line(
+                        window,
+                        &self.text,
+                        self.font_size,
+                        runs,
+                        &line.range,
+                        line.hyphen,
+                        focused.as_ref(),
+                    )
+                });
+                highlight.paint_text(
+                    &rects,
+                    (origin.y, self.line_height),
+                    window,
+                    |window, chosen| {
+                        let line = match (&selected, chosen) {
+                            (Some(selected), true) => selected,
+                            _ => &shaped,
+                        };
+                        let _ = line.paint(origin, self.line_height, align, None, window, cx);
+                    },
+                );
             },
         );
     }
 }
 
 impl MailText {
-    fn for_visible_line(
-        &self,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        focused: Option<&Range<usize>>,
-        mut visit: impl FnMut(&MailLine, gpui::WrappedLine, gpui::Point<Pixels>, &mut Window),
-    ) {
+    /// The visible lines of `bounds` from the content mask, as
+    /// `first..end` line indices.
+    fn visible_lines(&self, bounds: Bounds<Pixels>, window: &Window) -> Range<usize> {
         let mask = window.content_mask().bounds;
         let height = f32::from(self.line_height).max(1.0);
         let first = (f32::from(mask.top() - bounds.top()) / height)
@@ -2725,8 +2932,52 @@ impl MailText {
             .ceil()
             .max(0.0) as usize
             + 1;
+        first..end
+    }
+
+    fn for_blank_line(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        mut visit: impl FnMut(&MailLine, gpui::Point<Pixels>, &mut Window),
+    ) {
+        let visible = self.visible_lines(bounds, window);
         let wrapped = self.wrapped.borrow();
-        for (at, line) in wrapped.lines.iter().enumerate().take(end).skip(first) {
+        for (at, line) in wrapped
+            .lines
+            .iter()
+            .enumerate()
+            .take(visible.end)
+            .skip(visible.start)
+        {
+            if line.range.is_empty() {
+                let x = if self.rtl {
+                    bounds.right()
+                } else {
+                    bounds.left()
+                };
+                let origin = gpui::point(x, bounds.origin.y + self.line_height * at as f32);
+                visit(line, origin, window);
+            }
+        }
+    }
+
+    fn for_visible_line(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        focused: Option<&Range<usize>>,
+        mut visit: impl FnMut(&MailLine, gpui::WrappedLine, gpui::Point<Pixels>, &mut Window),
+    ) {
+        let visible = self.visible_lines(bounds, window);
+        let wrapped = self.wrapped.borrow();
+        for (at, line) in wrapped
+            .lines
+            .iter()
+            .enumerate()
+            .take(visible.end)
+            .skip(visible.start)
+        {
             if line.range.is_empty() {
                 continue;
             }
@@ -2971,15 +3222,49 @@ const PRE_CONTINUATION_PX: f32 = 8.;
 /// A `pre` block's rows at `columns` characters: each source line, broken
 /// at the last space that fits (or at the column when there is none), with
 /// continuation rows `indent` columns shorter. `true` marks a continuation.
+#[cfg(test)]
 pub(crate) fn wrap_pre(text: &str, columns: usize, indent: usize) -> Vec<(String, bool)> {
+    let (expanded, rows) = wrap_pre_rows(text, columns, indent);
+    rows.into_iter()
+        .map(|(range, continuation)| (expanded[range].replace('\t', " "), continuation))
+        .collect()
+}
+
+/// [`wrap_pre`] as byte ranges of the text it lays out: `text` with each
+/// tab kept and padded to four columns with three spaces ([`tab_padding`]),
+/// and without trailing spaces on its lines. A selection's
+/// offsets into that text stay put when the block rewraps.
+/// The spaces after each tab in [`wrap_pre_rows`]' text: painted, not copied.
+fn tab_padding(text: &str) -> Vec<Range<usize>> {
+    text.match_indices('\t')
+        .map(|(at, _)| at + 1..(at + 4).min(text.len()))
+        .collect()
+}
+
+fn wrap_pre_rows(text: &str, columns: usize, indent: usize) -> (String, Vec<(Range<usize>, bool)>) {
     let columns = columns.max(8);
     let indent = indent.min(columns / 2);
+    let mut expanded = String::with_capacity(text.len());
     let mut rows = Vec::new();
-    for line in text.split('\n') {
-        let line = line.replace('\t', "    ");
-        let chars: Vec<char> = line.trim_end().chars().collect();
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            expanded.push('\n');
+        }
+        let base = expanded.len();
+        // Trailing tabs are kept: a tab-separated row ends in empty fields.
+        let line = line
+            .trim_end_matches(|ch: char| ch.is_whitespace() && ch != '\t')
+            .replace('\t', "\t   ");
+        let line = line.as_str();
+        expanded.push_str(line);
+        let chars: Vec<char> = line.chars().collect();
+        let bytes: Vec<usize> = line
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([line.len()])
+            .collect();
         if chars.is_empty() {
-            rows.push((String::new(), false));
+            rows.push((base..base, false));
             continue;
         }
         let mut start = 0;
@@ -2997,43 +3282,66 @@ pub(crate) fn wrap_pre(text: &str, columns: usize, indent: usize) -> Vec<(String
             {
                 end = start + space + 1;
             }
-            let row: String = chars[start..end].iter().collect();
-            rows.push((
-                if continuation {
-                    row.trim().to_string()
-                } else {
-                    row.trim_end().to_string()
-                },
-                continuation,
-            ));
+            let row = &line[bytes[start]..bytes[end]];
+            let lead = if continuation {
+                row.len() - row.trim_start().len()
+            } else {
+                0
+            };
+            let from = bytes[start] + lead;
+            let to = from + line[from..bytes[end]].trim_end().len();
+            // Only whitespace left (a trailing tab's padding): no row of its own.
+            if !(continuation && from == to) {
+                rows.push((base + from..base + to, continuation));
+            }
             start = end;
             continuation = true;
         }
     }
-    rows
+    (expanded, rows)
 }
 
 /// A code block whose long lines wrap with a continuation indent. The face
 /// is monospace, so the width of a row is its characters times one
 /// advance; the rows are laid out at the width the block is given and
 /// painted one shaped line each.
+/// A code block's rows: byte ranges of its text, and whether each continues
+/// the line above.
+type PreRows = Rc<[(Range<usize>, bool)]>;
+
 struct PreText {
+    id: Option<ElementId>,
     text: SharedString,
     mono_family: Option<SharedString>,
-    rows: Rc<RefCell<Vec<(String, bool)>>>,
+    /// The text as laid out, and its rows.
+    rows: Rc<RefCell<(SharedString, PreRows)>>,
     style: Option<(gpui::Font, Pixels, Pixels, gpui::Hsla)>,
     /// Pixels over the inherited size: a code the reader copies.
     grow: f32,
+    select: TextCtx,
 }
 
 impl PreText {
     fn new(text: &str, mono_family: Option<SharedString>) -> Self {
         Self {
+            id: None,
             text: SharedString::from(text.to_string()),
             mono_family,
-            rows: Rc::default(),
+            rows: Rc::new(RefCell::new((SharedString::default(), Rc::new([])))),
             style: None,
             grow: 0.,
+            select: TextCtx::default(),
+        }
+    }
+
+    /// Selectable as `layout` places it, when it is live.
+    fn placed(self, source: &str, layout: BlockColumn) -> Self {
+        Self {
+            id: layout
+                .links
+                .then(|| ElementId::NamedInteger("pre-text".into(), source.as_ptr() as u64)),
+            select: layout.select,
+            ..self
         }
     }
 
@@ -3084,10 +3392,10 @@ impl IntoElement for PreText {
 
 impl Element for PreText {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = Option<usize>;
 
     fn id(&self) -> Option<ElementId> {
-        None
+        self.id.clone()
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -3136,11 +3444,12 @@ impl Element for PreText {
                     Some(width) => (f32::from(width) / f32::from(advance).max(1.)).floor() as usize,
                     None => usize::MAX / 2,
                 };
-                let wrapped = wrap_pre(&text, columns, indent);
+                let (expanded, wrapped) = wrap_pre_rows(&text, columns, indent);
                 let widest = wrapped
                     .iter()
                     .map(|(row, continuation)| {
-                        row.chars().count() + if *continuation { indent } else { 0 }
+                        expanded[row.clone()].chars().count()
+                            + if *continuation { indent } else { 0 }
                     })
                     .max()
                     .unwrap_or(0);
@@ -3148,7 +3457,7 @@ impl Element for PreText {
                     (advance * widest as f32).min(width.unwrap_or(Pixels::MAX)),
                     line_height * wrapped.len() as f32,
                 );
-                *rows.borrow_mut() = wrapped;
+                *rows.borrow_mut() = (expanded.into(), wrapped.into());
                 size
             },
         );
@@ -3157,13 +3466,32 @@ impl Element for PreText {
 
     fn prepaint(
         &mut self,
-        _: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
+        let (id, Some((font, font_size, line_height, _))) = (id?, self.style.clone()) else {
+            return None;
+        };
+        let (text, rows) = self.rows.borrow().clone();
+        let hitbox =
+            select::active().then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal));
+        select::register(id, || select::LeafParts {
+            skip: tab_padding(&text),
+            text,
+            ctx: self.select,
+            bounds,
+            hitbox,
+            line_height,
+            lines: select::Lines::Pre {
+                rows,
+                font,
+                font_size,
+            },
+        })
     }
 
     fn paint(
@@ -3172,31 +3500,27 @@ impl Element for PreText {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
+        leaf: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
         let Some((font, font_size, line_height, color)) = self.style.clone() else {
             return;
         };
-        for (at, (row, continuation)) in self.rows.borrow().iter().enumerate() {
-            if row.is_empty() {
-                continue;
-            }
-            let run = gpui::TextRun {
-                len: row.len(),
-                font: font.clone(),
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window.text_system().shape_line(
-                SharedString::from(row.clone()),
-                font_size,
-                &[run],
-                None,
-            );
+        let highlight = select::Highlight::for_leaf(*leaf, font_size);
+        let (text, rows) = self.rows.borrow().clone();
+        // Only the rows the reader shows: a long log scrolled away costs
+        // nothing, selected or not.
+        let mask = window.content_mask().bounds;
+        let height = f32::from(line_height).max(1.);
+        let first = (f32::from(mask.top() - bounds.top()) / height)
+            .floor()
+            .max(0.) as usize;
+        let end = (f32::from(mask.bottom() - bounds.top()) / height)
+            .ceil()
+            .max(0.) as usize
+            + 1;
+        for (at, (range, continuation)) in rows.iter().enumerate().take(end).skip(first) {
             let x = if *continuation {
                 px(PRE_CONTINUATION_PX)
             } else {
@@ -3206,7 +3530,53 @@ impl Element for PreText {
                 bounds.origin.x + x,
                 bounds.origin.y + line_height * at as f32,
             );
-            let _ = shaped.paint(origin, line_height, window, cx);
+            if range.is_empty() {
+                if let Some(highlight) = &highlight {
+                    highlight.paint_line(
+                        &text,
+                        range.clone(),
+                        None,
+                        origin,
+                        line_height,
+                        false,
+                        window,
+                    );
+                }
+                continue;
+            }
+            let shaped =
+                select::pre_row(window, &text[range.clone()], &font, font_size, Some(color));
+            let Some(highlight) = &highlight else {
+                let _ = shaped.paint(origin, line_height, window, cx);
+                continue;
+            };
+            highlight.paint_line(
+                &text,
+                range.clone(),
+                Some(&*shaped),
+                origin,
+                line_height,
+                false,
+                window,
+            );
+            let rects = highlight.glyph_rects(&text, range.clone(), &shaped, origin, line_height);
+            let selected = (!rects.is_empty()).then(|| {
+                let row = &text[range.clone()];
+                select::pre_row(
+                    window,
+                    row,
+                    &font,
+                    font_size,
+                    Some(highlight.readable(color)),
+                )
+            });
+            highlight.paint_text(&rects, (origin.y, line_height), window, |window, chosen| {
+                let row = match (&selected, chosen) {
+                    (Some(selected), true) => selected,
+                    _ => &shaped,
+                };
+                let _ = row.paint(origin, line_height, window, cx);
+            });
         }
     }
 }
