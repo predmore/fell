@@ -5603,13 +5603,7 @@ fn server_draft_undo_cancels_a_pending_delete_without_reopening() {
     assert!(!fx.commands().iter().any(|cmd| cmd.contains("UID EXPUNGE")));
 }
 
-#[test]
-fn server_draft_undo_after_expunge_replaces_the_saved_copy_without_reopening() {
-    let dir = tempfile::tempdir().unwrap();
-    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
-    let hub = draft_hub(&dir.path().join("drafts"), &fx);
-    queue_draft_body(&hub, "Original");
-    assert_eq!(fx.replay().sent, 1);
+fn assert_undo_replaces_server_draft(fx: &Fixture) {
     fx.store
         .discard_compose_drafts(&fx.account.id, &["draft-test".into()])
         .unwrap();
@@ -5617,10 +5611,92 @@ fn server_draft_undo_after_expunge_replaces_the_saved_copy_without_reopening() {
     assert!(fx.on_server(SERVER_DRAFTS).is_empty());
 
     fx.store.undo(&fx.account.id).unwrap();
+    assert_eq!(
+        fx.store
+            .outbox(&fx.account.id)
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.state == OutboxState::Pending)
+            .map(|entry| entry.kind)
+            .collect::<Vec<_>>(),
+        [OutboxKind::AppendDraft],
+    );
     assert_eq!(fx.replay().sent, 1);
     assert_eq!(fx.on_server(SERVER_DRAFTS), [(2, "Weekly notes".into())]);
+}
+
+#[test]
+fn server_draft_undo_after_expunge_replaces_the_saved_copy_without_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    queue_draft_body(&hub, "Original");
+    assert_eq!(fx.replay().sent, 1);
+
+    assert_undo_replaces_server_draft(&fx);
     let state = fx.server.state.lock().unwrap();
     assert!(String::from_utf8_lossy(&state.mailboxes[1].messages[0].raw).contains("Original"));
+}
+
+#[test]
+fn server_draft_undo_after_expunge_keeps_all_stored_files_past_the_send_limit() {
+    use crate::compose::ResolvedFile;
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    queue_draft_body(&hub, "Original");
+    assert_eq!(fx.replay().sent, 1);
+
+    let mut draft = fx.store.load_compose("draft-test").unwrap().unwrap();
+    let mut review = fx.store.load_compose_review("draft-test").unwrap().unwrap();
+    // This revision already has every file saved. Sending it would still
+    // require removing an attachment, but undo should restore the draft.
+    let mut declared = String::from("attachments:");
+    for number in 1..=21 {
+        let path = format!("attachment-{number}.txt");
+        write!(declared, "\n  - path: {path}").unwrap();
+        draft.files.push(ResolvedFile {
+            path: path.clone(),
+            display_name: path,
+            bytes: b"saved bytes".to_vec(),
+            inline: false,
+        });
+    }
+    assert!(review.text.contains("attachments: []"));
+    review.text = review.text.replace("attachments: []", &declared);
+    fx.store
+        .save_compose_parts(&draft, Some(&draft.files), Some(&review))
+        .unwrap();
+
+    assert_undo_replaces_server_draft(&fx);
+    let state = fx.server.state.lock().unwrap();
+    let mime = String::from_utf8_lossy(&state.mailboxes[1].messages[0].raw);
+    assert!(mime.contains("attachment-21.txt"));
+}
+
+#[test]
+fn server_draft_undo_after_expunge_uses_saved_fields_when_review_cannot_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    queue_draft_body(&hub, "Original");
+    assert_eq!(fx.replay().sent, 1);
+
+    let draft = fx.store.load_compose("draft-test").unwrap().unwrap();
+    let mut review = fx.store.load_compose_review("draft-test").unwrap().unwrap();
+    assert!(review.text.contains("subject:"));
+    review.text = review.text.replacen("subject:", "subject: [", 1);
+    assert!(draft.files.is_empty());
+    fx.store
+        .save_compose_parts(&draft, None, Some(&review))
+        .unwrap();
+
+    assert_undo_replaces_server_draft(&fx);
+    let state = fx.server.state.lock().unwrap();
+    let mime = String::from_utf8_lossy(&state.mailboxes[1].messages[0].raw);
+    assert!(mime.contains("Original"));
 }
 
 #[test]
@@ -6133,7 +6209,17 @@ fn undo_after_server_draft_expunge_replaces_the_local_failure() {
 
     queue_draft_body(&hub, "Original");
     assert!(fx.replay().draft_copy_placed);
-    queue_draft_body(&hub, "Hi ![chart](chart.png)");
+    fx.store.set_write_back(&fx.account.id, false).unwrap();
+    queue_draft_body(&hub, "Updated text");
+    fx.store.set_write_back(&fx.account.id, true).unwrap();
+    let current = fx.store.load_compose("draft-test").unwrap().unwrap();
+    let review = fx.store.load_compose_review("draft-test").unwrap().unwrap();
+    crate::outbox::drafts::record_local_failure(
+        fx.store.connection(),
+        "draft-test",
+        Some(current.saved_edit_digest(Some(&review))),
+    )
+    .unwrap();
     let failed = read();
     assert!(failed.server_save_failed);
 
@@ -6155,6 +6241,66 @@ fn undo_after_server_draft_expunge_replaces_the_local_failure() {
     )
     .unwrap();
     assert!(!read().not_on_server);
+}
+
+#[test]
+fn undo_keeps_a_server_draft_with_missing_attachments_local() {
+    for (legacy, declared) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+        let hub = draft_hub(&dir.path().join("drafts"), &fx);
+
+        queue_draft_body(&hub, "Original");
+        assert!(fx.replay().draft_copy_placed);
+        let incomplete = if declared {
+            "Hi"
+        } else {
+            "Hi ![chart](chart.png)"
+        };
+        queue_draft_body(&hub, incomplete);
+        if declared {
+            let stored = fx.store.load_compose("draft-test").unwrap().unwrap();
+            let mut review = fx.store.load_compose_review("draft-test").unwrap().unwrap();
+            assert!(review.text.contains("attachments: []"));
+            review.text = review
+                .text
+                .replace("attachments: []", "attachments:\n  - path: chart.png");
+            fx.store
+                .save_compose_parts(&stored, None, Some(&review))
+                .unwrap();
+        }
+        if legacy {
+            // Emulate a draft that predates stored review and failure data.
+            let conn = fx.store.connection();
+            for table in ["compose_review", "server_draft_failures"] {
+                conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
+            }
+        }
+
+        fx.store
+            .discard_compose_drafts(&fx.account.id, &["draft-test".into()])
+            .unwrap();
+        assert_eq!(fx.replay().sent, 1);
+        assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+        fx.store.undo(&fx.account.id).unwrap();
+
+        let read = || {
+            fx.store
+                .unsent_compose_drafts(&fx.account.id)
+                .unwrap()
+                .remove(0)
+        };
+        let restored = read();
+        assert_eq!(restored.body.trim_end(), incomplete);
+        assert!(restored.not_on_server && restored.server_save_failed);
+        assert_eq!(restored.unavailable_attachments, ["chart.png"]);
+        assert_eq!(fx.replay().sent, 0);
+        assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+
+        queue_draft_body(&hub, "Attachment reference removed.");
+        assert!(fx.replay().draft_copy_placed);
+        assert!(!read().not_on_server);
+    }
 }
 
 #[test]

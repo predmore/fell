@@ -767,11 +767,15 @@ impl Session {
                 let row = self
                     .cursor_thread()
                     .filter(|row| self.in_drafts() && row.not_on_server)?;
-                Some(if row.server_save_failed {
-                    &*DRAFT_SAVE_FAILED
-                } else {
-                    &*DRAFT_NOT_ON_SERVER
-                })
+                Some(
+                    if let Some(notice) = row.draft_attachment_notice.as_deref() {
+                        notice
+                    } else if row.server_save_failed {
+                        &*DRAFT_SAVE_FAILED
+                    } else {
+                        &*DRAFT_NOT_ON_SERVER
+                    },
+                )
             })
             .or(self.all_inboxes_read_notice.as_ref())
     }
@@ -4271,6 +4275,7 @@ mod tests {
             server_draft: None,
             not_on_server: false,
             server_save_failed: false,
+            draft_attachment_notice: None,
         }
     }
 
@@ -6601,6 +6606,7 @@ mod tests {
                 server_draft: None,
                 not_on_server: false,
                 server_save_failed: false,
+                draft_attachment_notice: None,
                 ..dated(id, date)
             })
             .collect();

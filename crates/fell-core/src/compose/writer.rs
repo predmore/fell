@@ -119,8 +119,8 @@ fn persist_mailbox_with_server(
     }
     if let Some(wake) = server {
         let receipt = super::server::queue(&store, folder, &draft, wake);
-        let failure = (receipt == SaveReceipt::ServerFailed)
-            .then(|| super::digest::sha256(mailbox.review.text.as_bytes()));
+        let failure =
+            (receipt == SaveReceipt::ServerFailed).then(|| draft.saved_edit_digest(review));
         // A queued server save clears any earlier failure in its transaction.
         if !matches!(receipt, SaveReceipt::Server(_))
             && let Err(err) =
