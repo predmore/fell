@@ -1,0 +1,2 @@
+qa web start width=600 images=false wide=false folds=false replacing=None
+qa web start width=600 images=true wide=false folds=false replacing=None
