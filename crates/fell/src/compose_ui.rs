@@ -8969,12 +8969,10 @@ mod tests {
 
     #[test]
     fn canceled_leader_groups_leave_the_current_notice_and_actions_update_it() {
-        let folder = tempfile::tempdir().unwrap();
-        let hub = std::sync::Arc::new(fell_core::compose::DraftHub::new());
+        let (_root, folder, hub) = compose_review_fixture("Review notes\n");
         let mut app = gpui::TestAppContext::single();
-        let (view, cx) = app.add_window_view(|_, cx| {
-            super::ComposeView::new(hub, "draft", folder.path().into(), cx)
-        });
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub, "draft", folder, cx));
         view.update(cx, |view, cx| {
             view.status = "kept the edit".into();
             for key in ["c", "m", "a", "?"] {
