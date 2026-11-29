@@ -754,8 +754,9 @@ impl Session {
     pub fn status_notice(&self) -> Option<&Toast> {
         static DRAFT_NOT_ON_SERVER: std::sync::LazyLock<Toast> =
             std::sync::LazyLock::new(|| Toast::plain(crate::present::DRAFT_SAVE_PREFIX, false));
-        static DRAFT_SAVE_FAILED: std::sync::LazyLock<Toast> =
-            std::sync::LazyLock::new(|| Toast::plain("Draft not on server · edit to retry", true));
+        static DRAFT_SAVE_FAILED: std::sync::LazyLock<Toast> = std::sync::LazyLock::new(|| {
+            Toast::plain(fell_core::compose::SERVER_DRAFT_SAVE_FAILED, true)
+        });
         self.attachment_retry_notice
             .as_ref()
             .or(self.toast.as_ref())

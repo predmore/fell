@@ -560,25 +560,14 @@ pub const DRAFT_STATUS_WIDE: f32 = 640.;
 pub const DRAFT_SAVE_PREFIX: &str = "Draft not on server";
 
 pub fn is_draft_save_warning(text: &str) -> bool {
-    text.strip_prefix(DRAFT_SAVE_PREFIX)
-        .is_some_and(|tail| tail.starts_with(" · kept in Fell"))
+    text.starts_with(fell_core::compose::SERVER_DRAFT_SAVE_FAILED)
+        || is_pending_draft_save_warning(text)
 }
 
 pub fn is_pending_draft_save_warning(text: &str) -> bool {
     use fell_core::compose::{SERVER_DRAFT_SAVE_DELAYED, SERVER_DRAFT_SAVE_RETRYING};
 
     text.starts_with(SERVER_DRAFT_SAVE_RETRYING) || text.starts_with(SERVER_DRAFT_SAVE_DELAYED)
-}
-
-pub fn draft_status_text(text: &str, width: f32) -> std::borrow::Cow<'_, str> {
-    if width < DRAFT_STATUS_WIDE
-        && let Some(rest) = text
-            .strip_prefix(DRAFT_SAVE_PREFIX)
-            .and_then(|rest| rest.strip_prefix(" · kept in Fell"))
-    {
-        return format!("{DRAFT_SAVE_PREFIX}{rest}").into();
-    }
-    text.into()
 }
 
 pub fn draft_id_from_row(id: &str) -> Option<&str> {

@@ -13423,13 +13423,13 @@ fn status_bar(
                 }
         };
         let room = (width - used).max(0.0);
-        let text = present::draft_status_text(&toast.text, width);
+        let text = toast.text.as_str();
         let notice_size = if narrow
             && toast.alert
             && toast.label.is_none()
             && (hint.is_none() || !toast.text.contains('“'))
         {
-            let natural = bar_px(window, &text, size, ui) + tail_width(size);
+            let natural = bar_px(window, text, size, ui) + tail_width(size);
             if natural > room {
                 (size * (room - 2.).max(0.) / natural).max(11.)
             } else {
@@ -13441,7 +13441,7 @@ fn status_bar(
         let room = (room - tail_width(notice_size)).max(0.0);
         let measure = |text: &str| bar_px(window, text, notice_size, ui);
         let text = toast.label.as_ref().map_or_else(
-            || present::fit_notice(&text, room, measure),
+            || present::fit_notice(text, room, measure),
             |label| label.fit(room, measure),
         );
         #[cfg(test)]

@@ -7,9 +7,9 @@ use crate::{Result, Store, diagnostic, outbox};
 
 pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
 
-pub const SERVER_DRAFT_SAVE_FAILED: &str = "Draft not on server · kept in Fell · edit to retry";
-pub const SERVER_DRAFT_SAVE_RETRYING: &str = "Draft not on server · kept in Fell · retrying";
-pub const SERVER_DRAFT_SAVE_DELAYED: &str = "Draft not on server · kept in Fell · still saving";
+pub const SERVER_DRAFT_SAVE_FAILED: &str = "Draft not on server · edit to retry";
+pub const SERVER_DRAFT_SAVE_RETRYING: &str = "Draft not on server · retrying";
+pub const SERVER_DRAFT_SAVE_DELAYED: &str = "Draft not on server · still saving";
 
 /// What the writer saved for one exact editor revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

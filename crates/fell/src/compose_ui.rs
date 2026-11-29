@@ -6522,7 +6522,7 @@ fn status_bar(
         None if idle => (recipient_note.as_str(), colors.fg, 1.),
         None => notice_opacity.map_or((note, colors.fg, 1.), |alpha| (note, colors.dim, alpha)),
     };
-    let message = crate::present::draft_status_text(message, width);
+    let message = std::borrow::Cow::Borrowed(message);
     let log_key = saved
         .is_some_and(|(status, _)| status == DraftSaveStatus::ServerFailed)
         .then(|| crate::keymap::binding_text(keymap, crate::keymap::Action::OpenDiagnosticLog));
