@@ -400,6 +400,21 @@ pub(crate) enum ReplyToVerification<'a> {
     Absent(&'a [RemoteId]),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FetchedPartsInput<'a> {
+    pub(crate) requested: &'a MessageId,
+    pub(crate) parts: Option<&'a crate::MessageParts>,
+    pub(crate) copy: Option<&'a RemoteId>,
+    pub(crate) original: Option<&'a MessageId>,
+}
+
+#[derive(Default)]
+pub(crate) struct StoredPartsReport {
+    pub(crate) recorded: usize,
+    pub(crate) skipped: Vec<MessageId>,
+    filled: usize,
+}
+
 /// On-disk mailbox. The UI reads this; sync writes it.
 pub struct Store {
     /// File-backed stores fill body vectors here. In-memory stores leave this
@@ -1844,28 +1859,30 @@ impl Store {
         fetched: &[(MessageId, Option<crate::MessageParts>)],
         foreground: bool,
     ) -> Result<usize> {
-        self.store_fetched_parts_from(
-            account_id,
-            fetched.iter().map(|(id, parts)| (id, parts.as_ref(), None)),
-            foreground,
-        )
+        Ok(self
+            .store_fetched_parts_from(
+                account_id,
+                fetched.iter().map(|(id, parts)| FetchedPartsInput {
+                    requested: id,
+                    parts: parts.as_ref(),
+                    copy: None,
+                    original: None,
+                }),
+                foreground,
+            )?
+            .filled)
     }
 
     pub(crate) fn store_fetched_parts_from<'a>(
         &self,
         account_id: &AccountId,
-        fetched: impl Iterator<
-            Item = (
-                &'a MessageId,
-                Option<&'a crate::MessageParts>,
-                Option<&'a RemoteId>,
-            ),
-        >,
+        fetched: impl Iterator<Item = FetchedPartsInput<'a>>,
         foreground: bool,
-    ) -> Result<usize> {
+    ) -> Result<StoredPartsReport> {
         // Deflate and render before the write lock: archive and mark-read wait on it.
         let compressed: Vec<_> = fetched
-            .map(|(message_id, parts, copy)| {
+            .map(|input| {
+                let parts = input.parts;
                 let stored = parts.map(bodies::StoredParts::new).unwrap_or_default();
                 let full_snippet = parts.and_then(crate::imap::html_only_snippet_text);
                 let plain = parts.and_then(|parts| parts.plain.as_deref());
@@ -1892,11 +1909,11 @@ impl Store {
                     let fingerprint = fingerprint_of(Some(&body));
                     (body, snippet, fingerprint)
                 });
-                (message_id, copy, stored, full_snippet, text)
+                (input, stored, full_snippet, text)
             })
             .collect();
         if compressed.is_empty() {
-            return Ok(0);
+            return Ok(StoredPartsReport::default());
         }
         // A CID-only answer can require inspecting the kept HTML again.
         // Snapshot that input before contending for the mailbox write lock.
@@ -1906,9 +1923,8 @@ impl Store {
         )?;
         let repairs = compressed
             .iter()
-            .map(|(id, copy, parts, ..)| {
-                let Some((canonical, _)) = fetched_parts_target(&read, account_id, id, *copy)?
-                else {
+            .map(|(input, parts, ..)| {
+                let Some((canonical, _)) = fetched_parts_target(&read, account_id, *input)? else {
                     return Ok(None);
                 };
                 bodies::cid_upgrade::prepare_fetched(
@@ -1926,13 +1942,10 @@ impl Store {
             self.lock_wait
                 .behind_waiting_writes(|| immediate_transaction(&self.conn))?
         };
-        let mut filled = 0;
-        for ((message_id, copy, parts, full_snippet, text), repair) in
-            compressed.iter().zip(repairs)
-        {
-            let Some((canonical, source)) =
-                fetched_parts_target(&tx, account_id, message_id, *copy)?
-            else {
+        let mut report = StoredPartsReport::default();
+        for ((input, parts, full_snippet, text), repair) in compressed.iter().zip(repairs) {
+            let Some((canonical, source)) = fetched_parts_target(&tx, account_id, *input)? else {
+                report.skipped.push(input.requested.clone());
                 continue;
             };
             if parts.mime_parts().is_some() && list_echoes::has_source(&tx, account_id, &source)? {
@@ -1950,12 +1963,21 @@ impl Store {
                     full_snippet.as_deref(),
                 )?;
             }
-            if bodies::cid_upgrade::apply_fetched(&tx, account_id, &canonical, repair)? {
-                bodies::refresh_sender_attestation(&tx, account_id, &canonical, parts)?;
-                continue;
+            use bodies::cid_upgrade::FetchedCid;
+            match bodies::cid_upgrade::apply_fetched(&tx, account_id, &canonical, repair)? {
+                FetchedCid::FullBody => {}
+                FetchedCid::Recorded => {
+                    bodies::refresh_sender_attestation(&tx, account_id, &canonical, parts)?;
+                    report.recorded += 1;
+                    continue;
+                }
+                FetchedCid::Stale => {
+                    report.skipped.push(input.requested.clone());
+                    continue;
+                }
             }
             if parts.has_body() {
-                filled += 1;
+                report.filled += 1;
             }
             let listed = bodies::write(&tx, account_id, &canonical, parts, bodies::Write::FillGap)?;
             if let Some((body, snippet, fingerprint)) = text {
@@ -1983,9 +2005,10 @@ impl Store {
                 // The first list replaces flags an older classifier set.
                 set_attachments_from_list(&tx, account_id, &canonical, list)?;
             }
+            report.recorded += 1;
         }
         tx.commit()?;
-        Ok(filled)
+        Ok(report)
     }
 
     fn canonical_id(
@@ -2547,16 +2570,32 @@ fn fill_fetched_body_text(
 fn fetched_parts_target(
     conn: &Connection,
     account: &AccountId,
-    requested: &MessageId,
-    copy: Option<&RemoteId>,
+    input: FetchedPartsInput<'_>,
 ) -> Result<Option<(String, String)>> {
-    if let Some(copy) = copy {
-        return copies::fetched_source(conn, account, copy);
+    if let Some(copy) = input.copy
+        && let Some(target) = copies::fetched_source(conn, account, copy)?
+    {
+        return Ok(Some(target));
     }
-    Ok(
-        canonical_id_on(conn, account, requested)?
-            .map(|canonical| (canonical, requested.0.clone())),
-    )
+    let Some(canonical) = canonical_id_on(conn, account, input.requested)? else {
+        return Ok(None);
+    };
+    if let Some(copy) = input.copy {
+        // A MOVE may retire the fetched UID. The fetched Message-ID must
+        // still name this row, or a split could give it the other body.
+        // Without a Message-ID, only the row's own recorded UID suffices.
+        let matches = if let Some(original) = input.original {
+            canonical_id_on(conn, account, original)?.as_ref() == Some(&canonical)
+        } else {
+            conn.prepare_cached(
+                "SELECT 1 FROM messages WHERE account_id = ?1 AND message_id = ?2 AND remote_id = ?3",
+            )?.exists(params![account.as_str(), canonical, copy.0])?
+        };
+        if !matches || list_echoes::has_source(conn, account, &canonical)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((canonical, input.requested.0.clone())))
 }
 
 fn arrival_without_body(
@@ -4059,8 +4098,6 @@ fn find_stored(
 
 /// Six hours. A list echo of one send, not next week's copy of the same text.
 const LIST_ECHO_WINDOW_SECS: i64 = 6 * 60 * 60;
-/// A repeated boilerplate body can index many otherwise plausible posts.
-const MAX_REWRITE_CANDIDATES: usize = 16;
 
 struct ListCollapse {
     row: Arrival,
@@ -4109,7 +4146,6 @@ fn find_list_collapse(
     let incoming_list = list_is_set(&message.list_id);
     let mut incoming_keys = None;
     let mut fallback_roles = None;
-    let mut rewrites = 0;
     let mut found = None;
     for row in rows {
         let stored = row?;
@@ -4168,10 +4204,6 @@ fn find_list_collapse(
             };
             match sent_side {
                 Some(incoming_is_sent) if !short => {
-                    rewrites += 1;
-                    if rewrites > MAX_REWRITE_CANDIDATES {
-                        return Ok(None);
-                    }
                     let Some(dependencies) = list_echoes::matching_parents(conn, message, &stored)?
                     else {
                         continue;
@@ -4187,6 +4219,8 @@ fn find_list_collapse(
                 _ => {}
             }
         }
+        // The indexed fingerprint window bounds the search. Only a second
+        // match that survives the header check can make the first ambiguous.
         if found.is_some() {
             return Ok(None);
         }
@@ -9322,6 +9356,39 @@ mod tests {
     }
 
     #[test]
+    fn sent_echo_joins_the_only_match_among_many_disjoint_rewrites() {
+        for match_first in [true, false] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (mut sent, echo) = sent_and_rewritten_echo();
+            sent.headers.date_unix = if match_first { 1 } else { 30 };
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let list_parent = msg(
+                "patch-list@x",
+                None,
+                Some("patch@x"),
+                "Separate parent id",
+                "Forwarded patch",
+            );
+            let mut messages = vec![root, list_parent, sent.clone()];
+            for index in 0..18 {
+                let id = format!("independent-parent-{index}@x");
+                messages.push(msg(&id, None, None, "Patch", &id));
+                let mut decoy = sent.clone();
+                decoy.headers.message_id = MessageId::new(format!("independent-sent-{index}@x"));
+                decoy.headers.in_reply_to = Some(MessageId::new(&id));
+                decoy.headers.references = vec![MessageId::new(&id)];
+                decoy.headers.date_unix = 2 + index;
+                decoy.remote_id = RemoteId(format!("imap:1:{}:Sent", index + 100));
+                messages.push(decoy);
+            }
+            echo_delta(&store, messages);
+            echo_delta(&store, vec![echo]);
+            assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        }
+    }
+
+    #[test]
     fn repeated_references_do_not_exhaust_the_sent_echo_walk() {
         let store = Store::open_in_memory().unwrap();
         store.upsert_account(&account()).unwrap();
@@ -9658,7 +9725,12 @@ mod tests {
             store
                 .store_fetched_parts_from(
                     &account().id,
-                    std::iter::once((&request.message_id, Some(&parts), request.copies.first())),
+                    std::iter::once(FetchedPartsInput {
+                        requested: &request.message_id,
+                        parts: Some(&parts),
+                        copy: request.copies.first(),
+                        original: Some(&echo.headers.message_id),
+                    }),
                     false,
                 )
                 .unwrap();
@@ -9673,6 +9745,55 @@ mod tests {
                     .html,
                 parts.html,
             );
+            assert!(
+                store
+                    .message_body(&account().id, &sent.headers.message_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn sent_echo_does_not_store_a_vanished_alias_uid_on_the_requested_keeper() {
+        for split_first in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+            if split_first {
+                echo_delta(&store, vec![other.clone()]);
+            }
+            store
+                .conn
+                .execute(
+                    "UPDATE message_copies SET uid = 33 WHERE mailbox = 'INBOX' AND uid = 3",
+                    [],
+                )
+                .unwrap();
+            let parts = crate::MessageParts {
+                html: Some("<p>List version</p>".into()),
+                ..Default::default()
+            };
+            let report = store
+                .store_fetched_parts_from(
+                    &account().id,
+                    std::iter::once(FetchedPartsInput {
+                        requested: &sent.headers.message_id,
+                        parts: Some(&parts),
+                        copy: Some(&echo.remote_id),
+                        original: Some(&echo.headers.message_id),
+                    }),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(report.recorded, 0);
+            assert_eq!(report.skipped, [sent.headers.message_id.clone()]);
+            if !split_first {
+                echo_delta(&store, vec![other]);
+            }
             assert!(
                 store
                     .message_body(&account().id, &sent.headers.message_id)

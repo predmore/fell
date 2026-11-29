@@ -8,7 +8,7 @@ use crate::imap::decode_cursor;
 use crate::message::{MessageId, MessageParts, RemoteId};
 pub use crate::store::inbox_arrivals::InboxArrival;
 use crate::store::inbox_arrivals::Observer;
-use crate::store::{BodyRequest, ReplyToVerification, Store};
+use crate::store::{BodyRequest, FetchedPartsInput, ReplyToVerification, Store};
 
 /// Messages per backfill batch. Each batch is one fetch and one commit.
 const BODY_BATCH: usize = 200;
@@ -521,12 +521,15 @@ impl ReaderBodyFetcher {
                 answer.parts.is_some()
             });
             if !fetched.is_empty() {
-                store.store_fetched_parts_from(
+                let report = store.store_fetched_parts_from(
                     &account,
                     fetched.iter().map(FetchedParts::borrow),
                     true,
                 )?;
-                stored();
+                failed.extend(report.skipped);
+                if report.recorded != 0 {
+                    stored();
+                }
             }
         }
         // A size cap can leave the full source withheld. That is only a
@@ -613,19 +616,26 @@ fn fetch_bodies(
     let results = collect_bodies(wanted, backend.trust_verified_sender_header(), |copies| {
         backend.fetch_bodies(copies)
     })?;
-    store.store_fetched_parts_from(account_id, results.iter().map(FetchedParts::borrow), false)?;
-    Ok(results.len())
+    Ok(store
+        .store_fetched_parts_from(account_id, results.iter().map(FetchedParts::borrow), false)?
+        .recorded)
 }
 
 struct FetchedParts {
     id: MessageId,
     copy: Option<RemoteId>,
+    original: Option<MessageId>,
     parts: Option<MessageParts>,
 }
 
 impl FetchedParts {
-    fn borrow(&self) -> (&MessageId, Option<&MessageParts>, Option<&RemoteId>) {
-        (&self.id, self.parts.as_ref(), self.copy.as_ref())
+    fn borrow(&self) -> FetchedPartsInput<'_> {
+        FetchedPartsInput {
+            requested: &self.id,
+            parts: self.parts.as_ref(),
+            copy: self.copy.as_ref(),
+            original: self.original.as_ref(),
+        }
     }
 }
 
@@ -658,19 +668,20 @@ fn collect_bodies(
             };
             match answers.remove(asked) {
                 // Parsed one at a time, so each source is dropped once read.
-                Some(Some(raw)) => results.push(FetchedParts {
-                    id: request.message_id.clone(),
-                    copy: Some(asked.clone()),
-                    parts: Some(if trusted {
-                        crate::imap::parts_from_trusted_raw(&raw)
-                    } else {
-                        crate::imap::parts_from_raw(&raw)
-                    }),
-                }),
+                Some(Some(raw)) => {
+                    let (original, parts) = crate::imap::rfc822::fetched_body_parts(&raw, trusted);
+                    results.push(FetchedParts {
+                        id: request.message_id.clone(),
+                        copy: Some(asked.clone()),
+                        original,
+                        parts: Some(parts),
+                    });
+                }
                 Some(None) if round + 1 < request.copies.len() => next.push(request),
                 Some(None) => results.push(FetchedParts {
                     id: request.message_id.clone(),
                     copy: None,
+                    original: None,
                     parts: None,
                 }),
                 None => capped = true,
@@ -744,55 +755,54 @@ mod tests {
         assert_eq!(store.list_threads(&account.id).unwrap().len(), 1);
     }
 
+    struct Source<'a> {
+        raw: &'a [u8],
+        trusted: bool,
+        before_answer: &'a dyn Fn(),
+    }
+
+    impl MailBackend for Source<'_> {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Imap
+        }
+
+        fn trust_verified_sender_header(&self) -> bool {
+            self.trusted
+        }
+
+        fn fetch_changes(
+            &self,
+            _: Option<&crate::backend::SyncCursor>,
+        ) -> Result<crate::backend::MailboxDelta> {
+            Ok(Default::default())
+        }
+
+        fn fetch_bodies(&self, copies: &[RemoteId]) -> Result<Vec<crate::backend::FetchedBody>> {
+            (self.before_answer)();
+            Ok(copies
+                .iter()
+                .map(|remote_id| crate::backend::FetchedBody {
+                    remote_id: remote_id.clone(),
+                    raw: Some(self.raw.to_vec()),
+                })
+                .collect())
+        }
+
+        fn submit_draft(&self, _: crate::send::Draft) -> Result<crate::send::PendingSend> {
+            unreachable!()
+        }
+
+        fn confirm_send(
+            &self,
+            _: crate::send::PendingSend,
+            _: crate::send::UserSendConfirmation,
+        ) -> Result<crate::send::SentMessage> {
+            unreachable!()
+        }
+    }
+
     #[test]
     fn body_fetches_keep_attestation_until_a_trusted_refresh_clears_it() {
-        struct Source<'a> {
-            raw: &'a [u8],
-            trusted: bool,
-        }
-
-        impl MailBackend for Source<'_> {
-            fn kind(&self) -> BackendKind {
-                BackendKind::Imap
-            }
-
-            fn trust_verified_sender_header(&self) -> bool {
-                self.trusted
-            }
-
-            fn fetch_changes(
-                &self,
-                _: Option<&crate::backend::SyncCursor>,
-            ) -> Result<crate::backend::MailboxDelta> {
-                Ok(Default::default())
-            }
-
-            fn fetch_bodies(
-                &self,
-                copies: &[RemoteId],
-            ) -> Result<Vec<crate::backend::FetchedBody>> {
-                Ok(copies
-                    .iter()
-                    .map(|remote_id| crate::backend::FetchedBody {
-                        remote_id: remote_id.clone(),
-                        raw: Some(self.raw.to_vec()),
-                    })
-                    .collect())
-            }
-
-            fn submit_draft(&self, _: crate::send::Draft) -> Result<crate::send::PendingSend> {
-                unreachable!()
-            }
-
-            fn confirm_send(
-                &self,
-                _: crate::send::PendingSend,
-                _: crate::send::UserSendConfirmation,
-            ) -> Result<crate::send::SentMessage> {
-                unreachable!()
-            }
-        }
-
         let store = Store::open_in_memory().unwrap();
         let account = Account {
             id: AccountId("a1".into()),
@@ -825,7 +835,11 @@ mod tests {
         let fetch = |raw, trusted| {
             fetch_bodies(
                 &account.id,
-                &Source { raw, trusted },
+                &Source {
+                    raw,
+                    trusted,
+                    before_answer: &|| {},
+                },
                 &store,
                 std::slice::from_ref(&request),
             )
@@ -841,5 +855,63 @@ mod tests {
         assert_eq!(attestation().as_deref(), Some("sender@example.test"));
         fetch(plain, true);
         assert_eq!(attestation(), None);
+    }
+
+    #[test]
+    fn body_fetches_record_moved_copies_and_count_only_stored_answers() {
+        for (expunged, invalid_remote) in [(false, false), (true, false), (false, true)] {
+            let store = Store::open_in_memory().unwrap();
+            let account = Account {
+                id: AccountId("a1".into()),
+                display_name: "Reader".into(),
+                email: "reader@example.test".into(),
+                backend_kind: BackendKind::Imap,
+            };
+            store.upsert_account(&account).unwrap();
+            let raw = b"From: sender@example.test\r\nMessage-ID: <m@example.test>\r\n\r\nBody";
+            let mut message =
+                crate::imap::to_message(&account.id, "INBOX", "INBOX", 1, 1, &[], raw);
+            message.parts = None;
+            store.upsert_message(&message).unwrap();
+            let request = BodyRequest {
+                message_id: message.headers.message_id.clone(),
+                copies: vec![if invalid_remote {
+                    RemoteId("legacy remote".into())
+                } else {
+                    message.remote_id
+                }],
+            };
+            let before_answer = || {
+                if expunged {
+                    store
+                        .delete_message(&account.id, &request.message_id)
+                        .unwrap();
+                } else {
+                    store.conn.execute(
+                        "UPDATE message_copies SET folder = 'Archive', mailbox = 'Archive', uid = 2",
+                        [],
+                    ).unwrap();
+                }
+            };
+            let count = fetch_bodies(
+                &account.id,
+                &Source {
+                    raw,
+                    trusted: false,
+                    before_answer: &before_answer,
+                },
+                &store,
+                std::slice::from_ref(&request),
+            )
+            .unwrap();
+            assert_eq!(count, usize::from(!expunged));
+            let parts = store
+                .message_body(&account.id, &request.message_id)
+                .unwrap();
+            assert_eq!(
+                parts.and_then(|parts| parts.plain).as_deref(),
+                if expunged { None } else { Some("Body") }
+            );
+        }
     }
 }
