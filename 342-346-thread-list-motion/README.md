@@ -8,7 +8,9 @@ The baseline is `171b8693993d`. The slowed recordings use `36c28cf6f670`. Both b
 | Catppuccin Latte | [PNG](light-before.png) | [PNG](light-after.png) | [Picker and batch](light-motion.mp4) |
 | Tokyo Night, 490 px | [PNG](narrow-before.png) | [PNG](narrow-after.png) | [Enter, Esc, folders, and far jump](narrow-motion.mp4) · [Picker and batch](narrow-batch-motion.mp4) |
 
-## Frame sequences
+## Round 1 frame sequences
+
+The independent UX score was 7/10. The judge flagged crowded restored rows, empty selection bands, and a brightness flash when undo returned to the held reader.
 
 Each sheet reads left to right, top to bottom. The accompanying recordings and frame logs show the whole flow.
 
@@ -28,3 +30,14 @@ Both runs began with three GUI builds and two light builds on the shared OrbStac
 | --- | --- | --- | --- |
 | Baseline | [JSONL](baseline-perf.jsonl) | [JSONL](baseline-perf-trace.jsonl) | [TSV](baseline-perf-wchan.tsv) |
 | Candidate | [JSONL](candidate-perf.jsonl) | [JSONL](candidate-perf-trace.jsonl) | [TSV](candidate-perf-wchan.tsv) |
+
+### Quiet replay
+
+The same replay ran again with the shared build queue drained. The candidate was `36c28cf6f670`. Median UI CPU for two narrow Enter frames fell by about half. Across three `s` frames, the medians were nearly equal. The baseline did not label read-ahead work. The candidate's 94 tagged frames included visible pane paint and still exceeded the 3 ms warm-frame target.
+
+In both runs the read-ahead lane was in `futex_wait` for more than 99% of its samples. Across the sampled `g` and `s` frames, prepaint wall time minus total frame CPU did not expose a 10 ms lower bound on off-CPU wait. This replay did not isolate the stall reported in #192.
+
+| Build | Frame log | Trace | Thread wait channels |
+| --- | --- | --- | --- |
+| Baseline | [JSONL](baseline-quiet.jsonl) | [JSONL](baseline-quiet-trace.jsonl) | [TSV](baseline-quiet-wchan.tsv) |
+| Candidate | [JSONL](candidate-quiet.jsonl) | [JSONL](candidate-quiet-trace.jsonl) | [TSV](candidate-quiet-wchan.tsv) |
