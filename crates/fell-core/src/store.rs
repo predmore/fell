@@ -10792,6 +10792,116 @@ mod tests {
     }
 
     #[test]
+    fn sent_echo_keeps_copy_evidence_across_a_verified_endpoint_return() {
+        use crate::backend::{CopyLink, FlagUpdate, FolderRemoval, RemovalKind, Settle};
+
+        for legacy in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("mail.sqlite");
+            let store = Store::open(&path).unwrap();
+            let account = account();
+            let mut original = crate::AccountConfig::bridge(
+                &account.email,
+                "mailbox",
+                crate::PasswordSource::Command("exit 1".into()),
+            );
+            original.id = account.id.0.clone();
+            let mut other_endpoint = original.clone();
+            other_endpoint.port += 1;
+            store.configure_connection(&original).unwrap();
+            store.observe_imap_server(&original).unwrap();
+
+            let (mut sent, echo) = sent_and_rewritten_echo();
+            sent.folders.push("INBOX".into());
+            let mut inbox = sent.clone();
+            inbox.folders = vec!["INBOX".into()];
+            inbox.remote_id = RemoteId("imap:1:11:INBOX".into());
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, inbox, sent, echo.clone()]);
+            let link = |remote_id| CopyLink {
+                message_id: echo.headers.message_id.clone(),
+                flags: FlagUpdate {
+                    remote_id,
+                    unread: None,
+                    flagged: None,
+                    keywords: None,
+                    delivery_keywords: None,
+                    modseq: None,
+                },
+                internal_date: None,
+            };
+            let list_copy = RemoteId("imap:1:13:Lists".into());
+            let apply = |store: &Store, delta| store.apply_delta(&account.id, &delta).unwrap();
+            apply(
+                &store,
+                MailboxDelta {
+                    links: vec![link(list_copy.clone())],
+                    removals: vec![FolderRemoval {
+                        mailbox: "INBOX".into(),
+                        folder: "INBOX".into(),
+                        kind: RemovalKind::Vanished {
+                            uidvalidity: 1,
+                            ranges: vec![(3, 3)],
+                        },
+                    }],
+                    ..Default::default()
+                },
+            );
+
+            store.configure_connection(&other_endpoint).unwrap();
+            store.observe_imap_server(&other_endpoint).unwrap();
+            let placed = |store: &Store| {
+                copies::fetched_source(&store.conn, &account.id, &list_copy).unwrap()
+            };
+            assert_eq!(placed(&store), None);
+            if legacy {
+                store
+                    .conn
+                    .execute_batch(
+                        "ALTER TABLE parked_message_copies DROP COLUMN source_message_id;
+                     ALTER TABLE parked_copy_orphans DROP COLUMN source_ids;",
+                    )
+                    .unwrap();
+            }
+            drop(store);
+            let store = Store::open(&path).unwrap();
+            store.configure_connection(&original).unwrap();
+            assert_eq!(placed(&store), None);
+            store.observe_imap_server(&original).unwrap();
+            assert_eq!(
+                placed(&store),
+                Some((
+                    "sent@x".into(),
+                    if legacy { "sent@x" } else { "echo@x" }.into()
+                ))
+            );
+            apply(
+                &store,
+                MailboxDelta {
+                    messages: vec![other],
+                    links: vec![link(RemoteId("imap:1:33:INBOX".into()))],
+                    settle: Settle::KeepRows,
+                    ..Default::default()
+                },
+            );
+            if legacy {
+                assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+                apply(
+                    &store,
+                    MailboxDelta {
+                        settle: Settle::All,
+                        ..Default::default()
+                    },
+                );
+            } else {
+                assert_eq!(placed(&store), Some(("echo@x".into(), "echo@x".into())));
+            }
+            assert_eq!(alias_target(&store, "echo@x"), None);
+        }
+    }
+
+    #[test]
     fn sent_echo_retries_when_only_a_copy_mailbox_becomes_a_view() {
         for owner in ["sent@x", "echo@x"] {
             let store = Store::open_in_memory().unwrap();

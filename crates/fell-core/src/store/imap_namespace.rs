@@ -67,6 +67,19 @@ impl Store {
 const COPY_COLUMNS: &str = "account_id, mailbox, uidvalidity, uid, message_id, folder,
     modseq, seen, flagged, seen_handled, keywords";
 const ORPHAN_COLUMNS: &str = "account_id, message_id, folder";
+// NULL means there is no complete set of original Message-IDs for this
+// removal. Keep the evidence with its parked row and server.
+const ORPHAN_SOURCES: &str = "CASE WHEN p.sources_known THEN nullif((
+    SELECT json_group_array(s.source_message_id) FROM copy_orphan_sources s
+    WHERE s.account_id = p.account_id AND s.message_id = p.message_id AND s.folder = p.folder
+), '[]') END";
+
+fn ensure_parked_column(conn: &Connection, table: &str, column: &str) -> Result<()> {
+    if !super::bodies::has_column(conn, table, column)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+    }
+    Ok(())
+}
 
 fn park(conn: &Connection, config: &AccountConfig, endpoint: Option<&str>) -> Result<()> {
     let id = &config.id;
@@ -86,19 +99,25 @@ fn park(conn: &Connection, config: &AccountConfig, endpoint: Option<&str>) -> Re
         )?;
     if server.is_some() || has_unverified_copies {
         let server = server.unwrap_or("unverified");
-        for (table, columns) in [
-            ("message_copies", COPY_COLUMNS),
-            ("copy_orphans", ORPHAN_COLUMNS),
+        for (table, columns, evidence, value) in [
+            (
+                "message_copies",
+                COPY_COLUMNS,
+                "source_message_id",
+                "p.source_message_id",
+            ),
+            ("copy_orphans", ORPHAN_COLUMNS, "source_ids", ORPHAN_SOURCES),
         ] {
             conn.execute_batch(&format!(
                 "CREATE TABLE IF NOT EXISTS parked_{table} AS
-                 SELECT '' AS server, {columns} FROM {table} WHERE 0;
+                 SELECT '' AS server, {columns}, CAST(NULL AS TEXT) AS {evidence} FROM {table} WHERE 0;
                  CREATE INDEX IF NOT EXISTS parked_{table}_server ON parked_{table}(account_id, server);"
             ))?;
+            ensure_parked_column(conn, &format!("parked_{table}"), evidence)?;
             conn.execute(
                 &format!(
-                    "INSERT INTO parked_{table} (server, {columns})
-                          SELECT ?2, {columns} FROM {table} WHERE account_id = ?1"
+                    "INSERT INTO parked_{table} (server, {columns}, {evidence})
+                          SELECT ?2, {columns}, {value} FROM {table} p WHERE account_id = ?1"
                 ),
                 params![id, server],
             )?;
@@ -134,38 +153,76 @@ fn park(conn: &Connection, config: &AccountConfig, endpoint: Option<&str>) -> Re
 }
 
 fn restore_copies(conn: &Connection, id: &str, server: &str) -> Result<()> {
-    for (table, columns) in [
-        ("message_copies", COPY_COLUMNS),
-        ("copy_orphans", ORPHAN_COLUMNS),
-    ] {
-        if !super::copies::table_exists(conn, &format!("parked_{table}"))? {
-            continue;
-        }
-        // A merge on the intervening server may have turned this ID into an alias.
+    if super::copies::table_exists(conn, "parked_message_copies")? {
+        ensure_parked_column(conn, "parked_message_copies", "source_message_id")?;
+        // The original may now have its own row or a different keeper. Old
+        // parked copies only carry their previous owner.
         conn.execute(
             &format!(
-                "UPDATE parked_{table} AS p SET message_id = (
-                        SELECT canonical_message_id FROM message_aliases a
-                        WHERE a.account_id = p.account_id AND a.message_id = p.message_id
-                      ) WHERE account_id = ?1 AND server = ?2 AND EXISTS (
-                        SELECT 1 FROM message_aliases a
-                        WHERE a.account_id = p.account_id AND a.message_id = p.message_id)"
+                "INSERT OR IGNORE INTO message_copies ({COPY_COLUMNS}, source_message_id)
+                 SELECT p.account_id, p.mailbox, p.uidvalidity, p.uid, m.message_id, p.folder,
+                        p.modseq, p.seen, p.flagged, p.seen_handled, p.keywords, p.source_message_id
+                 FROM parked_message_copies p CROSS JOIN messages m
+                   ON m.account_id = p.account_id AND m.message_id = coalesce(
+                        (SELECT src.message_id FROM messages src
+                         WHERE src.account_id = p.account_id AND src.message_id = p.source_message_id),
+                        (SELECT a.canonical_message_id FROM message_aliases a
+                         WHERE a.account_id = p.account_id AND a.message_id = p.source_message_id),
+                        (SELECT a.canonical_message_id FROM message_aliases a
+                         WHERE a.account_id = p.account_id AND a.message_id = p.message_id),
+                        p.message_id
+                   )
+                 WHERE p.account_id = ?1 AND p.server = ?2"
             ),
             params![id, server],
         )?;
         conn.execute(
-            &format!(
-                "INSERT OR IGNORE INTO {table} ({columns})
-                      SELECT {columns} FROM parked_{table} p WHERE account_id = ?1 AND server = ?2
-                        AND EXISTS (SELECT 1 FROM messages m
-                          WHERE m.account_id = p.account_id AND m.message_id = p.message_id)"
-            ),
-            params![id, server],
-        )?;
-        conn.execute(
-            &format!("DELETE FROM parked_{table} WHERE account_id = ?1 AND server = ?2"),
+            "DELETE FROM parked_message_copies WHERE account_id = ?1 AND server = ?2",
             params![id, server],
         )?;
     }
+    restore_orphans(conn, id, server)
+}
+
+fn restore_orphans(conn: &Connection, id: &str, server: &str) -> Result<()> {
+    if !super::copies::table_exists(conn, "parked_copy_orphans")? {
+        return Ok(());
+    }
+    ensure_parked_column(conn, "parked_copy_orphans", "source_ids")?;
+    // A merge on the intervening server can combine pending removals.
+    // Every constituent must have a known source to permit partial settle.
+    conn.execute(
+        "UPDATE parked_copy_orphans AS p SET message_id = (
+             SELECT canonical_message_id FROM message_aliases a
+             WHERE a.account_id = p.account_id AND a.message_id = p.message_id
+         ) WHERE account_id = ?1 AND server = ?2 AND EXISTS (
+             SELECT 1 FROM message_aliases a WHERE a.account_id = p.account_id AND a.message_id = p.message_id
+         )",
+        params![id, server],
+    )?;
+    conn.execute(
+        "INSERT INTO copy_orphans (account_id, message_id, folder, sources_known)
+         SELECT p.account_id, p.message_id, p.folder, min(p.source_ids IS NOT NULL)
+         FROM parked_copy_orphans p CROSS JOIN messages m
+           ON m.account_id = p.account_id AND m.message_id = p.message_id
+         WHERE p.account_id = ?1 AND p.server = ?2
+         GROUP BY p.account_id, p.message_id, p.folder
+         ON CONFLICT (account_id, message_id, folder) DO UPDATE SET
+             sources_known = copy_orphans.sources_known AND excluded.sources_known",
+        params![id, server],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO copy_orphan_sources (account_id, message_id, folder, source_message_id)
+         SELECT p.account_id, p.message_id, p.folder, s.value
+         FROM parked_copy_orphans p CROSS JOIN copy_orphans o
+           ON o.account_id = p.account_id AND o.message_id = p.message_id AND o.folder = p.folder
+         CROSS JOIN json_each(p.source_ids) s
+         WHERE p.account_id = ?1 AND p.server = ?2 AND o.sources_known",
+        params![id, server],
+    )?;
+    conn.execute(
+        "DELETE FROM parked_copy_orphans WHERE account_id = ?1 AND server = ?2",
+        params![id, server],
+    )?;
     Ok(())
 }
