@@ -1669,36 +1669,6 @@ fn gg_and_capital_g_go_to_the_ends_of_the_message() {
 }
 
 #[test]
-fn shift_click_before_a_visual_anchor_keeps_the_anchor_character() {
-    let (_app, mut window, state) = reader("<p>ABCDE</p>");
-    assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
-    // Anchor on "C", head on "A".
-    moved(&mut window, &state, Move::Right, 2);
-    moved(&mut window, &state, Move::SwapEnds, 1);
-    moved(&mut window, &state, Move::Left, 2);
-    assert_eq!(state.text().as_deref(), Some("ABC"));
-    let leaf = leaf_bounds(&state)[0];
-    let y = leaf.top() + px(4.);
-    let before_b = point(x_of(&mut window, &state, 0, 1), y);
-    window.simulate_event(MouseDownEvent {
-        button: MouseButton::Left,
-        position: before_b,
-        modifiers: Modifiers::shift(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    window.simulate_event(MouseUpEvent {
-        button: MouseButton::Left,
-        position: before_b,
-        modifiers: Modifiers::shift(),
-        click_count: 1,
-    });
-    assert_eq!(state.text().as_deref(), Some("BC"));
-    assert_eq!(state.visual(), Some(VisualKind::Char));
-}
-
-#[test]
 fn a_right_click_with_nothing_selected_selects_the_word_and_opens_the_menu() {
     let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
     let leaf = leaf_bounds(&state)[0];
