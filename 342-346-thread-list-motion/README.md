@@ -8,9 +8,13 @@ The baseline is `171b8693993d`. The slowed recordings use `36c28cf6f670`. Both b
 | Catppuccin Latte | [PNG](light-before.png) | [PNG](light-after.png) | [Picker and batch](light-motion.mp4) |
 | Tokyo Night, 490 px | [PNG](narrow-before.png) | [PNG](narrow-after.png) | [Enter, Esc, folders, and far jump](narrow-motion.mp4) · [Picker and batch](narrow-batch-motion.mp4) |
 
+## Round 5
+
+[Four-mark archive slides, isolated picker undo, and the wide WebKit handoff](round-5/README.md).
+
 ## Round 4
 
-[Final dark, light, and narrow replays, including the cursor during interrupted undo](round-4/README.md).
+[Dark, light, and narrow replays, including the cursor during interrupted undo](round-4/README.md).
 
 ## Round 3
 

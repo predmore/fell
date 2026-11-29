@@ -1,0 +1,66 @@
+{"event":"process_start","at_ms":0}
+{"event":"window_created","at_ms":2477.934}
+{"event":"first_paint","at_ms":2615.308}
+{"event":"presentation_commit_discarded","at_ms":3220.184}
+{"event":"presentation_commit_discarded","at_ms":3272.515}
+{"event":"first_frame_presented","at_ms":3336.830}
+{"event":"store_opened","at_ms":3378.939}
+{"event":"usable_inbox_paint","at_ms":3857.603}
+{"event":"usable_inbox_presented","at_ms":3936.514}
+{"event":"key_received","key_id":0,"action":"Back to list","at_ms":8944.365}
+{"event":"key_painted","key_id":0,"action":"Back to list","at_ms":8944.365,"latency_ms":14.652}
+{"event":"key_presented","key_id":0,"action":"Back to list","at_ms":8944.365,"latency_ms":82.757}
+{"event":"key_received","key_id":1,"action":"Back to list","at_ms":9311.969}
+{"event":"key_painted","key_id":1,"action":"Back to list","at_ms":9311.969,"latency_ms":81.098}
+{"event":"presentation_commit_discarded","at_ms":9479.747}
+{"event":"presentation_commit_discarded","at_ms":9479.773}
+{"event":"presentation_commit_discarded","at_ms":9567.612}
+{"event":"presentation_commit_discarded","at_ms":9681.897}
+{"event":"presentation_commit_discarded","at_ms":9769.076}
+{"event":"presentation_commit_discarded","at_ms":9934.859}
+{"event":"presentation_commit_discarded","at_ms":10088.828}
+{"event":"presentation_commit_discarded","at_ms":10273.505}
+{"event":"presentation_commit_discarded","at_ms":10472.203}
+{"event":"presentation_commit_discarded","at_ms":10759.306}
+{"event":"key_received","key_id":2,"action":"Next","at_ms":11498.430}
+{"event":"key_painted","key_id":2,"action":"Next","at_ms":11498.430,"latency_ms":50.488}
+{"event":"key_received","key_id":3,"action":"Toggle select","at_ms":11687.825}
+{"event":"key_painted","key_id":3,"action":"Toggle select","at_ms":11687.825,"latency_ms":67.469}
+{"event":"key_presented","key_id":1,"action":"Back to list","at_ms":9311.969,"latency_ms":2377.262}
+{"event":"key_presented","key_id":2,"action":"Next","at_ms":11498.430,"latency_ms":190.801}
+{"event":"key_received","key_id":4,"action":"Next","at_ms":12054.416}
+{"event":"key_painted","key_id":4,"action":"Next","at_ms":12054.416,"latency_ms":41.682}
+{"event":"key_received","key_id":5,"action":"Next","at_ms":12096.820}
+{"event":"key_painted","key_id":5,"action":"Next","at_ms":12096.820,"latency_ms":66.669}
+{"event":"key_received","key_id":6,"action":"Toggle select","at_ms":12164.723}
+{"event":"key_painted","key_id":6,"action":"Toggle select","at_ms":12164.723,"latency_ms":12.058}
+{"event":"key_received","key_id":7,"action":"Next","at_ms":12177.436}
+{"event":"key_painted","key_id":7,"action":"Next","at_ms":12177.436,"latency_ms":17.080}
+{"event":"key_presented","key_id":3,"action":"Toggle select","at_ms":11687.825,"latency_ms":366.153}
+{"event":"key_received","key_id":8,"action":"Next","at_ms":12296.011}
+{"event":"key_painted","key_id":8,"action":"Next","at_ms":12296.011,"latency_ms":23.301}
+{"event":"key_received","key_id":9,"action":"Toggle select","at_ms":12320.309}
+{"event":"key_painted","key_id":9,"action":"Toggle select","at_ms":12320.309,"latency_ms":12.999}
+{"event":"key_received","key_id":10,"action":"Next","at_ms":12335.068}
+{"event":"key_painted","key_id":10,"action":"Next","at_ms":12335.068,"latency_ms":34.034}
+{"event":"key_presented","key_id":4,"action":"Next","at_ms":12054.416,"latency_ms":241.485}
+{"event":"key_presented","key_id":5,"action":"Next","at_ms":12096.820,"latency_ms":199.080}
+{"event":"key_presented","key_id":6,"action":"Toggle select","at_ms":12164.723,"latency_ms":131.177}
+{"event":"key_presented","key_id":7,"action":"Next","at_ms":12177.436,"latency_ms":118.465}
+{"event":"key_received","key_id":11,"action":"Next","at_ms":12448.228}
+{"event":"key_painted","key_id":11,"action":"Next","at_ms":12448.228,"latency_ms":25.625}
+{"event":"key_received","key_id":12,"action":"Toggle select","at_ms":12475.050}
+{"event":"key_painted","key_id":12,"action":"Toggle select","at_ms":12475.050,"latency_ms":8.478}
+{"event":"key_presented","key_id":8,"action":"Next","at_ms":12296.011,"latency_ms":151.870}
+{"event":"key_presented","key_id":9,"action":"Toggle select","at_ms":12320.309,"latency_ms":127.572}
+{"event":"key_presented","key_id":10,"action":"Next","at_ms":12335.068,"latency_ms":112.813}
+{"event":"key_presented","key_id":11,"action":"Next","at_ms":12448.228,"latency_ms":109.785}
+{"event":"key_presented","key_id":12,"action":"Toggle select","at_ms":12475.050,"latency_ms":82.963}
+{"event":"key_received","key_id":13,"action":"Archive","at_ms":13518.334}
+{"event":"key_painted","key_id":13,"action":"Archive","at_ms":13518.334,"latency_ms":245.556}
+{"event":"presentation_commit_discarded","at_ms":14094.917}
+{"event":"presentation_commit_discarded","at_ms":14094.945}
+{"event":"key_presented","key_id":13,"action":"Archive","at_ms":13518.334,"latency_ms":691.486}
+{"event":"key_received","key_id":14,"action":"Undo","at_ms":17089.641}
+{"event":"key_painted","key_id":14,"action":"Undo","at_ms":17089.641,"latency_ms":25.014}
+{"event":"key_presented","key_id":14,"action":"Undo","at_ms":17089.641,"latency_ms":104.438}

@@ -17,3 +17,7 @@ The demo mailbox replays use `0404a9048b1b` on headless Sway, with the motion cl
 - Repeat archive → `j` → undo with one selected row in Catppuccin Latte. Its two text lines and fill fade in as the next row moves down. [Frames](single-undo-light-frames.png) · [Replay](single-undo-light-motion.mp4) · [Key trace](single-undo-light-trace.jsonl)
 
 The frame strips read left to right and top to bottom. The JSONL traces record the actions sent in each clip. [Earlier reader, pointer, and narrow-navigation replays](../round-3/README.md) · [CPU replay and previous UX rounds](../README.md)
+
+## Review
+
+Opus scored this take 7/10. The judge confirmed that the cursor fill stays with its own row through interrupted undo. The alternating archive still made some survivors arrive in place when they had to travel over three rows. The judge also caught an unusually late narrow picker undo. Aligning the key and frame logs showed the folder-read callback ran about 42 ms before the next key. Six isolated repeats restored the list with Undo as the last key. The next round checks the longer archive slide and repeats the narrow picker flow at both clock speeds.

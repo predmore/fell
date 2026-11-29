@@ -1,0 +1,69 @@
+{"event":"process_start","at_ms":0}
+{"event":"window_created","at_ms":586.575}
+{"event":"first_paint","at_ms":608.466}
+{"event":"presentation_commit_discarded","at_ms":1028.818}
+{"event":"presentation_commit_discarded","at_ms":1054.118}
+{"event":"first_frame_presented","at_ms":1087.806}
+{"event":"store_opened","at_ms":1110.158}
+{"event":"usable_inbox_paint","at_ms":1355.591}
+{"event":"usable_inbox_presented","at_ms":1387.894}
+{"event":"key_received","key_id":0,"action":"Back to list","at_ms":5991.339}
+{"event":"key_painted","key_id":0,"action":"Back to list","at_ms":5991.339,"latency_ms":17.839}
+{"event":"key_presented","key_id":0,"action":"Back to list","at_ms":5991.339,"latency_ms":43.665}
+{"event":"key_received","key_id":1,"action":"Back to list","at_ms":6251.257}
+{"event":"key_painted","key_id":1,"action":"Back to list","at_ms":6251.257,"latency_ms":14.391}
+{"event":"presentation_commit_discarded","at_ms":6297.722}
+{"event":"presentation_commit_discarded","at_ms":6297.742}
+{"event":"key_presented","key_id":1,"action":"Back to list","at_ms":6251.257,"latency_ms":79.350}
+{"event":"key_received","key_id":2,"action":"Next","at_ms":7720.398}
+{"event":"key_painted","key_id":2,"action":"Next","at_ms":7720.398,"latency_ms":35.338}
+{"event":"presentation_commit_discarded","at_ms":7784.827}
+{"event":"presentation_commit_discarded","at_ms":7784.849}
+{"event":"presentation_commit_discarded","at_ms":7829.156}
+{"event":"presentation_commit_discarded","at_ms":7863.270}
+{"event":"presentation_commit_discarded","at_ms":7905.762}
+{"event":"key_received","key_id":3,"action":"Visual select","at_ms":7985.069}
+{"event":"key_painted","key_id":3,"action":"Visual select","at_ms":7985.069,"latency_ms":12.786}
+{"event":"key_presented","key_id":2,"action":"Next","at_ms":7720.398,"latency_ms":265.299}
+{"event":"presentation_commit_discarded","at_ms":8026.979}
+{"event":"key_presented","key_id":3,"action":"Visual select","at_ms":7985.069,"latency_ms":75.517}
+{"event":"key_received","key_id":4,"action":"Next","at_ms":8223.665}
+{"event":"key_painted","key_id":4,"action":"Next","at_ms":8223.665,"latency_ms":17.837}
+{"event":"key_presented","key_id":4,"action":"Next","at_ms":8223.665,"latency_ms":48.183}
+{"event":"key_received","key_id":5,"action":"Move","at_ms":8454.399}
+{"event":"key_painted","key_id":5,"action":"Move","at_ms":8454.399,"latency_ms":28.723}
+{"event":"key_presented","key_id":5,"action":"Move","at_ms":8454.399,"latency_ms":175.895}
+{"event":"key_received","key_id":6,"action":"Inbox input","at_ms":9438.000}
+{"event":"key_painted","key_id":6,"action":"Inbox input","at_ms":9438.000,"latency_ms":14.589}
+{"event":"key_received","key_id":7,"action":"Inbox input","at_ms":9480.468}
+{"event":"key_painted","key_id":7,"action":"Inbox input","at_ms":9480.468,"latency_ms":11.375}
+{"event":"key_received","key_id":8,"action":"Inbox input","at_ms":9492.574}
+{"event":"key_painted","key_id":8,"action":"Inbox input","at_ms":9492.574,"latency_ms":10.204}
+{"event":"key_received","key_id":9,"action":"Inbox input","at_ms":9503.382}
+{"event":"key_painted","key_id":9,"action":"Inbox input","at_ms":9503.382,"latency_ms":9.393}
+{"event":"key_received","key_id":10,"action":"Inbox input","at_ms":9513.338}
+{"event":"key_painted","key_id":10,"action":"Inbox input","at_ms":9513.338,"latency_ms":10.198}
+{"event":"key_received","key_id":11,"action":"Inbox input","at_ms":9524.490}
+{"event":"key_painted","key_id":11,"action":"Inbox input","at_ms":9524.490,"latency_ms":9.720}
+{"event":"key_received","key_id":12,"action":"Inbox input","at_ms":9535.018}
+{"event":"key_painted","key_id":12,"action":"Inbox input","at_ms":9535.018,"latency_ms":19.095}
+{"event":"key_presented","key_id":6,"action":"Inbox input","at_ms":9438.000,"latency_ms":42.125}
+{"event":"presentation_commit_discarded","at_ms":9637.639}
+{"event":"presentation_commit_discarded","at_ms":9637.663}
+{"event":"presentation_commit_discarded","at_ms":9637.665}
+{"event":"presentation_commit_discarded","at_ms":9637.666}
+{"event":"presentation_commit_discarded","at_ms":9637.668}
+{"event":"presentation_commit_discarded","at_ms":9637.669}
+{"event":"presentation_commit_discarded","at_ms":9637.684}
+{"event":"key_presented","key_id":7,"action":"Inbox input","at_ms":9480.468,"latency_ms":192.026}
+{"event":"key_presented","key_id":8,"action":"Inbox input","at_ms":9492.574,"latency_ms":179.920}
+{"event":"key_presented","key_id":9,"action":"Inbox input","at_ms":9503.382,"latency_ms":169.112}
+{"event":"key_presented","key_id":10,"action":"Inbox input","at_ms":9513.338,"latency_ms":159.156}
+{"event":"key_presented","key_id":11,"action":"Inbox input","at_ms":9524.490,"latency_ms":148.003}
+{"event":"key_presented","key_id":12,"action":"Inbox input","at_ms":9535.018,"latency_ms":137.476}
+{"event":"key_received","key_id":13,"action":"Inbox input","at_ms":10522.896}
+{"event":"key_painted","key_id":13,"action":"Inbox input","at_ms":10522.896,"latency_ms":54.883}
+{"event":"key_received","key_id":14,"action":"Undo","at_ms":10610.844}
+{"event":"key_painted","key_id":14,"action":"Undo","at_ms":10610.844,"latency_ms":19.341}
+{"event":"key_presented","key_id":13,"action":"Inbox input","at_ms":10522.896,"latency_ms":87.513}
+{"event":"key_presented","key_id":14,"action":"Undo","at_ms":10610.844,"latency_ms":83.801}
