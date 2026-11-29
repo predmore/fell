@@ -5,3 +5,5 @@ The mouse click opened https://cabins.test/booking/4821.
 The line containing “Can't wait.” starts at y=605 in native, Web, then native again during the blocked-image renderer swap.
 In the Web image growth replay the first fully visible Milestone line is at y=143 before consent, y=143 while loading, y=142 after the image paints, and y=143 after paging back.
 In both wide personal stills the focus border reaches x=1131 and the table border reaches x=1136.
+The fresh main run passed all six targeted inbox tests, including the render corpus comparison, and all 135 fell-render tests.
+Four required-display WebKit checks passed on main, covering zero requests from the hostile corpus, Web line anchoring, long blocked captions and inline image sizing.
