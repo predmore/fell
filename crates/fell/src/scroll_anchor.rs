@@ -573,13 +573,15 @@ struct WebBodyShift {
 
 impl WebBodyShift {
     fn follow(&mut self, top: Option<Pixels>, raster: &WebRasterGeometry) {
-        let moved = match (self.top, top) {
-            (Some(before), Some(now)) => (before - now).abs() > px(1.),
-            (before, now) => before != now,
+        let Some(top) = top else {
+            // The body can still be visible when the viewport starts
+            // outside it. Keep its layers aligned through the fade.
+            self.top = None;
+            return;
         };
-        if moved {
-            self.top = top;
-            self.distance = top.map_or(px(0.), |top| self.from.distance(raster, top));
+        if self.top.is_none_or(|before| (before - top).abs() > px(1.)) {
+            self.top = Some(top);
+            self.distance = self.from.distance(raster, top);
         }
     }
 }
@@ -1131,6 +1133,7 @@ mod tests {
         let fresh = raster(840., 550.);
         for (top, distance) in [
             (Some(px(315.)), px(240.)),
+            (None, px(240.)),
             (Some(px(25.)), px(0.)),
             (None, px(0.)),
             (Some(px(315.)), px(240.)),
