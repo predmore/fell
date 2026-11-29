@@ -526,7 +526,7 @@ fn quoted_paragraphs<'a>(lines: impl Iterator<Item = (usize, &'a str)>, out: &mu
     let mut depth = 0;
     let mut paragraph = Vec::new();
     for (level, text) in lines.chain(std::iter::once((0, ""))) {
-        let gap = text.trim().is_empty() && !text.contains('\t');
+        let gap = text.trim().is_empty();
         if level != depth || gap {
             render_quote_paragraph(out, &paragraph);
             paragraph.clear();
@@ -1280,9 +1280,9 @@ mod tests {
     }
 
     #[test]
-    fn normal_sentence_spacing_does_not_make_a_code_block() {
-        let (_, html) = quote_body("On a day, Ada wrote:", "Thanks.  See you at 5.  ");
-        assert!(html.contains("<blockquote><p>Thanks.  See you at 5.</p></blockquote>"));
+    fn normal_sentence_spacing_and_blank_lines_stay_prose() {
+        let (_, html) = quote_body("On a day, Ada wrote:", "Thanks.  See you at 5.  \n\t\nAda");
+        assert!(html.contains("<blockquote><p>Thanks.  See you at 5.</p><p>Ada</p></blockquote>"));
     }
 
     #[test]
