@@ -9790,7 +9790,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(report.recorded, 0);
-            assert_eq!(report.skipped, [sent.headers.message_id.clone()]);
+            assert_eq!(report.skipped, std::slice::from_ref(&sent.headers.message_id));
             if !split_first {
                 echo_delta(&store, vec![other]);
             }
