@@ -179,6 +179,10 @@ fn sync_on(
     if let Ok(changed) = repair_internal_dates(&account.id, backend, store) {
         report.changed |= changed;
     }
+    check()?;
+    if let Ok(changed) = store.repair_legacy_list_echoes(&account.id, backend, stop) {
+        report.changed |= changed;
+    }
     Ok(report)
 }
 

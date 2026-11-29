@@ -32,6 +32,7 @@ pub(crate) mod inbox_arrivals;
 pub(crate) mod intents;
 mod keyword_bodies;
 pub(crate) mod keywords;
+mod legacy_list_echoes;
 mod list_echoes;
 mod part_cache;
 mod roles;
@@ -135,6 +136,7 @@ CREATE TABLE IF NOT EXISTS message_aliases (
     canonical_message_id TEXT NOT NULL,
     remote_id TEXT NOT NULL DEFAULT '',
     folder TEXT NOT NULL DEFAULT '',
+    header_chain_checked INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, message_id)
 );
 
@@ -744,6 +746,7 @@ impl Store {
         outbox_tx.commit()?;
         threads::ensure_thread_schema(&conn)?;
         list_echoes::ensure_schema(&conn)?;
+        legacy_list_echoes::ensure_schema(&conn)?;
         // Version 3 is stamped only after the fingerprint backfill finishes.
         // Batches commit on their own so a large mailbox is not one transaction.
         let version = schema_version(&conn)?
@@ -4838,8 +4841,8 @@ fn remember_alias(conn: &Connection, message: &Message, canonical_id: &str) -> R
     let folder = union_tokens("", &message.folders, false);
     conn.execute(
         "INSERT INTO message_aliases (
-            account_id, message_id, canonical_message_id, remote_id, folder
-         ) VALUES (?1, ?2, ?3, ?4, ?5)
+            account_id, message_id, canonical_message_id, remote_id, folder, header_chain_checked
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 1)
          ON CONFLICT(account_id, message_id) DO UPDATE SET
             remote_id = excluded.remote_id,
             folder = excluded.folder",
@@ -5389,6 +5392,10 @@ fn ensure_alias_columns(conn: &Connection) -> Result<()> {
         (
             "folder",
             "ALTER TABLE message_aliases ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "header_chain_checked",
+            "ALTER TABLE message_aliases ADD COLUMN header_chain_checked INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         if have.iter().any(|column| column == name) {
