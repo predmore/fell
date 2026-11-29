@@ -2,10 +2,11 @@
 
 use rusqlite::{Connection, params};
 
-use crate::{AccountConfig, AccountId, Error, Result, Store, outbox};
+use crate::{AccountConfig, AccountId, Error, MessageId, Result, Store, outbox};
 
 use super::{
-    imap_binding_key, immediate_transaction, matches_imap_connection, read_meta, set_meta,
+    copies, find_stored, imap_binding_key, immediate_transaction, matches_imap_connection,
+    read_meta, set_meta,
 };
 
 pub(super) fn bind(conn: &Connection, config: &AccountConfig) -> Result<()> {
@@ -74,10 +75,43 @@ const ORPHAN_SOURCES: &str = "CASE WHEN p.sources_known THEN nullif((
     WHERE s.account_id = p.account_id AND s.message_id = p.message_id AND s.folder = p.folder
 ), '[]') END";
 
-fn ensure_parked_column(conn: &Connection, table: &str, column: &str) -> Result<()> {
+fn ensure_parked_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {
     if !super::bodies::has_column(conn, table, column)? {
-        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
     }
+    Ok(())
+}
+
+fn park_copies(conn: &Connection, id: &str, server: &str) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS parked_message_copies AS
+         SELECT '' AS server, {COPY_COLUMNS} FROM message_copies WHERE 0;
+         CREATE INDEX IF NOT EXISTS parked_message_copies_server
+             ON parked_message_copies(account_id, server);
+         CREATE TABLE IF NOT EXISTS parked_copy_orphans AS
+         SELECT '' AS server, {ORPHAN_COLUMNS} FROM copy_orphans WHERE 0;
+         CREATE INDEX IF NOT EXISTS parked_copy_orphans_server
+             ON parked_copy_orphans(account_id, server);"
+    ))?;
+    ensure_parked_column(conn, "parked_message_copies", "source_message_id", "TEXT")?;
+    ensure_parked_column(conn, "parked_message_copies", "physical", "INTEGER")?;
+    ensure_parked_column(conn, "parked_copy_orphans", "source_ids", "TEXT")?;
+    conn.execute(
+        &format!(
+            "INSERT INTO parked_message_copies (server, {COPY_COLUMNS}, source_message_id, physical)
+             SELECT ?2, {COPY_COLUMNS}, p.source_message_id, NOT EXISTS (
+                 SELECT 1 FROM mailbox_views v WHERE v.account_id = p.account_id AND v.mailbox = p.mailbox
+             ) FROM message_copies p WHERE p.account_id = ?1"
+        ),
+        params![id, server],
+    )?;
+    conn.execute(
+        &format!(
+            "INSERT INTO parked_copy_orphans (server, {ORPHAN_COLUMNS}, source_ids)
+             SELECT ?2, {ORPHAN_COLUMNS}, {ORPHAN_SOURCES} FROM copy_orphans p WHERE p.account_id = ?1"
+        ),
+        params![id, server],
+    )?;
     Ok(())
 }
 
@@ -98,30 +132,7 @@ fn park(conn: &Connection, config: &AccountConfig, endpoint: Option<&str>) -> Re
             |row| row.get::<_, bool>(0),
         )?;
     if server.is_some() || has_unverified_copies {
-        let server = server.unwrap_or("unverified");
-        for (table, columns, evidence, value) in [
-            (
-                "message_copies",
-                COPY_COLUMNS,
-                "source_message_id",
-                "p.source_message_id",
-            ),
-            ("copy_orphans", ORPHAN_COLUMNS, "source_ids", ORPHAN_SOURCES),
-        ] {
-            conn.execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS parked_{table} AS
-                 SELECT '' AS server, {columns}, CAST(NULL AS TEXT) AS {evidence} FROM {table} WHERE 0;
-                 CREATE INDEX IF NOT EXISTS parked_{table}_server ON parked_{table}(account_id, server);"
-            ))?;
-            ensure_parked_column(conn, &format!("parked_{table}"), evidence)?;
-            conn.execute(
-                &format!(
-                    "INSERT INTO parked_{table} (server, {columns}, {evidence})
-                          SELECT ?2, {columns}, {value} FROM {table} p WHERE account_id = ?1"
-                ),
-                params![id, server],
-            )?;
-        }
+        park_copies(conn, id, server.unwrap_or("unverified"))?;
     }
     // Only live copies may be used by the reader, sync, or a new outbox row.
     conn.execute(
@@ -152,30 +163,39 @@ fn park(conn: &Connection, config: &AccountConfig, endpoint: Option<&str>) -> Re
     Ok(())
 }
 
+/// The original may now have its own row or a different keeper. Old
+/// parked rows carry only their previous owner.
+fn restored_owner(source: &str) -> String {
+    format!(
+        "coalesce(
+            (SELECT src.message_id FROM messages src
+             WHERE src.account_id = p.account_id AND src.message_id = {source}),
+            (SELECT a.canonical_message_id FROM message_aliases a
+             WHERE a.account_id = p.account_id AND a.message_id = {source}),
+            (SELECT a.canonical_message_id FROM message_aliases a
+             WHERE a.account_id = p.account_id AND a.message_id = p.message_id),
+            p.message_id
+        )"
+    )
+}
+
 fn restore_copies(conn: &Connection, id: &str, server: &str) -> Result<()> {
-    if super::copies::table_exists(conn, "parked_message_copies")? {
-        ensure_parked_column(conn, "parked_message_copies", "source_message_id")?;
-        // The original may now have its own row or a different keeper. Old
-        // parked copies only carry their previous owner.
+    if copies::table_exists(conn, "parked_message_copies")? {
+        ensure_parked_column(conn, "parked_message_copies", "source_message_id", "TEXT")?;
+        ensure_parked_column(conn, "parked_message_copies", "physical", "INTEGER")?;
+        let owner = restored_owner("p.source_message_id");
         conn.execute(
             &format!(
                 "INSERT OR IGNORE INTO message_copies ({COPY_COLUMNS}, source_message_id)
                  SELECT p.account_id, p.mailbox, p.uidvalidity, p.uid, m.message_id, p.folder,
                         p.modseq, p.seen, p.flagged, p.seen_handled, p.keywords, p.source_message_id
                  FROM parked_message_copies p CROSS JOIN messages m
-                   ON m.account_id = p.account_id AND m.message_id = coalesce(
-                        (SELECT src.message_id FROM messages src
-                         WHERE src.account_id = p.account_id AND src.message_id = p.source_message_id),
-                        (SELECT a.canonical_message_id FROM message_aliases a
-                         WHERE a.account_id = p.account_id AND a.message_id = p.source_message_id),
-                        (SELECT a.canonical_message_id FROM message_aliases a
-                         WHERE a.account_id = p.account_id AND a.message_id = p.message_id),
-                        p.message_id
-                   )
+                   ON m.account_id = p.account_id AND m.message_id = {owner}
                  WHERE p.account_id = ?1 AND p.server = ?2"
             ),
             params![id, server],
         )?;
+        restore_reassigned_folders(conn, &AccountId(id.into()), server)?;
         conn.execute(
             "DELETE FROM parked_message_copies WHERE account_id = ?1 AND server = ?2",
             params![id, server],
@@ -184,40 +204,69 @@ fn restore_copies(conn: &Connection, id: &str, server: &str) -> Result<()> {
     restore_orphans(conn, id, server)
 }
 
+fn restore_reassigned_folders(conn: &Connection, account: &AccountId, server: &str) -> Result<()> {
+    // A split while the copies were parked could only place folders from
+    // the saved headers. A later physical copy can prove another folder.
+    let reassigned: Vec<(String, String)> = conn
+        .prepare_cached(
+            "SELECT DISTINCT c.message_id, c.folder
+             FROM parked_message_copies p CROSS JOIN message_copies c
+                ON c.account_id = p.account_id AND c.mailbox = p.mailbox
+                AND c.uidvalidity = p.uidvalidity AND c.uid = p.uid
+             LEFT JOIN message_aliases a ON a.account_id = p.account_id AND a.message_id = p.message_id
+             WHERE p.account_id = ?1 AND p.server = ?2 AND p.physical
+               AND p.source_message_id != p.message_id
+               AND c.message_id != coalesce(a.canonical_message_id, p.message_id)
+               AND c.source_message_id = p.source_message_id AND c.folder = p.folder",
+        )?
+        .query_map(params![account.as_str(), server], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, folder) in reassigned {
+        if let Some((stored, _)) = find_stored(conn, account, &MessageId(id))? {
+            copies::add_physical_folder(conn, account, &stored, &folder)?;
+        }
+    }
+    Ok(())
+}
+
 fn restore_orphans(conn: &Connection, id: &str, server: &str) -> Result<()> {
-    if !super::copies::table_exists(conn, "parked_copy_orphans")? {
+    if !copies::table_exists(conn, "parked_copy_orphans")? {
         return Ok(());
     }
-    ensure_parked_column(conn, "parked_copy_orphans", "source_ids")?;
-    // A merge on the intervening server can combine pending removals.
-    // Every constituent must have a known source to permit partial settle.
+    ensure_parked_column(conn, "parked_copy_orphans", "source_ids", "TEXT")?;
+    // A known source follows its current owner, just like a returning UID.
+    // The left join retains one unknown contribution for each legacy row.
+    let owner = restored_owner("s.value");
+    let returning = format!(
+        "WITH returning_orphans AS (
+             SELECT p.account_id, m.message_id, p.folder, s.value AS source_id
+             FROM parked_copy_orphans p LEFT JOIN json_each(p.source_ids) s ON true
+             CROSS JOIN messages m ON m.account_id = p.account_id AND m.message_id = {owner}
+             WHERE p.account_id = ?1 AND p.server = ?2
+         )"
+    );
     conn.execute(
-        "UPDATE parked_copy_orphans AS p SET message_id = (
-             SELECT canonical_message_id FROM message_aliases a
-             WHERE a.account_id = p.account_id AND a.message_id = p.message_id
-         ) WHERE account_id = ?1 AND server = ?2 AND EXISTS (
-             SELECT 1 FROM message_aliases a WHERE a.account_id = p.account_id AND a.message_id = p.message_id
-         )",
+        &format!(
+            "{returning}
+             INSERT INTO copy_orphans (account_id, message_id, folder, sources_known)
+             SELECT account_id, message_id, folder, min(source_id IS NOT NULL)
+             FROM returning_orphans GROUP BY account_id, message_id, folder
+             ON CONFLICT (account_id, message_id, folder) DO UPDATE SET
+                 sources_known = copy_orphans.sources_known AND excluded.sources_known"
+        ),
         params![id, server],
     )?;
     conn.execute(
-        "INSERT INTO copy_orphans (account_id, message_id, folder, sources_known)
-         SELECT p.account_id, p.message_id, p.folder, min(p.source_ids IS NOT NULL)
-         FROM parked_copy_orphans p CROSS JOIN messages m
-           ON m.account_id = p.account_id AND m.message_id = p.message_id
-         WHERE p.account_id = ?1 AND p.server = ?2
-         GROUP BY p.account_id, p.message_id, p.folder
-         ON CONFLICT (account_id, message_id, folder) DO UPDATE SET
-             sources_known = copy_orphans.sources_known AND excluded.sources_known",
-        params![id, server],
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO copy_orphan_sources (account_id, message_id, folder, source_message_id)
-         SELECT p.account_id, p.message_id, p.folder, s.value
-         FROM parked_copy_orphans p CROSS JOIN copy_orphans o
-           ON o.account_id = p.account_id AND o.message_id = p.message_id AND o.folder = p.folder
-         CROSS JOIN json_each(p.source_ids) s
-         WHERE p.account_id = ?1 AND p.server = ?2 AND o.sources_known",
+        &format!(
+            "{returning}
+             INSERT OR IGNORE INTO copy_orphan_sources (account_id, message_id, folder, source_message_id)
+             SELECT p.account_id, p.message_id, p.folder, p.source_id
+             FROM returning_orphans p CROSS JOIN copy_orphans o
+               ON o.account_id = p.account_id AND o.message_id = p.message_id AND o.folder = p.folder
+             WHERE o.sources_known AND p.source_id IS NOT NULL"
+        ),
         params![id, server],
     )?;
     conn.execute(

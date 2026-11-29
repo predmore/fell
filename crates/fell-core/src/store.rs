@@ -10795,7 +10795,7 @@ mod tests {
     fn sent_echo_keeps_copy_evidence_across_a_verified_endpoint_return() {
         use crate::backend::{CopyLink, FlagUpdate, FolderRemoval, RemovalKind, Settle};
 
-        for legacy in [false, true] {
+        for (legacy, split_while_parked) in [(false, false), (true, false), (false, true)] {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("mail.sqlite");
             let store = Store::open(&path).unwrap();
@@ -10832,11 +10832,22 @@ mod tests {
                 internal_date: None,
             };
             let list_copy = RemoteId("imap:1:13:Lists".into());
+            let view_copy = RemoteId("imap:1:14:Everything".into());
+            let mut links = vec![link(list_copy.clone())];
+            let views = split_while_parked.then(|| {
+                links.push(link(view_copy.clone()));
+                vec![crate::backend::MailboxView {
+                    mailbox: "Everything".into(),
+                    folder: "Everything".into(),
+                    kind: crate::backend::MailboxViewKind::All,
+                }]
+            });
             let apply = |store: &Store, delta| store.apply_delta(&account.id, &delta).unwrap();
             apply(
                 &store,
                 MailboxDelta {
-                    links: vec![link(list_copy.clone())],
+                    links,
+                    views,
                     removals: vec![FolderRemoval {
                         mailbox: "INBOX".into(),
                         folder: "INBOX".into(),
@@ -10854,7 +10865,22 @@ mod tests {
             let placed = |store: &Store| {
                 copies::fetched_source(&store.conn, &account.id, &list_copy).unwrap()
             };
+            let folders = |store: &Store, id| {
+                store
+                    .message(&account.id, &MessageId::new(id))
+                    .unwrap()
+                    .unwrap()
+                    .folders
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            };
             assert_eq!(placed(&store), None);
+            if split_while_parked {
+                echo_delta(&store, vec![other.clone()]);
+                assert_eq!(alias_target(&store, "echo@x"), None);
+                assert_eq!(folders(&store, "echo@x"), HashSet::from(["INBOX".into()]));
+                assert!(folders(&store, "sent@x").contains("Lists"));
+            }
             if legacy {
                 store
                     .conn
@@ -10869,6 +10895,38 @@ mod tests {
             store.configure_connection(&original).unwrap();
             assert_eq!(placed(&store), None);
             store.observe_imap_server(&original).unwrap();
+            if split_while_parked {
+                assert_eq!(placed(&store), Some(("echo@x".into(), "echo@x".into())));
+                assert!(folders(&store, "echo@x").contains("Lists"));
+                assert_eq!(
+                    copies::fetched_source(&store.conn, &account.id, &view_copy).unwrap(),
+                    Some(("echo@x".into(), "echo@x".into()))
+                );
+                apply(
+                    &store,
+                    MailboxDelta {
+                        removals: vec![FolderRemoval {
+                            mailbox: "Lists".into(),
+                            folder: "Lists".into(),
+                            kind: RemovalKind::Listing {
+                                uidvalidity: 1,
+                                present: vec![13],
+                                through: 13,
+                                found: vec![],
+                                sweep: true,
+                            },
+                        }],
+                        settle: Settle::KeepRows,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    folders(&store, "sent@x"),
+                    HashSet::from(["INBOX".into(), "Sent".into()])
+                );
+                assert_eq!(folders(&store, "echo@x"), HashSet::from(["Lists".into()]));
+                continue;
+            }
             assert_eq!(
                 placed(&store),
                 Some((
