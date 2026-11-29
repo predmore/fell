@@ -21,6 +21,7 @@ mod web_mail;
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -9548,19 +9549,21 @@ fn shape_ui_line(
     weight: FontWeight,
     color: Option<u32>,
 ) -> Option<gpui::ShapedLine> {
-    shape_cached_line(window, &LineStyle::new(window, style, weight, color), text)
+    let style = LineStyle::new(window, style, weight, color);
+    shape_cached_line(window, &style, style.fingerprint(), text)
 }
 
-fn shape_cached_line(window: &Window, style: &LineStyle, text: &str) -> Option<gpui::ShapedLine> {
+fn shape_cached_line(
+    window: &Window,
+    style: &LineStyle,
+    style_hash: u64,
+    text: &str,
+) -> Option<gpui::ShapedLine> {
     if text.is_empty() {
         return None;
     }
-    let key = LineKey {
-        text: SharedString::new(text),
-        style: style.clone(),
-        limit: None,
-    };
-    if let Some(line) = SHAPED.with(|lines| lines.borrow_mut().get(&key)) {
+    let key = LineQuery::new(text, style, style_hash, None);
+    if let Some(line) = SHAPED.with(|lines| lines.borrow_mut().get(key)) {
         return Some(line);
     }
     let run = gpui::TextRun {
@@ -9572,12 +9575,16 @@ fn shape_cached_line(window: &Window, style: &LineStyle, text: &str) -> Option<g
         strikethrough: style.strikethrough,
     };
     let line = window.text_system().shape_line(
-        key.text.clone(),
+        SharedString::new(text),
         px(f32::from_bits(style.size)),
         &[run],
         None,
     );
-    SHAPED.with(|lines| lines.borrow_mut().insert(key, line.clone()));
+    SHAPED.with(|lines| {
+        lines
+            .borrow_mut()
+            .insert(key, line.text.clone(), line.clone())
+    });
     Some(line)
 }
 
@@ -9605,50 +9612,105 @@ impl LineStyle {
             strikethrough: style.strikethrough,
         }
     }
+
+    fn fingerprint(&self) -> u64 {
+        LINE_HASHER.with(|hasher| hasher.hash_one(self))
+    }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct LineKey {
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct FitLimit {
+    width: u32,
+    has_suffix: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LineQuery<'a> {
+    text: &'a str,
+    style: &'a LineStyle,
+    limit: Option<FitLimit>,
+    fingerprint: u64,
+}
+
+impl<'a> LineQuery<'a> {
+    fn new(text: &'a str, style: &'a LineStyle, style_hash: u64, limit: Option<FitLimit>) -> Self {
+        let fingerprint = LINE_HASHER.with(|hasher| hasher.hash_one((text, style_hash, limit)));
+        Self {
+            text,
+            style,
+            limit,
+            fingerprint,
+        }
+    }
+
+    fn matches(self, cached: &CachedLine) -> bool {
+        self.text == cached.text.as_ref()
+            && self.style == &cached.style
+            && self.limit == cached.limit
+    }
+}
+
+struct CachedLine {
     text: SharedString,
     style: LineStyle,
-    limit: Option<u32>,
+    limit: Option<FitLimit>,
+    line: gpui::ShapedLine,
 }
 
-/// Lines the rows and the status bar shaped, kept across frames. GPUI keeps
-/// a line's shaping only while every frame draws it, so a folder the reader
-/// comes back to (`gs` then `gi`) or rows that scroll back into view would
-/// be shaped again on the frame they appear: 10–20 ms, more than a frame.
-/// Two generations: when the newer one fills up it becomes the older, and
-/// lines still drawn move back into the newer one as they are used.
+/// Keep the newer and previous generations of shaped lines across frames.
+/// Lookups use borrowed text and one fingerprint, with an exact match before
+/// reuse. A collision can evict a line, and the next lookup shapes it again.
 #[derive(Default)]
 struct ShapedLines<const KEEP: usize> {
-    recent: std::collections::HashMap<LineKey, gpui::ShapedLine>,
-    older: std::collections::HashMap<LineKey, gpui::ShapedLine>,
+    recent: HashMap<u64, CachedLine>,
+    older: HashMap<u64, CachedLine>,
 }
 
 impl<const KEEP: usize> ShapedLines<KEEP> {
-    fn get(&mut self, key: &LineKey) -> Option<gpui::ShapedLine> {
-        if let Some(line) = self.recent.get(key) {
-            return Some(line.clone());
+    fn get(&mut self, key: LineQuery<'_>) -> Option<gpui::ShapedLine> {
+        let hash = key.fingerprint;
+        if let Some(cached) = self.recent.get(&hash).filter(|cached| key.matches(cached)) {
+            return Some(cached.line.clone());
         }
-        let line = self.older.remove(key)?;
-        self.insert(key.clone(), line.clone());
+        if !self
+            .older
+            .get(&hash)
+            .is_some_and(|cached| key.matches(cached))
+        {
+            return None;
+        }
+        let cached = self.older.remove(&hash)?;
+        let line = cached.line.clone();
+        self.remember(hash, cached);
         Some(line)
     }
 
-    fn insert(&mut self, key: LineKey, line: gpui::ShapedLine) {
+    fn insert(&mut self, key: LineQuery<'_>, text: SharedString, line: gpui::ShapedLine) {
+        self.remember(
+            key.fingerprint,
+            CachedLine {
+                text,
+                style: key.style.clone(),
+                limit: key.limit,
+                line,
+            },
+        );
+    }
+
+    fn remember(&mut self, hash: u64, cached: CachedLine) {
         if self.recent.len() >= KEEP {
-            self.older = std::mem::take(&mut self.recent);
+            std::mem::swap(&mut self.recent, &mut self.older);
+            self.recent.clear();
         }
-        self.recent.insert(key, line);
+        self.recent.insert(hash, cached);
     }
 }
 
 thread_local! {
-    /// The UI thread's [`ShapedLines`]; only the UI thread draws.
+    static LINE_HASHER: RandomState = RandomState::new();
+    /// Full and intermediate shapes outlive the frames that draw them.
     static SHAPED: std::cell::RefCell<ShapedLines<4096>> = std::cell::RefCell::default();
-    /// The final fitted lines, kept even when the list is hidden. A separate
-    /// cache keeps a run of new widths from evicting reusable measurements.
+    /// A run of new widths does not evict reusable measurements.
     static FITTED: std::cell::RefCell<ShapedLines<1024>> = std::cell::RefCell::default();
 }
 
@@ -9685,27 +9747,41 @@ fn clip_shaped(
         return None;
     }
     let style = LineStyle::new(window, style, weight, color);
-    let fit = || {
-        fit_shaped_line(text, max_px, f32::from_bits(style.size), |text| {
-            shape_cached_line(window, &style, text)
-        })
-    };
-    // Keep the cache bounded even for unusually long headers. Fitting can
-    // usually probe a short prefix without keeping the original string.
-    if text.len() > 2048 {
-        return fit();
-    }
-    let key = LineKey {
-        text: SharedString::new(text),
-        style: style.clone(),
-        limit: Some(max_px.to_bits()),
-    };
-    if let Some(line) = FITTED.with(|lines| lines.borrow_mut().get(&key)) {
+    let font_px = f32::from_bits(style.size);
+    let style_hash = style.fingerprint();
+    let probe = line_probe(text, max_px, font_px);
+    // The probe's shaped string is already owned by SHAPED. The truncation
+    // bit separates that prefix from identical text with no suffix.
+    let key = (text.len() <= 2048).then(|| {
+        LineQuery::new(
+            probe,
+            &style,
+            style_hash,
+            Some(FitLimit {
+                width: max_px.to_bits(),
+                has_suffix: probe.len() < text.len(),
+            }),
+        )
+    });
+    if let Some(line) = key.and_then(|key| FITTED.with(|lines| lines.borrow_mut().get(key))) {
         return Some(line);
     }
-    let line = fit()?;
-    FITTED.with(|lines| lines.borrow_mut().insert(key, line.clone()));
+    let (line, source) = fit_shaped_probe(text, probe, max_px, key.is_some(), |text| {
+        shape_cached_line(window, &style, style_hash, text)
+    })?;
+    if let Some((key, source)) = key.zip(source) {
+        FITTED.with(|lines| lines.borrow_mut().insert(key, source, line.clone()));
+    }
     Some(line)
+}
+
+fn line_probe(text: &str, max_px: f32, font_px: f32) -> &str {
+    // More characters than this rarely fit. Measure the full line if the
+    // probe fits, in case the font supplies unusually narrow glyphs.
+    let most = (max_px / (font_px * 0.2).max(1.0)).ceil() as usize + 2;
+    text.char_indices()
+        .nth(most)
+        .map_or(text, |(cut, _)| &text[..cut])
 }
 
 pub(crate) fn fit_shaped_line(
@@ -9714,23 +9790,33 @@ pub(crate) fn fit_shaped_line(
     font_px: f32,
     shape: impl Fn(&str) -> Option<gpui::ShapedLine>,
 ) -> Option<gpui::ShapedLine> {
-    // No glyph of a UI font is narrower than a fifth of an em, so more
-    // characters than this can never fit.
-    let most = (max_px / (font_px * 0.2).max(1.0)).ceil() as usize + 2;
-    let probe = match text.char_indices().nth(most) {
-        Some((cut, _)) => &text[..cut],
-        None => text,
-    };
+    fit_shaped_probe(
+        text,
+        line_probe(text, max_px, font_px),
+        max_px,
+        false,
+        shape,
+    )
+    .map(|(line, _)| line)
+}
+
+fn fit_shaped_probe(
+    text: &str,
+    probe: &str,
+    max_px: f32,
+    keep_probe: bool,
+    shape: impl Fn(&str) -> Option<gpui::ShapedLine>,
+) -> Option<(gpui::ShapedLine, Option<SharedString>)> {
     let mut line = shape(probe)?;
-    if f32::from(line.width) <= max_px {
-        if probe.len() == text.len() {
-            return Some(line);
-        }
-        // Narrower glyphs than any font has: measure the whole line.
+    let fallback = f32::from(line.width) <= max_px && probe.len() < text.len();
+    if fallback {
+        // This result depends on the full text beyond the cached probe.
         line = shape(text)?;
-        if f32::from(line.width) <= max_px {
-            return Some(line);
-        }
+    }
+    let keep_probe = keep_probe && !fallback;
+    if f32::from(line.width) <= max_px {
+        let source = keep_probe.then(|| line.text.clone());
+        return Some((line, source));
     }
     let shaped = line.text.clone();
     let cuts = text_cut::LineCuts::new(
@@ -9750,7 +9836,7 @@ pub(crate) fn fit_shaped_line(
         // No space or punctuation before the ellipsis: "Friday…".
         let cut = shape(&present::ellipsis(kept))?;
         if kept.is_empty() || f32::from(cut.width) <= max_px {
-            return Some(cut);
+            return Some((cut, keep_probe.then_some(shaped)));
         }
         // Kerning made the cut line wider than its prefix was inside the
         // whole line: take that much more off, and cut shorter than this.
@@ -14844,7 +14930,7 @@ mod tests {
 
     #[test]
     fn fitted_lines_follow_the_width_text_font_and_color() {
-        use super::{FITTED, clip_shaped};
+        use super::{FITTED, FitLimit, LineQuery, LineStyle, clip_shaped};
         use gpui::{Context, FontWeight, Render, TestAppContext, TextStyle, Window, px};
 
         struct Empty;
@@ -14885,10 +14971,33 @@ mod tests {
             fit(&style, text, 110., FontWeight::BOLD, 0xffffff);
             // The test shaper measures both weights alike. Verify both
             // variants, and both colors, still get their own fitted line.
-            FITTED.with_borrow(|cache| {
+            FITTED.with_borrow_mut(|cache| {
                 assert_eq!(
-                    cache.recent.keys().filter(|key| key.text == text).count(),
+                    cache
+                        .recent
+                        .values()
+                        .filter(|cached| cached.text == text)
+                        .count(),
                     5
+                );
+                let style = LineStyle::new(window, &style, normal, Some(0xffffff));
+                let query = LineQuery::new(
+                    text,
+                    &style,
+                    style.fingerprint(),
+                    Some(FitLimit {
+                        width: 110_f32.to_bits(),
+                        has_suffix: false,
+                    }),
+                );
+                assert!(cache.get(query).is_some());
+                assert!(
+                    cache
+                        .get(LineQuery {
+                            text: "unrelated",
+                            ..query
+                        })
+                        .is_none()
                 );
             });
             Empty
@@ -17292,6 +17401,8 @@ mod tests {
             .detach();
         });
     }
+
+    mod fit_benchmark;
 
     fn require_nested_wayland() {
         use std::os::unix::fs::FileTypeExt;
