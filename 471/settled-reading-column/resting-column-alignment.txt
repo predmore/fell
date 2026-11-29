@@ -1,0 +1,7 @@
+mirrored-before dy counts [(-167, 53), (-166, 2), (-165, 1), (-161, 2), (-158, 2), (-146, 2), (-139, 1), (-129, 1), (-118, 1), (-109, 1), (-92, 1), (-49, 1), (-33, 2), (0, 68)] last (138, -167, 0.62) max error 0.7
+mirrored-after dy counts [(0, 138)] last (138, 0, 0.56) max error 0.56
+resting-text dy counts [(0, 138)] last (138, 0, 0.71) max error 0.71
+resting-gap dy counts [(0, 138)] last (138, 0, 0.79) max error 0.79
+resting-wheel dy counts [(0, 132)] last (132, 0, 0.7) max error 0.7
+resting-light dy counts [(0, 136)] last (136, 0, 0.82) max error 0.82
+resting-narrow dy counts [(0, 138)] last (138, 0, 0.92) max error 0.93
