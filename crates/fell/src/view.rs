@@ -6501,7 +6501,7 @@ impl Render for Inbox {
         } else {
             self.picker_reader = None;
         }
-        if panes.1 && self.active_opening_reader().is_some() {
+        if panes.1 && !picker_holds_reader && self.active_opening_reader().is_some() {
             self.release_opening_reader_reply(window, cx);
         }
         let scrolling_to_target = self.motion.conv_glide.is_some()
@@ -18741,6 +18741,81 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn a_cold_reader_reply_stays_parked_while_the_picker_holds_the_old_thread() {
+        use std::sync::atomic::Ordering;
+
+        let (mut app, window) = pending_inbox();
+        window
+            .update(&mut app, |inbox, _, cx| {
+                inbox.first_preview = FirstPreview::Off;
+                inbox.session.loading = false;
+                inbox.session.pane = Pane::Conversation;
+                inbox.conv_layout_current = true;
+                inbox.painted_reader = Some(super::ReaderLayout {
+                    columns: ReaderColumns::split(590., inbox.theme.ui_px),
+                    left: 410.,
+                    focus: 0.,
+                    message_cursor: inbox.session.messages.len() - 1,
+                });
+                inbox.session.overlay = Overlay::Folders;
+                inbox.session.folder_intent = super::FolderIntent::Move;
+                let now = inbox.motion.clock.now();
+                inbox.motion.observe(&inbox.session, (true, true), now);
+                inbox.session.overlay = Overlay::None;
+                inbox.motion.accept_move_picker(now);
+
+                let mut row = inbox.session.threads[0].clone();
+                row.id = "cold-after-picker".into();
+                row.subject = "Another message after the picker".into();
+                inbox.session.set_threads(vec![row.clone()]);
+                inbox.session.cursor_id = Some(row.id.clone());
+                inbox.start_opening_reader(cx);
+                assert!(inbox.picker_reader.is_some());
+                inbox.receive_conversation(
+                    row.id,
+                    inbox.conv_gen.load(Ordering::SeqCst),
+                    Instant::now(),
+                    Ok(Some(super::ConversationRead {
+                        notes: None,
+                        latest_note: None,
+                        note_generation: inbox.note_generation,
+                        view: Vec::new(),
+                        reads: Default::default(),
+                        matches: None,
+                    })),
+                    cx,
+                );
+            })
+            .unwrap();
+
+        READER_TITLES.with_borrow_mut(Vec::clear);
+        window
+            .update(&mut app, |inbox, _, cx| {
+                let opening = inbox
+                    .active_opening_reader()
+                    .expect("cold reader still pending");
+                assert!(opening.first_frame);
+                assert!(opening.reply.is_some());
+                inbox.motion.finish_move_picker_hold();
+                cx.notify();
+            })
+            .unwrap();
+        READER_TITLES.with_borrow(|titles| {
+            assert_eq!(
+                titles.first().map(String::as_str),
+                Some("Another message after the picker")
+            );
+        });
+        window
+            .update(&mut app, |inbox, _, _| {
+                let opening = inbox.active_opening_reader().expect("reply is deferred");
+                assert!(!opening.first_frame);
+                assert!(opening.reply.is_none());
+            })
+            .unwrap();
     }
 
     #[test]
