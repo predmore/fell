@@ -37,3 +37,17 @@ The recordings use `gs` for Sent and `gi` for Inbox. The account name stays visi
 | Catppuccin Latte | [MP4](before/folder-switch-light.mp4) · [Frames](before/folder-switch-light-frames-1.png) | [MP4](after/folder-switch-light.mp4) · [Sent frames](slow/folder-switch-light-frames-1.png) · [Inbox frames](slow/folder-switch-light-frames-2.png) |
 
 Frames extracted from the final build show the same handoff with the standard clock. [Dark Sent](final-frames/dark-sent.png) · [Dark Inbox](final-frames/dark-inbox.png) · [Light Sent](final-frames/light-sent.png) · [Light Inbox](final-frames/light-inbox.png)
+
+## UI-thread CPU comparison
+
+Five repetitions per build at 540 px replayed `gg`, `o`, `Esc`, `gs`, and `gi` against the same seeded mailbox. These are development builds in the software-rendered VM, with the build queues paused and active slots drained. `FELL_FRAME_LOG` records UI-thread CPU time through paint. These measurements exclude display presentation.
+
+| Sample | Median baseline CPU (ms) | Median updated CPU (ms) |
+| --- | ---: | ---: |
+| First keyed frame on `o` | 32.78 | 31.26 |
+| First keyed frame on `Esc` | 18.19 | 17.11 |
+| First keyed frame on `gs` | 6.60 | 6.38 |
+| First keyed frame on `gi` | 3.50 | 4.54 |
+| All animated frames in the replay (167 before, 159 after) | 5.21 | 5.15 |
+
+The keyed samples include UI-thread work on the first logged frame after the key. The animated-frame comparison includes opening and closing the reader as well as folder switches. [Baseline CPU log](frame-cpu-before.jsonl) · [Updated CPU log](frame-cpu-after.jsonl)
