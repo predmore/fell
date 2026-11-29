@@ -3504,8 +3504,29 @@ pub(super) mod tests {
             .unwrap();
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LabelLookup {
+        Labelled,
+        Unlabelled,
+        Missing,
+    }
+
     #[test]
     fn merged_label_picker_keeps_marks_and_targets_when_one_store_stops() {
+        check_merged_label_lookup(LabelLookup::Labelled);
+    }
+
+    #[test]
+    fn merged_label_picker_can_label_unlabelled_mail_when_one_store_stops() {
+        check_merged_label_lookup(LabelLookup::Unlabelled);
+    }
+
+    #[test]
+    fn merged_label_picker_distinguishes_an_empty_read_from_total_failure() {
+        check_merged_label_lookup(LabelLookup::Missing);
+    }
+
+    fn check_merged_label_lookup(lookup: LabelLookup) {
         use super::super::{StoreClient, all_inboxes::owner_and_thread};
         use fell_core::{AccountId, LabelChange, Store, ThreadId};
 
@@ -3519,44 +3540,53 @@ pub(super) mod tests {
         futures::executor::block_on(ready).unwrap();
         stopped.stop().unwrap().join().unwrap();
 
-        let mail = window
+        let mail = AccountId("mail".into());
+        let thread = window
             .update(&mut app, |view, window, cx| {
-                let mail = view.views["mail"]
+                let thread = view.views["mail"]
                     .read(cx)
                     .session
                     .cursor_id
                     .clone()
                     .unwrap();
                 view.switch(ALL_INBOXES, window, cx);
-                mail
+                ThreadId(thread)
             })
             .unwrap();
-        let selected = row_id(&AccountId("mail".into()), &ThreadId(mail.clone()));
-        futures::executor::block_on(stores["mail"].call(move |store| {
-            store
-                .label_threads(
-                    &AccountId("mail".into()),
-                    &[ThreadId(mail)],
-                    LabelChange::Add("Follow up".into()),
-                )
-                .unwrap();
-        }))
-        .unwrap();
+        if lookup == LabelLookup::Labelled {
+            let account = mail.clone();
+            let thread = thread.clone();
+            futures::executor::block_on(stores["mail"].call(move |store| {
+                store
+                    .label_threads(&account, &[thread], LabelChange::Add("Follow up".into()))
+                    .unwrap();
+            }))
+            .unwrap();
+        }
+        let selected = row_id(&mail, &thread);
         settle_inbox_reads(&mut app, &stores);
         window
             .update(&mut app, |view, _, cx| {
                 view.views["work"].update(cx, |inbox, _| inbox.store = stopped);
                 view.active.update(cx, |inbox, cx| {
                     inbox.session.set_labels(vec!["Follow up".into()]);
-                    for row in inbox.session.threads.iter().filter(|row| {
-                        row.id == selected
-                            || owner_and_thread(&row.id).unwrap().0.as_str() == "work"
-                    }) {
-                        inbox
-                            .session
-                            .picked
-                            .insert(row.id.clone(), row.subject.clone());
-                    }
+                    let other = inbox
+                        .session
+                        .threads
+                        .iter()
+                        .find(|row| owner_and_thread(&row.id).unwrap().0.as_str() == "work")
+                        .unwrap();
+                    inbox
+                        .session
+                        .picked
+                        .insert(other.id.clone(), other.subject.clone());
+                    let target = if lookup == LabelLookup::Missing {
+                        // The marked thread went away after the list was read.
+                        row_id(&mail, &ThreadId("missing thread".into()))
+                    } else {
+                        selected.clone()
+                    };
+                    inbox.session.picked.insert(target, "Selected mail".into());
                     let before = inbox.before_step();
                     let step = inbox.session.perform(Action::Label, 10);
                     inbox.apply_step(step, before, cx);
@@ -3566,24 +3596,44 @@ pub(super) mod tests {
         settle_inbox_reads(&mut app, &stores);
         window
             .update(&mut app, |view, _, cx| {
-                view.active.update(cx, |inbox, _| {
-                    assert!(inbox.session.label_picker_active());
+                view.active.update(cx, |inbox, cx| {
                     assert_eq!(
                         inbox.session.status_notice().unwrap().text,
                         "Labels unavailable · work"
                     );
+                    if lookup == LabelLookup::Missing {
+                        assert!(!inbox.session.label_picker_active());
+                        return;
+                    }
+                    assert!(inbox.session.label_picker_active());
                     let choices = inbox.session.picker_choices();
-                    let marked = choices
+                    let choice = choices
                         .iter()
                         .find(|choice| choice.name == "Follow up")
                         .unwrap();
-                    assert_eq!(marked.mark, Some("✓"));
-                    let edit = inbox.session.confirm_folder().labels.unwrap();
-                    assert_eq!(edit.ids, vec![selected]);
-                    assert!(!edit.add);
+                    let labelled = lookup == LabelLookup::Labelled;
+                    assert_eq!(choice.mark, labelled.then_some("✓"));
+                    let before = inbox.before_step();
+                    let step = inbox.session.confirm_folder();
+                    let edit = step.labels.as_ref().unwrap();
+                    assert_eq!(edit.ids, [selected]);
+                    assert_eq!(edit.add, !labelled);
+                    inbox.apply_step(step, before, cx);
                 });
             })
             .unwrap();
+        if lookup != LabelLookup::Missing {
+            settle_inbox_reads(&mut app, &stores);
+            let has_label = futures::executor::block_on(stores["mail"].call(move |store| {
+                store
+                    .thread_labels(&mail, std::slice::from_ref(&thread.0))
+                    .unwrap()[&thread.0]
+                    .labels
+                    .contains("Follow up")
+            }))
+            .unwrap();
+            assert_eq!(has_label, lookup == LabelLookup::Unlabelled);
+        }
     }
 
     #[test]

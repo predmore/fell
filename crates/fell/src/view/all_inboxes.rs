@@ -1120,33 +1120,38 @@ impl Inbox {
         let read = cx.background_executor().spawn(async move {
             let mut labels = HashMap::new();
             let mut unavailable = Vec::new();
+            let mut read_any = false;
             for result in join_all(jobs).await {
                 match result {
-                    Ok(rows) => labels.extend(rows),
+                    Ok(rows) => {
+                        read_any = true;
+                        labels.extend(rows);
+                    }
                     Err(name) => unavailable.push(name),
                 }
             }
             unavailable.sort_unstable();
-            (labels, unavailable)
+            (labels, unavailable, read_any)
         });
         cx.spawn(async move |this, cx| {
-            let (labels, unavailable) = read.await;
+            let (labels, unavailable, read_any) = read.await;
             let _ = this.update(cx, |inbox, cx| {
                 if inbox.label_targets_read == generation && inbox.session.label_picker_active() {
                     let before = inbox.before_step();
-                    let result = if labels.is_empty() && !unavailable.is_empty() {
+                    let partial = read_any && !unavailable.is_empty();
+                    let result = if !read_any && !unavailable.is_empty() {
                         Err(unavailable.join(", "))
                     } else {
-                        if !unavailable.is_empty() {
-                            inbox.session.show_toast(
-                                format!("Labels unavailable · {}", unavailable.join(", ")),
-                                true,
-                            );
-                            inbox.expire_action_notice(cx);
-                        }
                         Ok(labels)
                     };
                     let step = inbox.session.load_label_targets(result);
+                    if partial {
+                        inbox.session.show_toast(
+                            format!("Labels unavailable · {}", unavailable.join(", ")),
+                            true,
+                        );
+                        inbox.expire_action_notice(cx);
+                    }
                     inbox.apply_step(step, before, cx);
                 }
             });

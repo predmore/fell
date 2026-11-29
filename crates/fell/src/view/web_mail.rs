@@ -256,6 +256,7 @@ impl Drop for Pending {
 
 struct Shown {
     mail: Weak<WebMail>,
+    sender: Option<String>,
     picture_key: Option<Key>,
     body: Body,
     outgoing: Option<Body>,
@@ -297,6 +298,7 @@ impl Shown {
         );
         Self {
             mail,
+            sender: None,
             picture_key: None,
             body,
             outgoing: None,
@@ -989,8 +991,13 @@ impl Reader {
     }
 
     fn evict_sender(&mut self, sender: &str, cx: &mut Context<Inbox>) {
-        self.pending.take();
-        self.shown.clear();
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.key.images && pending.key.sender.as_deref() == Some(sender)
+        }) {
+            self.pending = None;
+        }
+        self.shown
+            .retain(|_, shown| shown.sender.as_deref() != Some(sender));
         self.cache.retain(|cached| {
             let remove = cached.key.images && cached.key.sender.as_deref() == Some(sender);
             if remove && let Some(picture) = &cached.picture {
@@ -1382,13 +1389,15 @@ impl Reader {
             let mail = Arc::downgrade(&key.mail);
             let initial = || {
                 let picture = image.as_ref().map(|(image, _)| image.clone());
-                Shown::new(mail.clone(), picture, wait, stored, prompt.clone())
+                let mut shown = Shown::new(mail.clone(), picture, wait, stored, prompt.clone());
+                shown.sender.clone_from(&key.sender);
+                shown
             };
             let shown = self
                 .shown
                 .entry(message.id.clone())
                 .or_insert_with(&initial);
-            if !Weak::ptr_eq(&shown.mail, &mail) {
+            if !Weak::ptr_eq(&shown.mail, &mail) || shown.sender != key.sender {
                 *shown = initial();
             }
             if self
@@ -2184,22 +2193,88 @@ mod tests {
     }
 
     #[test]
-    fn refreshing_sender_preferences_keeps_other_one_time_image_choices() {
+    fn refreshing_sender_preferences_keeps_unrelated_images_and_pending_loads() {
         super::super::tests::with_pending_inbox(|inbox, cx| {
             split_view(inbox);
             inbox.html_reading_action("older", Action::AllowMessageImages, cx);
             inbox.html_reading_action("older", Action::AllowSenderImages, cx);
             inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+
+            let width = 450;
+            let keys: Vec<_> = inbox
+                .session
+                .messages
+                .iter()
+                .map(|message| {
+                    let Rich::Html(body) = &message.rich else {
+                        panic!("HTML fixture");
+                    };
+                    inbox
+                        .web_mail
+                        .key(message, body, &inbox.theme, width, false)
+                })
+                .collect();
+            for key in &keys {
+                assert!(key.images);
+                inbox.web_mail.cache.push_back(Cached {
+                    key: key.clone(),
+                    picture: Some(snapshot()),
+                    too_wide: false,
+                    image_failure: None,
+                });
+            }
+            let now = Instant::now();
+            inbox.web_mail.frames(
+                &inbox.session.messages,
+                (Some(1), &[true, true], &HashSet::new()),
+                &inbox.theme,
+                width as f32,
+                (Motion::new(false), now, now),
+                cx,
+            );
+            assert!(inbox.web_mail.shown["older"].body.is_web());
+            let Body::Web(newer) = &inbox.web_mail.shown["newer"].body else {
+                panic!("newer snapshot has not landed");
+            };
+            let newer_image = newer.image.clone();
+
+            // The newer card is showing its current raster while its next
+            // render is pending. No real image download is needed in this test.
+            let pending = Arc::new(AtomicBool::new(true));
+            inbox.web_mail.pending = Some(Pending {
+                key: Key {
+                    width: width + 16,
+                    ..keys[1].clone()
+                },
+                allowed: pending.clone(),
+                _task: gpui::Task::ready(()),
+            });
             let mut preferences = inbox.web_mail.preferences.clone();
             preferences.get_mut("older@example.test").unwrap().1 = false;
-
             inbox.web_mail.refresh_sender_preferences(preferences, cx);
 
-            assert!(!inbox.web_mail.known_sender(Some("older@example.test")).1);
-            assert!(!inbox.web_mail.allowed_once.contains_key("older"));
-            assert!(!inbox.web_mail.show_images_for.contains_key("older"));
-            assert!(inbox.web_mail.allowed_once.contains_key("newer"));
-            assert!(inbox.web_mail.show_images_for.contains_key("newer"));
+            let reader = &inbox.web_mail;
+            assert!(!reader.known_sender(Some("older@example.test")).1);
+            assert!(!reader.allowed_once.contains_key("older"));
+            assert!(!reader.show_images_for.contains_key("older"));
+            assert!(!reader.shown.contains_key("older"));
+            assert!(reader.entry(&keys[0]).is_none());
+            assert!(reader.allowed_once.contains_key("newer"));
+            assert!(reader.show_images_for.contains_key("newer"));
+            assert!(
+                matches!(reader.shown.get("newer").map(|shown| &shown.body), Some(Body::Web(picture))
+                    if Arc::ptr_eq(&picture.image, &newer_image)),
+                "the other sender's visible snapshot disappeared",
+            );
+            assert!(reader.entry(&keys[1]).is_some());
+            assert_eq!(reader.pending.as_ref().unwrap().key.id, "newer");
+            assert!(pending.load(Ordering::Acquire));
+
+            inbox
+                .web_mail
+                .revoke_sender_images("newer@example.test", cx);
+            assert!(inbox.web_mail.pending.is_none());
+            assert!(!pending.load(Ordering::Acquire));
         });
     }
 
