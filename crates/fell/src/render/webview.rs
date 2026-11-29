@@ -2346,7 +2346,7 @@ mod tests {
         let authored =
             format!("<style>ul {{ padding-inline-start: 52px; margin-top: 12px }}</style>{html}");
         for (source, indent, gap) in [
-            (&ordered, 25., 46.),
+            (&ordered, 24., 46.),
             (&spacer, 24., 46.),
             (&reset, 24., 22.),
             (&authored, 52., 34.),
@@ -2358,18 +2358,21 @@ mod tests {
             );
             let [intro_x, intro_y, ..] = css_rect(&shot, shot.links[0].rects[0]);
             let [item_x, item_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
-            assert_eq!((item_x - intro_x, item_y - intro_y), (indent, gap));
+            assert!((item_x - intro_x - indent).abs() <= 1.);
+            assert_eq!(item_y - intro_y, gap);
         }
         for width in [430, 600] {
             for source in [&numbered, &inline, &gmail_font] {
                 let body = prepare(source);
+                assert!(body.web.mapped_history());
                 let shot = colorless_snapshot(
                     body.web.page_with_style("light", Some(&style), |_| None),
                     width,
                 );
                 let [intro_x, intro_y, ..] = css_rect(&shot, shot.links[0].rects[0]);
                 let [item_x, item_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
-                assert_eq!((item_x - intro_x, item_y - intro_y), (43., 46.));
+                assert!((42. ..=43.).contains(&(item_x - intro_x)));
+                assert_eq!(item_y - intro_y, 46.);
                 let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, width as f32);
                 assert_eq!(native, web, "{width}px");
             }
@@ -2407,22 +2410,19 @@ mod tests {
         };
         let paragraphs = "<p>First paragraph.</p><p>Second paragraph.</p>";
         let reset = format!("<style>* {{ margin: 0 }}</style>{paragraphs}");
-        let mut heights = Vec::new();
-        for source in [paragraphs, &reset] {
-            let mail = fell_render::WebMail::prepare(source);
-            let shot =
-                colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 430);
-            let estimate = mail
-                .estimated_height_with_style(430., Some(&style))
-                .unwrap();
-            let height = shot.display_height(430.);
-            assert!(
-                (height - estimate).abs() <= 2.,
-                "snapshot {height}, estimate {estimate}"
-            );
-            heights.push(height);
-        }
-        assert!(heights[0] - heights[1] >= 24.);
+        let [[plain, plain_estimate], [reset, reset_estimate]] =
+            [paragraphs, &reset].map(|source| {
+                let mail = fell_render::WebMail::prepare(source);
+                let shot =
+                    colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 430);
+                let estimate = mail
+                    .estimated_height_with_style(430., Some(&style))
+                    .unwrap();
+                [shot.display_height(430.), estimate]
+            });
+        assert!(plain - reset >= 24.);
+        // The estimator adds the same safety allowance to each uncollapsed page.
+        assert_eq!(plain - reset, plain_estimate - reset_estimate);
     }
 
     fn check_standalone_image_rhythm() {

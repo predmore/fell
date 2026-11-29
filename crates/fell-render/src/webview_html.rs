@@ -673,7 +673,8 @@ fn history_nodes(
     let mut hidden: Vec<Range<usize>> = Vec::new();
     let mut folded_rules = HashMap::new();
     for section in &folded.sections {
-        let text = crate::StyledDocument::blocks_text(folded.blocks(section));
+        let blocks = folded.blocks(section);
+        let text = crate::StyledDocument::blocks_text(blocks);
         let text: String = normalized(&text).collect();
         let start = at;
         let rest = &source[at..];
@@ -684,10 +685,16 @@ fn history_nodes(
         if skip_signature_delimiter && !rest.starts_with(&text) && rest.starts_with("--") {
             at += 2;
         }
-        if !source[at..].starts_with(&text) {
-            return None;
-        }
-        let blocks = folded.blocks(section);
+        let with_numbers = source[at..].starts_with(&text);
+        let text = if with_numbers {
+            text
+        } else {
+            // An HTML list's marker is painted by the renderer. Word-style
+            // lists may instead have the number literally in the source.
+            let without = crate::StyledDocument::blocks_text_with_numbers(blocks, false);
+            let without: String = normalized(&without).collect();
+            source[at..].starts_with(&without).then_some(without)?
+        };
         if section
             .fold
             .is_some_and(|fold| fold != crate::Fold::Signature)
@@ -700,7 +707,10 @@ fn history_nodes(
                 if matches!(block, crate::Block::ThematicBreak) {
                     *folded_rules.entry(offset).or_insert(0) += 1;
                 }
-                let text = crate::StyledDocument::blocks_text(std::slice::from_ref(block));
+                let text = crate::StyledDocument::blocks_text_with_numbers(
+                    std::slice::from_ref(block),
+                    with_numbers,
+                );
                 offset += normalized(&text).map(char::len_utf8).sum::<usize>();
             }
         }
