@@ -722,9 +722,13 @@ impl crate::Store {
         actor: Option<&str>,
         selection: UndoSelection,
     ) -> Result<RecordedAction> {
-        let tx = crate::store::immediate_transaction(&self.conn)?;
-        require_account(&tx, account_id)?;
         let interactive = matches!(selection, UndoSelection::Activity { .. });
+        let tx = if interactive {
+            crate::store::local_action_transaction(&self.conn)?
+        } else {
+            crate::store::immediate_transaction(&self.conn)?
+        };
+        require_account(&tx, account_id)?;
         let (mut action, check_grant) = match selection {
             UndoSelection::Activity { id, confirmed_bulk } => (
                 activity::check_undo(&tx, account_id, id, confirmed_bulk)?,

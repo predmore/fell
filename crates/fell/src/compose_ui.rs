@@ -7516,7 +7516,7 @@ fn reader_mailto_word_places(word: &str) -> impl Iterator<Item = Place> {
     })
 }
 
-fn registrable_domain(host: &str) -> &str {
+pub(crate) fn registrable_domain(host: &str) -> &str {
     if host.parse::<std::net::Ipv4Addr>().is_ok() || host.starts_with('[') {
         return host;
     }

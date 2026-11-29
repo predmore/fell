@@ -452,7 +452,7 @@ fn message_body(
     } else {
         let mut style = window.text_style();
         style.font_family = "Inter".into();
-        let markers = ListMarkerFont::new(window, style);
+        let markers = ListMarkerFont::new(window, style, None);
         body.child(document_column(
             reader.model.document(),
             palette,

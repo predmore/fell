@@ -924,28 +924,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn undo_refreshes_only_changed_correspondents_with_a_large_backlog() {
+    fn action_fixture(folder: &str) -> (Store, AccountId, crate::ThreadId) {
         let store = Store::open_in_memory().unwrap();
         let account = AccountId("a".into());
         let thread = crate::ThreadId("target".into());
         let tx = immediate_transaction(&store.conn).unwrap();
-        tx.execute_batch(
-            "INSERT INTO accounts VALUES ('a', 'Demo', 'me@example.test', 'bridge');
-             INSERT INTO messages (account_id, message_id, remote_id, thread_id, references_header,
+        tx.execute(
+            "INSERT INTO accounts VALUES ('a', 'Demo', 'me@example.test', 'bridge')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO messages (account_id, message_id, remote_id, thread_id, references_header,
                                    from_email, subject, date_unix, snippet, folders)
              VALUES ('a', 'target', 'target', 'target', '', 'target@example.test',
-                     'Target', 210, '', 'INBOX');",
+                     'Target', 210, '', ?1)",
+            [folder],
         )
         .unwrap();
         tx.commit().unwrap();
-        let action = store
-            .move_thread(&account, &thread, "INBOX", "Spam")
-            .unwrap();
-        let suggestions =
-            |store: &Store| store.correspondent_suggestions(&account, "target").unwrap();
-        assert!(suggestions(&store).is_empty());
+        (store, account, thread)
+    }
 
+    fn pending_correspondents(store: &Store) -> i64 {
+        store
+            .conn
+            .query_row("SELECT COUNT(*) FROM correspondent_dirty", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn queue_correspondent_backlog(store: &Store) -> i64 {
         let tx = immediate_transaction(&store.conn).unwrap();
         tx.execute_batch(
             "INSERT INTO messages (account_id, message_id, remote_id, thread_id, references_header,
@@ -957,29 +967,79 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
-        let pending = |store: &Store| {
-            store
-                .conn
-                .query_row("SELECT COUNT(*) FROM correspondent_dirty", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap()
-        };
-        let pending_before = pending(&store);
+        let pending_before = pending_correspondents(store);
         assert_eq!(pending_before, 10_000 - WRITE_BATCH as i64);
+        pending_before
+    }
 
+    #[test]
+    fn undo_refreshes_only_changed_correspondents_with_a_large_backlog() {
+        let (store, account, thread) = action_fixture("INBOX");
+        let action = store
+            .move_thread(&account, &thread, "INBOX", "Spam")
+            .unwrap();
+        let suggestions = || store.correspondent_suggestions(&account, "target").unwrap();
+        assert!(suggestions().is_empty());
+        let pending_before = queue_correspondent_backlog(&store);
         let (undone, _, restored) = store.undo_with_note(&account).unwrap();
         assert_eq!(undone.id, action.id);
         assert_eq!(restored.as_slice(), std::slice::from_ref(&thread));
-        assert_eq!(pending(&store), pending_before - 1);
-        assert_eq!(suggestions(&store)[0].email, "target@example.test");
+        assert_eq!(pending_correspondents(&store), pending_before - 1);
+        assert_eq!(suggestions()[0].email, "target@example.test");
 
         assert!(store.undo_with_note(&account).is_err());
         store
             .move_thread(&account, &thread, "INBOX", "Spam")
             .unwrap();
-        assert_eq!(pending(&store), pending_before - 1);
-        assert!(suggestions(&store).is_empty());
+        assert_eq!(pending_correspondents(&store), pending_before - 1);
+        assert!(suggestions().is_empty());
+    }
+
+    #[test]
+    fn activity_undo_refreshes_only_changed_correspondents_with_a_large_backlog() {
+        let (store, account, thread) = action_fixture("Spam");
+        store
+            .set_agent_grant(
+                &account,
+                "fern",
+                crate::AgentGrant::enabled(false, true, false),
+            )
+            .unwrap();
+        let moved = store
+            .agent_move_thread(&account, &thread, "Spam", "INBOX", "agent:fern")
+            .unwrap()
+            .unwrap();
+        let suggestions = || store.correspondent_suggestions(&account, "target").unwrap();
+        assert_eq!(suggestions()[0].email, "target@example.test");
+        let pending_before = queue_correspondent_backlog(&store);
+
+        let undone = store.undo_agent_activity(&account, moved.id, None).unwrap();
+        assert_eq!(undone.id, moved.id);
+        assert!(undone.undone);
+        assert_eq!(pending_correspondents(&store), pending_before - 1);
+        assert!(suggestions().is_empty());
+        assert_eq!(
+            store.thread_messages(&account, &thread).unwrap()[0].folders,
+            ["Spam"]
+        );
+    }
+
+    #[test]
+    fn label_edits_leave_correspondent_backlog_pending() {
+        let (store, account, thread) = action_fixture("INBOX");
+        let pending_before = queue_correspondent_backlog(&store);
+
+        store
+            .label_thread(&account, &thread, crate::LabelChange::Add("Work".into()))
+            .unwrap();
+        assert_eq!(store.list_labels(&account).unwrap(), ["Work"]);
+        assert_eq!(pending_correspondents(&store), pending_before);
+
+        store
+            .label_thread(&account, &thread, crate::LabelChange::Remove("Work".into()))
+            .unwrap();
+        assert!(store.list_labels(&account).unwrap().is_empty());
+        assert_eq!(pending_correspondents(&store), pending_before);
     }
 
     #[test]
