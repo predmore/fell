@@ -5085,6 +5085,7 @@ impl Inbox {
             return;
         };
         let parent_id = fell_core::MessageId::new(&target.id);
+        self.reader_selection.close_menu();
         // Selected text in the message being answered: the reply quotes
         // just that.
         let excerpt = (!forwarding)
@@ -6137,17 +6138,24 @@ impl Inbox {
             return cursor;
         }
         let scrolled = self.reveal == (Reveal::Reading { selected: false });
+        // A key settles an in-flight scroll before it acts. The menu
+        // predicts that same destination while the reader is still moving.
+        let offset = self
+            .motion
+            .conv_glide
+            .map_or_else(|| self.conv_scroll.offset().y, |glide| px(glide.to));
         if !scrolled
-            && ScrollAnchor::capture_message(
+            && ScrollAnchor::capture_message_at(
                 &self.conv_scroll,
                 cursor,
                 usize::from(self.conv_note_slot),
+                offset,
             )
             .is_some()
         {
             return cursor;
         }
-        ScrollAnchor::capture(&self.conv_scroll, usize::from(self.conv_note_slot))
+        ScrollAnchor::capture_at(&self.conv_scroll, usize::from(self.conv_note_slot), offset)
             .filter(|anchor| anchor.index < self.session.messages.len())
             .map_or(cursor, |anchor| anchor.index)
     }
