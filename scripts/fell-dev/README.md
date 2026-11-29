@@ -39,7 +39,7 @@ fell-dev release      # stop this checkout's windows, delete its clone and its b
 fell-dev gc           # delete clones and build output whose checkout no longer exists
 ```
 
-A clone shares the base machine's disk until it changes, so it starts with warm build output.
+A clone shares the base machine's disk until it changes, so it starts with warm build output. Clones also share that machine's memory and CPU. `orb config` shows `memory_mib` and `cpu`; changing either needs an OrbStack restart. Many parallel GPUI builds can exhaust that memory, and the kernel will kill Sway and the linkers. Cap `[build] jobs` in the machine's `~/.cargo/config.toml` when several clones build at once.
 
 ## Linux
 
