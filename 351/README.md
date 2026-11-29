@@ -5,7 +5,7 @@ The Lakeside Dispatch uses a synthetic three-column newsletter 2,400 CSS px wide
 | Flow | Evidence |
 | --- | --- |
 | Default and wide views | [Simple view](dark-simple.png) · [Tokyo Night, start](dark-wide-start.png) · [End](dark-wide-end.png) |
-| Dark, light, and narrow | [Tokyo Night](dark-wide-start.png) · [Catppuccin Latte](light-wide.png) · [490 px reader](narrow-wide.png) |
+| Dark, light, and narrow | [Tokyo Night](dark-wide-start.png) · [Catppuccin Latte, focused](light-wide.png) · [Catppuccin Latte, released](light-wide-released.png) · [490 px reader](narrow-wide.png) |
 | Pan focus | [Focused](dark-wide-back-step.png) · [Released with Escape](dark-wide-released.png) · [Restored by clicking the paper](dark-wide-refocused.png) |
 | Pointer input | [Start](wheel-start.png) · [Horizontal wheel](wheel-horizontal.png) · [Shift+wheel](wheel-shift.png) · [Click](pointer-link.png) |
 | Keyboard link reveal | [First link](tab-first.png) · [Wrapped link on authored blue](tab-wrapped.png) · [Third-column link on dark paper](tab-third.png) |
