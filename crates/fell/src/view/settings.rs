@@ -2693,6 +2693,12 @@ fn preference_note(
     match invalid {
         Some(_) if width < 320. => (format!("Invalid · using {state}"), true),
         Some((_, value)) => (format!("{value} isn't valid · using {state}"), true),
+        // One pane shows at a time below the narrow width.
+        None if preference == settings::Preference::PaneSplit
+            && width < crate::present::NARROW_WIDTH =>
+        {
+            ("Applies when both panes show.".to_owned(), false)
+        }
         None => (preference.description(snapshot.values).to_owned(), false),
     }
 }

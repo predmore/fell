@@ -45,7 +45,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 - Unread threads use bold weight and an accent marker; read threads are regular weight.
 - Selection is a full-row highlight; visual-range selection highlights every selected row.
 - Stable height rows, no layout shift while syncing; new mail slides in without moving the selection.
-- Density (Settings › Appearance, `Space t d`) is Compact, Comfortable (the default) or Spacious. It changes only row height and the space around the two lines, never the text. Rows resize over a short slide while the selected row stays where it is on screen.
+- Density (Settings › Appearance, `Space t d`) is Compact, Comfortable (the default) or Spacious. It changes only row height and the space around the two lines, never the text. Rows resize over a short slide while the selected row stays where it is on screen; a list scrolled to the top stays at the top while the selection still fits, so cycling never leaves it scrolled.
 
 ## Conversation view
 - Prose wraps at 40 em of the current Omarchy UI font size, about 75 characters per line. The message card and header use that measure with 8 px padding on each side. Code blocks, wide images and tables with fitting columns can use the wider reader space when they need it.
