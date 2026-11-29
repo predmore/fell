@@ -38,7 +38,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy,
     SharedString, StatefulInteractiveElement, Styled, StyledText, TextStyle, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb,
-    size, uniform_list,
+    rgba, size, uniform_list,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -8943,7 +8943,7 @@ fn thread_row(
 
 const THREAD_LINE_GAP: f32 = 8.0;
 const THREAD_ATTACHMENT_MARK: &str = "⧉";
-const DRAFT_MARKER_SIZE: f32 = 6.0;
+const DRAFT_MARKER_SIZE: f32 = 7.0;
 const DRAFT_MARKER_GAP: f32 = 6.0;
 
 fn thread_date(row: &ThreadRow, now: i64) -> String {
@@ -9127,15 +9127,21 @@ fn thread_line_one(
                 .items_center()
                 .gap(px(DRAFT_MARKER_GAP))
                 .when(row.draft.is_some(), |line| {
+                    let color = motion::mix(
+                        theme.draft_pending_mark,
+                        theme.draft_failure_mark,
+                        frame.draft_error_mix,
+                    );
+                    // Fill the same ring as a save moves to terminal failure.
+                    // The shape remains readable when the hues look alike.
+                    let fill_alpha = (frame.draft_error_mix * 255.).round() as u32;
                     line.child(
                         div()
                             .size(px(DRAFT_MARKER_SIZE))
                             .rounded_full()
-                            .bg(rgb(motion::mix(
-                                theme.star,
-                                theme.error,
-                                frame.draft_error_mix,
-                            )))
+                            .border_1()
+                            .border_color(rgb(color))
+                            .bg(rgba((color << 8) | fill_alpha))
                             .opacity(frame.draft_marker),
                     )
                 })
