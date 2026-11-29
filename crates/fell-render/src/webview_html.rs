@@ -277,9 +277,14 @@ impl WebMail {
         self.source_bytes
     }
 
-    /// Refine a grouped placeholder interval for this viewport. Call on a
+    pub fn has_grouped_layouts(&self) -> bool {
+        self.layout.has_grouped_layouts()
+    }
+
+    /// Make the exact layout for a grouped interval available. Call on a
     /// preparation worker: a cache miss parses the sanitized page and builds
-    /// the layout for the active media rules.
+    /// the layout for the active media rules. Returns true once the viewport
+    /// can use a refined layout, including on a cache hit.
     pub fn prepare_width(&self, width: i32) -> bool {
         self.layout.prepare_width(width, || {
             html::parse_html(&format!("<body{}</body>", self.content))

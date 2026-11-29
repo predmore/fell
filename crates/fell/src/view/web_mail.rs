@@ -1226,10 +1226,19 @@ impl Reader {
             let width = fetch.width;
             let background = fetch.background;
             let wide_device_scale = fetch.wide_device_scale;
-            let (html, image_failure, refined) = cx
+            if fetch.mail.has_grouped_layouts() {
+                let mail = fetch.mail.clone();
+                if cx
+                    .background_spawn(async move { mail.prepare_width(width) })
+                    .await
+                {
+                    // Reserve the corrected height before any image download.
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            }
+            let (html, image_failure) = cx
                 .background_spawn(async move {
-                    let refined = fetch.mail.prepare_width(width);
-                    let (html, image_failure) = if fetch.images {
+                    if fetch.images {
                         let (html, result) = remote_images::inline_page(
                             &fetch.mail,
                             fetch.scheme,
@@ -1244,13 +1253,9 @@ impl Reader {
                                 .page_with_style(fetch.scheme, fetch.text.as_ref(), |_| None),
                             None,
                         )
-                    };
-                    (html, image_failure, refined)
+                    }
                 })
                 .await;
-            if refined {
-                let _ = this.update(cx, |_, cx| cx.notify());
-            }
             let picture = render(WebRequest {
                 html,
                 width,

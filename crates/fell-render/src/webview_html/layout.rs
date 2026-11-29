@@ -144,6 +144,10 @@ impl Estimate {
         }
     }
 
+    pub(super) fn has_grouped_layouts(&self) -> bool {
+        self.grouped.is_some()
+    }
+
     pub(super) fn prepare_width(&self, width: i32, parse: impl FnOnce() -> scraper::Html) -> bool {
         let Some(grouped) = &self.grouped else {
             return false;
@@ -163,8 +167,11 @@ impl Estimate {
         let mut cache = grouped.cache.lock().unwrap();
         cache.revision += 1;
         let revision = cache.revision;
-        if (min == self.layouts[group - 1].0 && max == group_max) || cache.at(width).is_some() {
+        if min == self.layouts[group - 1].0 && max == group_max {
             return false;
+        }
+        if cache.at(width).is_some() {
+            return true;
         }
         drop(cache);
         let dom = parse();
@@ -2768,6 +2775,7 @@ fn many_media_breakpoints_keep_exact_widths_for_an_ordinary_newsletter() {
     }
     html.push_str("</style><div class='story'>Harbor news</div>");
     let mail = WebMail::prepare(&html);
+    assert!(!mail.has_grouped_layouts());
     for (width, height) in [(249., 100.), (250., 120.), (460., 200.), (750., 320.)] {
         assert_eq!(
             mail.estimated_height(width),
@@ -2794,7 +2802,7 @@ fn grouped_media_breakpoints_use_the_prepared_active_interval() {
     let wide = mail.estimated_height(500.);
     assert_eq!(wide - narrow, 500.);
     assert!(wide - grouped_height > 400.);
-    assert!(!mail.prepare_width(501));
+    assert!(estimate.prepare_width(501, || panic!("same interval is already cached")));
     assert_eq!(mail.estimated_height(501.) - narrow, 500.);
     assert!(grouped.cache.lock().unwrap().at(499).is_none());
     assert!(mail.prepare_width(499));
@@ -2802,7 +2810,7 @@ fn grouped_media_breakpoints_use_the_prepared_active_interval() {
 
     // A resize can supersede an older preparation before it installs.
     assert!(!estimate.prepare_width(500, || {
-        assert!(!mail.prepare_width(499));
+        assert!(mail.prepare_width(499));
         html::parse_html(html)
     }));
     assert_eq!(mail.estimated_height(499.), narrow);
