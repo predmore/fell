@@ -121,7 +121,7 @@ pub(crate) fn parse_draft(
     id: &str,
     raw: &[u8],
 ) -> crate::Result<crate::compose::StoredCompose> {
-    use crate::compose::{DraftFields, ReplyParts, ResolvedFile, StoredCompose};
+    use crate::compose::{DraftFields, ResolvedFile, StoredCompose, draft_quote};
 
     let parsed = MessageParser::new()
         .parse(raw)
@@ -131,7 +131,9 @@ pub(crate) fn parse_draft(
         .filter(|part| matches!(part.kind(), PartKind::Html))
         .peekable();
     let html = if html_parts.peek().is_some() {
-        let html = joined(html_parts, |_| true).unwrap_or_default();
+        let html = joined(html_parts, |_| true)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
         if fell_render::html_has_uneditable_draft_formatting(&html) {
             return Err(crate::Error::DraftFormattingUnavailable);
         }
@@ -171,17 +173,35 @@ pub(crate) fn parse_draft(
             .map(str::to_string),
         ..DraftFields::default()
     };
-    let plain = joined(parsed.text_body(), |kind| matches!(kind, PartKind::Text));
-    let mut body = if let Some(plain) = plain.filter(|text| !text.trim().is_empty()) {
-        plain.replace("\r\n", "\n")
-    } else if let Some(html) = html {
-        let text = html_draft_body(&html);
-        if text.trim().is_empty() {
-            return Err(crate::Error::DraftBodyUnavailable);
-        }
-        text
+    let plain = joined(parsed.text_body(), |kind| matches!(kind, PartKind::Text))
+        .map(|plain| plain.replace("\r\n", "\n"));
+    let quote = plain
+        .as_deref()
+        .zip(html.as_deref())
+        .and_then(|(plain, html)| {
+            let header = parsed
+                .headers()
+                .get(draft_quote::HEADER)?
+                .value()
+                .as_text()?;
+            draft_quote::split(header, plain, html)
+        });
+    let (mut body, mut reply) = if let Some((body, reply)) = quote {
+        // A verified quote can leave an empty editable body.
+        (body.to_owned(), reply)
     } else {
-        String::new()
+        let body = if let Some(plain) = plain.filter(|text| !text.trim().is_empty()) {
+            plain
+        } else if let Some(html) = &html {
+            let text = html_draft_body(html);
+            if text.trim().is_empty() {
+                return Err(crate::Error::DraftBodyUnavailable);
+            }
+            text
+        } else {
+            String::new()
+        };
+        (body, Default::default())
     };
     let signature = crate::compose::signature_block(identity);
     let managed_signature = if signature.is_empty() {
@@ -196,7 +216,7 @@ pub(crate) fn parse_draft(
             .is_some()
             .then_some(signature)
     };
-    let references = parsed
+    reply.references = parsed
         .references()
         .map(|ids| ids.iter().map(str::to_string).collect())
         .unwrap_or_default();
@@ -246,10 +266,7 @@ pub(crate) fn parse_draft(
             .collect(),
         managed_signature,
         owner: String::new(),
-        reply: ReplyParts {
-            references,
-            ..ReplyParts::default()
-        },
+        reply,
     })
 }
 
@@ -1177,6 +1194,63 @@ pub(crate) fn snippet(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::account::AccountId;
+
+    #[test]
+    fn a_server_draft_with_blank_plain_text_recovers_its_html_body() {
+        let account = AccountId("fixture".into());
+        let identities = [crate::Identity {
+            address: "me@example.test".into(),
+            name: "Me".into(),
+            signature: None,
+        }];
+        for plain in ["", " \t ", "\r\n \t\r\n"] {
+            let raw = format!(
+                "From: me@example.test\r\nContent-Type: multipart/alternative; boundary=draft\r\n\r\n\
+                --draft\r\nContent-Type: text/plain\r\n\r\n{plain}\r\n\
+                --draft\r\nContent-Type: text/html\r\n\r\n<p>Meet at <strong>noon</strong>.</p>\r\n\
+                --draft--\r\n"
+            );
+            let draft = parse_draft(&account, &identities, "imported", raw.as_bytes()).unwrap();
+            assert_eq!(draft.body, "Meet at **noon**.");
+            assert!(draft.reply.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_quote_only_server_draft_keeps_its_editor_body_empty() {
+        use crate::compose::{DraftFields, ReplyParts, StoredCompose, server_draft_payload};
+
+        let account = AccountId("fixture".into());
+        let identities = [crate::Identity {
+            address: "me@example.test".into(),
+            name: "Me".into(),
+            signature: None,
+        }];
+        let saved = StoredCompose {
+            id: "reply".into(),
+            account_id: account.clone(),
+            fields: DraftFields {
+                from: "me@example.test".into(),
+                ..DraftFields::default()
+            },
+            body: String::new(),
+            files: Vec::new(),
+            identities: vec!["me@example.test".into()],
+            managed_signature: None,
+            owner: String::new(),
+            reply: ReplyParts {
+                quote_text: "On a day, Ada wrote:\n> See you.\n".into(),
+                quote_html: "<p>On a day, Ada wrote:</p><blockquote><p>See you.</p></blockquote>"
+                    .into(),
+                quote_excerpt: true,
+                ..ReplyParts::default()
+            },
+        };
+        let (_, sent) = server_draft_payload(&saved, &[]);
+        let draft = parse_draft(&account, &identities, "imported", &sent.mime).unwrap();
+        assert!(draft.body.is_empty());
+        assert_eq!(draft.reply, saved.reply);
+    }
 
     #[test]
     fn imported_signature_is_managed_only_if_its_configured_text_matches() {

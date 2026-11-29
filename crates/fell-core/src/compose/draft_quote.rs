@@ -1,0 +1,116 @@
+//! Boundary information for the quote appended to the two IMAP draft bodies.
+
+use sha2::{Digest as _, Sha256};
+
+use super::ReplyParts;
+use super::reply::{MAX_ORIGINAL_QUOTE_DEPTH, QUOTE_PRE, QUOTE_WRAPPED};
+
+pub(crate) const HEADER: &str = "X-Fell-Quote";
+
+pub(super) fn encode(text: &str, html: &str, excerpt: bool) -> String {
+    format!(
+        "1 {} {} {} {}",
+        u8::from(excerpt),
+        text.len(),
+        html.len(),
+        fingerprint(text, html),
+    )
+}
+
+/// The wire bodies have already been normalized to LF. Check both suffixes
+/// before taking anything out of the editor, in case another client edited
+/// the draft and preserved its headers.
+pub(crate) fn split<'a>(header: &str, plain: &'a str, html: &str) -> Option<(&'a str, ReplyParts)> {
+    let mut fields = header.split_ascii_whitespace();
+    if fields.next()? != "1" {
+        return None;
+    }
+    let quote_excerpt = match fields.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let plain_len: usize = fields.next()?.parse().ok()?;
+    let html_len: usize = fields.next()?.parse().ok()?;
+    let expected = fields.next()?;
+    if fields.next().is_some() || plain_len == 0 || html_len == 0 {
+        return None;
+    }
+    let (body, quote_text) = plain.split_at_checked(plain.len().checked_sub(plain_len)?)?;
+    let body = if body.is_empty() {
+        body
+    } else {
+        body.strip_suffix('\n')?
+    };
+    let html = html.strip_suffix("</body></html>")?;
+    let quote_html = html.get(html.len().checked_sub(html_len)?..)?;
+    if !quote_text.ends_with('\n')
+        || !safe_quote_html(quote_html)
+        || fingerprint(quote_text, quote_html) != expected
+    {
+        return None;
+    }
+    Some((
+        body,
+        ReplyParts {
+            quote_text: quote_text.to_owned(),
+            quote_html: quote_html.to_owned(),
+            quote_excerpt,
+            ..ReplyParts::default()
+        },
+    ))
+}
+
+fn fingerprint(text: &str, html: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update((text.len() as u64).to_le_bytes());
+    digest.update(text);
+    digest.update(html);
+    format!("{:x}", digest.finalize())
+}
+
+/// The digest detects changes. Only the fixed markup Fell emits for quotes
+/// can be reused as HTML on send, since draft MIME comes from the server.
+fn safe_quote_html(html: &str) -> bool {
+    let mut elements = html.split('<');
+    let mut depth = 0;
+    elements.next() == Some("")
+        && elements.all(|element| {
+            let Some((tag, _)) = element.split_once('>') else {
+                return false;
+            };
+            match tag {
+                "blockquote" if depth <= MAX_ORIGINAL_QUOTE_DEPTH => depth += 1,
+                "/blockquote" if depth > 0 => depth -= 1,
+                "p" | "/p" | "br" | QUOTE_WRAPPED | QUOTE_PRE | "/pre" => {}
+                _ => return false,
+            }
+            true
+        })
+        && depth == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_boundary_is_ignored_after_an_external_edit_to_either_quote() {
+        let text = "On a day, Ada wrote:\n> coffee\n";
+        let html = "<p>On a day, Ada wrote:</p><blockquote><p>coffee</p></blockquote>";
+        let header = encode(text, html, false);
+        let plain = format!("My reply.\n\n{text}");
+        let html = format!("<body><p>My reply.</p>{html}</body></html>");
+        assert_eq!(split(&header, &plain, &html).unwrap().0, "My reply.\n");
+        assert!(split(&header, &plain.replace("coffee", "coffee!"), &html).is_none());
+        assert!(split(&header, &plain, &html.replace("coffee", "coffee!")).is_none());
+    }
+
+    #[test]
+    fn the_boundary_does_not_reuse_untrusted_markup_even_with_a_matching_digest() {
+        let text = "On a day, Ada wrote:\n> coffee\n";
+        let markup = "<blockquote><img src=x onerror=alert(1)></blockquote>";
+        let header = encode(text, markup, false);
+        assert!(split(&header, text, &format!("<body>{markup}</body></html>")).is_none());
+    }
+}

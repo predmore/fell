@@ -3053,12 +3053,12 @@ impl ComposeView {
             .border_color(rgb(colors.rule))
             .child(label);
         if self.quote_open {
-            let quote = render_doc(
-                &html_to_doc(html),
-                &self.folder,
-                Paint::compose(Links::Target, self.ui_px),
-                colors,
-            );
+            let mut paint = Paint::compose(Links::Target, self.ui_px);
+            paint.mono_family = self
+                .look
+                .as_ref()
+                .and_then(|theme| theme.mono_family.as_deref());
+            let quote = render_doc(&html_to_doc(html), &self.folder, paint, colors);
             block = block.child(if let Some(height) = narrow_height {
                 let scroll = self.quote_scroll.clone();
                 div()
@@ -5734,6 +5734,8 @@ pub(crate) fn render_draft_doc(
     let paint = Paint {
         links: if agent { Links::Host } else { Links::Label },
         text_px: theme.ui_px,
+        mono_family: theme.mono_family.as_deref(),
+        preserve_quote_tabs: false,
         list_gap: fell_render::READER_LIST_GAP,
         list_line_height: None,
     };
@@ -5821,7 +5823,7 @@ fn text_safe(text: &str) -> String {
         .join("\n")
 }
 
-fn render_doc(doc: &StyledDoc, folder: &Path, paint: Paint, colors: Palette) -> gpui::Div {
+fn render_doc(doc: &StyledDoc, folder: &Path, paint: Paint<'_>, colors: Palette) -> gpui::Div {
     render_blocks(div(), &doc.blocks, folder, paint, colors)
 }
 
@@ -5829,7 +5831,7 @@ fn render_blocks(
     container: gpui::Div,
     blocks: &[fell_core::compose::Block],
     folder: &Path,
-    paint: Paint,
+    paint: Paint<'_>,
     colors: Palette,
 ) -> gpui::Div {
     let mut column = container.flex().flex_col();
@@ -5868,19 +5870,23 @@ enum Links {
 /// How styled blocks paint: how links show, and the body text size that
 /// headings and list markers scale from.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Paint {
+struct Paint<'a> {
     links: Links,
     text_px: f32,
+    mono_family: Option<&'a str>,
+    preserve_quote_tabs: bool,
     list_gap: f32,
     /// The reader inherits its line height from the message card.
     list_line_height: Option<gpui::Pixels>,
 }
 
-impl Paint {
+impl Paint<'_> {
     fn compose(links: Links, text_px: f32) -> Self {
         Self {
             links,
             text_px,
+            mono_family: None,
+            preserve_quote_tabs: false,
             list_gap: 0.,
             list_line_height: Some(body_line_height(text_px)),
         }
@@ -5890,7 +5896,7 @@ impl Paint {
 fn render_block(
     block: &fell_core::compose::Block,
     folder: &Path,
-    paint: Paint,
+    paint: Paint<'_>,
     colors: Palette,
 ) -> gpui::Div {
     let links = paint.links;
@@ -5906,6 +5912,11 @@ fn render_block(
             Some(lines) => lines
                 .into_iter()
                 .fold(div().flex().flex_col(), |column, line| {
+                    let line = if paint.preserve_quote_tabs && line.contains('\t') {
+                        expand_quote_tabs(&line).into_owned()
+                    } else {
+                        line
+                    };
                     column.child(div().w_full().child(line))
                 }),
             None => div().child(render_inlines(inlines, links, colors)),
@@ -5934,14 +5945,21 @@ fn render_block(
                 .text_color(rgb(colors.dim)),
             blocks,
             folder,
-            paint,
+            Paint {
+                preserve_quote_tabs: true,
+                ..paint
+            },
             colors,
         ),
-        BlockBody::Code { text } => div()
-            .font_family("monospace")
-            .bg(rgb(colors.panel))
-            .p_2()
-            .child(text.clone()),
+        BlockBody::Code { text } => {
+            div()
+                .bg(rgb(colors.panel))
+                .p_2()
+                .child(crate::render::PreText::new(
+                    &expand_quote_tabs(text),
+                    paint.mono_family.map(SharedString::new),
+                ))
+        }
         BlockBody::Verbatim { text } => text
             .split('\n')
             .fold(div().flex().flex_col(), |column, line| {
@@ -5949,6 +5967,35 @@ fn render_block(
             }),
         BlockBody::Image { alt, src } => image_block(alt, src, folder, colors),
     }
+}
+
+/// Expand tabs at the same eight-column stops as the HTML quote.
+fn expand_quote_tabs(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\t') {
+        return text.into();
+    }
+    let mut expanded = String::with_capacity(text.len());
+    let mut column = 0;
+    for ch in text.chars() {
+        if ch == '\t' {
+            let spaces = 8 - column % 8;
+            expanded.extend(std::iter::repeat_n(' ', spaces));
+            column += spaces;
+        } else {
+            expanded.push(ch);
+            column = if ch == '\n' { 0 } else { column + 1 };
+        }
+    }
+    expanded.into()
+}
+
+#[cfg(test)]
+#[test]
+fn quoted_tabs_keep_empty_table_columns_in_the_composer() {
+    assert_eq!(
+        expand_quote_tabs("Route\t\tReady\nPier\t\tYes"),
+        "Route           Ready\nPier            Yes",
+    );
 }
 
 fn body_line_height(text_px: f32) -> gpui::Pixels {

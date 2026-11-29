@@ -417,7 +417,8 @@ pub fn html_to_doc(html: &str) -> StyledDoc {
                 }
             }
             "pre" if !closing => {
-                flush_paragraph(&mut paragraph, &mut blocks);
+                let blocks = quotes.last_mut().unwrap_or(&mut blocks);
+                flush_paragraph(&mut paragraph, blocks);
                 let (inner, next) = take_until(&cleaned, index, "pre");
                 let text = decode_entities(&strip_tags(inner));
                 blocks.push(Block {

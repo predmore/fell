@@ -16,8 +16,8 @@ pub use native::{
     BLOCK_GAP, ImageGallery, ListMarkerFont, blocks_column, document_column, is_right_to_left,
 };
 pub(crate) use native::{
-    BlockColumn, BlockColumns, ReaderSelection, SelectionMove, SelectionScope, TextCtx, VisualKind,
-    blocks_column_spaced, blocks_column_with_headings, plain_text, reading_measure,
+    BlockColumn, BlockColumns, PreText, ReaderSelection, SelectionMove, SelectionScope, TextCtx,
+    VisualKind, blocks_column_spaced, blocks_column_with_headings, plain_text, reading_measure,
     selection_group, selection_release,
 };
 pub(crate) use native::{RemoteImageFrame, RemotePictures, remote_image_sources};

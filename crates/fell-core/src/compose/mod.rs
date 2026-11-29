@@ -4,6 +4,7 @@
 //! that may turn a prepared draft into a [`crate::PendingSend`].
 
 mod digest;
+pub(crate) mod draft_quote;
 mod frontmatter;
 mod hub;
 mod markdown;
@@ -44,7 +45,7 @@ pub(crate) use persist::{
 };
 pub(crate) use reply::format_address;
 pub use reply::{
-    ForwardSummary, MAX_REFERENCES, ReplyKind, ReplyParts, ReplyStart, build_references,
+    ForwardSummary, MAX_REFERENCES, QuoteLine, ReplyKind, ReplyParts, ReplyStart, build_references,
     configured_from, forward_subject, own_addresses, reply_identity, reply_recipients,
     reply_subject, start_reply, start_reply_in_zone,
 };
