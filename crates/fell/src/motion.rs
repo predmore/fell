@@ -42,6 +42,8 @@ pub const PANE: Duration = Duration::from_millis(160);
 pub const FADE: Duration = Duration::from_millis(120);
 /// A batch leaves a short trace of the old ink under the incoming rows.
 const BATCH_GHOST_INK: Duration = Duration::from_millis(40);
+/// Departures start dimming as soon as Move is confirmed.
+const PICKER_HELD_INK: f32 = 0.62;
 
 /// Reading mode fades between two fixed measures and moves their shared slot.
 pub const READING_REFLOW: Duration = Duration::from_millis(160);
@@ -503,7 +505,7 @@ pub struct Glide {
     transition: Transition,
     /// On the gentler [`ease_out_quad`] curve: a long glide.
     gentle: bool,
-    capped: bool,
+    landing: Option<Transition>,
 }
 
 impl Glide {
@@ -533,7 +535,7 @@ impl Glide {
             to,
             transition: motion.start(duration, now)?,
             gentle: false,
-            capped,
+            landing: capped.then(|| Transition::new(now, QUICK)),
         })
     }
 
@@ -559,12 +561,16 @@ impl Glide {
     }
 
     pub fn landing_opacity(&self, now: Instant) -> f32 {
-        if self.capped {
-            let fade = Transition::new(self.transition.started, QUICK);
-            lerp(ARRIVE_FROM, 1.0, fade.progress(now))
-        } else {
-            1.0
+        self.landing
+            .map_or(1.0, |fade| lerp(ARRIVE_FROM, 1.0, fade.progress(now)))
+    }
+
+    /// Repeated scrolls in the same direction share the first landing fade.
+    pub fn continue_landing(mut self, previous: Glide) -> Self {
+        if (self.to - self.from).signum() == (previous.to - previous.from).signum() {
+            self.landing = previous.landing;
         }
+        self
     }
 
     /// Keep the destination in viewport coordinates after its origin moves.
@@ -611,11 +617,19 @@ pub struct Ghost<R> {
     transition: Transition,
     short_ink: bool,
     opacity_from: f32,
+    picker_exit: Option<Transition>,
 }
 
 impl<R> Ghost<R> {
+    fn starting_opacity(&self, now: Instant) -> f32 {
+        self.opacity_from
+            * self
+                .picker_exit
+                .map_or(1.0, |fade| lerp(1.0, PICKER_HELD_INK, fade.progress(now)))
+    }
+
     pub fn opacity(&self, now: Instant) -> f32 {
-        self.opacity_from * self.transition.remaining(now)
+        self.starting_opacity(now) * self.transition.remaining(now)
     }
 
     pub fn running(&self, now: Instant) -> bool {
@@ -624,10 +638,16 @@ impl<R> Ghost<R> {
 
     pub fn ink_opacity(&self, now: Instant) -> f32 {
         if self.short_ink {
-            Transition::new(self.transition.started, BATCH_GHOST_INK).remaining(now)
+            self.starting_opacity(now)
+                * Transition::new(self.transition.started, BATCH_GHOST_INK).remaining(now)
         } else {
             self.opacity(now)
         }
+    }
+
+    /// Undo can reuse the painted position until the slot starts closing.
+    pub fn can_restore(&self, now: Instant) -> bool {
+        self.opacity_from == 1.0 && self.transition.linear(now) == 0.0
     }
 }
 
@@ -662,14 +682,14 @@ pub struct ListShift<R> {
     /// whose painted starts would overlap a survivor.
     waiting_arrivals: HashSet<String>,
     /// Newly visible tail rows that fade while they move.
-    sliding_arrivals: HashSet<String>,
+    sliding_arrivals: HashMap<String, f32>,
     /// Anchor the transition at its first paint, keeping carried ghosts
     /// on their original clock.
     first_frame: Option<usize>,
     first_new_ghost: usize,
     /// Cursor highlight traveling between list positions in content pixels.
     selection: Option<(String, f32, f32)>,
-    restored_marks: Option<(HashSet<String>, Transition)>,
+    restored_marks: Option<(HashMap<String, f32>, Transition)>,
     picker_cursor: Option<String>,
     /// Row id → its top before the change, in viewport pixels.
     before: HashMap<String, f32>,
@@ -725,6 +745,7 @@ impl<R: Clone> ListShift<R> {
                 transition: fade,
                 short_ink: batch_leave,
                 opacity_from: 1.0,
+                picker_exit: None,
             }));
         }
         Some(ListShift {
@@ -733,7 +754,7 @@ impl<R: Clone> ListShift<R> {
             arrive: None,
             batch_fades: HashMap::new(),
             waiting_arrivals: HashSet::new(),
-            sliding_arrivals: HashSet::new(),
+            sliding_arrivals: HashMap::new(),
             first_frame: batch_leave.then_some(first_new_ghost),
             first_new_ghost,
             selection: None,
@@ -776,11 +797,11 @@ impl<R: Clone> ListShift<R> {
         self
     }
 
-    pub fn with_sliding_arrivals(mut self, ids: HashSet<String>) -> Self {
-        if !ids.is_empty() {
+    pub fn with_sliding_arrivals(mut self, arrivals: HashMap<String, f32>) -> Self {
+        if !arrivals.is_empty() {
             self.first_frame.get_or_insert(self.ghosts.len());
         }
-        self.sliding_arrivals = ids;
+        self.sliding_arrivals = arrivals;
         self
     }
 
@@ -796,11 +817,14 @@ impl<R: Clone> ListShift<R> {
         }
     }
 
-    /// Keep the old positions and departing ink while a card fades away.
+    /// Hold the old positions while departing ink dims with the card.
     pub fn after_overlay(mut self, start: Instant) -> Self {
+        let from = self.transition.started;
+        let exit = Transition::new(from, start.saturating_duration_since(from));
         self.transition.started = start;
         self.first_frame = Some(self.first_new_ghost);
         for ghost in &mut self.ghosts[self.first_new_ghost..] {
+            ghost.picker_exit = Some(exit);
             ghost.transition.started = start;
         }
         self
@@ -823,7 +847,7 @@ impl<R: Clone> ListShift<R> {
         }
     }
 
-    pub fn with_restored_marks(mut self, marks: HashSet<String>, now: Instant) -> Self {
+    pub fn with_restored_marks(mut self, marks: HashMap<String, f32>, now: Instant) -> Self {
         if !marks.is_empty() {
             self.restored_marks = Some((marks, Transition::new(now, QUICK)));
         }
@@ -835,7 +859,8 @@ impl<R: Clone> ListShift<R> {
             .iter()
             .filter(move |(_, fade)| fade.running(now))
             .flat_map(move |(ids, fade)| {
-                ids.iter().map(move |id| (id.as_str(), fade.remaining(now)))
+                ids.iter()
+                    .map(move |(id, alpha)| (id.as_str(), alpha * fade.remaining(now)))
             })
     }
 
@@ -870,6 +895,7 @@ impl<R: Clone> ListShift<R> {
                 transition: fade,
                 short_ink: false,
                 opacity_from: ARRIVE_FROM,
+                picker_exit: None,
             }));
         }
         self
@@ -932,9 +958,9 @@ impl<R: Clone> ListShift<R> {
     }
 
     pub fn slid_in_opacity(&self, id: &str, now: Instant) -> f32 {
-        if self.sliding_arrivals.contains(id) {
+        if let Some(&from) = self.sliding_arrivals.get(id) {
             let fade = Transition::new(self.transition.started, FADE);
-            lerp(ARRIVE_FROM, 1.0, fade.progress(now))
+            lerp(from, 1.0, fade.progress(now))
         } else {
             1.0
         }
@@ -1326,6 +1352,25 @@ mod tests {
     }
 
     #[test]
+    fn repeated_pages_stay_opaque_and_a_repeated_jump_keeps_its_fade() {
+        let start = Instant::now();
+        let motion = Motion::new(true);
+        let repeat = start + Duration::from_millis(33);
+        let page = Glide::start(&motion, 0.0, -640.0, 680.0, SLIDE, start).unwrap();
+        let next =
+            Glide::start(&motion, page.value(repeat), -1280.0, 680.0, SLIDE, repeat).unwrap();
+        assert_eq!(next.landing_opacity(repeat), ARRIVE_FROM);
+        assert_eq!(next.continue_landing(page).landing_opacity(repeat), 1.0);
+
+        let jump = Glide::start(&motion, -2600.0, 0.0, 680.0, SLIDE, start).unwrap();
+        let next = Glide::start(&motion, jump.value(repeat), 0.0, 680.0, SLIDE, repeat)
+            .unwrap()
+            .continue_landing(jump);
+        assert_eq!(next.landing_opacity(repeat), jump.landing_opacity(repeat));
+        assert_eq!(next.landing_opacity(start + QUICK), 1.0);
+    }
+
+    #[test]
     fn a_picker_hold_keeps_long_survivors_and_hands_off_the_selection() {
         let start = Instant::now();
         let exit = start + QUICK;
@@ -1350,17 +1395,19 @@ mod tests {
             assert_eq!(frame.dy, 5.0 * h);
             assert_eq!(frame.opacity, 1.0);
             assert_eq!(shift.cursor_fill("survivor", now), 0.0);
-            assert_eq!(shift.ghosts()[0].ink_opacity(now), 1.0);
+            assert!(shift.ghosts()[0].can_restore(now));
         }
         assert_eq!(shift.cursor_fill("another", first), 1.0);
+        assert_eq!(shift.ghosts()[0].ink_opacity(start), 1.0);
+        assert_eq!(shift.ghosts()[0].ink_opacity(first), PICKER_HELD_INK);
         assert_eq!(shift.cursor_fill("survivor", first + QUICK), 1.0);
         assert!(shift.row("survivor", 0.0, h, None, first + QUICK).dy < 5.0 * h);
 
         let undo = start + QUICK / 2;
-        let shift = shift.with_restored_marks(["second".into()].into(), undo);
+        let shift = shift.with_restored_marks([("second".into(), PICKER_HELD_INK)].into(), undo);
         assert_eq!(
             shift.restored_marks(undo).collect::<Vec<_>>(),
-            [("second", 1.0)]
+            [("second", PICKER_HELD_INK)]
         );
         let (_, alpha) = shift.restored_marks(undo + QUICK / 2).next().unwrap();
         assert!((0.0..1.0).contains(&alpha));

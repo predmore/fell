@@ -306,7 +306,7 @@ pub struct InboxMotion {
     uncover_started: Option<Instant>,
     /// Where a glide a key interrupted was drawn, so the next glide starts
     /// there instead of snapping to the old target first.
-    list_from: Option<f32>,
+    list_from: Option<(f32, Glide)>,
     conv_from: Option<f32>,
     /// The palette or folder picker's height: it fits its items, and eases
     /// to the new fit when typing changes how many there are.
@@ -764,7 +764,7 @@ impl InboxMotion {
     pub fn settle(&mut self, now: Instant) -> Settled {
         let list = self.list_glide.take();
         let conversation = self.conv_glide.take();
-        self.list_from = list.map(|glide| glide.value(now));
+        self.list_from = list.map(|glide| (glide.value(now), glide));
         self.conv_from = conversation.map(|glide| glide.value(now));
         let sync_leaving =
             self.narrow_status && self.last_toast.is_some() && self.sync_opacity(now) > 0.0;
@@ -805,14 +805,18 @@ impl InboxMotion {
 
     /// Where a list glide should start: where the one a key interrupted
     /// was drawn, else `offset`.
-    pub fn glide_from_list(&mut self, offset: f32) -> f32 {
-        self.list_from.take().unwrap_or(offset)
+    pub fn glide_from_list(&mut self, offset: f32) -> (f32, Option<Glide>) {
+        self.list_from
+            .take()
+            .map_or((offset, self.list_glide), |(from, previous)| {
+                (from, Some(previous))
+            })
     }
 
     /// The list's offset as the last frame painted it, when a key settled
     /// a glide and moved the offset to its target before the next paint.
     pub fn painted_list_offset(&self) -> Option<f32> {
-        self.list_from
+        self.list_from.map(|(offset, _)| offset)
     }
 
     pub fn glide_from_conversation(&mut self, offset: f32) -> f32 {
@@ -2355,8 +2359,8 @@ mod tests {
         // A list change the same key makes starts from the painted rows.
         assert_eq!(motion.painted_list_offset(), Some(0.0));
         // A glide the same key starts begins where the old one was drawn.
-        assert_eq!(motion.glide_from_list(-680.0), 0.0);
-        assert_eq!(motion.glide_from_list(-680.0), -680.0);
+        assert_eq!(motion.glide_from_list(-680.0).0, 0.0);
+        assert_eq!(motion.glide_from_list(-680.0).0, -680.0);
         motion.end_key();
         assert_eq!(motion.painted_list_offset(), None);
     }
@@ -2399,7 +2403,8 @@ mod tests {
             assert_eq!(motion.arrival(before_exit), motion::ARRIVE_FROM);
             shift.begin_frame(before_exit);
             assert_eq!(shift.offset_of("next", 0.0, before_exit), row_height);
-            assert_eq!(shift.ghosts()[0].ink_opacity(before_exit), 1.0);
+            assert!(shift.ghosts()[0].ink_opacity(before_exit) < 1.0);
+            assert!(shift.ghosts()[0].can_restore(before_exit));
             assert_eq!(
                 shift
                     .row("arrival", row_height, row_height, None, before_exit)

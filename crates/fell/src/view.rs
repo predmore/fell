@@ -2221,7 +2221,10 @@ impl Inbox {
                 self.leaving_rows = Some(std::mem::take(&mut self.painted_list_rows).into());
             }
             if self.motion.motion.enabled() {
-                self.leaving_reader = self.take_painted_reader().map(Rc::new);
+                self.leaving_reader = self
+                    .picker_reader
+                    .take()
+                    .or_else(|| self.take_painted_reader().map(Rc::new));
             }
             self.session.pane = Pane::List;
             self.session.full_width = false;
@@ -2862,15 +2865,16 @@ impl Inbox {
             keep_ordered_starts(&mut before, &ids, &arrivals)
         });
         let undo = restoration.is_some();
-        let mut restored_marks = HashSet::new();
+        let mut restored_marks = HashMap::new();
+        let mut sliding_arrivals = HashMap::new();
         let selection = restoration.and_then(|mut restored| {
             let to = self
                 .session
                 .cursor_id
                 .as_ref()
                 .filter(|id| restored.ids.contains(*id));
-            // Undo can land during the picker exit or on the first slide
-            // frame. Reuse departing ink that is still fully painted.
+            // Undo during the picker exit or on the first slide frame can
+            // carry departing rows' painted positions and opacity.
             let mut restored_band = None;
             if let Some(shift) = interrupted {
                 let old_offset = self.motion.painted_list_offset().unwrap_or(offset);
@@ -2878,7 +2882,7 @@ impl Inbox {
                     let id = &ghost.row.row.id;
                     let top = ghost.top + old_offset;
                     if ids.contains_key(id.as_str())
-                        && ghost.ink_opacity(self.frame_now) == 1.0
+                        && ghost.can_restore(self.frame_now)
                         && !drawn.iter().any(|live| {
                             overlaps_ink(live.top, live.top, top)
                                 && shift.in_place_visibility(&live.row.id, live.slot) != Some(false)
@@ -2886,11 +2890,15 @@ impl Inbox {
                         && restored.ids.remove(id)
                     {
                         before.push((id.clone(), top));
+                        let opacity = ghost.ink_opacity(self.frame_now);
+                        if opacity < 1.0 {
+                            sliding_arrivals.insert(id.clone(), opacity);
+                        }
                         if ghost.row.selected {
                             if to == Some(id) {
                                 restored_band = Some(top - offset);
                             } else {
-                                restored_marks.insert(id.clone());
+                                restored_marks.insert(id.clone(), opacity);
                             }
                         }
                     }
@@ -2918,7 +2926,6 @@ impl Inbox {
             })?;
             Some((to.clone(), painted, *ids.get(to.as_str())? as f32 * ROW_PX))
         });
-        let mut sliding_arrivals = HashSet::new();
         if !replace && batch {
             let threads = &self.session.threads;
             let visible_start = (-offset / ROW_PX).floor() as usize;
@@ -2960,7 +2967,7 @@ impl Inbox {
                 );
                 let tail = arrivals(first..visible_end, dy);
                 if interrupted.is_some() {
-                    sliding_arrivals.extend(tail.clone().map(|(id, _)| id));
+                    sliding_arrivals.extend(tail.clone().map(|(id, _)| (id, motion::ARRIVE_FROM)));
                 }
                 before.extend(tail);
                 // The last tracked row can itself start past the viewport.
@@ -3155,8 +3162,8 @@ impl Inbox {
                 // Fades in as a synced draft's messages do, so `j` between
                 // the two kinds never pops.
                 self.reveal = Reveal::Waiting;
-                self.motion
-                    .show_thread(&mut self.session, shown, motion::QUICK);
+                let fade = self.picker_reader_fade(&id, motion::QUICK);
+                self.motion.show_thread(&mut self.session, shown, fade);
                 self.scroll_conversation();
             }
             self.session.clear_query_fault(QueryFault::Message);
@@ -3401,6 +3408,7 @@ impl Inbox {
                     } else {
                         motion::QUICK
                     };
+                    let fade = inbox.picker_reader_fade(&id, fade);
                     inbox.motion.show_thread(&mut inbox.session, view, fade);
                     if inbox.web_mail.open_thread(
                         &inbox.session.messages,
@@ -5076,13 +5084,27 @@ impl Inbox {
         }
     }
 
+    fn picker_reader_fade(&self, id: &str, duration: Duration) -> Duration {
+        if self
+            .picker_reader
+            .as_ref()
+            .is_some_and(|reader| reader.thread == id)
+        {
+            Duration::ZERO
+        } else {
+            duration
+        }
+    }
+
     fn take_painted_reader(&mut self) -> Option<LeavingReader> {
-        if !self.conv_layout_current || self.open_thread.is_none() || self.session.messages.is_empty() {
+        if !self.conv_layout_current || self.session.messages.is_empty() {
             return None;
         }
+        let thread = self.open_thread.clone()?;
         let layout = self.painted_reader?;
         let disclosures = self.motion.disclosures(&self.session, self.frame_now);
         Some(LeavingReader {
+            thread,
             subject: self.shown_subject(),
             messages: std::mem::take(&mut self.session.messages),
             offset: f32::from(clamped_offset(&self.conv_scroll)),
@@ -6203,7 +6225,7 @@ impl Inbox {
         let offset = self.motion.list_glide.map_or(drawn, |glide| glide.to);
         let rows = self.session.threads.len();
         let target = present::list_scroll_target(offset, index, moved, rows, ROW_PX, view);
-        let from = self.motion.glide_from_list(drawn);
+        let (from, previous) = self.motion.glide_from_list(drawn);
         let now = self.motion.clock.now();
         self.motion.list_glide = Glide::start(
             &self.motion.motion,
@@ -6213,7 +6235,10 @@ impl Inbox {
             motion::SLIDE,
             now,
         )
-        .map(|glide| glide.gentle_beyond(LONG_GLIDE_PX));
+        .map(|glide| {
+            let glide = glide.gentle_beyond(LONG_GLIDE_PX);
+            previous.map_or(glide, |previous| glide.continue_landing(previous))
+        });
         self.set_list_offset(self.motion.list_glide.map_or(target, |glide| glide.from));
     }
 
@@ -6364,7 +6389,9 @@ impl Render for Inbox {
             focus: self.motion.focus_edge(self.session.pane, now),
             message_cursor: self.session.message_cursor,
         };
-        self.painted_reader = panes.1.then_some(reader);
+        if !picker_holds_reader {
+            self.painted_reader = panes.1.then_some(reader);
+        }
         self.web_mail.viewport_width =
             Some(reader.columns.header.width.round().clamp(1., 1600.) as i32);
         let reveal_attachment = if reflow.is_some() && reveal_attachment {
@@ -6703,7 +6730,7 @@ impl Render for Inbox {
                 }),
             picker_holds_reader,
         };
-        self.conv_layout_current = panes.1;
+        self.conv_layout_current = panes.1 && !picker_holds_reader;
         let agents_animating = self.agents_motion.observe(
             (self.session.overlay == Overlay::Agents).then_some(&self.session.agents),
             &self.motion.motion,
@@ -7211,6 +7238,7 @@ struct AccountHeaderFrame<'a> {
 }
 
 struct LeavingReader {
+    thread: String,
     subject: String,
     messages: Vec<ConvMessage>,
     offset: f32,
@@ -8911,6 +8939,12 @@ struct BatchSlider {
 }
 
 impl BatchSlider {
+    fn remaining_distance(&self, top: f32) -> f32 {
+        let first = self.painted.min(self.slot);
+        let last = self.painted.max(self.slot);
+        (top - top.clamp(first, last)).abs()
+    }
+
     /// Once the slider has passed a departure, its ink stays covered.
     fn has_covered(&self, top: f32) -> bool {
         overlaps_ink(
@@ -8922,14 +8956,10 @@ impl BatchSlider {
 
     /// Includes the rest of its sweep, so an arrival cannot start fading
     /// in between two sliders and then lose its ink when the next comes.
-    fn crosses(&self, top: f32, ink_only: bool) -> bool {
+    fn crosses(&self, top: f32) -> bool {
         let first = self.painted.min(self.slot);
         let last = self.painted.max(self.slot);
-        if ink_only {
-            overlaps_ink(first, last, top)
-        } else {
-            overlaps_row_text(first, last, top)
-        }
+        overlaps_row_text(first, last, top)
     }
 }
 
@@ -8973,7 +9003,7 @@ impl BatchLayers<ThreadGhost> {
             })
             .collect();
         let anchor = visible.end.saturating_sub(1) as f32 * ROW_PX;
-        let ink = shift
+        let ink: Vec<_> = shift
             .ghosts()
             .iter()
             .filter_map(|ghost| {
@@ -8986,11 +9016,10 @@ impl BatchLayers<ThreadGhost> {
                 .then(|| (ghost.row.clone(), top, alpha))
             })
             .collect();
-        let bands = shift
-            .ghosts()
+        let bands = ink
             .iter()
-            .filter(|ghost| ghost.row.selected && ghost.running(now))
-            .map(|ghost| (ghost.top, ghost.opacity(now)))
+            .filter(|(ghost, _, _)| ghost.selected)
+            .map(|(_, top, alpha)| (*top, *alpha))
             .collect();
         Self { slides, bands, ink }
     }
@@ -9009,15 +9038,30 @@ impl<R: Clone> BatchLayers<R> {
         (top, slot): (f32, f32),
         now: Instant,
     ) -> RowMotion {
-        let covered = self
-            .slides
-            .iter()
-            .any(|slide| slide.crosses(slot, shift.waits_for_ink(id)))
-            || self
-                .ink
+        let early = shift.waits_for_ink(id);
+        let room = if early {
+            self.slides
                 .iter()
-                .any(|&(_, top, alpha)| alpha > 0.5 && overlaps_row_text(top, top, slot));
-        let row = shift.batch_row(id, top, covered, now);
+                .map(|slide| slide.remaining_distance(slot))
+                .fold(ROW_PX, f32::min)
+        } else {
+            ROW_PX
+        };
+        let covered = (if early {
+            room <= ROW_INK_PX
+        } else {
+            self.slides.iter().any(|slide| slide.crosses(slot))
+        }) || self
+            .ink
+            .iter()
+            .any(|&(_, top, alpha)| alpha > 0.5 && overlaps_row_text(top, top, slot));
+        let mut row = shift.batch_row(id, top, covered, now);
+        if early && shift.in_place_arrival(id) {
+            // Ink fits before the whole slot opens. Let it build contrast
+            // as the normal spacing returns.
+            let open = ((room - ROW_INK_PX) / (ROW_PX - ROW_INK_PX)).clamp(0.0, 1.0);
+            row.opacity *= open * open;
+        }
         if row.opacity > 0.0 {
             // Live ink takes over from departures at its painted position.
             self.cover_ink(slot + row.dy);
@@ -15979,7 +16023,7 @@ mod tests {
         shift.begin_frame(start);
         let slot = 2.0 * ROW_PX;
         let mut draw = |time, slides: &[BatchSlider]| {
-            let covered = slides.iter().any(|slide| slide.crosses(slot, false));
+            let covered = slides.iter().any(|slide| slide.crosses(slot));
             shift.batch_row("arrival", slot, covered, at(time)).opacity
         };
         let grazing = BatchSlider {
@@ -15996,7 +16040,7 @@ mod tests {
             !grazing.has_covered(slot),
             "a pixel in the padding leaves the exit visible"
         );
-        assert!(!grazing.crosses(slot, false));
+        assert!(!grazing.crosses(slot));
         assert!(!approaching.has_covered(slot));
         assert_eq!(draw(16, &[approaching]), 0.0, "a second slider will cross");
         let last = BatchSlider {
@@ -16006,7 +16050,7 @@ mod tests {
         };
         assert!(last.has_covered(slot));
         assert!(
-            last.crosses(slot, false),
+            last.crosses(slot),
             "the slider fill still covers the first line"
         );
         assert_eq!(draw(83, std::slice::from_ref(&last)), 0.0);
@@ -16015,7 +16059,7 @@ mod tests {
             ..last
         };
         assert!(padding.has_covered(slot));
-        assert!(!padding.crosses(slot, false));
+        assert!(!padding.crosses(slot));
         assert_eq!(draw(84, &[padding]), motion::ARRIVE_FROM);
         assert!(shift.running(at(163)));
         assert!(shift.batch_row("arrival", slot, false, at(124)).opacity > motion::ARRIVE_FROM);
@@ -16102,6 +16146,11 @@ mod tests {
                 let layers = BatchLayers::for_frame(&threads, 0..1, &shift, (0.0, 320.0), now, 1.0);
                 let painted = motion::snap(shift.offset_of("slider", 0.0, now), 1.0);
                 let opacity = layers.ink.first().map_or(0.0, |(_, _, alpha)| *alpha);
+                assert_eq!(
+                    layers.bands.first().map_or(0.0, |(_, alpha)| *alpha),
+                    opacity,
+                    "the old selection follows its text at {ms} ms"
+                );
                 if painted >= h + ROW_INK_PX {
                     assert_eq!(opacity, shift.ghosts()[0].ink_opacity(now), "{ms} ms");
                 } else {
@@ -16132,6 +16181,7 @@ mod tests {
         .with_waiting_arrivals(["arrival".into()].into());
         shift.begin_frame(first);
         let mut fade_started = None;
+        let mut previous_opacity = 0.0;
         for ms in 0..=120 {
             let at = first + Duration::from_millis(ms);
             let (start, dy) = shift.slide_offsets("neighbor", 2.0 * h, at);
@@ -16145,17 +16195,19 @@ mod tests {
                 ink: vec![],
             };
             let row = layers.row(&mut shift, "arrival", (h, h), at);
-            if layers.slides[0].crosses(h, true) {
+            assert!(row.opacity >= previous_opacity);
+            previous_opacity = row.opacity;
+            if layers.slides[0].remaining_distance(h) <= ROW_INK_PX {
                 assert_eq!(row.opacity, 0.0);
             } else {
                 let started = *fade_started.get_or_insert(ms);
                 assert_eq!(row.reveal, None);
-                assert!(row.opacity >= motion::ARRIVE_FROM);
+                assert!(row.opacity > 0.0);
                 if started == ms {
-                    assert!(layers.slides[0].crosses(h, false));
-                    assert_eq!(row.opacity, motion::ARRIVE_FROM);
+                    assert!(layers.slides[0].crosses(h));
+                    assert!(row.opacity < 0.05, "contrast builds with the gap");
                 }
-                if ms - started >= 80 {
+                if ms == 120 {
                     assert_eq!(row.opacity, 1.0);
                 }
             }
@@ -16285,7 +16337,7 @@ mod tests {
                     start: slider_top,
                     painted: ROW_PX + second.offset_of("slider", ROW_PX, now),
                 };
-                let overlaps = slider.crosses(0.0, true);
+                let overlaps = slider.remaining_distance(0.0) <= super::ROW_INK_PX;
                 let mut layers = BatchLayers {
                     slides: vec![slider],
                     bands: vec![],
@@ -16472,7 +16524,13 @@ mod tests {
             interrupt,
         )
         .unwrap()
-        .with_sliding_arrivals(["tail".into(), "end".into()].into())
+        .with_sliding_arrivals(
+            [
+                ("tail".into(), motion::ARRIVE_FROM),
+                ("end".into(), motion::ARRIVE_FROM),
+            ]
+            .into(),
+        )
         .with_slide_offsets(h, None, rows.map(|(_, slot, top)| top - slot).into_iter());
         let first_frame = interrupt + motion::MAX_STEP;
         reversal.begin_frame(first_frame);
@@ -16666,7 +16724,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_reuses_opaque_departures_on_the_first_frame_after_the_picker_hold() {
+    fn undo_reuses_departures_on_the_first_frame_after_the_picker_hold() {
         use super::{Drawn, ListChange, ListShift, ROW_PX, RestoredRows, ThreadGhost};
 
         let (mut app, inbox) = pending_inbox();
@@ -16699,6 +16757,7 @@ mod tests {
                 .unwrap()
                 .after_overlay(painted);
                 outgoing.begin_frame(painted);
+                let painted_alpha = outgoing.ghosts()[0].ink_opacity(painted);
                 assert!(!outgoing.holding(painted));
                 inbox.motion.clock.idle();
                 inbox.frame_now = painted;
@@ -16726,14 +16785,17 @@ mod tests {
                 assert!(undo.ghosts().is_empty());
                 assert_eq!(undo.selection_band(first), Some(("first", 0.0)));
                 for (id, top) in [("first", 0.0), ("second", h)] {
-                    assert_eq!(undo.row(id, top, h, None, first), motion::RowMotion::STILL);
+                    assert_eq!(
+                        undo.row(id, top, h, None, first),
+                        motion::RowMotion {
+                            opacity: painted_alpha,
+                            ..motion::RowMotion::STILL
+                        },
+                    );
                 }
                 let (id, alpha) = undo.restored_marks(first).next().unwrap();
                 assert_eq!(id, "second");
-                assert_eq!(
-                    alpha, 1.0,
-                    "the previous band starts fading at full opacity"
-                );
+                assert_eq!(alpha, painted_alpha, "the band keeps its painted opacity");
             })
             .unwrap();
     }
@@ -17935,6 +17997,31 @@ mod tests {
         assert_eq!(warm_card(4, &message).warm_card, Some((4, false)));
         message.rich = Rich::PendingWeb;
         assert_eq!(warm_card(4, &message).warm_card, Some((4, false)));
+    }
+
+    #[test]
+    fn undo_keeps_the_held_thread_at_its_painted_opacity() {
+        use super::{Rc, ReaderLayout};
+
+        let (mut app, inbox) = pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let id = inbox.open_thread.clone().unwrap();
+                inbox.conv_layout_current = true;
+                inbox.painted_reader = Some(ReaderLayout {
+                    columns: ReaderColumns::split(590.0),
+                    left: 410.0,
+                    focus: 0.0,
+                    message_cursor: 0,
+                });
+                inbox.picker_reader = inbox.take_painted_reader().map(Rc::new);
+                assert_eq!(inbox.picker_reader_fade(&id, motion::QUICK), Duration::ZERO);
+                assert_eq!(
+                    inbox.picker_reader_fade("different", motion::QUICK),
+                    motion::QUICK
+                );
+            })
+            .unwrap();
     }
 
     #[test]
