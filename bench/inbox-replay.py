@@ -178,10 +178,12 @@ def enforce_budgets(args, events, replay_keys):
         # Compare corresponding repetitions before taking the median. In
         # particular, the opens include conversations of different sizes, so
         # the middle sample can belong to a different conversation on each side.
-        action_limit = 15
         for action, samples in candidate_actions.items():
             if action in ("Next", "Inbox input"):
                 continue
+            # A 30 ms open stall can lose part of its measured delay to the
+            # frame schedule. Clean open medians leave room for a tighter cap.
+            action_limit = 10 if action == "Open conversation" else 15
             paired = zip(baseline_actions[action], samples)
             # The trace stores milliseconds to three decimal places.
             change = round(median(after - before for before, after in paired), 3)
