@@ -94,37 +94,71 @@ impl Inbox {
         };
         let theme = &self.theme;
         let surface = theme.recipient_surface;
-        // Hover is tracked here, not left to a style: the row's text takes
-        // colours readable on the fill it is painted on.
-        let hovered = live && self.reader_selection.menu_hovered();
-        let (label, key) = menu_text(theme, hovered);
-        let row = div()
-            .id("reader-selection-copy")
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(24.))
-            .px(px(10.))
-            .py(px(4.))
-            .rounded(px(4.))
-            .text_color(rgb(label))
-            .child("Copy")
-            .child(div().text_color(rgb(key)).child(crate::keymap::key_label(
-                crate::keymap::KeyId::Ctrl('c'),
-                "",
-            )))
-            .when(hovered, |row| row.bg(rgb(theme.recipient_selection)))
-            .when(live, |row| {
-                row.on_hover(cx.listener(|inbox, hovered: &bool, _, cx| {
-                    inbox.reader_selection.set_menu_hovered(*hovered);
-                    cx.notify();
-                }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|inbox, _, _, cx| {
-                    inbox.copy_reader_selection(cx);
-                    cx.stop_propagation();
-                }))
-            });
+        let hovered_row = self.reader_selection.menu_hovered().filter(|_| live);
+        // `r` does the same only when it answers the selection's message;
+        // otherwise it answers another one and quotes all of it.
+        let selection_message = self.reader_selection.group();
+        // An agent note's suggestion can own the key too.
+        let note_takes_reply = self
+            .session
+            .keymap
+            .bindings_for(crate::keymap::Action::Reply)
+            .iter()
+            .filter_map(|binding| binding.keys.first().copied())
+            .any(|key| self.session.note_takes_key(key));
+        let r_quotes = !note_takes_reply
+            && self
+                .session
+                .reply_target()
+                .zip(selection_message.as_ref())
+                .is_some_and(|(target, group)| target.id == group.as_ref());
+        let reply_key = if r_quotes {
+            crate::keymap::binding_text(&self.session.keymap, crate::keymap::Action::Reply)
+        } else {
+            String::new()
+        };
+        let rows = [
+            (
+                "Copy",
+                crate::keymap::key_label(crate::keymap::KeyId::Ctrl('c'), ""),
+                MenuItem::Copy,
+            ),
+            ("Reply with quote", reply_key, MenuItem::Reply),
+        ];
+        let rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, key, item))| {
+                // Hover is tracked here, not left to a style: the row's text
+                // takes colours readable on the fill it is painted on.
+                let hovered = hovered_row == Some(index);
+                let (label, key_color) = menu_text(theme, hovered);
+                div()
+                    .id(("reader-selection-row", index))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(24.))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(4.))
+                    .text_color(rgb(label))
+                    .child(name)
+                    .child(div().text_color(rgb(key_color)).child(key))
+                    .when(hovered, |row| row.bg(rgb(theme.recipient_selection)))
+                    .when(live, |row| {
+                        row.on_hover(cx.listener(move |inbox, hovered: &bool, _, cx| {
+                            inbox.reader_selection.set_menu_hovered(index, *hovered);
+                            cx.notify();
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |inbox, _, _, cx| {
+                            inbox.menu_item(item, cx);
+                            cx.stop_propagation();
+                        }))
+                    })
+            })
+            .collect::<Vec<_>>();
         let menu = div()
             .id("reader-selection-menu")
             .mt(px(MENU_RISE_PX * (1. - alpha)))
@@ -144,9 +178,53 @@ impl Inbox {
                         cx.notify();
                     }))
             })
-            .child(row);
+            .children(rows);
         let at = at + gpui::point(px(2.), px(2.));
         Some(deferred(anchored().position(at).snap_to_window().child(menu)).with_priority(2))
+    }
+}
+
+/// A row of the right-click menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuItem {
+    Copy,
+    Reply,
+}
+
+impl Inbox {
+    fn menu_item(&mut self, item: MenuItem, cx: &mut Context<Self>) {
+        match item {
+            MenuItem::Copy => {
+                self.copy_reader_selection(cx);
+            }
+            MenuItem::Reply => {
+                self.reader_selection.close_menu();
+                // Reply to the message the text is in, quoting just it. A
+                // menu left from another thread has no selection here, and
+                // does nothing.
+                let Some(index) = self.reader_selection.group().and_then(|group| {
+                    self.session
+                        .messages
+                        .iter()
+                        .position(|message| message.id == group.as_ref())
+                }) else {
+                    cx.notify();
+                    return;
+                };
+                self.focus_message(index);
+                self.start_reply(fell_core::compose::ReplyKind::Reply, None, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The selected text to quote in a reply to message `id`: only when
+    /// the selection is in that message.
+    pub(super) fn reply_excerpt(&self, id: &str) -> Option<String> {
+        self.reader_selection
+            .group()
+            .filter(|group| group.as_ref() == id)
+            .and_then(|_| self.reader_selection.reply_text())
     }
 }
 

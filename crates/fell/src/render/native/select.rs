@@ -140,8 +140,14 @@ pub(crate) fn plain_text(pieces: &[Piece]) -> String {
         if at == 0 {
             lines.push(line(0));
         } else if let Some(((row, column), (next_row, next_column))) = cells {
-            // Empty cells draw no text: keep their tabs and rows.
-            if (row, column) == (next_row, next_column) {
+            // A line has one quote depth: text quoted at another depth in
+            // the same cell or row starts a line of its own.
+            let depth_changes =
+                next_row == row && lines.last().is_some_and(|line| line.quote != ctx.quote);
+            if depth_changes {
+                lines.push(line(indent));
+            } else if (row, column) == (next_row, next_column) {
+                // Empty cells draw no text: keep their tabs and rows.
                 lines.last_mut().expect("a line was started").text.push(' ');
             } else if next_row == row {
                 let tabs = next_column.saturating_sub(column).max(1) as usize;
@@ -746,7 +752,8 @@ struct Menu {
     at: Point<Pixels>,
     fade: Option<Transition>,
     drawn: bool,
-    hovered: bool,
+    /// The row under the pointer.
+    hovered: Option<usize>,
 }
 
 /// What the inbox draws of the menu this frame.
@@ -833,6 +840,11 @@ impl ReaderSelection {
 
     /// The selected text, as it would be copied.
     pub(crate) fn text(&self) -> Option<String> {
+        self.with_pieces(plain_text).filter(|text| !text.is_empty())
+    }
+
+    /// The selection's pieces, in reading order, for `f`.
+    fn with_pieces<R>(&self, f: impl FnOnce(&[Piece]) -> R) -> Option<R> {
         let state = self.0.borrow();
         let ((first, start), (last, end)) = state.span_now()?;
         if (first, start) == (last, end) {
@@ -852,7 +864,42 @@ impl ReaderSelection {
                 }),
             }
         }
-        Some(plain_text(&pieces)).filter(|text| !text.is_empty())
+        Some(f(&pieces))
+    }
+
+    /// The selection as text to quote in a reply: as [`Self::text`] copies
+    /// it, but a selection inside one quoted paragraph keeps its `> `
+    /// depth, so the reply shows whose words they were.
+    pub(crate) fn reply_text(&self) -> Option<String> {
+        let text = self.text()?;
+        // Only spaces and the quote markers the copy adds between quoted
+        // paragraphs: nothing to quote, so the reply quotes all of it.
+        if text.chars().all(|ch| ch.is_whitespace() || ch == '>') {
+            return Some(String::new());
+        }
+        // One piece copies bare. Its own depth, not its element's: a web
+        // view's text keeps its quote depth per block.
+        let depth = self
+            .with_pieces(|pieces| match pieces {
+                [piece] => usize::from(piece.ctx.quote),
+                _ => 0,
+            })
+            .unwrap_or(0);
+        if depth == 0 {
+            return Some(text);
+        }
+        let prefix = "> ".repeat(depth);
+        let lines: Vec<String> = text
+            .split('\n')
+            .map(|line| {
+                if line.is_empty() {
+                    prefix.trim_end().to_owned()
+                } else {
+                    format!("{prefix}{line}")
+                }
+            })
+            .collect();
+        Some(lines.join("\n"))
     }
 
     /// A selection is showing in the reader: not an empty drag.
@@ -958,19 +1005,31 @@ impl ReaderSelection {
                 .is_some_and(|(_, _, fade)| fade.is_none_or(|fade| fade.running(now)))
     }
 
-    /// The pointer is over the menu's row.
-    pub(crate) fn menu_hovered(&self) -> bool {
-        self.0
-            .borrow()
-            .menu
-            .as_ref()
-            .is_some_and(|menu| menu.hovered)
+    /// The menu row under the pointer.
+    pub(crate) fn menu_hovered(&self) -> Option<usize> {
+        self.0.borrow().menu.as_ref().and_then(|menu| menu.hovered)
     }
 
-    pub(crate) fn set_menu_hovered(&self, hovered: bool) {
+    /// The pointer entered (or left) menu row `row`.
+    pub(crate) fn set_menu_hovered(&self, row: usize, hovered: bool) {
         if let Some(menu) = self.0.borrow_mut().menu.as_mut() {
-            menu.hovered = hovered;
+            if hovered {
+                menu.hovered = Some(row);
+            } else if menu.hovered == Some(row) {
+                menu.hovered = None;
+            }
         }
+    }
+
+    /// The message the selection is in, by id, as of the last frame's
+    /// leaves: it holds while the next frame renders, as the menu does.
+    pub(crate) fn group(&self) -> Option<SharedString> {
+        let state = self.0.borrow();
+        let ((first, _), _) = state
+            .current
+            .as_ref()
+            .and_then(|current| state.span_of(current))?;
+        state.leaves[first].group.clone()
     }
 
     /// Close the context menu; it fades out.
@@ -1990,7 +2049,7 @@ impl Element for Scope {
                             at: event.position,
                             fade: None,
                             drawn: false,
-                            hovered: false,
+                            hovered: None,
                         });
                         state.menu_leaving = None;
                         window.refresh();

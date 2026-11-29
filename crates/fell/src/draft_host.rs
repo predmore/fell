@@ -1099,6 +1099,7 @@ pub(crate) mod tests {
                     quote_text: "Original message".into(),
                     quote_html: "<p>Original message</p>".into(),
                     reply_to_unverified: true,
+                    quote_excerpt: false,
                 },
             })
             .unwrap();

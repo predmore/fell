@@ -254,6 +254,7 @@ CREATE TABLE IF NOT EXISTS compose_drafts (
     reply_to_unverified INTEGER NOT NULL DEFAULT 0,
     managed_signature TEXT,
     discarded_action_id INTEGER,
+    quote_excerpt INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(account_id) REFERENCES accounts(id)
 );
 
@@ -5342,6 +5343,10 @@ fn ensure_compose_columns(conn: &Connection) -> Result<()> {
         (
             "managed_signature",
             "ALTER TABLE compose_drafts ADD COLUMN managed_signature TEXT",
+        ),
+        (
+            "quote_excerpt",
+            "ALTER TABLE compose_drafts ADD COLUMN quote_excerpt INTEGER NOT NULL DEFAULT 0",
         ),
         (
             "discarded_action_id",

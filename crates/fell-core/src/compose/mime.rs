@@ -956,6 +956,7 @@ mod tests {
             quote_html: "<p>On a day, Ada wrote:</p><blockquote><p>the original</p></blockquote>"
                 .into(),
             reply_to_unverified: false,
+            quote_excerpt: false,
         };
         let outgoing = build_outgoing(
             AccountId("a".into()),
