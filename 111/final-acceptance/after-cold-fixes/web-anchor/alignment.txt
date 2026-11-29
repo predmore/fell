@@ -1,0 +1,5 @@
+Best vertical pixel alignment counts: {0: 158}
+Frames with a nonzero best shift: []
+loading.png offset vs ref 0 err 0
+outcome.png offset vs ref 0 err 0
+paged-down.png offset vs ref 0 err 0

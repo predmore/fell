@@ -1,0 +1,17 @@
+   Compiling fell-core v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell-core)
+   Compiling fell v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 38.09s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (/home/caleb/.cache/fell-target/t3-38088155-4da88741ef49b1a6-8a0b5373/debug/build/fell/3a778714e8c61ac4/out/fell-3a778714e8c61ac4)
+
+running 1 test
+test mail_body::tests::the_render_corpus_is_identical_through_the_inbox_path ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 997 filtered out; finished in 0.89s
+
+     Running unittests src/main.rs (/home/caleb/.cache/fell-target/t3-38088155-4da88741ef49b1a6-8a0b5373/debug/build/fell/70ffa69e8836c0de/out/fell-70ffa69e8836c0de)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
