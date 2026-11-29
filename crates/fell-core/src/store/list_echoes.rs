@@ -710,6 +710,23 @@ pub(super) fn has_affected_pairs(conn: &Connection, account: &AccountId) -> Resu
             .exists([account.as_str()])?)
 }
 
+pub(super) fn mailbox_became_view(
+    conn: &Connection,
+    account: &AccountId,
+    mailbox: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO list_echo_placement_dirty (account_id, alias_id)
+         SELECT p.account_id, p.alias_id FROM pending_list_echoes p
+         WHERE p.account_id = ?1 AND EXISTS (
+             SELECT 1 FROM message_copies c INDEXED BY idx_message_copies_row
+             WHERE c.account_id = p.account_id AND c.message_id = p.keeper_id AND c.mailbox = ?2
+         ) ON CONFLICT(account_id, alias_id) DO NOTHING",
+    )?
+    .execute(params![account.as_str(), mailbox])?;
+    Ok(())
+}
+
 /// Sync records arrivals and their MIME, then links and flags. Recheck runs
 /// after the final listing, removals and settle so a split sees the final
 /// copies and folders. Keep affected pairs in the same transaction through

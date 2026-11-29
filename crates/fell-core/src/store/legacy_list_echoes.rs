@@ -22,6 +22,23 @@ CREATE TABLE IF NOT EXISTS legacy_list_echo_scan (
 ) WITHOUT ROWID;
 ";
 
+const DEFERRED_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS legacy_list_echo_deferred (
+    account_id TEXT NOT NULL,
+    alias_id TEXT NOT NULL,
+    keeper_id TEXT NOT NULL,
+    ready INTEGER NOT NULL DEFAULT 1,
+    revision INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, alias_id),
+    FOREIGN KEY (account_id, alias_id) REFERENCES message_aliases(account_id, message_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_legacy_echo_deferred_keeper
+    ON legacy_list_echo_deferred(account_id, keeper_id);
+CREATE INDEX IF NOT EXISTS idx_legacy_echo_deferred_ready
+    ON legacy_list_echo_deferred(account_id, alias_id) WHERE ready = 1;
+";
+
 const ALIASES_PER_PASS: usize = 32;
 const COPIES_PER_PAIR: i64 = 4;
 const FETCH_ATTEMPTS: i64 = 3;
@@ -55,6 +72,96 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
             return Err(error.into());
         }
     }
+    if !super::copies::table_exists(conn, "legacy_list_echo_deferred")? {
+        let tx = super::immediate_transaction(conn)?;
+        if !super::copies::table_exists(&tx, "legacy_list_echo_deferred")? {
+            tx.execute_batch(DEFERRED_SCHEMA)?;
+            // An earlier scan had nowhere to record temporarily blocked
+            // rows. Restart its bounded walk once on upgrade.
+            tx.execute("DELETE FROM legacy_list_echo_scan", [])?;
+        }
+        tx.commit()?;
+    }
+    ensure_deferred_triggers(conn)?;
+    Ok(())
+}
+
+fn ensure_deferred_triggers(conn: &Connection) -> Result<()> {
+    for (name, event, condition, row, id) in [
+        ("folders", "UPDATE OF folders, labels, archived, snooze_until, body_fingerprint ON messages",
+         "old.folders IS NOT new.folders OR old.labels IS NOT new.labels OR old.archived IS NOT new.archived
+          OR old.snooze_until IS NOT new.snooze_until OR old.body_fingerprint IS NOT new.body_fingerprint", "new", "message_id"),
+        ("copy_added", "INSERT ON message_copies", "1", "new", "message_id"),
+        ("copy_removed", "DELETE ON message_copies", "1", "old", "message_id"),
+        ("copy_changed", "UPDATE OF folder, mailbox, uidvalidity, uid, source_message_id ON message_copies",
+         "old.folder IS NOT new.folder OR old.mailbox IS NOT new.mailbox OR old.uidvalidity IS NOT new.uidvalidity
+          OR old.uid IS NOT new.uid OR old.source_message_id IS NOT new.source_message_id", "new", "message_id"),
+        ("copy_detached", "UPDATE OF message_id ON message_copies",
+         "old.message_id IS NOT new.message_id", "old", "message_id"),
+        ("copy_attached", "UPDATE OF message_id ON message_copies",
+         "old.message_id IS NOT new.message_id", "new", "message_id"),
+        ("outbox_settled", "UPDATE OF state ON server_outbox",
+         "old.state IN ('pending', 'held') AND new.state NOT IN ('pending', 'held')", "new", "message_id"),
+        ("outbox_removed", "DELETE ON server_outbox", "old.state IN ('pending', 'held')", "old", "message_id"),
+        ("folder_restored", "DELETE ON local_folder_tombstones", "1", "old", "message_id"),
+        ("flag_settled", "DELETE ON local_flag_intents", "1", "old", "message_id"),
+        ("copy_settled", "DELETE ON copy_orphans", "1", "old", "message_id"),
+        ("alias_removed", "DELETE ON message_aliases", "1", "old", "canonical_message_id"),
+        ("join_rechecked", "DELETE ON pending_list_echoes", "1", "old", "keeper_id"),
+    ] {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS legacy_echo_deferred_{name} AFTER {event}
+             WHEN {condition} BEGIN
+                 UPDATE legacy_list_echo_deferred SET ready = 1, revision = revision + 1, failures = 0
+                 WHERE account_id = {row}.account_id AND alias_id IN (
+                     SELECT alias_id FROM legacy_list_echo_deferred INDEXED BY idx_legacy_echo_deferred_keeper
+                     WHERE account_id = {row}.account_id AND keeper_id = {row}.{id}
+                 );
+                 UPDATE legacy_list_echo_deferred SET ready = 1, revision = revision + 1, failures = 0
+                 WHERE account_id = {row}.account_id AND alias_id = {row}.{id};
+             END;"
+        ))?;
+    }
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS legacy_echo_deferred_keeper_changed
+         AFTER UPDATE OF canonical_message_id ON message_aliases
+         WHEN old.canonical_message_id IS NOT new.canonical_message_id BEGIN
+             UPDATE legacy_list_echo_deferred SET keeper_id = new.canonical_message_id,
+                 ready = 1, revision = revision + 1, failures = 0
+             WHERE account_id = new.account_id AND alias_id = new.message_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS legacy_echo_deferred_agent_undo AFTER UPDATE OF undone ON agent_actions
+         WHEN old.undone = 0 AND new.undone = 1 BEGIN
+             UPDATE legacy_list_echo_deferred SET ready = 1, revision = revision + 1, failures = 0
+             WHERE account_id = new.account_id AND alias_id IN (
+                 SELECT d.alias_id FROM agent_action_messages s
+                 CROSS JOIN legacy_list_echo_deferred d INDEXED BY idx_legacy_echo_deferred_keeper
+                   ON d.account_id = new.account_id AND d.keeper_id = s.message_id
+                 WHERE s.action_id = new.id
+             );
+             UPDATE legacy_list_echo_deferred SET ready = 1, revision = revision + 1, failures = 0
+             WHERE account_id = new.account_id AND alias_id IN
+                 (SELECT message_id FROM agent_action_messages WHERE action_id = new.id);
+         END;",
+    )?;
+    Ok(())
+}
+
+pub(super) fn mailbox_became_view(
+    conn: &Connection,
+    account: &AccountId,
+    mailbox: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE legacy_list_echo_deferred SET ready = 1, revision = revision + 1, failures = 0
+         WHERE account_id = ?1 AND alias_id IN (
+             SELECT d.alias_id FROM message_copies c
+             CROSS JOIN legacy_list_echo_deferred d INDEXED BY idx_legacy_echo_deferred_keeper
+               ON d.account_id = c.account_id AND d.keeper_id = c.message_id
+             WHERE c.account_id = ?1 AND c.mailbox = ?2
+         )",
+    )?
+    .execute(params![account.as_str(), mailbox])?;
     Ok(())
 }
 
@@ -123,6 +230,7 @@ struct Pair {
     starred: bool,
 }
 
+#[derive(PartialEq, Eq)]
 enum Candidate {
     Ready(Pair),
     Skipped,
@@ -139,8 +247,11 @@ impl Store {
         stop: &dyn Fn() -> bool,
     ) -> Result<bool> {
         let cursor = Cursor::read(&self.conn, account)?;
-        if cursor.complete || stop() {
+        if stop() {
             return Ok(false);
+        }
+        if cursor.complete {
+            return self.repair_deferred_echo(account, backend, stop);
         }
         let page = {
             let mut stmt = self.conn.prepare_cached(
@@ -166,6 +277,7 @@ impl Store {
             ..Cursor::default()
         };
         let mut checked_pair = None;
+        let mut blocked = Vec::new();
         for (alias, checked) in page {
             let previous = std::mem::replace(&mut next.after, alias);
             if checked {
@@ -173,7 +285,10 @@ impl Store {
             }
             let pair = match candidate(&self.conn, account, &next.after)? {
                 Candidate::Ready(pair) => pair,
-                Candidate::Skipped => continue,
+                Candidate::Skipped => {
+                    blocked.push((next.after.clone(), true));
+                    continue;
+                }
                 // Retry the same page after the sync worker builds the
                 // new table's undo index. No cursor change is committed.
                 Candidate::UndoIndexMissing => return Ok(false),
@@ -192,6 +307,9 @@ impl Store {
                     if past + 1 < FETCH_ATTEMPTS {
                         next.retry = Some(std::mem::replace(&mut next.after, previous));
                         next.failures = past + 1;
+                    } else {
+                        // A changed copy can make the exhausted UID retryable again.
+                        blocked.push((next.after.clone(), false));
                     }
                     None
                 }
@@ -212,33 +330,139 @@ impl Store {
                 // A copy or local edit changed while the fetch was open.
                 return Ok(false);
             }
-            if let Some(originals) = originals
-                && stage_pair(&tx, account, pair, originals)?
-                && list_echoes::recheck(&tx, account)?
-            {
-                self.rethread_written(&tx, account)?;
-                true
-            } else {
-                false
-            }
+            self.apply_verified_echo(&tx, account, pair, originals.as_ref())?
         } else {
             false
         };
+        for (alias, ready) in blocked {
+            tx.prepare_cached(
+                "INSERT INTO legacy_list_echo_deferred (account_id, alias_id, keeper_id, ready)
+                 SELECT account_id, message_id, canonical_message_id, ?3 FROM message_aliases
+                 WHERE account_id = ?1 AND message_id = ?2 AND header_chain_checked = 0
+                 ON CONFLICT(account_id, alias_id) DO NOTHING",
+            )?
+            .execute(params![account.as_str(), alias, ready])?;
+        }
         next.save(&tx, account)?;
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// Check one queued alias per sync. Its revision guards both positive
+    /// results and failed fetches against a newer copy or filing observation.
+    fn repair_deferred_echo(
+        &self,
+        account: &AccountId,
+        backend: &dyn MailBackend,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let next: Option<(String, i64, i64)> = self
+            .conn
+            .prepare_cached(
+                "SELECT alias_id, revision, failures
+                 FROM legacy_list_echo_deferred INDEXED BY idx_legacy_echo_deferred_ready
+             WHERE account_id = ?1 AND ready = 1 ORDER BY alias_id LIMIT 1",
+            )?
+            .query_row([account.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        let Some((alias, revision, failures)) = next else {
+            return Ok(false);
+        };
+        self.ensure_legacy_undo_indexes()?;
+        let pair = candidate(&self.conn, account, &alias)?;
+        let (originals, refused) = match &pair {
+            Candidate::Ready(pair) => match fetch_pair(pair, backend, stop) {
+                Ok(Some(raw)) => (verify(account, pair, raw, backend), false),
+                Ok(None) | Err(_) => (None, true),
+            },
+            Candidate::Skipped => (None, false),
+            Candidate::UndoIndexMissing => return Ok(false),
+        };
+        if stop() {
+            return Ok(false);
+        }
+        let tx = self.begin_sync_write()?;
+        if !tx.prepare_cached(
+            "SELECT 1 FROM legacy_list_echo_deferred
+             WHERE account_id = ?1 AND alias_id = ?2 AND revision = ?3 AND failures = ?4 AND ready = 1",
+        )?.exists(params![account.as_str(), alias, revision, failures])?
+        || candidate(&tx, account, &alias)? != pair
+        {
+            return Ok(false);
+        }
+        let mut changed = false;
+        match pair {
+            Candidate::Ready(pair) if !refused => {
+                tx.prepare_cached(
+                    "DELETE FROM legacy_list_echo_deferred WHERE account_id = ?1 AND alias_id = ?2",
+                )?
+                .execute(params![account.as_str(), alias])?;
+                changed = self.apply_verified_echo(&tx, account, &pair, originals.as_ref())?;
+            }
+            _ => {
+                let failures = failures + i64::from(refused);
+                tx.prepare_cached(
+                    "UPDATE legacy_list_echo_deferred SET ready = ?3, failures = ?4
+                     WHERE account_id = ?1 AND alias_id = ?2",
+                )?
+                .execute(params![
+                    account.as_str(),
+                    alias,
+                    refused && failures < FETCH_ATTEMPTS,
+                    failures
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn apply_verified_echo(
+        &self,
+        tx: &Connection,
+        account: &AccountId,
+        pair: &Pair,
+        originals: Option<&Originals>,
+    ) -> Result<bool> {
+        if let Some(originals) = originals
+            && stage_pair(tx, account, pair, originals)?
+            && list_echoes::recheck(tx, account)?
+        {
+            self.rethread_written(tx, account)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Build each index once on the sync worker, behind waiting writes.
     /// Candidate repair can then look at the two originals' exact histories.
     fn ensure_legacy_undo_indexes(&self) -> Result<()> {
         for (table, index) in UNDO_INDEXES {
-            if super::copies::table_exists(&self.conn, table)?
-                && !has_undo_index(&self.conn, index)?
-            {
+            if !super::copies::table_exists(&self.conn, table)? {
+                continue;
+            }
+            let trigger = format!("legacy_echo_deferred_{table}_deleted");
+            let has_trigger: bool = self.conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = ?1)",
+            )?.query_row([&trigger], |row| row.get(0))?;
+            if !has_trigger || !has_undo_index(&self.conn, index)? {
                 let tx = self.begin_sync_write()?;
                 tx.execute_batch(&format!(
-                    "CREATE INDEX IF NOT EXISTS {index} ON {table}(message_id, action_id)"
+                    "CREATE INDEX IF NOT EXISTS {index} ON {table}(message_id, action_id);
+                     CREATE TRIGGER IF NOT EXISTS {trigger} AFTER DELETE ON {table} BEGIN
+                         UPDATE legacy_list_echo_deferred SET ready = 1, revision = revision + 1, failures = 0
+                         WHERE account_id = (SELECT account_id FROM local_actions WHERE id = old.action_id)
+                           AND alias_id IN (
+                               SELECT alias_id FROM legacy_list_echo_deferred INDEXED BY idx_legacy_echo_deferred_keeper
+                               WHERE account_id = (SELECT account_id FROM local_actions WHERE id = old.action_id)
+                                 AND keeper_id = old.message_id
+                           );
+                         UPDATE legacy_list_echo_deferred SET ready = 1, revision = revision + 1, failures = 0
+                         WHERE account_id = (SELECT account_id FROM local_actions WHERE id = old.action_id)
+                           AND alias_id = old.message_id;
+                     END;"
                 ))?;
                 tx.commit()?;
             }
@@ -871,6 +1095,78 @@ mod tests {
                 .unwrap()
         );
         assert_originals(&store, &account.id);
+    }
+
+    #[test]
+    fn legacy_echoes_revisit_a_pair_after_temporary_protection_clears() {
+        for outbox in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("snapshot.sqlite");
+            let (account, source) = make_snapshot(&path, true);
+            let store = Store::open(&path).unwrap();
+            if outbox {
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO server_outbox (account_id, kind, state, message_id,
+                        source_folder, target_folder, created_unix)
+                     VALUES (?1, 'move', 'held', 'sent@x', 'INBOX', 'Archive', 1)",
+                        [account.id.as_str()],
+                    )
+                    .unwrap();
+            } else {
+                crate::actions::ensure_action_schema(&store.conn).unwrap();
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO local_actions (account_id, kind, summary, created_unix)
+                     VALUES (?1, 'read', 'Read', 1)",
+                        [account.id.as_str()],
+                    )
+                    .unwrap();
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO local_action_flags (action_id, message_id, unread, starred)
+                     VALUES (?1, 'sent@x', 1, 0)",
+                        [store.conn.last_insert_rowid()],
+                    )
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                assert!(
+                    !crate::sync::sync_once(&account, &source, &store)
+                        .unwrap()
+                        .changed
+                );
+            }
+            let cursor = Cursor::read(&store.conn, &account.id).unwrap();
+            assert!(cursor.complete);
+            assert_eq!(cursor.after, "echo@x");
+            assert_eq!(source.requests.get(), 0);
+            assert!(store.conn.query_row(
+                "SELECT ready = 0 FROM legacy_list_echo_deferred WHERE account_id = ?1 AND alias_id = 'echo@x'",
+                [account.id.as_str()], |row| row.get::<_, bool>(0),
+            ).unwrap());
+            if outbox {
+                store
+                    .conn
+                    .execute("UPDATE server_outbox SET state = 'done'", [])
+                    .unwrap();
+            } else {
+                store
+                    .conn
+                    .execute("DELETE FROM local_action_flags", [])
+                    .unwrap();
+            }
+            assert!(
+                crate::sync::sync_once(&account, &source, &store)
+                    .unwrap()
+                    .changed
+            );
+            assert_originals(&store, &account.id);
+            assert_eq!(source.requests.get(), 1);
+        }
     }
 
     #[test]

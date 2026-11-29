@@ -10231,6 +10231,123 @@ mod tests {
     }
 
     #[test]
+    fn sent_echo_settles_a_partial_pass_only_after_its_own_uid_returns() {
+        use crate::backend::{CopyLink, FlagUpdate, FolderRemoval, RemovalKind, Settle};
+
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let (mut sent, echo) = sent_and_rewritten_echo();
+        sent.folders.push("INBOX".into());
+        let mut inbox = sent.clone();
+        inbox.folders = vec!["INBOX".into()];
+        inbox.remote_id = RemoteId("imap:1:11:INBOX".into());
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, inbox, sent, echo.clone()]);
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    messages: vec![other],
+                    removals: vec![FolderRemoval {
+                        mailbox: "INBOX".into(),
+                        folder: "INBOX".into(),
+                        kind: RemovalKind::Vanished {
+                            uidvalidity: 1,
+                            ranges: vec![(3, 3)],
+                        },
+                    }],
+                    settle: Settle::KeepRows,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    settle: Settle::KeepRows,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+
+        let remote = RemoteId("imap:1:33:INBOX".into());
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    links: vec![CopyLink {
+                        message_id: echo.headers.message_id,
+                        flags: FlagUpdate {
+                            remote_id: remote.clone(),
+                            unread: None,
+                            flagged: None,
+                            keywords: None,
+                            delivery_keywords: None,
+                            modseq: None,
+                        },
+                        internal_date: None,
+                    }],
+                    settle: Settle::KeepRows,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert_eq!(
+            copies::fetched_source(&store.conn, &account.id, &remote).unwrap(),
+            Some(("echo@x".into(), "echo@x".into()))
+        );
+    }
+
+    #[test]
+    fn sent_echo_retries_when_only_a_copy_mailbox_becomes_a_view() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo]);
+        // The joined row still lists the older folder name for a mailbox
+        // discovered under a different view name on the next LIST.
+        store.conn.execute_batch(
+            "INSERT INTO message_copies (account_id, mailbox, uidvalidity, uid, message_id, folder, source_message_id)
+             VALUES ('a1', 'Projection', 1, 33, 'sent@x', 'Archive', 'echo@x');
+             UPDATE messages SET folders = 'INBOX' || char(30) || 'Archive' WHERE message_id = 'sent@x';",
+        ).unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    views: Some(vec![crate::backend::MailboxView {
+                        mailbox: "Projection".into(),
+                        folder: "Unified".into(),
+                        kind: crate::backend::MailboxViewKind::All,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        let folders = |id| {
+            store
+                .message(&account.id, &MessageId::new(id))
+                .unwrap()
+                .unwrap()
+                .folders
+        };
+        assert_eq!(folders("sent@x"), ["Archive"]);
+        assert_eq!(folders("echo@x"), ["INBOX"]);
+    }
+
+    #[test]
     fn sent_echo_retries_a_disproved_join_when_a_hidden_copy_is_expunged() {
         let store = Store::open_in_memory().unwrap();
         store.upsert_account(&account()).unwrap();
