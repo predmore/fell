@@ -87,6 +87,8 @@ pub enum Action {
     FullWidth,
     ToggleQuotes,
     ToggleWebView,
+    PanWebLeft,
+    PanWebRight,
     AllowMessageImages,
     AllowSenderImages,
     BlockSenderImages,
@@ -172,6 +174,8 @@ impl Action {
             Self::Visual => "Visual select",
             Self::FullWidth => "Full-width conversation",
             Self::ToggleWebView => "Toggle web view",
+            Self::PanWebLeft => "Pan wide view left",
+            Self::PanWebRight => "Pan wide view right",
             Self::AllowMessageImages => "Load images",
             Self::AllowSenderImages => "Always allow images from this sender",
             Self::BlockSenderImages => "Revoke image permission for this sender",
@@ -242,6 +246,8 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::FullWidth,
             Action::ToggleQuotes,
             Action::ToggleWebView,
+            Action::PanWebLeft,
+            Action::PanWebRight,
             Action::AllowMessageImages,
             Action::AllowSenderImages,
             Action::BlockSenderImages,
@@ -460,6 +466,8 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('R')], Action::ReplyAll, None);
     bind(&[KeyId::Char('f')], Action::Forward, None);
     bind(&[KeyId::Tab], Action::FocusLinks, None);
+    bind(&[KeyId::Left], Action::PanWebLeft, None);
+    bind(&[KeyId::Right], Action::PanWebRight, None);
     bind(&[KeyId::Char('a')], Action::FocusAttachments, None);
     bind(&[KeyId::Char('S')], Action::SaveAttachment, None);
     bind(&[KeyId::Char('m')], Action::Move, None);
@@ -799,6 +807,23 @@ pub fn palette_items(keymap: &Keymap, query: &str, recent: &[Action]) -> Vec<Pal
 }
 
 pub fn binding_text(keymap: &Keymap, action: Action) -> String {
+    if let Some(key) = match action {
+        Action::PanWebLeft => Some("h"),
+        Action::PanWebRight => Some("l"),
+        _ => None,
+    } {
+        let bindings = keymap.bindings_for(action);
+        let mut shortcuts = bindings
+            .iter()
+            .map(|binding| match binding.keys.as_slice() {
+                [KeyId::Left] => "←".into(),
+                [KeyId::Right] => "→".into(),
+                _ => prefix_text(&binding.keys, &keymap.leader_name),
+            })
+            .collect::<Vec<_>>();
+        shortcuts.push(format!("{key} in wide view"));
+        return shortcuts.join(" / ");
+    }
     if action == Action::SendDraft {
         return format!(
             "{leader} m s",

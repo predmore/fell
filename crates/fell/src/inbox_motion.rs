@@ -249,6 +249,7 @@ pub struct InboxMotion {
     sync_in: Option<Transition>,
     /// Sync and notices share a cell in a narrow status bar.
     pub narrow_status: bool,
+    pub reading_slide_limit: f32,
     toast_in: Option<Transition>,
     /// The notice that is leaving and its fade.
     toast_out: Option<((Toast, f32), Transition)>,
@@ -276,9 +277,9 @@ pub struct InboxMotion {
     last_panes: (bool, bool),
     last_layout: (Pane, bool),
     /// Where the reading column was when its current slide started.
-    reading_slide: Option<(f32, Transition)>,
+    reading_slide: Option<motion::ReadingSlide>,
     reading_list_fade: Option<(f32, Transition)>,
-    reading_reflow: Option<([f32; 2], Transition)>,
+    reading_reflow: Option<(motion::ReadingReflow, Transition)>,
     /// The conversation's focus edge changing colour.
     focus: Option<Transition>,
     /// The row the selection just left, its highlight fading out.
@@ -404,6 +405,7 @@ impl InboxMotion {
             last_worker_outage: None,
             sync_in: None,
             narrow_status: false,
+            reading_slide_limit: 0.0,
             toast_in: None,
             toast_out: None,
             last_toast: None,
@@ -526,21 +528,21 @@ impl InboxMotion {
                 && ((layout == (Pane::Conversation, true))
                     != (self.last_layout == (Pane::Conversation, true)))
             {
-                self.reading_slide =
-                    start(motion::SLIDE).map(|slide| (self.reading_progress(now), slide));
+                let reading = layout == (Pane::Conversation, true);
+                let from = self
+                    .reading_reflow(now)
+                    .unwrap_or_else(|| motion::ReadingReflow::resting(self.reading_target()));
+                self.reading_slide = self.motion.enabled().then(|| {
+                    from.slide(
+                        self.reading_progress(now),
+                        reading,
+                        !self.narrow_status,
+                        now,
+                    )
+                });
                 self.reading_list_fade =
                     start(motion::FADE).map(|fade| (self.reading_list_opacity(now), fade));
-                let alpha = self.reading_reflow(now).map_or_else(
-                    || {
-                        if self.reading_target() {
-                            [0.0, 1.0]
-                        } else {
-                            [1.0, 0.0]
-                        }
-                    },
-                    |reflow| reflow.alpha,
-                );
-                self.reading_reflow = start(motion::READING_REFLOW).map(|fade| (alpha, fade));
+                self.reading_reflow = start(motion::READING_REFLOW).map(|fade| (from, fade));
             }
             if panes != self.last_panes && self.empty_list.is_none() {
                 let entering = match (self.last_panes, panes) {
@@ -646,9 +648,20 @@ impl InboxMotion {
 
     pub fn reading_progress(&self, now: Instant) -> f32 {
         let target = if self.reading_target() { 1.0 } else { 0.0 };
-        self.reading_slide.map_or(target, |(from, slide)| {
-            motion::lerp(from, target, motion::progress(Some(&slide), now))
-        })
+        let progress = self.reading_slide.as_ref().map_or(target, |slide| {
+            slide.progress(now, self.reading_slide_limit)
+        });
+        // A resize can narrow the pane while a reversed slide is still
+        // showing its wide layer. Fit that layer against the new edge.
+        if progress < self.reading_slide_limit
+            && self
+                .reading_reflow(now)
+                .is_some_and(|frame| frame.alpha[1] > 0.0)
+        {
+            self.reading_slide_limit
+        } else {
+            progress
+        }
     }
 
     pub fn reading_target(&self) -> bool {
@@ -656,7 +669,7 @@ impl InboxMotion {
     }
 
     pub fn reading_sliding(&self) -> bool {
-        self.reading_slide.is_some()
+        self.reading_slide.is_some() || self.reading_reflow.is_some()
     }
 
     pub fn reading_reflow(&self, now: Instant) -> Option<motion::ReadingReflow> {
@@ -664,10 +677,7 @@ impl InboxMotion {
         if !fade.running(now) {
             return None;
         }
-        Some(motion::ReadingReflow {
-            alpha: motion::ReadingReflow::opacities(from, self.reading_target(), fade, now),
-            height: self.reading_progress(now),
-        })
+        Some(from.sample(self.reading_target(), fade, now))
     }
 
     pub fn reading_list_opacity(&self, now: Instant) -> f32 {
@@ -884,7 +894,14 @@ impl InboxMotion {
         }
         running |= self.pane.is_some();
         running |= keep_with(&mut self.pane_out, now);
-        running |= keep_with(&mut self.reading_slide, now);
+        if self
+            .reading_slide
+            .as_ref()
+            .is_some_and(|slide| !slide.running(now))
+        {
+            self.reading_slide = None;
+        }
+        running |= self.reading_slide.is_some();
         running |= keep_with(&mut self.reading_list_fade, now);
         running |= keep_with(&mut self.reading_reflow, now);
         if self
@@ -2645,37 +2662,69 @@ mod tests {
         motion.observe(&session, (false, true), now);
         assert_eq!(motion.reading_progress(now), 0.0);
         let reflow = motion.reading_reflow(now).unwrap();
-        assert_eq!((reflow.alpha, reflow.height), ([1.0, 0.0], 0.0));
+        assert_eq!((reflow.alpha, reflow.measure), ([1.0, 0.0], [0.0; 2]));
         assert_eq!(motion.reading_reflow(later(now, 40)).unwrap().alpha[1], 0.0);
         assert_eq!(motion.reading_reflow(later(now, 60)).unwrap().alpha[0], 0.0);
+        assert_eq!(
+            motion.reading_reflow(later(now, 60)).unwrap().alpha[1],
+            motion::ARRIVE_FROM
+        );
         assert_eq!(motion.pane_entry(Pane::Conversation, now).dx, 0.0);
         let mid = later(now, 48);
         let drawn = motion.reading_progress(mid);
         assert!(drawn > 0.0 && drawn < 1.0);
-        let alpha = motion.reading_reflow(mid).unwrap().alpha;
-        assert!(alpha.iter().all(|alpha| *alpha > 0.0 && *alpha < 1.0));
+        let from = motion.reading_reflow(mid).unwrap();
+        assert!(from.alpha[0] > 0.0 && from.alpha[0] < 1.0);
+        assert_eq!(from.alpha[1], 0.0);
 
         motion.settle(mid);
         session.full_width = false;
         motion.observe(&session, (true, true), mid);
         assert_eq!(motion.reading_progress(mid), drawn);
-        assert_eq!(motion.reading_reflow(mid).unwrap().alpha, alpha);
-        assert_eq!(
-            motion.reading_reflow(mid + motion::SLIDE).unwrap().height,
-            0.0
-        );
-        assert!(
-            motion
-                .reading_reflow(mid + motion::READING_REFLOW)
-                .is_none()
-        );
-        assert_eq!(motion.reading_progress(mid + motion::SLIDE), 0.0);
+        let reversed = motion.reading_reflow(mid).unwrap();
+        assert_eq!(reversed.alpha, from.alpha);
+        assert_eq!(reversed.measure, from.measure);
+        let end = mid + motion::READING_REFLOW;
+        assert!(motion.reading_reflow(end).is_none());
+        assert_eq!(motion.reading_progress(end), 0.0);
 
         let mut reduced = InboxMotion::new(Motion::new(false));
         session.full_width = true;
         reduced.observe(&session, (false, true), now);
         assert_eq!(reduced.reading_progress(now), 1.0);
         assert!(reduced.reading_reflow(now).is_none());
+    }
+
+    #[test]
+    fn reading_mode_keeps_its_visible_width_after_a_resize_during_a_reversal() {
+        let mut session = session();
+        session.pane = Pane::Conversation;
+        session.full_width = true;
+        let now = Instant::now();
+        let mut motion = InboxMotion::new(Motion::new(true));
+        motion.reading_slide_limit = 0.42;
+        motion.observe(&session, (false, true), now);
+
+        let closing = now + motion::READING_REFLOW;
+        session.full_width = false;
+        motion.observe(&session, (true, true), closing);
+        let reversal = later(closing, 48);
+        session.full_width = true;
+        motion.observe(&session, (false, true), reversal);
+        assert!(motion.reading_reflow(reversal).unwrap().alpha[1] > 0.0);
+        assert!(motion.reading_progress(reversal) < 0.92);
+
+        motion.reading_slide_limit = 0.92;
+        assert_eq!(motion.reading_progress(reversal), 0.92);
+        assert_eq!(motion.reading_progress(later(reversal, 96)), 1.0);
+
+        motion.reading_slide_limit = 0.42;
+        let closing = later(reversal, 10);
+        session.full_width = false;
+        motion.observe(&session, (true, true), closing);
+        motion.reading_slide_limit = 0.92;
+        assert_eq!(motion.reading_progress(later(closing, 59)), 0.92);
+        assert_eq!(motion.reading_progress(later(closing, 60)), 0.92);
     }
 
     #[test]
@@ -2702,6 +2751,7 @@ mod tests {
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,
+            unavailable_attachments: Vec::new(),
             saved_text_digest: None,
             reply_context: None,
             forwarded: None,
