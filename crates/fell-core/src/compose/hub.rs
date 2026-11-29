@@ -1080,7 +1080,7 @@ impl DraftHub {
                     "subject": snap.subject,
                     "body": snap.body,
                     "in_reply_to": snap.in_reply_to,
-                    "attachments": snap.attachments.iter().map(|item| {
+                    "attachments": snap.attachments.iter().filter(|item| !item.missing).map(|item| {
                         json!({"path": item.path, "name": item.name})
                     }).collect::<Vec<_>>(),
                     "unreviewed": snap.unreviewed,

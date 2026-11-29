@@ -8,17 +8,13 @@
 //! prefix is the sum of the advances of the glyphs it owns, wherever the
 //! bidi reordering put them on the line.
 
-use std::collections::BTreeMap;
-
 /// The places a shaped line can be cut, in text order, and how wide the
 /// text before each one is.
 #[derive(Debug)]
 pub struct LineCuts {
-    /// Byte index of each cluster start, ascending; the last is the text's
-    /// length.
-    starts: Vec<usize>,
-    /// `widths[i]`: the width of the text before `starts[i]`.
-    widths: Vec<f32>,
+    /// Cluster starts in byte order and the prefix width before each start.
+    /// The last start is the length of the line.
+    cuts: Vec<(usize, f32)>,
 }
 
 impl LineCuts {
@@ -28,42 +24,58 @@ impl LineCuts {
     pub fn new(glyphs: impl IntoIterator<Item = (usize, f32)>, width: f32, len: usize) -> Self {
         let mut glyphs: Vec<(usize, f32)> = glyphs.into_iter().collect();
         // Left to right as drawn: a glyph's advance runs to the next one.
-        glyphs.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let mut advances: BTreeMap<usize, f32> = BTreeMap::new();
-        advances.insert(0, 0.0);
-        for (index, &(start, x)) in glyphs.iter().enumerate() {
-            let next = glyphs.get(index + 1).map_or(width, |glyph| glyph.1);
-            *advances.entry(start.min(len)).or_default() += (next - x).max(0.0);
+        if !glyphs.is_sorted_by(|a, b| a.1.total_cmp(&b.1).is_le()) {
+            glyphs.sort_by(|a, b| a.1.total_cmp(&b.1));
         }
-        let mut starts = Vec::with_capacity(advances.len() + 1);
-        let mut widths = Vec::with_capacity(advances.len() + 1);
+        for index in 0..glyphs.len() {
+            let (start, x) = glyphs[index];
+            let next = glyphs.get(index + 1).map_or(width, |glyph| glyph.1);
+            glyphs[index] = (start.min(len), (next - x).max(0.0));
+        }
+        // Most lines already have their clusters in logical order. Reorder
+        // only the others, keeping the advances of each cluster together.
+        if !glyphs.is_sorted_by_key(|glyph| glyph.0) {
+            glyphs.sort_by_key(|glyph| glyph.0);
+        }
+        // Compact clusters into the same buffer. Each output entry is
+        // written over glyphs that have already contributed their advance.
+        let mut read = 0;
+        let mut written = 0;
         let mut before = 0.0;
-        for (start, advance) in advances {
+        while let Some(&(start, _)) = glyphs.get(read) {
             if start == len {
                 break;
             }
-            starts.push(start);
-            widths.push(before);
+            let mut advance = 0.0;
+            while let Some(&(_, width)) = glyphs.get(read).filter(|glyph| glyph.0 == start) {
+                advance += width;
+                read += 1;
+            }
+            glyphs[written] = (start, before);
+            written += 1;
             before += advance;
         }
-        starts.push(len);
-        widths.push(before);
-        Self { starts, widths }
+        glyphs.truncate(written);
+        if len > 0 && glyphs.first().is_none_or(|glyph| glyph.0 != 0) {
+            glyphs.insert(0, (0, 0.0));
+        }
+        glyphs.push((len, before));
+        Self { cuts: glyphs }
     }
 
     /// The end of the longest prefix at most `room` wide that ends on a
     /// cluster start before byte `before` (a binary search). 0 when none
     /// fits.
     pub fn fit(&self, room: f32, before: usize) -> usize {
-        let candidates = self.starts.partition_point(|start| *start < before);
-        let fits = self.widths[..candidates].partition_point(|width| *width <= room);
-        fits.checked_sub(1).map_or(0, |last| self.starts[last])
+        let candidates = self.cuts.partition_point(|(start, _)| *start < before);
+        let fits = self.cuts[..candidates].partition_point(|(_, width)| *width <= room);
+        fits.checked_sub(1).map_or(0, |last| self.cuts[last].0)
     }
 
     /// The cluster starts, for tests.
     #[cfg(test)]
-    fn starts(&self) -> &[usize] {
-        &self.starts
+    fn starts(&self) -> Vec<usize> {
+        self.cuts.iter().map(|(start, _)| *start).collect()
     }
 }
 
@@ -179,6 +191,15 @@ mod tests {
         assert_eq!(cuts.fit(10.0, 4), 1);
         assert_eq!(cuts.fit(18.0, 4), 2);
         assert_eq!(cuts.fit(24.0, 4), 3);
+    }
+
+    #[test]
+    fn unordered_glyphs_keep_the_advances_of_each_cluster() {
+        let cuts = LineCuts::new([(0, 14.0), (4, 6.0), (0, 11.0), (2, 0.0)], 24.0, 5);
+        assert_eq!(cuts.starts(), &[0, 2, 4, 5]);
+        assert_eq!(cuts.fit(13.0, 6), 2);
+        assert_eq!(cuts.fit(19.0, 6), 4);
+        assert_eq!(cuts.fit(24.0, 6), 5);
     }
 
     #[test]

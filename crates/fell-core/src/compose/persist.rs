@@ -36,6 +36,17 @@ pub struct StoredCompose {
     pub reply: ReplyParts,
 }
 
+impl StoredCompose {
+    pub(crate) fn saved_edit_digest(&self, review: Option<&StoredReview>) -> [u8; 32] {
+        if let Some(review) = review {
+            return super::digest::sha256(review.text.as_bytes());
+        }
+        // Older drafts can predate compose_review. Use the same source a
+        // reopened editor reconstructs from the locally stored draft.
+        super::digest::sha256(write_draft(&self.fields, &self.body).as_bytes())
+    }
+}
+
 /// One compose draft as the inbox's drafts list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftSummary {
@@ -58,6 +69,8 @@ pub struct DraftSummary {
     pub server_save_failed: bool,
     /// The writer rejected the save before it reached the outbox.
     pub local_server_save_failed: bool,
+    /// References whose bytes are unavailable in this saved revision.
+    pub unavailable_attachments: Vec<String>,
     /// The exact Markdown and frontmatter saved in the mailbox.
     pub saved_text_digest: Option<[u8; 32]>,
     /// What a reply answers, when the mailbox still holds the original.
@@ -873,6 +886,7 @@ impl Store {
                         not_on_server: false,
                         server_save_failed: false,
                         local_server_save_failed: false,
+                        unavailable_attachments: Vec::new(),
                         saved_text_digest: None,
                         reply_context: None,
                         forwarded: None,
@@ -888,14 +902,19 @@ impl Store {
         let mut drafts = Vec::with_capacity(rows.len());
         for (in_reply_to, quote_text, attempted, local_failure, mut draft) in rows {
             if !draft.maybe_sent {
-                let status = if attempted && let Some(current) = self.load_compose(&draft.id)? {
-                    let digest = super::server::digest(&current, &current.files);
+                let current = if attempted || local_failure.is_some() {
+                    self.load_compose(&draft.id)?
+                } else {
+                    None
+                };
+                let status = if attempted && let Some(current) = &current {
+                    let digest = super::server::digest(current, &current.files);
                     crate::outbox::drafts::save_status(
                         self,
                         account_id,
                         &draft.id,
                         &digest,
-                        super::server::has_content(&current),
+                        super::server::has_content(current),
                     )?
                 } else {
                     None
@@ -903,16 +922,23 @@ impl Store {
                 let server_failed = status == Some(DraftSaveStatus::ServerFailed);
                 // A confirmation for these bytes takes precedence over a
                 // local failure observed by a concurrent writer.
-                let saved_text_digest = if server_failed
-                    || (status != Some(DraftSaveStatus::Server) && local_failure.is_some())
-                {
+                let failed_draft = current.as_ref().filter(|_| {
+                    server_failed
+                        || (status != Some(DraftSaveStatus::Server) && local_failure.is_some())
+                });
+                let review = if failed_draft.is_some() {
                     self.load_compose_review(&draft.id)?
-                        .map(|review| super::digest::sha256(review.text.as_bytes()))
                 } else {
                     None
                 };
+                let saved_text_digest =
+                    failed_draft.map(|draft| draft.saved_edit_digest(review.as_ref()));
                 let failed_locally = saved_text_digest
                     .is_some_and(|digest| local_failure.as_deref() == Some(digest.as_slice()));
+                if failed_locally && let Some(current) = &current {
+                    draft.unavailable_attachments =
+                        current.saved_attachments(review.as_ref()).unavailable;
+                }
                 draft.server_save_failed = server_failed || failed_locally;
                 draft.local_server_save_failed = failed_locally && !server_failed;
                 draft.not_on_server = draft.server_save_failed

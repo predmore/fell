@@ -2430,6 +2430,7 @@ mod tests {
             server_draft: None,
             not_on_server: false,
             server_save_failed: false,
+            draft_attachment_notice: None,
         };
         // Deterministic glyph widths keep this row test independent of local fonts.
         let shape = |text: &str, kind, room: Option<f32>| {

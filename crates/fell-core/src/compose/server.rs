@@ -1,8 +1,11 @@
 //! The editor hands the writer a snapshot for Drafts after a quiet period
 //! or on close. The regular compose saves and agent tools stay local.
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{ResolvedFile, StoredCompose, frontmatter::write_draft, mime, workspace};
+use super::{
+    ResolvedFile, StoredCompose, frontmatter::write_draft, mime, persist::StoredReview, workspace,
+};
 use crate::{Result, Store, diagnostic, outbox};
 
 pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -69,6 +72,54 @@ impl Store {
         digest: &[u8; 32],
     ) -> Result<Option<DraftSaveStatus>> {
         outbox::drafts::save_status(self, account, draft, digest, false)
+    }
+
+    /// Undo only has the durable draft. Validate its references against the
+    /// attachment bytes saved with that revision before building an APPEND.
+    pub(crate) fn restored_attachment_failure(
+        &self,
+        draft: &mut StoredCompose,
+    ) -> Result<Option<[u8; 32]>> {
+        let review = self.load_compose_review(&draft.id)?;
+        let attachments = draft.saved_attachments(review.as_ref());
+        if !attachments.unavailable.is_empty() {
+            return Ok(Some(draft.saved_edit_digest(review.as_ref())));
+        }
+        for file in &mut draft.files {
+            file.inline = attachments.inline.contains(&file.path);
+        }
+        Ok(None)
+    }
+}
+
+pub(super) struct SavedAttachments {
+    inline: Vec<String>,
+    pub(super) unavailable: Vec<String>,
+}
+
+impl StoredCompose {
+    pub(super) fn saved_attachments(&self, review: Option<&StoredReview>) -> SavedAttachments {
+        // When review text cannot be parsed, restore the structured draft
+        // that will supply the replacement APPEND.
+        let parsed = review.and_then(|review| super::frontmatter::parse_draft(&review.text).ok());
+        let declared = parsed.as_ref().map_or(&self.fields.attachments, |parsed| {
+            &parsed.fields.attachments
+        });
+        let inline = workspace::inline_image_paths(&self.body);
+        let mut seen = HashSet::new();
+        let unavailable = declared
+            .iter()
+            .map(|file| &file.path)
+            .chain(&inline)
+            .filter(|path| {
+                seen.insert(path.as_str()) && !self.files.iter().any(|file| &file.path == *path)
+            })
+            .cloned()
+            .collect();
+        SavedAttachments {
+            inline,
+            unavailable,
+        }
     }
 }
 
