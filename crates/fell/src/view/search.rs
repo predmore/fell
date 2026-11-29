@@ -186,10 +186,13 @@ impl Inbox {
         now: Instant,
         preview_current: bool,
     ) -> MatchLineFrame {
-        let message = (self.session.search.is_some()
-            && (self.session.pane == Pane::Conversation || self.session.search_editing()))
-        .then(|| self.session.messages.get(self.session.message_cursor))
-        .flatten();
+        // The selected search preview and the focused reader share a header.
+        // Keep the match line through the handoff from the list.
+        let message = self
+            .session
+            .search
+            .as_ref()
+            .and_then(|_| self.session.messages.get(self.session.message_cursor));
         let retain = !preview_current
             && self.open_thread == self.session.cursor_id
             && (self.quiet_search_preview()
@@ -2423,7 +2426,7 @@ mod tests {
             inbox.settle_pending_bodies();
             let thread = inbox.session.cursor_id.clone().unwrap();
             let message = MessageId::new(&inbox.session.messages[inbox.session.message_cursor].id);
-            inbox.session.pane = Pane::Conversation;
+            inbox.session.pane = Pane::List;
             let search = inbox.session.search.insert(Search::default());
             search.hits.insert(
                 thread,
@@ -2439,6 +2442,8 @@ mod tests {
             let pending = inbox.search_match_frame(now, true);
             assert_eq!(pending.height, 1.);
             assert!(pending.current.is_some_and(|line| line.total.is_none()));
+            inbox.session.pane = Pane::Conversation;
+            assert_eq!(inbox.search_match_frame(now, true).height, pending.height);
             inbox
                 .session
                 .search
