@@ -2787,6 +2787,12 @@ fn blocked_text(alts: &[&str]) -> String {
     }
 }
 
+const REMOTE_CAPTION_HEIGHT: u32 = 20;
+
+fn summarizes_sized_image(width: u32, height: u32) -> bool {
+    width <= 32 && (REMOTE_CAPTION_HEIGHT..=32).contains(&height)
+}
+
 fn summarizes_blocked_image(source: &ImageSource) -> bool {
     match source {
         ImageSource::Remote {
@@ -2798,7 +2804,7 @@ fn summarizes_blocked_image(source: &ImageSource) -> bool {
             width: Some(width),
             height: Some(height),
             ..
-        } => *width <= 32 && *height <= 32,
+        } => summarizes_sized_image(*width, *height),
         _ => false,
     }
 }
@@ -3251,7 +3257,7 @@ fn remote_image_el(
     if !allowed
         && width
             .zip(height)
-            .is_some_and(|(width, height)| width <= 32 && height <= 32)
+            .is_some_and(|(width, height)| summarizes_sized_image(width, height))
     {
         return layout.prose(caption()).into_any_element();
     }
@@ -3287,17 +3293,9 @@ fn remote_image_el(
     let (shown_width, shown_height) = fit(width, height);
     let (from_width, from_height) = reserved
         .map(|(width, height)| fit(width, height))
-        .unwrap_or((shown_width, 20.));
+        .unwrap_or((shown_width, REMOTE_CAPTION_HEIGHT as f32));
     let drawn_width = crate::motion::lerp(from_width, shown_width, progress);
-    let drawn_height = crate::motion::lerp(
-        from_height.max(20.),
-        if reserved.is_some() {
-            shown_height.max(20.)
-        } else {
-            shown_height
-        },
-        progress,
-    );
+    let drawn_height = crate::motion::lerp(from_height, shown_height, progress);
     let mut tile = div()
         .relative()
         .overflow_hidden()
@@ -3315,13 +3313,16 @@ fn remote_image_el(
                 )
             },
         )
-        .when(picture.is_none() || progress < 1., |tile| {
-            tile.child(
-                caption()
-                    .px(px(if reserved.is_some() { 6. } else { 0. }))
-                    .opacity(if picture.is_some() { 1. - progress } else { 1. }),
-            )
-        });
+        .when(
+            drawn_height >= REMOTE_CAPTION_HEIGHT as f32 && (picture.is_none() || progress < 1.),
+            |tile| {
+                tile.child(
+                    caption()
+                        .px(px(if reserved.is_some() { 6. } else { 0. }))
+                        .opacity(if picture.is_some() { 1. - progress } else { 1. }),
+                )
+            },
+        );
     if let Some((image, _, _)) = picture {
         tile = tile.child(
             img(image.clone())
@@ -4442,6 +4443,74 @@ mod decode_tests {
         assert_eq!(image_run(&inlines, 0), None);
         let (end, alts) = image_run(&inlines, 1).expect("a run");
         assert_eq!((end, alts), (4, vec!["One", "Two"]));
+    }
+
+    #[test]
+    fn short_declared_remote_images_keep_their_exact_height_through_consent() {
+        use std::cell::Cell;
+
+        struct ShortImage {
+            size: (u32, u32),
+            heights: Rc<Cell<[Pixels; 3]>>,
+            pictures: RemotePictures,
+        }
+
+        impl gpui::Render for ShortImage {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let (width, height) = self.size;
+                let heights = self.heights.clone();
+                div()
+                    .w(px(700.))
+                    .flex()
+                    .flex_col()
+                    .children(
+                        [
+                            (false, None, 1.),
+                            (true, Some(&self.pictures), 0.5),
+                            (true, Some(&self.pictures), 1.),
+                        ]
+                        .map(|(allowed, pictures, progress)| {
+                            remote_image_el(
+                                ("https://images.example.test/figure.png", "Short figure"),
+                                (Some(width), Some(height)),
+                                &super::super::theme::ThemeKind::Dark.palette(),
+                                allowed,
+                                BlockColumn::full(700.),
+                                RemoteImageFrame {
+                                    pictures,
+                                    prior: None,
+                                    progress,
+                                    loading: false,
+                                },
+                            )
+                        }),
+                    )
+                    .on_children_prepainted(move |bounds, _, _| {
+                        heights.set(std::array::from_fn(|index| bounds[index].size.height));
+                    })
+            }
+        }
+
+        for (width, height) in [(600, 12), (1, 1)] {
+            let mut app = gpui::TestAppContext::single();
+            let mut pictures = RemotePictures::default();
+            pictures.decoded.insert(
+                "https://images.example.test/figure.png".into(),
+                (
+                    render_frame(image::RgbaImage::new(width, height)),
+                    width as f32,
+                    height as f32,
+                ),
+            );
+            let heights = Rc::new(Cell::new([px(0.); 3]));
+            let (_, cx) = app.add_window_view(|_, _| ShortImage {
+                size: (width, height),
+                heights: heights.clone(),
+                pictures,
+            });
+            cx.run_until_parked();
+            assert_eq!(heights.get(), [px(height as f32); 3]);
+        }
     }
 
     #[test]

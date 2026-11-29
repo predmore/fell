@@ -1,7 +1,7 @@
 //! The only HTTP client that reads remote content for the message renderer.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -395,36 +395,50 @@ fn fetch_raster(
         if limit == 0 {
             return Err(Failure::PageLimit);
         }
-        let mut bytes = Vec::new();
-        let mut reader = response.into_body().into_reader().take(limit as u64 + 1);
-        let mut chunk = [0; 16 * 1024];
-        loop {
-            if !allowed() {
-                return Err(Failure::Address);
-            }
-            let read = reader.read(&mut chunk).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::TimedOut {
-                    Failure::TimedOut
-                } else {
-                    unreachable(Some(&url))
-                }
-            })?;
-            if read == 0 {
-                break;
-            }
-            *bytes_read += read;
-            bytes.extend_from_slice(&chunk[..read]);
-        }
-        if !allowed() {
-            return Err(Failure::Address);
-        }
-        if bytes.len() > limit {
-            return Err(Failure::Limit);
-        }
+        let bytes = read_raster_body(
+            response.into_body().into_reader(),
+            &url,
+            limit,
+            allowed,
+            bytes_read,
+        )?;
         check_raster(&bytes, format)?;
         return Ok((mime, bytes));
     }
     Err(Failure::Response)
+}
+
+fn read_raster_body(
+    reader: impl Read,
+    url: &Url,
+    limit: usize,
+    allowed: &impl Fn() -> bool,
+    bytes_read: &mut usize,
+) -> Result<Vec<u8>, Failure> {
+    let mut bytes = Vec::new();
+    let mut reader = reader.take(limit as u64 + 1);
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        if !allowed() {
+            return Err(Failure::Address);
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::TimedOut => return Err(Failure::TimedOut),
+            Err(_) => return Err(unreachable(Some(url))),
+        };
+        *bytes_read += read;
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    if !allowed() {
+        return Err(Failure::Address);
+    }
+    if bytes.len() > limit {
+        return Err(Failure::Limit);
+    }
+    Ok(bytes)
 }
 
 fn check_raster(bytes: &[u8], format: image::ImageFormat) -> Result<(), Failure> {
@@ -449,6 +463,36 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
     const HOST: &str = "images.example.test";
+
+    #[test]
+    fn an_interruption_between_short_reads_does_not_discard_the_body() {
+        struct Interrupted<'a> {
+            calls: usize,
+            bytes: &'a [u8],
+        }
+
+        impl Read for Interrupted<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let count = buffer.len().min(3);
+                self.bytes.read(&mut buffer[..count])
+            }
+        }
+
+        let body = b"complete image payload";
+        let reader = Interrupted {
+            calls: 0,
+            bytes: body,
+        };
+        let url = Url::parse("https://images.example.test/image.png").unwrap();
+        let mut bytes_read = 0;
+        let bytes = read_raster_body(reader, &url, body.len(), &|| true, &mut bytes_read).unwrap();
+        assert_eq!(bytes, body);
+        assert_eq!(bytes_read, body.len());
+    }
 
     #[test]
     fn single_damaged_and_timed_out_images_have_short_labels() {
