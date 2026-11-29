@@ -3223,6 +3223,7 @@ impl Inbox {
         let cached = self.bodies.stamps();
         let sender_preferences = self.web_mail.preferences.clone();
         let web_view_for_bulk = self.web_mail.reading.web_view_for_bulk;
+        let web_width = self.web_mail.viewport_width;
         let wait_for_body = self.first_preview.waits_for_body();
         let expanded: HashSet<_> = self
             .session
@@ -3306,7 +3307,7 @@ impl Inbox {
                 let mut reads = std::mem::take(&mut read.reads);
                 read.reads = cx
                     .background_spawn(async move {
-                        reads.prepare_jobs();
+                        reads.prepare_jobs(web_width);
                         reads
                     })
                     .await;
@@ -3545,7 +3546,14 @@ impl Inbox {
     /// Prepare one body on the background executor. It lands in the cache
     /// and, if its thread is still open, fades in under its header.
     fn prepare_body(&mut self, job: BodyJob, load: BodyLoad, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async move { job.prepare() });
+        let web_width = self.web_mail.viewport_width;
+        let task = cx.background_executor().spawn(async move {
+            let prepared = job.prepare();
+            if let Some(width) = web_width {
+                prepared.body.web.prepare_width(width);
+            }
+            prepared
+        });
         cx.spawn(async move |this, cx| {
             let prepared = task.await;
             let _ = this.update(cx, |inbox, cx| {
@@ -6373,6 +6381,8 @@ impl Render for Inbox {
             message_cursor: self.session.message_cursor,
         };
         self.painted_reader = panes.1.then_some(reader);
+        self.web_mail.viewport_width =
+            Some(reader.columns.header.width.round().clamp(1., 1600.) as i32);
         let reveal_attachment = if reflow.is_some() && reveal_attachment {
             self.reveal_attachment = true;
             false
@@ -13294,13 +13304,14 @@ fn html_sections(
 pub(crate) fn gmail_reply_geometry(
     body: &HtmlBody,
     snapshot: &crate::render::webview::Snapshot,
+    card: f32,
 ) -> [(f32, f32); 2] {
     use gpui::{VisualTestContext, point, size};
 
     let (mut app, inbox) = tests::pending_inbox();
     let entity = inbox.root(&mut app).unwrap();
     let mut app = VisualTestContext::from_window(*inbox, &app);
-    let width = snapshot.width + CONVERSATION_RULE_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
+    let width = card + CONVERSATION_RULE_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
     let columns = ReaderColumns::split(width, 15.);
     [false, true].map(|web| {
         let measured = Rc::new(Cell::new(None));
@@ -14238,23 +14249,14 @@ fn status_bar(
             .hint
             .as_ref()
             .map(|(key, suffix)| (key.as_str(), *suffix));
-        // The wide status label owns the hint through its transition.
-        // A plain notice takes over the narrow cell on its own.
+        // The sync hint stays with the sync label as it fades. Only a
+        // notice that offers details of its own can show the hint here.
         let own_details = toast.details && (narrow || !status_has_details);
-        let share_details = narrow && (toast.alert || toast.label.is_some() || hint.is_some());
-        let reserve_details = own_details || (share_details && status_has_details);
-        let shown_details = if own_details {
-            1.0
-        } else if share_details {
-            details_opacity
-        } else {
-            0.0
-        };
         let tail_width = |size| {
             let hint_width =
                 hint.map_or(0.0, |hint| status_hint_width(window, hint, size, ui, mono));
             hint_width
-                + if reserve_details {
+                + if own_details {
                     bar_px(window, DETAILS_SUFFIX, size, ui)
                 } else {
                     0.
@@ -14307,12 +14309,10 @@ fn status_bar(
                 text.relative().top(px(motion::snap(dy, scale)))
             })
             .child(status_text(text, hint, theme))
-            .when(shown_details > 0.0, |text| {
-                let details = status_details_suffix(theme)
-                    .when(!toast.alert, |details| {
-                        details.text_color(rgb(theme.dimmed))
-                    })
-                    .opacity(shown_details);
+            .when(own_details, |text| {
+                let details = status_details_suffix(theme).when(!toast.alert, |details| {
+                    details.text_color(rgb(theme.dimmed))
+                });
                 text.child(details)
             });
         #[cfg(test)]
@@ -17005,7 +17005,7 @@ mod tests {
                 motion::Motion::new(false),
                 Instant::now(),
             );
-            draw_status_notice(&theme, session, frame, 490.).0
+            draw_status_bar(&theme, session, frame, 490.).0.unwrap()
         };
         assert_eq!(
             fit(
@@ -17205,14 +17205,14 @@ mod tests {
             for width in [440., 1200.] {
                 let status = StatusLabel::new(&theme, &session, None, width);
                 let frame = StatusLabels::default().update(status, motion, now);
-                let (_, suffixes) = draw_status_notice(&theme, &session, frame, width);
+                let (_, suffixes) = draw_status_bar(&theme, &session, frame, width);
                 assert_eq!(suffixes, 1, "{width} px, {:?}", session.sync);
             }
         }
     }
 
     #[test]
-    fn a_narrow_label_notice_recovers_its_text_room_after_details_fade() {
+    fn a_narrow_label_notice_keeps_its_text_room_while_sync_details_change() {
         use super::{StatusLabel, StatusLabels};
         use crate::model::{QueryFault, Session};
 
@@ -17238,28 +17238,35 @@ mod tests {
         let motion = motion::Motion::new(true);
         session.fail_query(QueryFault::Folder, "database is locked".into());
         let failed = StatusLabel::new(&theme, &session, None, 440.);
-        let (with_details, suffixes) =
-            draw_status_notice(&theme, &session, labels.update(failed, motion, now), 440.);
-        assert_eq!(suffixes, 1);
+        let frame = labels.update(failed.clone(), motion, now);
+        let (fitted, suffixes) = draw_status_bar(&theme, &session, frame, 440.);
+        assert_eq!(suffixes, 0);
 
         session.clear_query_fault(QueryFault::Folder);
         let recovered = StatusLabel::new(&theme, &session, None, 440.);
         labels.update(recovered.clone(), motion, now);
         let fading = labels.update(recovered.clone(), motion, now + motion::FADE / 2);
         assert_eq!(
-            draw_status_notice(&theme, &session, fading, 440.),
-            (with_details.clone(), 1)
+            draw_status_bar(&theme, &session, fading, 440.),
+            (fitted.clone(), 0)
         );
 
         let settled = labels.update(recovered, motion, now + motion::FADE);
-        let (fitted, suffixes) = draw_status_notice(&theme, &session, settled, 440.);
-        assert_eq!(suffixes, 0);
+        assert_eq!(
+            draw_status_bar(&theme, &session, settled, 440.),
+            (fitted.clone(), 0)
+        );
+        let fitted = fitted.unwrap();
         assert!(
             fitted.starts_with("Removed “travel” from “Tickets"),
             "{fitted}"
         );
         assert!(fitted.ends_with("…” · u"), "{fitted}");
-        assert_ne!(fitted, with_details);
+
+        session.fail_query(QueryFault::Folder, "database is locked".into());
+        session.clear_toast();
+        let frame = StatusLabels::default().update(failed, motion, now);
+        assert_eq!(draw_status_bar(&theme, &session, frame, 440.), (None, 1));
     }
 
     #[test]
@@ -17286,17 +17293,18 @@ mod tests {
         assert!(status.details);
         let frame =
             StatusLabels::default().update(status, motion::Motion::new(false), Instant::now());
-        let (text, suffixes) = draw_status_notice(&theme, &session, frame, 490.);
+        let (text, suffixes) = draw_status_bar(&theme, &session, frame, 490.);
+        let text = text.unwrap();
         assert!(text == notice || text == "Clients is only in Studio");
         assert_eq!(suffixes, 0);
     }
 
-    fn draw_status_notice(
+    fn draw_status_bar(
         theme: &crate::theme::Theme,
         session: &crate::model::Session,
         labels: super::StatusLabelsFrame,
         width: f32,
-    ) -> (String, usize) {
+    ) -> (Option<String>, usize) {
         use gpui::{TestAppContext, point, px, size};
 
         let mut motion = super::InboxMotion::new(motion::Motion::new(false));
@@ -17323,10 +17331,7 @@ mod tests {
                 )
             },
         );
-        (
-            STATUS_NOTICE_TEXT.take().unwrap(),
-            STATUS_DETAILS_COUNT.get(),
-        )
+        (STATUS_NOTICE_TEXT.take(), STATUS_DETAILS_COUNT.get())
     }
 
     #[test]

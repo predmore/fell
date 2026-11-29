@@ -1,6 +1,6 @@
 //! Each account's role → folder map, as the last listing found it.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Result;
 use crate::account::AccountId;
@@ -26,6 +26,10 @@ pub(super) fn replace(
     roles: &FolderRoles,
 ) -> Result<()> {
     let account = account_id.as_str();
+    let previous_sent: Option<String> = conn
+        .prepare_cached("SELECT raw FROM folder_roles WHERE account_id = ?1 AND role = ?2")?
+        .query_row(params![account, FolderRole::Sent.key()], |row| row.get(0))
+        .optional()?;
     conn.execute(
         "DELETE FROM folder_roles WHERE account_id = ?1",
         params![account],
@@ -42,6 +46,12 @@ pub(super) fn replace(
             folder.raw,
             folder.source.key()
         ])?;
+    }
+    let sent = roles
+        .get(FolderRole::Sent)
+        .map(|folder| folder.raw.as_str());
+    if previous_sent.as_deref() != sent {
+        super::legacy_list_echoes::sent_role_changed(conn, account_id, sent)?;
     }
     Ok(())
 }
