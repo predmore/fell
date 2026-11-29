@@ -1832,7 +1832,7 @@ impl Inbox {
         // starts now on the interactive lane, and the refresh is dropped
         // when it lands. This read sees everything the refresh would have.
         let supersede = self.read_in_flight && self.refresh_in_flight && !intent.is_refresh();
-        if self.undos_in_flight > 0 || (self.read_in_flight && !supersede) {
+        if self.undo_in_progress() || (self.read_in_flight && !supersede) {
             self.defer_folder_read(intent);
             return;
         }
@@ -2006,7 +2006,7 @@ impl Inbox {
         // A user action (switch, archive, move, undo) since this read started
         // makes it stale. Skip it and read again with both intents, so the
         // list never flashes a folder or a row the user already left.
-        let stale = self.undos_in_flight > 0
+        let stale = self.undo_in_progress()
             || scope.0 != self.session.folder
             || scope.1 != self.session.label_scope
             || wanted.as_ref().is_some_and(|next| !next.is_refresh());
@@ -3963,10 +3963,8 @@ impl Inbox {
         let to = destination.clone();
         let key = self.selected_key();
         let picker_move = (!search && !self.session.roles.is_view(&self.session.list_folder))
-            .then(|| Rc::new(Cell::new(false)));
+            .then(|| self.start_picker_move());
         if picker_move.is_some() {
-            let now = self.motion.clock.now();
-            self.motion.accept_move_picker(now);
             self.take_out_of_list(&ids, cx);
         }
         let undo_requested = picker_move.clone();
@@ -4004,6 +4002,30 @@ impl Inbox {
             cx,
         );
         self.picker_move_undo = picker_move;
+    }
+
+    fn start_picker_move(&mut self) -> Rc<Cell<bool>> {
+        let now = self.motion.clock.now();
+        self.motion.accept_move_picker(now);
+        Rc::new(Cell::new(false))
+    }
+
+    fn begin_picker_move_undo(&mut self) {
+        if let Some(requested) = self.picker_move_undo.take() {
+            requested.set(true);
+            if let Some(shift) = self.motion.list.as_mut() {
+                shift.pause_for_picker_undo(self.frame_now);
+            }
+            self.session.show_toast("Undoing…", false);
+        }
+    }
+
+    fn undo_in_progress(&self) -> bool {
+        self.undos_in_flight > 0
+            || self
+                .all_inboxes
+                .as_ref()
+                .is_some_and(|all| all.undo_queued())
     }
 
     /// Local actions may have queued a server write: send it now
@@ -4282,14 +4304,8 @@ impl Inbox {
             .get(self.session.message_cursor)
             .map(|message| MessageId(message.id.clone()));
         let expected = notice.as_ref().map(|(_, action_id)| *action_id);
-        if expected.is_none()
-            && let Some(requested) = self.picker_move_undo.take()
-        {
-            requested.set(true);
-            if let Some(shift) = self.motion.list.as_mut() {
-                shift.pause_for_picker_undo(self.frame_now);
-            }
-            self.session.show_toast("Undoing…", false);
+        if expected.is_none() {
+            self.begin_picker_move_undo();
         }
         self.undos_in_flight += 1;
         self.change_mailbox(
@@ -5379,7 +5395,7 @@ impl Inbox {
             self.session.on_key(key, page)
         };
         self.session
-            .dismiss_key_notice(previous_notice, step.undo || self.undos_in_flight > 0);
+            .dismiss_key_notice(previous_notice, step.undo || self.undo_in_progress());
         if let Some(trace) = trace {
             trace.key(started, step.action.map_or("Inbox input", Action::label));
         }
@@ -7531,7 +7547,6 @@ fn shell(
     let departing = departing_reader.map(|(reader, opacity)| {
         let layout = reader.layout;
         let frame = ConvFrame {
-            web: reader.web.clone(),
             leaving: Some((reader, opacity)),
             ..ConvFrame::default()
         };
@@ -11771,10 +11786,14 @@ fn conversation(
                     note.into_iter().chain(messages),
                     scroll,
                     hold,
-                    frame
-                        .web
-                        .values()
-                        .find_map(|web| web.continuation.clone().map(BodyLanding::Continuation))
+                    leaving
+                        .is_none()
+                        .then(|| {
+                            frame.web.values().find_map(|web| {
+                                web.continuation.clone().map(BodyLanding::Continuation)
+                            })
+                        })
+                        .flatten()
                         .or_else(|| chip_probe.map(BodyLanding::Attachment)),
                     padding.map(|padding| padding.viewport),
                     arrival,
@@ -12565,7 +12584,7 @@ fn expanded_message(
             status.filter(|_| message.recipients.is_none()),
             marker,
             (
-                frame.web.get(&message.id).and_then(|frame| frame.web_tag),
+                frame.web_frame(&message.id).and_then(|frame| frame.web_tag),
                 fill,
                 metadata_below,
                 frame
@@ -12631,8 +12650,7 @@ fn expanded_message(
         )
         .children(
             frame
-                .web
-                .get(&message.id)
+                .web_frame(&message.id)
                 .and_then(|frame| frame.prompt.as_ref())
                 .map(|prompt| {
                     columns.card.place(web_mail::prompt(
@@ -12680,8 +12698,7 @@ fn expanded_message(
                         index,
                         live: live.0,
                         image_consent: frame
-                            .web
-                            .get(&message.id)
+                            .web_frame(&message.id)
                             .is_some_and(|frame| frame.image_consent),
                     },
                     frame,
@@ -12736,7 +12753,7 @@ fn measured_message_body(
         body
     };
     let probe = frame.body_probes.get(&message.id).cloned();
-    let web = frame.web.get(&message.id);
+    let web = frame.web_frame(&message.id);
     let web_probe = web.and_then(|web| web.height.clone());
     let renderer_painted = web.and_then(|web| web.renderer_painted.clone());
     if probe.is_none() && web_probe.is_none() {
@@ -12829,7 +12846,7 @@ fn message_body(
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
     if let Rich::Html(body) = &message.rich
-        && let Some(web) = frame.web.get(&message.id).filter(|web| web.owns_body())
+        && let Some(web) = frame.web_frame(&message.id).filter(|web| web.owns_body())
     {
         let style = conversation_line_style(window, theme, px(theme.ui_px));
         let markers = crate::render::ListMarkerFont::new(window, style);
@@ -12892,6 +12909,13 @@ fn message_body(
 }
 
 impl ConvFrame {
+    fn web_frame(&self, id: &str) -> Option<&web_mail::Frame> {
+        self.leaving
+            .as_ref()
+            .map_or(&self.web, |(reader, _)| &reader.web)
+            .get(id)
+    }
+
     fn body_labels(&self, message: &ConvMessage) -> (f32, Option<String>) {
         use fell_core::BodyState::Pending;
 
