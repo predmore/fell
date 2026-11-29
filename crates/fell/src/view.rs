@@ -3309,11 +3309,7 @@ impl Inbox {
                     inbox.refresh_search(cx);
                 }
             }
-            Ok(Some(read))
-                if read.view.is_empty()
-                    && (!inbox.session.messages.is_empty()
-                        || inbox.active_opening_reader().is_some()) =>
-            {
+            Ok(Some(read)) if read.view.is_empty() && !inbox.session.messages.is_empty() => {
                 // The open thread key can disappear between the folder
                 // and message reads. Keep the conversation until a
                 // folder read confirms where its messages belong.
@@ -3329,6 +3325,7 @@ impl Inbox {
                 latest_note,
                 note_generation,
             })) => {
+                let empty_open = view.is_empty() && inbox.active_opening_reader().is_some();
                 inbox.waiting_all_reader = None;
                 if let Some(notes) = notes {
                     inbox.update_agent_notes(note_generation, &id, notes);
@@ -3444,6 +3441,12 @@ impl Inbox {
                     inbox.land_on_reader();
                 }
                 inbox.mark_open(id, latest_note);
+                if empty_open {
+                    // This read has finished. Keep its subject while the
+                    // folder confirms whether the row still belongs here.
+                    inbox.opening_reader = None;
+                    inbox.request_threads(ReadIntent::default(), cx);
+                }
                 if follow {
                     inbox.scroll_conversation();
                 }
@@ -18737,6 +18740,71 @@ mod tests {
                     }
                 })
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_empty_reply_finishes_a_cold_open_and_refreshes_the_folder() {
+        use std::sync::atomic::Ordering;
+
+        for folder_read_in_flight in [false, true] {
+            let (mut app, window) = pending_inbox();
+            let (id, subject, generation) = window
+                .update(&mut app, |inbox, window, cx| {
+                    inbox.first_preview = FirstPreview::Off;
+                    inbox.session.loading = false;
+                    inbox.session.pane = Pane::List;
+                    let mut row = inbox.session.threads[0].clone();
+                    row.id = "vanished-thread".into();
+                    row.unread = false;
+                    inbox.session.set_threads(vec![row.clone()]);
+                    inbox.session.cursor_id = Some(row.id.clone());
+
+                    window.focus(&inbox.focus);
+                    let before = inbox.before_step();
+                    let step = inbox.reader_key(KeyId::Enter, 10);
+                    inbox.apply_step(step, before, cx);
+                    assert_eq!(inbox.session.pane, Pane::Conversation);
+                    assert!(inbox.active_opening_reader().is_some());
+                    READER_OPENING_CARDS.with(|count| count.set(0));
+                    (row.id, row.subject, inbox.conv_gen.load(Ordering::SeqCst))
+                })
+                .unwrap();
+            READER_OPENING_CARDS.with(|count| assert!(count.get() > 0));
+
+            READER_OPENING_CARDS.with(|count| count.set(0));
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    inbox.read_in_flight = folder_read_in_flight;
+                    inbox.refresh_in_flight = false;
+                    inbox.read_wanted = None;
+                    let read_gen = inbox.read_gen;
+                    inbox.receive_conversation(
+                        id.clone(),
+                        generation,
+                        Instant::now(),
+                        Ok(Some(super::ConversationRead {
+                            notes: None,
+                            latest_note: None,
+                            note_generation: inbox.note_generation,
+                            view: Vec::new(),
+                            reads: Default::default(),
+                            matches: None,
+                        })),
+                        cx,
+                    );
+                    assert!(inbox.opening_reader.is_none(), "loading never finished");
+                    assert_eq!(inbox.shown_subject(), subject);
+                    assert!(inbox.session.messages.is_empty());
+                    if folder_read_in_flight {
+                        assert!(inbox.read_wanted.is_some());
+                    } else {
+                        assert!(inbox.read_in_flight);
+                        assert!(inbox.read_gen > read_gen);
+                    }
+                })
+                .unwrap();
+            READER_OPENING_CARDS.with(|count| assert_eq!(count.get(), 0));
         }
     }
 
