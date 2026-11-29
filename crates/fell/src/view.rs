@@ -13115,13 +13115,14 @@ fn html_sections(
 pub(crate) fn gmail_reply_geometry(
     body: &HtmlBody,
     snapshot: &crate::render::webview::Snapshot,
+    card: f32,
 ) -> [(f32, f32); 2] {
     use gpui::{VisualTestContext, point, size};
 
     let (mut app, inbox) = tests::pending_inbox();
     let entity = inbox.root(&mut app).unwrap();
     let mut app = VisualTestContext::from_window(*inbox, &app);
-    let width = snapshot.width + CONVERSATION_RULE_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
+    let width = card + CONVERSATION_RULE_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
     let columns = ReaderColumns::split(width, 15.);
     [false, true].map(|web| {
         let measured = Rc::new(Cell::new(None));
