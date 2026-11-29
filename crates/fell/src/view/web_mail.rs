@@ -35,7 +35,7 @@ const RETRY_MINIMUM: Duration = Duration::from_millis(300);
 const MEASURED_HEIGHTS: usize = 4 * CACHE_SIZE;
 const PROMPT_HEIGHT: f32 = 30.;
 const PROMPT_GAP: f32 = 8.;
-const COMPACT_PROMPT_WIDTH: f32 = 560.;
+const COMPACT_PROMPT_WIDTH: f32 = 420.;
 const COMPACT_FAILURE_WIDTH: f32 = 480.;
 const CONTINUATION_BATCH: usize = 12;
 const MAX_PREFETCH_BLOCKS: usize = 512;
@@ -402,8 +402,12 @@ impl Shown {
     fn prompt_opacities(&self, progress: f32, now: Instant) -> [f32; 2] {
         if let Some(swap) = self.prompt_swap {
             return match swap.frame(now) {
-                Some(motion::SwapFrame::Leaving(alpha)) => [0., alpha],
-                Some(motion::SwapFrame::Arriving(alpha)) => [alpha, 0.],
+                Some(motion::SwapFrame::Leaving(alpha)) => {
+                    [0., motion::lerp(motion::ARRIVE_FROM, 1., alpha)]
+                }
+                Some(motion::SwapFrame::Arriving(alpha)) => {
+                    [motion::lerp(motion::ARRIVE_FROM, 1., alpha), 0.]
+                }
                 None => [1., 0.],
             };
         }
@@ -433,11 +437,10 @@ impl Shown {
 
     fn fade_through(&self) -> bool {
         self.outgoing.as_ref().is_some_and(|outgoing| {
-            outgoing.is_web() != self.body.is_web()
-                && !matches!(outgoing, Body::Placeholder)
-                && (!self.colorless_change()
-                    || (!self.image_consent
-                        && self
+            matches!(outgoing, Body::Placeholder)
+                || (outgoing.is_web() != self.body.is_web()
+                    && (!self.colorless_change()
+                        || self
                             .mail
                             .upgrade()
                             .is_some_and(|mail| mail.has_remote_images())))
@@ -458,10 +461,12 @@ impl Shown {
         let body_alpha = match &self.outgoing {
             Some(_) if self.fade_through() => {
                 let exit = RENDERER_EXIT.as_secs_f32() / RENDERER_CHANGE.as_secs_f32();
-                [
-                    motion::ease_out_quad(1. - linear / exit),
-                    motion::ease_out((linear - exit) / (1. - exit)),
-                ]
+                if linear < exit {
+                    [motion::lerp(1., motion::ARRIVE_FROM, linear / exit), 0.]
+                } else {
+                    let incoming = motion::ease_out((linear - exit) / (1. - exit));
+                    [0., motion::lerp(motion::ARRIVE_FROM, 1., incoming)]
+                }
             }
             Some(_) if self.colorless_change() => {
                 // The rasterizers place much of the same ink on the same
@@ -651,7 +656,9 @@ enum Prompt {
     },
     Loading,
     Retrying,
-    AllowedOnce,
+    AllowedOnce {
+        verified: bool,
+    },
     AllowedSender,
     Native {
         always: bool,
@@ -1504,7 +1511,7 @@ impl Reader {
             } else if entry.is_none() {
                 Prompt::Loading
             } else {
-                Prompt::AllowedOnce
+                Prompt::AllowedOnce { verified }
             }
         })
     }
@@ -1624,6 +1631,7 @@ impl Inbox {
                     let deadline = Instant::now() + RETRY_MINIMUM;
                     shown.retry_until = Some(deadline);
                     self.web_mail.retry_images(id, images);
+                    self.hold_html_reader_position();
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
                             .timer(deadline.saturating_duration_since(Instant::now()))
@@ -1644,19 +1652,7 @@ impl Inbox {
         }
         if action == Action::ToggleWebView {
             let body = Arc::clone(body);
-            self.release_landing();
-            self.reveal.cancel_pending();
-            let selected = self.session.message_cursor;
-            if self.conv_layout_current
-                && let Some(anchor) = ScrollAnchor::capture_message(
-                    &self.conv_scroll,
-                    selected,
-                    usize::from(self.conv_note_slot),
-                )
-            {
-                self.landing
-                    .hold_position(&self.session.messages[selected].id, anchor.y);
-            }
+            self.hold_html_reader_position();
             if let Some(position) = self.web_mail.continuation_position(
                 id,
                 self.conv_scroll.bounds(),
@@ -1718,11 +1714,16 @@ impl Inbox {
                 .insert(id.to_owned(), (sender.clone(), Arc::downgrade(&body.web)));
             self.web_mail.show_web_for(id.to_owned(), sender, body);
             self.web_mail.retry_images(id, true);
+            self.hold_html_reader_position();
         } else if let Some(sender) = sender {
             let allow = action == Action::AllowSenderImages;
             if allow && !self.web_mail.verified(body, Some(&sender)) {
-                self.session
-                    .show_toast("Sender verification unavailable · Use Load images", false);
+                let notice = reading_binding(&self.session.keymap, Action::AllowMessageImages)
+                    .map_or_else(
+                        || "Sender unverified · Load images for this message".into(),
+                        |key| format!("Sender unverified · {key} loads images once"),
+                    );
+                self.session.show_toast(notice, false);
                 return;
             }
             self.web_mail
@@ -1743,10 +1744,29 @@ impl Inbox {
                     .retain(|_, (address, _)| address.as_deref() != Some(&sender));
                 self.web_mail.evict_sender(&sender, cx);
             }
+            self.hold_html_reader_position();
             self.persist_html_choice(sender, action, allow, cx);
         }
         self.session.messages[index].expanded = true;
         cx.notify();
+    }
+
+    fn hold_html_reader_position(&mut self) {
+        self.release_landing();
+        self.reveal.cancel_pending();
+        // List-focus shortcuts can target a different HTML card. Keep the
+        // reader's current header steady while that card changes height.
+        let selected = self.session.message_cursor;
+        if self.conv_layout_current
+            && let Some(message) = self.session.messages.get(selected)
+            && let Some(anchor) = ScrollAnchor::capture_message(
+                &self.conv_scroll,
+                selected,
+                usize::from(self.conv_note_slot),
+            )
+        {
+            self.landing.hold_position(&message.id, anchor.y);
+        }
     }
 
     fn persist_html_choice(
@@ -1855,22 +1875,31 @@ fn prompt_layer(
     cx: &mut Context<Inbox>,
 ) -> gpui::Div {
     let (label, once, sender): (gpui::SharedString, _, _) = match prompt {
-        Prompt::Blocked { verified } => (
-            if width < COMPACT_PROMPT_WIDTH {
+        Prompt::Blocked { verified } => {
+            // Leave room for the fixed-width actions before expanding the label.
+            let label_width = if *verified { 480. } else { 350. };
+            let label_width = label_width * (theme.ui_px - 1.) / 14.;
+            let label = if width < label_width {
                 "Images blocked"
             } else {
                 "Remote images blocked"
-            }
-            .into(),
-            Some((
-                Action::AllowMessageImages.label(),
-                Action::AllowMessageImages,
-            )),
-            verified.then_some(("Always allow", Action::AllowSenderImages)),
-        ),
+            };
+            (
+                label.into(),
+                Some((
+                    Action::AllowMessageImages.label(),
+                    Action::AllowMessageImages,
+                )),
+                verified.then_some(("Always allow", Action::AllowSenderImages)),
+            )
+        }
         Prompt::Loading => ("Loading remote images…".into(), None, None),
         Prompt::Retrying => ("Retrying…".into(), None, None),
-        Prompt::AllowedOnce => ("Remote images allowed for this message".into(), None, None),
+        Prompt::AllowedOnce { verified } => (
+            "Remote images allowed for this message".into(),
+            None,
+            verified.then_some(("Always allow", Action::AllowSenderImages)),
+        ),
         Prompt::AllowedSender => (
             "Remote images allowed for this sender".into(),
             None,
@@ -1912,10 +1941,12 @@ fn prompt_layer(
             .filter(|_| action != Action::BlockSenderImages)
             .and_then(|keys| reading_binding(keys, action));
         let label = match (action, width, key.is_some()) {
-            (Action::AllowMessageImages, width, _) if width < 420. && label == "Load images" => {
+            (Action::AllowMessageImages, width, _)
+                if width < COMPACT_PROMPT_WIDTH && label == "Load images" =>
+            {
                 "Load"
             }
-            (Action::AllowSenderImages, width, true) if width < 420. => "",
+            (Action::AllowSenderImages, width, true) if width < COMPACT_PROMPT_WIDTH => "",
             _ => label,
         };
         div()
@@ -1957,7 +1988,7 @@ fn prompt_layer(
         .px(px(7.))
         .text_size(px(theme.ui_px - 1.))
         .text_color(rgb(match prompt {
-            Prompt::AllowedOnce | Prompt::AllowedSender | Prompt::Native { .. } => {
+            Prompt::AllowedOnce { .. } | Prompt::AllowedSender | Prompt::Native { .. } => {
                 crate::theme::note_text(theme.recipient_text.1, theme.recipient_surface)
             }
             _ => theme.recipient_text.0,
@@ -2167,6 +2198,100 @@ mod tests {
 
     #[test]
     fn toggling_to_a_taller_web_view_keeps_the_selected_header_in_place() {
+        check_taller_web_view_landing(1, "w");
+    }
+
+    #[test]
+    fn toggling_to_a_taller_web_view_keeps_the_first_card_in_place() {
+        check_taller_web_view_landing(0, "w");
+    }
+
+    #[test]
+    fn loading_images_keeps_the_selected_header_in_place() {
+        check_taller_web_view_landing(1, "i");
+    }
+
+    #[test]
+    fn loading_images_above_the_reader_cursor_keeps_its_header_in_place() {
+        let (mut app, window) = super::super::tests::pending_inbox();
+        window
+            .update(&mut app, |inbox, window, cx| {
+                split_view(inbox);
+                inbox.session.loading = false;
+                inbox.session.messages[1].rich = Rich::Plain;
+                let mut tail = inbox.session.messages[1].clone();
+                tail.id = "plain-tail".into();
+                tail.body = crate::text_render::render_stored_body(
+                    Some(&"A longer plain-text message.\n\n".repeat(48)),
+                    "",
+                    "Plans",
+                );
+                inbox.session.messages.push(tail);
+                inbox.release_landing();
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        let selected_y = |inbox: &Inbox| {
+            inbox.conv_scroll.bounds_for_item(1).unwrap().top() + inbox.conv_scroll.offset().y
+        };
+        let (original_y, original_height, snapshot_id) = window
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.message_cursor, 1);
+                assert_eq!(reading_key_target(&inbox.session), Some("older"));
+                assert_eq!(inbox.conv_scroll.offset().y, px(0.));
+                assert!(inbox.conv_scroll.max_offset().height > px(0.));
+                let viewport = inbox.conv_scroll.bounds();
+                let original_y = selected_y(inbox);
+                assert!(original_y > viewport.top() && original_y < viewport.bottom());
+                let target = &inbox.session.messages[0];
+                let Rich::Html(body) = &target.rich else {
+                    panic!("HTML fixture");
+                };
+                let width = inbox.painted_reader.unwrap().columns.header.width.round() as i32;
+                let mut key = inbox.web_mail.key(target, body, &inbox.theme, width, false);
+                key.images = true;
+                let height = inbox.conv_scroll.bounds_for_item(0).unwrap().size.height;
+                let picture =
+                    snapshot_with_size(width as u32, f32::from(height).ceil() as u32 + 200);
+                let snapshot_id = picture.image.id;
+                inbox.web_mail.cache.push_back(Cached {
+                    key,
+                    picture: Some(picture),
+                    too_wide: false,
+                    image_failure: None,
+                });
+                (original_y, height, snapshot_id)
+            })
+            .unwrap();
+        app.dispatch_keystroke(window.into(), gpui::Keystroke::parse("i").unwrap());
+        for elapsed in [RENDERER_CHANGE / 2, RENDERER_CHANGE] {
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    let now = inbox.motion.clock.now();
+                    let shown = inbox.web_mail.shown.get_mut("older").unwrap();
+                    assert!(
+                        matches!(&shown.body, Body::Web(picture) if picture.image.id == snapshot_id)
+                    );
+                    shown.renderer_painted = None;
+                    shown.fade = Some(Transition::new(now - elapsed, RENDERER_CHANGE));
+                    cx.notify();
+                })
+                .unwrap();
+            window
+                .update(&mut app, |inbox, _, _| {
+                    assert_eq!(inbox.session.message_cursor, 1);
+                    assert!(
+                        inbox.conv_scroll.bounds_for_item(0).unwrap().size.height > original_height
+                    );
+                    assert_eq!(selected_y(inbox), original_y);
+                })
+                .unwrap();
+        }
+    }
+
+    fn check_taller_web_view_landing(selected: usize, binding: &str) {
+        let loads_images = binding == "i";
         let (mut app, window) = super::super::tests::pending_inbox();
         // GPUI draws notified test windows synchronously. Keep the executor
         // parked so the inbox's startup reply cannot replace the fixture.
@@ -2174,32 +2299,49 @@ mod tests {
             .update(&mut app, |inbox, window, cx| {
                 split_view(inbox);
                 inbox.session.pane = Pane::Conversation;
-                inbox.session.message_cursor = 1;
+                inbox.session.message_cursor = selected;
                 inbox.session.loading = false;
+                if selected == 0 {
+                    inbox.session.messages[0].body_state = fell_core::BodyState::Stored;
+                    inbox.session.messages[0].expanded = true;
+                }
                 inbox.session.messages[0].rich =
                     Rich::Html(Arc::new(crate::mail_body::prepare_html(
                         &"<p>The path leads down to the pier.</p>".repeat(24),
                         &[],
                     )));
+                if loads_images {
+                    inbox.session.messages[0].expanded = false;
+                    inbox.session.messages[selected].rich =
+                        Rich::Html(Arc::new(crate::mail_body::prepare_html(
+                            r#"<p>The path leads down to the pier.</p><img src="https://example.test/pier.png" alt="Pier">"#,
+                            &[],
+                        )));
+                }
                 inbox.land_on_reader();
                 window.focus(&inbox.focus);
                 cx.notify();
             })
             .unwrap();
         let geometry = |inbox: &Inbox| {
-            let card = inbox.conv_scroll.bounds_for_item(1).unwrap();
+            let card = inbox.conv_scroll.bounds_for_item(selected).unwrap();
             (card.top() + inbox.conv_scroll.offset().y, card.size.height)
         };
-        let (original_y, original_height, snapshot_id) = window
+        let (original_y, original_height, message_id, snapshot_id) = window
             .update(&mut app, |inbox, _, _| {
                 let (y, height) = geometry(inbox);
-                assert!(y > inbox.conv_scroll.bounds().top());
-                assert!(inbox.conv_scroll.offset().y < px(0.));
-                assert_eq!(
-                    inbox.conv_scroll.offset().y,
-                    -inbox.conv_scroll.max_offset().height
-                );
-                let message = &inbox.session.messages[1];
+                if selected == 0 {
+                    assert_eq!(y, inbox.conv_scroll.bounds().top());
+                    assert_eq!(inbox.conv_scroll.offset().y, px(0.));
+                    assert!(inbox.conv_scroll.max_offset().height > px(0.));
+                } else {
+                    assert!(y > inbox.conv_scroll.bounds().top());
+                    assert_eq!(
+                        inbox.conv_scroll.offset().y,
+                        -inbox.conv_scroll.max_offset().height
+                    );
+                }
+                let message = &inbox.session.messages[selected];
                 let Rich::Html(body) = &message.rich else {
                     panic!("HTML fixture");
                 };
@@ -2211,11 +2353,16 @@ mod tests {
                     .width
                     .round()
                     .clamp(1., 1600.) as i32;
-                let key = inbox
+                let mut key = inbox
                     .web_mail
                     .key(message, body, &inbox.theme, width, false);
-                let picture =
-                    snapshot_with_size(width as u32, f32::from(height).ceil() as u32 + 160);
+                key.images = loads_images;
+                let picture_height = if loads_images {
+                    f32::from(inbox.conv_scroll.bounds().size.height).ceil() as u32 + 160
+                } else {
+                    f32::from(height).ceil() as u32 + 160
+                };
+                let picture = snapshot_with_size(width as u32, picture_height);
                 let snapshot_id = picture.image.id;
                 inbox.web_mail.cache.push_back(Cached {
                     key,
@@ -2223,15 +2370,15 @@ mod tests {
                     too_wide: false,
                     image_failure: None,
                 });
-                (y, height, snapshot_id)
+                (y, height, message.id.clone(), snapshot_id)
             })
             .unwrap();
-        app.dispatch_keystroke(window.into(), gpui::Keystroke::parse("w").unwrap());
+        app.dispatch_keystroke(window.into(), gpui::Keystroke::parse(binding).unwrap());
         for elapsed in [RENDERER_CHANGE / 2, RENDERER_CHANGE] {
             window
                 .update(&mut app, |inbox, _, cx| {
                     let now = inbox.motion.clock.now();
-                    let shown = inbox.web_mail.shown.get_mut("newer").unwrap();
+                    let shown = inbox.web_mail.shown.get_mut(&message_id).unwrap();
                     assert!(
                         matches!(&shown.body, Body::Web(picture) if picture.image.id == snapshot_id)
                     );
@@ -2537,14 +2684,15 @@ mod tests {
             shown.start_painted_fade(motion, painted, painted);
             let at = |ms| shown.frame(painted + Duration::from_millis(ms));
             assert_eq!(at(0).body_alpha, [1., 0.]);
-            assert!((at(30).body_alpha[0] - 0.75).abs() < 0.001);
-            assert_eq!(at(60).body_alpha, [0., 0.]);
+            assert!((at(30).body_alpha[0] - 0.7).abs() < 0.001);
+            assert_eq!(at(60).body_alpha, [0., motion::ARRIVE_FROM]);
             assert!(at(60).body_animating());
             assert_eq!(at(140).body_alpha, [0., 1.]);
             assert!(!at(140).body_animating());
             for ms in 0..=140 {
                 let [outgoing, incoming] = at(ms).body_alpha;
                 assert_eq!(outgoing * incoming, 0., "{ms} ms");
+                assert!(outgoing.max(incoming) >= motion::ARRIVE_FROM, "{ms} ms");
             }
         }
         let mut shown = Shown::new(Weak::new(), Some(snapshot()), false, false, None);
@@ -2596,8 +2744,13 @@ mod tests {
         let mut picture = snapshot();
         picture.last_row_color = None;
         let mut shown = Shown::new(Arc::downgrade(&mail), None, false, false, None);
-        for (target, web) in [(Body::Web(picture), true), (Body::Native, false)] {
+        for (target, web, consent) in [
+            (Body::Web(picture.clone()), true, false),
+            (Body::Native, false, false),
+            (Body::Web(picture), true, true),
+        ] {
             shown.update(target, None, web, motion, now);
+            shown.image_consent = consent;
             shown.renderer_painted.as_ref().unwrap().set(Some(now));
             shown.start_painted_fade(motion, now, now);
             for ms in 0..=140 {
@@ -2962,7 +3115,7 @@ mod tests {
         let loading = shown.frame(finished).prompt.unwrap();
         shown.update(
             Body::Placeholder,
-            Some(Prompt::AllowedOnce),
+            Some(Prompt::AllowedOnce { verified: false }),
             true,
             motion,
             finished,
@@ -3021,7 +3174,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_label_leaves_before_the_failure_arrives() {
+    fn a_retry_label_hands_off_to_the_failure_without_a_blank_frame() {
         let now = Instant::now();
         let motion = Motion::new(true);
         let mut shown = Shown::new(Weak::new(), None, false, false, Some(Prompt::Retrying));
@@ -3039,9 +3192,9 @@ mod tests {
         );
         let halfway_out = shown.frame(now + RENDERER_EXIT / 2).prompt.unwrap();
         assert_eq!(halfway_out.incoming_alpha, 0.);
-        assert!(halfway_out.outgoing[0].1 > 0.);
+        assert!(halfway_out.outgoing[0].1 >= motion::ARRIVE_FROM);
         let seam = shown.frame(now + RENDERER_EXIT).prompt.unwrap();
-        assert_eq!(seam.incoming_alpha, 0.);
+        assert_eq!(seam.incoming_alpha, motion::ARRIVE_FROM);
         assert_eq!(seam.outgoing[0].1, 0.);
         assert_eq!(seam.height, 1.);
         let arriving = shown

@@ -2948,9 +2948,9 @@ fn image_el(
         }
         ImageSource::Remote(_) => {
             if alt.is_empty() {
-                "Image".to_string()
+                "Remote image".to_string()
             } else {
-                format!("Image · {alt}")
+                format!("Remote image · {alt}")
             }
         }
         // A `cid:` is the attachment's id, not a name: the alt says what it is.

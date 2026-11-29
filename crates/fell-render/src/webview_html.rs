@@ -76,26 +76,16 @@ fn web_page(content: &str, scheme: &str, body_css: &str, link_css: &str) -> Stri
     position: absolute;
     inset: 0;
     padding: 4px 6px;
-    content: attr(aria-label);
-  }}
-  span[data-fell-image-alt]::before,
-  span[data-fell-image-alt]:not([data-fell-image-alt=""])::after {{
-    position: absolute;
-    inset: 2px 6px auto;
-    padding: 0;
-    height: 1.1em;
-    line-height: 1.1;
+    font: 12px/16px system-ui, sans-serif;
+    filter: grayscale(1);
+    text-align: start;
+    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+    content: attr(aria-label);
   }}
-  span[data-fell-image-alt]::before {{ content: "Image blocked"; }}
-  span[data-fell-image-alt]:not([data-fell-image-alt=""])::after {{
-    top: calc(2px + 1.1em);
-    content: attr(data-fell-image-alt);
-  }}
-  span[data-fell-tiny-image]::before,
-  span[data-fell-tiny-image]::after {{ content: none !important; }}
+  span[data-fell-image-tile][data-fell-image-caption]::before {{ content: attr(data-fell-image-caption); }}
+  span[data-fell-image-tile][data-fell-tiny-image]::before {{ content: none; }}
   img[src=""] {{ padding: 4px; }}
   img[src=""]:not([width][height]) {{ aspect-ratio: 3 / 2; }}
   img[src=""]:not([width], [height]) {{ width: 120px; }}
@@ -340,6 +330,27 @@ impl WebMail {
         &self,
         scheme: &str,
         text: Option<&WebTextStyle>,
+        image: impl FnMut(&str) -> Option<String>,
+    ) -> String {
+        self.render_page(scheme, text, false, image)
+    }
+
+    /// Build a page after image consent. Missing remote images could not
+    /// be fetched, so their captions match the reader's retry prompt.
+    pub fn page_with_remote_images(
+        &self,
+        scheme: &str,
+        text: Option<&WebTextStyle>,
+        image: impl FnMut(&str) -> Option<String>,
+    ) -> String {
+        self.render_page(scheme, text, true, image)
+    }
+
+    fn render_page(
+        &self,
+        scheme: &str,
+        text: Option<&WebTextStyle>,
+        remote_images_requested: bool,
         mut image: impl FnMut(&str) -> Option<String>,
     ) -> String {
         use std::fmt::Write;
@@ -439,14 +450,26 @@ impl WebMail {
                         .unwrap();
                     } else if *remote {
                         let alt = escape_attr(label);
-                        let suffix = if alt.trim().is_empty() {
-                            String::new()
+                        let status = if remote_images_requested {
+                            "Image unavailable"
                         } else {
-                            format!(" · {alt}")
+                            "Image blocked"
+                        };
+                        let description = if alt.trim().is_empty() {
+                            status.to_owned()
+                        } else {
+                            format!("{status} · {alt}")
+                        };
+                        let caption = if remote_images_requested {
+                            description.as_str()
+                        } else if alt.trim().is_empty() {
+                            "Image"
+                        } else {
+                            alt.as_str()
                         };
                         write!(
                             content,
-                            "span data-fell-image-tile role=\"img\" aria-label=\"Image blocked{suffix}\" data-fell-image-alt=\"{alt}\""
+                            "span data-fell-image-tile role=\"img\" aria-label=\"{description}\" data-fell-image-alt=\"{alt}\" data-fell-image-caption=\"{caption}\""
                         )
                         .unwrap();
                     } else {
@@ -917,6 +940,7 @@ fn serialize_node(
                         | "data-fell-image-tile"
                         | "data-fell-tiny-image"
                         | "data-fell-image-alt"
+                        | "data-fell-image-caption"
                         | "data-fell-reader-spacer"
                         | "data-fell-reader-extra-break"
                 ) || (image_tag
@@ -2357,6 +2381,10 @@ mod tests {
             images[0].attr("aria-label"),
             Some("Image blocked · Harbor & \"Pier\" <map>")
         );
+        assert_eq!(
+            images[0].attr("data-fell-image-caption"),
+            Some("Harbor & \"Pier\" <map>")
+        );
         assert_eq!(images[0].attr("width"), Some("420"));
         assert_eq!(images[0].attr("height"), Some("240"));
         assert_eq!(images[0].attr("style"), Some("max-width: 90%"));
@@ -2387,7 +2415,7 @@ mod tests {
             ),
             (
                 "failed download",
-                remote.page("light", |url| {
+                remote.page_with_remote_images("light", None, |url| {
                     assert_eq!(url, "https://cdn.example.test/map");
                     None
                 }),
@@ -2395,6 +2423,9 @@ mod tests {
         ] {
             assert!(page.contains("</span>After</p>"), "{label}\n{page}");
         }
+        let failed = remote.page_with_remote_images("light", None, |_| None);
+        assert!(failed.contains("aria-label=\"Image unavailable\""));
+        assert!(failed.contains("data-fell-image-caption=\"Image unavailable\""));
     }
 
     #[test]

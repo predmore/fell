@@ -6380,8 +6380,8 @@ impl Render for Inbox {
             HashMap::new()
         };
         // A passive web refresh at the end follows the height drawn in this
-        // frame. An explicit renderer switch keeps the reader's header in
-        // place while the height eases, subject to the current scroll range.
+        // frame. An explicit renderer or image action keeps the reader's
+        // header in place while the height eases, within the scroll range.
         if reader_current
             && self.conv_layout_current
             && !scrolling_to_target
@@ -9822,6 +9822,7 @@ fn splitter(theme: &Theme, cx: &mut Context<Inbox>) -> impl IntoElement {
 
 const CONVERSATION_RULE_PX: f32 = 2.;
 const CONVERSATION_PAD_PX: f32 = 20.;
+const CONVERSATION_TOP_PX: f32 = 6.;
 const CONVERSATION_BOTTOM_PX: f32 = 28.;
 const MESSAGE_GAP_PX: f32 = 8.;
 const MESSAGE_PAD_PX: f32 = 8.;
@@ -10821,6 +10822,14 @@ fn conversation(
                 split_key.as_deref().filter(|_| focused),
                 live,
             );
+            let block = if index == 0 {
+                div()
+                    .pt(px(CONVERSATION_TOP_PX))
+                    .child(block)
+                    .into_any_element()
+            } else {
+                block
+            };
             let added = regroup.filter(|frame| frame.arriving.contains(&message.id));
             let block = if let Some(alpha) = frame.card_alphas.get(&message.id) {
                 div().opacity(*alpha).child(block).into_any_element()
@@ -11438,34 +11447,11 @@ fn expanded_message_header(
     let web_width = web.as_ref().map_or(0., |line| {
         f32::from(line.width).ceil() + MESSAGE_HEADER_GAP_PX
     });
-    let marker = marker.render(
-        |text| {
-            let available = (columns.card.width - date_width - web_width - 64.).max(0.);
-            clip_shaped(
-                window,
-                &style,
-                text,
-                available,
-                FontWeight::NORMAL,
-                Some(theme.dimmed),
-            )
-            .filter(|line| f32::from(line.width).ceil() <= available)
-        },
-        |line| {
-            div()
-                .text_size(px(theme.ui_px - 1.))
-                .text_color(rgb(theme.dimmed))
-                .child(shaped_text(line, window))
-        },
-    );
-    let marker_width = marker
-        .as_ref()
-        .map_or(0., |(_, width)| width + MESSAGE_HEADER_GAP_PX);
     let status_width = status.map_or(0.0, |(_, retry)| {
         reader_status_width(
             theme,
             retry,
-            columns.card.width - date_width - web_width - marker_width - 96.,
+            columns.card.width - date_width - web_width - 96.,
             window,
         )
     });
@@ -11498,7 +11484,7 @@ fn expanded_message_header(
         + wake.as_ref().map_or(0.0, |text| {
             measure(&style, text, FontWeight::NORMAL, theme.dimmed)
         });
-    let widths = [
+    let mut widths = [
         measure(
             &sender_style,
             &sender,
@@ -11509,13 +11495,41 @@ fn expanded_message_header(
         measure(&style, &joined, FontWeight::NORMAL, theme.dimmed) + mute_room,
         date_width
             + web_width
-            + marker_width
             + if status.is_some() {
                 status_width + MESSAGE_HEADER_GAP_PX
             } else {
                 0.
             },
     ];
+    // Grouping metadata only uses the room left after the sender and date.
+    let marker_room = columns.card.width
+        - widths.iter().sum::<f32>()
+        - expanded_header_gaps(widths)
+        - MESSAGE_HEADER_GAP_PX;
+    let marker = marker.render(
+        |text| {
+            if marker_room <= 0. {
+                return None;
+            }
+            let fit_marker = |text| {
+                shape_ui_line(window, &style, text, FontWeight::NORMAL, Some(theme.dimmed))
+                    .filter(|line| f32::from(line.width).ceil() <= marker_room)
+            };
+            fit_marker(text).or_else(|| {
+                text.split_once(" · ")
+                    .and_then(|(label, _)| fit_marker(label))
+            })
+        },
+        |line| {
+            div()
+                .text_size(px(theme.ui_px - 1.))
+                .text_color(rgb(theme.dimmed))
+                .child(shaped_text(line, window))
+        },
+    );
+    if let Some((_, width)) = &marker {
+        widths[3] += width + MESSAGE_HEADER_GAP_PX;
+    }
     let fit = |style: &TextStyle, text: &str, width: f32, weight, color| {
         clip_shaped(window, style, text, width.floor(), weight, Some(color))
             .filter(|line| !line.text.is_empty() && f32::from(line.width).ceil() <= width)
@@ -13570,11 +13584,12 @@ fn status_bar(
                     // throughout the fade, including the first and last frame.
                     let notice_room = bar_px(window, reader_links::OPEN_FAILED, size, ui).ceil();
                     let link_room = width - used - notice_room - gap - 2.;
+                    let mismatch_label = "Link mismatch";
                     let title_width = bar_px(window, &preview.destination, size, ui)
                         + dot_width
                         + 8.
                         + if preview.mismatch {
-                            bar_px(window, "Opens", size, ui) + 4.
+                            bar_px(window, mismatch_label, size, ui) + 4.
                         } else {
                             0.
                         };
@@ -13600,7 +13615,7 @@ fn status_bar(
                                 .gap(px(4.))
                                 .text_color(rgb(theme.dimmed))
                                 .when(preview.mismatch, |line| {
-                                    line.child(div().flex_none().child("Opens"))
+                                    line.child(div().flex_none().child(mismatch_label))
                                 })
                                 .child(
                                     div()

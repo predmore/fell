@@ -10,8 +10,8 @@
 //! `moz-signature`, Outlook's `#Signature`) with the RFC 3676 `-- ` line.
 //! Outlook quotes without either: it writes a `From:` / `Sent:` /
 //! `Subject:` header block (in `#divRplyFwdMsg`, or after
-//! `-----Original Message-----`), and everything after it is the earlier
-//! mail.
+//! `-----Original Message-----`), or an `#appendonsend` divider. Everything
+//! after the divider is the earlier mail.
 
 use std::ops::Range;
 
@@ -51,7 +51,8 @@ pub struct FoldedDocument {
 
 impl FoldedDocument {
     /// The whole document as one unfolded section.
-    pub fn unfolded(document: StyledDocument) -> Self {
+    pub fn unfolded(mut document: StyledDocument) -> Self {
+        document.blocks.retain(|block| !is_reply_boundary(block));
         let len = document.blocks.len();
         let sections = if len == 0 {
             Vec::new()
@@ -80,6 +81,12 @@ pub(crate) enum Marker {
     Signature,
     /// Outlook's header over the message it answers.
     ReplyHeader,
+    /// Outlook's divider before the earlier mail, even without a header.
+    ReplyBoundary,
+}
+
+pub(crate) fn is_reply_boundary(block: &Block) -> bool {
+    matches!(block, Block::ReplyHeader { blocks } if blocks.is_empty())
 }
 
 /// History containers that mail clients mark with a class or id.
@@ -102,6 +109,12 @@ pub(crate) fn marker(element: &scraper::node::Element) -> Option<Marker> {
         .is_some_and(|id| id.eq_ignore_ascii_case("divRplyFwdMsg"))
     {
         return Some(Marker::ReplyHeader);
+    }
+    if element
+        .id()
+        .is_some_and(|id| id.eq_ignore_ascii_case("appendonsend"))
+    {
+        return Some(Marker::ReplyBoundary);
     }
     if element.classes().any(|class| {
         SIGNATURES
@@ -191,6 +204,7 @@ pub fn fold_history(document: StyledDocument, subject: &str) -> FoldedDocument {
             continue;
         }
         let header = match header_ends[at] {
+            Some(end) if end == at => starts_outlook_history(&blocks, at).or(Some(false)),
             Some(end) => {
                 content_after(&blocks[end..]).then_some(is_forward_header(&blocks[at..end]))
             }
@@ -482,12 +496,13 @@ fn split_signature_rules(blocks: Vec<Block>) -> Vec<Block> {
     out
 }
 
-/// Outlook's `#divRplyFwdMsg` header, painted as its own blocks. Returns
-/// the blocks with each header flattened in place, and for each block where
-/// a header starts, the index just past it.
+/// Flatten Outlook's reply headers in place and record where each one ends.
+/// The empty `#appendonsend` marker puts a zero-length header at the first
+/// visible block that follows. An explicit reply header there takes precedence.
 fn flatten_reply_headers(blocks: Vec<Block>) -> (Vec<Block>, Vec<Option<usize>>) {
     let mut out = Vec::with_capacity(blocks.len());
     let mut ends = Vec::with_capacity(blocks.len());
+    let mut pending_boundary = false;
     for block in blocks {
         match block {
             Block::ReplyHeader { blocks: inner } if !inner.is_empty() => {
@@ -496,11 +511,16 @@ fn flatten_reply_headers(blocks: Vec<Block>) -> (Vec<Block>, Vec<Option<usize>>)
                 out.extend(inner);
                 ends.push(Some(end));
                 ends.extend(std::iter::repeat_n(None, end - start - 1));
+                pending_boundary = false;
             }
-            Block::ReplyHeader { .. } => {}
+            Block::ReplyHeader { .. } => pending_boundary = true,
             other => {
+                let starts_history = pending_boundary
+                    && !matches!(other, Block::ThematicBreak)
+                    && !crate::html::block_is_empty(&other);
+                ends.push(starts_history.then_some(out.len()));
+                pending_boundary &= !starts_history;
                 out.push(other);
-                ends.push(None);
             }
         }
     }
@@ -794,6 +814,75 @@ mod tests {
         assert!(sections[2].1.contains("Earlier text"));
         assert!(sections[2].1.contains("Even earlier"));
         assert_eq!(sections.len(), 3);
+    }
+
+    #[test]
+    fn an_outlook_reply_chain_folds_at_appendonsend_without_a_header() {
+        let doc = folded(
+            r#"<div>Booked.</div><div id="appendonsend"></div><hr><p><img src="cid:one"><img src="cid:two"></p><div>Earlier text</div><div>Even earlier</div>"#,
+        );
+        assert_eq!(
+            texts(&doc),
+            vec![
+                (None, "Booked.".into()),
+                (Some(Fold::Quote), "Earlier text\nEven earlier".into()),
+            ]
+        );
+        assert!(matches!(
+            doc.blocks(&doc.sections[1]).first(),
+            Some(Block::ThematicBreak)
+        ));
+    }
+
+    #[test]
+    fn appendonsend_adds_no_block_when_history_is_unfolded() {
+        let with_marker = html_to_document(
+            r#"<p style="font-size:10px">One</p><div id="appendonsend"></div><p style="font-size:10px">Two</p>"#,
+        );
+        let without_marker = html_to_document(
+            r#"<p style="font-size:10px">One</p><p style="font-size:10px">Two</p>"#,
+        );
+        assert_eq!(
+            FoldedDocument::unfolded(with_marker).document,
+            without_marker
+        );
+        let quoted = html_to_document(
+            r#"<blockquote><p>One</p><div id="appendonsend"></div><p>Two</p></blockquote>"#,
+        );
+        assert_eq!(
+            quoted,
+            html_to_document("<blockquote><p>One</p><p>Two</p></blockquote>")
+        );
+    }
+
+    #[test]
+    fn appendonsend_respects_forward_headers() {
+        for header in [
+            r#"<div id="divRplyFwdMsg"><b>From:</b> Ada<br><b>Subject:</b> FW: Plans</div>"#,
+            "<div>From: ada@example.test<br>Sent: Monday<br>Subject: FW: Plans</div>",
+        ] {
+            let doc = folded(&format!(
+                r#"<div>FYI.</div><div id="appendonsend"></div><hr>{header}<p>The plan.</p>"#
+            ));
+            assert!(!doc.has_folds(), "{header}");
+            assert!(doc.document.plain_text().ends_with("The plan."));
+        }
+    }
+
+    #[test]
+    fn appendonsend_keeps_a_forward_open_without_a_recognized_header() {
+        for header in [
+            "",
+            "<p>Von: ada@example.test</p><p>Gesendet: Montag</p><p>Betreff: Plans</p>",
+            "<p>From:</p><p>ada@example.test</p><p>Subject: Plans</p>",
+        ] {
+            let source = format!(
+                r#"<p>FYI.</p><div id="appendonsend"></div><hr>{header}<p>The forwarded plan.</p>"#
+            );
+            let doc = fold_history(html_to_document(&source), "FW: Plans");
+            assert!(!doc.has_folds(), "{header:?}");
+            assert!(doc.document.plain_text().ends_with("The forwarded plan."));
+        }
     }
 
     #[test]
