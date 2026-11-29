@@ -1,0 +1,7 @@
+clock	take	confirm_to_undo_ms	undo_to_callback_ms	callback_to_paint_ms
+1	1	165.7	986.3	23.0
+1	2	118.6	472.2	24.2
+1	3	70.3	454.3	52.8
+10	1	330.9	101.6	45.9
+10	2	315.6	0.2	43.8
+10	3	290.1	199.6	18.2
