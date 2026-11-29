@@ -121,7 +121,11 @@ fn persist_mailbox_with_server(
         let receipt = super::server::queue(&store, folder, &draft, wake);
         let failure = (receipt == SaveReceipt::ServerFailed)
             .then(|| super::digest::sha256(mailbox.review.text.as_bytes()));
-        if let Err(err) = crate::outbox::drafts::record_local_failure(&store, &draft.id, failure) {
+        // A queued server save clears any earlier failure in its transaction.
+        if !matches!(receipt, SaveReceipt::Server(_))
+            && let Err(err) =
+                crate::outbox::drafts::record_local_failure(store.connection(), &draft.id, failure)
+        {
             crate::diagnostic!(
                 WARN,
                 "Could not record the local server draft save outcome",

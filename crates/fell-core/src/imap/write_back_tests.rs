@@ -6120,6 +6120,44 @@ fn a_server_draft_blocked_by_a_local_attachment_stays_marked_after_close() {
 }
 
 #[test]
+fn undo_after_server_draft_expunge_replaces_the_local_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    let read = || {
+        fx.store
+            .unsent_compose_drafts(&fx.account.id)
+            .unwrap()
+            .remove(0)
+    };
+
+    queue_draft_body(&hub, "Original");
+    assert!(fx.replay().draft_copy_placed);
+    queue_draft_body(&hub, "Hi ![chart](chart.png)");
+    let failed = read();
+    assert!(failed.server_save_failed);
+
+    fx.store
+        .discard_compose_drafts(&fx.account.id, &["draft-test".into()])
+        .unwrap();
+    assert_eq!(fx.replay().sent, 1);
+    assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+    fx.store.undo(&fx.account.id).unwrap();
+    assert!(!read().not_on_server, "Undo queued the same revision");
+    assert!(fx.replay().draft_copy_placed);
+
+    // A local failure can arrive from the draft writer after Undo queued
+    // the restored text. Confirmation still describes the saved copy.
+    crate::outbox::drafts::record_local_failure(
+        fx.store.connection(),
+        "draft-test",
+        Some(failed.saved_text_digest.unwrap()),
+    )
+    .unwrap();
+    assert!(!read().not_on_server);
+}
+
+#[test]
 fn server_draft_close_uses_the_durable_failure_and_leaves_unchanged_edits_local() {
     let dir = tempfile::tempdir().unwrap();
     let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());

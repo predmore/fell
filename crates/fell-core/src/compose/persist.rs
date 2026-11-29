@@ -884,32 +884,37 @@ impl Store {
         // compose window does, so the two say the same thing.
         let mut drafts = Vec::with_capacity(rows.len());
         for (in_reply_to, quote_text, attempted, local_failure, mut draft) in rows {
-            let failed = local_failure.and_then(|digest| <[u8; 32]>::try_from(digest).ok());
-            if let Some(failed) = failed.filter(|_| !draft.maybe_sent)
-                && let Some(review) = self.load_compose_review(&draft.id)?
-                && super::digest::sha256(review.text.as_bytes()) == failed
-            {
-                draft.server_save_failed = true;
-                draft.not_on_server = true;
-                draft.saved_text_digest = Some(failed);
-            } else if attempted
-                && !draft.maybe_sent
-                && let Some(current) = self.load_compose(&draft.id)?
-            {
-                let digest = super::server::digest(&current, &current.files);
-                let status = crate::outbox::drafts::save_status(
-                    self,
-                    account_id,
-                    &draft.id,
-                    &digest,
-                    super::server::has_content(&current),
-                )?;
-                draft.server_save_failed = status == Some(DraftSaveStatus::ServerFailed);
-                draft.not_on_server = status.is_some_and(|status| status.warning().is_some());
+            if !draft.maybe_sent {
+                let status = if attempted && let Some(current) = self.load_compose(&draft.id)? {
+                    let digest = super::server::digest(&current, &current.files);
+                    crate::outbox::drafts::save_status(
+                        self,
+                        account_id,
+                        &draft.id,
+                        &digest,
+                        super::server::has_content(&current),
+                    )?
+                } else {
+                    None
+                };
+                let server_failed = status == Some(DraftSaveStatus::ServerFailed);
+                // A confirmation for these bytes takes precedence over a
+                // local failure observed by a concurrent writer.
+                let saved_text_digest = if server_failed
+                    || (status != Some(DraftSaveStatus::Server) && local_failure.is_some())
+                {
+                    self.load_compose_review(&draft.id)?
+                        .map(|review| super::digest::sha256(review.text.as_bytes()))
+                } else {
+                    None
+                };
+                let failed_locally = saved_text_digest
+                    .is_some_and(|digest| local_failure.as_deref() == Some(digest.as_slice()));
+                draft.server_save_failed = server_failed || failed_locally;
+                draft.not_on_server = draft.server_save_failed
+                    || status.is_some_and(|status| status.warning().is_some());
                 if draft.server_save_failed {
-                    draft.saved_text_digest = self
-                        .load_compose_review(&draft.id)?
-                        .map(|review| super::digest::sha256(review.text.as_bytes()));
+                    draft.saved_text_digest = saved_text_digest;
                 }
             }
             if !in_reply_to.trim().is_empty() {

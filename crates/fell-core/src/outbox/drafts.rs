@@ -47,11 +47,10 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
 
 /// A local problem can reject a save before there is an APPEND to track.
 pub(crate) fn record_local_failure(
-    store: &Store,
+    conn: &Connection,
     draft: &str,
     edit_digest: Option<[u8; 32]>,
 ) -> Result<()> {
-    let conn = store.connection();
     if let Some(digest) = edit_digest {
         conn.execute(
             "INSERT INTO server_draft_failures (draft_id, edit_digest) VALUES (?1, ?2)
@@ -177,6 +176,8 @@ pub(crate) fn queue(
         |row| row.get(0),
     )?;
     if latest.as_deref() == Some(digest) {
+        record_local_failure(&tx, draft, None)?;
+        tx.commit()?;
         return Ok(false);
     }
     // Give the replacement its own row ID. A replay that already read the
@@ -210,7 +211,8 @@ fn insert_append(
             digest
         ],
     )?;
-    Ok(())
+    // The normal save and undo both replace a failed local attempt here.
+    record_local_failure(conn, draft, None)
 }
 
 /// If a newer revision is already queued, give the older transfer one last
