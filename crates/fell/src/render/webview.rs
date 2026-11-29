@@ -1502,6 +1502,7 @@ mod tests {
             )),
             ("retail", 600, include_str!("../../../fell-render/fixtures/corpus/esp-marketing.html").into()),
             ("ordinary newsletter", 680, include_str!("../../../fell-render/fixtures/web-newsletter.html").into()),
+            ("newsletter with grouped breakpoints", 499, include_str!("../../../fell-render/fixtures/web-responsive-newsletter.html").into()),
             ("white article", 440, include_str!("../../../fell-render/fixtures/web-white-article.html").into()),
             ("long article", 440, format!(
                 r#"<article><h1 style="margin:0 0 12px">A walk along the lake</h1>{}</article>"#,
@@ -1554,6 +1555,7 @@ mod tests {
                 "mobile reveal" => &[432, 490, 680],
                 "mobile reveal with padded columns" => &[490, 680],
                 "retail" => &[530, 680, 960],
+                "newsletter with grouped breakpoints" => &[500],
                 "fixed-width article" | "SendGrid" => &[435, 472, 530, 960],
                 "nested fixed cells"
                 | "oversubscribed fixed cells"
@@ -1563,6 +1565,7 @@ mod tests {
             for (scheme, background) in [("light", 0xffffff), ("dark", 0x24283b)] {
                 let (_, background) = mail.appearance(scheme, background);
                 for width in std::iter::once(width).chain(extra_widths.iter().copied()) {
+                    mail.prepare_width(width);
                     let picture = futures::executor::block_on(render(WebRequest {
                         html: if system_fonts {
                             mail.page(scheme, |_| None)
@@ -1579,6 +1582,12 @@ mod tests {
                     let painted = picture.height * width as f32 / picture.width;
                     if label.starts_with("oversized") {
                         assert_eq!(picture.width, width as f32, "{label}");
+                    }
+                    if label == "newsletter with grouped breakpoints" {
+                        assert_eq!(
+                            contains_display_color(&picture, [0x47, 0x87, 0x7f]),
+                            width == 500
+                        );
                     }
                     if matches!(label, "nested fixed cells" | "oversubscribed fixed cells") {
                         assert_eq!(picture.width, width.max(668) as f32, "{label}");

@@ -1,6 +1,7 @@
 //! Approximate dimensions from the sanitized mail's box tree and cascade.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use cssparser::{
     AtRuleParser, ParseError, Parser, ParserInput, ParserState, QualifiedRuleParser,
@@ -33,8 +34,37 @@ pub(super) const READER_BOTTOM_PAD: f32 = 8.;
 pub(super) struct Estimate {
     layouts: Vec<(i32, Option<Layout>)>,
     collapsed_layouts: Vec<(i32, Option<Layout>)>,
+    grouped: Option<GroupedLayouts>,
     pub author_colors: bool,
     pub native_body_inset: bool,
+}
+
+#[derive(Debug)]
+struct GroupedLayouts {
+    breakpoints: Vec<i32>,
+    metrics: TextMetrics,
+    cache: Mutex<ActiveLayout>,
+}
+
+#[derive(Debug, Default)]
+struct ActiveLayout {
+    revision: u64,
+    exact: Option<Arc<ExactLayouts>>,
+}
+
+impl ActiveLayout {
+    fn at(&self, width: i32) -> Option<&Arc<ExactLayouts>> {
+        self.exact
+            .as_ref()
+            .filter(|exact| (exact.range.0..=exact.range.1).contains(&width))
+    }
+}
+
+#[derive(Debug)]
+struct ExactLayouts {
+    range: (i32, i32),
+    normal: Option<Layout>,
+    collapsed: Option<Layout>,
 }
 
 impl Estimate {
@@ -66,27 +96,22 @@ impl Estimate {
             .all(|body| !styles.has_body_spacing(body));
         styles.native_body_inset = native_body_inset;
         let root = *layout_dom.root_element();
-        let font = Font {
-            size: if author_colors { 16. } else { BODY_FONT_SIZE },
-            line: if author_colors {
-                LineHeight::Normal
-            } else {
-                LineHeight::Body
-            },
-            metrics,
-            serif: false,
-            relative_size: !author_colors,
+        let font = estimate_font(author_colors, metrics);
+        // Reserve one tree per version for the active interval only if we
+        // have to group. Ordinary mail already has every exact interval.
+        let nodes = layout_dom.root_element().descendants().count().max(1);
+        let budget = (60_000 / nodes).clamp(9, 32);
+        let intervals = styles.breakpoints.len() + 1;
+        let stride = if intervals > budget {
+            intervals.div_ceil(budget - 1)
+        } else {
+            1
         };
+        let starts: Vec<_> = std::iter::once(1)
+            .chain(styles.breakpoints.iter().copied())
+            .step_by(stride)
+            .collect();
         let build = |styles: &LayoutStyles| {
-            // Exact intervals are cheap for typical mail. Bound the number
-            // of box trees for a large DOM or a long list of media queries.
-            // A rule outside a merged interval still cannot affect it.
-            let nodes = layout_dom.root_element().descendants().count().max(1);
-            let budget = (60_000 / nodes).clamp(9, 32);
-            let starts: Vec<_> = std::iter::once(1)
-                .chain(styles.breakpoints.iter().copied())
-                .step_by((styles.breakpoints.len() + 1).div_ceil(budget))
-                .collect();
             starts
                 .iter()
                 .enumerate()
@@ -109,9 +134,73 @@ impl Estimate {
         Self {
             layouts,
             collapsed_layouts,
+            grouped: (stride > 1).then(|| GroupedLayouts {
+                breakpoints: styles.breakpoints,
+                metrics,
+                cache: Mutex::default(),
+            }),
             author_colors,
             native_body_inset,
         }
+    }
+
+    pub(super) fn has_grouped_layouts(&self) -> bool {
+        self.grouped.is_some()
+    }
+
+    pub(super) fn prepare_width(&self, width: i32, parse: impl FnOnce() -> scraper::Html) -> bool {
+        let Some(grouped) = &self.grouped else {
+            return false;
+        };
+        let width = width.max(1);
+        let index = grouped.breakpoints.partition_point(|min| *min <= width);
+        let min = grouped.breakpoints[..index].last().copied().unwrap_or(1);
+        let max = grouped
+            .breakpoints
+            .get(index)
+            .map_or(i32::MAX, |next| next - 1);
+        let group = self.layouts.partition_point(|(min, _)| *min <= width);
+        let group_max = self
+            .layouts
+            .get(group)
+            .map_or(i32::MAX, |(next, _)| next - 1);
+        let mut cache = grouped.cache.lock().unwrap();
+        cache.revision += 1;
+        let revision = cache.revision;
+        if min == self.layouts[group - 1].0 && max == group_max {
+            return false;
+        }
+        if cache.at(width).is_some() {
+            return true;
+        }
+        drop(cache);
+        let dom = parse();
+        let mut styles = LayoutStyles::from_document(&dom);
+        styles.native_body_inset = self.native_body_inset;
+        let root = *dom.root_element();
+        let font = estimate_font(self.author_colors, grouped.metrics);
+        let range = (min, max);
+        let normal = Layout::from_node(root, &styles, Some(range), font, false, false);
+        let collapsed = if self.collapsed_layouts.is_empty() {
+            None
+        } else {
+            styles.collapse_history = true;
+            Layout::from_node(root, &styles, Some(range), font, false, false)
+        };
+        let mut cache = grouped.cache.lock().unwrap();
+        // A request from a newer viewport may have completed while this
+        // worker was building. Keep its exact layout available to the UI.
+        if cache.revision != revision {
+            return false;
+        }
+        let previous = cache.exact.replace(Arc::new(ExactLayouts {
+            range,
+            normal,
+            collapsed,
+        }));
+        drop(cache);
+        drop(previous);
+        true
     }
 
     pub(super) fn height(&self, width: f32, image_limit: f32) -> f32 {
@@ -152,8 +241,22 @@ impl Estimate {
         } else {
             &self.layouts
         };
-        let index = layouts.partition_point(|(min, _)| *min <= width.round() as i32);
-        let Some(layout) = layouts[index.saturating_sub(1)].1.as_ref() else {
+        let viewport = width.round() as i32;
+        let exact = self
+            .grouped
+            .as_ref()
+            .and_then(|grouped| grouped.cache.lock().unwrap().at(viewport).cloned());
+        let layout = if let Some(exact) = &exact {
+            if collapsed {
+                &exact.collapsed
+            } else {
+                &exact.normal
+            }
+        } else {
+            let index = layouts.partition_point(|(min, _)| *min <= viewport);
+            &layouts[index - 1].1
+        };
+        let Some(layout) = layout else {
             return Some(HEIGHT_ALLOWANCE);
         };
         // Overflow ends at the last painted box, before trailing body
@@ -201,6 +304,20 @@ impl Estimate {
                 }
         };
         Some((height + allowance).min(MAX_ESTIMATED_HEIGHT))
+    }
+}
+
+fn estimate_font(author_colors: bool, metrics: TextMetrics) -> Font {
+    Font {
+        size: if author_colors { 16. } else { BODY_FONT_SIZE },
+        line: if author_colors {
+            LineHeight::Normal
+        } else {
+            LineHeight::Body
+        },
+        metrics,
+        serif: false,
+        relative_size: !author_colors,
     }
 }
 
@@ -1335,7 +1452,7 @@ impl Measured {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct TextMetrics {
     advance: fn(char) -> f32,
     serif_advance: fn(char) -> f32,
@@ -2658,12 +2775,45 @@ fn many_media_breakpoints_keep_exact_widths_for_an_ordinary_newsletter() {
     }
     html.push_str("</style><div class='story'>Harbor news</div>");
     let mail = WebMail::prepare(&html);
+    assert!(!mail.has_grouped_layouts());
     for (width, height) in [(249., 100.), (250., 120.), (460., 200.), (750., 320.)] {
         assert_eq!(
             mail.estimated_height(width),
             height + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_media_breakpoints_use_the_prepared_active_interval() {
+    let html = include_str!("../../fixtures/web-responsive-newsletter.html");
+    let mail = WebMail::prepare(html);
+    let estimate = &mail.layout;
+    let grouped = estimate.grouped.as_ref().unwrap();
+    assert_eq!(grouped.breakpoints.len(), 40);
+    assert!(!estimate.layouts.iter().any(|(min, _)| *min == 500));
+    assert!(estimate.layouts.len() < 32);
+
+    assert!(mail.prepare_width(499));
+    let narrow = mail.estimated_height(499.);
+    let grouped_height = mail.estimated_height(500.);
+    assert!(mail.prepare_width(500));
+    let wide = mail.estimated_height(500.);
+    assert_eq!(wide - narrow, 500.);
+    assert!(wide - grouped_height > 400.);
+    assert!(estimate.prepare_width(501, || panic!("same interval is already cached")));
+    assert_eq!(mail.estimated_height(501.) - narrow, 500.);
+    assert!(grouped.cache.lock().unwrap().at(499).is_none());
+    assert!(mail.prepare_width(499));
+    assert_eq!(mail.estimated_height(499.), narrow);
+
+    // A resize can supersede an older preparation before it installs.
+    assert!(!estimate.prepare_width(500, || {
+        assert!(mail.prepare_width(499));
+        html::parse_html(html)
+    }));
+    assert_eq!(mail.estimated_height(499.), narrow);
 }
 
 #[cfg(test)]

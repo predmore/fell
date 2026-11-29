@@ -3100,6 +3100,7 @@ impl Inbox {
         let cached = self.bodies.stamps();
         let sender_preferences = self.web_mail.preferences.clone();
         let web_view_for_bulk = self.web_mail.reading.web_view_for_bulk;
+        let web_width = self.web_mail.viewport_width;
         let wait_for_body = self.first_preview.waits_for_body();
         let expanded: HashSet<_> = self
             .session
@@ -3183,7 +3184,7 @@ impl Inbox {
                 let mut reads = std::mem::take(&mut read.reads);
                 read.reads = cx
                     .background_spawn(async move {
-                        reads.prepare_jobs();
+                        reads.prepare_jobs(web_width);
                         reads
                     })
                     .await;
@@ -3422,7 +3423,14 @@ impl Inbox {
     /// Prepare one body on the background executor. It lands in the cache
     /// and, if its thread is still open, fades in under its header.
     fn prepare_body(&mut self, job: BodyJob, load: BodyLoad, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async move { job.prepare() });
+        let web_width = self.web_mail.viewport_width;
+        let task = cx.background_executor().spawn(async move {
+            let prepared = job.prepare();
+            if let Some(width) = web_width {
+                prepared.body.web.prepare_width(width);
+            }
+            prepared
+        });
         cx.spawn(async move |this, cx| {
             let prepared = task.await;
             let _ = this.update(cx, |inbox, cx| {
@@ -6244,6 +6252,8 @@ impl Render for Inbox {
             message_cursor: self.session.message_cursor,
         };
         self.painted_reader = panes.1.then_some(reader);
+        self.web_mail.viewport_width =
+            Some(reader.columns.header.width.round().clamp(1., 1600.) as i32);
         let reveal_attachment = if reflow.is_some() && reveal_attachment {
             self.reveal_attachment = true;
             false
