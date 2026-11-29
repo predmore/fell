@@ -1631,7 +1631,7 @@ impl Inbox {
                     let deadline = Instant::now() + RETRY_MINIMUM;
                     shown.retry_until = Some(deadline);
                     self.web_mail.retry_images(id, images);
-                    self.hold_html_reader_position();
+                    self.hold_html_reader_position(index);
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
                             .timer(deadline.saturating_duration_since(Instant::now()))
@@ -1652,7 +1652,7 @@ impl Inbox {
         }
         if action == Action::ToggleWebView {
             let body = Arc::clone(body);
-            self.hold_html_reader_position();
+            self.hold_html_reader_position(index);
             if let Some(position) = self.web_mail.continuation_position(
                 id,
                 self.conv_scroll.bounds(),
@@ -1714,7 +1714,7 @@ impl Inbox {
                 .insert(id.to_owned(), (sender.clone(), Arc::downgrade(&body.web)));
             self.web_mail.show_web_for(id.to_owned(), sender, body);
             self.web_mail.retry_images(id, true);
-            self.hold_html_reader_position();
+            self.hold_html_reader_position(index);
         } else if let Some(sender) = sender {
             let allow = action == Action::AllowSenderImages;
             if allow && !self.web_mail.verified(body, Some(&sender)) {
@@ -1744,26 +1744,29 @@ impl Inbox {
                     .retain(|_, (address, _)| address.as_deref() != Some(&sender));
                 self.web_mail.evict_sender(&sender, cx);
             }
-            self.hold_html_reader_position();
+            self.hold_html_reader_position(index);
             self.persist_html_choice(sender, action, allow, cx);
         }
         self.session.messages[index].expanded = true;
         cx.notify();
     }
 
-    fn hold_html_reader_position(&mut self) {
+    fn hold_html_reader_position(&mut self, index: usize) {
+        // With list focus the HTML target can differ from the reader cursor.
+        if index != self.session.message_cursor {
+            return;
+        }
         self.release_landing();
         self.reveal.cancel_pending();
-        let selected = self.session.message_cursor;
         if self.conv_layout_current
             && let Some(anchor) = ScrollAnchor::capture_message(
                 &self.conv_scroll,
-                selected,
+                index,
                 usize::from(self.conv_note_slot),
             )
         {
             self.landing
-                .hold_position(&self.session.messages[selected].id, anchor.y);
+                .hold_position(&self.session.messages[index].id, anchor.y);
         }
     }
 
