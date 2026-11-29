@@ -1719,6 +1719,13 @@ impl Reader {
         }
     }
 
+    pub(super) fn previous_frames(&self, now: Instant) -> HashMap<String, Frame> {
+        self.shown
+            .iter()
+            .map(|(id, shown)| (id.clone(), shown.frame(now)))
+            .collect()
+    }
+
     pub(super) fn frames(
         &mut self,
         messages: &[ConvMessage],
@@ -1733,11 +1740,7 @@ impl Reader {
             // conversation yet. Keep the previous reader and its native
             // download intact until the replacement actually arrives.
             self.pending = None;
-            return self
-                .shown
-                .iter()
-                .map(|(id, shown)| (id.clone(), shown.frame(now)))
-                .collect();
+            return self.previous_frames(now);
         };
         let card_width = width;
         let width = card_width.round().clamp(1., 1600.) as i32;
@@ -2956,6 +2959,68 @@ fn prompt_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_preview_refresh_keeps_the_current_web_request_only() {
+        use gpui::VisualTestContext;
+
+        let (mut app, handle) = super::super::tests::pending_inbox();
+        app.simulate_window_resize(handle.into(), gpui::size(px(1280.), px(900.)));
+        let mut view = VisualTestContext::from_window(*handle, &app);
+        let allowed = Arc::new(AtomicBool::new(true));
+        handle
+            .update(&mut app, |inbox, _, _| {
+                split_view(inbox);
+                inbox.session.loading = false;
+                let message = &inbox.session.messages[1];
+                let Rich::Html(body) = &message.rich else {
+                    panic!("HTML fixture");
+                };
+                inbox
+                    .web_mail
+                    .preferences
+                    .insert(message.email.clone(), (Some(true), true));
+                let key = inbox.web_mail.key(message, body, &inbox.theme, 600, false);
+                assert!(key.images);
+                inbox.web_mail.pending = Some(Pending {
+                    key,
+                    allowed: Arc::clone(&allowed),
+                    _task: gpui::Task::ready(()),
+                });
+                let search = inbox.session.search.insert(Default::default());
+                search.pending = true;
+                search.hits.insert(
+                    inbox.session.cursor_id.clone().unwrap(),
+                    crate::model::search::Hit {
+                        message: fell_core::MessageId(message.id.clone()),
+                        related: false,
+                        preview: None,
+                        folder: Some("INBOX".into()),
+                    },
+                );
+                assert!(inbox.open_thread.is_some());
+                assert_eq!(inbox.open_thread, inbox.session.cursor_id);
+                assert!(!inbox.search_preview_current());
+            })
+            .unwrap();
+
+        view.update(|window, app| window.draw(app).clear());
+        assert!(
+            allowed.load(Ordering::Acquire),
+            "the same reader still owns the request"
+        );
+
+        handle
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.cursor_id = Some("other-thread".into());
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        assert!(
+            !allowed.load(Ordering::Acquire),
+            "leaving the thread cancels the request"
+        );
+    }
 
     #[test]
     fn arrival_hold_expires_at_150_ms_without_a_snapshot() {

@@ -7018,7 +7018,11 @@ impl Render for Inbox {
             .regroup_motion
             .take()
             .filter(|motion| motion.running(now));
-        let mut web = if self.open_thread.is_some() && panes.1 {
+        let mut web = if reader_current && panes.1 && !preview_current {
+            // Search matches can refresh while the same thread stays open.
+            // Keep its in-flight snapshot until the current preview returns.
+            self.web_mail.previous_frames(now)
+        } else if self.open_thread.is_some() && panes.1 {
             let viewport = self.conv_scroll.bounds();
             let visible: Vec<_> = (0..self.session.messages.len())
                 .map(|index| {
