@@ -2241,7 +2241,7 @@ impl MatchLine {
         );
         let gap = 9.;
         let excerpt = self.preview.as_ref().and_then(|preview| {
-            let mut style = window.text_style();
+            let mut style = conversation_line_style(window, theme, px(theme.ui_px));
             let size = style.font_size.to_pixels(window.rem_size());
             let label_width = window
                 .text_system()
