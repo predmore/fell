@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS pending_list_echoes (
     alias_id TEXT NOT NULL,
     keeper_id TEXT NOT NULL,
     sent_id TEXT NOT NULL,
+    action_floor INTEGER NOT NULL,
     PRIMARY KEY (account_id, alias_id),
     UNIQUE (account_id, keeper_id),
     FOREIGN KEY (account_id, keeper_id) REFERENCES messages(account_id, message_id)
@@ -70,6 +71,50 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
              WHERE account_id = old.account_id AND message_id IN (old.alias_id, old.keeper_id);
          END;"
     ))?;
+    for (backup, source, columns) in [
+        ("list_echo_sources", "messages", SELECT_MESSAGE_COLS),
+        ("list_echo_bodies", "message_bodies", BODY_COLS),
+        ("list_echo_parts", "message_parts", part_cols),
+    ] {
+        ensure_backup_columns(conn, backup, source, columns)?;
+    }
+    Ok(())
+}
+
+/// Keep the snapshot columns in step with the parts of the live schema we
+/// copy. Older snapshots get the same default as older live rows.
+fn ensure_backup_columns(
+    conn: &Connection,
+    backup: &str,
+    source: &str,
+    columns: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.name, s.type, s.dflt_value FROM pragma_table_info(?1) s
+         LEFT JOIN pragma_table_info(?2) b ON b.name = s.name WHERE b.name IS NULL",
+    )?;
+    let missing = stmt
+        .query_map(params![source, backup], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, ty, default) in missing {
+        if !columns.split(',').any(|column| column.trim() == name) {
+            continue;
+        }
+        let default = default.map_or_else(String::new, |value| format!(" DEFAULT {value}"));
+        if let Err(error) = conn.execute(
+            &format!("ALTER TABLE {backup} ADD COLUMN {name} {ty}{default}"),
+            [],
+        ) && !super::duplicate_column(&error)
+        {
+            return Err(error.into());
+        }
+    }
     Ok(())
 }
 
@@ -88,6 +133,7 @@ const MAX_PARENT_IDS: usize = 128;
 struct Chain {
     ids: HashSet<String>,
     dependencies: HashSet<String>,
+    truncated: bool,
 }
 
 fn trace(
@@ -106,6 +152,7 @@ fn trace(
            ON s.account_id = p.account_id AND s.message_id = m.message_id
          WHERE m.account_id = ?1 AND m.message_id = ?2",
     )?;
+    chain.truncated = parents.len() > MAX_PARENT_IDS;
     parents.truncate(MAX_PARENT_IDS);
     parents.reverse();
     for _ in 0..MAX_PARENT_IDS {
@@ -137,13 +184,12 @@ fn trace(
         chain.dependencies.extend(pending_alias);
         // The current message's other References remain candidates if this
         // parent is missing its own headers.
-        parents.extend(
-            parent_ids(parent.as_deref(), &references)
-                .into_iter()
-                .take(MAX_PARENT_IDS.saturating_sub(parents.len()))
-                .rev(),
-        );
+        let next = parent_ids(parent.as_deref(), &references);
+        let room = MAX_PARENT_IDS.saturating_sub(parents.len());
+        chain.truncated |= next.len() > room;
+        parents.extend(next.into_iter().take(room).rev());
     }
+    chain.truncated |= !parents.is_empty();
     Ok(chain)
 }
 
@@ -158,7 +204,7 @@ fn parent_ids(in_reply_to: Option<&str>, references: &str) -> Vec<MessageId> {
                 .filter(|id| !id.is_empty())
                 .map(MessageId::new),
         )
-        .take(MAX_PARENT_IDS)
+        .take(MAX_PARENT_IDS + 1)
         .collect()
 }
 
@@ -179,6 +225,8 @@ fn compatible(
     if left.ids.is_disjoint(&right.ids)
         && left.dependencies.is_empty()
         && right.dependencies.is_empty()
+        && !left.truncated
+        && !right.truncated
     {
         return Ok(None);
     }
@@ -202,7 +250,7 @@ pub(super) fn matching_parents(
         incoming
             .headers
             .parent_ids()
-            .take(MAX_PARENT_IDS)
+            .take(MAX_PARENT_IDS + 1)
             .cloned()
             .collect(),
         parent_ids(stored.in_reply_to.as_deref(), &stored.references_header),
@@ -222,10 +270,22 @@ pub(super) fn save_keeper(
     } else {
         &keeper.canonical_id
     };
+    let action_floor = if super::copies::table_exists(conn, "local_actions")? {
+        conn.prepare_cached("SELECT coalesce(max(id), 0) FROM local_actions WHERE account_id = ?1")?
+            .query_row([account.as_str()], |row| row.get::<_, i64>(0))?
+    } else {
+        0
+    };
     conn.execute(
-        "INSERT INTO pending_list_echoes (account_id, alias_id, keeper_id, sent_id)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![account.as_str(), alias, keeper.canonical_id, sent],
+        "INSERT INTO pending_list_echoes (account_id, alias_id, keeper_id, sent_id, action_floor)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            account.as_str(),
+            alias,
+            keeper.canonical_id,
+            sent,
+            action_floor
+        ],
     )?;
     save_source(conn, account, &keeper.canonical_id)?;
     record_dependencies(conn, account, alias, &pending.dependencies)
@@ -410,7 +470,7 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<()> {
             .collect::<rusqlite::Result<BTreeSet<_>>>()?
     };
     let mut pairs = conn.prepare_cached(
-        "SELECT keeper_id, sent_id FROM pending_list_echoes WHERE account_id = ?1 AND alias_id = ?2",
+        "SELECT keeper_id, sent_id, action_floor FROM pending_list_echoes WHERE account_id = ?1 AND alias_id = ?2",
     )?;
     let mut dependents = conn.prepare_cached(
         "SELECT alias_id FROM list_echo_dependencies
@@ -422,9 +482,13 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<()> {
          WHERE account_id = ?1 AND message_id = ?2",
     )?;
     while let Some(alias_id) = queue.pop_first() {
-        let Some((keeper_id, sent_id)) = pairs
+        let Some((keeper_id, sent_id, action_floor)) = pairs
             .query_row(params![account.as_str(), alias_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
             })
             .optional()?
         else {
@@ -457,6 +521,7 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<()> {
                     source(conn, account, &keeper_id)?.expect("saved keeper"),
                     source(conn, account, &alias_id)?.expect("saved alias"),
                     &sent_id,
+                    action_floor,
                     &mut moved,
                 )?;
             }
@@ -480,6 +545,7 @@ fn split_echo(
     mut keeper: Message,
     mut alias: Message,
     sent_id: &str,
+    action_floor: i64,
     moved: &mut Vec<(MessageId, crate::ThreadId)>,
 ) -> Result<()> {
     let account = keeper.account_id.clone();
@@ -492,42 +558,50 @@ fn split_echo(
             .expect("pending join has a live thread");
     let current_folders = split_field(&current.folders);
     let current_labels = split_field(&current.labels);
-    let original_folders = split_field(&union_tokens(
-        &join_tokens(&keeper.folders),
-        &alias.folders,
-        false,
-    ));
     let original_labels = split_field(&union_tokens(
         &join_tokens(&keeper.labels),
         &alias.labels,
         false,
     ));
-    let (keeper_copy_folders, alias_copy_folders) =
-        split_copies(conn, &account, &keeper_id, &alias_id)?;
-    for (copy, backed) in [
-        (&mut keeper, keeper_copy_folders),
-        (&mut alias, alias_copy_folders),
-    ] {
-        copy.folders.extend(backed);
-        copy.folders
-            .retain(|folder| current_folders.contains(folder));
+    let mut folders = echo_folders(conn, &account, &keeper_id, &alias_id)?;
+    folders.keeper.extend(keeper.folders.iter().cloned());
+    folders.alias.extend(alias.folders.iter().cloned());
+    let actions = route_folder_actions(conn, &account, &keeper_id, action_floor, &mut folders)?;
+    let additional: Vec<_> = current_folders
+        .iter()
+        .filter(|folder| {
+            !folders.keeper.contains(folder.as_str()) && !folders.alias.contains(folder.as_str())
+        })
+        .cloned()
+        .collect();
+    folders.keeper.extend(additional);
+    for (copy, owned) in [(&mut keeper, folders.keeper), (&mut alias, folders.alias)] {
+        // A previously visible copy with no remaining membership was removed
+        // while folded. Keep the existing live row instead of creating an
+        // empty-folder row, which Fell would show in Inbox.
+        let was_visible = !copy.folders.is_empty();
+        copy.folders = current_folders
+            .iter()
+            .filter(|folder| owned.contains(folder.as_str()))
+            .cloned()
+            .collect();
+        if was_visible && copy.folders.is_empty() {
+            return Ok(());
+        }
         copy.labels.retain(|label| current_labels.contains(label));
+        copy.labels.extend(
+            current_labels
+                .iter()
+                .filter(|label| !original_labels.contains(label))
+                .cloned(),
+        );
         copy.archived = current.archived;
         copy.snooze_until = current.snooze_until;
     }
-    // A local folder move has no copy in its destination until it reaches
-    // the server. Keep such memberships, and local labels added since the
-    // join, on the row the actions addressed.
-    keeper.folders.extend(
-        current_folders
-            .into_iter()
-            .filter(|folder| !original_folders.contains(folder) && !alias.folders.contains(folder)),
-    );
-    keeper.labels.extend(
-        current_labels
-            .into_iter()
-            .filter(|label| !original_labels.contains(label)),
-    );
+    split_copies(conn, &account, &keeper_id, &alias_id)?;
+    for action in actions {
+        action.repoint(conn, &account, &keeper_id, &alias_id)?;
+    }
     let (unread, starred): (Option<bool>, Option<bool>) = conn
         .prepare_cached(
             "SELECT unread, starred FROM local_flag_intents
@@ -665,12 +739,7 @@ fn restore_parts(conn: &Connection, account: &AccountId, id: &str) -> Result<()>
     Ok(())
 }
 
-fn split_copies(
-    conn: &Connection,
-    account: &AccountId,
-    keeper: &str,
-    alias: &str,
-) -> Result<(Vec<String>, Vec<String>)> {
+fn split_copies(conn: &Connection, account: &AccountId, keeper: &str, alias: &str) -> Result<()> {
     let moved = {
         let mut stmt = conn.prepare_cached(
             "UPDATE message_copies SET message_id = ?3 WHERE account_id = ?1
@@ -709,15 +778,196 @@ fn split_copies(
             ])?;
         }
     }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SplitFolders {
+    keeper: HashSet<String>,
+    alias: HashSet<String>,
+}
+
+fn echo_folders(
+    conn: &Connection,
+    account: &AccountId,
+    keeper: &str,
+    alias: &str,
+) -> Result<SplitFolders> {
     let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT c.folder FROM message_copies c
+        "SELECT DISTINCT c.folder, c.source_message_id IS ?3 FROM message_copies c
          LEFT JOIN mailbox_views v ON v.account_id = c.account_id AND v.mailbox = c.mailbox
          WHERE c.account_id = ?1 AND c.message_id = ?2 AND v.mailbox IS NULL",
     )?;
-    let mut folders = |id| -> Result<Vec<String>> {
-        Ok(stmt
-            .query_map(params![account.as_str(), id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    };
-    Ok((folders(keeper)?, folders(alias)?))
+    let mut folders = SplitFolders::default();
+    for row in stmt.query_map(params![account.as_str(), keeper, alias], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    })? {
+        let (folder, on_alias) = row?;
+        if on_alias {
+            folders.alias.insert(folder);
+        } else {
+            folders.keeper.insert(folder);
+        }
+    }
+    Ok(folders)
+}
+
+/// Local filing edits describe their removed and added folders even before
+/// a server UID has moved. Apply the edit to the side that owned the source.
+fn route_folder_actions(
+    conn: &Connection,
+    account: &AccountId,
+    keeper: &str,
+    floor: i64,
+    folders: &mut SplitFolders,
+) -> Result<Vec<RoutedAction>> {
+    if !super::copies::table_exists(conn, "local_action_messages")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT a.id, s.folders, s.after_folders
+         FROM local_folder_tombstones t JOIN local_actions a ON a.id = t.action_id
+         JOIN local_action_messages s ON s.action_id = a.id AND s.message_id = t.message_id
+         WHERE t.account_id = ?1 AND t.message_id = ?2 AND t.action_id > ?3
+           AND a.undone = 0 AND s.removed = 0
+         ORDER BY a.id",
+    )?;
+    let mut routed = Vec::new();
+    for row in stmt.query_map(params![account.as_str(), keeper, floor], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })? {
+        let (id, before, after) = row?;
+        let before = split_field(&before);
+        let after = split_field(&after);
+        let removed = |folder: &String| !after.contains(folder);
+        let owns_source = |owned: &HashSet<String>| {
+            before
+                .iter()
+                .filter(|folder| removed(folder))
+                .any(|folder| owned.contains(folder))
+        };
+        let keeper_moved = owns_source(&folders.keeper);
+        let alias_moved = owns_source(&folders.alias);
+        let assign = |owned: &mut HashSet<String>| {
+            let prior: Vec<_> = before
+                .iter()
+                .filter(|folder| owned.contains(*folder))
+                .cloned()
+                .collect();
+            owned.extend(
+                after
+                    .iter()
+                    .filter(|folder| !before.contains(folder))
+                    .cloned(),
+            );
+            let after: Vec<_> = after
+                .iter()
+                .filter(|folder| owned.contains(*folder))
+                .cloned()
+                .collect();
+            RoutedAction {
+                id,
+                before: join_tokens(&prior),
+                after: join_tokens(&after),
+            }
+        };
+        if keeper_moved {
+            assign(&mut folders.keeper);
+        }
+        if alias_moved {
+            let action = assign(&mut folders.alias);
+            if !keeper_moved {
+                routed.push(action);
+            }
+        }
+    }
+    Ok(routed)
+}
+
+struct RoutedAction {
+    id: i64,
+    before: String,
+    after: String,
+}
+
+impl RoutedAction {
+    fn repoint(
+        self,
+        conn: &Connection,
+        account: &AccountId,
+        keeper: &str,
+        alias: &str,
+    ) -> Result<()> {
+        conn.prepare_cached(
+            "UPDATE local_action_messages SET message_id = ?3, folders = ?4, after_folders = ?5
+             WHERE action_id = ?1 AND message_id = ?2",
+        )?
+        .execute(params![self.id, keeper, alias, self.before, self.after])?;
+        conn.prepare_cached(
+            "UPDATE OR IGNORE local_folder_tombstones SET message_id = ?4
+             WHERE account_id = ?1 AND action_id = ?2 AND message_id = ?3",
+        )?
+        .execute(params![account.as_str(), self.id, keeper, alias])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausting_the_header_walk_does_not_prove_the_parents_disjoint() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (account_id TEXT, message_id TEXT, in_reply_to TEXT, references_header TEXT);
+             CREATE TABLE message_aliases (account_id TEXT, message_id TEXT, canonical_message_id TEXT);
+             CREATE TABLE pending_list_echoes (account_id TEXT, keeper_id TEXT, alias_id TEXT);
+             CREATE TABLE list_echo_sources (account_id TEXT, message_id TEXT, in_reply_to TEXT, references_header TEXT);
+             INSERT INTO messages VALUES ('a', 'root@x', NULL, '');",
+        )
+        .unwrap();
+        let mut end = "root@x".to_string();
+        for index in 0..=MAX_PARENT_IDS {
+            let id = format!("parent-{index}@x");
+            conn.execute(
+                "INSERT INTO messages VALUES ('a', ?1, ?2, '')",
+                params![id, end],
+            )
+            .unwrap();
+            end = id;
+        }
+        let match_result = compatible(
+            &conn,
+            &AccountId("a".into()),
+            ["sent@x", "echo@x"],
+            vec![MessageId::new(end)],
+            vec![MessageId::new("root@x")],
+        )
+        .unwrap();
+        assert!(match_result.is_some());
+    }
+
+    #[test]
+    fn an_older_snapshot_gets_new_columns_with_the_live_default() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE live (id TEXT PRIMARY KEY);
+             CREATE TABLE backup AS SELECT id FROM live WHERE 0;
+             INSERT INTO backup VALUES ('saved');
+             ALTER TABLE live ADD COLUMN preview TEXT NOT NULL DEFAULT '';",
+        )
+        .unwrap();
+        ensure_backup_columns(&conn, "backup", "live", "id, preview").unwrap();
+        let preview: String = conn
+            .query_row("SELECT preview FROM backup WHERE id = 'saved'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(preview, "");
+    }
 }

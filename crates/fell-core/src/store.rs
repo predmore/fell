@@ -9364,6 +9364,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn splitting_a_tentative_sent_echo_keeps_the_inbox_copys_local_archive() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+        let thread = store
+            .thread_for_message(&account().id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        store
+            .archive_thread(&account().id, &thread, "INBOX")
+            .unwrap();
+        echo_delta(&store, vec![other]);
+
+        let get = |source: &Message| {
+            store
+                .message(&account().id, &source.headers.message_id)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert_eq!(get(&sent).folders, ["Sent"]);
+        assert_eq!(get(&echo).folders, ["Archive"]);
+        store.undo(&account().id).unwrap();
+        assert_eq!(get(&sent).folders, ["Sent"]);
+        assert_eq!(get(&echo).folders, ["INBOX"]);
+    }
+
+    #[test]
+    fn a_later_parent_does_not_restore_an_expunged_sent_echo_copy() {
+        for lost_folder in ["INBOX", "Sent"] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent, echo]);
+            let (uid, surviving_folder) = if lost_folder == "INBOX" {
+                (3, "Sent")
+            } else {
+                (2, "INBOX")
+            };
+            store
+                .apply_delta(
+                    &account().id,
+                    &MailboxDelta {
+                        removals: vec![crate::backend::FolderRemoval {
+                            mailbox: lost_folder.into(),
+                            folder: lost_folder.into(),
+                            kind: crate::backend::RemovalKind::Vanished {
+                                uidvalidity: 1,
+                                ranges: vec![(uid, uid)],
+                            },
+                        }],
+                        settle: crate::backend::Settle::All,
+                        ..MailboxDelta::default()
+                    },
+                )
+                .unwrap();
+            echo_delta(&store, vec![other]);
+
+            assert!(!message_row_present(&store, "echo@x"));
+            let sent = store
+                .message(&account().id, &MessageId::new("sent@x"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(sent.folders, [surviving_folder]);
+        }
+    }
+
     /// Insert a row as an older Fell stored it, before the copies were joined.
     fn insert_raw_row(
         store: &Store,
