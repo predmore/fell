@@ -6216,16 +6216,18 @@ impl Render for Inbox {
             });
         }
         self.session.attachment_retry_notice = self.focused_attachment_retry_notice();
-        self.motion.observe(&self.session, panes, now);
-        let reflow = self.motion.reading_reflow(now);
         let list_width = list_width(width, self.split);
         let split_width = if panes.1 && width >= present::NARROW_WIDTH {
             list_width + SPLITTER_PX
         } else {
             0.0
         };
-        let reading = self.motion.reading_progress(now);
         let scale = window.scale_factor();
+        self.motion.reading_slide_limit =
+            ReaderColumns::reading_slide_limit(width, split_width, scale, self.theme.ui_px);
+        self.motion.observe(&self.session, panes, now);
+        let reflow = self.motion.reading_reflow(now);
+        let reading = self.motion.reading_progress(now);
         let reader = ReaderLayout {
             columns: ReaderColumns::new(
                 width,
@@ -6234,8 +6236,8 @@ impl Render for Inbox {
                 reading,
                 scale,
                 self.theme.ui_px,
-            )
-            .with_reflow(reflow),
+                reflow,
+            ),
             left: ReaderColumns::pane_left(split_width, reading, scale),
             focus: self.motion.focus_edge(self.session.pane, now),
             message_cursor: self.session.message_cursor,
@@ -10095,11 +10097,30 @@ struct ReaderColumns {
 
 impl ReaderColumns {
     fn split(width: f32, ui_px: f32) -> Self {
-        Self::new(width, 0.0, false, 0.0, 1.0, ui_px)
+        Self::new(width, 0.0, false, 0.0, 1.0, ui_px, None)
     }
 
     fn pane_left(split: f32, progress: f32, scale: f32) -> f32 {
         motion::snap(split * (1.0 - progress), scale)
+    }
+
+    fn reading_wide(window: f32, split: f32, measure: f32) -> f32 {
+        message_content_width(window).min(
+            READING_WIDE_PX
+                .min((window - 2.0 * READING_GUTTER_PX).max(split))
+                .max(measure),
+        )
+    }
+
+    fn reading_slide_limit(window: f32, split_left: f32, scale: f32, ui_px: f32) -> f32 {
+        if split_left == 0.0 {
+            return 0.0;
+        }
+        let split = message_content_width(window - Self::pane_left(split_left, 0.0, scale));
+        let wide = Self::reading_wide(window, split, reading_measure(ui_px));
+        // Reserve half a device pixel for the snapped pane edge.
+        let spare = message_content_width(window) - wide - 0.5 / scale;
+        (1.0 - spare.max(0.0) / split_left).max(0.0)
     }
 
     fn new(
@@ -10109,29 +10130,25 @@ impl ReaderColumns {
         progress: f32,
         scale: f32,
         ui_px: f32,
+        reflow: Option<motion::ReadingReflow>,
     ) -> Self {
         let pane_left = Self::pane_left(split_left, progress, scale);
-        let split = message_content_width(window - split_left);
+        let split_edge = Self::pane_left(split_left, 0.0, scale);
+        let split = message_content_width(window - split_edge);
         let full = message_content_width(window);
         let available = message_content_width(window - pane_left);
         let measure = reading_measure(ui_px);
         let reading_prose = full.min(measure);
-        let reading_wide = full
-            .min(READING_WIDE_PX)
-            .min((window - 2.0 * READING_GUTTER_PX).max(split))
-            .max(reading_prose);
+        let reading_wide = Self::reading_wide(window, split, measure);
+        let card_progress = reflow.map_or(progress, |frame| frame.card);
+        let reading_left = |width: f32| motion::snap(((full - width) * 0.5).round(), scale);
         let centered_inset = |to_width: f32| {
-            let to_left = ((full - to_width) * 0.5).round();
-            let left = motion::snap(motion::lerp(split_left, to_left, progress), scale);
+            let left = motion::lerp(split_edge, reading_left(to_width), card_progress);
             (left - pane_left).max(0.0)
         };
-        let inset = centered_inset(reading_prose);
-        let card = ReaderColumn {
-            width: motion::lerp(split.min(measure), reading_prose, progress)
-                .round()
-                .min((available - inset).max(0.0).floor()),
-            inset,
-        };
+        let width = motion::lerp(split.min(measure), reading_prose, card_progress).min(available);
+        let inset = centered_inset(reading_prose).min((available - width).max(0.0));
+        let card = ReaderColumn { width, inset };
         Self {
             header: card,
             prose: card,
@@ -10145,8 +10162,8 @@ impl ReaderColumns {
             reading_prose,
             reading_wide,
             pane_right: available,
-            progress,
-            reflow: None,
+            progress: card_progress,
+            reflow,
         }
         .at_measure(reading)
     }
@@ -10157,17 +10174,16 @@ impl ReaderColumns {
         } else {
             self.split_width.min(self.measure)
         };
+        // Keep the wider layout's text inside the moving card.
+        if self.reflow.is_some() {
+            self.header.width = self.header.width.min(self.card.width);
+        }
         self.prose.width = self.header.width;
         self.wide.width = if reading {
             self.reading_wide
         } else {
             self.split_width
         };
-        self
-    }
-
-    fn with_reflow(mut self, frame: Option<motion::ReadingReflow>) -> Self {
-        self.reflow = frame;
         self
     }
 
@@ -12043,6 +12059,7 @@ fn expanded_message(
             ),
             window,
         ))
+        // Recipients follow the moving card at full opacity.
         .children(message.recipients.as_ref().map(|line| {
             div()
                 .id(gpui::ElementId::named_usize("recipients", index))
@@ -18195,12 +18212,13 @@ mod tests {
     }
 
     #[test]
-    fn expanded_header_field_widths_hold_during_the_reading_slide() {
+    fn expanded_header_fields_fit_the_moving_card_during_reading_reflow() {
         let long = [900.0, 450.0, 250.0, 55.0];
         let short = [80.0, 120.0, 60.0, 55.0];
         for (width, split) in [(760.0, 0.0), (1000.0, 387.0), (1920.0, 724.0)] {
-            let columns_at =
-                |reading, progress| ReaderColumns::new(width, split, reading, progress, 2.0, 15.0);
+            let columns_at = |reading, progress| {
+                ReaderColumns::new(width, split, reading, progress, 2.0, 15.0, None)
+            };
             let measure = |columns, fields| {
                 let mut layers = Vec::new();
                 expanded_header_flow(columns, fields, |width| {
@@ -18217,21 +18235,33 @@ mod tests {
             for reading in [false, true] {
                 for step in 0..=100 {
                     let progress = if reading { step } else { 100 - step } as f32 / 100.0;
-                    let columns =
-                        columns_at(reading, progress).with_reflow(Some(motion::ReadingReflow {
+                    let columns = ReaderColumns::new(
+                        width,
+                        split,
+                        reading,
+                        progress,
+                        2.0,
+                        15.0,
+                        Some(motion::ReadingReflow {
                             alpha: [1.0 - progress, progress],
-                            height: progress,
-                        }));
-                    if split_layer == reading_layer {
-                        assert_eq!(measure(columns, long), [split_layer]);
-                    } else {
-                        assert_eq!(measure(columns, long), [split_layer, reading_layer]);
+                            measure: [progress; 2],
+                            table_height: [progress; 2],
+                            card: progress,
+                        }),
+                    );
+                    for widths in measure(columns, long) {
+                        assert_eq!(widths[3], long[3]);
+                        assert!(
+                            widths.iter().sum::<f32>() + super::expanded_header_gaps(long)
+                                <= columns.card.width + 0.001
+                        );
                     }
                     assert_eq!(measure(columns, short), [short]);
                     let card_right = columns.card.inset + columns.card.width + 2.0 * MESSAGE_PAD_PX;
-                    assert_eq!(
-                        MESSAGE_PAD_PX + columns.card_right(),
-                        card_right - MESSAGE_PAD_PX
+                    assert!(
+                        (MESSAGE_PAD_PX + columns.card_right() - (card_right - MESSAGE_PAD_PX))
+                            .abs()
+                            < 0.001
                     );
                 }
             }
@@ -18287,35 +18317,175 @@ mod tests {
     }
 
     #[test]
+    fn visible_reading_measures_fit_the_card_and_pane_through_toggles_and_reversals() {
+        let now = Instant::now();
+        let duration = motion::READING_REFLOW;
+        for (width, scale, ui_px) in [
+            (490., 1., 15.),
+            (760., 1., 15.),
+            (880., 1., 15.),
+            (882.29, 1.5, 15.),
+            (1000., 1., 15.),
+            (1136., 2., 15.),
+            (1440., 1., 15.),
+            (1920.3, 2., 15.),
+            (2560., 1., 15.),
+            (880., 1., 22.),
+            (1000., 1., 20.),
+            (1920.3, 2., 28.),
+        ] {
+            for ratio in [0.22, 0.4, 0.52] {
+                let split = if width < crate::present::NARROW_WIDTH {
+                    0.0
+                } else {
+                    super::list_width(width, ratio) + super::SPLITTER_PX
+                };
+                let limit = ReaderColumns::reading_slide_limit(width, split, scale, ui_px);
+                let card_edges = [false, true].map(|reading| {
+                    let progress = f32::from(reading);
+                    let columns =
+                        ReaderColumns::new(width, split, reading, progress, scale, ui_px, None);
+                    let left = ReaderColumns::pane_left(split, progress, scale);
+                    [left + columns.card.inset, left + columns.card_right()]
+                });
+                for reading in [false, true] {
+                    let from = motion::ReadingReflow::resting(!reading);
+                    let start = usize::from(!reading) as f32;
+                    let frames = |from: motion::ReadingReflow, start, reading, now| {
+                        let slide = from.slide(start, reading, split > 0.0, now);
+                        let fade = motion::Transition::new(now, duration);
+                        (0..=duration.as_millis() as u64).map(move |ms| {
+                            let at = now + Duration::from_millis(ms);
+                            (
+                                at,
+                                from.sample(reading, fade, at),
+                                slide.progress(at, limit),
+                            )
+                        })
+                    };
+                    let check = |reading, frame: motion::ReadingReflow, progress: f32| {
+                        if frame.alpha[1] > 0.0 {
+                            assert!(progress >= limit - 0.000_001);
+                        }
+                        let columns = ReaderColumns::new(
+                            width,
+                            split,
+                            reading,
+                            progress,
+                            scale,
+                            ui_px,
+                            Some(frame),
+                        );
+                        assert_eq!(frame.alpha.iter().filter(|&&alpha| alpha > 0.0).count(), 1);
+                        assert!(
+                            frame
+                                .alpha
+                                .into_iter()
+                                .any(|alpha| alpha >= motion::ARRIVE_FROM)
+                        );
+                        for (layer, alpha) in frame.alpha.into_iter().enumerate() {
+                            if alpha > 0.0 {
+                                let layer = columns.at_measure(layer == 1);
+                                assert!(
+                                    layer.header.width <= columns.card.width + 0.001,
+                                    "{width}px split {ratio} reading {reading} at {progress}"
+                                );
+                                assert!(
+                                    layer.wide.width <= columns.pane_right + 0.001,
+                                    "{width}px split {ratio} reading {reading} at {progress}"
+                                );
+                            }
+                        }
+                        // Both stacked-to-grid and grid-to-stacked heights,
+                        // including reflowing from the reading layout.
+                        for heights in [[440., 170.], [170., 440.]] {
+                            let taller = usize::from(heights[1] > heights[0]);
+                            let slot = motion::lerp(heights[0], heights[1], frame.measure[taller]);
+                            for (height, alpha) in heights.into_iter().zip(frame.alpha) {
+                                assert!(alpha == 0.0 || height <= slot);
+                            }
+                            let shorter = 1 - taller;
+                            if frame.alpha[shorter] > 0.0 {
+                                assert_eq!(frame.table_height[taller], shorter as f32);
+                            }
+                        }
+                        let pane_left = ReaderColumns::pane_left(split, progress, scale);
+                        let [left, right] = [
+                            pane_left + columns.card.inset,
+                            pane_left + columns.card_right(),
+                        ];
+                        if ratio == 0.4 && [760.0, 1000.0, 1440.0].contains(&width) {
+                            for (index, edge) in [left, right].into_iter().enumerate() {
+                                let expected = motion::lerp(
+                                    card_edges[0][index],
+                                    card_edges[1][index],
+                                    frame.card,
+                                );
+                                // Only the pane clip can move an edge away
+                                // from the curve, within one rounding step.
+                                assert!((edge - expected).abs() <= 0.501 / scale);
+                            }
+                        }
+                        [left, right]
+                    };
+                    let mut previous: Option<[f32; 2]> = None;
+                    for (ms, (at, frame, progress)) in frames(from, start, reading, now).enumerate()
+                    {
+                        let edges = check(reading, frame, progress);
+                        if let Some(old_edges) = previous
+                            && split == 0.0
+                        {
+                            let target = card_edges[usize::from(reading)];
+                            for ((edge, old), end) in edges.into_iter().zip(old_edges).zip(target) {
+                                assert!((edge - end).abs() <= (old - end).abs() + 0.001);
+                            }
+                        }
+                        previous = Some(edges);
+                        if [30, 60, 61, 100].contains(&ms) {
+                            for (_, frame, progress) in frames(frame, progress, !reading, at) {
+                                check(!reading, frame, progress);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reading_columns_share_the_header_origin_and_stay_inside_the_window() {
-        for (width, split) in [
-            (560.0, 0.0),
-            (760.0, 0.0),
-            (880.0, 310.0),
-            (1000.0, 387.0),
-            (1500.0, 337.0),
-            (1500.0, 487.0),
-            (1920.0, 724.0),
-            (1920.0, 429.4),
-            (2400.0, 520.0),
+        for (width, split, scale) in [
+            (560.0, 0.0, 2.0),
+            (760.0, 0.0, 1.5),
+            (761.0, 0.0, 1.0),
+            (880.0, 310.0, 2.0),
+            (1000.0, 387.0, 2.0),
+            (1500.0, 337.0, 2.0),
+            (1500.0, 487.0, 2.0),
+            (1920.0, 724.0, 2.0),
+            (1920.0, 429.4, 2.0),
+            (2400.0, 520.0, 2.0),
         ] {
             for reading in [true, false] {
                 let end_progress = if reading { 1.0 } else { 0.0 };
-                let end = ReaderColumns::new(width, split, reading, end_progress, 2.0, 15.0);
-                let end_pane = ReaderColumns::pane_left(split, end_progress, 2.0);
+                let end =
+                    ReaderColumns::new(width, split, reading, end_progress, scale, 15.0, None);
+                let end_pane = ReaderColumns::pane_left(split, end_progress, scale);
                 let mut previous: Option<[f32; 2]> = None;
                 for step in 0..=100 {
                     let progress = if reading { step } else { 100 - step } as f32 / 100.0;
-                    let columns = ReaderColumns::new(width, split, reading, progress, 2.0, 15.0);
-                    let pane_left = ReaderColumns::pane_left(split, progress, 2.0);
+                    let columns =
+                        ReaderColumns::new(width, split, reading, progress, scale, 15.0, None);
+                    let pane_left = ReaderColumns::pane_left(split, progress, scale);
                     let dates = columns.date_column();
                     let [header, prose, card, wide] =
                         [columns.header, columns.prose, columns.card, columns.wide];
                     assert_eq!(header.inset, prose.inset);
                     assert_eq!(dates.inset, header.inset + MESSAGE_PAD_PX);
                     let card_right = card.inset + card.width + 2.0 * MESSAGE_PAD_PX;
-                    assert_eq!(dates.inset + dates.width, card_right - MESSAGE_PAD_PX);
-                    assert_eq!(card.width, card.width.round());
+                    assert!(
+                        (dates.inset + dates.width - (card_right - MESSAGE_PAD_PX)).abs() < 0.001
+                    );
                     assert!(
                         pane_left + card.inset + card.width <= message_content_width(width) + 0.01
                     );
@@ -18342,20 +18512,23 @@ mod tests {
                     previous = Some(origins);
                 }
             }
-            let reading = ReaderColumns::new(width, split, true, 1.0, 2.0, 15.0);
+            let reading = ReaderColumns::new(width, split, true, 1.0, scale, 15.0, None);
             assert_eq!(
                 reading.prose.width,
                 message_content_width(width).min(super::reading_measure(15.0))
             );
             assert_eq!(reading.card.width, reading.prose.width);
             assert!(reading.wide.width >= reading.prose.width);
+            if split == 0.0 {
+                assert_eq!(reading.card.inset, motion::snap(reading.card.inset, scale));
+            }
         }
     }
 
     #[test]
     fn split_cards_and_headers_scale_with_the_ui_font() {
         for ui_px in [15.0, 18.0, 20.0] {
-            let split = ReaderColumns::new(1500.0, 430.0, false, 0.0, 1.0, ui_px);
+            let split = ReaderColumns::new(1500.0, 430.0, false, 0.0, 1.0, ui_px, None);
             assert_eq!(split.card.width, ui_px * 40.0);
             assert_eq!(split.header.width, split.card.width);
             assert_eq!(split.prose.width, split.card.width);
