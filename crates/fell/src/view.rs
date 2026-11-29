@@ -5532,14 +5532,15 @@ impl Inbox {
     }
 
     fn reader_key(&mut self, key: KeyId, page: usize) -> Step {
-        if self.open_thread.is_none()
-            && self
-                .session
-                .search
-                .as_ref()
-                .is_some_and(|search| search.pending && search.refresh_started.is_some())
-            && self.active_opening_reader().is_some()
-        {
+        let reopening = self.session.search.as_ref().is_some_and(|search| {
+            search.pending
+                && search.refresh_started.is_some()
+                && (self.active_opening_reader().is_some()
+                    || self.open_thread.as_ref().is_some_and(|id| {
+                        self.session.cursor_id.as_ref() == Some(id) && search.hits.contains_key(id)
+                    }))
+        });
+        if reopening {
             self.session.on_reader_key(key, page, true)
         } else {
             self.session.on_key(key, page)
@@ -18549,12 +18550,13 @@ mod tests {
         use crate::model::search::{Hit, SearchReply};
 
         const TITLE: &str = "A different newsletter";
-        for (reply_is_ready, refreshing_search, reopen) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (true, false, true),
-            (true, true, true),
+        for (reply_is_ready, refreshing_search, reopen, ready_while_closed) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, true, true, false),
+            (true, true, true, true),
         ] {
             let (mut app, window) = pending_inbox();
             if reopen {
@@ -18609,6 +18611,7 @@ mod tests {
                 .unwrap();
             let receive = |inbox: &mut super::Inbox,
                            mut ready: Vec<super::ConvMessage>,
+                           generation: u64,
                            cx: &mut gpui::Context<super::Inbox>| {
                 ready.retain(|message| message.expanded);
                 for message in &mut ready {
@@ -18616,7 +18619,7 @@ mod tests {
                 }
                 inbox.receive_conversation(
                     "cold-newsletter".into(),
-                    inbox.conv_gen.load(Ordering::SeqCst),
+                    generation,
                     std::time::Instant::now(),
                     Ok(Some(super::ConversationRead {
                         notes: None,
@@ -18639,7 +18642,7 @@ mod tests {
                             let step = inbox.reader_key(KeyId::Enter, 10);
                             inbox.apply_step(step, before, cx);
                             assert!(!inbox.session.search_results_current());
-                            messages
+                            (messages, inbox.conv_gen.load(Ordering::SeqCst))
                         })
                         .unwrap(),
                 );
@@ -18651,11 +18654,21 @@ mod tests {
                             "the first reader frame already painted"
                         );
                         let before = inbox.before_step();
-                        let step = inbox.reader_key(KeyId::Escape, 10);
+                        let step = inbox.reader_key(KeyId::Char('h'), 10);
                         inbox.apply_step(step, before, cx);
                         assert_eq!(inbox.session.pane, Pane::List);
+                        assert!(!inbox.session.search_results_current());
                     })
                     .unwrap();
+                if ready_while_closed {
+                    let (ready, generation) = reopen_reply.take().unwrap();
+                    window
+                        .update(&mut app, |inbox, _, cx| {
+                            receive(inbox, ready, generation, cx);
+                            assert_eq!(inbox.open_thread.as_deref(), Some("cold-newsletter"));
+                        })
+                        .unwrap();
+                }
             } else if reopen {
                 window
                     .update(&mut app, |inbox, _, cx| {
@@ -18666,7 +18679,8 @@ mod tests {
                             inbox.apply_step(step, before, cx);
                         }
                         assert_eq!(inbox.session.pane, Pane::List);
-                        receive(inbox, messages, cx);
+                        let generation = inbox.conv_gen.load(Ordering::SeqCst);
+                        receive(inbox, messages, generation, cx);
                     })
                     .unwrap();
             }
@@ -18678,14 +18692,20 @@ mod tests {
                     if reopen && !refreshing_search {
                         assert!(inbox.active_opening_reader().unwrap().reply.is_some());
                     }
-                    let ready = reopen_reply.unwrap_or_else(|| inbox.session.messages.clone());
+                    let ready = inbox.session.messages.clone();
                     inbox.apply_step(step, before, cx);
                     assert_eq!(inbox.session.pane, Pane::Conversation);
                     if refreshing_search {
                         assert!(!inbox.session.search_results_current());
                     }
+                    if ready_while_closed {
+                        assert!(!inbox.session.messages.is_empty());
+                        return;
+                    }
                     if reply_is_ready && (!reopen || refreshing_search) {
-                        receive(inbox, ready, cx);
+                        let (ready, generation) = reopen_reply
+                            .unwrap_or_else(|| (ready, inbox.conv_gen.load(Ordering::SeqCst)));
+                        receive(inbox, ready, generation, cx);
                         assert!(
                             inbox.session.messages.is_empty(),
                             "layout ran on the open frame"
@@ -18700,13 +18720,21 @@ mod tests {
                 assert!(drawn.iter().all(|title| title == TITLE));
             });
             window
-                .update(&mut app, |inbox, _, _| {
-                    let opening = inbox.active_opening_reader().expect("pending conversation");
-                    assert!(!opening.first_frame);
-                    assert!(
-                        opening.reply.is_none(),
-                        "the next frame owns the ready reply"
-                    );
+                .update(&mut app, |inbox, _, cx| {
+                    if !ready_while_closed {
+                        let opening = inbox.active_opening_reader().expect("pending conversation");
+                        assert!(!opening.first_frame);
+                        assert!(
+                            opening.reply.is_none(),
+                            "the next frame owns the ready reply"
+                        );
+                    }
+                    if reopen && refreshing_search {
+                        let before = inbox.before_step();
+                        let step = inbox.reader_key(KeyId::Escape, 10);
+                        inbox.apply_step(step, before, cx);
+                        assert!(inbox.session.search.is_none(), "Escape still ends search");
+                    }
                 })
                 .unwrap();
         }

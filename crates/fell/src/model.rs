@@ -2302,10 +2302,7 @@ impl Session {
             step.arm_which = true;
             return step;
         }
-        if key == KeyId::Escape
-            && !(reopening_search_hit && self.pane == Pane::Conversation)
-            && self.end_search()
-        {
+        if key == KeyId::Escape && self.end_search() {
             self.count.clear();
             return step;
         }
@@ -2330,8 +2327,8 @@ impl Session {
         match keymap::match_seq(&self.keymap, &seq) {
             SeqMatch::Action(action) => {
                 self.clear_chord();
-                // This hit already has a conversation read in flight. Reopen
-                // its reader without marking or requesting stale results.
+                // Reopen the same reader without marking or requesting stale
+                // results. Its conversation read is already in flight or ready.
                 let action_step =
                     if reopening_search_hit && self.pane == Pane::List && action == Action::Open {
                         self.count.clear();
