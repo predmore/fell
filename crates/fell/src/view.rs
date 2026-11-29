@@ -2067,7 +2067,7 @@ impl Inbox {
     ) {
         let (folder, label) = scope;
         // Rows land, scroll and animate in their final height.
-        self.settle_layout_shifts();
+        self.settle_density();
         self.session.loading = false;
         let ListRead {
             rows: threads,
@@ -2643,17 +2643,12 @@ impl Inbox {
         (start < end).then_some(start..end)
     }
 
-    /// One row's height as the list last laid it out. GPUI records the
-    /// viewport as `item` and the whole list as `contents`.
+    /// One row's height, once the list has been laid out with rows. It is
+    /// the density's height: a density change settles before rows land.
     fn list_row_height(&self) -> Option<f32> {
         let state = self.list_scroll.0.borrow();
-        let size = state.last_item_size?;
-        let rows = self.session.threads.len();
-        if rows == 0 {
-            return None;
-        }
-        let row = f32::from(size.contents.height) / rows as f32;
-        (row > 0.0).then_some(row)
+        state.last_item_size?;
+        (!self.session.threads.is_empty()).then_some(self.rows.height)
     }
 
     /// Move the list viewport by `rows` rows of `row` pixels without moving
@@ -2665,7 +2660,14 @@ impl Inbox {
         let state = self.list_scroll.0.borrow();
         let handle = &state.base_handle;
         let offset = handle.offset();
-        let max = f32::from(handle.max_offset().height) + rows.max(0) as f32 * row;
+        // From the rows now in the list, not the last layout, which may
+        // predate both the new rows and a density change.
+        let max = state.last_item_size.map_or_else(
+            || f32::from(handle.max_offset().height) + rows.max(0) as f32 * row,
+            |size| {
+                (self.session.threads.len() as f32 * row - f32::from(size.item.height)).max(0.0)
+            },
+        );
         let next = (f32::from(offset.y) - rows as f32 * row).clamp(-max, 0.0);
         handle.set_offset(point(offset.x, px(next)));
         // A glide in flight moves with the rows, so it still lands on the
@@ -3049,11 +3051,15 @@ impl Inbox {
     }
 
     fn settle_layout_shifts(&mut self) {
-        if let Some((_, to, _)) = self.density_shift.take() {
-            self.set_rows(to);
-        }
+        self.settle_density();
         if let Some((_, to, _)) = self.split_shift.take() {
             self.split = to;
+        }
+    }
+
+    fn settle_density(&mut self) {
+        if let Some((_, to, _)) = self.density_shift.take() {
+            self.set_rows(to);
         }
     }
 
@@ -3099,6 +3105,14 @@ impl Inbox {
             count,
             viewport,
         ));
+    }
+
+    /// A press that never moved the divider saves nothing.
+    fn end_divider_drag(&mut self, cx: &mut Context<Self>) {
+        self.dragging = false;
+        if std::mem::take(&mut self.dragged) {
+            self.save_dragged_split(cx);
+        }
     }
 
     /// An explicit selection can open a conversation while bodies download.
@@ -4143,7 +4157,7 @@ impl Inbox {
 
     /// Slide departed rows away and open the next conversation.
     fn remove_list_rows(&mut self, ids: &[String], cx: &mut Context<Self>) {
-        self.settle_layout_shifts();
+        self.settle_density();
         let row_px = self.rows.height;
         let mut drawn = self.drawn_rows();
         // The action may have cleared visual mode or the marks already.
@@ -7447,6 +7461,11 @@ fn shell(
             if !inbox.dragging {
                 return;
             }
+            if event.pressed_button != Some(MouseButton::Left) {
+                // Released outside the window, where the root saw no mouse-up.
+                inbox.end_divider_drag(cx);
+                return;
+            }
             let width = f32::from(window.viewport_size().width).max(1.0);
             let x = f32::from(event.position.x);
             inbox.split_shift = None;
@@ -7456,13 +7475,7 @@ fn shell(
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|inbox, _: &MouseUpEvent, _, cx| {
-                inbox.dragging = false;
-                // A press that never moved the divider saves nothing.
-                if std::mem::take(&mut inbox.dragged) {
-                    inbox.save_dragged_split(cx);
-                }
-            }),
+            cx.listener(|inbox, _: &MouseUpEvent, _, cx| inbox.end_divider_drag(cx)),
         )
         .size_full()
         .flex()

@@ -24,7 +24,9 @@ const SEARCH_SETTLE_DELAY: Duration = Duration::from_millis(220);
 pub(super) struct SearchView {
     ready: bool,
     current: Arc<AtomicU64>,
-    folder_scroll: Option<UniformListScrollHandle>,
+    /// The folder list's scroll while search shows, and the row height it
+    /// was scrolled in.
+    folder_scroll: Option<(UniformListScrollHandle, f32)>,
     folder_read: Option<ReadIntent>,
     preview_asked: HashSet<MessageId>,
     accepted: Arc<AtomicU64>,
@@ -394,12 +396,18 @@ impl Inbox {
                 .fetch_add(1, Ordering::Relaxed);
             self.search_view.prefer.clear();
             if searching {
-                self.search_view.folder_scroll = Some(std::mem::replace(
-                    &mut self.list_scroll,
-                    UniformListScrollHandle::new(),
+                self.search_view.folder_scroll = Some((
+                    std::mem::replace(&mut self.list_scroll, UniformListScrollHandle::new()),
+                    self.rows.height,
                 ));
-            } else if let Some(scroll) = self.search_view.folder_scroll.take() {
+            } else if let Some((scroll, height)) = self.search_view.folder_scroll.take() {
                 self.list_scroll = scroll;
+                // Density changed during the search: keep the same row at
+                // the top of the restored list.
+                if height != self.rows.height {
+                    let offset = self.list_offset();
+                    self.set_list_offset(offset / height * self.rows.height);
+                }
             }
         }
         if switched || cleared {
