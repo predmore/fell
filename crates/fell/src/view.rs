@@ -5830,6 +5830,9 @@ impl Inbox {
         {
             self.start_reader_visual(cx);
         }
+        if step.action == Some(Action::CopySenderAddress) {
+            self.copy_sender_address(cx);
+        }
         if step.action == Some(Action::CopySelection) {
             self.copy_reader_selection(cx);
         }
@@ -19503,6 +19506,27 @@ mod tests {
             })
             .unwrap();
         (app, inbox)
+    }
+
+    #[test]
+    fn the_senders_address_copies_from_the_message_being_read() {
+        let (mut app, inbox) = pending_inbox();
+        let email = inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.pane = super::Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                let email = inbox.session.messages.last().unwrap().email.clone();
+                inbox.copy_sender_address(cx);
+                email
+            })
+            .unwrap();
+        assert!(!email.is_empty());
+        assert_eq!(
+            app.read_from_clipboard()
+                .and_then(|clipboard| clipboard.text())
+                .as_deref(),
+            Some(email.as_str())
+        );
     }
 
     #[test]

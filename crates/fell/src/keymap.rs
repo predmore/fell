@@ -55,6 +55,7 @@ pub enum Action {
     FocusLinks,
     ReaderVisual,
     CopySelection,
+    CopySenderAddress,
     FocusAttachments,
     PreviousAttachment,
     NextAttachment,
@@ -142,6 +143,7 @@ impl Action {
             Self::FocusLinks => "Focus message links",
             Self::ReaderVisual => "Select text",
             Self::CopySelection => "Copy selection",
+            Self::CopySenderAddress => "Copy sender's address",
             Self::FocusAttachments => "Focus attachments",
             Self::PreviousAttachment => "Previous attachment",
             Self::NextAttachment => "Next attachment",
@@ -177,7 +179,7 @@ impl Action {
             Self::Notifications(NotificationMode::Off) => "Notifications: Off",
             Self::CycleDensity => "Change list density",
             Self::ToggleSelect => "Toggle select",
-            Self::Visual => "Visual select",
+            Self::Visual => "Select a range of conversations",
             Self::FullWidth => "Full-width conversation",
             Self::ToggleWebView => "Toggle web view",
             Self::PanWebLeft => "Pan wide view left",
@@ -261,6 +263,7 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::FocusLinks,
             Action::ReaderVisual,
             Action::CopySelection,
+            Action::CopySenderAddress,
         ],
     ),
     (
@@ -508,6 +511,7 @@ fn default_bindings() -> Vec<Binding> {
         ('m', Action::MergeThreads),
         ('v', Action::ReaderVisual),
         ('y', Action::CopySelection),
+        ('a', Action::CopySenderAddress),
     ] {
         bind(
             &[KeyId::Leader, KeyId::Char('c'), KeyId::Char(key)],

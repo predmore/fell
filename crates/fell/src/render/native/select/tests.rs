@@ -1697,3 +1697,20 @@ fn shift_click_before_a_visual_anchor_keeps_the_anchor_character() {
     assert_eq!(state.text().as_deref(), Some("BC"));
     assert_eq!(state.visual(), Some(VisualKind::Char));
 }
+
+#[test]
+fn a_right_click_with_nothing_selected_selects_the_word_and_opens_the_menu() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
+    let leaf = leaf_bounds(&state)[0];
+    let on_monday = point(x_of(&mut window, &state, 0, 11), leaf.top() + px(4.));
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: on_monday,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("Monday"));
+    assert!(state.menu_open());
+}

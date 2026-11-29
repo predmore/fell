@@ -3585,7 +3585,7 @@ impl Session {
                     ..Step::default()
                 };
             }
-            Action::CopySelection => self.count.clear(),
+            Action::CopySelection | Action::CopySenderAddress => self.count.clear(),
             Action::ReaderVisual | Action::FocusLinks => {
                 self.count.clear();
                 self.leave_attachments();

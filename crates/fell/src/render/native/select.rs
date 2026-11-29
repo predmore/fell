@@ -798,6 +798,23 @@ struct State {
     head_color: u32,
 }
 
+/// How far a text element's I-beam reaches into the space around it:
+/// a little over half a paragraph gap, so the bands of neighbouring
+/// paragraphs meet and the pointer stays an I-beam across a
+/// sweep from one paragraph to the next.
+const CURSOR_BAND_PX: f32 = 14.;
+
+/// Where a text element at `bounds` shows the I-beam.
+pub(super) fn cursor_band(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds {
+        origin: point(bounds.left(), bounds.top() - px(CURSOR_BAND_PX)),
+        size: size(
+            bounds.size.width,
+            bounds.size.height + px(2. * CURSOR_BAND_PX),
+        ),
+    }
+}
+
 /// The width of visual mode's mark on the head.
 const HEAD_BAR_PX: f32 = 2.;
 
@@ -1307,6 +1324,31 @@ impl State {
 
     /// A new selection replaces the old one in place: the old highlight
     /// fades out under the new one.
+    /// Select the word under `position`, if it is over text.
+    fn select_word_at(&mut self, position: Point<Pixels>, window: &Window) {
+        let Some(at) = self.leaf_at(position, window) else {
+            return;
+        };
+        let hit = self.leaves[at].hit(position, window);
+        // The leaf's own word: web view text has its own word map.
+        let range = self.leaves[at].word_at(hit.under);
+        // A word, not a space or the full stop past a line's end.
+        if !self.leaves[at].text[range.clone()]
+            .chars()
+            .any(char::is_alphanumeric)
+        {
+            return;
+        }
+        let anchor = (self.point(at, range.start), self.point(at, range.end));
+        self.clear_for_replacement();
+        self.select(Selection {
+            head: anchor.1.clone(),
+            anchor,
+            unit: Unit::Word,
+            inclusive: false,
+        });
+    }
+
     fn clear_for_replacement(&mut self) {
         self.clear();
         self.arrive = true;
@@ -2052,6 +2094,11 @@ impl Element for Scope {
                 }
                 MouseButton::Right => {
                     let mut state = state.0.borrow_mut();
+                    // Nothing selected: the word under the pointer is, as
+                    // in other text views, and the menu acts on it.
+                    if !state.has_text() && state.press.is_none() {
+                        state.select_word_at(event.position, window);
+                    }
                     if state.has_text() && state.press.is_none() {
                         state.menu = Some(Menu {
                             at: event.position,

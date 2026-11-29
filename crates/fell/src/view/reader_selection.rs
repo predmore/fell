@@ -70,6 +70,28 @@ impl Inbox {
         true
     }
 
+    /// Copy the address of the message being read (or the thread's
+    /// latest, from the list): the header's address is not selectable.
+    pub(super) fn copy_sender_address(&mut self, cx: &mut Context<Self>) {
+        let Some(email) = self
+            .session
+            .reply_target()
+            .map(|message| message.email.trim().to_owned())
+            .filter(|email| !email.is_empty())
+        else {
+            self.session
+                .show_toast("No message to copy an address from", false);
+            self.expire_action_notice(cx);
+            cx.notify();
+            return;
+        };
+        cx.write_to_primary(ClipboardItem::new_string(email.clone()));
+        cx.write_to_clipboard(ClipboardItem::new_string(email.clone()));
+        self.session.show_toast(format!("Copied {email}"), false);
+        self.expire_action_notice(cx);
+        cx.notify();
+    }
+
     /// The right-click menu over a selection.
     pub(super) fn reader_selection_menu(
         &mut self,
