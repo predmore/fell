@@ -244,6 +244,7 @@ pub struct DraftSession {
     /// and never overlap.
     hunks: Vec<Hunk>,
     next_hunk: u64,
+    review_focus: Option<(u64, bool)>,
     issues: Vec<DraftIssue>,
     notices: Vec<String>,
     undo: Vec<Checkpoint>,
@@ -436,6 +437,7 @@ impl DraftSession {
             locked_reply,
             hunks: Vec::new(),
             next_hunk: 1,
+            review_focus: None,
             issues: Vec::new(),
             notices: Vec::new(),
             undo: Vec::new(),
@@ -676,6 +678,15 @@ impl DraftSession {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The edit last in focus while this draft was open.
+    pub fn review_focus(&self) -> Option<(u64, bool)> {
+        self.review_focus
+    }
+
+    pub fn set_review_focus(&mut self, focus: Option<(u64, bool)>) {
+        self.review_focus = focus;
     }
 
     pub fn folder(&self) -> &Path {

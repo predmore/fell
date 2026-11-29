@@ -13456,7 +13456,12 @@ fn status_bar(
             })
             .child(status_text(text, hint, theme))
             .when(shown_details > 0.0, |text| {
-                text.child(status_details_suffix(theme).opacity(shown_details))
+                let details = status_details_suffix(theme)
+                    .when(!toast.alert, |details| {
+                        details.text_color(rgb(theme.dimmed))
+                    })
+                    .opacity(shown_details);
+                text.child(details)
             });
         #[cfg(test)]
         let notice = notice.on_children_prepainted(move |_, _, _| {

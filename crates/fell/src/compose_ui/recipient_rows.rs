@@ -165,6 +165,7 @@ struct Recipient {
     // The comma belongs to the group when wrapping, then disappears if this
     // recipient is followed by the overflow count.
     end: usize,
+    fresh: bool,
 }
 
 struct Span {
@@ -277,7 +278,8 @@ fn display_line(line: RecipientLine<'_>, colors: Palette, wide: bool) -> Display
                 });
             }
         }
-        if let Some(address) = saved.get(trimmed) {
+        let address = saved.get(trimmed);
+        if let Some(address) = address {
             let note = match (
                 !redirects.is_empty() && redirects.contains(&address.email.trim().to_lowercase()),
                 address.fresh,
@@ -305,6 +307,7 @@ fn display_line(line: RecipientLine<'_>, colors: Palette, wide: bool) -> Display
             shown.recipients.push(Recipient {
                 group: separator..shown.text.len(),
                 end,
+                fresh: address.is_some_and(|address| address.fresh),
             });
         }
     }
@@ -332,6 +335,7 @@ pub(super) struct RowHeight {
     glide: Option<Glide>,
     scroll: ScrollHandle,
     notes: HashMap<usize, Option<Transition>>,
+    pub(super) hidden_fresh: usize,
 }
 
 impl RowHeight {
@@ -654,6 +658,7 @@ pub(super) fn value_view(
         window.request_animation_frame();
     }
     let mut overflow = None;
+    row.hidden_fresh = 0;
     if !active && full_height > max_height && !shown.recipients.is_empty() {
         let ends = recipient_ends(&lines, &shown.recipients, metrics, &indented_notes);
         let indicator = |hidden| {
@@ -669,6 +674,10 @@ pub(super) fn value_view(
             visible_recipients(&ends, max_height, width, pitch, indicator_gap, |hidden| {
                 indicator(hidden).width
             });
+        row.hidden_fresh = shown.recipients[visible..]
+            .iter()
+            .filter(|recipient| recipient.fresh)
+            .count();
         if let Some(hidden) = ends.len().checked_sub(visible).filter(|hidden| *hidden > 0) {
             let last = ends[visible - 1];
             let through = shown.recipients[visible - 1].end;
@@ -890,6 +899,57 @@ pub(super) fn value_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_recipient_summary_counts_first_time_addresses_hidden_by_overflow() {
+        let addresses: Vec<_> = (0..24)
+            .map(|index| {
+                let email = format!("long-fixture-recipient-{index}@example.test");
+                AddressView {
+                    raw: email.clone(),
+                    email,
+                    fresh: index == 23,
+                }
+            })
+            .collect();
+        let value = addresses
+            .iter()
+            .map(|address| address.raw.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut app = gpui::TestAppContext::single();
+        let window = app.add_empty_window();
+        window.draw(
+            point(px(0.), px(0.)),
+            size(px(430.), px(740.)),
+            |window, _| {
+                let mut row = RowHeight::default();
+                let colors = super::super::palette(super::super::ThemeKind::Dark);
+                let _view = value_view(
+                    "To",
+                    RecipientLine {
+                        value: &value,
+                        saved: &addresses,
+                        redirects: &HashSet::new(),
+                        placeholder: ("none", colors.dim),
+                        selection: None,
+                        show_errors: false,
+                    },
+                    colors,
+                    false,
+                    "DejaVu Sans",
+                    15.,
+                    &mut row,
+                    Motion::new(false),
+                    Instant::now(),
+                    window,
+                    |_, _| {},
+                );
+                assert_eq!(row.hidden_fresh, 1);
+                gpui::div()
+            },
+        );
+    }
     use crate::compose_ui::{ThemeKind, palette};
 
     #[test]
