@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::RenderImage;
@@ -387,7 +387,7 @@ fn schedule_capture(widget: &webkit2gtk::WebView, active: &Active) {
         load.settling = true;
         load.cancel.clone()
     };
-    wait_for_images(widget, active.clone(), token, None);
+    wait_for_images(widget, active.clone(), token, None, false);
 }
 
 #[allow(deprecated)] // run_javascript_in_world is available on WebKitGTK 2.38.
@@ -396,6 +396,7 @@ fn wait_for_images(
     active: Active,
     token: gtk::gio::Cancellable,
     capture_height: Option<i32>,
+    collect_geometry: bool,
 ) {
     // Offscreen documents can leave img.decode() promises pending until a
     // visible paint. Wait for resource completion and force rasterization
@@ -624,7 +625,6 @@ fn wait_for_images(
     else {
         return;
     };
-    let collect_links = capture_height.is_some();
     let height = capture_height.unwrap_or(UNLAID_HEIGHT);
     let readable = if output.wide {
         (2 * fell_render::WEB_SNAPSHOT_WIDTH_LIMIT) as f32
@@ -632,7 +632,7 @@ fn wait_for_images(
         fell_render::web_snapshot_readable_width(width as f32)
     };
     let wide = output.wide;
-    let ready = format!("{ready}({width}, {height}, {collect_links}, {readable}, {wide})");
+    let ready = format!("{ready}({width}, {height}, {collect_geometry}, {readable}, {wide})");
     widget.run_javascript_in_world(
         &ready,
         "fell-snapshot",
@@ -649,7 +649,7 @@ fn wait_for_images(
                 match value.to_int32() {
                     0 => {
                         glib::timeout_add_local_once(PAINT_SETTLE, move || {
-                            wait_for_images(&view, active, token, capture_height);
+                            wait_for_images(&view, active, token, capture_height, collect_geometry);
                         });
                     }
                     -2 => stop_load(&active, Err(RenderError::TooLarge)),
@@ -715,7 +715,15 @@ fn wait_for_images(
                 view.set_size_request(raster_width, raster_height);
                 window.resize(raster_width, raster_height);
                 glib::timeout_add_local_once(PAINT_SETTLE, move || {
-                    wait_for_images(&view, active, token, Some(height));
+                    wait_for_images(&view, active, token, Some(height), false);
+                });
+                return;
+            }
+            if !collect_geometry {
+                // Give viewport-triggered entrance effects the same time to
+                // settle as the bitmap had before the geometry probe.
+                glib::timeout_add_local_once(PAINT_SETTLE, move || {
+                    wait_for_images(&view, active, token, capture_height, true);
                 });
                 return;
             }
@@ -742,7 +750,6 @@ fn map_selection(
         document.height
     };
     let script = format!("{}({}, {height})", selection::PROBE, document.capture_width);
-    let settled_at = Instant::now() + PAINT_SETTLE;
     let view = widget.clone();
     widget.run_javascript_in_world(
         &script,
@@ -758,12 +765,7 @@ fn map_selection(
                 .and_then(|value| value.to_json(0))
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default();
-            // Measuring text is read-only. Use the same paint-settle window
-            // the snapshot already waits through after the link probe.
-            glib::timeout_add_local_once(
-                settled_at.saturating_duration_since(Instant::now()),
-                move || capture(&view, active, token, document, region, true),
-            );
+            capture(&view, active, token, document, region, true);
         },
     );
 }
@@ -1331,6 +1333,22 @@ mod tests {
                     .peekable();
                 assert!(red.peek().is_some(), "WebKit painted the moving text");
                 assert!(red.all(|x| x >= left - 2. && x <= left + width + 2.));
+
+                let revealed = futures::executor::block_on(render(WebRequest {
+                    html: r#"<style>
+                        @keyframes reveal { from {opacity:0} to {opacity:1} }
+                        @media (min-height:150px) {
+                            p {animation:reveal 120ms step-end both}
+                        }
+                    </style><main style="height:240px"><p>Revealed</p></main>"#
+                        .into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                assert_eq!(revealed.text.unwrap().text.as_ref(), "Revealed");
             },
         );
     }
