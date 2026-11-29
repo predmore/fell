@@ -3606,6 +3606,10 @@ pub(super) mod tests {
                         return;
                     }
                     assert!(inbox.session.label_picker_active());
+                    assert_eq!(
+                        inbox.session.folder_target().as_deref(),
+                        Some("1 of 2 conversations")
+                    );
                     let choices = inbox.session.picker_choices();
                     let choice = choices
                         .iter()

@@ -360,6 +360,7 @@ pub struct PickerChoice {
 #[derive(Clone, Debug, Default)]
 struct LabelSelection {
     ids: Vec<String>,
+    requested: usize,
     subject: Option<String>,
     counts: Option<HashMap<String, usize>>,
     waiting_to_open: bool,
@@ -854,11 +855,21 @@ impl Session {
             return None;
         }
         match self.folder_intent {
-            FolderIntent::Label => match self.label_selection.ids.as_slice() {
-                [] => None,
-                [_] => self.label_selection.subject.clone(),
-                ids => Some(format!("{} conversations", ids.len())),
-            },
+            FolderIntent::Label => {
+                let selection = &self.label_selection;
+                if self.all_inboxes && selection.ids.len() < selection.requested {
+                    return Some(format!(
+                        "{} of {} conversations",
+                        selection.ids.len(),
+                        selection.requested
+                    ));
+                }
+                match selection.ids.as_slice() {
+                    [] => None,
+                    [_] => selection.subject.clone(),
+                    ids => Some(format!("{} conversations", ids.len())),
+                }
+            }
             FolderIntent::Move => self.move_selection.as_ref()?.subject.clone(),
             FolderIntent::Go
             | FolderIntent::Account
@@ -3209,6 +3220,7 @@ impl Session {
                         .flatten()
                         .map(|row| row.subject.clone());
                     self.label_selection = LabelSelection {
+                        requested: targets.len(),
                         ids: targets,
                         subject,
                         waiting_to_open: true,
