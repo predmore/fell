@@ -167,7 +167,17 @@ impl Inbox {
     /// `v`: select text in the focused message from the keyboard.
     pub(super) fn start_reader_visual(&mut self, cx: &mut Context<Self>) {
         self.visual_count = 0;
-        let Some(message) = self.session.messages.get(self.session.message_cursor) else {
+        self.pending_visual = None;
+        // From the list the reader is still opening: start once it shows
+        // this thread's message.
+        let message = self
+            .session
+            .messages
+            .get(self.session.message_cursor)
+            .filter(|_| self.open_thread.is_some() && self.open_thread == self.session.cursor_id);
+        let Some(message) = message else {
+            self.pending_visual = self.session.cursor_id.clone();
+            cx.notify();
             return;
         };
         let viewport = self.conv_scroll.bounds();
@@ -177,6 +187,44 @@ impl Inbox {
             self.expire_action_notice(cx);
         }
         cx.notify();
+    }
+
+    /// After a draw: start a `v` that waited for the reader to open, or
+    /// leave visual mode once the conversation no longer has the keys.
+    pub(super) fn update_reader_visual(&mut self, cx: &mut Context<Self>) {
+        let reader_has_keys =
+            self.session.pane == Pane::Conversation && self.session.overlay == Overlay::None;
+        if self.session.pane != Pane::Conversation && self.reader_selection.visual().is_some() {
+            self.reader_selection.end_visual();
+            cx.notify();
+        }
+        let Some(thread) = self.pending_visual.as_ref() else {
+            return;
+        };
+        if !reader_has_keys || Some(thread) != self.session.cursor_id.as_ref() {
+            self.pending_visual = None;
+            return;
+        }
+        let ready = self.open_thread.as_ref() == Some(thread)
+            && self.search_conversation_live()
+            && self
+                .session
+                .messages
+                .get(self.session.message_cursor)
+                .is_some_and(|message| self.body_settled(message));
+        if ready {
+            self.start_reader_visual(cx);
+        }
+    }
+
+    /// Say so when `v` found no text in its message once it was drawn.
+    pub(super) fn report_visual_miss(&mut self, cx: &mut Context<Self>) {
+        if self.reader_selection.take_visual_missed() {
+            self.session
+                .show_toast("No text to select in this message", false);
+            self.expire_action_notice(cx);
+            cx.notify();
+        }
     }
 
     /// Keys while visual mode is on: motions (with a count), `o`, `v` and
@@ -192,11 +240,18 @@ impl Inbox {
         let Some(key) = key_from(&event.keystroke) else {
             return true;
         };
+        // The leader opens which-key as usual, whatever key it is.
+        if key == self.session.keymap.leader {
+            self.visual_count = 0;
+            return false;
+        }
         let count = self.visual_count.max(1);
         let motion = match key {
             KeyId::Char(digit @ '1'..='9') => {
-                self.visual_count =
-                    self.visual_count.saturating_mul(10) + digit.to_digit(10).unwrap_or(0) as usize;
+                self.visual_count = self
+                    .visual_count
+                    .saturating_mul(10)
+                    .saturating_add(digit.to_digit(10).unwrap_or(0) as usize);
                 return true;
             }
             KeyId::Char('0') if self.visual_count > 0 => {

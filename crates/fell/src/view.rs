@@ -887,6 +887,8 @@ struct Inbox {
     reader_selection: crate::render::ReaderSelection,
     /// A count typed in reader visual mode, as in `3w`.
     visual_count: usize,
+    /// The thread a `v` from the list waits on, until its reader shows.
+    pending_visual: Option<String>,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1189,6 +1191,7 @@ impl Inbox {
             native_scroll_adjustment: Rc::default(),
             reader_selection: crate::render::ReaderSelection::default(),
             visual_count: 0,
+            pending_visual: None,
             preview_padding: false,
             preview_laid_out: false,
             renderer_tail: None,
@@ -5616,6 +5619,8 @@ impl Inbox {
             key = self.web_mail.pan_scroll_key(key);
         }
         self.reader_links.pending = None;
+        self.pending_visual = None;
+        self.reader_selection.cancel_visual_request();
         self.reader_links.clear_hover();
         // A held key that started before a prompt appeared cannot confirm it.
         if key == KeyId::Char('y') && event.is_held {
@@ -7217,6 +7222,8 @@ impl Render for Inbox {
             } else {
                 StatusLabel::new(&self.theme, &self.session, reply_check, width)
             };
+        self.report_visual_miss(cx);
+        self.update_reader_visual(cx);
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
         status_labels.image_failure = image_failure;
         status_labels.reader_visual = self.reader_selection.visual().is_some();

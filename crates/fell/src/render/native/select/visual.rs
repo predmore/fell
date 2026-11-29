@@ -66,6 +66,17 @@ fn words(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
         .map(|(at, word)| (at, prev_grapheme(text, at + word.len())))
 }
 
+/// The middle of the glyph for byte `index` of a shaped line. In
+/// mixed-direction text, glyph order on screen is not byte order, so this
+/// looks the glyph up by its byte rather than by position.
+pub(super) fn glyph_middle(spans: &[(Pixels, Pixels, usize)], index: usize) -> Pixels {
+    spans
+        .iter()
+        .filter(|(_, _, at)| *at <= index)
+        .max_by_key(|(_, _, at)| *at)
+        .map_or(px(0.), |(left, right, _)| (*left + *right) / 2.)
+}
+
 impl ReaderSelection {
     /// Keyboard visual mode, if it is on.
     pub(crate) fn visual(&self) -> Option<VisualKind> {
@@ -90,36 +101,30 @@ impl ReaderSelection {
     }
 
     /// `v` and `V` within visual mode: switch between characters and lines.
+    /// Both ends stay where they are; lines are worked out from them.
     pub(crate) fn set_visual_kind(&self, kind: VisualKind) {
         let mut state = self.0.borrow_mut();
         let Some(visual) = state.visual.as_mut() else {
             return;
         };
         visual.kind = kind;
-        let Some(anchor) = state
-            .current
-            .as_ref()
-            .and_then(|current| state.resolve(&current.anchor.0))
-        else {
-            return;
-        };
-        let (at, offset) = anchor;
-        let (start, end) = match kind {
-            VisualKind::Char => (offset, offset),
-            VisualKind::Line => {
-                let range = state.leaves[at].line_of(offset).1;
-                (range.start, range.end)
-            }
-        };
-        let anchor = (state.point(at, start), state.point(at, end));
         if let Some(current) = state.current.as_mut() {
-            current.anchor = anchor;
             current.unit = match kind {
                 VisualKind::Char => Unit::Char,
                 VisualKind::Line => Unit::Line,
             };
             current.inclusive = kind == VisualKind::Char;
         }
+    }
+
+    /// Whether a `v` found no text in its message, once: for a notice.
+    pub(crate) fn take_visual_missed(&self) -> bool {
+        std::mem::take(&mut self.0.borrow_mut().visual_missed)
+    }
+
+    /// Forget a `v` still waiting for its message to be drawn.
+    pub(crate) fn cancel_visual_request(&self) {
+        self.0.borrow_mut().visual_request = None;
     }
 
     /// Leave visual mode; the highlight fades out.
@@ -150,8 +155,11 @@ impl ReaderSelection {
                 .current
                 .as_ref()
                 .and_then(|current| state.resolve(&current.head))?;
-            let next = state.moved(head, motion, window)?;
-            if motion == Move::SwapEnds {
+            // At the message's first or last line a count stops early.
+            let Some(next) = state.moved(head, motion, window) else {
+                break;
+            };
+            if motion == Move::SwapEnds || next == head {
                 break;
             }
             let point = state.point(next.0, next.1);
@@ -180,25 +188,31 @@ impl State {
         // A selection there already, from the mouse: keep it and move it,
         // with the head on its last character as a keyboard cursor sits.
         if let Some(current) = self.current.clone()
-            && self.span_of(&current).is_some()
+            && let Some((start, (last, end))) = self.span_of(&current)
+            && let (Some(anchor), Some(head)) =
+                (self.resolve(&current.anchor.0), self.resolve(&current.head))
         {
-            if current.unit == Unit::Char
-                && !current.inclusive
-                && let (Some(anchor), Some((at, offset))) =
-                    (self.resolve(&current.anchor.0), self.resolve(&current.head))
-                && (at, offset) > anchor
-            {
-                let previous = if offset > 0 {
-                    (at, prev_grapheme(&self.leaves[at].text, offset))
-                } else {
-                    self.prev_leaf(at)
-                        .map_or((at, 0), |prev| (prev, last_char(&self.leaves[prev].text)))
-                };
-                let head = self.point(previous.0, previous.1);
-                if let Some(current) = self.current.as_mut() {
-                    current.head = head;
-                    current.inclusive = true;
-                }
+            // The span's last character, not the caret after it. A drag
+            // backwards keeps its head at the start.
+            let last_char = if (last, end) <= start {
+                start
+            } else if end > 0 {
+                (last, prev_grapheme(&self.leaves[last].text, end))
+            } else {
+                self.prev_leaf(last)
+                    .map_or(start, |prev| (prev, last_char(&self.leaves[prev].text)))
+            };
+            let (from, to) = if head < anchor {
+                (last_char, start)
+            } else {
+                (start, last_char)
+            };
+            let (from, to) = (self.point(from.0, from.1), self.point(to.0, to.1));
+            if let Some(current) = self.current.as_mut() {
+                current.anchor = (from.clone(), from);
+                current.head = to;
+                current.unit = Unit::Char;
+                current.inclusive = true;
             }
             self.visual = Some(Visual {
                 kind: VisualKind::Char,
@@ -379,7 +393,7 @@ impl State {
                     let before = &source[..offset.saturating_sub(range.start).min(source.len())];
                     let visible =
                         before.len() - before.matches(SOFT_HYPHEN).count() * SOFT_HYPHEN.len_utf8();
-                    origin.x + shaped.layout().x_for_index(visible)
+                    origin.x + glyph_middle(&glyph_spans(shaped.layout()), visible)
                 };
                 if let Some(visual) = self.visual.as_mut() {
                     visual.goal_x = Some(x);

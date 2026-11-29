@@ -730,6 +730,8 @@ struct State {
     visual: Option<visual::Visual>,
     /// `v` before the reader drew: start in this message on the next frame.
     visual_request: Option<SharedString>,
+    /// A `v` found no text in its message once it was drawn.
+    visual_missed: bool,
     now: Option<Instant>,
     motion: Option<Motion>,
     color: u32,
@@ -863,6 +865,7 @@ impl ReaderSelection {
         state.menu_leaving = None;
         state.visual = None;
         state.visual_request = None;
+        state.visual_missed = false;
     }
 
     /// Drop the context menu at once: something now covers it.
@@ -948,6 +951,14 @@ impl State {
         let a0 = self.resolve(&selection.anchor.0)?;
         let a1 = self.resolve(&selection.anchor.1)?;
         let head = self.resolve(&selection.head)?;
+        // Whole lines: from the line at one end to the line at the other,
+        // whichever way round and wherever in their lines the ends are.
+        if selection.unit == Unit::Line {
+            let (first, last) = (a0.min(head), a1.max(head));
+            let start = self.leaves[first.0].line_of(first.1).1.start;
+            let end = self.leaves[last.0].line_of(last.1).1.end;
+            return Some(((first.0, start), (last.0, end)));
+        }
         let (start, (last, end)) = if head < a0 {
             (self.widen(head, selection.unit, true), a1)
         } else if head > a1 {
@@ -1257,17 +1268,25 @@ impl State {
             self.close_menu();
             window.request_animation_frame();
         }
+        // Visual mode ends with its text, even when nothing else is drawn:
+        // its message collapsed or the reader moved on.
         if self.current.is_some()
             && self.current_span.is_none()
             && self.press.is_none()
-            && !self.leaves.is_empty()
+            && (!self.leaves.is_empty() || self.visual.is_some())
         {
             self.current = None;
             self.arriving = None;
             self.visual = None;
         }
-        if let Some(group) = self.visual_request.take() {
-            self.start_visual(&group, viewport);
+        if self.current.is_none() {
+            self.visual = None;
+        }
+        // A frame with no text at all is still opening: keep waiting.
+        if !self.leaves.is_empty()
+            && let Some(group) = self.visual_request.take()
+        {
+            self.visual_missed = !self.start_visual(&group, viewport);
             self.current_span = self
                 .current
                 .as_ref()
