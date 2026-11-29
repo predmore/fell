@@ -18,7 +18,7 @@ use gpui::{
 use super::{ConvMessage, FontOpt, Inbox, Pane, Rich, Theme};
 use crate::keymap::{self, Action, KeyId};
 use crate::mail_body::HtmlBody;
-use crate::model::Session;
+use crate::model::{Session, Toast};
 use crate::motion::{self, Motion, Transition};
 use crate::render::remote_images;
 use crate::render::webview::{self, RenderError, Snapshot, WebOutput, WebRequest};
@@ -35,6 +35,7 @@ const RENDERER_CHANGE: Duration = Duration::from_millis(140);
 const COLORLESS_CHANGE: Duration = Duration::from_millis(80);
 const PROMPT_ENTER: Duration = Duration::from_millis(80);
 const PROMPT_SWAP: Duration = RENDERER_EXIT.saturating_add(PROMPT_ENTER);
+const IMAGE_FAILURE_NOTICE: Duration = Duration::from_secs(3);
 const RETRY_MINIMUM: Duration = Duration::from_millis(300);
 const MEASURED_HEIGHTS: usize = 4 * CACHE_SIZE;
 const PROMPT_HEIGHT: f32 = 30.;
@@ -55,6 +56,7 @@ pub(super) struct Reader {
     allowed_once: HashMap<String, (Option<String>, Weak<WebMail>)>,
     show_web_for: HashMap<String, Weak<WebMail>>,
     native_images: native_images::Downloads,
+    image_feedback: Option<ImageFeedback>,
     show_native_for: HashSet<String>,
     wide_for: HashMap<String, Weak<WebMail>>,
     pans: HashMap<String, pan::Pan>,
@@ -68,6 +70,14 @@ pub(super) struct Reader {
     shown: HashMap<String, Shown>,
     retired: Vec<Arc<gpui::RenderImage>>,
     last_key: Option<Instant>,
+}
+
+/// Follow the image action for this exact body until it completes.
+struct ImageFeedback {
+    id: String,
+    mail: Weak<WebMail>,
+    banner_visible: Rc<Cell<Option<bool>>>,
+    failure_until: Option<Instant>,
 }
 
 struct ContinueAt {
@@ -680,6 +690,7 @@ impl Shown {
                     .collect(),
                 height: self.prompt_height(prompt_progress),
                 progress: prompt_progress,
+                observe_visibility: None,
             }),
             web_tag: self.reserves_tag.then_some(web_tag),
             height: Some(self.height.clone()),
@@ -867,6 +878,7 @@ pub(super) struct PromptFrame {
     incoming: Option<Prompt>,
     incoming_alpha: f32,
     outgoing: Vec<(Prompt, f32)>,
+    observe_visibility: Option<Rc<Cell<Option<bool>>>>,
     height: f32,
     progress: f32,
 }
@@ -1093,6 +1105,7 @@ impl Reader {
     }
 
     pub(super) fn close_thread(&mut self) {
+        self.image_feedback = None;
         self.native_images.cancel();
         self.show_native_for.clear();
         self.wide_for.clear();
@@ -1355,10 +1368,82 @@ impl Reader {
     }
 
     pub(super) fn stop(&mut self) {
+        self.image_feedback = None;
         self.native_images.cancel();
         self.pending = None;
         self.shown.clear();
         self.release_opening();
+    }
+
+    fn follow_image_action(&mut self, id: &str, mail: &Arc<WebMail>) {
+        self.image_feedback = Some(ImageFeedback {
+            id: id.to_owned(),
+            mail: Arc::downgrade(mail),
+            banner_visible: Rc::default(),
+            failure_until: None,
+        });
+    }
+
+    pub(super) fn image_notice(
+        &mut self,
+        session: &Session,
+        frames: &mut HashMap<String, Frame>,
+        now: Instant,
+        cx: &mut Context<Inbox>,
+    ) -> Option<Toast> {
+        let mut feedback = self.image_feedback.take()?;
+        if !session.messages.iter().any(|message| {
+            message.id == feedback.id
+                && message.expanded
+                && matches!(&message.rich, Rich::Html(body) if Weak::ptr_eq(&feedback.mail, &Arc::downgrade(&body.web)))
+        }) {
+            return None;
+        }
+        let frame = frames
+            .get_mut(&feedback.id)
+            .filter(|frame| frame.image_consent)?;
+        let prompt = frame.prompt.as_mut()?;
+        let notice = match prompt.incoming.as_ref()? {
+            Prompt::Loading { .. } => Toast::plain("Loading images…", false),
+            Prompt::Retrying => Toast::plain("Retrying images…", false),
+            prompt => {
+                let (failure, retried) = match prompt {
+                    Prompt::NativeUnavailable {
+                        failure, retried, ..
+                    } => (failure, *retried),
+                    Prompt::Unavailable {
+                        failure: Some(failure),
+                        ..
+                    } => (failure, false),
+                    _ => return None,
+                };
+                if let Some(until) = feedback.failure_until {
+                    if until <= now {
+                        return None;
+                    }
+                } else {
+                    feedback.failure_until = Some(now + IMAGE_FAILURE_NOTICE);
+                    cx.spawn(async |this, cx| {
+                        cx.background_executor().timer(IMAGE_FAILURE_NOTICE).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }
+                let label = failure.native_label(true, retried);
+                let retry = (failure.retryable()
+                    && reading_key_target(session) == Some(feedback.id.as_str()))
+                .then(|| reading_binding(&session.keymap, Action::AllowMessageImages))
+                .flatten();
+                match retry {
+                    Some(key) => Toast::with_hint(label, key, " to retry"),
+                    None => Toast::plain(label, false),
+                }
+            }
+        };
+        prompt.observe_visibility = Some(feedback.banner_visible.clone());
+        let offscreen = feedback.banner_visible.get() == Some(false);
+        self.image_feedback = Some(feedback);
+        offscreen.then_some(notice)
     }
 
     pub(super) fn awaiting_snapshot(&self) -> bool {
@@ -2176,6 +2261,9 @@ impl Inbox {
                 if retryable {
                     let deadline = Instant::now() + RETRY_MINIMUM;
                     shown.retry_until = Some(deadline);
+                    if images {
+                        self.web_mail.follow_image_action(id, &body.web);
+                    }
                     self.web_mail.retry_images(id, images);
                     self.hold_html_reader_position();
                     cx.spawn(async move |this, cx| {
@@ -2271,6 +2359,7 @@ impl Inbox {
                 self.web_mail.show_native_for.insert(id.to_owned());
             }
         } else if action == Action::AllowMessageImages {
+            self.web_mail.follow_image_action(id, &body.web);
             self.web_mail
                 .allowed_once
                 .retain(|_, (_, mail)| mail.strong_count() > 0);
@@ -2296,6 +2385,7 @@ impl Inbox {
                 .or_default()
                 .1 = allow;
             if allow {
+                self.web_mail.follow_image_action(id, &body.web);
                 self.web_mail.retry_images(id, true);
             } else {
                 self.web_mail.revoke_sender_images(&sender, cx);
@@ -2411,6 +2501,25 @@ pub(super) fn prompt(
                 .id("incoming-prompt")
                 .opacity(frame.incoming_alpha)
         }))
+        .children(
+            frame
+                .observe_visibility
+                .clone()
+                .filter(|_| live)
+                .map(|visible| {
+                    gpui::canvas(
+                        move |bounds, window, _| {
+                            let on_screen = window.content_mask().bounds.contains(&bounds.center());
+                            if visible.replace(Some(on_screen)) != Some(on_screen) {
+                                window.request_animation_frame();
+                            }
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                }),
+        )
         .into_any_element()
 }
 
@@ -2710,6 +2819,70 @@ mod tests {
                 (Some(message.email.clone()), Arc::downgrade(&body.web)),
             );
             assert!(key(reader).images);
+        });
+    }
+
+    #[test]
+    fn image_feedback_follows_the_action_and_yields_to_the_banner() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            let reader = &mut inbox.web_mail;
+            let now = Instant::now();
+            let mut shown = Shown::new(
+                Weak::new(),
+                None,
+                false,
+                false,
+                Some(Prompt::Loading {
+                    verified: true,
+                    always: false,
+                }),
+            );
+            shown.image_consent = true;
+            let mut frames = HashMap::from([("newer".into(), shown.frame(now))]);
+            let session = &inbox.session;
+
+            assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
+            let visible = frames["newer"]
+                .prompt
+                .as_ref()
+                .unwrap()
+                .observe_visibility
+                .as_ref()
+                .unwrap()
+                .clone();
+            visible.set(Some(true));
+            assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
+            visible.set(Some(false));
+            assert_eq!(
+                reader.image_notice(session, &mut frames, now, cx),
+                Some(Toast::plain("Loading images…", false)),
+            );
+
+            // A malformed URL produces a retryable failure before any fetch.
+            let (_, failure) =
+                remote_images::native_page(&["not a URL".into()], Default::default(), || true);
+            shown.prompt = Some(Prompt::NativeUnavailable {
+                verified: true,
+                always: false,
+                failure: failure.expect("malformed image URL was rejected"),
+                retried: false,
+            });
+            frames.insert("newer".into(), shown.frame(now));
+            assert_eq!(
+                reader.image_notice(session, &mut frames, now, cx),
+                Some(Toast::with_hint(
+                    "Image unavailable",
+                    "i".into(),
+                    " to retry"
+                )),
+            );
+
+            shown.prompt = Some(Prompt::AllowedOnce { verified: true });
+            frames.insert("newer".into(), shown.frame(now));
+            assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
+            assert!(reader.image_feedback.is_none());
         });
     }
 
