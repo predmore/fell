@@ -33,6 +33,10 @@ const INTERRUPTED_REMOVAL_RECOVERY: &str =
     "Open Settings → Accounts to restore local mail or finish deleting.";
 const LOCK_BUSY: &str = "Another Fell window or fell-mcp is busy with this account · try again";
 const LOCK_WAIT: Duration = Duration::from_secs(3);
+/// How long an exclusive waiter keeps polling after [`LOCK_WAIT`] while a
+/// sibling in this process still holds the registry lock. Past this, the
+/// waiter reports busy instead of blocking the UI thread forever.
+const EXTENDED_LOCK_WAIT: Duration = Duration::from_secs(60);
 
 /// Mailbox opens in this process that currently hold a registry directory lock,
 /// keyed by that directory's identity. Exclusive waiters on the same directory
@@ -81,7 +85,12 @@ fn mailbox_schema_open_in_process(identity: (u64, u64)) -> bool {
 #[cfg(test)]
 thread_local! {
     static FORCE_LOCK_TIMEOUT: Cell<bool> = const { Cell::new(false) };
+    static EXTENDED_LOCK_LIMIT: Cell<Option<Duration>> = const { Cell::new(None) };
     static SCHEMA_WAIT_NOTICE: RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { RefCell::new(None) };
+    static SHARED_HOLD_ENTER: RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { RefCell::new(None) };
+    static SHARED_HOLD_RELEASE: RefCell<Option<std::sync::mpsc::Receiver<()>>> =
         const { RefCell::new(None) };
 }
 
@@ -93,6 +102,20 @@ fn lock_wait_is_over(deadline: Instant) -> bool {
     Instant::now() >= deadline
 }
 
+fn extended_lock_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = EXTENDED_LOCK_LIMIT.with(Cell::get) {
+        return limit;
+    }
+    EXTENDED_LOCK_WAIT
+}
+
+/// `true` once the extra wait that starts at `started` has used up its ceiling.
+fn extended_lock_wait_is_over(started: &mut Option<Instant>) -> bool {
+    let until = *started.get_or_insert_with(|| Instant::now() + extended_lock_limit());
+    Instant::now() >= until
+}
+
 #[cfg(test)]
 fn notice_extended_lock_wait() {
     SCHEMA_WAIT_NOTICE.with(|slot| {
@@ -100,6 +123,17 @@ fn notice_extended_lock_wait() {
             let _ = sender.send(());
         }
     });
+}
+
+#[cfg(test)]
+fn pause_during_shared_mailbox_hold() {
+    let sender = SHARED_HOLD_ENTER.with(|slot| slot.borrow_mut().take());
+    let release = SHARED_HOLD_RELEASE.with(|slot| slot.borrow_mut().take());
+    let (Some(sender), Some(release)) = (sender, release) else {
+        return;
+    };
+    let _ = sender.send(());
+    let _ = release.recv();
 }
 pub type FileIdentity = (u64, u64, i64, i64);
 
@@ -304,6 +338,7 @@ impl RegistryLock {
         let identity = (meta.dev(), meta.ino());
         let nested = REGISTRY_LOCKS.with(|held| held.borrow().contains(&identity));
         let deadline = Instant::now() + LOCK_WAIT;
+        let mut extended_until = None;
         loop {
             let result = match mode {
                 LockMode::Shared if !nested => file.lock_shared().map_err(TryLockError::Error),
@@ -314,14 +349,19 @@ impl RegistryLock {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {
                     // A sibling account in this process holds the lock while
-                    // it creates its mailbox. That open is bounded by SQLite,
-                    // so keep waiting instead of reporting another process.
+                    // it creates its mailbox. Wait past the usual deadline,
+                    // but not forever: an existing mailbox can sit in
+                    // `claim_mailbox`'s shared lock behind another process.
                     let timed_out = lock_wait_is_over(deadline);
                     let sibling = timed_out
                         && matches!(mode, LockMode::Exclusive)
                         && !nested
                         && mailbox_schema_open_in_process(identity);
-                    if nested || !matches!(mode, LockMode::Exclusive) || (timed_out && !sibling) {
+                    let extended_over = sibling && extended_lock_wait_is_over(&mut extended_until);
+                    if nested
+                        || !matches!(mode, LockMode::Exclusive)
+                        || (timed_out && (!sibling || extended_over))
+                    {
                         // The holder can release between the failed poll and
                         // this check. Take the lock if it is free now.
                         if !nested && matches!(mode, LockMode::Exclusive) && file.try_lock().is_ok()
@@ -461,13 +501,19 @@ impl Registry {
     /// First open creates the schema before installing the owner. Hold the
     /// exclusive registry lock across both steps so readers see a complete mailbox.
     ///
-    /// The returned guard counts this open. Another account opening in this
-    /// process waits it out instead of giving up after [`LOCK_WAIT`].
+    /// The shared pre-check is counted too. `mailbox_path` can open SQLite,
+    /// and a third account must not treat that hold as another process.
+    /// Another account opening in this process waits it out, up to 60 seconds
+    /// past the usual lock wait.
     pub fn lock_for_mailbox_open(&self, base: &Path, id: &str) -> Result<MailboxOpen, FileError> {
-        let lock = self.lock_shared()?;
+        // Count only after the shared lock is held. Counting earlier would
+        // make this waiter look like the sibling it is waiting for.
+        let lock = MailboxOpen::new(self.lock_shared()?);
+        #[cfg(test)]
+        pause_during_shared_mailbox_hold();
         let path = self.mailbox_path(base, id)?;
         match path.symlink_metadata() {
-            Ok(meta) if meta.len() != 0 => return Ok(MailboxOpen::new(lock)),
+            Ok(meta) if meta.len() != 0 => return Ok(lock),
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
@@ -1518,6 +1564,73 @@ mod tests {
         });
         let (error, elapsed) = worker.join().unwrap();
         assert_eq!(error.to_string(), LOCK_BUSY);
+        assert!(elapsed < Duration::from_millis(500));
+        drop(held);
+    }
+
+    #[test]
+    fn a_shared_precheck_keeps_the_next_exclusive_waiter_from_timing_out() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("mail.db");
+        let registry = Registry::at(root.path().to_owned(), base.clone());
+        // Y is creating a schema: exclusive lock, and counted.
+        let y = registry.lock().unwrap();
+        let _y_open = MailboxSchemaOpen::enter(y.identity);
+
+        let (holding_tx, holding_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let shared_registry = registry.clone();
+        let shared_base = base.clone();
+        let shared = std::thread::spawn(move || {
+            SHARED_HOLD_ENTER.with(|slot| *slot.borrow_mut() = Some(holding_tx));
+            SHARED_HOLD_RELEASE.with(|slot| *slot.borrow_mut() = Some(release_rx));
+            shared_registry
+                .lock_for_mailbox_open(&shared_base, "mail")
+                .is_ok()
+        });
+        // Let Z take the shared pre-check once Y is gone. Z pauses while it
+        // holds that lock, which is the gap before the count used to start.
+        drop(y);
+        drop(_y_open);
+        holding_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shared pre-check did not acquire the registry lock");
+
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let exclusive = registry.clone();
+        let waiter = std::thread::spawn(move || {
+            FORCE_LOCK_TIMEOUT.with(|force| force.set(true));
+            SCHEMA_WAIT_NOTICE.with(|slot| *slot.borrow_mut() = Some(waiting_tx));
+            let opened = exclusive.lock().is_ok();
+            FORCE_LOCK_TIMEOUT.with(|force| force.set(false));
+            opened
+        });
+        let still_waiting = waiting_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_tx.send(());
+        assert!(shared.join().unwrap());
+        assert!(
+            still_waiting.is_ok(),
+            "exclusive waiter gave up while another account held the shared registry lock"
+        );
+        assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn an_extended_lock_wait_gives_up_at_its_ceiling() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::at(root.path().to_owned(), root.path().join("mail.db"));
+        let held = registry.lock().unwrap();
+        let _schema = MailboxSchemaOpen::enter(held.identity);
+        let opener = registry.clone();
+        let worker = std::thread::spawn(move || {
+            FORCE_LOCK_TIMEOUT.with(|force| force.set(true));
+            EXTENDED_LOCK_LIMIT.with(|limit| limit.set(Some(Duration::ZERO)));
+            let started = Instant::now();
+            let error = opener.lock().unwrap_err();
+            (error.to_string(), started.elapsed())
+        });
+        let (error, elapsed) = worker.join().unwrap();
+        assert_eq!(error, LOCK_BUSY);
         assert!(elapsed < Duration::from_millis(500));
         drop(held);
     }
