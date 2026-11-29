@@ -449,7 +449,9 @@ fn apply(conn: &Connection, candidate: &Candidate) -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::tests::{account, msg};
-    use crate::store::{immediate_transaction, insert_new, message_fingerprint};
+    use crate::store::{
+        DROP_FTS_TRIGGERS, FTS_TRIGGERS, immediate_transaction, insert_new, message_fingerprint,
+    };
 
     fn html_message(id: &str) -> Message {
         let html = "<h1>Quasar</h1><p>Junction report</p>";
@@ -562,6 +564,68 @@ mod tests {
         assert_eq!(hits(&store, "quasar"), 0);
         assert_eq!(frequency(&store, "junction"), None);
         assert_eq!(hits(&store, "observatory"), 1);
+    }
+
+    #[test]
+    fn html_keyword_boundaries_survive_legacy_fts_trigger_upgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mail.sqlite");
+        let account = account();
+        let legacy = html_message("legacy@x");
+        {
+            let store = Store::open(&path).unwrap();
+            store.upsert_account(&account).unwrap();
+            store.conn.execute_batch(DROP_FTS_TRIGGERS).unwrap();
+            store
+                .conn
+                .execute_batch(&FTS_TRIGGERS.replace(
+                    "COALESCE(new.keyword_body, new.body_text, new.snippet)",
+                    "COALESCE(new.body_text, new.snippet)",
+                ))
+                .unwrap();
+            insert_new(
+                &store.conn,
+                &legacy,
+                &message_fingerprint(&legacy),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(hits(&store, "junction"), 0);
+            assert_eq!(hits(&store, "quasarjunction"), 1);
+        }
+
+        let store = Store::open(&path).unwrap();
+        store
+            .apply_delta(
+                &account.id,
+                &crate::MailboxDelta {
+                    messages: vec![html_message("synced@x")],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            hits(&store, "junction"),
+            1,
+            "sync uses the upgraded insert trigger"
+        );
+        while store.maintain_html_keywords().unwrap() {}
+        assert_eq!(hits(&store, "junction"), 2);
+
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET snippet = 'Updated preview' WHERE message_id = ?1",
+                [legacy.headers.message_id.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            hits(&store, "junction"),
+            2,
+            "the update trigger keeps repaired keywords"
+        );
+        assert_eq!(hits(&store, "quasarjunction"), 0);
     }
 
     #[test]

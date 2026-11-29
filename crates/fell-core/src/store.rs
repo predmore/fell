@@ -3580,8 +3580,15 @@ fn insert_arrival(
                 roles,
             )?
         {
-            let gained_inbox =
-                absorb_duplicate(conn, message, &stored, &other, date_from_arrival, roles)?;
+            let gained_inbox = absorb_duplicate(
+                conn,
+                message,
+                &stored,
+                &other,
+                date_from_arrival,
+                keyword_body,
+                roles,
+            )?;
             return Ok(ArrivalWrite::Folded {
                 keeper: other.row.canonical_id,
                 gained_inbox,
@@ -3611,8 +3618,15 @@ fn insert_arrival(
             insert_new(conn, message, &fingerprint, date_from_arrival, keyword_body)?;
             let (source, _) = find_stored(conn, &message.account_id, &message.headers.message_id)?
                 .expect("source just inserted");
-            let gained_inbox =
-                absorb_duplicate(conn, message, &source, &hit, date_from_arrival, roles)?;
+            let gained_inbox = absorb_duplicate(
+                conn,
+                message,
+                &source,
+                &hit,
+                date_from_arrival,
+                keyword_body,
+                roles,
+            )?;
             return Ok(ArrivalWrite::Folded {
                 keeper: hit.row.canonical_id,
                 gained_inbox,
@@ -4390,6 +4404,7 @@ fn absorb_duplicate(
     doomed: &Arrival,
     hit: &ListCollapse,
     date_from_arrival: Option<bool>,
+    keyword_body: Option<&str>,
     roles: &mut MergeRoles<'_>,
 ) -> Result<bool> {
     let keeper = &hit.row;
@@ -4420,7 +4435,7 @@ fn absorb_duplicate(
         CopySource {
             alias: true,
             date_from_arrival,
-            keyword_body: None,
+            keyword_body,
         },
         &extra_folders,
         Some(labels),
@@ -4539,6 +4554,7 @@ fn merge_backfilled_duplicates(conn: &Connection) -> Result<()> {
                 &stored,
                 &other,
                 stored.date_from_arrival,
+                stored.keyword_body.as_deref(),
                 &mut roles,
             )?;
             intents::finish_fold(&tx, &message.account_id, &other.row.canonical_id)?;
@@ -9419,6 +9435,53 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn html_keyword_boundaries_survive_a_staged_list_echo_fold() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        let html = "<h1>Quasar</h1><p>Junction survey results from the northern observatory</p>";
+        let flat = mail_parser::decoders::html::html_to_text(html);
+        assert!(flat.contains("QuasarJunction"));
+        echo.body_text = Some(flat);
+        echo.parts = Some(crate::MessageParts {
+            html: Some(html.into()),
+            ..Default::default()
+        });
+        sent.body_text = None;
+        sent.snippet = "Field report".into();
+        echo_delta(&store, vec![sent]);
+        // Seed a keeper matched by a saved fingerprint whose body needs filling.
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET body_fingerprint = ?1 WHERE message_id = 'sent@x'",
+                [message_fingerprint(&echo)],
+            )
+            .unwrap();
+
+        echo_delta(&store, vec![echo]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        assert!(!message_row_present(&store, "echo@x"));
+        assert!(list_echoes::has_pending(&store.conn, &account.id).unwrap());
+        // Search before maintenance can repair the keeper from its cached HTML.
+        let hit: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT message_id FROM messages_fts WHERE messages_fts MATCH 'junction'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(hit.as_deref(), Some("sent@x"));
+        let result = store.search(&account.id, "junction").unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].message_id.as_str(), "sent@x");
+        assert_eq!(result.did_you_mean, None);
     }
 
     #[test]
