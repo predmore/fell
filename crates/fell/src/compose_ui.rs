@@ -778,7 +778,7 @@ impl ComposeView {
     /// Move to the next (or previous) agent edit, wrapping around, and put
     /// the cursor on it when it is in the body.
     fn goto_hunk(&mut self, forward: bool) {
-        self.focus_by_user = true;
+        self.note_review_navigation();
         let id = self.draft_id.to_string();
         let Some(snap) = self.hub.with_session(&id, |session| session.snapshot()) else {
             return;
@@ -821,13 +821,25 @@ impl ComposeView {
         self.status = "".into();
     }
 
+    fn note_review_navigation(&mut self) {
+        if !self.focus_by_user {
+            self.focus_by_user = true;
+            self.remember_review_focus();
+        }
+    }
+
     fn set_focused_hunk(&mut self, hunk: Option<u64>) {
         if self.focused_hunk != hunk {
             self.focused_hunk = hunk;
-            self.hub.with_session(self.draft_id.as_ref(), |session| {
-                session.set_review_focus(hunk);
-            });
+            self.remember_review_focus();
         }
+    }
+
+    fn remember_review_focus(&self) {
+        let focus = self.focused_hunk.map(|hunk| (hunk, self.focus_by_user));
+        self.hub.with_session(self.draft_id.as_ref(), |session| {
+            session.set_review_focus(focus);
+        });
     }
 
     /// An agent edit that arrives while the window is open gets the same
@@ -980,11 +992,17 @@ impl ComposeView {
         }
     }
 
-    fn resume_review(&mut self, snap: &Snapshot, last: Option<u64>) -> bool {
+    fn resume_review(&mut self, snap: &Snapshot, last: Option<(u64, bool)>) -> bool {
         let order = ordered_hunks(snap);
         self.known_hunks = order.iter().map(|(hunk, _)| *hunk).collect();
-        let at = last.and_then(|last| order.iter().position(|(hunk, _)| *hunk == last));
-        self.focus_by_user = at.is_some();
+        let at = last.and_then(|(last, by_user)| {
+            order
+                .iter()
+                .position(|(hunk, _)| *hunk == last)
+                .map(|index| (index, by_user))
+        });
+        self.focus_by_user = at.is_some_and(|(_, by_user)| by_user);
+        let at = at.map(|(index, _)| index);
         self.focus_hunk_at(&order, at.unwrap_or(0));
         !order.is_empty()
     }
@@ -1467,7 +1485,7 @@ impl ComposeView {
     }
 
     fn keep_or_reject(&mut self, keep: bool) {
-        self.focus_by_user = true;
+        self.note_review_navigation();
         let id = self.draft_id.to_string();
         let Some(snap) = self.hub.with_session(&id, |session| session.snapshot()) else {
             return;
@@ -1526,17 +1544,17 @@ impl ComposeView {
         }
     }
 
-    fn place_link_cursor(&mut self, row: usize, line: &str, col: usize, cx: &mut Context<Self>) {
+    fn place_source_cursor(&mut self, row: usize, line: &str, col: usize, cx: &mut Context<Self>) {
         if self.field != Field::Body
             || self.preview
             || self.palette.is_some()
             || self.leader
-            || self.editor.row != row
             || !self.pull_if_stale()
-            || self.editor.lines.get(self.editor.row).map(String::as_str) != Some(line)
+            || self.editor.lines.get(row).map(String::as_str) != Some(line)
         {
             return;
         }
+        self.editor.row = row;
         self.editor.col = col.min(line.chars().count());
         self.editor.preferred = self.editor.col;
         self.editor.count = 0;
@@ -4460,14 +4478,16 @@ fn raw_source_block(
             (false, None, false) => Urls::Fold(links),
         };
         let painted = if let BlockBody::List { ordered, items } = &block.body
-            && let Some(item) = items.get(offset)
+            && offset < items.len()
             && let Some(marker_end) = fell_core::compose::list_marker(line)
         {
             let label = list_label(*ordered, offset);
             let marker = list_bullet(&label, paint.text_px, colors);
-            let (marker, content) = if let Some(col) = cursor {
-                let (prefix, content) = line.split_at(marker_end);
-                let cols = prefix.chars().count();
+            let measure = |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
+            let label_width = measure(&label, paint.text_px * 1.125);
+            let (prefix, content) = line.split_at(marker_end);
+            let cols = prefix.chars().count();
+            let (marker, marker_width) = if let Some(col) = cursor {
                 let caret_in_marker = (col < cols).then_some(col);
                 let marker_text = if caret_in_marker.is_some() {
                     prefix
@@ -4488,9 +4508,6 @@ fn raw_source_block(
                     StyleKind::Plain,
                 );
                 let source_marker = pieces.into_row(div().flex().items_center(), colors);
-                let measure =
-                    |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
-                let label_width = measure(&label, paint.text_px * 1.125);
                 let source_width = measure(marker_text, paint.text_px);
                 let marker = if source_width > label_width {
                     source_marker
@@ -4503,38 +4520,27 @@ fn raw_source_block(
                             .whitespace_nowrap(),
                     )
                 };
-                let paint = SourcePaint {
-                    font: paint.font.clone(),
-                    view: paint.view.clone(),
-                    list_prefix: (prefix, label_width.max(source_width) + 8.),
-                    ..*paint
-                };
-                (
-                    marker,
-                    raw_line(
-                        content,
-                        col.checked_sub(cols),
-                        urls,
-                        editor.mode,
-                        tinted,
-                        &paint,
-                    ),
-                )
-            } else if tinted {
-                (
-                    marker,
-                    raw_line(
-                        line[marker_end..].trim(),
-                        None,
-                        urls,
-                        editor.mode,
-                        true,
-                        paint,
-                    ),
-                )
+                (marker, label_width.max(source_width))
             } else {
-                (marker, render_inlines(item, links, colors))
+                (marker, label_width)
             };
+            let paint = SourcePaint {
+                font: paint.font.clone(),
+                view: paint.view.clone(),
+                row,
+                list_prefix: (prefix, marker_width + 8.),
+                ..*paint
+            };
+            let content = raw_line(
+                content,
+                cursor.and_then(|col| col.checked_sub(cols)),
+                urls,
+                editor.mode,
+                tinted,
+                &paint,
+            );
+            #[cfg(test)]
+            let content = content.debug_selector(move || format!("compose-list-source-{row}"));
             list_row(marker, content).line_height(paint.line_height())
         } else {
             raw_line(line, cursor, urls, editor.mode, tinted, paint)
@@ -4702,13 +4708,18 @@ fn raw_line(
     tinted: bool,
     paint: &SourcePaint,
 ) -> gpui::Div {
-    if urls != Urls::Verbatim
-        && let Some(col) = cursor
-        && line.contains("](")
+    if !paint.list_prefix.0.is_empty()
+        || (urls != Urls::Verbatim && cursor.is_some() && line.contains("]("))
     {
         let styles = line_styles(line);
-        if has_source_link(line, &styles) {
-            return focused_link_line(line, &styles, col, mode, tinted, paint);
+        let source_link = urls == Urls::Source && has_source_link(line, &styles);
+        if !paint.list_prefix.0.is_empty() || source_link {
+            let source = Source {
+                line,
+                cursor: source_cursor_byte(line, cursor, mode),
+                mode,
+            };
+            return clickable_source_line(source, &styles, urls, tinted, paint, source_link);
         }
     }
     let row = div()
@@ -4744,32 +4755,43 @@ fn has_source_link(line: &str, styles: &[StyleSpan]) -> bool {
     })
 }
 
-struct FocusedLinkText {
+struct ClickableSourceText {
     text: String,
     runs: Vec<gpui::TextRun>,
     /// Display byte ranges with no counterpart in the Markdown.
     notes: Vec<Range<usize>>,
+    /// Source byte counts omitted at each display offset.
+    folds: Vec<(usize, usize)>,
     insert_caret: Option<usize>,
 }
 
-fn focused_link_text(
-    line: &str,
+fn clickable_source_text(
+    source: Source<'_>,
     styles: &[StyleSpan],
-    col: usize,
-    mode: Mode,
+    urls: Urls,
     tinted: bool,
     font: &gpui::Font,
     colors: Palette,
-) -> FocusedLinkText {
+) -> ClickableSourceText {
+    let Source { line, cursor, mode } = source;
     let quiet = if tinted { colors.fg } else { colors.muted };
-    let cursor = source_cursor_byte(line, Some(col), mode).unwrap_or(line.len());
     let mut text = String::with_capacity(line.len());
     let mut runs = Vec::new();
     let mut notes = Vec::new();
-    let mut insert_caret = (mode == Mode::Insert).then_some(cursor);
+    let mut folds_at = Vec::new();
+    let mut label = "";
+    let mut insert_caret = cursor.filter(|_| mode == Mode::Insert);
     for span in styles {
         let slice = &line[span.start..span.end];
-        text.push_str(slice);
+        if span.kind == StyleKind::LinkText {
+            label = slice;
+        }
+        let folded = folds(span.kind, urls == Urls::Source, urls);
+        if folded {
+            folds_at.push((text.len(), slice.len()));
+        } else {
+            text.push_str(slice);
+        }
         // The closing label bracket takes the same color as the opening one.
         let close =
             span.start + usize::from(span.kind == StyleKind::LinkUrl && slice.starts_with(']'));
@@ -4777,7 +4799,7 @@ fn focused_link_text(
             (span.start..close, StyleKind::Marker),
             (close..span.end, span.kind),
         ] {
-            if range.is_empty() {
+            if folded || range.is_empty() {
                 continue;
             }
             let mut font = font.clone();
@@ -4798,7 +4820,9 @@ fn focused_link_text(
                 }),
                 strikethrough: None,
             };
-            if mode != Mode::Insert && range.contains(&cursor) {
+            if mode != Mode::Insert
+                && let Some(cursor) = cursor.filter(|at| range.contains(at))
+            {
                 let glyph_len = line[cursor..].chars().next().map_or(0, char::len_utf8);
                 runs.extend([
                     gpui::TextRun {
@@ -4821,7 +4845,7 @@ fn focused_link_text(
             }
         }
         if span.kind == StyleKind::LinkUrl
-            && let Some(note) = url_note("", slice, Urls::Source)
+            && let Some(note) = url_note(label, slice, urls)
         {
             let start = text.len();
             text.push(' ');
@@ -4836,28 +4860,39 @@ fn focused_link_text(
                 underline: None,
                 strikethrough: None,
             });
-            if cursor >= span.end
+            if cursor.is_some_and(|cursor| cursor >= span.end)
                 && let Some(at) = &mut insert_caret
             {
                 *at += len;
             }
         }
     }
-    FocusedLinkText {
+    ClickableSourceText {
         text,
         runs,
         notes,
+        folds: folds_at,
         insert_caret,
     }
 }
 
-fn source_col(line: &str, notes: &[Range<usize>], display_byte: usize) -> usize {
+fn source_col(
+    line: &str,
+    notes: &[Range<usize>],
+    folds: &[(usize, usize)],
+    display_byte: usize,
+) -> usize {
     let added: usize = notes
         .iter()
         .take_while(|note| note.start < display_byte)
         .map(|note| note.end.min(display_byte) - note.start)
         .sum();
-    line[..(display_byte - added).min(line.len())]
+    let removed: usize = folds
+        .iter()
+        .take_while(|(at, _)| *at <= display_byte)
+        .map(|(_, count)| count)
+        .sum();
+    line[..(display_byte - added + removed).min(line.len())]
         .chars()
         .count()
 }
@@ -4952,30 +4987,37 @@ fn wrap_focused_link(
 
 /// Shape the whole source line so style and caret boundaries cannot split
 /// it into flex columns. The same layout supplies the click and caret positions.
-fn focused_link_line(
-    line: &str,
+fn clickable_source_line(
+    source: Source<'_>,
     styles: &[StyleSpan],
-    col: usize,
-    mode: Mode,
+    urls: Urls,
     tinted: bool,
     paint: &SourcePaint,
+    source_link: bool,
 ) -> gpui::Div {
-    let FocusedLinkText {
+    let line = source.line;
+    let mode = source.mode;
+    let ClickableSourceText {
         text,
         runs,
         notes,
+        folds,
         mut insert_caret,
-    } = focused_link_text(line, styles, col, mode, tinted, &paint.font, paint.colors);
+    } = clickable_source_text(source, styles, urls, tinted, &paint.font, paint.colors);
     // The compose body fills the window, less its two px_5 gutters.
     let (prefix, indent) = paint.list_prefix;
     let width = (paint.window.viewport_size().width - paint.window.rem_size() * 2.5 - px(indent))
         .max(px(1.));
-    let breaks = paint
-        .window
-        .text_system()
-        .shape_text(text.clone().into(), px(paint.text_px), &runs, None, None)
-        .ok()
-        .and_then(|lines| focused_link_breaks(&text, lines.first()?, width));
+    let breaks = source_link
+        .then(|| {
+            paint
+                .window
+                .text_system()
+                .shape_text(text.clone().into(), px(paint.text_px), &runs, None, None)
+                .ok()
+                .and_then(|lines| focused_link_breaks(&text, lines.first()?, width))
+        })
+        .flatten();
     let flat_wrap = breaks.is_some();
     let (text, runs, newlines) = match breaks {
         Some(breaks) if !breaks.is_empty() => {
@@ -5031,9 +5073,9 @@ fn focused_link_line(
             };
             let byte = row_start + index.unwrap_or_else(|end| end);
             let byte = byte - newlines.partition_point(|newline| *newline < byte);
-            let col = source_col(&line, &notes, byte);
+            let col = source_col(&line, &notes, &folds, byte);
             let _ = view.update(cx, |this, cx| {
-                this.place_link_cursor(row, &expected, prefix_len + col, cx)
+                this.place_source_cursor(row, &expected, prefix_len + col, cx)
             });
         })
         .child(text)
@@ -8269,7 +8311,8 @@ mod tests {
     #[test]
     fn focused_link_offsets_skip_idn_notes_and_keep_utf8_source_order() {
         use super::{
-            Mode, ThemeKind, focused_link_text, has_source_link, source_col, wrap_focused_link,
+            Mode, Source, ThemeKind, Urls, clickable_source_text, has_source_link, source_col,
+            source_cursor_byte, wrap_focused_link,
         };
 
         let line = "[café](https://bücher.test/) and [2001:db8::7](https://[2001:db8::8]/révision)";
@@ -8282,7 +8325,18 @@ mod tests {
         let image = "![preview](attachment.png)";
         assert!(!has_source_link(image, &super::line_styles(image)));
 
-        let inserted = focused_link_text(line, &styles, col, Mode::Insert, false, &font, colors);
+        let inserted = clickable_source_text(
+            Source {
+                line,
+                cursor: source_cursor_byte(line, Some(col), Mode::Insert),
+                mode: Mode::Insert,
+            },
+            &styles,
+            Urls::Source,
+            false,
+            &font,
+            colors,
+        );
         assert_eq!(inserted.notes.len(), 1);
         let note = &inserted.notes[0];
         assert_eq!(&inserted.text[note.clone()], " (xn--bcher-kva.test)");
@@ -8290,15 +8344,18 @@ mod tests {
             let source_byte =
                 display_byte - (display_byte.clamp(note.start, note.end) - note.start);
             assert_eq!(
-                source_col(line, &inserted.notes, display_byte),
+                source_col(line, &inserted.notes, &inserted.folds, display_byte),
                 line[..source_byte].chars().count()
             );
         }
         let display_at = inserted.insert_caret.unwrap();
         assert_eq!(display_at, at + note.len());
-        assert_eq!(source_col(line, &inserted.notes, display_at), col);
         assert_eq!(
-            source_col(line, &inserted.notes, inserted.text.len()),
+            source_col(line, &inserted.notes, &inserted.folds, display_at),
+            col
+        );
+        assert_eq!(
+            source_col(line, &inserted.notes, &inserted.folds, inserted.text.len()),
             line.chars().count()
         );
         let end = Some(line.chars().count());
@@ -8318,11 +8375,27 @@ mod tests {
         let wrapped_at = newlines[1] + 1;
         assert!(wrapped[wrapped_at..].starts_with('é'));
         assert_eq!(
-            source_col(line, &inserted.notes, wrapped_at - newlines.len()),
+            source_col(
+                line,
+                &inserted.notes,
+                &inserted.folds,
+                wrapped_at - newlines.len()
+            ),
             col
         );
 
-        let normal = focused_link_text(line, &styles, col, Mode::Normal, false, &font, colors);
+        let normal = clickable_source_text(
+            Source {
+                line,
+                cursor: source_cursor_byte(line, Some(col), Mode::Normal),
+                mode: Mode::Normal,
+            },
+            &styles,
+            Urls::Source,
+            false,
+            &font,
+            colors,
+        );
         assert_eq!(normal.text, inserted.text);
         let mut start = 0;
         let mut highlighted = false;
@@ -8874,6 +8947,123 @@ mod tests {
         );
         assert_eq!(super::fit_status(status, 19., &measure), "kept the edit");
         assert_eq!(super::fit_status(status, 10., &measure), "kept the…");
+    }
+
+    fn compose_review_fixture(
+        body: &str,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::sync::Arc<fell_core::compose::DraftHub>,
+    ) {
+        use fell_core::compose::{DraftFields, DraftHub, DraftSession};
+
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("draft");
+        std::fs::create_dir(&folder).unwrap();
+        let session = DraftSession::testing_create_local(
+            folder.clone(),
+            "draft",
+            fell_core::AccountId("local".into()),
+            DraftFields::default(),
+            body,
+        )
+        .unwrap();
+        let hub = std::sync::Arc::new(DraftHub::new());
+        hub.insert(session);
+        (root, folder, hub)
+    }
+
+    #[test]
+    fn compose_review_regressions_click_a_tinted_item_in_source_coordinates() {
+        use gpui::{Modifiers, point, px};
+
+        let (_root, folder, hub) = compose_review_fixture(
+            "Review
+
+- Old body
+- Untouched
+",
+        );
+        hub.with_session("draft", |draft| {
+            draft
+                .edit(
+                    draft.revision(),
+                    "Old body",
+                    "[Fresh](https://example.test) body  ",
+                )
+                .unwrap();
+        });
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.start_editing();
+            view.editor.row = 0;
+            view.editor.col = 0;
+            view
+        });
+
+        for (selector, row, col) in [
+            ("compose-list-source-2", 2, 3),
+            ("compose-list-source-3", 3, 2),
+        ] {
+            let item = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(
+                point(item.left() + px(2.), item.top() + item.size.height * 0.5),
+                Modifiers::default(),
+            );
+            view.update(cx, |view, _| {
+                assert_eq!((view.editor.row, view.editor.col), (row, col));
+            });
+        }
+    }
+
+    #[test]
+    fn compose_review_regressions_reopening_auto_focus_still_follows_arrivals() {
+        let (_root, folder, hub) = compose_review_fixture(
+            "Original heading
+
+Original detail
+",
+        );
+        hub.with_session("draft", |draft| {
+            draft
+                .edit(draft.revision(), "Original heading", "New heading")
+                .unwrap();
+        });
+        let mut app = gpui::TestAppContext::single();
+        let previous = {
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub.clone(), "draft", folder.clone(), cx);
+                view.start_editing();
+                view
+            });
+            view.update(cx, |view, _| view.focused_hunk.unwrap())
+        };
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub.clone(), "draft", folder, cx);
+            view.start_editing();
+            view
+        });
+        let new = hub
+            .with_session("draft", |draft| {
+                draft
+                    .edit(draft.revision(), "Original detail", "New detail")
+                    .unwrap();
+                draft
+                    .snapshot()
+                    .hunks
+                    .into_iter()
+                    .find(|hunk| hunk.id != previous)
+                    .unwrap()
+                    .id
+            })
+            .unwrap();
+        view.update(cx, |view, _| {
+            view.sync_from_hub();
+            assert_eq!(view.focused_hunk, Some(new));
+            assert_eq!(view.editor.lines[view.editor.row], "New detail");
+        });
     }
 
     #[test]
