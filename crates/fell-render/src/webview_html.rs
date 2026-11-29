@@ -32,7 +32,7 @@ pub const READER_MARKER_GAP: f32 = 6.;
 
 /// A tabular digit for each character of the decimal label, including its dot.
 pub fn reader_decimal_indent(digits: u32, digit_width: f32) -> f32 {
-    READER_LIST_INDENT.max(((digits + 1) as f32 * digit_width).ceil() + READER_MARKER_GAP)
+    READER_LIST_INDENT.max(((digits as f32 + 1.) * digit_width).ceil() + READER_MARKER_GAP)
 }
 
 /// Typography and colors shared with the native reader for colorless mail.
@@ -77,9 +77,9 @@ fn web_page(content: &str, scheme: &str, body_css: &str, link_css: &str) -> Stri
     color: color-mix(in srgb, currentColor 65%, gray) !important;
   }}
   span[data-fell-image-tile] {{
-    display: var(--fell-reader-image-display, inline-block);
+    display: inline-block;
     position: relative;
-    vertical-align: baseline;
+    vertical-align: var(--fell-reader-image-align, baseline);
     text-decoration: none;
     overflow: hidden;
     width: min(100%, var(--fell-tile-width, 120px));
@@ -444,8 +444,8 @@ impl WebMail {
                      :where(:is(p, ul, ol):last-child) {{ margin-block-end: 0; }}
                      :where([data-fell-reader-list-intro], [data-fell-reader-prose]:not(body[data-fell-collapsed] [data-fell-folded]) + :is(ul, ol)) {{ margin-block-start: {paragraph_gap}px; }}
                      :where([data-fell-reader-compact-list]) {{ padding-inline-start: {READER_LIST_INDENT}px; }}
-                     :where(img[data-fell-reader-image]) {{ display: block; }}
-                     :where(span[data-fell-reader-image]) {{ --fell-reader-image-display: block; }}
+                     :where(img[data-fell-reader-image]) {{ vertical-align: top; }}
+                     :where(span[data-fell-reader-image]) {{ --fell-reader-image-align: top; }}
                      li + li {{ margin-top: {READER_LIST_GAP}px; }}
                      li > :is(ul, ol) {{ margin-block: 8px 0; }}
                      [data-fell-reader-extra-break] {{ display: none; }}
@@ -944,6 +944,16 @@ fn decimal_list_digits(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> Opti
         || !plain_list_element(element)
         || element.attr("reversed").is_some()
         || in_table(node)
+        || node
+            .ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .any(|ancestor| {
+                let element = ancestor.value();
+                element.attr("hidden").is_some()
+                    || html::style_declarations(element).iter().any(|rule| {
+                        rule.name == "list-style" || rule.name.starts_with("list-style-")
+                    })
+            })
     {
         return None;
     }
@@ -2573,6 +2583,13 @@ mod tests {
             estimate(&intro) - estimate(&reset),
             24. + layout::READER_BOTTOM_PAD
         );
+    }
+
+    #[test]
+    fn an_inherited_author_list_style_keeps_its_own_markers() {
+        let html = "<div style='list-style-type:lower-alpha'><ol><li>One</li></ol></div>";
+        assert!(!WebMail::prepare(html).has_reader_decimal_lists());
+        assert!(WebMail::prepare("<ol><li>One</li></ol>").has_reader_decimal_lists());
     }
 
     #[test]

@@ -2378,25 +2378,49 @@ mod tests {
             }
         }
         let big = fell_render::WebTextStyle { size: 22., ..style };
+        let numbered = numbered.replace(
+            "Bring a spare lantern and the paper tide chart.",
+            "<a href='https://harbor.test/lantern'>Bring a spare lantern and the paper tide chart.</a>",
+        );
         let body = prepare(&numbered);
         let shot = colorless_snapshot(body.web.page_with_style("light", Some(&big), |_| None), 600);
-        let [text_x, text_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
+        let [text_x, ..] = css_rect(&shot, shot.links[1].rects[0]);
         assert!(
             (58. ..=60.).contains(&text_x),
             "large marker gutter {text_x}"
         );
-        let pixels = shot.image.as_bytes(0).unwrap().as_chunks::<4>().0;
-        let marker_pixels = pixels
-            .chunks_exact(shot.width as usize)
-            .skip(text_y as usize)
-            .take(25)
-            .flat_map(|row| &row[..text_x as usize - 6])
-            .filter(|pixel| pixel[3] > 0)
-            .count();
-        assert!(
-            marker_pixels > 100,
-            "visible 100. marker: {marker_pixels} pixels"
+        let literal = format!(
+            "<style>ol {{ padding-inline-start: {text_x}px }}
+                ol > li {{ position: relative; list-style: none }}
+                ol > li::before {{ position: absolute; inset-inline-end: calc(100% + 6px);
+                    top: 0; white-space: nowrap; font-variant-numeric: tabular-nums }}
+                ol > li:first-child::before {{ content: '100.' }}
+                ol > li:nth-child(2)::before {{ content: '101.' }}</style>{numbered}"
         );
+        let literal = prepare(&literal);
+        let reference = colorless_snapshot(
+            literal.web.page_with_style("light", Some(&big), |_| None),
+            600,
+        );
+        let marker = |picture: &Snapshot, link: usize| {
+            let [x, y, ..] = css_rect(picture, picture.links[link].rects[0]);
+            picture
+                .image
+                .as_bytes(0)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .chunks_exact(picture.width as usize)
+                .skip(y as usize)
+                .take(25)
+                .flat_map(|row| row[..x as usize - 6].iter().map(|pixel| pixel[3]))
+                .collect::<Vec<_>>()
+        };
+        for link in [1, 2] {
+            let pixels = marker(&shot, link);
+            assert!(pixels.iter().filter(|alpha| **alpha > 0).count() > 100);
+            assert!(pixels == marker(&reference, link), "marker {}.", 99 + link);
+        }
     }
 
     fn check_authored_paragraph_end_height() {
@@ -2440,18 +2464,20 @@ mod tests {
             "<div><br></div><div><a href='https://harbor.test/next'>Meet at the gate.</a></div>",
         );
         let block = source.replace("<img ", "<img style='display:block' ");
-        let inline = source.replace("<img ", "<img style='display:inline-block' ");
+        let baseline = source.replace("<img ", "<img style='vertical-align:baseline' ");
         let layout = |html| {
             let mail = fell_render::WebMail::prepare(html);
             let shot =
                 colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 430);
-            let [_, image_y, image_w, image_h] = css_rect(&shot, shot.links[0].rects[0]);
+            let image = css_rect(&shot, shot.links[0].rects[0]);
             let [_, text_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
-            (image_y, image_w, image_h, text_y)
+            (image, text_y)
         };
         let auto = layout(source);
         assert_eq!(auto, layout(&block));
-        assert_eq!((auto.1, auto.2), (120., 80.));
-        assert!(auto.3 < layout(&inline).3);
+        assert_eq!(&auto.0[2..], &[120., 80.]);
+        assert!(auto.1 < layout(&baseline).1);
+        let centered = format!("<div style='text-align:center'>{source}</div>");
+        assert_eq!(layout(&centered).0, [155., auto.0[1], 120., 80.]);
     }
 }
