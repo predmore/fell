@@ -11,7 +11,7 @@ use crate::{FolderRole, FolderRoles};
 use crate::message::{Address, Message, MessageId};
 
 use super::frontmatter::DraftFields;
-use super::markdown::escape;
+use super::markdown::{Block, BlockBody, Inline, escape, html_to_doc};
 use super::mime::{parse_quote_date, quote_date_at};
 
 /// Which kind of answer a draft starts as.
@@ -95,6 +95,36 @@ impl ReplyParts {
         );
         self.quote_excerpt = true;
     }
+
+    /// Logical lines shown in the excerpt, including nested quoted text.
+    pub(super) fn excerpt_lines(&self) -> Option<usize> {
+        if !self.quote_excerpt {
+            return None;
+        }
+        // The HTML keeps literal `>` lines distinct from quote prefixes.
+        let quote = html_to_doc(&self.quote_html);
+        let count = count_excerpt_lines(quote.blocks.get(1..)?);
+        (count != 0).then_some(count)
+    }
+}
+
+fn count_excerpt_lines(blocks: &[Block]) -> usize {
+    let lines = |text: &str| text.lines().filter(|line| !line.trim().is_empty()).count();
+    blocks
+        .iter()
+        .map(|block| match &block.body {
+            BlockBody::Quote { blocks } => count_excerpt_lines(blocks),
+            BlockBody::Code { text } => lines(text),
+            BlockBody::Paragraph { inlines } => inlines
+                .iter()
+                .map(|inline| match inline {
+                    Inline::Text(text) => lines(text),
+                    _ => 0,
+                })
+                .sum(),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// A reply or forward, ready to start as a draft.
@@ -525,11 +555,20 @@ fn quote_html<'a>(intro: &str, lines: impl Iterator<Item = (usize, &'a str)>) ->
 fn quoted_paragraphs<'a>(lines: impl Iterator<Item = (usize, &'a str)>, out: &mut String) {
     let mut depth = 0;
     let mut paragraph = Vec::new();
-    for (level, text) in lines.chain(std::iter::once((0, ""))) {
-        let gap = text.trim().is_empty();
-        if level != depth || gap {
-            render_quote_paragraph(out, &paragraph);
+    let mut blank_lines = Vec::new();
+    let mut preformatted = false;
+    for (level, text) in lines {
+        let blank = text.trim().is_empty();
+        if preformatted && blank {
+            // Keep blank lines between indented lines at this depth.
+            blank_lines.push(text);
+            continue;
+        }
+        let indented = text.starts_with("    ") || text.starts_with('\t');
+        if level != depth || blank || indented != preformatted {
+            render_quote_paragraph(out, &paragraph, preformatted);
             paragraph.clear();
+            blank_lines.clear();
         }
         while depth < level {
             out.push_str("<blockquote>");
@@ -539,23 +578,28 @@ fn quoted_paragraphs<'a>(lines: impl Iterator<Item = (usize, &'a str)>, out: &mu
             out.push_str("</blockquote>");
             depth -= 1;
         }
-        if !gap {
+        if !blank {
+            paragraph.append(&mut blank_lines);
             paragraph.push(text);
         }
+        preformatted = !blank && indented;
+    }
+    render_quote_paragraph(out, &paragraph, preformatted);
+    for _ in 0..depth {
+        out.push_str("</blockquote>");
     }
 }
 
-fn render_quote_paragraph(out: &mut String, lines: &[&str]) {
+fn render_quote_paragraph(out: &mut String, lines: &[&str], preformatted: bool) {
     if lines.is_empty() {
         return;
     }
-    let pre = lines
-        .iter()
-        .any(|line| line.starts_with("    ") || line.contains('\t') || line.trim().contains("   "));
-    let wrapped = lines.iter().any(|line| line.starts_with(' '));
-    let (tag, separator, close) = if pre {
+    let (tag, separator, close) = if preformatted {
         (QUOTE_PRE, "\n", "</pre>")
-    } else if wrapped {
+    } else if lines
+        .iter()
+        .any(|line| line.starts_with(' ') || line.contains('\t'))
+    {
         (QUOTE_WRAPPED, "<br>", "</p>")
     } else {
         ("p", "<br>", "</p>")
@@ -565,7 +609,7 @@ fn render_quote_paragraph(out: &mut String, lines: &[&str]) {
         if index > 0 {
             out.push_str(separator);
         }
-        out.push_str(&escape(if pre { line } else { line.trim_end() }));
+        out.push_str(&escape(if preformatted { line } else { line.trim_end() }));
     }
     out.push_str(close);
 }
@@ -1230,6 +1274,8 @@ mod tests {
         );
         assert!(start.parts.quote_excerpt);
         assert!(!whole.parts.quote_excerpt);
+        assert_eq!(start.parts.excerpt_lines(), Some(3));
+        assert_eq!(whole.parts.excerpt_lines(), None);
         // Everything else is the reply's as before.
         assert_eq!(start.fields, whole.fields);
         assert_eq!(start.parts.references, whole.parts.references);
@@ -1254,7 +1300,7 @@ mod tests {
             "On a day, Ada wrote:\n> Here:\n>     if x < 3:\n>         > threshold\n>\n> A\t\tC\n>\n> ```sh\n>> & hi\n> ```\n"
         );
         assert!(html.contains("    if x &lt; 3:\n        &gt; threshold</pre>"));
-        assert!(html.contains(">A\t\tC</pre>"));
+        assert!(html.contains(&format!("<{QUOTE_WRAPPED}>A\t\tC</p>")));
         assert!(html.contains("<p>```sh<br>&gt; &amp; hi<br>```</p>"));
         assert_eq!(html.matches("<blockquote>").count(), 1);
         let doc = super::super::html_to_doc(&html);
@@ -1262,7 +1308,7 @@ mod tests {
             panic!("preformatted lines should stay inside the quote");
         };
         assert!(matches!(
-            blocks[0].body,
+            blocks[1].body,
             super::super::BlockBody::Code { .. }
         ));
     }
@@ -1283,7 +1329,7 @@ mod tests {
         assert!(
             reply
                 .quote_html
-                .contains("&gt; &lt; in history\nA\t\tC</pre>")
+                .contains("&gt; &lt; in history<br>A\t\tC</p>")
         );
         assert_eq!(reply.quote_html.matches("<blockquote>").count(), 2);
         assert!(reply.quote_excerpt);
@@ -1295,7 +1341,7 @@ mod tests {
             let body = format!("{delimiter}\n\n> Name:\tAda\n> Role:\tLead");
             let (_, html) = quote_body("On a day, Ada wrote:", &body);
             assert!(html.contains(&format!(
-                "<blockquote><{QUOTE_PRE}>Name:\tAda\nRole:\tLead</pre></blockquote>"
+                "<blockquote><{QUOTE_WRAPPED}>Name:\tAda<br>Role:\tLead</p></blockquote>"
             )));
         }
     }
@@ -1336,6 +1382,40 @@ mod tests {
     fn normal_sentence_spacing_and_blank_lines_stay_prose() {
         let (_, html) = quote_body("On a day, Ada wrote:", "Thanks.  See you at 5.  \n\t\nAda");
         assert!(html.contains("<blockquote><p>Thanks.  See you at 5.</p><p>Ada</p></blockquote>"));
+    }
+
+    #[test]
+    fn a_prose_introduction_stays_separate_from_indented_code() {
+        let (_, html) = quote_body("On a day, Ada wrote:", "Please run:\n    npm test");
+        assert!(html.contains(&format!(
+            "<p>Please run:</p><{QUOTE_PRE}>    npm test</pre>"
+        )));
+    }
+
+    #[test]
+    fn spaces_inside_an_ordinary_sentence_stay_prose() {
+        let (_, html) = quote_body("On a day, Ada wrote:", "See you   then.");
+        assert!(html.contains("<blockquote><p>See you   then.</p></blockquote>"));
+    }
+
+    #[test]
+    fn indented_code_keeps_internal_blank_and_whitespace_only_lines() {
+        let body = "    first()\n\n \t \n\tsecond()\n\nAfterward.";
+        let (_, html) = quote_body("On a day, Ada wrote:", body);
+        assert!(html.contains(&format!(
+            "<{QUOTE_PRE}>    first()\n\n \t \n\tsecond()</pre><p>Afterward.</p>"
+        )));
+    }
+
+    #[test]
+    fn an_excerpt_counts_literal_greater_than_lines_and_skips_blank_lines() {
+        let mut reply = ReplyParts::default();
+        reply.quote_excerpt(
+            &parent(),
+            0,
+            &excerpt([(0, ">"), (0, ""), (2, ">"), (2, "More.")]),
+        );
+        assert_eq!(reply.excerpt_lines(), Some(3));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use super::{Inbox, Overlay, Pane, key_from};
-use crate::keymap::KeyId;
+use crate::keymap::{self, Action, KeyId, SeqMatch};
 use crate::render::{SelectionMove as Move, VisualKind};
 
 /// Space kept between the visual head's line and the reader's edges.
@@ -100,10 +100,42 @@ impl Inbox {
         cx.notify();
     }
 
-    /// The right-click menu over a selection.
+    /// The reply key, when it will answer the same message as the menu.
+    fn selection_reply_key(&self, group: &str, note_visible: bool) -> Option<KeyId> {
+        if self.session.overlay != Overlay::None
+            || !self.session.chord.is_empty()
+            || !self.search_conversation_live()
+            || self.open_thread.is_none()
+            || self.open_thread != self.session.cursor_id
+        {
+            return None;
+        }
+        let keymap = &self.session.keymap;
+        keymap
+            .bindings_for(Action::Reply)
+            .into_iter()
+            .find_map(|binding| {
+                let [key] = binding.keys.as_slice() else {
+                    return None;
+                };
+                let resolved = keymap.first_chord_key(*key);
+                if keymap::match_seq(keymap, &[resolved]) != SeqMatch::Action(Action::Reply)
+                    || self.session.note_takes_key(*key, note_visible)
+                {
+                    return None;
+                }
+                self.session
+                    .reply_target_at(self.message_cursor_for_key(*key))
+                    .filter(|target| target.id == group)
+                    .map(|_| *key)
+            })
+    }
+
+    /// The right-click menu over a selection or link.
     pub(super) fn reader_selection_menu(
         &mut self,
         reader_shown: bool,
+        note_visible: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Deferred> {
@@ -117,46 +149,52 @@ impl Inbox {
         if frame.animating {
             window.request_animation_frame();
         }
-        let (at, alpha, live) = match (frame.open, frame.leaving) {
-            (Some((at, alpha)), _) => (at, alpha, true),
-            (None, Some((at, alpha))) => (at, alpha, false),
+        let (target, alpha, live) = match (frame.open, frame.leaving) {
+            (Some((target, alpha)), _) => (target, alpha, true),
+            (None, Some((target, alpha))) => (target, alpha, false),
             (None, None) => return None,
         };
         let theme = &self.theme;
         let surface = theme.recipient_surface;
         let hovered_row = self.reader_selection.menu_hovered().filter(|_| live);
-        // `r` does the same only when it answers the selection's message;
-        // otherwise it answers another one and quotes all of it.
-        let selection_message = self.reader_selection.group();
-        // An agent note's suggestion can own the key too.
-        let note_takes_reply = self
-            .session
-            .keymap
-            .bindings_for(crate::keymap::Action::Reply)
-            .iter()
-            .filter_map(|binding| binding.keys.first().copied())
-            .any(|key| self.session.note_takes_key(key));
-        let r_quotes = !note_takes_reply
-            && self
-                .session
-                .reply_target()
-                .zip(selection_message.as_ref())
-                .is_some_and(|(target, group)| target.id == group.as_ref());
-        let reply_key = if r_quotes {
-            crate::keymap::binding_text(&self.session.keymap, crate::keymap::Action::Reply)
-        } else {
-            String::new()
-        };
+        if live && target.has_text && self.session.note().is_some() {
+            // Wheel and layout changes can alter what the note's next
+            // prepaint finds, even with a settled menu on screen.
+            let inbox = cx.weak_entity();
+            window.defer(cx, move |_, cx| {
+                let _ = inbox.update(cx, |inbox, cx| {
+                    if inbox.note_in_view() != note_visible {
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        let reply_key = self
+            .reader_selection
+            .group()
+            .and_then(|group| self.selection_reply_key(group.as_ref(), note_visible))
+            .map(|key| keymap::key_label(key, &self.session.keymap.leader_name));
         let rows = [
-            (
-                "Copy",
-                crate::keymap::key_label(crate::keymap::KeyId::Ctrl('c'), ""),
-                MenuItem::Copy,
-            ),
-            ("Reply with quote", reply_key, MenuItem::Reply),
+            target.has_text.then(|| {
+                (
+                    "Copy",
+                    self.session
+                        .chord
+                        .is_empty()
+                        .then(|| keymap::key_label(KeyId::Ctrl('c'), "")),
+                    MenuItem::Copy,
+                )
+            }),
+            target
+                .link
+                .map(|link| ("Copy link", None, MenuItem::CopyLink(link))),
+            target
+                .has_text
+                .then_some(("Reply with quote", reply_key, MenuItem::Reply)),
         ];
         let rows = rows
             .into_iter()
+            .flatten()
             .enumerate()
             .map(|(index, (name, key, item))| {
                 // Hover is tracked here, not left to a style: the row's text
@@ -174,7 +212,9 @@ impl Inbox {
                     .rounded(px(4.))
                     .text_color(rgb(label))
                     .child(name)
-                    .child(div().text_color(rgb(key_color)).child(key))
+                    .when_some(key, |row, key| {
+                        row.child(div().text_color(rgb(key_color)).child(key))
+                    })
                     .when(hovered, |row| row.bg(rgb(theme.recipient_selection)))
                     .when(live, |row| {
                         row.on_hover(cx.listener(move |inbox, hovered: &bool, _, cx| {
@@ -183,7 +223,7 @@ impl Inbox {
                         }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |inbox, _, _, cx| {
-                            inbox.menu_item(item, cx);
+                            inbox.menu_item(&item, cx);
                             cx.stop_propagation();
                         }))
                     })
@@ -209,23 +249,30 @@ impl Inbox {
                     }))
             })
             .children(rows);
-        let at = at + gpui::point(px(2.), px(2.));
+        let at = target.at + gpui::point(px(2.), px(2.));
         Some(deferred(anchored().position(at).snap_to_window().child(menu)).with_priority(2))
     }
 }
 
 /// A row of the right-click menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuItem {
     Copy,
+    CopyLink(std::sync::Arc<str>),
     Reply,
 }
 
 impl Inbox {
-    fn menu_item(&mut self, item: MenuItem, cx: &mut Context<Self>) {
+    fn menu_item(&mut self, item: &MenuItem, cx: &mut Context<Self>) {
         match item {
             MenuItem::Copy => {
                 self.copy_reader_selection(cx);
+            }
+            MenuItem::CopyLink(link) => {
+                self.reader_selection.close_menu();
+                cx.write_to_clipboard(ClipboardItem::new_string(link.to_string()));
+                self.session.show_toast("Copied link", false);
+                self.expire_action_notice(cx);
+                cx.notify();
             }
             MenuItem::Reply => {
                 self.reader_selection.close_menu();
@@ -407,7 +454,17 @@ impl Inbox {
                     .reader_selection
                     .visual_move(Move::MessageStart, 1, window)
                 {
-                    self.reveal_reader_line(line);
+                    let card_top = self.reader_selection.group().and_then(|group| {
+                        let index = self
+                            .session
+                            .messages
+                            .iter()
+                            .position(|message| message.id == group.as_ref())?;
+                        self.conv_scroll
+                            .bounds_for_item(index + usize::from(self.conv_note_slot))
+                            .map(|card| card.top() + super::clamped_offset(&self.conv_scroll))
+                    });
+                    self.reveal_reader_line_with_top(line, card_top);
                 }
                 cx.notify();
             } else {
@@ -525,16 +582,29 @@ impl Inbox {
 
     /// Glide the conversation so the visual head's line stays in view.
     fn reveal_reader_line(&mut self, line: gpui::Bounds<gpui::Pixels>) {
+        self.reveal_reader_line_with_top(line, None);
+    }
+
+    fn reveal_reader_line_with_top(
+        &mut self,
+        line: gpui::Bounds<gpui::Pixels>,
+        card_top: Option<gpui::Pixels>,
+    ) {
         self.release_landing();
         let view = self.conv_scroll.bounds();
         let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
-        let delta = if line.bottom() > view.bottom() - margin {
+        let mut delta = if line.bottom() > view.bottom() - margin {
             line.bottom() - (view.bottom() - margin)
         } else if line.top() < view.top() + margin {
             line.top() - (view.top() + margin)
         } else {
-            return;
+            px(0.)
         };
+        if let Some(top) = card_top
+            && line.bottom() - top <= view.size.height
+        {
+            delta = delta.clamp(line.bottom() - view.bottom(), top - view.top());
+        }
         let offset = f32::from(self.conv_scroll.offset().y);
         let max = f32::from(self.conv_scroll.max_offset().height);
         let target = (offset - f32::from(delta)).clamp(-max, 0.);

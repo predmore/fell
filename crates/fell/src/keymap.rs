@@ -178,7 +178,7 @@ impl Action {
             }
             Self::Notifications(NotificationMode::Off) => "Notifications: Off",
             Self::CycleDensity => "Change list density",
-            Self::ToggleSelect => "Toggle select",
+            Self::ToggleSelect => "Select conversation",
             Self::Visual => "Select a range of conversations",
             Self::FullWidth => "Full-width conversation",
             Self::ToggleWebView => "Toggle web view",
@@ -406,6 +406,14 @@ impl Keymap {
         self.attachment_bindings
             .iter()
             .find_map(|&(binding, action)| (binding == key).then_some(action))
+    }
+
+    pub fn first_chord_key(&self, key: KeyId) -> KeyId {
+        if key == self.leader {
+            KeyId::Leader
+        } else {
+            key
+        }
     }
 
     pub fn bindings_for(&self, action: Action) -> Vec<&Binding> {

@@ -1053,11 +1053,13 @@ impl Session {
     /// the conversation, or the latest when the list has focus. None on a
     /// draft row or before the conversation is read.
     pub fn reply_target(&self) -> Option<&ConvMessage> {
-        if self.cursor_draft().is_some() || self.cursor_thread().is_none() {
-            return None;
-        }
+        self.reply_target_at(self.message_cursor)
+    }
+
+    pub fn reply_target_at(&self, message_cursor: usize) -> Option<&ConvMessage> {
+        self.cursor_thread().filter(|row| row.draft.is_none())?;
         match self.pane {
-            Pane::Conversation => self.messages.get(self.message_cursor),
+            Pane::Conversation => self.messages.get(message_cursor),
             Pane::List => self.messages.last(),
         }
     }
@@ -2168,10 +2170,14 @@ impl Session {
     }
 
     pub fn on_key(&mut self, key: KeyId, page_rows: usize) -> Step {
+        self.on_key_in_view(key, page_rows, true)
+    }
+
+    pub fn on_key_in_view(&mut self, key: KeyId, page_rows: usize, note_visible: bool) -> Step {
         if key == KeyId::Escape {
             self.startup_crash_notice = None;
         }
-        self.apply_input(|session| session.handle_key(key, page_rows))
+        self.apply_input(|session| session.handle_key(key, page_rows, note_visible))
     }
 
     fn apply_input(&mut self, apply: impl FnOnce(&mut Self) -> Step) -> Step {
@@ -2195,7 +2201,7 @@ impl Session {
         self.deferred_read = None;
     }
 
-    fn handle_key(&mut self, key: KeyId, page_rows: usize) -> Step {
+    fn handle_key(&mut self, key: KeyId, page_rows: usize, note_visible: bool) -> Step {
         if let Some((target, notice)) = self.confirm_attachment.take()
             && notice == self.toast_generation
             && self.focused_attachment() == Some(&target)
@@ -2262,9 +2268,7 @@ impl Session {
                     };
                 }
             }
-            if self.focused_attachment().is_none()
-                && let Some(note) = self.accept_note_key(key)
-            {
+            if let Some(note) = self.accept_note_key(key, note_visible) {
                 return Step {
                     note: Some(note),
                     ..Step::default()
@@ -2297,6 +2301,11 @@ impl Session {
             self.count.clear();
             return step;
         }
+        let key = if self.chord.is_empty() {
+            self.keymap.first_chord_key(key)
+        } else {
+            key
+        };
         if self.chord.is_empty()
             && let KeyId::Char(ch) = key
             && ch.is_ascii_digit()
@@ -2308,11 +2317,6 @@ impl Session {
             }
             return step;
         }
-        let key = if self.chord.is_empty() && key == self.keymap.leader {
-            KeyId::Leader
-        } else {
-            key
-        };
         let mut seq = self.chord.clone();
         seq.push(key);
         match keymap::match_seq(&self.keymap, &seq) {
@@ -4893,6 +4897,22 @@ mod tests {
         );
         let second = session.on_key(KeyId::Char('L'), 10).note.unwrap();
         assert_eq!(second.decision, NoteDecision::Accept(1));
+        let r = KeyId::Char('r');
+        assert!(session.note_takes_key(r, true));
+        assert!(!session.note_takes_key(r, false));
+        assert!(session.on_key_in_view(r, 10, false).note.is_none());
+        session.set_messages(vec![attachment_message(true)]);
+        session.perform(Action::FocusAttachments, 10);
+        assert!(session.focused_attachment().is_some());
+        assert!(!session.note_takes_key(r, true));
+        assert_eq!(
+            session.on_key_in_view(r, 10, true).reply,
+            Some(ReplyKind::Reply)
+        );
+        session.leave_attachments();
+        session.on_key(KeyId::Space, 10);
+        assert!(!session.note_takes_key(r, true));
+        session.on_key(KeyId::Escape, 10);
         let reply = session.on_key(KeyId::Char('r'), 10).note.unwrap();
         assert!(reply.reply);
         session.agent_notes.resolved(&first);
@@ -6195,6 +6215,29 @@ mod tests {
         session.on_key(KeyId::Backspace, 4);
         assert!(session.chord.is_empty());
         assert!(!session.which_visible);
+    }
+
+    #[test]
+    fn a_numeric_leader_opens_which_key_even_after_a_count_digit() {
+        for leader in ['0', '2'] {
+            let mut session = Session::new(
+                "Caleb",
+                "me@x",
+                SyncKind::FixtureOffline,
+                keymap_from_text(&format!("leader = \"{leader}\"\nwhich_key_ms = 0\n")).unwrap(),
+            );
+            session.set_threads(vec![row("a"), row("b")]);
+            for pane in [Pane::List, Pane::Conversation] {
+                session.pane = pane;
+                session.on_key(KeyId::Char('3'), 4);
+                assert!(session.on_key(KeyId::Char(leader), 4).arm_which);
+                assert_eq!(session.chord, [KeyId::Leader]);
+                assert_eq!(session.count, "3");
+                assert!(session.which_visible);
+                session.on_key(KeyId::Escape, 4);
+                session.count.clear();
+            }
+        }
     }
 
     #[test]

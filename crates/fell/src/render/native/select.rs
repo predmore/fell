@@ -14,6 +14,7 @@ use std::{
     cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::Instant,
 };
 
@@ -559,18 +560,17 @@ impl Leaf {
 
     /// The visual line holding `offset`, and its byte range.
     fn line_of(&self, offset: usize) -> (usize, Range<usize>) {
-        let count = self.line_count();
-        let mut line = 0;
-        for at in 0..count {
-            if self.line_range(at).start <= offset {
-                line = at;
-            } else {
-                break;
-            }
-        }
-        if count == 0 {
+        if self.line_count() == 0 {
             return (0, offset..offset);
         }
+        let line = match &self.lines {
+            Lines::Mail { wrapped, .. } => wrapped
+                .lines
+                .partition_point(|line| line.range.start <= offset),
+            Lines::Pre { rows, .. } => rows.partition_point(|(range, _)| range.start <= offset),
+            Lines::Snapshot(_) => 1,
+        }
+        .saturating_sub(1);
         (line, self.line_range(line))
     }
 
@@ -796,31 +796,50 @@ struct Press {
     /// Where in the text it was pressed: only a press on text can start a
     /// drag, and it starts there even if the text scrolls first.
     anchor: Option<TextPoint>,
-    /// A press in the gap between two paragraphs: the end of the one above
-    /// and the start of the one below. A drag starts at the edge it moves
-    /// toward, so the empty gap is never selected.
-    gap: Option<(TextPoint, TextPoint)>,
+    gap: Option<GapPress>,
+}
+
+/// The edges of the gap, with the anchor fixed after the first exit.
+struct GapPress {
+    above: TextPoint,
+    below: TextPoint,
+    anchored: bool,
+}
+
+struct NonText {
+    bounds: Bounds<Pixels>,
+    /// Index of the following text leaf in document order.
+    next_leaf: usize,
 }
 
 /// The right-click menu: where it opened, and its fade once drawn.
 struct Menu {
-    at: Point<Pixels>,
+    target: MenuTarget,
     fade: Option<Transition>,
     drawn: bool,
     /// The row under the pointer.
     hovered: Option<usize>,
 }
 
+#[derive(Clone)]
+pub(crate) struct MenuTarget {
+    pub at: Point<Pixels>,
+    pub has_text: bool,
+    pub link: Option<Arc<str>>,
+}
+
 /// What the inbox draws of the menu this frame.
 pub(crate) struct MenuFrame {
-    pub open: Option<(Point<Pixels>, f32)>,
-    pub leaving: Option<(Point<Pixels>, f32)>,
+    pub open: Option<(MenuTarget, f32)>,
+    pub leaving: Option<(MenuTarget, f32)>,
     pub animating: bool,
 }
 
 #[derive(Default)]
 struct State {
     leaves: Vec<Leaf>,
+    link_hitboxes: Vec<(Hitbox, Arc<str>)>,
+    non_text: Vec<NonText>,
     index: std::collections::HashMap<LeafId, usize>,
     /// The last frame drew the reader: its leaves are what is on screen.
     scoped: bool,
@@ -836,7 +855,7 @@ struct State {
     press: Option<Press>,
     pointer: Option<Point<Pixels>>,
     menu: Option<Menu>,
-    menu_leaving: Option<(Point<Pixels>, f32, Option<Transition>)>,
+    menu_leaving: Option<(MenuTarget, f32, Option<Transition>)>,
     /// Keyboard visual mode, while on.
     visual: Option<visual::Visual>,
     /// `v` before the reader drew: start in this message once it is drawn,
@@ -995,15 +1014,19 @@ impl ReaderSelection {
         {
             state.menu_leaving = None;
         }
-        let open = state
-            .menu
-            .as_ref()
-            .map(|menu| (menu.at, motion::progress(menu.fade.as_ref(), now)));
+        let open = state.menu.as_ref().map(|menu| {
+            (
+                menu.target.clone(),
+                motion::progress(menu.fade.as_ref(), now),
+            )
+        });
         let leaving = state
             .menu_leaving
             .as_ref()
-            .and_then(|(at, shown, fade)| Some((*at, shown * fade.as_ref()?.remaining(now))));
-        let animating = open.is_some_and(|(_, alpha)| alpha < 1.) || leaving.is_some();
+            .and_then(|(target, shown, fade)| {
+                Some((target.clone(), shown * fade.as_ref()?.remaining(now)))
+            });
+        let animating = open.as_ref().is_some_and(|(_, alpha)| *alpha < 1.) || leaving.is_some();
         MenuFrame {
             open,
             leaving,
@@ -1107,7 +1130,7 @@ impl State {
             let shown = self
                 .now
                 .map_or(1., |now| motion::progress(menu.fade.as_ref(), now));
-            self.menu_leaving = Some((menu.at, shown, None));
+            self.menu_leaving = Some((menu.target, shown, None));
         }
     }
 
@@ -1343,7 +1366,11 @@ impl State {
                 dragging: false,
                 group: self.leaves[above].group.clone(),
                 anchor: Some(self.point(above, end)),
-                gap: Some((self.point(above, end), self.point(below, 0))),
+                gap: Some(GapPress {
+                    above: self.point(above, end),
+                    below: self.point(below, 0),
+                    anchored: false,
+                }),
             });
             return;
         }
@@ -1391,8 +1418,6 @@ impl State {
         });
     }
 
-    /// A new selection replaces the old one in place: the old highlight
-    /// fades out under the new one.
     /// The two text elements of one message that `position` lies between,
     /// above and below, when the I-beam reaches across the gap: a gap
     /// between paragraphs, not the space beside an image or a control.
@@ -1425,13 +1450,61 @@ impl State {
                 })
         };
         let (above, below) = (nearest(true)?, nearest(false)?);
-        let (upper, lower) = (self.leaves[above].bounds, self.leaves[below].bounds);
-        if self.leaves[above].group != self.leaves[below].group
-            || lower.top() - upper.bottom() > reach
+        let gap = self.gap_bounds(above, below)?;
+        if self
+            .non_text
+            .iter()
+            .any(|item| item.bounds.intersects(&gap))
         {
             return None;
         }
         Some((above, below))
+    }
+
+    fn gap_bounds(&self, above: usize, below: usize) -> Option<Bounds<Pixels>> {
+        let (upper, lower) = (self.leaves.get(above)?, self.leaves.get(below)?);
+        let left = upper.bounds.left().max(lower.bounds.left());
+        let right = upper.bounds.right().min(lower.bounds.right());
+        let top = upper.bounds.bottom();
+        let height = lower.bounds.top() - top;
+        (upper.keyed()
+            && lower.keyed()
+            && upper.group == lower.group
+            && right > left
+            && height > px(0.)
+            && height <= px(2. * CURSOR_BAND_PX))
+        .then_some(Bounds {
+            origin: point(left, top),
+            size: size(right - left, height),
+        })
+    }
+
+    /// Covered gaps should show the arrow in the space around the image.
+    /// Use the adjacent leaves already laid out, without hitting glyphs.
+    fn covered_gap_bands(&self) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
+        self.non_text
+            .iter()
+            .filter_map(|item| {
+                let gap = self.gap_bounds(item.next_leaf.checked_sub(1)?, item.next_leaf)?;
+                let covered = gap.intersect(&item.bounds);
+                (!covered.is_empty()).then_some((gap, covered))
+            })
+            .flat_map(|(gap, covered)| {
+                let (left, top, right, bottom) = (gap.left(), gap.top(), gap.right(), gap.bottom());
+                [
+                    (left, top, covered.left(), bottom),
+                    (covered.right(), top, right, bottom),
+                    (covered.left(), top, covered.right(), covered.top()),
+                    (covered.left(), covered.bottom(), covered.right(), bottom),
+                ]
+                .into_iter()
+                .filter_map(|(left, top, right, bottom)| {
+                    (right > left && bottom > top).then_some(Bounds {
+                        origin: point(left, top),
+                        size: size(right - left, bottom - top),
+                    })
+                })
+            })
     }
 
     /// Select the word under `position`, if it is over text.
@@ -1462,6 +1535,7 @@ impl State {
         });
     }
 
+    /// The old highlight fades out under the new one.
     fn clear_for_replacement(&mut self) {
         self.clear();
         self.arrive = true;
@@ -1481,11 +1555,6 @@ impl State {
             if (position - press.origin).magnitude() as f32 <= DRAG_THRESHOLD {
                 return false;
             }
-            let start = match &press.gap {
-                Some((_, below)) if position.y > press.origin.y => below.clone(),
-                Some((above, _)) => above.clone(),
-                None => start,
-            };
             press.dragging = true;
             DRAGGED.set(true);
             self.clear_for_replacement();
@@ -1511,30 +1580,53 @@ impl State {
         if !press.dragging {
             return false;
         }
-        let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) else {
+        let Some(selection) = self.current.as_ref() else {
             return false;
         };
-        let mut head = self.point(at, hit.caret);
-        // Still in the gap it started in: nothing is selected yet, so a
-        // drag along the gap does not take its paragraph break.
-        if let Some(gap) = &press.gap
-            && self.gap_at(position).is_some_and(|(above, below)| {
-                (
-                    self.point(above, self.leaves[above].text.len()),
-                    self.point(below, 0),
-                ) == *gap
-            })
-            && let Some(current) = self.current.as_ref()
-        {
-            head = current.anchor.0.clone();
-        }
-        match self.current.as_mut() {
-            Some(current) if current.head != head => {
-                current.head = head;
-                true
+        let gap = press.gap.as_ref().and_then(|gap| {
+            let (upper, _) = self.resolve(&gap.above)?;
+            let (lower, _) = self.resolve(&gap.below)?;
+            Some((
+                gap,
+                self.leaves[upper].bounds,
+                self.leaves[lower].bounds,
+                lower,
+            ))
+        });
+        // Returning to the gap empties the selection, without mistaking
+        // text in a neighboring table cell for the original gap.
+        let in_gap = gap.is_some_and(|(_, upper, lower, _)| {
+            position.y > upper.bottom()
+                && position.y < lower.top()
+                && position.x >= upper.left().max(lower.left())
+                && position.x <= upper.right().min(lower.right())
+        });
+        let (head, gap_anchor) = if in_gap {
+            (selection.anchor.0.clone(), None)
+        } else if let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) {
+            let anchor = gap
+                .filter(|(gap, ..)| !gap.anchored)
+                .map(|(gap, upper, lower, after)| {
+                    if position.y <= upper.bottom() || (position.y < lower.top() && at < after) {
+                        gap.above.clone()
+                    } else {
+                        gap.below.clone()
+                    }
+                });
+            (self.point(at, hit.caret), anchor)
+        } else {
+            return false;
+        };
+        let current = self.current.as_mut().expect("dragging a selection");
+        let changed = current.head != head || gap_anchor.is_some();
+        current.head = head;
+        if let Some(anchor) = gap_anchor {
+            if let Some(gap) = self.press.as_mut().and_then(|press| press.gap.as_mut()) {
+                gap.anchored = true;
             }
-            _ => false,
+            current.anchor = (anchor.clone(), anchor);
         }
+        changed
     }
 
     /// The press ended: returns the selection to put on the primary
@@ -1558,6 +1650,8 @@ impl State {
 
     fn begin_frame(&mut self, now: Instant, motion: Motion, (color, head_color): (u32, u32)) {
         self.leaves.clear();
+        self.link_hitboxes.clear();
+        self.non_text.clear();
         self.index.clear();
         self.scoped = true;
         self.now = Some(now);
@@ -1592,10 +1686,19 @@ impl State {
             .current
             .as_ref()
             .and_then(|current| self.span_of(current));
-        // The reader shows text, but not this selection's: its message
-        // collapsed, its text changed, or another thread opened. A frame
-        // drawing no text at all (a card still opening) keeps it.
-        if self.current_span.is_none() && self.menu.is_some() {
+        // A collapsed or replaced card can take the menu's target away.
+        // A link-only menu belongs at the link where it was opened.
+        let menu_lost = self.menu.as_ref().is_some_and(|menu| {
+            if menu.target.has_text {
+                self.current_span.is_none()
+            } else {
+                !self.link_hitboxes.iter().any(|(hitbox, link)| {
+                    menu.target.link.as_ref() == Some(link)
+                        && hitbox.bounds.contains(&menu.target.at)
+                })
+            }
+        });
+        if menu_lost {
             self.close_menu();
             window.request_animation_frame();
         }
@@ -2024,20 +2127,60 @@ fn with_active<R>(
     result
 }
 
-/// The leaves drawn inside `child` belong to one message.
-pub(crate) struct Group {
-    id: SharedString,
+/// Share the drawn link fragments with the reader's context menu.
+pub(super) fn register_link(
+    target: &Arc<str>,
+    rects: &[Bounds<Pixels>],
+    clip: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let Some(selection) =
+        ACTIVE.with_borrow(|active| active.as_ref().map(|(state, _)| state.clone()))
+    else {
+        return;
+    };
+    selection.0.borrow_mut().link_hitboxes.extend(
+        rects
+            .iter()
+            .map(|rect| rect.intersect(&clip))
+            .filter(|rect| !rect.is_empty())
+            .map(|rect| {
+                (
+                    window.insert_hitbox(rect, HitboxBehavior::Normal),
+                    target.clone(),
+                )
+            }),
+    );
+}
+
+enum RegionKind {
+    Message(SharedString),
+    NonText,
+}
+
+pub(crate) struct Region {
+    kind: RegionKind,
     child: AnyElement,
 }
 
-pub(crate) fn group(id: impl Into<SharedString>, child: AnyElement) -> Group {
-    Group {
-        id: id.into(),
+/// The leaves drawn inside `child` belong to one message.
+pub(crate) fn group(id: impl Into<SharedString>, child: AnyElement) -> Region {
+    Region {
+        kind: RegionKind::Message(id.into()),
         child,
     }
 }
 
-impl IntoElement for Group {
+/// Mark the occupied space between text leaves without registering text.
+pub(super) fn non_text(child: AnyElement) -> AnyElement {
+    Region {
+        kind: RegionKind::NonText,
+        child,
+    }
+    .into_any_element()
+}
+
+impl IntoElement for Region {
     type Element = Self;
 
     fn into_element(self) -> Self {
@@ -2045,7 +2188,7 @@ impl IntoElement for Group {
     }
 }
 
-impl Element for Group {
+impl Element for Region {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -2071,19 +2214,27 @@ impl Element for Group {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
         let child = &mut self.child;
-        let id = self.id.clone();
         let active = ACTIVE.with_borrow(|active| active.as_ref().map(|(state, _)| state.clone()));
-        match active {
-            Some(state) => {
-                with_active(&state, Some(id), || child.prepaint(window, cx));
+        match (&self.kind, active) {
+            (RegionKind::Message(id), Some(state)) => {
+                with_active(&state, Some(id.clone()), || child.prepaint(window, cx));
             }
-            None => {
+            (RegionKind::NonText, Some(state)) => {
+                let bounds = bounds.intersect(&window.content_mask().bounds);
+                if !bounds.is_empty() {
+                    let mut state = state.0.borrow_mut();
+                    let next_leaf = state.leaves.len();
+                    state.non_text.push(NonText { bounds, next_leaf });
+                }
+                child.prepaint(window, cx);
+            }
+            (_, None) => {
                 child.prepaint(window, cx);
             }
         }
@@ -2151,7 +2302,7 @@ impl IntoElement for Scope {
 
 impl Element for Scope {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = (Hitbox, Vec<Hitbox>);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -2179,7 +2330,7 @@ impl Element for Scope {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Hitbox {
+    ) -> Self::PrepaintState {
         self.state
             .0
             .borrow_mut()
@@ -2187,7 +2338,17 @@ impl Element for Scope {
         let child = &mut self.child;
         with_active(&self.state, None, || child.prepaint(window, cx));
         let visible = bounds.intersect(&window.content_mask().bounds);
-        window.insert_hitbox(visible, HitboxBehavior::Normal)
+        let arrows = self
+            .state
+            .0
+            .borrow()
+            .covered_gap_bands()
+            .map(|bounds| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+            .collect();
+        (
+            window.insert_hitbox(visible, HitboxBehavior::Normal),
+            arrows,
+        )
     }
 
     fn paint(
@@ -2196,7 +2357,7 @@ impl Element for Scope {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        hitbox: &mut Hitbox,
+        (hitbox, arrows): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -2211,6 +2372,10 @@ impl Element for Scope {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
             if let Some(scroll) = &self.scroll {
                 self.edge_scroll(scroll, hitbox.bounds, window);
+            }
+        } else {
+            for arrow in arrows {
+                window.set_cursor_style(CursorStyle::Arrow, arrow);
             }
         }
         if self.state.0.borrow().animating() {
@@ -2229,14 +2394,28 @@ impl Element for Scope {
                 }
                 MouseButton::Right => {
                     let mut state = state.0.borrow_mut();
+                    if state.press.is_some() {
+                        return;
+                    }
                     // Nothing selected: the word under the pointer is, as
                     // in other text views, and the menu acts on it.
-                    if !state.has_text() && state.press.is_none() {
+                    if !state.has_text() {
                         state.select_word_at(event.position, window);
                     }
-                    if state.has_text() && state.press.is_none() {
+                    let has_text = state.has_text();
+                    let link = state
+                        .link_hitboxes
+                        .iter()
+                        .rev()
+                        .find(|(hitbox, _)| hitbox.is_hovered(window))
+                        .map(|(_, target)| target.clone());
+                    if has_text || link.is_some() {
                         state.menu = Some(Menu {
-                            at: event.position,
+                            target: MenuTarget {
+                                at: event.position,
+                                has_text,
+                                link,
+                            },
                             fade: None,
                             drawn: false,
                             hovered: None,

@@ -5085,6 +5085,7 @@ impl Inbox {
             return;
         };
         let parent_id = fell_core::MessageId::new(&target.id);
+        self.reader_selection.close_menu();
         // Selected text in the message being answered: the reply quotes
         // just that.
         let excerpt = (!forwarding)
@@ -5667,22 +5668,7 @@ impl Inbox {
                 return;
             }
         }
-        // The wheel moves the viewport without moving message_cursor. j, k,
-        // and q aim at the message now on screen in either pane. Enter and o
-        // do that only while the conversation is focused, so they expand the
-        // message on screen. An open palette, folder filter, or help card
-        // types those keys and must leave the cursor alone.
-        if self.search_conversation_live()
-            && self.session.focused_attachment().is_none()
-            && should_follow_visible(
-                &self.session.overlay,
-                self.session.chord.is_empty(),
-                self.session.pane,
-                key,
-            )
-        {
-            self.follow_visible_message();
-        }
+        self.session.message_cursor = self.message_cursor_for_key(key);
         // A command can re-target the message on screen before it runs.
         let before = self.before_step();
         let page = self.page_rows();
@@ -5698,7 +5684,7 @@ impl Inbox {
         let previous_notice = self.session.toast_generation();
         // When the note has scrolled away, the ordinary mail shortcuts
         // belong to the message the reader can see.
-        self.session.agent_notes.shortcuts_hidden = !self.note_in_view();
+        let note_visible = self.note_in_view();
         self.refresh_settings_availability();
         let step = if let Some(action) = pan_action {
             self.session.count.clear();
@@ -5707,7 +5693,7 @@ impl Inbox {
                 ..Step::default()
             }
         } else {
-            self.session.on_key(key, page)
+            self.session.on_key_in_view(key, page, note_visible)
         };
         self.session
             .dismiss_key_notice(previous_notice, step.undo || self.undo_in_progress());
@@ -6134,27 +6120,44 @@ impl Inbox {
         cx.notify();
     }
 
-    fn follow_visible_message(&mut self) {
-        if self.session.messages.is_empty() {
-            return;
+    /// The wheel can move the viewport without moving the message cursor.
+    /// Keys that act on the visible message resolve their target here.
+    fn message_cursor_for_key(&self, key: KeyId) -> usize {
+        let cursor = self.session.message_cursor;
+        if self.session.messages.is_empty()
+            || key == self.session.keymap.leader
+            || !self.search_conversation_live()
+            || self.session.focused_attachment().is_some()
+            || !should_follow_visible(
+                &self.session.overlay,
+                self.session.chord.is_empty(),
+                self.session.pane,
+                key,
+            )
+        {
+            return cursor;
         }
         let scrolled = self.reveal == (Reveal::Reading { selected: false });
+        // A key settles an in-flight scroll before it acts. The menu
+        // predicts that same destination while the reader is still moving.
+        let offset = self
+            .motion
+            .conv_glide
+            .map_or_else(|| self.conv_scroll.offset().y, |glide| px(glide.to));
         if !scrolled
-            && ScrollAnchor::capture_message(
+            && ScrollAnchor::capture_message_at(
                 &self.conv_scroll,
-                self.session.message_cursor,
+                cursor,
                 usize::from(self.conv_note_slot),
+                offset,
             )
             .is_some()
         {
-            return;
+            return cursor;
         }
-        if let Some(anchor) =
-            ScrollAnchor::capture(&self.conv_scroll, usize::from(self.conv_note_slot))
-            && anchor.index < self.session.messages.len()
-        {
-            self.session.message_cursor = anchor.index;
-        }
+        ScrollAnchor::capture_at(&self.conv_scroll, usize::from(self.conv_note_slot), offset)
+            .filter(|anchor| anchor.index < self.session.messages.len())
+            .map_or(cursor, |anchor| anchor.index)
     }
 
     /// The conversation viewport is scrolled to its end (or does not scroll).
@@ -6886,6 +6889,9 @@ impl Render for Inbox {
             )
         })
         .flatten();
+        // The note's prepaint will measure its new visibility. The context
+        // menu is built before that, from the note that is on screen now.
+        let rendered_note_visible = self.note_in_view();
         let agent_note = self.note_view.frame(now);
         self.conv_note_slot = agent_note.is_some() && !self.session.messages.is_empty();
         let pinnable = note.filter(|_| self.conv_note_slot && self.search_conversation_live());
@@ -7589,7 +7595,7 @@ impl Render for Inbox {
         let background = theme.background;
         let leaving_banner = self.motion.leaving_banner(now);
         let recipient_popup = self.search_recipient_popup(window, cx);
-        let selection_menu = self.reader_selection_menu(panes.1, window, cx);
+        let selection_menu = self.reader_selection_menu(panes.1, rendered_note_visible, window, cx);
         let account_opacity = self.account_opacity(now);
         let account_blend = self
             .session

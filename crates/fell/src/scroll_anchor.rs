@@ -83,27 +83,32 @@ impl ScrollAnchor {
 
     /// Capture the first message with a visible part, including a clipped top.
     pub fn capture(scroll: &ScrollHandle, first_message: usize) -> Option<Self> {
-        Self::capture_where(scroll, first_message, |_| true)
+        Self::capture_at(scroll, first_message, scroll.offset().y)
+    }
+
+    /// As `capture`, using the offset a pending scroll will settle at.
+    pub fn capture_at(scroll: &ScrollHandle, first_message: usize, offset: Pixels) -> Option<Self> {
+        Self::capture_where(scroll, first_message, offset, |_| true)
     }
 
     /// Capture the first message whose header starts inside the viewport.
     pub fn capture_header(scroll: &ScrollHandle, first_message: usize) -> Option<Self> {
-        Self::capture_where(scroll, first_message, |y| y >= px(0.))
+        Self::capture_where(scroll, first_message, scroll.offset().y, |y| y >= px(0.))
     }
 
     fn capture_where(
         scroll: &ScrollHandle,
         first_message: usize,
+        raw_offset: Pixels,
         visible: impl Fn(Pixels) -> bool,
     ) -> Option<Self> {
         let view = scroll.bounds();
         // GPUI clamps wheel deltas during prepaint. Capture the position
         // the wheel would have drawn with the old content.
-        let raw_offset = scroll.offset().y;
-        let offset = clamped_offset(scroll);
-        // top_item uses the raw offset, which can be past the last visible
-        // message if the wheel overshot the bottom.
-        let start = if raw_offset < offset {
+        let offset = clamp_offset(scroll, raw_offset);
+        // top_item uses the scroll handle's current offset, which can be
+        // past the last visible message or short of a pending destination.
+        let start = if raw_offset != scroll.offset().y || raw_offset < offset {
             0
         } else {
             scroll.top_item()
@@ -127,8 +132,18 @@ impl ScrollAnchor {
         index: usize,
         first_message: usize,
     ) -> Option<Self> {
+        Self::capture_message_at(scroll, index, first_message, scroll.offset().y)
+    }
+
+    /// As `capture_message`, using the offset a pending scroll will settle at.
+    pub fn capture_message_at(
+        scroll: &ScrollHandle,
+        index: usize,
+        first_message: usize,
+        offset: Pixels,
+    ) -> Option<Self> {
         let item = scroll.bounds_for_item(first_message + index)?;
-        visible_top(scroll.bounds(), clamped_offset(scroll), item).map(|y| Self {
+        visible_top(scroll.bounds(), clamp_offset(scroll, offset), item).map(|y| Self {
             index,
             y,
             snap_headers: false,
@@ -138,7 +153,11 @@ impl ScrollAnchor {
 }
 
 pub(super) fn clamped_offset(scroll: &ScrollHandle) -> Pixels {
-    scroll.offset().y.clamp(-scroll.max_offset().height, px(0.))
+    clamp_offset(scroll, scroll.offset().y)
+}
+
+fn clamp_offset(scroll: &ScrollHandle, offset: Pixels) -> Pixels {
+    offset.clamp(-scroll.max_offset().height, px(0.))
 }
 
 /// A short, untouched conversation may reveal its newest message after a
@@ -1326,6 +1345,38 @@ impl gpui::Element for LayoutProbe {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn a_projected_capture_uses_the_destination_without_moving_the_reader() {
+        use gpui::{div, prelude::*};
+
+        struct Cards(ScrollHandle);
+        impl gpui::Render for Cards {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .id("cards")
+                    .size(px(100.))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .child(div().h(px(10.)).flex_shrink_0())
+                    .children((0..3).map(|_| div().h(px(80.)).flex_shrink_0()))
+            }
+        }
+        let scroll = ScrollHandle::new();
+        let mut app = gpui::TestAppContext::single();
+        let window: gpui::AnyWindowHandle = app.add_window(|_, _| Cards(scroll.clone())).into();
+        window
+            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        let destination = scroll.bounds().top() - scroll.bounds_for_item(2).unwrap().top() - px(4.);
+        assert_eq!(ScrollAnchor::capture(&scroll, 1).unwrap().index, 0);
+        assert!(ScrollAnchor::capture_message_at(&scroll, 0, 1, destination).is_none());
+        let projected = ScrollAnchor::capture_at(&scroll, 1, destination).unwrap();
+        assert_eq!((projected.index, projected.y), (1, px(-4.)));
+        assert_eq!(scroll.offset().y, px(0.));
+    }
 
     fn web_raster(line: f32) -> crate::render::webview::Snapshot {
         use crate::render::webview::{Snapshot, WebAnchor};

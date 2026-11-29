@@ -3037,10 +3037,13 @@ impl ComposeView {
         } else {
             "Quoted original"
         };
-        let label = if self.quote_open {
-            format!("{what}  ·  Space m q hide")
-        } else {
-            format!("{what}  ·  Space m q show")
+        let toggle = if self.quote_open { "hide" } else { "show" };
+        let label = match snap.quoted_excerpt_lines {
+            Some(count) => {
+                let lines = if count == 1 { "line" } else { "lines" };
+                format!("{what}  ·  {count} {lines}  ·  Space m q {toggle}")
+            }
+            None => format!("{what}  ·  Space m q {toggle}"),
         };
         let mut block = div()
             .px_5()
@@ -5732,6 +5735,7 @@ pub(crate) fn render_draft_doc(
         links: if agent { Links::Host } else { Links::Label },
         text_px: theme.ui_px,
         mono_family: theme.mono_family.as_deref(),
+        preserve_quote_tabs: false,
         list_gap: fell_render::READER_LIST_GAP,
         list_line_height: None,
     };
@@ -5820,9 +5824,19 @@ fn text_safe(text: &str) -> String {
 }
 
 fn render_doc(doc: &StyledDoc, folder: &Path, paint: Paint<'_>, colors: Palette) -> gpui::Div {
-    let mut column = div().flex().flex_col();
+    render_blocks(div(), &doc.blocks, folder, paint, colors)
+}
+
+fn render_blocks(
+    container: gpui::Div,
+    blocks: &[fell_core::compose::Block],
+    folder: &Path,
+    paint: Paint<'_>,
+    colors: Palette,
+) -> gpui::Div {
+    let mut column = container.flex().flex_col();
     let mut previous = None;
-    for block in &doc.blocks {
+    for block in blocks {
         let mut painted = render_block(block, folder, paint, colors);
         if previous.is_some() && !joins_previous(previous, Some(&block.body)) {
             painted = if matches!(block.body, BlockBody::Heading { .. }) {
@@ -5860,6 +5874,7 @@ struct Paint<'a> {
     links: Links,
     text_px: f32,
     mono_family: Option<&'a str>,
+    preserve_quote_tabs: bool,
     list_gap: f32,
     /// The reader inherits its line height from the message card.
     list_line_height: Option<gpui::Pixels>,
@@ -5871,6 +5886,7 @@ impl Paint<'_> {
             links,
             text_px,
             mono_family: None,
+            preserve_quote_tabs: false,
             list_gap: 0.,
             list_line_height: Some(body_line_height(text_px)),
         }
@@ -5896,6 +5912,11 @@ fn render_block(
             Some(lines) => lines
                 .into_iter()
                 .fold(div().flex().flex_col(), |column, line| {
+                    let line = if paint.preserve_quote_tabs && line.contains('\t') {
+                        expand_quote_tabs(&line).into_owned()
+                    } else {
+                        line
+                    };
                     column.child(div().w_full().child(line))
                 }),
             None => div().child(render_inlines(inlines, links, colors)),
@@ -5916,23 +5937,26 @@ fn render_block(
             }
             list
         }
-        BlockBody::Quote { blocks } => {
-            let mut quote = div()
+        BlockBody::Quote { blocks } => render_blocks(
+            div()
                 .border_l(px(2.))
                 .border_color(rgb(colors.dim))
                 .pl_3()
-                .text_color(rgb(colors.dim));
-            for block in blocks {
-                quote = quote.child(render_block(block, folder, paint, colors));
-            }
-            quote
-        }
+                .text_color(rgb(colors.dim)),
+            blocks,
+            folder,
+            Paint {
+                preserve_quote_tabs: true,
+                ..paint
+            },
+            colors,
+        ),
         BlockBody::Code { text } => {
             div()
                 .bg(rgb(colors.panel))
                 .p_2()
                 .child(crate::render::PreText::new(
-                    &expand_code_tabs(text),
+                    &expand_quote_tabs(text),
                     paint.mono_family.map(SharedString::new),
                 ))
         }
@@ -5945,8 +5969,8 @@ fn render_block(
     }
 }
 
-/// Expand at the same eight-column stops as the HTML preformatted block.
-fn expand_code_tabs(text: &str) -> std::borrow::Cow<'_, str> {
+/// Expand tabs at the same eight-column stops as the HTML quote.
+fn expand_quote_tabs(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains('\t') {
         return text.into();
     }
@@ -5967,9 +5991,9 @@ fn expand_code_tabs(text: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 #[test]
-fn preformatted_code_keeps_empty_table_columns_in_the_composer() {
+fn quoted_tabs_keep_empty_table_columns_in_the_composer() {
     assert_eq!(
-        expand_code_tabs("Route\t\tReady\nPier\t\tYes"),
+        expand_quote_tabs("Route\t\tReady\nPier\t\tYes"),
         "Route           Ready\nPier            Yes",
     );
 }
@@ -7217,6 +7241,7 @@ fn empty_snapshot(id: &str) -> Snapshot {
         unreviewed: 0,
         quoted: None,
         quoted_excerpt: false,
+        quoted_excerpt_lines: None,
         open: false,
         focused: false,
         send_block: None,
