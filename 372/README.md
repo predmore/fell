@@ -24,3 +24,15 @@ Press `w` to switch to WebKit and `w` again to return.
 The after captures use the native and WebKit renderers from the same candidate build in Fell’s offline demo.
 
 Opus UX round 1 scored **9/10**. The reviewed candidate was `7b60fe58`.
+
+## Rebased build
+
+The final captures use `aeb2e868` on main after #434 and #450. The first-item positions and prose wraps match the round 1 measurements. Ordinary bullets use the shared indent. Ordered lists keep the wider WebKit gutter so numeric markers have room to paint.
+
+| Window | Pair | Switch and return |
+| --- | --- | --- |
+| Tokyo Night, 1280 × 900 | [Pair](round-2/dark-pair.png) | [Recording](round-2/dark-switch.mp4) · [Frames](round-2/dark-switch-frames.png) |
+| Catppuccin Latte, 1280 × 900 | [Pair](round-2/light-pair.png) | |
+| Tokyo Night, 490 × 900 | [Pair](round-2/narrow-pair.png) | [Recording](round-2/narrow-switch.mp4) · [Frames](round-2/narrow-switch-frames.png) |
+
+Opus UX round 2 scored **9/10**. The judge confirmed matching prose and list positions through both directions of the switch on the rebased build.
