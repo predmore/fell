@@ -573,50 +573,71 @@ fn render_quote_paragraph(out: &mut String, lines: &[&str]) {
 /// A whole plain message has no separate quote structure. Honor its
 /// conventional markers, keeping markers inside indented and fenced code.
 fn original_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut lines = text.lines().enumerate();
+    let mut closers: Vec<[Vec<(usize, usize)>; 2]> = Vec::new();
+    let mut matched = Vec::new();
+    let mut line_count = 0;
+    // Find each opener's nearest closer before rendering any fenced code.
+    // The positions are counted backwards from the end of the message.
+    for (index, line) in text.lines().rev().enumerate() {
+        line_count = index + 1;
+        let (depth, text) = quote_level(line);
+        // A shallower line ends a fence's enclosing quote.
+        closers.truncate(depth + 1);
+        let Some((mark, length, can_close)) = fence_marker(text) else {
+            continue;
+        };
+        if closers.len() <= depth {
+            closers.resize_with(depth + 1, Default::default);
+        }
+        let candidates = &mut closers[depth][usize::from(mark == b'~')];
+        if let Some(&(_, end)) = candidates.iter().rev().find(|(len, _)| *len >= length) {
+            matched.push((index, end, depth));
+        }
+        if can_close {
+            // A nearer closer supersedes every shorter one. Looking for a
+            // match can skip at most one candidate per shorter delimiter
+            // length, so the search is linear in the source text.
+            while candidates.last().is_some_and(|(len, _)| *len <= length) {
+                candidates.pop();
+            }
+            candidates.push((length, index));
+        }
+    }
+
     let mut close = None;
-    let mut next_fence = 0;
-    std::iter::from_fn(move || {
-        let (index, line) = lines.next()?;
+    text.lines().enumerate().map(move |(at, line)| {
+        let index = line_count - 1 - at;
+        if let Some((_, end, depth)) = matched.pop_if(|candidate| candidate.0 == index)
+            && close.is_none()
+        {
+            close = Some((end, depth));
+        }
         if let Some((end, depth)) = close {
             if index == end {
                 close = None;
             }
-            return Some((
+            return (
                 depth,
                 strip_quote_levels(line, depth).expect("in the fenced block"),
-            ));
+            );
         }
-        let (depth, text) = quote_level(line);
-        if index >= next_fence
-            && let Some((mark, len)) = fence_marker(text)
-        {
-            // An unmatched delimiter leaves the conventional depths intact.
-            // Skip subsequent openers in the same examined range so a long
-            // message with unmatched fences still takes linear time.
-            for (at, line) in lines.clone() {
-                let Some(literal) = strip_quote_levels(line, depth) else {
-                    break;
-                };
-                next_fence = at + 1;
-                let end = literal.trim();
-                if end.len() >= len && end.bytes().all(|byte| byte == mark) {
-                    close = Some((at, depth));
-                    break;
-                }
-            }
-        }
-        Some((depth, text))
+        quote_level(line)
     })
 }
 
-fn fence_marker(line: &str) -> Option<(u8, usize)> {
-    let line = line.trim_start();
+fn fence_marker(line: &str) -> Option<(u8, usize, bool)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let line = trimmed;
     let mark @ (b'`' | b'~') = line.bytes().next()? else {
         return None;
     };
-    let len = line.bytes().take_while(|byte| *byte == mark).count();
-    (len >= 3 && (mark != b'`' || !line[len..].contains('`'))).then_some((mark, len))
+    let length = line.bytes().take_while(|byte| *byte == mark).count();
+    let rest = &line[length..];
+    let can_close = rest.trim_matches([' ', '\t']).is_empty();
+    (length >= 3 && (mark != b'`' || !rest.contains('`'))).then_some((mark, length, can_close))
 }
 
 fn strip_quote_levels(mut line: &str, depth: usize) -> Option<&str> {
@@ -1277,6 +1298,38 @@ mod tests {
                 "<blockquote><{QUOTE_PRE}>Name:\tAda\nRole:\tLead</pre></blockquote>"
             )));
         }
+    }
+
+    #[test]
+    fn indented_delimiters_do_not_open_or_close_a_fence() {
+        for indent in ["    ", "\t", "  \t"] {
+            let body = format!("{indent}```sh\n> Older reply\n```");
+            let (_, html) = quote_body("On a day, Ada wrote:", &body);
+            assert!(html.contains("<blockquote><p>Older reply</p></blockquote>"));
+
+            let body = format!("```sh\n> Older reply\n{indent}```");
+            let (_, html) = quote_body("On a day, Ada wrote:", &body);
+            assert!(html.contains("<blockquote><p>Older reply</p></blockquote>"));
+        }
+    }
+
+    #[test]
+    fn a_stray_delimiter_does_not_hide_a_later_closed_fence() {
+        for (stray, fence) in [("```", "~~~"), ("````", "```")] {
+            let body = format!("{stray}\n> Older reply\n   {fence}sh\n> & output\n   {fence}");
+            let (_, html) = quote_body("On a day, Ada wrote:", &body);
+            assert!(html.contains("<blockquote><p>Older reply</p></blockquote>"));
+            assert!(html.contains(&format!("   {fence}sh<br>&gt; &amp; output<br>   {fence}")));
+            assert_eq!(html.matches("<blockquote>").count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_fence_cannot_cross_the_boundary_of_its_enclosing_quote() {
+        let body = "> ```sh\n> First quote\n\nNew paragraph\n> Second quote\n> ```";
+        let (_, html) = quote_body("On a day, Ada wrote:", body);
+        assert!(html.contains("<blockquote><p>```sh<br>First quote</p></blockquote>"));
+        assert!(html.contains("<blockquote><p>Second quote<br>```</p></blockquote>"));
     }
 
     #[test]
