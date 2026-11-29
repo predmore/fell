@@ -13,12 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {label: sway-fifo-30, compositor: sway, mode: fifo, refresh: '30', threads: '2'}
-          - {label: sway-immediate-30, compositor: sway, mode: immediate, refresh: '30', threads: '2'}
-          - {label: sway-immediate-60, compositor: sway, mode: immediate, refresh: '60', threads: '2'}
-          - {label: sway-fifo-60-1, compositor: sway, mode: fifo, refresh: '60', threads: '1'}
-          - {label: sway-fifo-60-4, compositor: sway, mode: fifo, refresh: '60', threads: '4'}
-          - {label: weston-immediate-60, compositor: weston, mode: immediate, refresh: '60', threads: '2'}
+          - {label: weston-1, compositor: weston, mode: immediate, refresh: '60', threads: '2'}
+          - {label: weston-2, compositor: weston, mode: immediate, refresh: '60', threads: '2'}
+          - {label: weston-3, compositor: weston, mode: immediate, refresh: '60', threads: '2'}
     steps:
       - uses: actions/checkout@v4
       - name: Install headless Wayland runtime
@@ -64,7 +61,7 @@ jobs:
             printf '=== %s ===\n' "$binary"
             python3 -u bench/inbox-replay.py "$RUNNER_TEMP/$binary/fell" "$RUNNER_TEMP/fell-100k.db" \
               "$RUNNER_TEMP/pair/$binary" "${perf[@]}" --window 640x480 --search \
-              --warm-shaders --reduce-motion --ci-factor 10 || true
+              --warm-shaders --reduce-motion --ci-factor 8 || true
           done
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
