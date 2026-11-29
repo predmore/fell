@@ -47,6 +47,7 @@ pub struct ThreadRow {
     pub server_draft: Option<fell_core::RemoteId>,
     pub not_on_server: bool,
     pub server_save_failed: bool,
+    pub draft_attachment_notice: Option<Box<crate::model::Toast>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -531,6 +532,7 @@ pub fn thread_rows(threads: &[FolderThread], me: &str) -> Vec<ThreadRow> {
             server_draft: None,
             not_on_server: false,
             server_save_failed: false,
+            draft_attachment_notice: None,
         })
         .collect()
 }
@@ -632,6 +634,16 @@ pub fn draft_rows(drafts: &[DraftSummary]) -> Vec<ThreadRow> {
                 server_draft: None,
                 not_on_server: draft.not_on_server,
                 server_save_failed: draft.server_save_failed,
+                draft_attachment_notice: draft
+                    .missing_attachments
+                    .first()
+                    .filter(|_| draft.server_save_failed)
+                    .map(|path| {
+                        Box::new(crate::model::Toast::plain(
+                            format!("{} · {}", DRAFT_SAVE_PREFIX, missing_attachment_label(path)),
+                            true,
+                        ))
+                    }),
             }
         })
         .collect()
@@ -696,9 +708,12 @@ pub fn draft_conversation(draft: &DraftSummary, me: &str, now: i64) -> Vec<ConvM
             Vec::new()
         };
         message.expanded = true;
-        if let Some(body) =
-            draft_reader_body(&draft.body, &draft.subject, !draft.owner.trim().is_empty())
-        {
+        if let Some(body) = draft_reader_body_with_missing(
+            &draft.body,
+            &draft.subject,
+            !draft.owner.trim().is_empty(),
+            &draft.missing_attachments,
+        ) {
             message.body = body;
         }
         message.context = draft_context(draft, me, now);
@@ -749,12 +764,72 @@ pub fn draft_context(draft: &DraftSummary, me: &str, now: i64) -> Option<String>
 }
 
 pub(crate) fn draft_reader_body(body: &str, subject: &str, agent: bool) -> Option<RenderedBody> {
-    (!body.trim().is_empty()).then(|| RenderedBody {
-        blocks: vec![BodyBlock::Markdown {
-            doc: std::sync::Arc::new(draft_preview_document(body, subject)),
-            agent,
-        }],
+    draft_reader_body_with_missing(body, subject, agent, &[])
+}
+
+fn draft_reader_body_with_missing(
+    body: &str,
+    subject: &str,
+    agent: bool,
+    missing: &[String],
+) -> Option<RenderedBody> {
+    (!body.trim().is_empty()).then(|| {
+        let mut doc = draft_preview_document(body, subject);
+        if !missing.is_empty() {
+            mark_missing_images(&mut doc.blocks, missing);
+        }
+        RenderedBody {
+            blocks: vec![BodyBlock::Markdown {
+                doc: std::sync::Arc::new(doc),
+                agent,
+            }],
+        }
     })
+}
+
+fn missing_attachment_label(path: &str) -> String {
+    format!(
+        "{} missing",
+        display_safe(fell_core::compose::attachment_basename(path))
+    )
+}
+
+fn mark_missing_images(blocks: &mut [fell_core::compose::Block], missing: &[String]) {
+    use fell_core::compose::{BlockBody, Inline};
+
+    fn mark_inlines(inlines: &mut [Inline], missing: &[String]) {
+        for inline in inlines {
+            match inline {
+                Inline::Image { src, .. } if missing.contains(src) => {
+                    *inline = Inline::Text(format!(" [{}] ", missing_attachment_label(src)));
+                }
+                Inline::Strong(inner) | Inline::Em(inner) => mark_inlines(inner, missing),
+                _ => {}
+            }
+        }
+    }
+
+    for block in blocks {
+        match &mut block.body {
+            BlockBody::Heading { inlines, .. } | BlockBody::Paragraph { inlines } => {
+                mark_inlines(inlines, missing);
+            }
+            BlockBody::List { items, .. } => {
+                for item in items {
+                    mark_inlines(item, missing);
+                }
+            }
+            BlockBody::Quote { blocks } => mark_missing_images(blocks, missing),
+            BlockBody::Image { src, .. } if missing.contains(src) => {
+                block.body = BlockBody::Paragraph {
+                    inlines: vec![Inline::Em(vec![Inline::Text(missing_attachment_label(
+                        src,
+                    ))])],
+                };
+            }
+            _ => {}
+        }
+    }
 }
 
 fn draft_preview_document(body: &str, subject: &str) -> fell_core::compose::StyledDoc {
@@ -1821,6 +1896,30 @@ mod tests {
         assert!(shown[0].folders.is_empty());
     }
 
+    #[test]
+    fn missing_draft_images_have_a_reader_placeholder_and_a_specific_warning() {
+        use fell_core::compose::{BlockBody, Inline};
+
+        let mut summary = draft("Plan the east pier stop.![chart](charts/chart.png)");
+        summary.not_on_server = true;
+        summary.server_save_failed = true;
+        summary.missing_attachments = vec!["charts/chart.png".into()];
+        let rows = draft_rows(std::slice::from_ref(&summary));
+        assert_eq!(
+            rows[0].draft_attachment_notice.as_ref().unwrap().text,
+            "Draft not on server · chart.png missing",
+        );
+
+        let reader = draft_conversation(&summary, "me@example.test", 0);
+        let [BodyBlock::Markdown { doc, .. }] = reader[0].body.blocks.as_slice() else {
+            panic!("expected a styled draft");
+        };
+        let BlockBody::Paragraph { inlines } = &doc.blocks[0].body else {
+            panic!("expected a paragraph");
+        };
+        assert!(inlines.contains(&Inline::Text(" [chart.png missing] ".into())));
+    }
+
     fn draft(body: &str) -> DraftSummary {
         DraftSummary {
             id: "d1".into(),
@@ -1836,6 +1935,7 @@ mod tests {
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,
+            missing_attachments: Vec::new(),
             saved_text_digest: None,
             reply_context: None,
             forwarded: None,
@@ -2038,6 +2138,7 @@ mod tests {
             server_draft: None,
             not_on_server: false,
             server_save_failed: false,
+            draft_attachment_notice: None,
         }];
         let mut untouched = rows[0].clone();
         untouched.id = "t2".into();

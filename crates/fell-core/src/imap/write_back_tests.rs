@@ -6217,6 +6217,7 @@ fn undo_keeps_a_server_draft_with_missing_attachments_local() {
         let restored = read();
         assert_eq!(restored.body.trim_end(), incomplete);
         assert!(restored.not_on_server && restored.server_save_failed);
+        assert_eq!(restored.missing_attachments, ["chart.png"]);
         assert_eq!(fx.replay().sent, 0);
         assert!(fx.on_server(SERVER_DRAFTS).is_empty());
 

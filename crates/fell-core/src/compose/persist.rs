@@ -69,6 +69,8 @@ pub struct DraftSummary {
     pub server_save_failed: bool,
     /// The writer rejected the save before it reached the outbox.
     pub local_server_save_failed: bool,
+    /// References with no attachment bytes for this revision.
+    pub missing_attachments: Vec<String>,
     /// The exact Markdown and frontmatter saved in the mailbox.
     pub saved_text_digest: Option<[u8; 32]>,
     /// What a reply answers, when the mailbox still holds the original.
@@ -884,6 +886,7 @@ impl Store {
                         not_on_server: false,
                         server_save_failed: false,
                         local_server_save_failed: false,
+                        missing_attachments: Vec::new(),
                         saved_text_digest: None,
                         reply_context: None,
                         forwarded: None,
@@ -919,18 +922,26 @@ impl Store {
                 let server_failed = status == Some(DraftSaveStatus::ServerFailed);
                 // A confirmation for these bytes takes precedence over a
                 // local failure observed by a concurrent writer.
-                let saved_text_digest = if server_failed
-                    || (status != Some(DraftSaveStatus::Server) && local_failure.is_some())
-                {
-                    let review = self.load_compose_review(&draft.id)?;
-                    current
-                        .as_ref()
-                        .map(|draft| draft.saved_edit_digest(review.as_ref()))
+                let failed_draft = current.as_ref().filter(|_| {
+                    server_failed
+                        || (status != Some(DraftSaveStatus::Server) && local_failure.is_some())
+                });
+                let review = if failed_draft.is_some() {
+                    self.load_compose_review(&draft.id)?
                 } else {
                     None
                 };
+                let saved_text_digest =
+                    failed_draft.map(|draft| draft.saved_edit_digest(review.as_ref()));
                 let failed_locally = saved_text_digest
                     .is_some_and(|digest| local_failure.as_deref() == Some(digest.as_slice()));
+                if failed_locally
+                    && let Some(attachments) = current
+                        .as_ref()
+                        .and_then(|draft| draft.saved_attachments(review.as_ref()))
+                {
+                    draft.missing_attachments = attachments.missing;
+                }
                 draft.server_save_failed = server_failed || failed_locally;
                 draft.local_server_save_failed = failed_locally && !server_failed;
                 draft.not_on_server = draft.server_save_failed

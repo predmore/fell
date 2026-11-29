@@ -14030,6 +14030,11 @@ fn overlay_live_draft(
     draft.cc = cc;
     draft.bcc = bcc;
     draft.subject = snap.subject;
+    draft.missing_attachments = snap
+        .attachments
+        .into_iter()
+        .filter_map(|file| file.missing.then_some(file.path))
+        .collect();
     draft.body = snap.body;
     draft.from = snap.from;
     draft.reply_context = snap.reply_context;
@@ -16181,6 +16186,7 @@ mod tests {
             server_draft: None,
             not_on_server: false,
             server_save_failed: false,
+            draft_attachment_notice: None,
         }
     }
 
@@ -16346,6 +16352,7 @@ mod tests {
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,
+            missing_attachments: Vec::new(),
             saved_text_digest: None,
             reply_context: None,
             forwarded: None,

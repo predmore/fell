@@ -1,8 +1,11 @@
 //! The editor hands the writer a snapshot for Drafts after a quiet period
 //! or on close. The regular compose saves and agent tools stay local.
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{ResolvedFile, StoredCompose, frontmatter::write_draft, mime, workspace};
+use super::{
+    ResolvedFile, StoredCompose, frontmatter::write_draft, mime, persist::StoredReview, workspace,
+};
 use crate::{Result, Store, diagnostic, outbox};
 
 pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -78,30 +81,51 @@ impl Store {
         draft: &mut StoredCompose,
     ) -> Result<Option<[u8; 32]>> {
         let review = self.load_compose_review(&draft.id)?;
-        let parsed = review
-            .as_ref()
-            .map(|review| super::frontmatter::parse_draft(&review.text))
-            .transpose();
-        let Ok(parsed) = parsed else {
+        let Some(attachments) = draft.saved_attachments(review.as_ref()) else {
             return Ok(Some(draft.saved_edit_digest(review.as_ref())));
         };
-        let declared = parsed.as_ref().map_or(&draft.fields.attachments, |parsed| {
+        let total = draft.files.iter().map(|file| file.bytes.len() as u64).sum();
+        if !attachments.missing.is_empty()
+            || !workspace::limit_issues(draft.files.len(), total).is_empty()
+        {
+            return Ok(Some(draft.saved_edit_digest(review.as_ref())));
+        }
+        for file in &mut draft.files {
+            file.inline = attachments.inline.contains(&file.path);
+        }
+        Ok(None)
+    }
+}
+
+pub(super) struct SavedAttachments {
+    inline: Vec<String>,
+    pub(super) missing: Vec<String>,
+}
+
+impl StoredCompose {
+    pub(super) fn saved_attachments(
+        &self,
+        review: Option<&StoredReview>,
+    ) -> Option<SavedAttachments> {
+        let parsed = review
+            .map(|review| super::frontmatter::parse_draft(&review.text))
+            .transpose()
+            .ok()?;
+        let declared = parsed.as_ref().map_or(&self.fields.attachments, |parsed| {
             &parsed.fields.attachments
         });
-        let inline = workspace::inline_image_paths(&draft.body);
+        let inline = workspace::inline_image_paths(&self.body);
+        let mut seen = HashSet::new();
         let missing = declared
             .iter()
             .map(|file| &file.path)
             .chain(&inline)
-            .any(|path| !draft.files.iter().any(|file| &file.path == path));
-        let total = draft.files.iter().map(|file| file.bytes.len() as u64).sum();
-        if missing || !workspace::limit_issues(draft.files.len(), total).is_empty() {
-            return Ok(Some(draft.saved_edit_digest(review.as_ref())));
-        }
-        for file in &mut draft.files {
-            file.inline = inline.contains(&file.path);
-        }
-        Ok(None)
+            .filter(|path| {
+                seen.insert(path.as_str()) && !self.files.iter().any(|file| &file.path == *path)
+            })
+            .cloned()
+            .collect();
+        Some(SavedAttachments { inline, missing })
     }
 }
 

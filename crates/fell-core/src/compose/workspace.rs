@@ -520,12 +520,7 @@ fn push_stat(
     let inline = inline || inline_paths.iter().any(|item| item == path);
     let display_name = name
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            Path::new(path)
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or(path)
-        })
+        .unwrap_or_else(|| attachment_basename(path))
         .to_string();
     match resolve_inside(folder, path) {
         Ok(abs) if abs.is_file() => match fs::metadata(&abs) {
@@ -535,6 +530,7 @@ fn push_stat(
                         line,
                         message,
                         blocks_send: true,
+                        missing_attachment: None,
                     });
                     return;
                 }
@@ -551,17 +547,18 @@ fn push_stat(
                 line,
                 message: format!("{path}: {err}"),
                 blocks_send: true,
+                missing_attachment: None,
             }),
         },
-        Ok(_) => issues.push(DraftIssue {
-            line,
-            message: format!("missing attachment `{path}`"),
-            blocks_send: true,
-        }),
+        Ok(_) => {
+            seen.push(path.to_owned());
+            issues.push(missing_attachment(line, path));
+        }
         Err(message) => issues.push(DraftIssue {
             line,
             message,
             blocks_send: true,
+            missing_attachment: None,
         }),
     }
 }
@@ -655,25 +652,46 @@ fn push_file(
                     line,
                     message,
                     blocks_send: true,
+                    missing_attachment: None,
                 }),
                 Err(ReadLimit::Io(err)) => issues.push(DraftIssue {
                     line,
                     message: format!("{path}: {err}"),
                     blocks_send: true,
+                    missing_attachment: None,
                 }),
             }
         }
-        Ok(_) => issues.push(DraftIssue {
-            line,
-            message: format!("missing attachment `{path}`"),
-            blocks_send: true,
-        }),
+        Ok(_) => {
+            seen.push(path.to_owned());
+            issues.push(missing_attachment(line, path));
+        }
         Err(message) => issues.push(DraftIssue {
             line,
             message,
             blocks_send: true,
+            missing_attachment: None,
         }),
     }
+}
+
+fn missing_attachment(line: usize, path: &str) -> DraftIssue {
+    DraftIssue {
+        line,
+        message: format!(
+            "{} is missing",
+            crate::notes::display_safe(attachment_basename(path), false)
+        ),
+        blocks_send: true,
+        missing_attachment: Some(path.to_owned()),
+    }
+}
+
+pub fn attachment_basename(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
 }
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
@@ -686,6 +704,7 @@ pub(super) fn limit_issues(count: usize, total_bytes: u64) -> Vec<DraftIssue> {
             line: 0,
             message: format!("this account allows {MAX_ATTACHMENT_FILES} attachments"),
             blocks_send: true,
+            missing_attachment: None,
         });
     }
     if total_bytes > MAX_ATTACHMENT_BYTES {
@@ -693,6 +712,7 @@ pub(super) fn limit_issues(count: usize, total_bytes: u64) -> Vec<DraftIssue> {
             line: 0,
             message: "attachments exceed this account's 25 MB sending limit".into(),
             blocks_send: true,
+            missing_attachment: None,
         });
     }
     issues

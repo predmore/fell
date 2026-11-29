@@ -2903,13 +2903,18 @@ impl ComposeView {
             .min_h(px(0.))
             .overflow_hidden();
         for issue in &snap.issues {
-            column = column.child(
-                div()
-                    .px_5()
-                    .text_sm()
-                    .text_color(rgb(colors.error))
-                    .child(format!("line {}: {}", issue.line, issue.message)),
-            );
+            column = column.child(div().px_5().text_sm().text_color(rgb(colors.error)).child(
+                if issue.missing_attachment.is_some() {
+                    format!(
+                        "{} · attach it again or remove the reference",
+                        issue.message
+                    )
+                } else if issue.line == 0 {
+                    issue.message.clone()
+                } else {
+                    format!("line {}: {}", issue.line, issue.message)
+                },
+            ));
         }
         for notice in &snap.notices {
             column = column.child(
@@ -6101,7 +6106,9 @@ fn attachment_row(snap: &Snapshot, colors: Palette, wide: bool) -> gpui::Div {
         .attachments
         .iter()
         .map(|file| {
-            if file.inline {
+            if file.missing {
+                format!("{} missing", display_safe(&file.name))
+            } else if file.inline {
                 format!("{} inline", file.name)
             } else {
                 file.name.clone()
@@ -6670,6 +6677,14 @@ fn status_right(
     match shown_send_block(snap, send_tried) {
         // The message on the left already says why: one message at a time.
         Some(reason) if repeats_block(status, reason) => Vec::new(),
+        Some(reason)
+            if snap
+                .issues
+                .iter()
+                .any(|issue| issue.missing_attachment.is_some() && &issue.message == reason) =>
+        {
+            Vec::new()
+        }
         // The confirmation panel already says the draft went out.
         Some(_) if snap.send_lock_reason() == Some(SendLock::Sent.reason()) => Vec::new(),
         Some(reason) if reason.as_str() == SendLock::InFlight.reason() => {
