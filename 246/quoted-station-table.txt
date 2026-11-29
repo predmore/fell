@@ -1,0 +1,11 @@
+The gauge notes from last month are below. I left the blanks where the sensor was frozen.
+
+Station | Elevation (m) | Rain (mm) | Snow (cm) | Max °C | Min °C | Notes
+Upper Meadow | 1,240 | 88.4 | 12 | 14.2 | −3.1 | Gauge replaced on the 9th after the old one cracked; readings before that may run low by a few millimetres.
+Lakeshore | 310 | 142.0 | 0 | 19.8 | 2.4 | Fine.
+Northfield Agricultural Research Station | 560 | 97.6 |  | 17.1 | 0.2 | Snow sensor offline since the storm on the 22nd.
+Pass | 2,015 | 61.3 | 48 | 8.9 | −11.6 |
+
+If the Pass row looks low, that is the storm on the 22nd, not a missing day.
+
+That is the whole note from the station log.
