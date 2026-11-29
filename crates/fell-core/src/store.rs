@@ -410,6 +410,13 @@ pub(crate) struct FetchedPartsInput<'a> {
     pub(crate) original: Option<&'a MessageId>,
 }
 
+struct FetchedBodyText<'a> {
+    body: Cow<'a, str>,
+    snippet: String,
+    fingerprint: String,
+    keyword_body: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct StoredPartsReport {
     pub(crate) recorded: usize,
@@ -1922,13 +1929,14 @@ impl Store {
                 let stored = parts.map(bodies::StoredParts::new).unwrap_or_default();
                 let full_snippet = parts.and_then(crate::imap::html_only_snippet_text);
                 let plain = parts.and_then(|parts| parts.plain.as_deref());
+                let html = parts.and_then(|parts| parts.html.as_deref());
                 let body = plain
                     .map(Cow::Borrowed)
                     .or_else(|| {
                         if !foreground {
                             return None;
                         }
-                        let html = parts.as_ref()?.html.as_deref()?;
+                        let html = html?;
                         Some(Cow::Owned(mail_parser::decoders::html::html_to_text(html)))
                     })
                     .filter(|body| !body.trim().is_empty());
@@ -1943,7 +1951,15 @@ impl Store {
                         })
                         .unwrap_or_default();
                     let fingerprint = fingerprint_of(Some(&body));
-                    (body, snippet, fingerprint)
+                    let keyword_body = html
+                        .filter(|_| plain.is_none())
+                        .and_then(|html| keyword_bodies::from_decoded_body(html, &body));
+                    FetchedBodyText {
+                        body,
+                        snippet,
+                        fingerprint,
+                        keyword_body,
+                    }
                 });
                 (input, stored, full_snippet, text)
             })
@@ -1995,7 +2011,7 @@ impl Store {
                     account_id,
                     &source,
                     text.as_ref()
-                        .map(|(body, snippet, _)| (body.as_ref(), snippet.as_str())),
+                        .map(|text| (text.body.as_ref(), text.snippet.as_str())),
                     full_snippet.as_deref(),
                 )?;
             }
@@ -2016,16 +2032,8 @@ impl Store {
                 report.filled += 1;
             }
             let listed = bodies::write(&tx, account_id, &canonical, parts, bodies::Write::FillGap)?;
-            if let Some((body, snippet, fingerprint)) = text {
-                fill_fetched_body_text(
-                    &tx,
-                    account_id,
-                    &canonical,
-                    parts,
-                    body,
-                    snippet,
-                    fingerprint,
-                )?;
+            if let Some(text) = text {
+                fill_fetched_body_text(&tx, account_id, &canonical, parts, text)?;
             }
             if !foreground && let Some(full_snippet) = full_snippet {
                 // Retain the legacy spacing repair on the background lane.
@@ -2612,9 +2620,7 @@ fn fill_fetched_body_text(
     account: &AccountId,
     canonical: &str,
     parts: &bodies::StoredParts,
-    body: &str,
-    snippet: &str,
-    fingerprint: &str,
+    text: &FetchedBodyText<'_>,
 ) -> Result<()> {
     let Some(row) = arrival_without_body(conn, account.as_str(), canonical)? else {
         return Ok(());
@@ -2625,21 +2631,23 @@ fn fill_fetched_body_text(
         return Ok(());
     }
     let old = terms_for_indexed(row.indexed_text(&row.body));
-    let new = terms_for_indexed(row.indexed_text(body));
+    let new =
+        terms_for_indexed(row.indexed_text(text.keyword_body.as_deref().unwrap_or(&text.body)));
     conn.prepare_cached(
-        "UPDATE messages SET body_text = ?3, body_fingerprint = ?4, keyword_body = NULL,
+        "UPDATE messages SET body_text = ?3, body_fingerprint = ?4, keyword_body = ?6,
          snippet = CASE WHEN snippet = '' THEN ?5 ELSE snippet END
          WHERE account_id = ?1 AND message_id = ?2",
     )?
     .execute(params![
         account.as_str(),
         canonical,
-        body,
-        fingerprint,
-        snippet
+        text.body,
+        text.fingerprint,
+        text.snippet,
+        text.keyword_body,
     ])?;
     sync_terms(conn, account.as_str(), &old, &new)?;
-    invalidate_message_embedding(conn, account.as_str(), canonical, body)
+    invalidate_message_embedding(conn, account.as_str(), canonical, &text.body)
 }
 
 fn fetched_parts_target(
@@ -5994,8 +6002,8 @@ mod tests {
         let account = account();
         let sync = Store::open_in_memory().unwrap();
         let reader = Store::open_in_memory().unwrap();
-        // The renderer separates the heading from the paragraph. The sync
-        // text has an adjoining word and also shares terms with the snippet.
+        // The canonical text joins the heading and paragraph, while each
+        // indexing path has to keep their words separate.
         let raw = concat!(
             "From: demo@example.test\r\nSubject: Garden\r\nMessage-ID: <garden@x>\r\n",
             "Content-Type: text/html\r\n\r\n<h1>Periwinkle</h1><p>Color is blue.</p>"
@@ -6031,7 +6039,16 @@ mod tests {
         reader
             .store_fetched_parts_with(&account.id, &fetched, true)
             .unwrap();
-        assert_eq!(df("periwinkle"), 1, "the other message still counts");
+        assert_eq!(df("periwinkle"), 2, "both messages still count");
+        assert_eq!(df("color"), 1);
+        assert_eq!(reader.search(&account.id, "color").unwrap().hits.len(), 1);
+        assert!(
+            reader
+                .search(&account.id, "periwinklecolor")
+                .unwrap()
+                .hits
+                .is_empty()
+        );
         let rows = |store: &Store, sql: &str| {
             store
                 .conn

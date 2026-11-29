@@ -76,15 +76,20 @@ fn from_html(html: &str, body: Option<&str>, snippet: &str) -> Option<String> {
             return None;
         }
     }
-    let spaced = html_to_text(&space_blocks(html)?);
+    with_block_spacing(html, &flat, body.unwrap_or(snippet))
+}
+
+/// The foreground fetch already decoded this HTML into the canonical body.
+pub(super) fn from_decoded_body(html: &str, body: &str) -> Option<String> {
+    with_block_spacing(html, body, body)
+}
+
+fn with_block_spacing(html: &str, flat: &str, indexed: &str) -> Option<String> {
+    let spaced = mail_parser::decoders::html::html_to_text(&space_blocks(html)?);
     // The renderer can omit preheaders and add alt text or list markers.
     // Keep the mail decoder's characters and only use the inserted spacing.
-    (same_text(&flat, &spaced)
-        && !body
-            .unwrap_or(snippet)
-            .split_whitespace()
-            .eq(spaced.split_whitespace()))
-    .then_some(spaced)
+    (same_text(flat, &spaced) && !indexed.split_whitespace().eq(spaced.split_whitespace()))
+        .then_some(spaced)
 }
 
 fn same_text(left: &str, right: &str) -> bool {
