@@ -499,9 +499,12 @@ fn verify(
 
 fn looks_like_pair(sent: &Message, list: &Message, fingerprint: &str) -> bool {
     let latest = crate::latest_mail_date();
-    // Replies in Sent can keep the same subject prefix as the delivery.
+    // A shared prefix needs List-Id on the delivery. A prefix unique to
+    // the delivery still identifies an older list that omitted List-Id.
     !super::list_is_set(&sent.list_id)
-        && super::list_is_set(&list.list_id)
+        && (super::list_is_set(&list.list_id)
+            || (super::subject_has_list_prefix(&list.headers.subject)
+                && !super::subject_has_list_prefix(&sent.headers.subject)))
         && super::same_sender(&sent.headers.from.email, &list.headers.from.email)
         && super::subject_key(&sent.headers.subject) == super::subject_key(&list.headers.subject)
         && super::message_fingerprint(sent) == fingerprint
@@ -822,6 +825,27 @@ mod tests {
                 .changed
         );
         assert_originals(&store, &account.id);
+    }
+
+    #[test]
+    fn legacy_echoes_recover_an_unambiguous_prefix_only_delivery() {
+        for (sent_subject, should_recover) in [("Re: Patch", true), ("[list] Re: Patch", false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("snapshot.sqlite");
+            let (account, mut source) = make_snapshot_with_sent_subject(&path, true, sent_subject);
+            source.copies.insert(
+                RemoteId("imap:1:3:INBOX".into()),
+                raw("echo@x", "patch-list@x", "[list] Re: Patch", false, "list"),
+            );
+            let store = Store::open(&path).unwrap();
+            let report = crate::sync::sync_once(&account, &source, &store).unwrap();
+            assert_eq!(report.changed, should_recover);
+            if should_recover {
+                assert_originals(&store, &account.id);
+            } else {
+                assert_eq!(alias(&store, &account.id).as_deref(), Some("sent@x"));
+            }
+        }
     }
 
     #[test]
