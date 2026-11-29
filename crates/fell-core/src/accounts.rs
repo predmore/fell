@@ -1,6 +1,9 @@
 //! The on-disk registry shared by the inbox, SMTP and fell-mcp.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::marker::PhantomData;
@@ -8,6 +11,7 @@ use std::ops::Deref;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
@@ -29,6 +33,74 @@ const INTERRUPTED_REMOVAL_RECOVERY: &str =
     "Open Settings → Accounts to restore local mail or finish deleting.";
 const LOCK_BUSY: &str = "Another Fell window or fell-mcp is busy with this account · try again";
 const LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// Mailbox opens in this process that currently hold a registry directory lock,
+/// keyed by that directory's identity. Exclusive waiters on the same directory
+/// keep polling instead of treating a sibling account's schema creation as
+/// another process.
+static MAILBOX_SCHEMA_OPENS: LazyLock<Mutex<HashMap<(u64, u64), usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct MailboxSchemaOpen {
+    identity: (u64, u64),
+}
+
+impl MailboxSchemaOpen {
+    fn enter(identity: (u64, u64)) -> Self {
+        let mut opens = MAILBOX_SCHEMA_OPENS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *opens.entry(identity).or_insert(0) += 1;
+        Self { identity }
+    }
+}
+
+impl Drop for MailboxSchemaOpen {
+    fn drop(&mut self) {
+        let mut opens = MAILBOX_SCHEMA_OPENS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(count) = opens.get_mut(&self.identity) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            opens.remove(&self.identity);
+        }
+    }
+}
+
+fn mailbox_schema_open_in_process(identity: (u64, u64)) -> bool {
+    MAILBOX_SCHEMA_OPENS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&identity)
+        .is_some_and(|count| *count > 0)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_LOCK_TIMEOUT: Cell<bool> = const { Cell::new(false) };
+    static SCHEMA_WAIT_NOTICE: RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { RefCell::new(None) };
+}
+
+fn lock_wait_is_over(deadline: Instant) -> bool {
+    #[cfg(test)]
+    if FORCE_LOCK_TIMEOUT.with(Cell::get) {
+        return true;
+    }
+    Instant::now() >= deadline
+}
+
+#[cfg(test)]
+fn notice_extended_lock_wait() {
+    SCHEMA_WAIT_NOTICE.with(|slot| {
+        if let Some(sender) = slot.borrow_mut().take() {
+            let _ = sender.send(());
+        }
+    });
+}
 pub type FileIdentity = (u64, u64, i64, i64);
 
 pub fn validate_id(id: &str) -> Result<(), &'static str> {
@@ -241,11 +313,35 @@ impl RegistryLock {
             match result {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if nested || !matches!(mode, LockMode::Exclusive) || remaining.is_zero() {
+                    // A sibling account in this process holds the lock while
+                    // it creates its mailbox. That open is bounded by SQLite,
+                    // so keep waiting instead of reporting another process.
+                    let timed_out = lock_wait_is_over(deadline);
+                    let sibling = timed_out
+                        && matches!(mode, LockMode::Exclusive)
+                        && !nested
+                        && mailbox_schema_open_in_process(identity);
+                    if nested || !matches!(mode, LockMode::Exclusive) || (timed_out && !sibling) {
+                        // The holder can release between the failed poll and
+                        // this check. Take the lock if it is free now.
+                        if !nested && matches!(mode, LockMode::Exclusive) && file.try_lock().is_ok()
+                        {
+                            break;
+                        }
                         return Err(FileError::new(LOCK_BUSY, "Try again."));
                     }
-                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                    #[cfg(test)]
+                    if sibling {
+                        notice_extended_lock_wait();
+                    }
+                    let pause = if timed_out {
+                        Duration::from_millis(10)
+                    } else {
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(10))
+                    };
+                    std::thread::sleep(pause);
                 }
                 Err(TryLockError::Error(err)) => return Err(FileError::access(dir, err)),
             }
@@ -275,6 +371,33 @@ impl Drop for RegistryLock {
                 held.swap_remove(index);
             }
         });
+    }
+}
+
+/// Registry lock held across mailbox schema creation and owner install.
+///
+/// Drop releases the flock before the in-process count, so a waiter never
+/// observes "nobody is opening" while this lock is still held.
+#[must_use = "dropping the guard releases the registry lock"]
+pub struct MailboxOpen {
+    lock: Option<RegistryLock>,
+    schema: Option<MailboxSchemaOpen>,
+}
+
+impl MailboxOpen {
+    fn new(lock: RegistryLock) -> Self {
+        let schema = MailboxSchemaOpen::enter(lock.identity);
+        Self {
+            lock: Some(lock),
+            schema: Some(schema),
+        }
+    }
+}
+
+impl Drop for MailboxOpen {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        drop(self.schema.take());
     }
 }
 
@@ -337,11 +460,14 @@ impl Registry {
 
     /// First open creates the schema before installing the owner. Hold the
     /// exclusive registry lock across both steps so readers see a complete mailbox.
-    pub fn lock_for_mailbox_open(&self, base: &Path, id: &str) -> Result<RegistryLock, FileError> {
+    ///
+    /// The returned guard counts this open. Another account opening in this
+    /// process waits it out instead of giving up after [`LOCK_WAIT`].
+    pub fn lock_for_mailbox_open(&self, base: &Path, id: &str) -> Result<MailboxOpen, FileError> {
         let lock = self.lock_shared()?;
         let path = self.mailbox_path(base, id)?;
         match path.symlink_metadata() {
-            Ok(meta) if meta.len() != 0 => return Ok(lock),
+            Ok(meta) if meta.len() != 0 => return Ok(MailboxOpen::new(lock)),
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
@@ -353,7 +479,7 @@ impl Registry {
         }
         // The caller rechecks the account and route after acquiring this lock.
         drop(lock);
-        self.lock()
+        self.lock().map(MailboxOpen::new)
     }
 
     pub fn path(&self, id: &str) -> Result<PathBuf, FileError> {
@@ -1356,6 +1482,44 @@ mod tests {
         assert!(start.elapsed() < LOCK_WAIT);
         drop(exclusive);
         assert!(registry.lock().is_ok());
+    }
+
+    #[test]
+    fn a_sibling_schema_open_waits_out_a_busy_registry_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::at(root.path().to_owned(), root.path().join("mail.db"));
+        let held = registry.lock().unwrap();
+        let _schema = MailboxSchemaOpen::enter(held.identity);
+        let (started, waiting) = std::sync::mpsc::channel();
+        let opener = registry.clone();
+        let worker = std::thread::spawn(move || {
+            FORCE_LOCK_TIMEOUT.with(|force| force.set(true));
+            SCHEMA_WAIT_NOTICE.with(|slot| *slot.borrow_mut() = Some(started));
+            let opened = opener.lock().is_ok();
+            FORCE_LOCK_TIMEOUT.with(|force| force.set(false));
+            opened
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(held);
+        assert!(worker.join().unwrap());
+    }
+
+    #[test]
+    fn a_busy_registry_lock_without_a_sibling_open_still_gives_up() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::at(root.path().to_owned(), root.path().join("mail.db"));
+        let held = registry.lock().unwrap();
+        let opener = registry.clone();
+        let worker = std::thread::spawn(move || {
+            FORCE_LOCK_TIMEOUT.with(|force| force.set(true));
+            let started = Instant::now();
+            let error = opener.lock().unwrap_err();
+            (error, started.elapsed())
+        });
+        let (error, elapsed) = worker.join().unwrap();
+        assert_eq!(error.to_string(), LOCK_BUSY);
+        assert!(elapsed < Duration::from_millis(500));
+        drop(held);
     }
 
     #[derive(Default)]
