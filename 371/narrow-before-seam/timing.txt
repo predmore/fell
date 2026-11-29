@@ -1,0 +1,16 @@
+motion divisor 20
+seam 60 ms motion, renderer change 140 ms motion
+web_snapshot notes in this slice: 2
+key marks:
+  1795935317.922579 warm-w
+  1795935336.052743 warm-back
+  1795935341.289563 w1-send
+  1795935341.773833 w1-done
+  1795935342.101694 w2-send
+  1795935342.477220 w2-done
+wall gap w1-done -> w2-done: 703 ms
+motion gap: 35 ms (before the seam)
+measured w frames:
+  t_ms=32134.7 key_ms=10.272 frame_ms=9.702 cpu_ms=7.588 anim=True
+  t_ms=32876.8 key_ms=6.082 frame_ms=5.696 cpu_ms=4.942 anim=True
+frame-log gap between the two w frames: 742 ms wall, 37 ms motion
