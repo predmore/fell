@@ -230,7 +230,6 @@ struct Pair {
     starred: bool,
 }
 
-#[derive(PartialEq, Eq)]
 enum Candidate {
     Ready(Pair),
     Skipped,
@@ -348,71 +347,82 @@ impl Store {
         Ok(changed)
     }
 
-    /// Check one queued alias per sync. Its revision guards both positive
-    /// results and failed fetches against a newer copy or filing observation.
+    /// Check a bounded page of queued aliases and fetch at most one pair.
+    /// Each revision guards the work against newer copy or filing changes.
     fn repair_deferred_echo(
         &self,
         account: &AccountId,
         backend: &dyn MailBackend,
         stop: &dyn Fn() -> bool,
     ) -> Result<bool> {
-        let next: Option<(String, i64, i64)> = self
-            .conn
-            .prepare_cached(
+        let page: Vec<(String, i64, i64)> = {
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT alias_id, revision, failures
                  FROM legacy_list_echo_deferred INDEXED BY idx_legacy_echo_deferred_ready
-             WHERE account_id = ?1 AND ready = 1 ORDER BY alias_id LIMIT 1",
-            )?
-            .query_row([account.as_str()], |row| {
+                 WHERE account_id = ?1 AND ready = 1 ORDER BY alias_id LIMIT ?2",
+            )?;
+            stmt.query_map(params![account.as_str(), ALIASES_PER_PASS as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .optional()?;
-        let Some((alias, revision, failures)) = next else {
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        if page.is_empty() {
             return Ok(false);
-        };
+        }
         self.ensure_legacy_undo_indexes()?;
-        let pair = candidate(&self.conn, account, &alias)?;
-        let (originals, refused) = match &pair {
-            Candidate::Ready(pair) => match fetch_pair(pair, backend, stop) {
-                Ok(Some(raw)) => (verify(account, pair, raw, backend), false),
-                Ok(None) | Err(_) => (None, true),
-            },
-            Candidate::Skipped => (None, false),
-            Candidate::UndoIndexMissing => return Ok(false),
-        };
+        let mut skipped = Vec::new();
+        let mut attempted = None;
+        for key in page {
+            if stop() {
+                return Ok(false);
+            }
+            match candidate(&self.conn, account, &key.0)? {
+                Candidate::Ready(pair) => {
+                    let (originals, refused) = match fetch_pair(&pair, backend, stop) {
+                        Ok(Some(raw)) => (verify(account, &pair, raw, backend), false),
+                        Ok(None) | Err(_) => (None, true),
+                    };
+                    attempted = Some((key, pair, originals, refused));
+                    break;
+                }
+                Candidate::Skipped => skipped.push(key),
+                Candidate::UndoIndexMissing => return Ok(false),
+            }
+        }
         if stop() {
             return Ok(false);
         }
         let tx = self.begin_sync_write()?;
-        if !tx.prepare_cached(
-            "SELECT 1 FROM legacy_list_echo_deferred
-             WHERE account_id = ?1 AND alias_id = ?2 AND revision = ?3 AND failures = ?4 AND ready = 1",
-        )?.exists(params![account.as_str(), alias, revision, failures])?
-        || candidate(&tx, account, &alias)? != pair
-        {
-            return Ok(false);
+        for (alias, revision, failures) in skipped {
+            if let Candidate::Skipped = candidate(&tx, account, &alias)? {
+                tx.prepare_cached(
+                    "UPDATE legacy_list_echo_deferred SET ready = 0
+                     WHERE account_id = ?1 AND alias_id = ?2 AND revision = ?3 AND failures = ?4",
+                )?
+                .execute(params![account.as_str(), alias, revision, failures])?;
+            }
         }
         let mut changed = false;
-        match pair {
-            Candidate::Ready(pair) if !refused => {
+        if let Some(((alias, revision, failures), pair, originals, refused)) = attempted
+            && tx.prepare_cached(
+                "SELECT 1 FROM legacy_list_echo_deferred
+                 WHERE account_id = ?1 AND alias_id = ?2 AND revision = ?3 AND failures = ?4 AND ready = 1",
+            )?.exists(params![account.as_str(), alias, revision, failures])?
+            && matches!(candidate(&tx, account, &alias)?, Candidate::Ready(current) if current == pair)
+        {
+            if refused {
+                let failures = failures + 1;
+                tx.prepare_cached(
+                    "UPDATE legacy_list_echo_deferred SET ready = ?3, failures = ?4
+                     WHERE account_id = ?1 AND alias_id = ?2",
+                )?
+                .execute(params![account.as_str(), alias, failures < FETCH_ATTEMPTS, failures])?;
+            } else {
                 tx.prepare_cached(
                     "DELETE FROM legacy_list_echo_deferred WHERE account_id = ?1 AND alias_id = ?2",
                 )?
                 .execute(params![account.as_str(), alias])?;
                 changed = self.apply_verified_echo(&tx, account, &pair, originals.as_ref())?;
-            }
-            _ => {
-                let failures = failures + i64::from(refused);
-                tx.prepare_cached(
-                    "UPDATE legacy_list_echo_deferred SET ready = ?3, failures = ?4
-                     WHERE account_id = ?1 AND alias_id = ?2",
-                )?
-                .execute(params![
-                    account.as_str(),
-                    alias,
-                    refused && failures < FETCH_ATTEMPTS,
-                    failures
-                ])?;
             }
         }
         tx.commit()?;
@@ -1167,6 +1177,69 @@ mod tests {
             assert_originals(&store, &account.id);
             assert_eq!(source.requests.get(), 1);
         }
+    }
+
+    #[test]
+    fn legacy_echoes_drain_blocked_aliases_in_bounded_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("snapshot.sqlite");
+        let (account, source) = make_snapshot(&path, true);
+        let store = Store::open(&path).unwrap();
+        for i in 0..ALIASES_PER_PASS + 8 {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO message_aliases (account_id, message_id, canonical_message_id)
+                 VALUES (?1, ?2, 'patch@x')",
+                    params![account.id.as_str(), format!("blocked-{i:03}@x")],
+                )
+                .unwrap();
+        }
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET archived = 1 WHERE account_id = ?1 AND message_id = 'sent@x'",
+                [account.id.as_str()],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            assert!(
+                !crate::sync::sync_once(&account, &source, &store)
+                    .unwrap()
+                    .changed
+            );
+        }
+        assert!(Cursor::read(&store.conn, &account.id).unwrap().complete);
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET archived = 0 WHERE account_id = ?1 AND message_id = 'sent@x'",
+                [account.id.as_str()],
+            )
+            .unwrap();
+        let ready = || {
+            store.conn.query_row(
+                "SELECT count(*) FROM legacy_list_echo_deferred WHERE account_id = ?1 AND ready = 1",
+                [account.id.as_str()],
+                    |row| row.get::<_, i64>(0),
+            ).unwrap()
+        };
+        assert_eq!(ready(), ALIASES_PER_PASS as i64 + 9);
+        assert!(
+            !crate::sync::sync_once(&account, &source, &store)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(ready(), 9);
+        assert_eq!(source.requests.get(), 0);
+        assert!(
+            crate::sync::sync_once(&account, &source, &store)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(ready(), 0);
+        assert_eq!(source.requests.get(), 1);
+        assert_originals(&store, &account.id);
     }
 
     #[test]
