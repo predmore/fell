@@ -218,9 +218,12 @@ while go is None:
         if err.errno != errno.ENXIO:
             raise
         time.sleep(0.05)
+# Open the release fifo before telling Bash we are ready. Bash then
+# opens it read-write, so a helper that has already exited cannot leave
+# Bash blocked in a write-only open.
+stop = os.open(stop_path, os.O_RDWR | os.O_NONBLOCK)
 os.write(go, b"ok\n")
 os.close(go)
-stop = os.open(stop_path, os.O_RDWR | os.O_NONBLOCK)
 while parent_alive():
     try:
         got = os.read(stop, 1)
@@ -254,7 +257,22 @@ sys.exit(0)
     fi
   done
   exec 7>&-
-  exec 8>"$stop"
+  # Write-only open waits forever when the helper has already closed its
+  # reader. Read-write does not.
+  exec 8<>"$stop" || {
+    kill "$VNC_LOCK_PY" 2>/dev/null || true
+    wait "$VNC_LOCK_PY" 2>/dev/null || true
+    VNC_LOCK_PY=
+    rm -f "$go" "$stop"
+    return 1
+  }
+  if ! kill -0 "$VNC_LOCK_PY" 2>/dev/null; then
+    exec 8>&-
+    wait "$VNC_LOCK_PY" 2>/dev/null || true
+    VNC_LOCK_PY=
+    rm -f "$go" "$stop"
+    return 1
+  fi
   rm -f "$go" "$stop"
 }
 
