@@ -736,7 +736,12 @@ struct State {
     now: Option<Instant>,
     motion: Option<Motion>,
     color: u32,
+    /// Visual mode's mark on the head.
+    head_color: u32,
 }
+
+/// The width of visual mode's mark on the head.
+const HEAD_BAR_PX: f32 = 2.;
 
 /// Frames a `v` waits for its message's text before it counts as a miss.
 const VISUAL_WAIT_FRAMES: u8 = 3;
@@ -1238,13 +1243,14 @@ impl State {
         false
     }
 
-    fn begin_frame(&mut self, now: Instant, motion: Motion, color: u32) {
+    fn begin_frame(&mut self, now: Instant, motion: Motion, (color, head_color): (u32, u32)) {
         self.leaves.clear();
         self.index.clear();
         self.scoped = true;
         self.now = Some(now);
         self.motion = Some(motion);
         self.color = color;
+        self.head_color = head_color;
         if std::mem::take(&mut self.arrive) {
             self.arriving = motion.start(motion::QUICK, now);
         }
@@ -1415,6 +1421,10 @@ pub(super) struct Highlight {
     ranges: Vec<(Range<usize>, f32)>,
     color: u32,
     tail: Pixels,
+    /// Visual mode's head: its character, whether the mark goes after it,
+    /// and its opacity.
+    head: Option<(Range<usize>, bool, f32)>,
+    head_color: u32,
 }
 
 impl Highlight {
@@ -1428,6 +1438,8 @@ impl Highlight {
                 ranges,
                 color: state.color,
                 tail: font_size * 0.3,
+                head: state.head_mark(index),
+                head_color: state.head_color,
             })
         })
     }
@@ -1589,6 +1601,31 @@ impl Highlight {
                 ));
             }
         }
+        // Visual mode marks the end that moves, like a cursor: a bar on its
+        // character's outer side, which `o` moves to the other end.
+        if let (Some((head, after, alpha)), Some(layout)) = (&self.head, layout)
+            && head.start >= line.start
+            && head.start < line.end.max(line.start + 1)
+        {
+            let source = &text[line.clone()];
+            let start = head.start - line.start;
+            let end = head.end.saturating_sub(line.start).min(source.len());
+            let color = gpui::Hsla::from(gpui::rgb(self.head_color)).opacity(*alpha);
+            let rects = line_rects(layout, source, origin, line_height, (start, end.max(start)));
+            let outer = if *after != rtl {
+                rects.last().map(|rect| rect.right() - px(HEAD_BAR_PX / 2.))
+            } else {
+                rects.first().map(|rect| rect.left() - px(HEAD_BAR_PX / 2.))
+            };
+            let x = outer.unwrap_or(origin.x);
+            window.paint_quad(gpui::fill(
+                Bounds {
+                    origin: point(x, origin.y),
+                    size: size(px(HEAD_BAR_PX), line_height),
+                },
+                color,
+            ));
+        }
     }
 }
 
@@ -1703,6 +1740,7 @@ pub(crate) struct Scope {
     now: Instant,
     motion: Motion,
     color: u32,
+    head_color: u32,
     scroll: Option<ScrollHandle>,
 }
 
@@ -1720,8 +1758,15 @@ impl Scope {
             now,
             motion,
             color,
+            head_color: color,
             scroll,
         }
+    }
+
+    /// The colour of visual mode's mark on the head.
+    pub(crate) fn head_color(mut self, color: u32) -> Self {
+        self.head_color = color;
+        self
     }
 }
 
@@ -1767,7 +1812,7 @@ impl Element for Scope {
         self.state
             .0
             .borrow_mut()
-            .begin_frame(self.now, self.motion, self.color);
+            .begin_frame(self.now, self.motion, (self.color, self.head_color));
         let child = &mut self.child;
         with_active(&self.state, None, || child.prepaint(window, cx));
         let visible = bounds.intersect(&window.content_mask().bounds);

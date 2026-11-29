@@ -16,6 +16,8 @@ pub(super) struct Visual {
     pub kind: VisualKind,
     /// The column `j` and `k` keep, set by the first of a run of them.
     pub goal_x: Option<Pixels>,
+    /// After `$`, `j` and `k` keep to the ends of lines.
+    pub line_end: bool,
 }
 
 /// A visual-mode motion of the head.
@@ -153,6 +155,7 @@ impl ReaderSelection {
             && let Some(visual) = state.visual.as_mut()
         {
             visual.goal_x = None;
+            visual.line_end = motion == Move::LineEnd;
         }
         for _ in 0..count.clamp(1, 10_000) {
             let head = state
@@ -206,6 +209,7 @@ impl State {
             self.visual = Some(Visual {
                 kind: VisualKind::Line,
                 goal_x: None,
+                line_end: false,
             });
             return true;
         }
@@ -239,6 +243,7 @@ impl State {
             self.visual = Some(Visual {
                 kind: VisualKind::Char,
                 goal_x: None,
+                line_end: false,
             });
             return true;
         }
@@ -278,8 +283,28 @@ impl State {
         self.visual = Some(Visual {
             kind: VisualKind::Char,
             goal_x: None,
+            line_end: false,
         });
         true
+    }
+
+    /// In visual mode, the head's character in leaf `at`, whether the head
+    /// is the selection's far end (so its mark goes after the character),
+    /// and how far it has faded in.
+    pub(super) fn head_mark(&self, at: usize) -> Option<(Range<usize>, bool, f32)> {
+        self.visual?;
+        let current = self.current.as_ref()?;
+        let (leaf, offset) = self.resolve(&current.head)?;
+        if leaf != at || self.current_span.is_none() {
+            return None;
+        }
+        let anchor = self.resolve(&current.anchor.0)?;
+        let text = &self.leaves[at].text;
+        let end = next_grapheme(text, offset);
+        let shown = self
+            .now
+            .map_or(1., |now| motion::progress(self.arriving.as_ref(), now));
+        Some((offset..end.max(offset), (leaf, offset) >= anchor, shown))
     }
 
     /// The leaves of `at`'s message, in order.
@@ -377,15 +402,16 @@ impl State {
                 let start = paragraph_at(&text, offset).start;
                 // The text before this paragraph, less the blank lines
                 // between: a run of them is one gap.
-                let before = text[..start].trim_end_matches('\n').len();
+                let before = text[..start].trim_end().len();
                 if start < offset && !text[start..offset].trim_matches('\n').is_empty() {
                     (at, start)
                 } else if before > 0 {
                     (at, paragraph_at(&text, before).start)
                 } else {
                     self.prev_leaf(at).map_or((at, 0), |prev| {
+                        // Its last paragraph, not blank lines at its end.
                         let text = &self.leaves[prev].text;
-                        (prev, paragraph_at(text, text.len()).start)
+                        (prev, paragraph_at(text, text.trim_end().len()).start)
                     })
                 }
             }
@@ -438,6 +464,13 @@ impl State {
             self.line_beside(at, line, down, goal)?
         };
         let leaf = &self.leaves[target];
+        if self.visual.is_some_and(|visual| visual.line_end) {
+            let range = leaf.line_range(target_line);
+            return Some((
+                target,
+                prev_grapheme(&leaf.text, range.end).max(range.start),
+            ));
+        }
         let y = leaf.bounds.top() + leaf.line_height * (target_line as f32 + 0.5);
         Some((target, leaf.hit(point(goal, y), window).under))
     }

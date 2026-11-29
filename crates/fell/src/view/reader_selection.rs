@@ -252,10 +252,12 @@ impl Inbox {
                     .visual_count
                     .saturating_mul(10)
                     .saturating_add(digit.to_digit(10).unwrap_or(0) as usize);
+                cx.notify();
                 return true;
             }
             KeyId::Char('0') if self.visual_count > 0 => {
                 self.visual_count = self.visual_count.saturating_mul(10);
+                cx.notify();
                 return true;
             }
             KeyId::Char('h') | KeyId::Left => Some(Move::Left),

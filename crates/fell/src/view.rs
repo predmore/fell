@@ -7024,6 +7024,8 @@ impl Render for Inbox {
         } else {
             None
         };
+        // Before the notice is read: a `v` that found no text says so now.
+        self.report_visual_miss(cx);
         let session_notice = self.session.status_notice();
         self.motion.observe_notice(
             session_notice.or(image_notice.as_ref().map(|notice| &notice.toast)),
@@ -7189,7 +7191,10 @@ impl Render for Inbox {
             picker_holds_reader,
             selection: Some((
                 self.reader_selection.clone(),
-                reader_selection_color(&self.theme),
+                (
+                    reader_selection_color(&self.theme),
+                    reader_selection_head_color(&self.theme),
+                ),
                 self.motion.motion,
             )),
         };
@@ -7222,11 +7227,14 @@ impl Render for Inbox {
             } else {
                 StatusLabel::new(&self.theme, &self.session, reply_check, width)
             };
-        self.report_visual_miss(cx);
         self.update_reader_visual(cx);
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
         status_labels.image_failure = image_failure;
-        status_labels.reader_visual = self.reader_selection.visual().is_some();
+        status_labels.reader_visual = self.reader_selection.visual().map(|kind| match kind {
+            crate::render::VisualKind::Char => "visual",
+            crate::render::VisualKind::Line => "visual line",
+        });
+        status_labels.visual_count = self.visual_count;
         status_labels.pan_focused = self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.web_mail.pan_focused();
@@ -7813,7 +7821,7 @@ struct ConvFrame {
     match_line: search::MatchLineFrame,
     leaving: Option<(Rc<LeavingReader>, f32)>,
     /// The reader's text selection, its highlight colour and motion.
-    selection: Option<(crate::render::ReaderSelection, u32, motion::Motion)>,
+    selection: Option<(crate::render::ReaderSelection, (u32, u32), motion::Motion)>,
 }
 
 fn warm_card(index: usize, message: &ConvMessage) -> ConvFrame {
@@ -12394,14 +12402,17 @@ fn conversation(
                     frame.frames.clone(),
                 );
                 let body = match selection {
-                    Some(((state, color, motion), now)) => crate::render::SelectionScope::new(
-                        state,
-                        body,
-                        (now, motion),
-                        color,
-                        scroll,
-                    )
-                    .into_any_element(),
+                    Some(((state, (color, head), motion), now)) => {
+                        crate::render::SelectionScope::new(
+                            state,
+                            body,
+                            (now, motion),
+                            color,
+                            scroll,
+                        )
+                        .head_color(head)
+                        .into_any_element()
+                    }
                     None => body,
                 };
                 if let Some(opening) = opening {
@@ -13556,6 +13567,16 @@ pub(crate) fn reader_selection_color(theme: &Theme) -> u32 {
         color = crate::theme::mix(color, theme.foreground, 0.04);
     }
     color
+}
+
+/// Visual mode's mark on the head: the accent, kept clear of the
+/// highlight and the card as a control is (3:1).
+pub(crate) fn reader_selection_head_color(theme: &Theme) -> u32 {
+    crate::theme::ensure_all(
+        theme.accent,
+        &[reader_selection_color(theme), theme.surface],
+        3.0,
+    )
 }
 
 fn measured_message_body(
@@ -15103,8 +15124,10 @@ struct StatusLabels {
 
 struct StatusLabelsFrame {
     pan_focused: bool,
-    /// Keyboard visual mode is selecting reader text.
-    reader_visual: bool,
+    /// Keyboard visual mode is selecting reader text: its mode label.
+    reader_visual: Option<&'static str>,
+    /// A count typed in visual mode.
+    visual_count: usize,
     image_failure: Option<web_mail::ImageFailurePaint>,
     current: StatusLabel,
     outgoing: Option<(StatusLabel, f32)>,
@@ -15142,7 +15165,8 @@ impl StatusLabels {
         }
         StatusLabelsFrame {
             pan_focused: false,
-            reader_visual: false,
+            reader_visual: None,
+            visual_count: 0,
             image_failure: None,
             current: next,
             count_fade: self
@@ -15233,7 +15257,9 @@ fn status_bar(
     } else {
         session.prefix_text()
     };
-    let count = if session.count.is_empty() {
+    let count = if labels.reader_visual.is_some() && labels.visual_count > 0 {
+        format!("{} ", labels.visual_count)
+    } else if session.count.is_empty() {
         String::new()
     } else {
         format!("{} ", session.count)
@@ -15247,8 +15273,8 @@ fn status_bar(
     let width = width - readout_room;
     let mode = if labels.pan_focused {
         "wide"
-    } else if labels.reader_visual {
-        "visual"
+    } else if let Some(mode) = labels.reader_visual {
+        mode
     } else {
         session.mode_label()
     };

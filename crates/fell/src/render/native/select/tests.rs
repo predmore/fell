@@ -932,6 +932,14 @@ fn paragraph_back_skips_a_run_of_blank_lines() {
     assert!(state.text().unwrap().ends_with('S'));
     moved(&mut window, &state, Move::ParagraphBack, 1);
     assert_eq!(state.text().as_deref(), Some("F"));
+    // Blank lines at the end of the element before count as the gap too.
+    let (_app, mut window, state) = reader("<pre>First\n\n\n </pre><p>Second</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with('S'));
+    moved(&mut window, &state, Move::ParagraphBack, 1);
+    assert_eq!(state.text().as_deref(), Some("F"));
 }
 
 #[test]
@@ -958,4 +966,38 @@ fn a_visual_start_on_a_message_with_no_text_is_a_miss_after_a_few_frames() {
     }
     assert!(missed);
     assert_eq!(state.visual(), None);
+}
+
+#[test]
+fn after_dollar_j_and_k_keep_to_the_ends_of_lines() {
+    let (_app, mut window, state) =
+        reader("<p>A longer first line.</p><p>Short.</p><p>The third one here.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::LineEnd, 1);
+    moved(&mut window, &state, Move::Down, 2);
+    assert!(state.text().unwrap().ends_with("The third one here."));
+    // Any other motion lets go of the line ends.
+    moved(&mut window, &state, Move::LineStart, 1);
+    moved(&mut window, &state, Move::Up, 1);
+    assert!(state.text().unwrap().ends_with("\n\nS"));
+}
+
+#[test]
+fn the_head_mark_sits_on_the_end_that_moves_and_o_swaps_it() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    let mark = |state: &ReaderSelection| {
+        let state = state.0.borrow();
+        state.head_mark(0).map(|(range, after, _)| (range, after))
+    };
+    assert_eq!(mark(&state), Some((0..1, true)));
+    moved(&mut window, &state, Move::WordNext, 1);
+    assert_eq!(mark(&state), Some((6..7, true)));
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    // The head is back on "S", before the anchor: the mark goes before it.
+    assert_eq!(mark(&state), Some((0..1, false)));
+    state.end_visual();
+    assert_eq!(mark(&state), None);
 }
