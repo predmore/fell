@@ -5035,6 +5035,9 @@ impl Inbox {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let started = Instant::now();
+        if key_from(&event.keystroke) == Some(KeyId::Enter) {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
         self.web_mail.key_started(started);
         if key_from(&event.keystroke) == Some(KeyId::Enter)
             && self.swallow_switch_enter(event.is_held, started)

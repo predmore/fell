@@ -2,15 +2,56 @@ name: CI
 
 on:
   push:
-    branches: [test/435-action-clean]
+    branches: [test/435-enter-stall]
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
 jobs:
+  build-enter-stall:
+    name: Build Enter stall candidate
+    runs-on: ubuntu-latest
+    # A slow Ubuntu mirror alone has taken 20 minutes to install build deps.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - &benchmark_toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - &benchmark_build_deps
+        name: Install GPUI / Wayland build deps
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            gcc g++ clang cmake pkg-config \
+            libfontconfig-dev libfreetype-dev \
+            libwayland-dev wayland-protocols \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev \
+            libvulkan-dev libvulkan1 \
+            libwebkit2gtk-4.1-dev
+      - &benchmark_cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Linux artifacts on main populates the release dependency cache.
+          shared-key: artifacts
+          save-if: 'false'
+      - name: Build release app
+        run: |
+          cargo build --locked --release -p fell --bin fell
+          install -Dm755 target/release/fell "$RUNNER_TEMP/fell-inbox-app/fell"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fell-inbox-app
+          path: ${{ runner.temp }}/fell-inbox-app/fell
+          if-no-files-found: error
+          retention-days: 7
+
   inbox-budgets:
     name: 100k-message inbox replay budgets
+    needs: build-enter-stall
     runs-on: ubuntu-latest
     # Allow time for slow Ubuntu mirrors. Both replays take about two minutes.
     timeout-minutes: 30
@@ -20,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5]
+        sample: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - name: Install headless Wayland runtime
@@ -38,8 +79,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: fell-inbox-app
-          run-id: 46230953094
-          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/fell-inbox-app
       - uses: actions/download-artifact@v4
         with:
@@ -63,7 +102,7 @@ jobs:
           lscpu | awk '/^Model name:/ { print }'
           weston --version
           mkdir "$output"
-          echo "Replay binaries and seeder from CI run 46230953094"
+          echo "Baseline and seeder from CI run 46230953094"
           python3 -u bench/inbox-replay.py "$baseline" "$fixture" "$output/baseline" \
             --software-ci --search --repeat-actions
           python3 -u bench/inbox-replay.py "$app" "$fixture" "$output/candidate" --software-ci --search \
