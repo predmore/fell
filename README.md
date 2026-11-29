@@ -152,6 +152,8 @@ writes the changed key and preserves comments and unfamiliar keys.
 | --- | --- |
 | `theme` | `"system"`, `"dark"`, `"light"` |
 | `font_size` | `"system"` or 12–18 pixels |
+| `density` | `"compact"`, `"comfortable"`, `"spacious"` |
+| `pane_split` | 0.22–0.52, the list's share of the window |
 | `reduce_motion` | `"system"`, `true`, `false` |
 | `read_dwell_ms` | 0–10000 milliseconds |
 | `web_view_for_bulk` | `true` (automatic), `false` (simple view) |
@@ -160,7 +162,7 @@ writes the changed key and preserves comments and unfamiliar keys.
 | `notifications` | `"on"`, `"private"`, `"off"` |
 
 Missing or invalid values fall back to the previous defaults. That includes
-`FELL_REDUCE_MOTION`, `read_dwell_ms` in `ui.toml`, `which_key_ms` in
+`FELL_REDUCE_MOTION`, `read_dwell_ms` and the dragged `split` in `ui.toml`, `which_key_ms` in
 `keymap.toml`, and the notification mode in the account file. An explicit
 `"system"` for motion follows GTK. Fell keeps the last readable settings if an edit introduces a syntax error.
 Delete individual keys to restore their fallbacks, or empty or remove the file

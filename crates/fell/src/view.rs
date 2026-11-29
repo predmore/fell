@@ -49,6 +49,7 @@ use fell_core::compose::{DraftSummary, ReplyKind};
 use crate::attachments::{self, Download, Fetcher, Request as AttachmentRequest};
 use crate::compose_launch::ComposeLaunch;
 use crate::compose_ui::ComposeView;
+use crate::density::{self, Rows};
 use crate::draft_host::{self, DraftHome};
 use crate::frame_log::{FrameLog, SharedFrameLog};
 use crate::inbox_motion::{Disclosures, InboxMotion, PaneEntry, StatusMotion, ThreadGhost};
@@ -737,12 +738,17 @@ fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> Str
 
 /// Height of one thread row. Rows never change height, so the list can
 /// place, scroll to and animate any row from its index.
+#[cfg(test)]
 const ROW_PX: f32 = 68.0;
+#[cfg(test)]
 const ROW_INK_PX: f32 = 44.0;
-const ROW_INK_INSET: f32 = (ROW_PX - ROW_INK_PX) / 2.0;
+#[cfg(test)]
+const ROW_INK_INSET: f32 = 12.0;
+#[cfg(test)]
+const TEST_ROWS: Rows = density::Density::Comfortable.rows();
 /// A glide further than this (about four rows) eases on the gentler
 /// curve, so one late frame cannot carry it half the way ([`Glide::gentle_beyond`]).
-const LONG_GLIDE_PX: f32 = 4.0 * ROW_PX;
+const LONG_GLIDE_PX: f32 = 272.0;
 
 const FIRST_PREVIEW_WAIT: Duration = Duration::from_millis(1500);
 const ACCOUNT_SWITCH_ENTER_QUIET: Duration = Duration::from_millis(250);
@@ -890,8 +896,20 @@ struct Inbox {
     search_preview: gpui::Entity<search::CachedPreview>,
     search_rows: gpui::Entity<search::CachedRows>,
     conversation_revision: u64,
+    /// The list's share of the window, as drawn this frame.
     split: f32,
+    /// The divider moving to a split that changed in Settings.
+    split_shift: Option<(f32, f32, Transition)>,
+    /// Dragged splits sent to settings.toml and not yet read back.
+    split_saves: usize,
+    /// The divider is pressed.
     dragging: bool,
+    /// The pressed divider has moved: its split is the user's until saved.
+    dragged: bool,
+    /// The thread rows' metrics as drawn this frame.
+    rows: Rows,
+    /// The rows moving to a density that changed in Settings.
+    density_shift: Option<(Rows, Rows, Transition)>,
     open_thread: Option<String>,
     /// The open thread's subject when its messages arrived, for when its
     /// row has left the list (an archive) before the next thread's arrive.
@@ -1046,6 +1064,7 @@ impl Inbox {
         let legacy = crate::settings::Values {
             which_key_ms: startup.keymap.which_key_ms,
             read_dwell_ms: startup.read_dwell_ms,
+            pane_split: crate::settings::split_thousandths(startup.split),
             notifications: config
                 .as_ref()
                 .map_or_else(Default::default, |config| config.notifications),
@@ -1172,8 +1191,13 @@ impl Inbox {
             search_preview: cx.new(|_| search::CachedPreview::new(reader.clone())),
             search_rows: cx.new(|_| search::CachedRows(reader)),
             conversation_revision: 0,
-            split: startup.split,
+            split: f32::from(values.pane_split) / 1000.0,
+            split_shift: None,
+            split_saves: 0,
             dragging: false,
+            dragged: false,
+            rows: values.density.rows(),
+            density_shift: None,
             open_thread: None,
             open_subject: String::new(),
             opening_reader: None,
@@ -1281,6 +1305,9 @@ impl Inbox {
         self.preview_laid_out = previous.preview_laid_out;
         self.reveal = previous.reveal;
         self.split = previous.split;
+        self.split_shift = previous.split_shift;
+        self.rows = previous.rows;
+        self.density_shift = previous.density_shift;
         self.frames.clone_from(&previous.frames);
     }
 
@@ -2061,6 +2088,8 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) {
         let (folder, label) = scope;
+        // Rows land, scroll and animate in their final height.
+        self.settle_density();
         self.session.loading = false;
         let ListRead {
             rows: threads,
@@ -2390,9 +2419,10 @@ impl Inbox {
     /// while nothing moves. A folder whose rows all fit on screen has
     /// nothing a `G` would show for the first time.
     fn warm_bottom(&mut self, more_after: bool, cx: &mut Context<Self>) {
+        let row_px = self.rows.height;
         self.warmed_folder = Some(self.session.list_folder.clone());
         self.warm = None;
-        let shown = (self.list_viewport().unwrap_or(760.0) / ROW_PX).ceil() as usize + 1;
+        let shown = (self.list_viewport().unwrap_or(760.0) / row_px).ceil() as usize + 1;
         self.warm_bottom_pending = more_after || self.session.threads.len() > shown;
         if self.warm_bottom_pending {
             self.schedule_warm_frames(cx);
@@ -2415,8 +2445,9 @@ impl Inbox {
     }
 
     fn read_bottom_for_warm(&mut self, cx: &mut Context<Self>) {
+        let row_px = self.rows.height;
         let folder = self.session.list_folder.clone();
-        let shown = (self.list_viewport().unwrap_or(760.0) / ROW_PX).ceil() as usize + 1;
+        let shown = (self.list_viewport().unwrap_or(760.0) / row_px).ceil() as usize + 1;
         // A `G` glides in over the last viewport from one viewport above
         // it ([`motion::GLIDE_MAX_VIEWPORTS`]): its first frames show those
         // rows, its last ones the folder's end.
@@ -2494,6 +2525,7 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
+        let row_px = self.rows.height;
         if animating
             || self.session.search.is_some()
             || self.session.overlay != Overlay::None
@@ -2560,7 +2592,8 @@ impl Inbox {
                     // here in render they would use GPUI's default text style,
                     // and their shaping would never be the list's.
                     warm.rows_drawn += 1;
-                    fixed_inbox_rows("warm-rows", 1, move |range, window, app| {
+                    let metrics = self.rows;
+                    fixed_inbox_rows("warm-rows", 1, row_px, move |range, window, app| {
                         entity.update(app, |_, cx| {
                             range
                                 .map(|index| {
@@ -2576,6 +2609,7 @@ impl Inbox {
                                         label_scope: None,
                                         unread_note: false,
                                         attachment_alpha: 1.0,
+                                        rows: metrics,
                                     };
                                     thread_row(
                                         &row_theme, &row, index, &look, text_width, window, cx,
@@ -2585,7 +2619,7 @@ impl Inbox {
                         })
                     })
                     .w(px(list_width))
-                    .h(px(ROW_PX))
+                    .h(px(row_px))
                     .flex_none()
                     .into_any_element()
                 } else {
@@ -2692,17 +2726,12 @@ impl Inbox {
         (start < end).then_some(start..end)
     }
 
-    /// One row's height as the list last laid it out. GPUI records the
-    /// viewport as `item` and the whole list as `contents`.
+    /// One row's height, once the list has been laid out with rows. It is
+    /// the density's height: a density change settles before rows land.
     fn list_row_height(&self) -> Option<f32> {
         let state = self.list_scroll.0.borrow();
-        let size = state.last_item_size?;
-        let rows = self.session.threads.len();
-        if rows == 0 {
-            return None;
-        }
-        let row = f32::from(size.contents.height) / rows as f32;
-        (row > 0.0).then_some(row)
+        state.last_item_size?;
+        (!self.session.threads.is_empty()).then_some(self.rows.height)
     }
 
     /// Move the list viewport by `rows` rows of `row` pixels without moving
@@ -2714,7 +2743,12 @@ impl Inbox {
         let state = self.list_scroll.0.borrow();
         let handle = &state.base_handle;
         let offset = handle.offset();
-        let max = f32::from(handle.max_offset().height) + rows.max(0) as f32 * row;
+        // From the rows now in the list, not the last layout, which may
+        // predate both the new rows and a density change.
+        let max = state.last_item_size.map_or_else(
+            || f32::from(handle.max_offset().height) + rows.max(0) as f32 * row,
+            |size| (self.session.threads.len() as f32 * row - f32::from(size.item.height)).max(0.0),
+        );
         let next = (f32::from(offset.y) - rows as f32 * row).clamp(-max, 0.0);
         handle.set_offset(point(offset.x, px(next)));
         // A glide in flight moves with the rows, so it still lands on the
@@ -2750,6 +2784,7 @@ impl Inbox {
     /// animates them from. A key that settled a glide has already moved
     /// the offset to its target, so the painted offset is used instead.
     fn drawn_rows(&self) -> Vec<Drawn> {
+        let row_px = self.rows.height;
         let Some(view) = self.list_viewport() else {
             return Vec::new();
         };
@@ -2757,17 +2792,17 @@ impl Inbox {
             .motion
             .painted_list_offset()
             .unwrap_or_else(|| self.list_offset());
-        let first = ((-offset / ROW_PX).floor() as usize).saturating_sub(2);
-        let last = ((-offset + view) / ROW_PX).ceil() as usize + 2;
-        let overscan = self.motion.list.as_ref().map_or(0, |s| s.overscan(ROW_PX));
+        let first = ((-offset / row_px).floor() as usize).saturating_sub(2);
+        let last = ((-offset + view) / row_px).ceil() as usize + 2;
+        let overscan = self.motion.list.as_ref().map_or(0, |s| s.overscan(row_px));
         let rows = &self.session.threads;
         let highlighted = self.session.highlighted();
         (first.saturating_sub(overscan)..(last + overscan).min(rows.len()))
             .filter_map(|index| {
                 let row = &rows[index];
-                let slot = index as f32 * ROW_PX + offset;
+                let slot = index as f32 * row_px + offset;
                 let top = slot + self.motion.row_offset(&row.id, slot, self.frame_now);
-                ((first..last).contains(&index) || (top < view && top + ROW_PX > 0.0)).then(|| {
+                ((first..last).contains(&index) || (top < view && top + row_px > 0.0)).then(|| {
                     Drawn {
                         top,
                         slot,
@@ -2789,6 +2824,7 @@ impl Inbox {
         restoration: Option<HashSet<String>>,
         top_arrival: bool,
     ) {
+        let row_px = self.rows.height;
         let now = self.motion.clock.now();
         let painted = if self.motion.resume_list(now) {
             now
@@ -2809,9 +2845,9 @@ impl Inbox {
         let viewport = self.list_viewport().unwrap_or(640.0);
         // Keep the current shift if all drawn rows stayed in place and no
         // row arrived below them in the viewport (undo at the end of a list).
-        let end = self.session.threads.len() as f32 * ROW_PX;
+        let end = self.session.threads.len() as f32 * row_px;
         let same_visible_end = drawn.last().is_some_and(|last| {
-            let old_end = last.slot + ROW_PX;
+            let old_end = last.slot + row_px;
             old_end >= viewport || end + offset <= old_end + 0.5
         });
         let kept = !replace
@@ -2819,7 +2855,7 @@ impl Inbox {
             && drawn.iter().all(|old| {
                 slots
                     .get(old.row.id.as_str())
-                    .is_some_and(|index| (*index as f32 * ROW_PX + offset - old.slot).abs() < 0.5)
+                    .is_some_and(|index| (*index as f32 * row_px + offset - old.slot).abs() < 0.5)
             });
         if kept {
             return;
@@ -2835,7 +2871,7 @@ impl Inbox {
         };
         let stable = self.regroup_selection.as_ref().and_then(|selection| {
             let index = ids.get(selection.selected.as_str())?;
-            Some((selection.selected.as_str(), *index as f32 * ROW_PX + offset))
+            Some((selection.selected.as_str(), *index as f32 * row_px + offset))
         });
         let mut before: Vec<_> = drawn
             .iter()
@@ -2861,7 +2897,7 @@ impl Inbox {
             .collect();
         let mut reach = viewport;
         let change = match change {
-            ListChange::Shift if left.len() > 1 => ListChange::BatchLeave { row_height: ROW_PX },
+            ListChange::Shift if left.len() > 1 => ListChange::BatchLeave { row_height: row_px },
             _ => change,
         };
         let batch_leave = matches!(change, ListChange::BatchLeave { .. });
@@ -2876,7 +2912,7 @@ impl Inbox {
                     Some((id, shift.in_place_visibility(id, old.slot)?))
                 })
                 .collect();
-            keep_ordered_starts(&mut before, &ids, &arrivals)
+            keep_ordered_starts(&mut before, &ids, &arrivals, self.rows)
         });
         let undo = restoration.is_some();
         let mut restored_marks = HashSet::new();
@@ -2892,7 +2928,7 @@ impl Inbox {
                     if ids.contains_key(id.as_str())
                         && ghost.can_restore(painted)
                         && !drawn.iter().any(|live| {
-                            overlaps_ink(live.top, live.top, top)
+                            overlaps_ink(live.top, live.top, top, self.rows)
                                 && shift.in_place_visibility(&live.row.id, live.slot) != Some(false)
                         })
                         && restored.remove(id)
@@ -2916,9 +2952,9 @@ impl Inbox {
         }
         if !replace && batch {
             let threads = &self.session.threads;
-            let visible_start = (-offset / ROW_PX).floor() as usize;
-            let visible_end = (((viewport - offset) / ROW_PX).ceil() as usize).min(threads.len());
-            let slot = |index: usize| index as f32 * ROW_PX + offset;
+            let visible_start = (-offset / row_px).floor() as usize;
+            let visible_end = (((viewport - offset) / row_px).ceil() as usize).min(threads.len());
+            let slot = |index: usize| index as f32 * row_px + offset;
             let tracked =
                 |(id, top): &(String, f32)| ids.get(id.as_str()).map(|&index| (index, *top));
             let first_tracked = before
@@ -2950,7 +2986,7 @@ impl Inbox {
                 };
                 let dy = InboxMotion::batch_bottom_arrival_offset(
                     interrupted.is_none().then_some(viewport),
-                    top + ROW_PX,
+                    top + row_px,
                     slot(start_slot),
                 );
                 let tail = arrivals(first..visible_end, dy);
@@ -2969,7 +3005,7 @@ impl Inbox {
         let slide_offsets: Vec<_> = before
             .iter()
             .filter_map(|(id, top)| {
-                let slot = *ids.get(id.as_str())? as f32 * ROW_PX + offset;
+                let slot = *ids.get(id.as_str())? as f32 * row_px + offset;
                 Some(top - slot)
             })
             .collect();
@@ -3005,7 +3041,7 @@ impl Inbox {
                 .with_restored_marks(restored_marks, now)
                 .with_waiting_arrivals(waiting)
                 .with_sliding_arrivals(sliding_arrivals)
-                .with_slide_offsets(ROW_PX, batch_viewport, slide_offsets.into_iter());
+                .with_slide_offsets(row_px, batch_viewport, slide_offsets.into_iter());
             if let Some(start) = after_picker {
                 shift = shift.after_overlay(start, !undo);
             }
@@ -3057,10 +3093,98 @@ impl Inbox {
         if let Some(y) = settled.list {
             self.set_list_offset(y);
         }
+        self.settle_layout_shifts();
         if let Some(y) = settled.conversation {
             self.instant_conversation_scroll = true;
             let offset = self.conv_scroll.offset();
             self.conv_scroll.set_offset(point(offset.x, px(y)));
+        }
+    }
+
+    /// Move the rows and the divider one frame toward a density or split
+    /// that changed in Settings.
+    fn advance_layout_shifts(&mut self, now: Instant, scale: f32) {
+        if let Some((from, to, transition)) = self.density_shift {
+            let rows = if transition.running(now) {
+                from.lerp(to, transition.progress(now), scale)
+            } else {
+                self.density_shift = None;
+                to
+            };
+            self.set_rows(rows);
+        }
+        if let Some((from, to, transition)) = self.split_shift {
+            self.split = if transition.running(now) {
+                motion::lerp(from, to, transition.progress(now))
+            } else {
+                self.split_shift = None;
+                to
+            };
+        }
+    }
+
+    fn settle_layout_shifts(&mut self) {
+        self.settle_density();
+        if let Some((_, to, _)) = self.split_shift.take() {
+            self.split = to;
+        }
+    }
+
+    fn settle_density(&mut self) {
+        if let Some((_, to, _)) = self.density_shift.take() {
+            self.set_rows(to);
+        }
+    }
+
+    fn layout_shifting(&self) -> bool {
+        self.density_shift.is_some() || self.split_shift.is_some()
+    }
+
+    /// Draw the rows at `next` from now on. The selected row keeps its
+    /// centre where it is on screen, or, with the selection out of view,
+    /// the row at the top keeps its place: only the rows around it move.
+    /// A list at its top stays there while the selection still fits, so
+    /// switching back and forth never leaves it scrolled.
+    fn set_rows(&mut self, next: Rows) {
+        let previous = std::mem::replace(&mut self.rows, next);
+        if previous == next {
+            return;
+        }
+        let count = self.session.threads.len();
+        let Some(viewport) = self.list_viewport().filter(|_| count > 0) else {
+            return;
+        };
+        let offset = self.list_offset();
+        if offset > -0.5
+            && self
+                .session
+                .selected_index()
+                .is_none_or(|index| (index + 1) as f32 * next.height <= viewport)
+        {
+            self.set_list_offset(0.0);
+            return;
+        }
+        let centre = |index: usize| (index as f32 + 0.5) * previous.height + offset;
+        let anchor = self
+            .session
+            .selected_index()
+            .map(centre)
+            .filter(|y| (0.0..=viewport).contains(y))
+            .unwrap_or(0.0);
+        self.set_list_offset(density::anchored_offset(
+            anchor,
+            offset,
+            (previous.height, next.height),
+            count,
+            viewport,
+        ));
+    }
+
+    /// A press that never moved the divider saves nothing.
+    fn end_divider_drag(&mut self, cx: &mut Context<Self>) {
+        self.dragging = false;
+        if std::mem::take(&mut self.dragged) {
+            self.save_dragged_split(cx);
         }
     }
 
@@ -4180,6 +4304,8 @@ impl Inbox {
 
     /// Slide departed rows away and open the next conversation.
     fn remove_list_rows(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        self.settle_density();
+        let row_px = self.rows.height;
         let mut drawn = self.drawn_rows();
         // The action may have cleared visual mode or the marks already.
         for row in &mut drawn {
@@ -4190,7 +4316,7 @@ impl Inbox {
         }
         self.scroll_list_to_cursor();
         let change = if ids.len() > 1 {
-            ListChange::BatchLeave { row_height: ROW_PX }
+            ListChange::BatchLeave { row_height: row_px }
         } else {
             ListChange::Shift
         };
@@ -6376,7 +6502,7 @@ impl Inbox {
         };
         let height = if height < 1.0 { 640.0 } else { height };
         let row = match self.session.pane {
-            Pane::List => 68.0,
+            Pane::List => self.rows.height,
             Pane::Conversation => 160.0,
         };
         ((height / row).floor() as usize).max(1)
@@ -6385,6 +6511,7 @@ impl Inbox {
     /// Bring the selection into view at once: a row off screen goes to the
     /// top. Nothing selected (the row after an archived one is loading): stay.
     fn scroll_list_to_cursor(&mut self) {
+        let row_px = self.rows.height;
         let Some(index) = self.session.selected_index() else {
             return;
         };
@@ -6397,7 +6524,7 @@ impl Inbox {
             .list_glide
             .map_or_else(|| self.list_offset(), |glide| glide.to);
         let rows = self.session.threads.len();
-        let target = present::list_scroll_target(current, index, None, rows, ROW_PX, view);
+        let target = present::list_scroll_target(current, index, None, rows, row_px, view);
         self.motion.list_glide = None;
         self.set_list_offset(target);
     }
@@ -6407,6 +6534,7 @@ impl Inbox {
     /// would leave it (`Ctrl-d`, `G`), so it stays where the eye is. A
     /// glide still running is aimed again from where it is drawn.
     fn glide_list_to_cursor(&mut self, moved: Option<i64>) {
+        let row_px = self.rows.height;
         let Some(index) = self.session.selected_index() else {
             return;
         };
@@ -6417,7 +6545,7 @@ impl Inbox {
         let drawn = self.list_offset();
         let offset = self.motion.list_glide.map_or(drawn, |glide| glide.to);
         let rows = self.session.threads.len();
-        let target = present::list_scroll_target(offset, index, moved, rows, ROW_PX, view);
+        let target = present::list_scroll_target(offset, index, moved, rows, row_px, view);
         let (from, previous) = self.motion.glide_from_list(drawn);
         let now = self.motion.clock.now();
         let reach = view * motion::GLIDE_MAX_VIEWPORTS;
@@ -6507,6 +6635,8 @@ impl Render for Inbox {
         let scrolling_to_target = self.motion.conv_glide.is_some()
             || std::mem::take(&mut self.instant_conversation_scroll);
         self.advance_glides(now, window.scale_factor());
+        self.advance_layout_shifts(now, window.scale_factor());
+        let row_px = self.rows.height;
         let refreshing_body = !self.body_refresh.is_empty();
         let reader_current =
             self.open_thread.is_some() && self.open_thread == self.session.cursor_id;
@@ -7098,6 +7228,7 @@ impl Render for Inbox {
             | agents_animating
             | activity_animating
             | settings_animating
+            | self.layout_shifting()
             | self.search_view.animating(now)
             | (self.session.overlay == Overlay::Help && self.help_scroll.running(now));
         if animating || guarding_switch {
@@ -7155,8 +7286,8 @@ impl Render for Inbox {
                 .as_ref()
                 .and_then(|id| self.session.threads.iter().position(|row| &row.id == id));
             let top = row.map_or(CARD_TOP_PX, |index| {
-                let row_top = 44.0 + self.list_offset() + index as f32 * ROW_PX;
-                let below = row_top + ROW_PX + 8.0;
+                let row_top = 44.0 + self.list_offset() + index as f32 * row_px;
+                let below = row_top + row_px + 8.0;
                 let height = snooze::card_height(true);
                 if below + height <= viewport_height {
                     below.max(CARD_TOP_PX)
@@ -7338,6 +7469,7 @@ impl Render for Inbox {
                         .then(|| {
                             [Some(0), Some(1)].map(|index| index == self.legacy_account_focus)
                         }),
+                    rows: self.rows,
                 },
                 status_labels,
                 frame_readout,
@@ -7437,7 +7569,9 @@ fn keep_ordered_starts(
     before: &mut Vec<(String, f32)>,
     indices: &HashMap<&str, usize>,
     arrivals: &HashMap<&str, bool>,
+    rows: Rows,
 ) -> HashSet<String> {
+    let row_px = rows.height;
     before.sort_by_key(|(id, _)| indices.get(id.as_str()).copied().unwrap_or(usize::MAX));
     let mut opaque = VecDeque::new();
     let mut bottom = f32::NEG_INFINITY;
@@ -7450,7 +7584,7 @@ fn keep_ordered_starts(
             waiting.insert(id.clone());
         } else {
             opaque.push_back(*top);
-            bottom = *top + ROW_PX;
+            bottom = *top + row_px;
         }
     }
     bottom = f32::NEG_INFINITY;
@@ -7463,8 +7597,8 @@ fn keep_ordered_starts(
             return false;
         }
         if let Some(&visible) = arrivals.get(id.as_str()) {
-            let ink_top = *top + ROW_INK_INSET;
-            let ink_bottom = *top + ROW_PX - ROW_INK_INSET;
+            let ink_top = *top + rows.ink_inset();
+            let ink_bottom = *top + row_px - rows.ink_inset();
             if !visible
                 || ink_top + 0.001 < bottom
                 || opaque
@@ -7477,7 +7611,7 @@ fn keep_ordered_starts(
         } else {
             opaque.pop_front();
         }
-        bottom = *top + ROW_PX;
+        bottom = *top + row_px;
         true
     });
     waiting
@@ -7564,6 +7698,8 @@ struct ListContent {
     folder_arriving: Option<f32>,
     cached_results: Option<(u64, gpui::AnyView)>,
     legacy_account_actions: Option<[bool; 2]>,
+    /// The rows' height and line spacing this frame.
+    rows: Rows,
 }
 
 /// What the conversation's bodies show this frame beyond the session.
@@ -7821,6 +7957,7 @@ fn shell(
                 ListContent {
                     banner: list.banner.clone(),
                     legacy_account_actions: list.legacy_account_actions,
+                    rows: list.rows,
                     ..ListContent::default()
                 },
                 cx,
@@ -7883,18 +8020,24 @@ fn shell(
             }
             let width = f32::from(window.viewport_size().width).max(1.0);
             let x = f32::from(event.position.x);
+            inbox.split_shift = None;
+            inbox.dragged = true;
             inbox.split = (x / width).clamp(0.22, 0.52);
             cx.notify();
         }))
-        .on_mouse_up(
+        // The left button's release ends a divider drag: in the capture
+        // phase, so a child that stops the event cannot keep it alive, and
+        // outside the window. Other buttons never end it.
+        .capture_any_mouse_up(cx.listener(|inbox, event: &MouseUpEvent, _, cx| {
+            if inbox.dragging && event.button == MouseButton::Left {
+                inbox.end_divider_drag(cx);
+            }
+        }))
+        .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(|inbox, _: &MouseUpEvent, _, cx| {
                 if inbox.dragging {
-                    inbox.dragging = false;
-                    let split = inbox.split;
-                    cx.background_executor()
-                        .spawn(async move { mailbox::save_split(split) })
-                        .detach();
+                    inbox.end_divider_drag(cx);
                 }
             }),
         )
@@ -8661,6 +8804,8 @@ fn thread_list(
     content: ListContent,
     cx: &mut Context<Inbox>,
 ) -> gpui::Stateful<gpui::Div> {
+    let metrics = content.rows;
+    let row_px = metrics.height;
     let mut pane = div()
         .id("thread-list")
         .flex()
@@ -8761,6 +8906,7 @@ fn thread_list(
     let rows = fixed_inbox_rows(
         "thread-rows",
         session.threads.len(),
+        row_px,
         move |range, window, app| {
             entity.update(app, |inbox, cx| {
                 let count = inbox.session.threads.len();
@@ -8824,7 +8970,7 @@ fn thread_list(
                 let mut sliders = Vec::new();
                 let mut revealed_ink = Vec::new();
                 let scale = window.scale_factor();
-                let slot_top = |index: usize| index as f32 * ROW_PX;
+                let slot_top = |index: usize| index as f32 * row_px;
                 let anchor = slot_top(last_visible);
                 if let Some(shift) = inbox.motion.list.as_mut() {
                     shift.begin_frame(now);
@@ -8841,7 +8987,7 @@ fn thread_list(
                             shift,
                             (offset, viewport),
                             now,
-                            scale,
+                            (scale, metrics),
                         )
                     });
                 let batch_motion = batch_layers.is_some();
@@ -8910,8 +9056,9 @@ fn thread_list(
                                 frame_now,
                                 true,
                             ),
+                            rows: metrics,
                         };
-                        let top = index as f32 * ROW_PX + offset;
+                        let top = index as f32 * row_px + offset;
                         let waits = inbox
                             .motion
                             .list
@@ -8923,12 +9070,12 @@ fn thread_list(
                             let below = inbox.session.threads[index + 1..]
                                 .iter()
                                 .enumerate()
-                                .map(|(i, next)| (next.id.as_str(), top + (i + 1) as f32 * ROW_PX));
+                                .map(|(i, next)| (next.id.as_str(), top + (i + 1) as f32 * row_px));
                             let mut moving =
                                 if let Some(layers) = batch_layers.as_mut().filter(|_| waits) {
                                     layers.row(shift, &row.id, (top, slot_top(index)), now)
                                 } else {
-                                    shift.row(&row.id, top, ROW_PX, below, now)
+                                    shift.row(&row.id, top, row_px, below, now)
                                 };
                             moving.dy = motion::snap(moving.dy, scale);
                             if moving.opacity > 0.0
@@ -8936,7 +9083,7 @@ fn thread_list(
                             {
                                 layers.cover_ink(slot_top(index) + moving.dy);
                             }
-                            let reach = if index == last { f32::INFINITY } else { ROW_PX };
+                            let reach = if index == last { f32::INFINITY } else { row_px };
                             // Ghosts are kept in content pixels, so they scroll.
                             let ghosts = if batch_motion {
                                 Vec::new()
@@ -8950,7 +9097,7 @@ fn thread_list(
                             };
                             // GPUI only asks for in-view slots. Paint rows still
                             // moving across an edge from the nearest drawn slot.
-                            let extra = shift.overscan(ROW_PX);
+                            let extra = shift.overscan(row_px);
                             let above = (index == visible.start)
                                 .then(|| visible.start.saturating_sub(extra)..visible.start);
                             let below = (index + 1 == visible.end)
@@ -8961,9 +9108,9 @@ fn thread_list(
                                 .flatten()
                                 .filter_map(|outside| {
                                     let row = &inbox.session.threads[outside];
-                                    let slot = outside as f32 * ROW_PX + offset;
+                                    let slot = outside as f32 * row_px + offset;
                                     let painted = shift
-                                        .visible_overflow(&row.id, slot, ROW_PX, viewport, now)?;
+                                        .visible_overflow(&row.id, slot, row_px, viewport, now)?;
                                     let dy = if batch_motion {
                                         slot_top(outside) - anchor
                                             + motion::snap(painted - slot, scale)
@@ -8995,10 +9142,12 @@ fn thread_list(
                                             frame_now,
                                             false,
                                         ),
+                                        rows: metrics,
                                     };
                                     Some(overflow_row_layer(
                                         dy,
                                         shift.slid_in_opacity(&row.id, now),
+                                        row_px,
                                         thread_row(
                                             &theme_for_rows,
                                             row,
@@ -9049,7 +9198,7 @@ fn thread_list(
                         // live during the fade-out. Only their snapshot data
                         // is needed if a second folder read lands before paint.
                         let Some(element) = element else {
-                            return div().h(px(ROW_PX)).w_full().into_any_element();
+                            return div().h(px(row_px)).w_full().into_any_element();
                         };
                         if regroup.is_none()
                             && moving == RowMotion::STILL
@@ -9071,7 +9220,7 @@ fn thread_list(
                                     &theme_for_rows,
                                     ghost,
                                     text_width,
-                                    (bar_dx, inbox.session.list_label.clone(), date_slot),
+                                    (bar_dx, inbox.session.list_label.clone(), date_slot, metrics),
                                     GhostLayer::Row { cover: batch },
                                     window,
                                     cx,
@@ -9102,10 +9251,11 @@ fn thread_list(
                                     .unread
                                     .contains(&previous.id),
                                 attachment_alpha: 1.0,
+                                rows: metrics,
                             };
-                            slot_layer(0.0, 1.0)
+                            slot_layer(0.0, 1.0, row_px)
                                 .bg(rgb(theme_for_rows.selection))
-                                .child(slot_layer(0.0, 1.0 - progress).child(thread_row(
+                                .child(slot_layer(0.0, 1.0 - progress, row_px).child(thread_row(
                                     &theme_for_rows,
                                     previous,
                                     index,
@@ -9114,25 +9264,35 @@ fn thread_list(
                                     window,
                                     cx,
                                 )))
-                                .child(slot_layer(0.0, progress).child(element))
+                                .child(slot_layer(0.0, progress, row_px).child(element))
                         } else if batch_arrival {
                             let element = if ink_above_slider {
                                 revealed_ink.push(revealed_row_ink(
                                     slot_top(index) - anchor,
                                     moving.opacity,
+                                    metrics,
                                     element,
                                 ));
                                 None
                             } else {
                                 Some(element)
                             };
-                            batch_arrival_layer(&theme_for_rows, moving.opacity, fill, element)
+                            batch_arrival_layer(
+                                &theme_for_rows,
+                                moving.opacity,
+                                fill,
+                                row_px,
+                                element,
+                            )
                         } else {
                             moving_row_layer(
-                                (index as f32 - slider_slot.unwrap_or(index) as f32) * ROW_PX,
+                                (index as f32 - slider_slot.unwrap_or(index) as f32) * row_px,
                                 moving,
-                                look.selected.then_some(theme_for_rows.selection),
-                                batch.then_some(theme_for_rows.background),
+                                (
+                                    look.selected.then_some(theme_for_rows.selection),
+                                    batch.then_some(theme_for_rows.background),
+                                ),
+                                row_px,
                                 element,
                                 window,
                             )
@@ -9150,7 +9310,7 @@ fn thread_list(
                         div()
                             .id(gpui::ElementId::named_usize("thread-slot", index))
                             .relative()
-                            .h(px(ROW_PX))
+                            .h(px(row_px))
                             .w_full()
                             .children(ghosts)
                             .map(|slot| {
@@ -9168,7 +9328,7 @@ fn thread_list(
                                         .iter()
                                         .flat_map(BatchLayers::departure_bands)
                                         .map(|(top, opacity)| {
-                                            slot_layer(top - anchor, opacity)
+                                            slot_layer(top - anchor, opacity, row_px)
                                                 .bg(rgb(theme_for_rows.selection))
                                         }),
                                 );
@@ -9176,7 +9336,12 @@ fn thread_list(
                                     let slides = &layers.slides;
                                     layers.ink.drain(..).map(move |(ghost, top, alpha)| {
                                         let over_slider = slides.iter().any(|slide| {
-                                            overlaps_row_text(slide.painted, slide.painted, top)
+                                            overlaps_row_text(
+                                                slide.painted,
+                                                slide.painted,
+                                                top,
+                                                metrics,
+                                            )
                                         });
                                         (ghost, top, alpha, over_slider)
                                     })
@@ -9187,7 +9352,12 @@ fn thread_list(
                                             &theme_for_rows,
                                             (ghost, top - anchor, alpha),
                                             text_width,
-                                            (bar_dx, inbox.session.list_label.clone(), date_slot),
+                                            (
+                                                bar_dx,
+                                                inbox.session.list_label.clone(),
+                                                date_slot,
+                                                metrics,
+                                            ),
                                             GhostLayer::Ink { over_slider },
                                             window,
                                             cx,
@@ -9229,6 +9399,7 @@ struct BatchSlider {
     slot: f32,
     start: f32,
     painted: f32,
+    rows: Rows,
 }
 
 impl BatchSlider {
@@ -9244,6 +9415,7 @@ impl BatchSlider {
             self.start.min(self.painted),
             self.start.max(self.painted),
             top,
+            self.rows,
         )
     }
 
@@ -9252,22 +9424,25 @@ impl BatchSlider {
     fn crosses(&self, top: f32) -> bool {
         let first = self.painted.min(self.slot);
         let last = self.painted.max(self.slot);
-        overlaps_row_text(first, last, top)
+        overlaps_row_text(first, last, top, self.rows)
     }
 }
 
-/// Only the centered 44 px of the slot contains ink, including its unread bar.
-fn overlaps_row_text(first: f32, last: f32, slot: f32) -> bool {
-    first < slot + ROW_PX - ROW_INK_INSET && last + ROW_PX > slot + ROW_INK_INSET
+/// Only the centered ink band of the slot (its unread bar's height)
+/// contains ink.
+fn overlaps_row_text(first: f32, last: f32, slot: f32, rows: Rows) -> bool {
+    let inset = rows.ink_inset();
+    first < slot + rows.height - inset && last + rows.height > slot + inset
 }
 
-fn overlaps_ink(first: f32, last: f32, slot: f32) -> bool {
-    first < slot + ROW_INK_PX && last + ROW_INK_PX > slot
+fn overlaps_ink(first: f32, last: f32, slot: f32, rows: Rows) -> bool {
+    first < slot + rows.ink && last + rows.ink > slot
 }
 
 struct BatchLayers<R> {
     slides: Vec<BatchSlider>,
     ink: Vec<(R, f32, f32)>,
+    rows: Rows,
 }
 
 impl BatchLayers<ThreadGhost> {
@@ -9277,13 +9452,14 @@ impl BatchLayers<ThreadGhost> {
         shift: &ListShift<ThreadGhost>,
         (offset, viewport): (f32, f32),
         now: Instant,
-        scale: f32,
+        (scale, rows): (f32, Rows),
     ) -> Self {
-        let extra = shift.overscan(ROW_PX);
+        let row_px = rows.height;
+        let extra = shift.overscan(row_px);
         let slides: Vec<_> = (visible.start.saturating_sub(extra)
             ..visible.end.saturating_add(extra).min(threads.len()))
             .filter_map(|index| {
-                let slot = index as f32 * ROW_PX;
+                let slot = index as f32 * row_px;
                 let (start, dy) = shift.slide_offsets(&threads[index].id, slot + offset, now);
                 let start = slot + motion::snap(start, scale);
                 let painted = slot + motion::snap(dy, scale);
@@ -9291,10 +9467,11 @@ impl BatchLayers<ThreadGhost> {
                     slot,
                     start,
                     painted,
+                    rows,
                 })
             })
             .collect();
-        let anchor = visible.end.saturating_sub(1) as f32 * ROW_PX;
+        let anchor = visible.end.saturating_sub(1) as f32 * row_px;
         let ink: Vec<_> = shift
             .ghosts()
             .iter()
@@ -9303,12 +9480,12 @@ impl BatchLayers<ThreadGhost> {
                 let top = anchor + motion::snap(ghost.top - anchor, scale);
                 (alpha > 0.0
                     && top + offset < viewport
-                    && top + offset + ROW_PX > 0.0
+                    && top + offset + row_px > 0.0
                     && !slides.iter().any(|slide| slide.has_covered(top)))
                 .then(|| (ghost.row.clone(), top, alpha))
             })
             .collect();
-        Self { slides, ink }
+        Self { slides, ink, rows }
     }
 
     fn departure_bands(&self) -> impl Iterator<Item = (f32, f32)> {
@@ -9322,7 +9499,7 @@ impl BatchLayers<ThreadGhost> {
 impl<R: Clone> BatchLayers<R> {
     fn cover_ink(&mut self, painted: f32) {
         self.ink
-            .retain(|&(_, top, _)| !overlaps_ink(painted, painted, top));
+            .retain(|&(_, top, _)| !overlaps_ink(painted, painted, top, self.rows));
     }
 
     fn row(
@@ -9332,28 +9509,29 @@ impl<R: Clone> BatchLayers<R> {
         (top, slot): (f32, f32),
         now: Instant,
     ) -> RowMotion {
+        let rows = self.rows;
         let early = shift.waits_for_ink(id);
         let room = if early {
             self.slides
                 .iter()
                 .map(|slide| slide.remaining_distance(slot))
-                .fold(ROW_PX, f32::min)
+                .fold(rows.height, f32::min)
         } else {
-            ROW_PX
+            rows.height
         };
         let covered = (if early {
-            room <= ROW_INK_PX
+            room <= rows.ink
         } else {
             self.slides.iter().any(|slide| slide.crosses(slot))
         }) || self
             .ink
             .iter()
-            .any(|&(_, top, alpha)| alpha > 0.5 && overlaps_row_text(top, top, slot));
+            .any(|&(_, top, alpha)| alpha > 0.5 && overlaps_row_text(top, top, slot, rows));
         let mut row = shift.batch_row(id, top, covered, now);
         if early && shift.in_place_arrival(id) {
             // Ink fits before the whole slot opens. Let it build contrast
             // as the normal spacing returns.
-            let open = ((room - ROW_INK_PX) / (ROW_PX - ROW_INK_PX)).clamp(0.0, 1.0);
+            let open = ((room - rows.ink) / (rows.height - rows.ink)).clamp(0.0, 1.0);
             row.opacity *= open;
         }
         if row.opacity > 0.0 {
@@ -9371,6 +9549,7 @@ impl<R: Clone> BatchLayers<R> {
 fn fixed_inbox_rows(
     id: &'static str,
     count: usize,
+    height: f32,
     render: impl Fn(std::ops::Range<usize>, &mut Window, &mut gpui::App) -> Vec<gpui::AnyElement>
     + Clone
     + 'static,
@@ -9394,7 +9573,7 @@ fn fixed_inbox_rows(
                     }
                 },
             )
-            .h(px(ROW_PX))
+            .h(px(height))
             .w_full()
             .into_any_element(),
         ]
@@ -9420,7 +9599,9 @@ fn leaving_list_rows(
                     .opacity(opacity)
                     .children(rows.iter().filter_map(|frame| {
                         let top = frame.top + frame.motion.dy;
-                        let height = frame.motion.visible_height(ROW_PX, window.scale_factor());
+                        let height = frame
+                            .motion
+                            .visible_height(frame.look.rows.height, window.scale_factor());
                         if top >= f32::from(bounds.size.height) || top + height <= 0.0 {
                             return None;
                         }
@@ -9440,8 +9621,8 @@ fn leaving_list_rows(
                         Some(moving_row_layer(
                             frame.top,
                             frame.motion,
-                            look.selected.then_some(theme.selection),
-                            None,
+                            (look.selected.then_some(theme.selection), None),
+                            look.rows.height,
                             element,
                             window,
                         ))
@@ -9478,51 +9659,51 @@ fn row_text_width(list_width: f32) -> f32 {
     (list_width - LIST_BORDER_PX - 3.0 - 24.0).max(48.0)
 }
 
-/// One layer of a row slot while the list animates: a row drawn `dy` from
-/// its slot.
-fn slot_layer(dy: f32, opacity: f32) -> gpui::Div {
+/// One layer of a row slot while the list animates: a row `height` tall
+/// drawn `dy` from its slot.
+fn slot_layer(dy: f32, opacity: f32, height: f32) -> gpui::Div {
     div()
         .absolute()
         .top(px(dy))
         .left(px(0.))
         .right(px(0.))
-        .h(px(ROW_PX))
+        .h(px(height))
         .opacity(opacity)
 }
 
-fn overflow_row_layer(dy: f32, opacity: f32, row: gpui::AnyElement) -> gpui::Div {
-    slot_layer(dy, opacity)
+fn overflow_row_layer(dy: f32, opacity: f32, height: f32, row: gpui::AnyElement) -> gpui::Div {
+    slot_layer(dy, opacity, height)
         .block_mouse_except_scroll()
         .child(row)
 }
 
-fn revealed_row_ink(dy: f32, opacity: f32, row: gpui::AnyElement) -> gpui::Div {
-    slot_layer(dy + ROW_INK_INSET, 1.0)
-        .h(px(ROW_INK_PX))
+fn revealed_row_ink(dy: f32, opacity: f32, rows: Rows, row: gpui::AnyElement) -> gpui::Div {
+    slot_layer(dy + rows.ink_inset(), 1.0, rows.height)
+        .h(px(rows.ink))
         .overflow_hidden()
         .block_mouse_except_scroll()
-        .child(slot_layer(-ROW_INK_INSET, opacity).child(row))
+        .child(slot_layer(-rows.ink_inset(), opacity, rows.height).child(row))
 }
 
 fn moving_row_layer(
     top: f32,
     motion: RowMotion,
-    selection: Option<u32>,
-    cover: Option<u32>,
+    (selection, cover): (Option<u32>, Option<u32>),
+    height: f32,
     element: gpui::AnyElement,
     window: &Window,
 ) -> gpui::Div {
     if motion.reveal.is_none() {
-        return fading_row_layer(top + motion.dy, motion.opacity, cover, element);
+        return fading_row_layer(top + motion.dy, motion.opacity, cover, height, element);
     }
     // The selected slot is highlighted as soon as it opens. Its content
     // fades in on top while the rows below slide down.
-    let shown = motion.visible_height(ROW_PX, window.scale_factor());
-    slot_layer(top + motion.dy, 1.0)
+    let shown = motion.visible_height(height, window.scale_factor());
+    slot_layer(top + motion.dy, 1.0, height)
         .h(px(shown))
         .overflow_hidden()
         .when_some(selection.or(cover), |layer, fill| layer.bg(rgb(fill)))
-        .child(slot_layer(0.0, motion.opacity).child(element))
+        .child(slot_layer(0.0, motion.opacity, height).child(element))
 }
 
 /// A fading row can cover older ink with the list background while only
@@ -9531,14 +9712,15 @@ fn fading_row_layer(
     top: f32,
     opacity: f32,
     cover: Option<u32>,
+    height: f32,
     element: gpui::AnyElement,
 ) -> gpui::Div {
     if let Some(fill) = cover.filter(|_| opacity < 1.0) {
-        slot_layer(top, 1.0)
+        slot_layer(top, 1.0, height)
             .bg(rgb(fill))
-            .child(slot_layer(0.0, opacity).child(element))
+            .child(slot_layer(0.0, opacity, height).child(element))
     } else {
-        slot_layer(top, opacity).child(element)
+        slot_layer(top, opacity, height).child(element)
     }
 }
 
@@ -9547,21 +9729,22 @@ fn batch_arrival_layer(
     theme: &Theme,
     opacity: f32,
     fill: f32,
+    height: f32,
     element: Option<gpui::AnyElement>,
 ) -> gpui::Div {
     let selection = rgb(theme.selection);
     let fill = fill * opacity;
-    slot_layer(0.0, 1.0)
+    slot_layer(0.0, 1.0, height)
         .bg(rgb(theme.background))
         .overflow_hidden()
         .when(fill > 0.0, |layer| {
-            layer.child(slot_layer(0.0, fill).bg(selection))
+            layer.child(slot_layer(0.0, fill, height).bg(selection))
         })
         // Opacity does not affect hit testing in GPUI.
         .children(
             element
                 .filter(|_| opacity > 0.0)
-                .map(|element| slot_layer(0.0, opacity).child(element)),
+                .map(|element| slot_layer(0.0, opacity, height).child(element)),
         )
 }
 
@@ -9575,7 +9758,7 @@ fn ghost_row(
     theme: &Theme,
     (ThreadGhost { row, selected }, top, opacity): (ThreadGhost, f32, f32),
     text_width: f32,
-    (bar_dx, label_scope, date_slot): (f32, Option<String>, Option<f32>),
+    (bar_dx, label_scope, date_slot, rows): (f32, Option<String>, Option<f32>, Rows),
     layer: GhostLayer,
     window: &Window,
     cx: &mut Context<Inbox>,
@@ -9600,11 +9783,13 @@ fn ghost_row(
         label_scope,
         unread_note: false,
         attachment_alpha: 1.0,
+        rows,
     };
     fading_row_layer(
         motion::snap(top, window.scale_factor()),
         opacity,
         matches!(layer, GhostLayer::Row { cover: true }).then_some(theme.background),
+        rows.height,
         thread_row(
             ink_theme.as_ref().unwrap_or(theme),
             &row,
@@ -9661,6 +9846,8 @@ struct RowLook {
     label_scope: Option<String>,
     unread_note: bool,
     attachment_alpha: f32,
+    /// The row's height and the spacing of its lines this frame.
+    rows: Rows,
 }
 
 /// The list's left border, which the unread bars sit just inside.
@@ -9700,7 +9887,7 @@ fn thread_row(
     div()
         .id(element_id)
         .relative()
-        .h(px(ROW_PX))
+        .h(px(look.rows.height))
         .w_full()
         .flex()
         .flex_row()
@@ -9728,7 +9915,7 @@ fn thread_row(
         .child(
             div()
                 .w(px(3.))
-                .h(px(ROW_INK_PX))
+                .h(px(look.rows.ink))
                 .rounded_r_sm()
                 .when(look.bar_dx > 0.0, |bar| {
                     bar.relative().left(px(look.bar_dx))
@@ -9746,7 +9933,7 @@ fn thread_row(
                 .flex()
                 .flex_col()
                 .justify_center()
-                .gap(px(3.))
+                .gap(px(look.rows.gap))
                 .child(thread_line_one(
                     theme,
                     row,
@@ -10846,6 +11033,7 @@ fn splitter(theme: &Theme, cx: &mut Context<Inbox>) -> impl IntoElement {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|inbox, _, _, cx| {
+                // A moving divider keeps moving until the pointer does.
                 inbox.dragging = true;
                 cx.notify();
             }),
@@ -16717,11 +16905,13 @@ mod tests {
             slot: ROW_PX,
             start: ROW_PX + 1.0,
             painted: ROW_PX + 1.0,
+            rows: crate::view::TEST_ROWS,
         };
         let approaching = BatchSlider {
             slot: 3.0 * ROW_PX,
             start: 0.0,
             painted: 0.0,
+            rows: crate::view::TEST_ROWS,
         };
         assert!(
             !grazing.has_covered(slot),
@@ -16734,6 +16924,7 @@ mod tests {
             slot: 3.0 * ROW_PX,
             start: 0.0,
             painted: 3.0 * ROW_PX - super::ROW_INK_INSET - 1.0,
+            rows: crate::view::TEST_ROWS,
         };
         assert!(last.has_covered(slot));
         assert!(
@@ -16784,8 +16975,14 @@ mod tests {
         shift.begin_frame(start);
         for ms in 0..40 {
             let now = start + Duration::from_millis(ms);
-            let layers =
-                BatchLayers::for_frame(&threads, 6..18, &shift, (offset, viewport), now, 1.);
+            let layers = BatchLayers::for_frame(
+                &threads,
+                6..18,
+                &shift,
+                (offset, viewport),
+                now,
+                (1., crate::view::TEST_ROWS),
+            );
             let ink = |id| layers.ink.iter().any(|(ghost, _, _)| ghost.row.id == id);
             assert!(ink("ahead"), "slider has yet to reach this slot at {ms} ms");
             let slider = &layers.slides[0];
@@ -16796,7 +16993,12 @@ mod tests {
                 assert!(!ink("passed"), "covered ink returned at {ms} ms");
             }
             if ms == 38 {
-                assert!(!overlaps_row_text(slider.painted, slider.painted, 17.0 * h));
+                assert!(!overlaps_row_text(
+                    slider.painted,
+                    slider.painted,
+                    17.0 * h,
+                    crate::view::TEST_ROWS
+                ));
             }
         }
     }
@@ -16827,8 +17029,14 @@ mod tests {
             )
             .unwrap();
             shift.begin_frame(start);
-            let mut layers =
-                BatchLayers::for_frame(&threads, 0..1, &shift, (0.0, 320.0), start, 1.0);
+            let mut layers = BatchLayers::for_frame(
+                &threads,
+                0..1,
+                &shift,
+                (0.0, 320.0),
+                start,
+                (1.0, crate::view::TEST_ROWS),
+            );
             assert_eq!(layers.departure_bands().next(), Some((h, 1.0)));
             layers.cover_ink(h);
             assert!(layers.ink.is_empty());
@@ -16836,7 +17044,14 @@ mod tests {
             let mut last = 1.0;
             for ms in 0..40 {
                 let now = start + Duration::from_millis(ms);
-                let layers = BatchLayers::for_frame(&threads, 0..1, &shift, (0.0, 320.0), now, 1.0);
+                let layers = BatchLayers::for_frame(
+                    &threads,
+                    0..1,
+                    &shift,
+                    (0.0, 320.0),
+                    now,
+                    (1.0, crate::view::TEST_ROWS),
+                );
                 let painted = motion::snap(shift.offset_of("slider", 0.0, now), 1.0);
                 let opacity = layers.ink.first().map_or(0.0, |(_, _, alpha)| *alpha);
                 assert_eq!(
@@ -16886,8 +17101,10 @@ mod tests {
                     slot: 2.0 * h,
                     start: 2.0 * h + start,
                     painted: 2.0 * h + dy,
+                    rows: crate::view::TEST_ROWS,
                 }],
                 ink: vec![],
+                rows: crate::view::TEST_ROWS,
             };
             let row = layers.row(&mut shift, "arrival", (h, h), at);
             assert!(row.opacity >= previous_opacity);
@@ -16937,6 +17154,7 @@ mod tests {
                     .iter()
                     .map(|ghost| (ghost.row, ghost.top, ghost.ink_opacity(now)))
                     .collect(),
+                rows: crate::view::TEST_ROWS,
             };
             for index in 0..10 {
                 let slot = index as f32 * ROW_PX;
@@ -16986,7 +17204,8 @@ mod tests {
             .into_iter()
             .filter_map(|(id, top)| Some((id, first.in_place_visibility(id, top)?)))
             .collect();
-        let waiting = keep_ordered_starts(&mut unpainted, &indices, &arrivals);
+        let waiting =
+            keep_ordered_starts(&mut unpainted, &indices, &arrivals, crate::view::TEST_ROWS);
         assert!(waiting.contains("arrival"));
         assert_eq!(unpainted, [("slider".into(), 0.0)]);
 
@@ -17002,11 +17221,15 @@ mod tests {
             first.in_place_visibility("arrival", 0.0).unwrap(),
         )]
         .into();
-        let waiting = keep_ordered_starts(&mut before, &indices, &arrivals);
+        let waiting = keep_ordered_starts(&mut before, &indices, &arrivals, crate::view::TEST_ROWS);
         assert_eq!(before, [("slider".into(), slider_top)]);
         let mut overlapping = vec![("arrival".into(), 0.0), ("slider".into(), slider_top)];
-        let waiting_visible =
-            keep_ordered_starts(&mut overlapping, &indices, &[("arrival", true)].into());
+        let waiting_visible = keep_ordered_starts(
+            &mut overlapping,
+            &indices,
+            &[("arrival", true)].into(),
+            crate::view::TEST_ROWS,
+        );
         assert_eq!(waiting_visible, waiting);
         assert_eq!(overlapping, before);
         for change in [ListChange::Shift, batch] {
@@ -17030,6 +17253,7 @@ mod tests {
                     slot: ROW_PX,
                     start: slider_top,
                     painted: ROW_PX + second.offset_of("slider", ROW_PX, now),
+                    rows: crate::view::TEST_ROWS,
                 };
                 let overlaps = slider.remaining_distance(0.0) <= super::ROW_INK_PX;
                 let mut layers = BatchLayers {
@@ -17039,6 +17263,7 @@ mod tests {
                     } else {
                         vec![]
                     },
+                    rows: crate::view::TEST_ROWS,
                 };
                 let arrival = layers.row(&mut second, "arrival", (0.0, 0.0), now);
                 let slider = layers.row(&mut second, "slider", (ROW_PX, ROW_PX), now);
@@ -17074,8 +17299,12 @@ mod tests {
                 ("arrival".into(), h),
                 ("below".into(), below),
             ];
-            let waiting =
-                keep_ordered_starts(&mut before, &indices, &[("arrival", visible)].into());
+            let waiting = keep_ordered_starts(
+                &mut before,
+                &indices,
+                &[("arrival", visible)].into(),
+                crate::view::TEST_ROWS,
+            );
             assert_eq!(
                 before
                     .iter()
@@ -17131,6 +17360,7 @@ mod tests {
                     .iter()
                     .map(|ghost| (ghost.row, ghost.top, ghost.ink_opacity(now)))
                     .collect(),
+                rows: crate::view::TEST_ROWS,
             };
             for (i, id) in survivors.into_iter().enumerate() {
                 let slot = i as f32 * h;
@@ -17144,7 +17374,7 @@ mod tests {
             }
         }
         assert!(archive.running(undo_time));
-        let waiting = keep_ordered_starts(&mut before, &indices, &arrivals);
+        let waiting = keep_ordered_starts(&mut before, &indices, &arrivals, crate::view::TEST_ROWS);
         let offsets: Vec<_> = before
             .iter()
             .map(|(id, top)| *top - indices[id.as_str()] as f32 * h)
@@ -17270,15 +17500,18 @@ mod tests {
                     .relative()
                     .w(px(300.))
                     .h(px(super::ROW_PX))
-                    .child(super::slot_layer(0.0, 0.0).on_mouse_down(
-                        MouseButton::Left,
-                        move |_, _, _| {
-                            arrival.borrow_mut().push("arrival");
-                        },
-                    ))
+                    .child(
+                        super::slot_layer(0.0, 0.0, crate::view::ROW_PX).on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _, _| {
+                                arrival.borrow_mut().push("arrival");
+                            },
+                        ),
+                    )
                     .child(super::overflow_row_layer(
                         8.0,
                         1.0,
+                        crate::view::ROW_PX,
                         div()
                             .size_full()
                             .on_mouse_down(MouseButton::Left, move |_, _, _| {
@@ -17327,8 +17560,18 @@ mod tests {
                     .relative()
                     .w(px(300.))
                     .h(px(super::ROW_PX))
-                    .child(super::overflow_row_layer(8.0, 1.0, row("slider")))
-                    .child(super::revealed_row_ink(0.0, 0.5, row("restored")))
+                    .child(super::overflow_row_layer(
+                        8.0,
+                        1.0,
+                        crate::view::ROW_PX,
+                        row("slider"),
+                    ))
+                    .child(super::revealed_row_ink(
+                        0.0,
+                        0.5,
+                        crate::view::TEST_ROWS,
+                        row("restored"),
+                    ))
             }
         }
 
@@ -17368,6 +17611,7 @@ mod tests {
                         &crate::theme::load(),
                         self.opacity,
                         1.0,
+                        crate::view::ROW_PX,
                         Some(
                             div()
                                 .size_full()
@@ -17376,10 +17620,9 @@ mod tests {
                                 .into_any_element(),
                         ),
                     ))
-                    .children(
-                        (self.opacity == 0.0)
-                            .then(|| super::slot_layer(0.0, 1.0).child("Departing thread")),
-                    )
+                    .children((self.opacity == 0.0).then(|| {
+                        super::slot_layer(0.0, 1.0, crate::view::ROW_PX).child("Departing thread")
+                    }))
             }
         }
 
@@ -17393,6 +17636,90 @@ mod tests {
             cx.simulate_click(point(px(20.), px(10.)), Modifiers::default());
             assert_eq!(clicked.get(), opacity > 0.0);
         }
+    }
+
+    #[test]
+    fn density_changes_keep_the_selected_row_where_it_was_drawn() {
+        use crate::density::Density;
+        use gpui::VisualTestContext;
+
+        let (mut app, inbox) = pending_inbox();
+        let mut view = VisualTestContext::from_window(*inbox, &app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let rows: Vec<_> = (0..80).map(|index| row(&format!("t{index}"))).collect();
+                inbox.session.cursor_id = Some("t40".into());
+                inbox.session.set_threads(rows);
+                inbox.session.loading = false;
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.scroll_list_to_cursor();
+                let viewport = inbox.list_viewport().unwrap();
+                // Put the selection mid-viewport so neither list edge clamps.
+                inbox.set_list_offset(viewport / 2.0 - 40.5 * inbox.rows.height);
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        let centre = |inbox: &super::Inbox| 40.5 * inbox.rows.height + inbox.list_offset();
+        let viewport_offset =
+            |inbox: &super::Inbox| inbox.list_viewport().unwrap() / 2.0 - 40.5 * inbox.rows.height;
+        let drawn = inbox.update(&mut app, |inbox, _, _| centre(inbox)).unwrap();
+        for density in [Density::Compact, Density::Spacious, Density::Comfortable] {
+            inbox
+                .update(&mut app, |inbox, _, _| {
+                    let start = inbox.motion.clock.now();
+                    let values = crate::settings::Values {
+                        density,
+                        ..inbox.settings_view.values()
+                    };
+                    assert!(inbox.apply_layout(values, motion::Motion::new(true)));
+                    let (from, to, _) = inbox.density_shift.unwrap();
+                    assert_eq!(to, density.rows());
+                    assert_eq!(inbox.rows, from);
+                    for ms in [0, 16, 33, 50, 66, 83, 100, 130] {
+                        let now = start + Duration::from_millis(ms);
+                        inbox.advance_layout_shifts(now, 2.0);
+                        assert!(
+                            (centre(inbox) - drawn).abs() < 0.01,
+                            "{density:?} at {ms} ms"
+                        );
+                    }
+                    assert!(inbox.density_shift.is_none());
+                    assert_eq!(inbox.rows, density.rows());
+                })
+                .unwrap();
+            view.update(|window, app| window.draw(app).clear());
+        }
+        // A list at its top stays there when the selection fits.
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.cursor_id = Some("t3".into());
+                inbox.set_list_offset(0.0);
+                for density in [Density::Spacious, Density::Compact, Density::Comfortable] {
+                    inbox.set_rows(density.rows());
+                    assert_eq!(inbox.list_offset(), 0.0);
+                }
+                inbox.session.cursor_id = Some("t40".into());
+                inbox.set_list_offset(viewport_offset(inbox));
+            })
+            .unwrap();
+        // A key during the change lands on the new density at once.
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let values = crate::settings::Values {
+                    density: Density::Compact,
+                    ..inbox.settings_view.values()
+                };
+                assert!(inbox.apply_layout(values, motion::Motion::new(true)));
+                inbox.settle_motion();
+                assert!(inbox.density_shift.is_none());
+                assert_eq!(inbox.rows, Density::Compact.rows());
+                assert!((centre(inbox) - drawn).abs() < 0.01);
+            })
+            .unwrap();
     }
 
     #[test]
@@ -17429,7 +17756,7 @@ mod tests {
                             shift,
                             (0.0, 300.0),
                             inbox.frame_now,
-                            1.0,
+                            (1.0, crate::view::TEST_ROWS),
                         );
                         assert!(layers.slides.is_empty());
                     }
@@ -17698,21 +18025,26 @@ mod tests {
         impl Render for TestList {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let counts = self.counts.clone();
-                super::fixed_inbox_rows("fixed-test-rows", self.count, move |range, _, _| {
-                    counts.built.borrow_mut().extend(range.clone());
-                    range
-                        .map(|index| {
-                            let counts = counts.clone();
-                            gpui::canvas(
-                                |_, _, _| (),
-                                move |_, (), _, _| counts.painted.borrow_mut().push(index),
-                            )
-                            .h(px(super::ROW_PX))
-                            .w_full()
-                            .into_any_element()
-                        })
-                        .collect()
-                })
+                super::fixed_inbox_rows(
+                    "fixed-test-rows",
+                    self.count,
+                    crate::view::ROW_PX,
+                    move |range, _, _| {
+                        counts.built.borrow_mut().extend(range.clone());
+                        range
+                            .map(|index| {
+                                let counts = counts.clone();
+                                gpui::canvas(
+                                    |_, _, _| (),
+                                    move |_, (), _, _| counts.painted.borrow_mut().push(index),
+                                )
+                                .h(px(super::ROW_PX))
+                                .w_full()
+                                .into_any_element()
+                            })
+                            .collect()
+                    },
+                )
                 .h(px(self.visible as f32 * super::ROW_PX))
                 .w_full()
                 .track_scroll(self.scroll.clone())
@@ -18765,7 +19097,7 @@ mod tests {
                     &shift,
                     (0.0, 640.0),
                     now,
-                    1.0,
+                    (1.0, crate::view::TEST_ROWS),
                 );
                 let row = layers.row(&mut shift, cursor_id, (top, top), now);
                 assert_eq!(row.dy, 0.0, "the restored fill and ink share one slot");

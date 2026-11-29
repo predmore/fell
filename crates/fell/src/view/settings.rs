@@ -477,6 +477,11 @@ impl View {
         self.scroll_to(nav.selected);
     }
 
+    #[cfg(test)]
+    pub fn values(&self) -> Values {
+        self.snapshot.values
+    }
+
     pub fn scroll_to(&self, row: usize) {
         self.scroll.scroll_to_item(row);
     }
@@ -642,6 +647,7 @@ impl Inbox {
                     }
                 };
                 let read_path = path.clone();
+                let split_edit = matches!(edit, Some(Edit::PaneSplit(_)));
                 let (snapshot, theme, motion, save_error) = cx
                     .background_executor()
                     .spawn(async move {
@@ -667,6 +673,9 @@ impl Inbox {
                 previous = snapshot.clone();
                 if this
                     .update(cx, |inbox, cx| {
+                        if split_edit {
+                            inbox.split_saves = inbox.split_saves.saturating_sub(1);
+                        }
                         inbox.apply_settings(snapshot, theme, motion, cx);
                         inbox.refresh_settings_identities(cx);
                         if let Some(error) = save_error {
@@ -696,7 +705,10 @@ impl Inbox {
         let availability_changed = self.refresh_settings_availability();
         let prior = &self.settings_view.snapshot;
         if *prior == snapshot && self.theme == theme && self.motion.motion == next_motion {
-            if availability_changed {
+            // Also when nothing changed: a dragged split whose save failed,
+            // or an adopted inbox's layout, still has to match the file.
+            let layout_changed = self.apply_layout(snapshot.values, next_motion);
+            if availability_changed || layout_changed {
                 cx.notify();
             }
             return;
@@ -717,6 +729,9 @@ impl Inbox {
             }
             self.row_widths = crate::row_widths::RowWidths::new(next_motion);
         }
+        // After the motion preference, so turning motion on animates this
+        // edit's layout change too.
+        self.apply_layout(next, next_motion);
         if self.session.overlay == Overlay::Settings
             && let Some(old) = old
         {
@@ -733,6 +748,9 @@ impl Inbox {
         }
         self.session.read_dwell_ms = next.read_dwell_ms;
         self.web_mail.reading = next.reading;
+        if before.density != next.density && self.session.overlay != Overlay::Settings {
+            self.settings_notice(format!("Density · {}", next.density.label()), false, cx);
+        }
         if self.session.keymap.which_key_ms != next.which_key_ms {
             self.session.keymap.which_key_ms = next.which_key_ms;
             if !self.session.chord.is_empty() && !self.session.which_visible {
@@ -747,6 +765,59 @@ impl Inbox {
         self.settings_view.snapshot = snapshot;
         self.update_settings_notice(notice_changed, cx);
         cx.notify();
+    }
+
+    /// Move the rows and the divider to the density and split in `values`.
+    /// A split dragged since the last save stays where it was dropped.
+    /// Returns whether either started to change.
+    pub(super) fn apply_layout(&mut self, values: Values, motion: Motion) -> bool {
+        let mut changed = false;
+        let now = self.motion.clock.now();
+        let rows = values.density.rows();
+        let target = self.density_shift.map_or(self.rows, |(_, to, _)| to);
+        if target != rows {
+            // A glide and sliding or fading rows are placed in the old
+            // row height: end them where they were going first.
+            if let Some(glide) = self.motion.list_glide.take() {
+                self.set_list_offset(glide.to);
+            }
+            self.motion.list = None;
+            // The Move picker's exit holds the old list and reader; let
+            // both go with the rows they belong to.
+            self.motion.finish_move_picker_hold();
+            self.picker_reader = None;
+            changed = true;
+            self.density_shift = motion
+                .start(motion::SLIDE, now)
+                .map(|transition| (self.rows, rows, transition));
+            if self.density_shift.is_none() {
+                self.set_rows(rows);
+            }
+        }
+        let split = f32::from(values.pane_split) / 1000.0;
+        let target = self.split_shift.map_or(self.split, |(_, to, _)| to);
+        if self.split_saves == 0 && !self.dragged && (target - split).abs() >= 0.0005 {
+            changed = true;
+            self.split_shift = motion
+                .start(motion::SLIDE, now)
+                .map(|transition| (self.split, split, transition));
+            if self.split_shift.is_none() {
+                self.split = split;
+            }
+        }
+        changed
+    }
+
+    /// Remember where the divider was dropped, as the Settings value too.
+    pub(super) fn save_dragged_split(&mut self, cx: &mut Context<Self>) {
+        let edit = Edit::PaneSplit(settings::split_thousandths(self.split));
+        if let Some(edits) = &self.settings_view.edits
+            && edits.unbounded_send(edit).is_ok()
+        {
+            self.split_saves += 1;
+            return;
+        }
+        self.settings_notice("Could not save settings", true, cx);
     }
 
     pub(super) fn settings_request(
@@ -2629,6 +2700,12 @@ fn preference_note(
     match invalid {
         Some(_) if width < 320. => (format!("Invalid · using {state}"), true),
         Some((_, value)) => (format!("{value} isn't valid · using {state}"), true),
+        // One pane shows at a time below the narrow width.
+        None if preference == settings::Preference::PaneSplit
+            && width < crate::present::NARROW_WIDTH =>
+        {
+            ("Applies when both panes show.".to_owned(), false)
+        }
         None => (preference.description(snapshot.values).to_owned(), false),
     }
 }
@@ -2645,6 +2722,8 @@ fn value_column_width(
     let samples: &[&str] = match preference {
         Theme => &["Follow desktop", "Dark", "Light"],
         FontSize => &["System", "18 px"],
+        Density => &["Compact", "Comfortable", "Spacious"],
+        PaneSplit => &["52%"],
         ReduceMotion => &["Follow desktop", "On", "Off"],
         ReadDwell => &["Immediately", "10000 ms"],
         WebViewDefault => &["Automatic", "Simple view"],
