@@ -425,6 +425,7 @@ impl NativeElementProbes<'_> {
 }
 
 type NativeElementBounds = (NativeElementPath, Pixels, Pixels);
+type NativeAnchor<'a> = (&'a NativeElementPath, Pixels, bool);
 
 struct NativeBodyLayout {
     images: ImageLayout,
@@ -432,13 +433,13 @@ struct NativeBodyLayout {
     body: (Pixels, Pixels),
     elements: Vec<NativeElementBounds>,
     table_cells: Vec<NativeElementBounds>,
-    reading_path: Option<NativeElementPath>,
+    reading_column: Option<NativeElementPath>,
 }
 
 impl NativeBodyLayout {
-    fn anchor(&self, top: Pixels) -> Option<(&NativeElementPath, Pixels, bool)> {
+    fn anchor(&self, top: Pixels) -> (Option<NativeAnchor<'_>>, Option<&NativeElementPath>) {
         if top <= self.body.0 || top >= self.body.1 {
-            return None;
+            return (None, None);
         }
         let cells_at_top = || {
             self.table_cells
@@ -450,12 +451,13 @@ impl NativeBodyLayout {
         // Keep reading that column while its content spans the viewport top.
         let column = cells_at_top()
             .filter(|cell| {
-                self.reading_path
+                self.reading_column
                     .as_ref()
                     .is_some_and(|path| path.starts_with(cell))
             })
             .max_by_key(|path| path.len());
         let in_column = |path: &NativeElementPath| column.is_none_or(|cell| path.starts_with(cell));
+        let mut common_leaf_path: Option<&[usize]> = None;
         let leaf = self
             .elements
             .iter()
@@ -467,11 +469,29 @@ impl NativeBodyLayout {
                     // Each container's descendants are recorded before it.
                     && (*index == 0 || !self.elements[*index - 1].0.starts_with(path))
             })
+            .inspect(|(_, (path, _, _))| {
+                common_leaf_path = Some(match common_leaf_path {
+                    Some(common) => {
+                        let length = common.iter().zip(path).take_while(|(a, b)| a == b).count();
+                        &common[..length]
+                    }
+                    None => path,
+                });
+            })
             .min_by(|(_, (_, a_start, a_end)), (_, (_, b_start, b_end))| {
                 f32::from(*a_end - *a_start).total_cmp(&f32::from(*b_end - *b_start))
             })
             .map(|(_, (path, start, _))| (path, *start, false));
-        leaf.or_else(|| {
+        // Overlapping leaves do not establish a new reading column. The
+        // nearest-edge fallback also says nothing about which cell was read.
+        let reading_column = common_leaf_path
+            .and_then(|path| {
+                cells_at_top()
+                    .filter(|cell| path.starts_with(cell))
+                    .max_by_key(|cell| cell.len())
+            })
+            .or(column);
+        let edge = leaf.or_else(|| {
             // With only gaps at the top, use table reading order if there
             // is no prior column. Elsewhere use the nearest preceding edge.
             let column = column.or_else(|| cells_at_top().min());
@@ -485,7 +505,8 @@ impl NativeBodyLayout {
                         .total_cmp(&f32::from(*b))
                         .then_with(|| a_end.cmp(b_end))
                 })
-        })
+        });
+        (edge, reading_column)
     }
 }
 
@@ -575,7 +596,7 @@ impl NativeBodyProbes {
             body: (body_top, body.bottom() - view.top()),
             elements: measure(&self.elements),
             table_cells: measure(&self.table_cells),
-            reading_path: None,
+            reading_column: None,
         };
         let top = -offset;
         let old = old.filter(|old| old.width == layout.width);
@@ -588,9 +609,11 @@ impl NativeBodyProbes {
                 }
         });
         let anchor_layout = old.as_ref().unwrap_or(&layout);
-        let anchor = (image_changed || !anchor_layout.table_cells.is_empty())
-            .then(|| anchor_layout.anchor(top))
-            .flatten();
+        let (anchor, reading_column) = if image_changed || !anchor_layout.table_cells.is_empty() {
+            anchor_layout.anchor(top)
+        } else {
+            (None, None)
+        };
         let adjustment = old.as_ref().and_then(|old| {
             if !image_changed || top <= old.body.0 {
                 return None;
@@ -608,7 +631,7 @@ impl NativeBodyProbes {
             Some(BodyShift::Within(y - next))
         });
         if self.keep {
-            layout.reading_path = anchor.map(|(path, _, _)| path.clone());
+            layout.reading_column = reading_column.cloned();
             *previous = Some(layout);
         }
         adjustment

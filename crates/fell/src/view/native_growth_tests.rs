@@ -124,7 +124,7 @@ impl Render for Reader {
 fn check_scroll_during_image_growth(
     group: Block,
     fold: Option<Fold>,
-    reading_top: impl FnOnce(&NativeBodyPosition) -> (Option<Pixels>, Pixels),
+    reading_tops: impl FnOnce(&NativeBodyPosition) -> Vec<Pixels>,
     expected_offset_change: impl Fn(Pixels) -> Pixels,
 ) -> Pixels {
     let mut png = Cursor::new(Vec::new());
@@ -147,8 +147,9 @@ fn check_scroll_during_image_growth(
     });
     cx.run_until_parked();
     let initial_height = scroll.bounds_for_item(0).unwrap().size.height;
-    let (before_scroll, top) = reading_top(&position);
-    if let Some(top) = before_scroll {
+    let tops = reading_tops(&position);
+    let (&top, approach) = tops.split_last().unwrap();
+    for &top in approach {
         scroll.set_offset(point(px(0.), -top));
         reader.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
@@ -176,7 +177,7 @@ fn check_scroll_during_image_growth(
 fn stays_at_the_visible_text(group: Block, fold: Option<Fold>) {
     // At 100 px the top lies below the loading slot, inside the text.
     let growth =
-        check_scroll_during_image_growth(group, fold, |_| (None, px(100.)), |growth| -growth);
+        check_scroll_during_image_growth(group, fold, |_| vec![px(100.)], |growth| -growth);
     assert!(growth > px(100.), "the unsized image grew by {growth:?}");
 }
 
@@ -238,7 +239,7 @@ fn holds_text_beside_a_growing_image_in_a_table_row() {
             align: vec![Align::Start; 2],
         },
         None,
-        |_| (None, px(100.)),
+        |_| vec![px(100.)],
         |_| px(0.),
     );
     // The two cells fit side by side and the text determines the row height.
@@ -247,6 +248,15 @@ fn holds_text_beside_a_growing_image_in_a_table_row() {
 
 #[test]
 fn holds_the_right_column_when_scrolling_into_a_table_cell_gap() {
+    holds_the_right_column_after_scrolling(true);
+}
+
+#[test]
+fn holds_right_column_text_after_scrolling_past_overlapping_left_text() {
+    holds_the_right_column_after_scrolling(false);
+}
+
+fn holds_the_right_column_after_scrolling(stop_in_gap: bool) {
     let right = |index| [0, 1, 1, index];
     let left = |index| [0, 1, 0, index];
     check_scroll_during_image_growth(
@@ -260,15 +270,24 @@ fn holds_the_right_column_when_scrolling_into_a_table_cell_gap() {
         },
         None,
         |position| {
-            let (_, image_end) = position.element_bounds(&left(0));
+            let (image_start, image_end) = position.element_bounds(&left(0));
             let (left_start, left_end) = position.element_bounds(&left(1));
             let (right_start, right_end) = position.element_bounds(&right(0));
             let (next_right, _) = position.element_bounds(&right(1));
             let reading = image_end.max(right_start) + px(1.);
             let gap = left_start.max(right_end) + px(1.);
+            let mut y = image_start.max(right_start) + px(1.);
+            assert!(y < image_end.min(right_end));
             assert!(reading < left_start.min(right_end));
             assert!(gap < next_right.min(left_end));
-            (Some(reading), gap)
+            let stop = if stop_in_gap { gap } else { reading };
+            let mut tops = Vec::new();
+            while y < stop {
+                tops.push(y);
+                y += px(1.);
+            }
+            tops.push(stop);
+            tops
         },
         |_| px(0.),
     );
