@@ -51,3 +51,18 @@ The positive consent run used a throwaway demo profile, a simulated trusted rece
 The `w` sheet shows source video frames 1, 6–14, 17, and 20. The `i` sheet shows every source frame.
 
 The second independent Opus 5.5 review scored **9.0/10**. The stills passed its visual checks. The review identified a low-opacity seam during renderer swaps and overlapping native and web text during image loading. Those smaller findings drove another round. Keeping personal mail native while loading images remains tracked in #352.
+
+## Timing retake while builds were paused
+
+The quiet run used the same 143,358-byte demo newsletter, the normal clock on the round-two debug binary, and the matching FELL_FRAME_LOG and --trace data. No build held a slot during the run.
+
+| Sample | UI-thread CPU for the Enter frame | Key to paint | Key to presentation |
+| --- | ---: | ---: | ---: |
+| First open | 71.2 ms | 77.3 ms | 325.0 ms |
+| Cached reopen | 21.1 ms | 23.9 ms | 55.9 ms |
+
+Cold paint took about 3.4 times the UI-thread CPU of the cached reopen. The previous subject appeared on the first reader frame, and the WebKit snapshot installed about 711 ms after Enter. The first-frame and 100 ms targets still need verification on the target desktop.
+
+The existing ignored benchmark measured the cached 50-message store read and body assembly at 0.58 ms median and 0.67 ms maximum in the same quiet VM. That measurement ends before layout, paint, and presentation, so the 16 ms end-to-end target stays open.
+
+[Recording](quiet-timing/cold-warm.mp4) · [Opening frames](quiet-timing/first-open-strip.png) · [App frame log](quiet-timing/frames.jsonl) · [Presentation trace](quiet-timing/trace.jsonl) · [Store benchmark](quiet-timing/cached-store.txt)
