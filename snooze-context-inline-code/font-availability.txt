@@ -1,0 +1,22 @@
+Installed monospace family sample
+DejaVu Sans Mono
+JetBrains Mono
+JetBrains Mono NL
+JetBrains Mono NL,JetBrains Mono NL ExtraBold
+JetBrains Mono NL,JetBrains Mono NL ExtraLight
+JetBrains Mono NL,JetBrains Mono NL Light
+JetBrains Mono NL,JetBrains Mono NL Medium
+JetBrains Mono NL,JetBrains Mono NL SemiBold
+JetBrains Mono NL,JetBrains Mono NL Thin
+JetBrains Mono,JetBrains Mono ExtraBold
+JetBrains Mono,JetBrains Mono ExtraLight
+JetBrains Mono,JetBrains Mono Light
+JetBrains Mono,JetBrains Mono Medium
+JetBrains Mono,JetBrains Mono SemiBold
+JetBrains Mono,JetBrains Mono Thin
+Nimbus Mono PS
+Noto Color Emoji
+Noto Mono
+Noto Sans SignWriting,Noto Sans SignWrit
+
+Installed Liberation Mono faces
