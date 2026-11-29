@@ -5603,32 +5603,47 @@ pub(crate) fn begin_immediate(conn: &Connection) -> rusqlite::Result<rusqlite::T
 }
 
 pub(crate) fn immediate_transaction(conn: &Connection) -> Result<WriteTx<'_>> {
-    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map(WriteTx)
-        .map_err(Into::into)
+    Ok(WriteTx {
+        tx: begin_immediate(conn)?,
+        local_action: false,
+    })
+}
+
+pub(crate) fn local_action_transaction(conn: &Connection) -> Result<WriteTx<'_>> {
+    let mut tx = immediate_transaction(conn)?;
+    correspondents::track_action(&tx)?;
+    tx.local_action = true;
+    Ok(tx)
 }
 
 /// A write transaction that brings folder-list summaries up to date for the
 /// threads it touched before it commits. Use it for every write to `messages`.
-pub(crate) struct WriteTx<'a>(rusqlite::Transaction<'a>);
+pub(crate) struct WriteTx<'a> {
+    tx: rusqlite::Transaction<'a>,
+    local_action: bool,
+}
 
 impl<'a> std::ops::Deref for WriteTx<'a> {
     type Target = rusqlite::Transaction<'a>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.tx
     }
 }
 
 impl WriteTx<'_> {
     pub(crate) fn commit(self) -> Result<()> {
-        summaries::refresh_dirty(&self.0)?;
-        correspondents::refresh_dirty(&self.0, correspondents::WRITE_BATCH)?;
-        self.0.commit().map_err(Into::into)
+        summaries::refresh_dirty(&self.tx)?;
+        if self.local_action {
+            correspondents::refresh_action(&self.tx)?;
+        } else {
+            correspondents::refresh_dirty(&self.tx, correspondents::WRITE_BATCH)?;
+        }
+        self.tx.commit().map_err(Into::into)
     }
 
     pub(crate) fn rollback(self) -> Result<()> {
-        self.0.rollback().map_err(Into::into)
+        self.tx.rollback().map_err(Into::into)
     }
 }
 

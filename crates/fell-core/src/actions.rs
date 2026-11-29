@@ -366,7 +366,7 @@ impl Store {
         from_folder: &str,
     ) -> Result<LocalAction> {
         self.require_account(account_id)?;
-        let tx = crate::store::immediate_transaction(self.connection())?;
+        let tx = crate::store::local_action_transaction(self.connection())?;
         let action = self.archive_threads_in(&tx, account_id, threads, from_folder)?;
         tx.commit()?;
         Ok(action)
@@ -649,7 +649,7 @@ impl Store {
         relocation: ScopedRelocation<'_>,
     ) -> Result<(LocalAction, usize)> {
         self.require_account(account)?;
-        let tx = crate::store::immediate_transaction(self.connection())?;
+        let tx = crate::store::local_action_transaction(self.connection())?;
         ensure_action_schema(&tx)?;
         let roles = self.folder_roles(account)?;
         let mut routes: BTreeMap<(String, &str), Vec<String>> = BTreeMap::new();
@@ -915,7 +915,7 @@ impl Store {
         expected: Option<i64>,
     ) -> Result<(LocalAction, Option<String>, Vec<ThreadId>)> {
         self.require_account(account_id)?;
-        let tx = crate::store::immediate_transaction(self.connection())?;
+        let tx = crate::store::local_action_transaction(self.connection())?;
         ensure_action_schema(&tx)?;
         let Some(mut action) = latest_open_action(&tx, account_id, i64::MAX)? else {
             return Err(Error::Action("nothing to undo".into()));
