@@ -64,13 +64,29 @@ The keyword text-and-operators row and the filtered hybrid row should fail. A th
 Build the release app and seed the same synthetic mailbox used by the store benchmark. The database path for `--seed` must be new.
 
 ```sh
-cargo build --locked --release -p fell
 cargo bench --locked -p fell --features bench-store --bench fell-bench -- --seed /tmp/fell-100k.db
+cargo build --locked --release -p fell --bin fell
 python3 bench/inbox-replay.py target/release/fell /tmp/fell-100k.db /tmp/fell-ui-run
 ```
 
-The replay needs Python 3, `xvfb-run`, Xvfb, xauth, xdotool, and Weston with its X11 backend and kiosk shell. Fell also needs a working Vulkan driver. The script starts a fresh X server and nested Wayland compositor, backs up the fixture into a disposable store, and uses separate XDG directories. Once Fell confirms it opened the store, the script sends 200 `j` keys, opens the conversation, scrolls with `Ctrl-d`, returns to the list, archives, and undoes. Add `--search` on a build with live search to send `/` and five query characters. The new output directory keeps the trace and both process logs. The fixture must be quiescent: no process may have it open, and it must be fully checkpointed, as `--seed` leaves it. The script reads it with SQLite's immutable mode, which takes no lock and ignores frames still in the WAL, so it refuses a fixture whose `-wal` file holds frames.
+The replay needs Python 3, `xvfb-run`, Xvfb, xauth, xdotool, and Weston with its X11 backend and kiosk shell. Fell also needs a working Vulkan driver. The script starts a fresh X server and nested Wayland compositor, backs up the fixture into a disposable store, and uses separate XDG directories. Once Fell confirms it opened the store, the script sends 200 `j` keys, opens the conversation, scrolls with `Ctrl-d`, returns to the list, archives, and undoes. Add `--search` to send `/` and five query characters. The new output directory keeps the trace and both process logs. The fixture must be quiescent: no process may have it open, and it must be fully checkpointed, as `--seed` leaves it. The script reads it with SQLite's immutable mode, which takes no lock and ignores frames still in the WAL, so it refuses a fixture whose `-wal` file holds frames.
 
 Startup is measured from entry to Fell's `main`. The trace reports window creation, first CPU paint, the first painted folder page, and the first confirmed Wayland presentation of each relevant stage. Presentation can be unavailable when the compositor lacks `wp_presentation`, uses an unsupported clock, or discards a commit. The replay prints sample coverage and nearest-rank p95 for both CPU paint and compositor presentation. Keyboard timing begins at the inbox handler. The synthetic store backup warms the OS page cache, and the nested compositor measures its own output.
 
 To check a runner against a calibrated tolerance, pass `--ci-factor FACTOR`. The command requires complete presentation feedback and fails when usable inbox presentation exceeds `300 ms × FACTOR` or key-to-presentation p95 exceeds `8 ms × FACTOR`. For a regression check, temporarily sleep for 30 ms on each `j` at the start of `Inbox::on_key_down` after starting its trace timer, rebuild, and run both builds against the same fixture and factor. Use a native Wayland session with `fell --trace` for supported-hardware measurements.
+
+### Inbox replay in CI
+
+**100k-message inbox replay budgets** runs on PRs and pushes to `main`. It downloads the release app and fixture seeder built in the shared performance benchmark job, generates a fresh 100,000-message mailbox, and measures 211 scripted actions. The workflow selects Mesa's Lavapipe Vulkan driver. The `--software-ci` profile uses a 480 × 360 Weston viewport under Xvfb with Pixman, two Lavapipe raster threads, immediate presentation, and reduced motion. It spaces the 200 `j` keys 125 ms apart. A separate demo process primes Mesa's shader cache before the measured process opens its own disposable 100,000-message store with a fresh profile.
+
+The calibrated factor is **6**, giving limits of **48 ms** for key-to-presentation p95 and **1,800 ms** for startup. These paired calibration runs all returned presentation feedback for the 211 keys. Both builds used the same runner, with a separate software-rendered session for each. [Hosted calibration](https://github.com/predmore/fell/actions/runs/46204957762)
+
+| Runner CPU | Clean startup | Clean key p95 | 30 ms delay key p95 |
+| --- | ---: | ---: | ---: |
+| Intel Xeon 8573C | 296.3 ms | 35.3 ms | 57.5 ms |
+| Intel Xeon 6975P-C | 599.2 ms | 36.2 ms | 54.9 ms |
+| AMD EPYC 9V45 | 349.3 ms | 37.1 ms | 54.2 ms |
+
+The final profile passed on four further workers, with startup at 227–698 ms and key p95 at 35.5–37.3 ms. With the 30 ms delay after the key timer starts, both proof jobs rejected p95 values of 55.4 and 61.2 ms. Both proof jobs received all 211 presentation samples and met the startup budget. [Clean validation](https://github.com/predmore/fell/actions/runs/46205363907), [injected-delay proof](https://github.com/predmore/fell/actions/runs/46205364166)
+
+The job uploads the JSONL trace and process logs as `fell-inbox-replay`, including on budget failures. The CI multiplier is set in [the workflow](../.github/workflows/ci.yml). Native Wayland measurements on supported hardware are tracked by [#83](https://github.com/predmore/fell/issues/83).
