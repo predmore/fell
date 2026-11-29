@@ -2790,7 +2790,7 @@ fn blocked_text(alts: &[&str]) -> String {
 const REMOTE_CAPTION_HEIGHT: u32 = 20;
 
 fn summarizes_sized_image(width: u32, height: u32) -> bool {
-    width <= 32 && (REMOTE_CAPTION_HEIGHT..=32).contains(&height)
+    (3..=32).contains(&width) && (3..=32).contains(&height)
 }
 
 fn summarizes_blocked_image(source: &ImageSource) -> bool {
@@ -4423,8 +4423,8 @@ mod decode_tests {
                 children: vec![Inline::Image {
                     source: ImageSource::Remote {
                         url: "https://a.test/1.png".into(),
-                        width: None,
-                        height: None,
+                        width: Some(16),
+                        height: Some(16),
                     },
                     alt: "One".into(),
                 }],
@@ -4433,8 +4433,8 @@ mod decode_tests {
             Inline::Image {
                 source: ImageSource::Remote {
                     url: "https://a.test/2.png".into(),
-                    width: None,
-                    height: None,
+                    width: Some(16),
+                    height: Some(16),
                 },
                 alt: "Two".into(),
             },
