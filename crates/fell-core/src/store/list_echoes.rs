@@ -1100,7 +1100,12 @@ fn route_folder_actions(
         "NULL"
     };
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT DISTINCT a.id, s.folders, s.after_folders, {target}
+        "SELECT DISTINCT a.id, s.folders, s.after_folders, coalesce({target}, (
+             SELECT CASE WHEN min(o.target_folder) = max(o.target_folder)
+                        THEN min(o.target_folder) END
+             FROM server_outbox o WHERE o.action_id = a.id
+                AND o.account_id = t.account_id AND o.message_id = t.message_id AND o.kind = 'move'
+         ))
          FROM local_folder_tombstones t JOIN local_actions a ON a.id = t.action_id
          JOIN local_action_messages s ON s.action_id = a.id AND s.message_id = t.message_id
          WHERE t.account_id = ?1 AND t.message_id = ?2 AND t.action_id > ?3

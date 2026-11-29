@@ -1233,11 +1233,20 @@ pub(crate) fn placed_filing_copies(
     message_id: &str,
     action_floor: i64,
 ) -> Result<std::collections::HashSet<(String, u32, u32)>> {
+    if !crate::store::copies::table_exists(conn, "local_action_messages")? {
+        return Ok(Default::default());
+    }
     let mut stmt = conn.prepare_cached(
-        "SELECT target_mailbox, placed_uidvalidity, placed_uid FROM server_outbox
-         WHERE account_id = ?1 AND message_id = ?2 AND kind = 'move'
-           AND action_id > ?3 AND target_mailbox IS NOT NULL
-           AND placed_uidvalidity IS NOT NULL AND placed_uid IS NOT NULL",
+        "SELECT o.target_mailbox, o.placed_uidvalidity, o.placed_uid FROM server_outbox o
+         WHERE o.account_id = ?1 AND o.message_id = ?2 AND o.kind = 'move'
+           AND o.action_id > ?3 AND o.target_mailbox IS NOT NULL
+           AND o.placed_uidvalidity IS NOT NULL AND o.placed_uid IS NOT NULL
+           AND EXISTS (
+               SELECT 1 FROM local_folder_tombstones t JOIN local_actions a ON a.id = t.action_id
+               JOIN local_action_messages s ON s.action_id = a.id AND s.message_id = t.message_id
+               WHERE t.account_id = o.account_id AND t.message_id = o.message_id
+                 AND t.action_id = o.action_id AND a.undone = 0 AND s.removed = 0
+           )",
     )?;
     let copies = stmt.query_map(params![account.as_str(), message_id, action_floor], |row| {
         let mailbox: String = row.get(0)?;
@@ -1510,6 +1519,7 @@ pub(crate) fn mark_moves_sent(
                        WHERE c.account_id = ?8 AND c.mailbox = ?10
                          AND c.uidvalidity = ?3 AND c.uid = ?4
                          AND c.message_id != server_outbox.message_id
+                         AND c.source_message_id IS NOT server_outbox.message_id
                    ))",
                 params![
                     id,

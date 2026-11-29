@@ -9719,6 +9719,14 @@ mod tests {
             .unwrap();
         echo_delta(&store, vec![other]);
         assert_eq!(alias_target(&store, "echo@x"), None);
+        let filed = store
+            .message(&account.id, &sent.headers.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            filed.folders.into_iter().collect::<HashSet<_>>(),
+            HashSet::from(["Sent".into(), "Lists".into()])
+        );
         store.undo(&account.id).unwrap();
         for source in [sent, echo] {
             let mut expected = source.folders;
@@ -9846,6 +9854,97 @@ mod tests {
             .unwrap();
         assert_eq!(forward, "echo@x");
         assert_eq!(reverse, forward);
+
+        let entries = crate::outbox::unfinished(&store, &account.id, true, None).unwrap();
+        let [forward, reverse] = entries.as_slice() else {
+            panic!("expected a move and its reverse")
+        };
+        crate::outbox::settle(
+            &store,
+            &account.id,
+            forward,
+            Some(("INBOX", 1, 3)),
+            Some("Archive"),
+            crate::outbox::Outcome::Done {
+                placed: (1, 103),
+                uidplus: true,
+            },
+        )
+        .unwrap();
+        // Re-folding the message reassigns its recorded copy without changing
+        // the forward and reversal ledger rows.
+        copies::repoint(&store.conn, &account.id, "echo@x", "sent@x").unwrap();
+        assert_eq!(
+            crate::outbox::mark_moves_sent(
+                &store,
+                &account.id,
+                &[(reverse.id, 103)],
+                ("Archive", 1),
+                "INBOX",
+                (1, 111),
+            )
+            .unwrap(),
+            [reverse.id],
+        );
+    }
+
+    #[test]
+    fn a_placed_echo_keeps_its_folder_after_the_joined_tombstone_disappears() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.configure_account(&account, true).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+        let thread = store
+            .thread_for_message(&account.id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        let action = store
+            .move_thread(&account.id, &thread, "INBOX", "Archive")
+            .unwrap();
+        let entry = crate::outbox::unfinished(&store, &account.id, true, None)
+            .unwrap()
+            .remove(0);
+        crate::outbox::settle(
+            &store,
+            &account.id,
+            &entry,
+            Some(("INBOX", 1, 3)),
+            Some("Archive"),
+            crate::outbox::Outcome::Done {
+                placed: (1, 103),
+                uidplus: true,
+            },
+        )
+        .unwrap();
+        // Another copy's refused MOVE can clear the joined action's shared tombstone.
+        store
+            .conn
+            .execute(
+                "DELETE FROM local_folder_tombstones WHERE action_id = ?1",
+                [action.id],
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert_eq!(
+            store
+                .message(&account.id, &echo.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .folders,
+            ["Archive"]
+        );
+        assert_eq!(
+            store
+                .message(&account.id, &sent.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .folders,
+            ["Sent"]
+        );
     }
 
     #[test]
