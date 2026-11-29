@@ -73,23 +73,19 @@ The replay needs Python 3, `xvfb-run`, Xvfb, xauth, xdotool, and Weston with its
 
 Startup is measured from entry to Fell's `main`. The trace reports window creation, first CPU paint, the first painted folder page, and the first confirmed Wayland presentation of each relevant stage. Presentation can be unavailable when the compositor lacks `wp_presentation` or uses an unsupported clock. The replay prints sample coverage, discarded feedback requests, and nearest-rank p95 for CPU paint and compositor presentation. Keyboard timing begins at the inbox handler. The synthetic store backup warms the OS page cache, and the nested compositor measures its own output.
 
-To check a runner against a calibrated tolerance, pass `--ci-factor FACTOR`. The command requires complete presentation feedback and fails when usable inbox presentation exceeds `300 ms × FACTOR` or key-to-presentation p95 exceeds `8 ms × FACTOR`. For a regression check, temporarily sleep for 30 ms on each `j` at the start of `Inbox::on_key_down` after starting its trace timer, rebuild, and run both builds against the same fixture and factor. Use a native Wayland session with `fell --trace` for supported-hardware measurements.
+For a standalone budget check, pass `--ci-factor FACTOR`. The command requires complete presentation feedback and fails when usable inbox presentation exceeds `300 ms × FACTOR` or key-to-presentation p95 exceeds `8 ms × FACTOR`. Use a native Wayland session with `fell --trace` for supported-hardware measurements.
 
 ### Inbox replay in CI
 
-**100k-message inbox replay budgets** runs on PRs and pushes to `main`. It downloads the release app and fixture seeder built in the shared performance benchmark job, generates a fresh 100,000-message mailbox, and measures 211 scripted actions. The workflow selects Mesa's Lavapipe Vulkan driver. The `--software-ci` profile uses a 480 × 360 Weston viewport under Xvfb with Pixman, two Lavapipe raster threads, immediate presentation, and reduced motion. It spaces the 200 `j` keys 125 ms apart. A separate demo process primes Mesa's shader cache before the measured process opens its own disposable 100,000-message store with a fresh profile.
+**100k-message inbox replay budgets** runs on PRs and pushes to `main`. CI builds the candidate and its fixture seeder in the shared performance benchmark job and builds the baseline release app in parallel. The baseline is the PR's target commit or the previous `main` tip on a push. The replay job seeds one 100,000-message mailbox and runs the baseline and candidate in sequence on the same worker. Each replay gets a fresh profile, a private copy of the fixture, and a separate Weston session.
 
-The calibrated factor is **6**, giving limits of **48 ms** for key-to-presentation p95 and **1,800 ms** for startup. These paired calibration runs all returned presentation feedback for the 211 keys. Both builds used the same runner, with a separate software-rendered session for each. [Hosted calibration](https://github.com/predmore/fell/actions/runs/46204957762)
+The workflow selects Mesa's Lavapipe Vulkan driver. The `--software-ci` profile uses a 480 × 360 Weston viewport under Xvfb with Pixman, two Lavapipe raster threads, immediate presentation, and reduced motion. It spaces the 200 `j` keys 125 ms apart. Before each measured launch, a separate demo process primes Mesa's shader cache.
 
-| Runner CPU | Clean startup | Clean key p95 | 30 ms delay key p95 |
-| --- | ---: | ---: | ---: |
-| Intel Xeon 8573C | 296.3 ms | 35.3 ms | 57.5 ms |
-| Intel Xeon 6975P-C | 599.2 ms | 36.2 ms | 54.9 ms |
-| AMD EPYC 9V45 | 349.3 ms | 37.1 ms | 54.2 ms |
+The candidate must present the usable inbox within **1,800 ms**, keep key-to-presentation p95 within **96 ms**, and keep its key-to-presentation p50 within **12 ms** of the baseline when it slows down. Both traces must cover all 211 actions. The paired p50 catches sustained regressions. The absolute p95 ceiling catches severe tail regressions. On the two 9V74 failures in #435, presentation p95 reached 55.9 and 57.5 ms while p50 stayed between 32 and 33 ms. [#398 run](https://github.com/predmore/fell/actions/runs/46224704031), [#422 run](https://github.com/predmore/fell/actions/runs/46229115516)
 
-The final profile passed on four further workers, with startup at 227–698 ms and key p95 at 35.5–37.3 ms. With the 30 ms delay after the key timer starts, both proof jobs rejected p95 values of 55.4 and 61.2 ms. Both proof jobs received all 211 presentation samples and met the startup budget. [Clean validation](https://github.com/predmore/fell/actions/runs/46205363907), [injected-delay proof](https://github.com/predmore/fell/actions/runs/46205364166)
+To reproduce the comparison, run the baseline with `--software-ci --search`, then run the candidate on the same fixture with those options and `--baseline-trace /path/to/baseline/trace.jsonl`. For a fault check, build the candidate with a 30 ms sleep for each `j` at the start of `Inbox::on_key_down`, immediately after the trace timer starts.
 
-The job uploads the JSONL trace and process logs as `fell-inbox-replay`, including on budget failures. The CI multiplier is set in [the workflow](../.github/workflows/ci.yml). Native Wayland measurements on supported hardware are tracked by [#83](https://github.com/predmore/fell/issues/83).
+The job uploads both JSONL traces and process logs as `fell-inbox-replay`, including on budget failures. Native Wayland measurements on supported hardware are tracked by [#83](https://github.com/predmore/fell/issues/83).
 
 ### Headless Sway feedback
 

@@ -67,16 +67,16 @@ def read_events(path):
 def describe(name, samples):
     if not samples:
         print(f"{name}: no samples")
-        return
+        return None, None
     samples = sorted(samples)
     p50 = samples[math.ceil(len(samples) * 0.50) - 1]
     p95 = samples[math.ceil(len(samples) * 0.95) - 1]
     print(f"{name}: {len(samples)} keys, p50 {p50:.3f} ms, p95 {p95:.3f} ms, "
           f"max {samples[-1]:.3f} ms")
-    return p95
+    return p50, p95
 
 
-def report(events, search, factor):
+def report(events, search, *, require_presentation):
     received = {e["key_id"]: e["action"] for e in events if e["event"] == "key_received"}
     painted = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_painted"}
     presented = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_presented"}
@@ -88,7 +88,7 @@ def report(events, search, factor):
         if name in startup:
             print(f"{name.replace('_', ' ')}: {startup[name]:.3f} ms")
     describe("CPU paint", painted.values())
-    frame_p95 = describe("Compositor presentation", presented.values())
+    frame_p50, frame_p95 = describe("Compositor presentation", presented.values())
     discarded = sum(e["event"] == "presentation_commit_discarded" for e in events)
     if discarded:
         print(f"Discarded Wayland feedback requests: {discarded}")
@@ -102,14 +102,39 @@ def report(events, search, factor):
     missing = len(received.keys() - presented.keys())
     if missing:
         print(f"Compositor feedback missing for {missing} keys")
-    if factor is None:
-        return
     usable = startup.get("usable_inbox_presented")
-    if usable is None or presented.keys() != received.keys() or frame_p95 is None:
+    if require_presentation and (
+        usable is None or presented.keys() != received.keys() or frame_p95 is None
+    ):
         raise RuntimeError("presentation coverage is incomplete")
-    if usable > 300 * factor or frame_p95 > 8 * factor:
-        raise RuntimeError(f"UI budget exceeded (startup ≤ {300 * factor:g} ms, "
-                           f"presentation p95 ≤ {8 * factor:g} ms)")
+    return usable, frame_p50, frame_p95
+
+
+def enforce_budgets(args, events):
+    baseline_p50 = None
+    if args.baseline_trace is not None:
+        print("Baseline (same runner)")
+        _, baseline_p50, _ = report(
+            read_events(args.baseline_trace), args.search, require_presentation=True,
+        )
+        print("Candidate")
+    usable, frame_p50, frame_p95 = report(
+        events, args.search,
+        require_presentation=args.ci_factor is not None or args.baseline_trace is not None,
+    )
+    if args.ci_factor is not None:
+        factor = args.ci_factor
+        if usable > 300 * factor or frame_p95 > 8 * factor:
+            raise RuntimeError(f"UI budget exceeded (startup ≤ {300 * factor:g} ms, "
+                               f"presentation p95 ≤ {8 * factor:g} ms)")
+    if baseline_p50 is not None:
+        # Compare the sustained latency. Hosted workers can occasionally
+        # push a few frames over a refresh interval without moving p50.
+        delta = frame_p50 - baseline_p50
+        print(f"Presentation p50 change: {delta:+.3f} ms (limit +12 ms)")
+        if usable > 1800 or frame_p95 > 96 or delta > 12:
+            raise RuntimeError("UI budget exceeded (startup ≤ 1800 ms, "
+                               "presentation p95 ≤ 96 ms, p50 change ≤ +12 ms)")
 
 
 def warm_shaders(args, root, env):
@@ -229,7 +254,7 @@ def replay(args):
                     except RuntimeError:
                         if app.poll() is not None:
                             raise
-                    report(read_events(path), args.search, args.ci_factor)
+                    enforce_budgets(args, read_events(path))
                 finally:
                     (args.output / "trace.jsonl").write_bytes(path.read_bytes())
 
@@ -242,7 +267,9 @@ def main():
     parser.add_argument("--renderer", choices=("pixman", "gl"), default="pixman")
     parser.add_argument("--software-ci", action="store_true", help="use the hosted software replay settings")
     parser.add_argument("--search", action="store_true", help="replay slash search in builds with it")
-    parser.add_argument("--ci-factor", type=float, help="enforce the 300/8 ms budgets times this factor")
+    budgets = parser.add_mutually_exclusive_group()
+    budgets.add_argument("--ci-factor", type=float, help="enforce the 300/8 ms budgets times this factor")
+    budgets.add_argument("--baseline-trace", type=Path, help="enforce paired CI budgets against this trace")
     parser.add_argument("--inside-xvfb", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.window = (480, 360) if args.software_ci else (1200, 780)
