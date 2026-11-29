@@ -1971,7 +1971,7 @@ impl Reader {
                 })
             } else if retry_until.is_some() {
                 Some(Prompt::Retrying)
-            } else if hold_native_images || loading_web_images {
+            } else if hold_native_images || loading_web_images && !native_consent {
                 Some(Prompt::Loading { verified, always })
             } else if web && failed && !width_fallback {
                 // Native images can still render in the fallback, and the
