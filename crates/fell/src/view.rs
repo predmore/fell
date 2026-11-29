@@ -7082,13 +7082,14 @@ impl Render for Inbox {
         } else if !picker_exiting {
             self.picker_web.clear();
         }
-        // A passive web refresh at the end follows the height drawn in this
-        // frame. An explicit renderer or image action keeps the reader's
-        // header in place while the height eases, within the scroll range.
+        // A passive Web refresh can follow the scroll end. A header landing
+        // owns the scroll while the body grows, including when it is clamped
+        // at the end of the previous frame's shorter layout.
         if reader_current
             && self.conv_layout_current
             && !scrolling_to_target
-            && !self.landing.preserves_position()
+            && self.body_landing.is_none()
+            && !self.landing.holds_header()
             && !web
                 .values()
                 .any(|frame| frame.leaving_clipped || frame.continuation.is_some())

@@ -3510,6 +3510,106 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_web_landing_does_not_overshoot_as_the_body_grows() {
+        use gpui::VisualTestContext;
+
+        let (mut app, handle) = super::super::tests::pending_inbox();
+        app.simulate_window_resize(handle.into(), gpui::size(px(1280.), px(900.)));
+        let mut view = VisualTestContext::from_window(*handle, &app);
+        handle
+            .update(&mut app, |inbox, _, _| {
+                split_view(inbox);
+                inbox.session.loading = false;
+                inbox.session.messages[0].expanded = false;
+                inbox.session.message_cursor = 1;
+                inbox.motion.motion = Motion::new(false);
+                inbox
+                    .web_mail
+                    .preferences
+                    .insert("newer@example.test".into(), (Some(true), false));
+                inbox.release_landing();
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        let header = |inbox: &Inbox| {
+            ScrollAnchor::capture_message(&inbox.conv_scroll, 1, usize::from(inbox.conv_note_slot))
+                .expect("cursor header is visible")
+                .y
+        };
+        let before = handle
+            .update(&mut app, |inbox, _, _| {
+                assert!(matches!(
+                    inbox.web_mail.shown["newer"].body,
+                    Body::Placeholder
+                ));
+                assert!(inbox.conv_layout_current);
+                let before = header(inbox);
+                assert!(before > px(0.));
+                let message = &inbox.session.messages[1];
+                let Rich::Html(body) = &message.rich else {
+                    panic!("HTML fixture")
+                };
+                let width = inbox.painted_reader.unwrap().columns.header.width.round() as i32;
+                let key = inbox
+                    .web_mail
+                    .key(message, body, &inbox.theme, width, false);
+                inbox.web_mail.cache.push_front(Cached {
+                    key,
+                    picture: Some(snapshot_with_size(width as u32, 900)),
+                    overflow: None,
+                    image_failure: None,
+                });
+                inbox.motion.motion = Motion::new(true);
+                inbox.land_on_reader();
+                before
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        handle
+            .update(&mut app, |inbox, _, _| {
+                assert!(
+                    inbox.web_mail.shown["newer"]
+                        .frame(inbox.frame_now)
+                        .opening_web()
+                );
+                let (from, _) = inbox
+                    .body_landing
+                    .expect("first Web frame starts a landing");
+                assert_eq!(from, inbox.conv_scroll.bounds().top() + before);
+                assert_eq!(header(inbox), before);
+            })
+            .unwrap();
+        let mut previous = before;
+        for step in 1..=40 {
+            let progress = step as f32 / 40.;
+            handle
+                .update(&mut app, |inbox, _, _| {
+                    let now = inbox.motion.clock.now();
+                    let shown = inbox.web_mail.shown.get_mut("newer").unwrap();
+                    shown.renderer_painted = None;
+                    shown.fade = Some(Transition::new(
+                        now - RENDERER_CHANGE.mul_f32(progress),
+                        RENDERER_CHANGE,
+                    ));
+                    let (from, _) = inbox.body_landing.unwrap();
+                    inbox.body_landing = Some((
+                        from,
+                        Transition::new(now - motion::PANE.mul_f32(progress), motion::PANE),
+                    ));
+                })
+                .unwrap();
+            view.update(|window, app| window.draw(app).clear());
+            let y = handle
+                .update(&mut app, |inbox, _, _| header(inbox))
+                .unwrap();
+            assert!(y >= px(-1.), "step {step}: header overshot by {:?}", -y);
+            assert!(y <= previous + px(1.), "step {step}: header moved back");
+            previous = y;
+        }
+        assert!(previous.abs() <= px(1.));
+    }
+
+    #[test]
     fn cached_search_preview_refreshes_when_the_web_placeholder_leaves() {
         super::super::tests::with_pending_inbox(|inbox, _| {
             split_view(inbox);
