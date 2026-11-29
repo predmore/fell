@@ -460,6 +460,7 @@ pub struct Step {
     /// Bring back the agent review window that closed last.
     pub reopen_review: bool,
     pub open_diagnostic: Option<DiagnosticFile>,
+    pub toggle_frame_times: bool,
     /// `c`: start a new draft and open it in the compose editor.
     pub compose: bool,
     /// Open the selected row's draft in the compose editor.
@@ -2979,6 +2980,7 @@ impl Session {
                     | Action::AgentActivity
                     | Action::OpenDiagnosticLog
                     | Action::OpenCrashReport
+                    | Action::ToggleFrameTimes
                     | Action::ThreadsWithSuggestions
             )
         {
@@ -3498,6 +3500,10 @@ impl Session {
                     Action::OpenDiagnosticLog => DiagnosticFile::Log,
                     _ => DiagnosticFile::Crash,
                 });
+            }
+            Action::ToggleFrameTimes => {
+                self.count.clear();
+                step.toggle_frame_times = true;
             }
             Action::ReopenReview => {
                 self.count.clear();
