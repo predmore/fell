@@ -1,0 +1,42 @@
+/ headlamp
+1 conversation
+Re: Cabin weekend
+Ada +2 Re: Cabin weekend
+Inbox - Yesterday
+MNESLUNe HUNIWED 12. 11 PALIT Stays Halrow Past UIE LeUaTs, aU LIE TAKE:
+..-go: * Bring the good headlamp; the path from the car i...
+stays on the left the whole way to the boathouse. Count the blazes on the right
+before the footbridge.
+Milestone number 14. The path stays narrow past the cedars, and the lake
+stays on the left the whole way to the boathouse. Count the blazes on the right
+before the footbridge.
+Milestone number 15. The path stays narrow past the cedars, and the lake
+stays on the left the whole way to the boathouse. Count the blazes on the right
+before the footbridge.
+Milestone number 16. The path stays narrow past the cedars, and the lake
+stays on the left the whole way to the boathouse. Count the blazes on the right
+before the footbridge.
+Milestone number 17. The path stays narrow past the cedars, and the lake
+stays on the left the whole way to the boathouse. Count the blazes on the right
+before the footbridge.
+Milestone number 18. The path stays narrow past the cedars, and the lake
+stays on the left the whole way to the boathouse. Count the blazes on the right
+before the footbridge.
+Milestone number 19. The path stays narrow past the cedars, and the lake
+stays on the left the whole way to the boathouse. Count the blazes on the right
+before the footbridge.
+Milestone number 20. The path stays narrow past the cedars, and the lake
+stays on the left the whole way to the boathouse. Count the blazes on the right
+before the footbridge.
+Milestone number 21. The path stays narrow past the cedars, and the lake
+stays on the left the whole way to the boathouse. Count the blazes on the right
+fixture - offline
+normal
+HIT y=199 text=Milestone number 14. The path stays narrow past the cedars, and the lake
+HIT y=289 text=Milestone number 15. The path stays narrow past the cedars, and the lake
+HIT y=379 text=Milestone number 16. The path stays narrow past the cedars, and the lake
+HIT y=469 text=Milestone number 17. The path stays narrow past the cedars, and the lake
+HIT y=559 text=Milestone number 18. The path stays narrow past the cedars, and the lake
+HIT y=649 text=Milestone number 19. The path stays narrow past the cedars, and the lake
+HIT y=739 text=Milestone number 20. The path stays narrow past the cedars, and the lake
+HIT y=829 text=Milestone number 21. The path stays narrow past the cedars, and the lake
