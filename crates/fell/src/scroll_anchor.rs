@@ -580,7 +580,6 @@ impl WebBodyShift {
         let Some(top) = top else {
             // The body can still be visible when the viewport starts
             // outside it. Keep its layers aligned through the fade.
-            self.top = None;
             return;
         };
         if self.top.is_none_or(|before| (before - top).abs() > px(1.)) {
@@ -595,6 +594,7 @@ pub(super) struct WebBodyProbes {
     previous: WebBodyPosition,
     pub body: LayoutSlot,
     raster: Rc<WebRasterGeometry>,
+    outgoing: Option<Rc<WebRasterGeometry>>,
     replacement: bool,
     progress: f32,
     pub layer_offsets: Rc<Cell<[Pixels; 2]>>,
@@ -604,6 +604,7 @@ impl WebBodyPosition {
     pub fn frame(
         &self,
         picture: &crate::render::webview::Snapshot,
+        outgoing: Option<&crate::render::webview::Snapshot>,
         card: f32,
         replacement: bool,
         progress: f32,
@@ -611,12 +612,8 @@ impl WebBodyPosition {
         WebBodyProbes {
             previous: self.clone(),
             body: LayoutSlot::default(),
-            raster: Rc::new(WebRasterGeometry {
-                image: Arc::downgrade(&picture.image),
-                anchors: picture.scroll_anchors.clone(),
-                scale: picture.display_width(card) / picture.width,
-                height: px(picture.display_height(card)),
-            }),
+            raster: Rc::new(WebRasterGeometry::new(picture, card)),
+            outgoing: outgoing.map(|picture| Rc::new(WebRasterGeometry::new(picture, card))),
             replacement,
             progress,
             layer_offsets: Rc::default(),
@@ -636,17 +633,60 @@ impl WebBodyProbes {
         keep: bool,
         window: &mut Window,
     ) -> Option<BodyShift> {
+        self.update_layout(
+            view,
+            offset,
+            keep,
+            self.body.get().map(|id| window.layout_bounds(id)),
+        )
+    }
+
+    fn update_layout(
+        &self,
+        view: Bounds<Pixels>,
+        offset: Pixels,
+        keep: bool,
+        body: Option<Bounds<Pixels>>,
+    ) -> Option<BodyShift> {
         let mut previous = self.previous.0.borrow_mut();
         let old = previous.take();
-        let body = window.layout_bounds(self.body.get()?);
+        let body = body?;
         let bounds = (body.top() - view.top(), body.bottom() - view.top());
         let top = -offset;
         let mut active = None;
         let adjustment = old.and_then(|old| {
-            if old.width != view.size.width {
+            let same_raster = Weak::ptr_eq(&old.raster.image, &self.raster.image);
+            let resized = old.width != view.size.width || old.raster.scale != self.raster.scale;
+            let local = (top > old.bounds.0 && top < old.bounds.1).then(|| top - old.bounds.0);
+            let interrupted = old
+                .active
+                .as_ref()
+                .filter(|_| (same_raster && resized) || self.replacement);
+            let mut shift = if let Some(before) = interrupted {
+                let from = self.outgoing.as_ref().unwrap_or(&self.raster).clone();
+                let (painted, layer_offset) = if Weak::ptr_eq(&from.image, &before.from.image) {
+                    (&before.from, before.applied)
+                } else {
+                    (&old.raster, before.applied - before.distance)
+                };
+                // Rebase from the layer that actually survives the
+                // interruption, including the translation it was painted at.
+                let anchor = local
+                    .filter(|_| keep)
+                    .map(|y| y - layer_offset)
+                    .or_else(|| before.top.map(|y| y + before.applied - layer_offset))
+                    .unwrap_or_default();
+                let translation = painted.distance(&from, anchor);
+                let anchor = anchor + translation;
+                WebBodyShift {
+                    distance: from.distance(&self.raster, anchor),
+                    from,
+                    top: Some(anchor),
+                    applied: layer_offset - translation,
+                }
+            } else if resized {
                 return None;
-            }
-            let mut shift = if Weak::ptr_eq(&old.raster.image, &self.raster.image) {
+            } else if same_raster {
                 old.active?
             } else if keep && self.replacement {
                 WebBodyShift {
@@ -661,9 +701,7 @@ impl WebBodyProbes {
             if keep {
                 // Track where the viewport is in the outgoing raster so a
                 // scroll during the fade can choose the newly visible text.
-                let local = (top > old.bounds.0 && top < old.bounds.1)
-                    .then(|| top - old.bounds.0 - shift.applied);
-                shift.follow(local, &self.raster);
+                shift.follow(local.map(|y| y - shift.applied), &self.raster);
             }
             let applied = shift.distance * self.progress;
             // As the scroll moves, move each raster by its share of the
@@ -693,6 +731,15 @@ impl WebBodyProbes {
 }
 
 impl WebRasterGeometry {
+    fn new(picture: &crate::render::webview::Snapshot, card: f32) -> Self {
+        Self {
+            image: Arc::downgrade(&picture.image),
+            anchors: picture.scroll_anchors.clone(),
+            scale: picture.display_width(card) / picture.width,
+            height: px(picture.display_height(card)),
+        }
+    }
+
     fn distance(&self, next: &Self, top: Pixels) -> Pixels {
         if top >= self.height {
             // Continuation controls and fallback links sit after the raster.
@@ -1099,6 +1146,98 @@ impl gpui::Element for LayoutProbe {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    fn web_raster(line: f32) -> crate::render::webview::Snapshot {
+        use crate::render::webview::{Snapshot, WebAnchor};
+        Snapshot {
+            image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                image::Frame::new(image::RgbaImage::new(1, 1))
+            ])),
+            width: 600.,
+            height: 1500.,
+            css_width: 600.,
+            wide: false,
+            clipped: false,
+            document_height: 1500.,
+            resume_heading: None,
+            last_row_color: None,
+            links: Arc::default(),
+            text: None,
+            fallback_links: Arc::default(),
+            scroll_anchors: Arc::new([
+                WebAnchor {
+                    text: true,
+                    lines: vec![[20., 40.]],
+                },
+                WebAnchor {
+                    text: true,
+                    lines: vec![[line, line + 20.]],
+                },
+            ]),
+        }
+    }
+
+    #[test]
+    fn a_second_web_raster_keeps_the_held_line_through_the_fade() {
+        check_interrupted_web_fade(false, false);
+        check_interrupted_web_fade(false, true);
+    }
+
+    #[test]
+    fn a_web_fade_keeps_the_held_line_through_a_width_change() {
+        check_interrupted_web_fade(true, false);
+    }
+
+    fn check_interrupted_web_fade(resize: bool, retain_original: bool) {
+        use crate::render::webview::Snapshot;
+
+        let original = web_raster(310.);
+        let first = web_raster(550.);
+        let second = web_raster(700.);
+        let position = WebBodyPosition::default();
+        let mut offset = px(-515.);
+        let mut check = |frame,
+                         picture: &Snapshot,
+                         outgoing: Option<&Snapshot>,
+                         card,
+                         replacement,
+                         progress| {
+            let view = Bounds::new(point(px(0.), px(0.)), size(px(card), px(600.)));
+            let body = Bounds::new(point(px(0.), px(200.)), size(px(card), px(1500.)));
+            let probes = position.frame(picture, outgoing, card, replacement, progress);
+            if let Some(BodyShift::Within(delta)) =
+                probes.update_layout(view, offset, true, Some(body))
+            {
+                offset += delta;
+            }
+            let [outgoing_offset, incoming_offset] = probes.layer_offsets.get();
+            let see_line = |line, shift| body.top() + offset + px(line * card / 600.) + shift;
+            let line = |raster: &Snapshot| raster.scroll_anchors[1].lines[0][0];
+            let y = see_line(line(picture), incoming_offset);
+            assert!(
+                (y - px(-5.)).abs() <= px(1.),
+                "frame {frame} incoming line y={y:?}"
+            );
+            if let Some(outgoing) = outgoing {
+                let y = see_line(line(outgoing), outgoing_offset);
+                assert!(
+                    (y - px(-5.)).abs() <= px(1.),
+                    "frame {frame} outgoing line y={y:?}"
+                );
+            }
+        };
+        check(0, &original, None, 600., false, 1.);
+        check(1, &first, Some(&original), 600., true, 0.5);
+        if resize {
+            check(2, &first, Some(&original), 480., false, 0.75);
+            check(3, &first, None, 480., false, 1.);
+        } else {
+            let outgoing = if retain_original { &original } else { &first };
+            check(2, &second, Some(outgoing), 600., true, 0.25);
+            check(3, &second, Some(outgoing), 600., false, 0.75);
+            check(4, &second, None, 600., false, 1.);
+        }
+    }
 
     #[test]
     fn content_after_a_clipped_raster_follows_its_height() {
