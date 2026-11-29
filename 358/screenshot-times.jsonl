@@ -1,0 +1,19 @@
+{"label": "start", "monotonic_ns": 1131097214398760, "realtime_ns": 1795925852023020052, "file": "before.png"}
+{"label": "end", "monotonic_ns": 1131097521170619, "realtime_ns": 1795925852329782203, "file": "before.png"}
+{"label": "launch wtype", "monotonic_ns": 1131097521315410, "realtime_ns": 1795925852329925869, "file": null}
+{"label": "start", "monotonic_ns": 1131100011728676, "realtime_ns": 1795925854820340176, "file": "after-0.png"}
+{"label": "end", "monotonic_ns": 1131100085897164, "realtime_ns": 1795925854894508873, "file": "after-0.png"}
+{"label": "start", "monotonic_ns": 1131100086142746, "realtime_ns": 1795925854894753538, "file": "after-1.png"}
+{"label": "end", "monotonic_ns": 1131100202096517, "realtime_ns": 1795925855010707767, "file": "after-1.png"}
+{"label": "start", "monotonic_ns": 1131100202200266, "realtime_ns": 1795925855010811100, "file": "after-2.png"}
+{"label": "end", "monotonic_ns": 1131100241084355, "realtime_ns": 1795925855049695939, "file": "after-2.png"}
+{"label": "start", "monotonic_ns": 1131100241178271, "realtime_ns": 1795925855049789230, "file": "after-3.png"}
+{"label": "end", "monotonic_ns": 1131100271976236, "realtime_ns": 1795925855080587569, "file": "after-3.png"}
+{"label": "start", "monotonic_ns": 1131100272120776, "realtime_ns": 1795925855080731152, "file": "after-4.png"}
+{"label": "end", "monotonic_ns": 1131100345599393, "realtime_ns": 1795925855154210977, "file": "after-4.png"}
+{"label": "start", "monotonic_ns": 1131101097078475, "realtime_ns": 1795925855905689851, "file": "settled-1.png"}
+{"label": "end", "monotonic_ns": 1131101148179667, "realtime_ns": 1795925855956791376, "file": "settled-1.png"}
+{"label": "start", "monotonic_ns": 1131101148798122, "realtime_ns": 1795925855957408914, "file": "settled-2.png"}
+{"label": "end", "monotonic_ns": 1131101221378744, "realtime_ns": 1795925856029989828, "file": "settled-2.png"}
+{"label": "start", "monotonic_ns": 1131102895981054, "realtime_ns": 1795925857704634846, "file": "batch.png"}
+{"label": "end", "monotonic_ns": 1131102962918580, "realtime_ns": 1795925857771538206, "file": "batch.png"}

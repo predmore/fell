@@ -1,0 +1,11 @@
+{"event":"process_start","at_ms":0}
+{"event":"window_created","at_ms":2883.037}
+{"event":"first_paint","at_ms":3515.782}
+{"event":"store_opened","at_ms":4645.500}
+{"event":"usable_inbox_paint","at_ms":4897.824}
+{"event":"presentation_commit_discarded","at_ms":4930.759}
+{"event":"first_frame_presented","at_ms":4930.246}
+{"event":"usable_inbox_presented","at_ms":4930.246}
+{"event":"key_received","key_id":0,"action":"Next","at_ms":8362.541}
+{"event":"key_painted","key_id":0,"action":"Next","at_ms":8362.541,"latency_ms":71.526}
+{"event":"key_presented","key_id":0,"action":"Next","at_ms":8362.541,"latency_ms":118.101}
