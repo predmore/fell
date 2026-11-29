@@ -387,8 +387,8 @@ pub fn contrast_ok(theme: &Theme) -> bool {
                 .all(|bg| contrast(mark, bg) >= MARK_CONTRAST)
         })
         && [theme.search_match, theme.selected_search_match]
-        .into_iter()
-        .all(|(fg, fill)| contrast(fg, fill) >= TEXT_CONTRAST)
+            .into_iter()
+            .all(|(fg, fill)| contrast(fg, fill) >= TEXT_CONTRAST)
         && contrast(theme.on_selection, theme.selection) >= TEXT_CONTRAST
         && contrast(theme.star, theme.selection) >= TEXT_CONTRAST
         && contrast(theme.on_selection_dim, theme.selection) >= TEXT_CONTRAST
