@@ -38,6 +38,7 @@ pub(super) struct SearchView {
     pub(super) folder_revision: u64,
     pub(super) prefer: Vec<ThreadId>,
     preview_key: Option<PreviewKey>,
+    preview_html: HashMap<String, super::web_mail::Frame>,
     preview_revision: u64,
     rows_key: Option<RowsKey>,
     rows_revision: u64,
@@ -113,6 +114,7 @@ impl CachedPreview {
             // The outer pane owns the shield when the preview is stale.
             preview_current: true,
             match_line: inbox.search_view.match_frame.clone(),
+            web: inbox.search_view.preview_html.clone(),
             ..ConvFrame::default()
         }
     }
@@ -269,6 +271,7 @@ impl Inbox {
         panes: (bool, bool),
         animating: bool,
         subject: &str,
+        web: &HashMap<String, super::web_mail::Frame>,
     ) -> Option<(u64, gpui::AnyView)> {
         if panes != (true, true)
             || animating
@@ -277,6 +280,7 @@ impl Inbox {
             || self.session.messages.is_empty()
         {
             self.search_view.preview_key = None;
+            self.search_view.preview_html.clear();
             return None;
         }
         let key = PreviewKey {
@@ -287,8 +291,19 @@ impl Inbox {
             split: self.split,
             syncing: self.pending_bodies.downloading(&self.session.sync),
         };
-        if self.search_view.preview_key.as_ref() != Some(&key) {
+        let html_changed = self.search_view.preview_html.len() != web.len()
+            || web.iter().any(|(id, frame)| {
+                self.search_view
+                    .preview_html
+                    .get(id)
+                    .is_none_or(|previous| !frame.same_preview(previous))
+            });
+        if self.search_view.preview_key.as_ref() != Some(&key) || html_changed {
             self.search_view.preview_key = Some(key);
+            self.search_view.preview_html = web
+                .iter()
+                .map(|(id, frame)| (id.clone(), frame.retained()))
+                .collect();
             // GPUI reuses a cached scene by element identity during paint.
             // Change that identity in the frame that takes the new state.
             self.search_view.preview_revision = self.search_view.preview_revision.wrapping_add(1);
@@ -2489,7 +2504,7 @@ mod tests {
             assert!(!inbox.search_match_frame(now + motion::FADE, true).animating);
             assert!(
                 inbox
-                    .search_preview_for((true, true), false, "Subject")
+                    .search_preview_for((true, true), false, "Subject", &HashMap::new())
                     .is_some()
             );
 
@@ -2500,6 +2515,55 @@ mod tests {
             );
             assert_eq!(frame.height, 1.);
             assert!(frame.outgoing.is_none());
+        });
+    }
+
+    #[test]
+    fn cached_search_preview_keeps_the_web_placeholder_and_image_prompt() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            inbox.settle_pending_bodies();
+            let cursor = inbox.session.message_cursor;
+            let message = &mut inbox.session.messages[cursor];
+            message.expanded = true;
+            message.email = "ada@example.test".into();
+            message.rich = super::super::Rich::Html(std::sync::Arc::new(
+                crate::mail_body::prepare_html(
+                    "<p>Path to the cabin</p><div><img src='https://example.test/map.png' alt='Map'></div>",
+                    &[],
+                ),
+            ));
+            let id = message.id.clone();
+            inbox.session.pane = Pane::List;
+            inbox.session.search.insert(Search::default()).editing = true;
+            inbox
+                .web_mail
+                .preferences
+                .insert(message.email.clone(), (Some(true), false));
+            let now = Instant::now();
+            let mut web = inbox.web_mail.frames(
+                &inbox.session.messages,
+                (Some(cursor), &[], &HashSet::new()),
+                &inbox.theme,
+                530.,
+                (motion::Motion::new(false), now, now),
+                cx,
+            );
+            let (revision, _) = inbox
+                .search_preview_for((true, true), false, "Subject", &web)
+                .unwrap();
+            let frame = CachedPreview::frame(inbox);
+            assert!(matches!(
+                &frame.web[&id].body,
+                super::web_mail::Body::Placeholder
+            ));
+            assert!(frame.web[&id].prompt.is_some());
+
+            web.get_mut(&id).unwrap().prompt = None;
+            let (updated, _) = inbox
+                .search_preview_for((true, true), false, "Subject", &web)
+                .unwrap();
+            assert_ne!(revision, updated);
+            assert!(CachedPreview::frame(inbox).web[&id].prompt.is_none());
         });
     }
 

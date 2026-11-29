@@ -6890,7 +6890,7 @@ impl Render for Inbox {
         });
         let first_preview_layout = self.first_preview_layout(panes.1);
         let mut held_header = None;
-        let anchor = if viewing_note {
+        let mut anchor = if viewing_note {
             // Keep the note's top while message bodies finish loading.
             if self.motion.conv_glide.is_none() {
                 self.conv_scroll
@@ -6996,6 +6996,34 @@ impl Render for Inbox {
             }
             HashMap::new()
         };
+        if reader_current
+            && preview_current
+            && self.conv_layout_current
+            && held_header.is_none()
+            && anchor.is_some_and(|anchor| {
+                anchor.index == self.session.message_cursor
+                    && anchor.y == px(0.)
+                    && anchor.body_scroll.is_none()
+            })
+            && self
+                .session
+                .messages
+                .get(self.session.message_cursor)
+                .and_then(|message| web.get(&message.id))
+                .is_some_and(web_mail::Frame::opening_web)
+            && let Some(placeholder) = ScrollAnchor::capture_message(
+                &self.conv_scroll,
+                self.session.message_cursor,
+                usize::from(self.conv_note_slot),
+            )
+            && placeholder.y > px(0.)
+            && let Some(slide) = self.motion.motion.start(motion::PANE, now)
+        {
+            // Ease the default header landing from the painted placeholder
+            // when the arriving Web body first makes room for it.
+            self.body_landing = Some((self.conv_scroll.bounds().top() + placeholder.y, slide));
+            anchor = self.growing_body_landing(now);
+        }
         let image_notice = if reader_current
             && preview_current
             && panes.1
@@ -7451,7 +7479,8 @@ impl Render for Inbox {
         });
         let warm = self.warm_layer(width, panes, animating || opening_pending, window, cx);
         let subject = self.shown_subject();
-        let cached_preview = self.search_preview_for(panes, animating || refreshing_body, &subject);
+        let cached_preview =
+            self.search_preview_for(panes, animating || refreshing_body, &subject, &conv.web);
         let cached_search_rows = self.search_rows_for(animating);
         let background = theme.background;
         let leaving_banner = self.motion.leaving_banner(now);
@@ -13434,8 +13463,7 @@ fn expanded_message(
                         &message.id,
                         (
                             live.0,
-                            (live.0
-                                && frame.preview_current
+                            ((live.0 && frame.preview_current || session.search.is_some())
                                 && web_mail::reading_key_target(session)
                                     == Some(message.id.as_str()))
                             .then_some(&session.keymap),

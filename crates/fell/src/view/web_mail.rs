@@ -880,8 +880,36 @@ impl Frame {
             continuation: None,
             continuation_batch: None,
             height: None,
+            native_probes: None,
             ..self.clone()
         }
+    }
+
+    /// Compare the HTML state a settled search preview can draw.
+    pub(super) fn same_preview(&self, other: &Self) -> bool {
+        let pictures = |frame: &Self| {
+            frame
+                .native_images
+                .as_ref()
+                .and_then(|images| images.pictures.as_ref())
+                .map(Arc::as_ptr)
+        };
+        self.body.same_as(&other.body)
+            && self.pan_left == other.pan_left
+            && self.offer_wide == other.offer_wide
+            && self.selected_wide == other.selected_wide
+            && self.web_tag == other.web_tag
+            && self.placeholder_height == other.placeholder_height
+            && self.image_consent == other.image_consent
+            && pictures(self) == pictures(other)
+            && self
+                .prompt
+                .as_ref()
+                .map(|prompt| (&prompt.incoming, prompt.raster_limited))
+                == other
+                    .prompt
+                    .as_ref()
+                    .map(|prompt| (&prompt.incoming, prompt.raster_limited))
     }
 
     pub(super) fn has_continuation_row(&self) -> bool {
@@ -902,6 +930,14 @@ impl Frame {
 
     pub(super) fn body_animating(&self) -> bool {
         self.height_progress < 1.0 || self.placeholder_resizing || self.image_animating()
+    }
+
+    pub(super) fn opening_web(&self) -> bool {
+        self.renderer_painted.is_some()
+            && matches!(
+                (&self.outgoing, &self.body),
+                (Some(Body::Placeholder | Body::StoredText), Body::Web(_))
+            )
     }
 
     pub(super) fn owns_body(&self) -> bool {
