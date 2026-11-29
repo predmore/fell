@@ -409,6 +409,8 @@ pub(crate) enum ReplyToVerification<'a> {
 pub(crate) struct FetchedPartsInput<'a> {
     pub(crate) requested: &'a MessageId,
     pub(crate) parts: Option<&'a crate::MessageParts>,
+    /// The first text-body part for an HTML-only foreground fetch.
+    pub(crate) canonical_html: Option<&'a str>,
     pub(crate) copy: Option<&'a RemoteId>,
     pub(crate) original: Option<&'a MessageId>,
     pub(crate) checked_missing: Option<&'a [RemoteId]>,
@@ -1915,6 +1917,7 @@ impl Store {
                 fetched.iter().map(|(id, parts)| FetchedPartsInput {
                     requested: id,
                     parts: parts.as_ref(),
+                    canonical_html: parts.as_ref().and_then(|parts| parts.html.as_deref()),
                     copy: None,
                     original: None,
                     checked_missing: None,
@@ -1937,15 +1940,14 @@ impl Store {
                 let stored = parts.map(bodies::StoredParts::new).unwrap_or_default();
                 let full_snippet = parts.and_then(crate::imap::html_only_snippet_text);
                 let plain = parts.and_then(|parts| parts.plain.as_deref());
-                let html = parts.and_then(|parts| parts.html.as_deref());
+                let html = input
+                    .canonical_html
+                    .filter(|_| foreground && plain.is_none());
                 let body = plain
                     .map(Cow::Borrowed)
                     .or_else(|| {
-                        if !foreground {
-                            return None;
-                        }
-                        let html = html?;
-                        Some(Cow::Owned(mail_parser::decoders::html::html_to_text(html)))
+                        html.map(mail_parser::decoders::html::html_to_text)
+                            .map(Cow::Owned)
                     })
                     .filter(|body| !body.trim().is_empty());
                 let text = body.map(|body| {
@@ -1959,9 +1961,8 @@ impl Store {
                         })
                         .unwrap_or_default();
                     let fingerprint = fingerprint_of(Some(&body));
-                    let keyword_body = html
-                        .filter(|_| plain.is_none())
-                        .and_then(|html| keyword_bodies::from_decoded_body(html, &body));
+                    let keyword_body =
+                        html.and_then(|html| keyword_bodies::from_decoded_body(html, &body));
                     FetchedBodyText {
                         body,
                         snippet,
@@ -3969,7 +3970,15 @@ fn write_kept(
     let replaces_body =
         !body_is_missing(&message.body_text) && (!like_alias || body_is_missing(&stored.body_text));
     let keyword_body = if replaces_body {
-        keyword_body
+        let has_new_body = message
+            .parts
+            .as_ref()
+            .is_some_and(|parts| parts.html.is_some() || parts.plain.is_some());
+        if body_text == stored.body_text && !has_new_body {
+            keyword_body.or(stored.keyword_body.as_deref())
+        } else {
+            keyword_body
+        }
     } else if body_text.is_none() && snippet != stored.snippet {
         None
     } else {
@@ -11293,6 +11302,7 @@ mod tests {
                     std::iter::once(FetchedPartsInput {
                         requested: &request.message_id,
                         parts: Some(&parts),
+                        canonical_html: None,
                         copy: request.copies.first(),
                         original: Some(&echo.headers.message_id),
                         checked_missing: None,
@@ -11349,6 +11359,7 @@ mod tests {
                     std::iter::once(FetchedPartsInput {
                         requested: &sent.headers.message_id,
                         parts: Some(&parts),
+                        canonical_html: None,
                         copy: Some(&echo.remote_id),
                         original: Some(&echo.headers.message_id),
                         checked_missing: None,

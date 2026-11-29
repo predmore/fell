@@ -629,6 +629,77 @@ mod tests {
     }
 
     #[test]
+    fn html_keyword_resync_keeps_a_repaired_body_when_parts_are_omitted() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let mut mail = html_message("resynced@x");
+        insert_new(&store.conn, &mail, &message_fingerprint(&mail), None, None).unwrap();
+        while store.maintain_html_keywords().unwrap() {}
+        assert_eq!(hits(&store, "junction"), 1);
+
+        mail.parts = None;
+        mail.headers.subject = "Updated field notes".into();
+        store
+            .apply_delta(
+                &account.id,
+                &crate::MailboxDelta {
+                    messages: vec![mail],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits(&store, "junction"), 1);
+        assert_eq!(hits(&store, "quasarjunction"), 0);
+        assert_eq!(frequency(&store, "junction"), Some(1));
+    }
+
+    #[test]
+    fn html_keyword_backfill_rejects_replaced_html_with_the_same_text() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let mail = html_message("replaced@x");
+        insert_new(&store.conn, &mail, &message_fingerprint(&mail), None, None).unwrap();
+        let (_, candidates) = read_batch(&store.conn, -1).unwrap();
+        let [stale] = candidates.as_slice() else {
+            panic!("expected one pending HTML candidate");
+        };
+        assert!(stale.replacement.is_some());
+
+        // Another writer accepts different markup whose flattened text is
+        // unchanged, while the backfill is between decoding and writing.
+        let html = "<p>QuasarJunction report</p>";
+        let parts = crate::MessageParts {
+            html: Some(html.into()),
+            ..Default::default()
+        };
+        assert!(same_text(
+            mail.body_text.as_deref().unwrap(),
+            &mail_parser::decoders::html::html_to_text(html),
+        ));
+        bodies::write(
+            &store.conn,
+            &account.id,
+            "replaced@x",
+            &bodies::StoredParts::new(&parts),
+            bodies::Write::Replace,
+        )
+        .unwrap();
+
+        apply(&store.conn, stale).unwrap();
+        assert_eq!(hits(&store, "junction"), 0);
+        assert_eq!(hits(&store, "quasarjunction"), 1);
+        assert!(
+            store.maintain_html_keywords().unwrap(),
+            "retry the new HTML"
+        );
+        assert!(!store.maintain_html_keywords().unwrap());
+        assert_eq!(hits(&store, "junction"), 0);
+        assert_eq!(hits(&store, "quasarjunction"), 1);
+    }
+
+    #[test]
     fn html_keyword_spacing_uses_the_canonical_part_of_joined_html() {
         let raw = concat!(
             "From: survey@example.test\r\nSubject: Field notes\r\nMessage-ID: <multipart@x>\r\n",

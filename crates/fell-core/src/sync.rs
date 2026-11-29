@@ -604,7 +604,7 @@ fn fetch_reader_bodies(
     for can_retry in [true, false] {
         let mut retries = Vec::new();
         while !wanted.is_empty() {
-            let fetched = collect_bodies(&wanted, trusted, &mut fetch)?;
+            let fetched = collect_bodies(&wanted, trusted, true, &mut fetch)?;
             if fetched.is_empty() {
                 failed.extend(wanted.drain(..).map(|request| request.message_id));
                 break;
@@ -661,9 +661,12 @@ fn fetch_bodies(
     store: &Store,
     wanted: &[BodyRequest],
 ) -> Result<usize> {
-    let results = collect_bodies(wanted, backend.trust_verified_sender_header(), |copies| {
-        backend.fetch_bodies(copies)
-    })?;
+    let results = collect_bodies(
+        wanted,
+        backend.trust_verified_sender_header(),
+        false,
+        |copies| backend.fetch_bodies(copies),
+    )?;
     Ok(store
         .store_fetched_parts_from(account_id, results.iter().map(FetchedParts::borrow), false)?
         .recorded)
@@ -674,6 +677,7 @@ struct FetchedParts {
     copy: Option<RemoteId>,
     original: Option<MessageId>,
     parts: Option<MessageParts>,
+    canonical_html: Option<String>,
     checked_missing: Option<Vec<RemoteId>>,
 }
 
@@ -682,6 +686,7 @@ impl FetchedParts {
         FetchedPartsInput {
             requested: &self.id,
             parts: self.parts.as_ref(),
+            canonical_html: self.canonical_html.as_deref(),
             copy: self.copy.as_ref(),
             original: self.original.as_ref(),
             checked_missing: self.checked_missing.as_deref(),
@@ -692,6 +697,7 @@ impl FetchedParts {
 fn collect_bodies(
     wanted: &[BodyRequest],
     trusted: bool,
+    foreground: bool,
     mut fetch: impl FnMut(&[RemoteId]) -> Result<Vec<crate::backend::FetchedBody>>,
 ) -> Result<Vec<FetchedParts>> {
     let mut results = Vec::new();
@@ -719,12 +725,14 @@ fn collect_bodies(
             match answers.remove(asked) {
                 // Parsed one at a time, so each source is dropped once read.
                 Some(Some(raw)) => {
-                    let (original, parts) = crate::imap::rfc822::fetched_body_parts(&raw, trusted);
+                    let (original, parts, canonical_html) =
+                        crate::imap::rfc822::fetched_body_parts(&raw, trusted, foreground);
                     results.push(FetchedParts {
                         id: request.message_id.clone(),
                         copy: Some(asked.clone()),
                         original,
                         parts: Some(parts),
+                        canonical_html,
                         checked_missing: None,
                     });
                 }
@@ -734,6 +742,7 @@ fn collect_bodies(
                     copy: None,
                     original: None,
                     parts: None,
+                    canonical_html: None,
                     checked_missing: Some(request.copies.clone()),
                 }),
                 None => capped = true,
@@ -755,6 +764,84 @@ mod tests {
     use crate::backend::FixtureBackend;
     use crate::message::{Address, Message, MessageHeaders, MessageId, RemoteId};
     use crate::threading::ThreadId;
+
+    #[test]
+    fn html_keyword_foreground_fill_indexes_the_same_mime_body_as_sync() {
+        let raw = concat!(
+            "From: survey@example.test\r\nSubject: Field notes\r\nMessage-ID: <multipart@x>\r\n",
+            "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
+            "--parts\r\nContent-Type: text/html\r\n\r\n",
+            "<h1>Quasar</h1><p>Junction report</p>\r\n<p>Local schedule</p>\r\n",
+            "--parts\r\nContent-Type: text/html\r\n\r\n",
+            "<p>Tailchronicle</p>\r\n--parts--\r\n",
+        );
+        let account = Account {
+            id: AccountId("a1".into()),
+            display_name: "Caleb".into(),
+            email: "c@x".into(),
+            backend_kind: BackendKind::Bridge,
+        };
+        let full =
+            crate::imap::to_message(&account.id, "INBOX", "INBOX", 7, 1, &[], raw.as_bytes());
+        assert!(
+            full.body_text
+                .as_deref()
+                .unwrap()
+                .contains("QuasarJunction")
+        );
+        let mut header = full.clone();
+        header.parts = None;
+        header.body_text = None;
+        header.snippet.clear();
+        let sync = Store::open_in_memory().unwrap();
+        let reader = Store::open_in_memory().unwrap();
+        for store in [&sync, &reader] {
+            store.upsert_account(&account).unwrap();
+        }
+        sync.upsert_message(&full).unwrap();
+        reader.upsert_message(&header).unwrap();
+        let request = BodyRequest {
+            message_id: full.headers.message_id.clone(),
+            copies: vec![full.remote_id.clone()],
+        };
+        let failed = fetch_reader_bodies(
+            &account.id,
+            &reader,
+            vec![request],
+            false,
+            |copies| {
+                Ok(vec![crate::backend::FetchedBody {
+                    remote_id: copies[0].clone(),
+                    raw: Some(raw.as_bytes().to_vec()),
+                }])
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(failed.is_empty());
+
+        // Search both stores before the background keyword pass can run.
+        for (store, path) in [(&sync, "sync"), (&reader, "reader")] {
+            let hits = store.search(&account.id, "junction").unwrap();
+            assert_eq!(hits.hits.len(), 1, "{path}");
+            assert_eq!(hits.did_you_mean, None, "{path}");
+            let hits = store.search(&account.id, "tailchronicle").unwrap();
+            assert!(hits.hits.is_empty(), "{path} indexed a later MIME part");
+        }
+        let body = reader
+            .message_body(&account.id, &full.headers.message_id)
+            .unwrap()
+            .unwrap();
+        assert!(body.html.unwrap().contains("Tailchronicle"));
+        assert_eq!(
+            reader
+                .message(&account.id, &full.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .body_text,
+            full.body_text,
+        );
+    }
 
     #[test]
     fn fixture_sync_populates_store() {
@@ -869,7 +956,7 @@ mod tests {
         store.upsert_message(&message).unwrap();
         let id = &message.headers.message_id;
         let request = store.body_request(&account.id, id).unwrap().unwrap();
-        let fetched = collect_bodies(&[request], false, |copies| {
+        let fetched = collect_bodies(&[request], false, false, |copies| {
             store
                 .conn
                 .execute("UPDATE message_copies SET uid = 33", [])?;
