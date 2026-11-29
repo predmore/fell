@@ -183,7 +183,7 @@ jobs:
     needs: [build-store-bench, build-inbox-baseline]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    # Allow time for slow Ubuntu mirrors. Both replays take about 70 seconds.
+    # Allow time for slow Ubuntu mirrors. Both replays take about two minutes.
     timeout-minutes: 30
     steps:
       - name: Require the benchmark build
@@ -227,7 +227,8 @@ jobs:
           weston --version
           mkdir "$output"
           git log -1 --format='Replay candidate: %H'
-          python3 -u bench/inbox-replay.py "$baseline" "$fixture" "$output/baseline" --software-ci --search
+          python3 -u bench/inbox-replay.py "$baseline" "$fixture" "$output/baseline" \
+            --software-ci --search --repeat-actions
           python3 -u bench/inbox-replay.py "$app" "$fixture" "$output/candidate" --software-ci --search \
             --baseline-trace "$output/baseline/trace.jsonl"
       - uses: actions/upload-artifact@v4

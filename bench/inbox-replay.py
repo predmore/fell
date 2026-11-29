@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -76,7 +77,33 @@ def describe(name, samples):
     return p50, p95
 
 
-def report(events, search, *, require_presentation):
+def replay_batches(args):
+    navigation_delay = 125 if args.software_ci else 45
+    reader = [("Return", "Open conversation"), ("ctrl+d", "Page down"),
+              ("Escape", "Back to list")]
+    archive = [("e", "Archive"), ("u", "Undo")]
+    search = [("slash", "Search mail")] + [(key, "Edit search") for key in "boile"]
+    batches = [(navigation_delay, [("j", "Next")] * 200)]
+    if args.repeat_actions or args.baseline_trace is not None:
+        # Sample different conversations. Escape, Undo and gi restore the
+        # inbox, and Escape after a query clears search before the next one.
+        folders = [("g", "Inbox input"), ("s", "Go to Sent"),
+                   ("g", "Inbox input"), ("i", "Go to Inbox")]
+        batches.extend([
+            (250, (reader + [("j", "Next")]) * 7),
+            (250, archive * 7),
+            (250, folders * 7),
+        ])
+        if args.search:
+            batches.append((125, (search + [("Escape", "Inbox input")]) * 7))
+    else:
+        batches.append((300, reader + archive))
+        if args.search:
+            batches.append((70, search))
+    return batches
+
+
+def report(events, expected_actions, *, require_presentation):
     received = {e["key_id"]: e["action"] for e in events if e["event"] == "key_received"}
     painted = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_painted"}
     presented = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_presented"}
@@ -92,13 +119,13 @@ def report(events, search, *, require_presentation):
     discarded = sum(e["event"] == "presentation_commit_discarded" for e in events)
     if discarded:
         print(f"Discarded Wayland feedback requests: {discarded}")
-    expected_actions = ["Next"] * 200 + ["Open conversation", "Page down", "Back to list",
-                                          "Archive", "Undo"]
-    if search:
-        expected_actions += ["Search mail"] + ["Edit search"] * 5
     if (painted.keys() != received.keys() or list(received.values()) != expected_actions):
+        actions = list(received.values())
+        mismatch = next((f"; key {index + 1}: expected {expected!r}, got {actual!r}"
+                         for index, (expected, actual) in enumerate(zip(expected_actions, actions))
+                         if expected != actual), "")
         raise RuntimeError(f"incomplete replay: expected {len(expected_actions)} inbox keys, "
-                           f"received {len(received)}, painted {len(painted)}")
+                           f"received {len(received)}, painted {len(painted)}{mismatch}")
     missing = len(received.keys() - presented.keys())
     if missing:
         print(f"Compositor feedback missing for {missing} keys")
@@ -107,19 +134,24 @@ def report(events, search, *, require_presentation):
         usable is None or presented.keys() != received.keys() or frame_p95 is None
     ):
         raise RuntimeError("presentation coverage is incomplete")
-    return usable, frame_p50, frame_p95
+    by_action = {}
+    for key, latency in presented.items():
+        action = received.get(key)
+        if action:
+            by_action.setdefault(action, []).append(latency)
+    return usable, frame_p50, frame_p95, by_action
 
 
-def enforce_budgets(args, events):
+def enforce_budgets(args, events, expected_actions):
     baseline_p50 = None
     if args.baseline_trace is not None:
         print("Baseline (same runner)")
-        _, baseline_p50, _ = report(
-            read_events(args.baseline_trace), args.search, require_presentation=True,
+        _, baseline_p50, _, baseline_actions = report(
+            read_events(args.baseline_trace), expected_actions, require_presentation=True,
         )
         print("Candidate")
-    usable, frame_p50, frame_p95 = report(
-        events, args.search,
+    usable, frame_p50, frame_p95, candidate_actions = report(
+        events, expected_actions,
         require_presentation=args.ci_factor is not None or args.baseline_trace is not None,
     )
     if args.ci_factor is not None:
@@ -132,12 +164,23 @@ def enforce_budgets(args, events):
         # push a few frames over a refresh interval without moving p50.
         delta = frame_p50 - baseline_p50
         print(f"Presentation p50 change: {delta:+.3f} ms (limit +12 ms)")
-        limits = (
+        limits = [
             ("startup", usable, 1800),
             ("presentation p50", frame_p50, 48),
             ("presentation p95", frame_p95, 96),
             ("presentation p50 change", delta, 12),
-        )
+        ]
+        # The 200 navigation keys dominate the overall median. Measure each
+        # repeated action separately so a slow open cannot hide among them.
+        for action, samples in candidate_actions.items():
+            if action in ("Next", "Inbox input"):
+                continue
+            before = median(baseline_actions[action])
+            after = median(samples)
+            change = after - before
+            label = f"{action} median change"
+            print(f"{label}: {change:+.3f} ms ({before:.3f} → {after:.3f} ms, limit +18 ms)")
+            limits.append((label, change, 18))
         failures = [f"{name} {value:.3f} ms > {limit} ms"
                     for name, value, limit in limits if value > limit]
         if failures:
@@ -235,15 +278,13 @@ def replay(args):
                     subprocess.run(["xdotool", "windowfocus", window, "mousemove",
                                     "--window", window, "8", "55", "click", "1"],
                                    env=env, check=True, timeout=10)
-                    navigation_delay = 125 if args.software_ci else 45
-                    batches = [(navigation_delay, ["j"] * 200),
-                               (300, ["Return", "ctrl+d", "Escape", "e", "u"])]
-                    if args.search:
-                        batches.append((70, ["slash", *"boile"]))
-                    for delay, keys in batches:
+                    batches = replay_batches(args)
+                    expected_actions = [action for _, batch in batches for _, action in batch]
+                    for delay, batch in batches:
+                        keys = [key for key, _ in batch]
                         subprocess.run(["xdotool", "key", "--delay", str(delay), *keys],
                                        env=env, check=True, timeout=60)
-                    expected = sum(len(keys) for _, keys in batches)
+                    expected = len(expected_actions)
                     wait_for(app, "final CPU paint", lambda: sum(
                         e["event"] == "key_painted" for e in read_events(path)
                     ) >= expected, timeout=4)
@@ -261,7 +302,7 @@ def replay(args):
                     except RuntimeError:
                         if app.poll() is not None:
                             raise
-                    enforce_budgets(args, read_events(path))
+                    enforce_budgets(args, read_events(path), expected_actions)
                 finally:
                     (args.output / "trace.jsonl").write_bytes(path.read_bytes())
 
@@ -274,6 +315,8 @@ def main():
     parser.add_argument("--renderer", choices=("pixman", "gl"), default="pixman")
     parser.add_argument("--software-ci", action="store_true", help="use the hosted software replay settings")
     parser.add_argument("--search", action="store_true", help="replay slash search in builds with it")
+    parser.add_argument("--repeat-actions", action="store_true",
+                        help="repeat less frequent actions for the paired baseline trace")
     budgets = parser.add_mutually_exclusive_group()
     budgets.add_argument("--ci-factor", type=float, help="enforce the 300/8 ms budgets times this factor")
     budgets.add_argument("--baseline-trace", type=Path, help="enforce paired CI budgets against this trace")
