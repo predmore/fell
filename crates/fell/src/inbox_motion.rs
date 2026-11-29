@@ -486,8 +486,13 @@ impl InboxMotion {
 
     /// Start the transitions for what changed since the last frame.
     /// `panes`: which panes this frame shows (list, conversation).
+    #[cfg(test)]
     pub fn observe(&mut self, session: &Session, panes: (bool, bool), now: Instant) {
-        self.observe_notice(session.status_notice(), now);
+        self.observe_layout(session, panes, now);
+        self.observe_notice(session.status_notice(), !session.chord.is_empty(), now);
+    }
+
+    pub fn observe_layout(&mut self, session: &Session, panes: (bool, bool), now: Instant) {
         let motion = self.motion;
         let start = |duration| motion.start(duration, now);
         if !self.arrival_held
@@ -516,7 +521,6 @@ impl InboxMotion {
             }
         }
         self.last_which = which;
-        self.last_chord = !session.chord.is_empty();
 
         let overlay = session.visible_overlay();
         if overlay != self.last_overlay {
@@ -1181,7 +1185,8 @@ impl InboxMotion {
             .map(|(old, progress)| (*old, progress))
     }
 
-    fn observe_notice(&mut self, notice: Option<&Toast>, now: Instant) {
+    pub fn observe_notice(&mut self, notice: Option<&Toast>, chord_active: bool, now: Instant) {
+        let was_chord_active = std::mem::replace(&mut self.last_chord, chord_active);
         if notice == self.last_toast.as_ref() {
             return;
         }
@@ -1222,7 +1227,7 @@ impl InboxMotion {
                 };
                 self.sync_fade = start(sync_out).map(|fade| (sync, fade));
                 self.toast_in = self.motion.start(notice_in, now + notice_delay);
-                self.hints_from = if self.last_chord { 0.0 } else { 1.0 };
+                self.hints_from = if was_chord_active { 0.0 } else { 1.0 };
                 self.hints_out = start(motion::FADE);
             }
             (None, old) => {
@@ -1276,12 +1281,9 @@ impl InboxMotion {
         })
     }
 
-    pub fn status(&self, session: &Session, now: Instant) -> StatusMotion {
+    pub fn status(&self, now: Instant) -> StatusMotion {
         let rising = motion::progress(self.toast_in.as_ref(), now);
-        let notice = session
-            .status_notice()
-            .cloned()
-            .map(|toast| (toast, rising));
+        let notice = self.last_toast.clone().map(|toast| (toast, rising));
         let leaving = self
             .toast_out
             .as_ref()
@@ -1824,16 +1826,13 @@ mod tests {
         let halfway = later(now, 30);
         motions.settle(halfway);
         for ms in [0, 17, 30, 59, 60, 61, 77, 139, 140] {
-            let status = motions.status(&session, later(now, ms));
+            let status = motions.status(later(now, ms));
             let (_, opacity) = status.notice.unwrap();
             assert_eq!(status.sync > 0.0, ms < 60, "{ms} ms");
             assert_eq!(opacity > 0.0, ms > 60, "{ms} ms");
             assert_eq!(status.notice_dy == motion::NOTICE_RISE_PX, ms <= 60);
         }
-        assert_eq!(
-            notice_opacity(&motions, &session, later(now, 140)),
-            Some(1.0)
-        );
+        assert_eq!(notice_opacity(&motions, later(now, 140)), Some(1.0));
     }
 
     #[test]
@@ -1842,41 +1841,38 @@ mod tests {
         let mut motions = InboxMotion::new(Motion::new(true));
         motions.narrow_status = true;
         let mut session = session();
-        assert_eq!(motions.status(&session, now).sync, 1.0);
+        assert_eq!(motions.status(now).sync, 1.0);
         session.show_toast("Removed a label", false);
         motions.observe(&session, (true, false), now);
-        assert_eq!(motions.status(&session, now).sync, 1.0);
+        assert_eq!(motions.status(now).sync, 1.0);
 
         let entered = now + STATUS_SWAP_OUT + motion::QUICK;
-        assert_eq!(motions.status(&session, entered).sync, 0.0);
+        assert_eq!(motions.status(entered).sync, 0.0);
 
         session.clear_toast();
         motions.observe(&session, (true, false), entered);
-        assert_eq!(motions.status(&session, entered).sync, 0.0);
-        let fading = motions.status(&session, entered + motion::FADE / 2);
+        assert_eq!(motions.status(entered).sync, 0.0);
+        let fading = motions.status(entered + motion::FADE / 2);
         assert_eq!(fading.sync, 0.0);
         assert!(fading.leaving.unwrap().1 > 0.0);
         let gone = entered + motion::FADE;
-        assert_eq!(motions.status(&session, gone).sync, 0.0);
-        let returning = motions.status(&session, gone + motion::FADE / 2);
+        assert_eq!(motions.status(gone).sync, 0.0);
+        let returning = motions.status(gone + motion::FADE / 2);
         assert!(returning.sync > 0.5 && returning.sync < 1.0);
-        assert_eq!(motions.status(&session, gone + motion::FADE).sync, 1.0);
+        assert_eq!(motions.status(gone + motion::FADE).sync, 1.0);
 
         let mut reduced = InboxMotion::new(Motion::new(false));
         reduced.narrow_status = true;
         session.show_toast("Removed a label", false);
         reduced.observe(&session, (true, false), now);
-        assert_eq!(reduced.status(&session, now).sync, 0.0);
+        assert_eq!(reduced.status(now).sync, 0.0);
         session.clear_toast();
         reduced.observe(&session, (true, false), now);
-        assert_eq!(reduced.status(&session, now).sync, 1.0);
+        assert_eq!(reduced.status(now).sync, 1.0);
     }
 
-    fn notice_opacity(motion: &InboxMotion, session: &Session, now: Instant) -> Option<f32> {
-        motion
-            .status(session, now)
-            .notice
-            .map(|(_, opacity)| opacity)
+    fn notice_opacity(motion: &InboxMotion, now: Instant) -> Option<f32> {
+        motion.status(now).notice.map(|(_, opacity)| opacity)
     }
 
     #[test]
@@ -2072,18 +2068,18 @@ mod tests {
         notice.details = true;
         session.set_toast(notice.clone());
         motion.observe(&session, (true, true), now);
-        assert_eq!(notice_opacity(&motion, &session, now), Some(0.0));
+        assert_eq!(notice_opacity(&motion, now), Some(0.0));
         assert!(motion.tick(later(now, 40)));
         let shown = later(now, 200);
         assert!(!motion.tick(shown));
-        assert_eq!(notice_opacity(&motion, &session, shown), Some(1.0));
+        assert_eq!(notice_opacity(&motion, shown), Some(1.0));
         session.clear_toast();
         motion.observe(&session, (true, true), shown);
-        let status = motion.status(&session, shown);
+        let status = motion.status(shown);
         assert!(status.notice.is_none());
         assert_eq!(status.leaving.as_ref().unwrap().1, 1.0);
         assert_eq!(status.hints, 0.0);
-        let mid = motion.status(&session, later(shown, 80));
+        let mid = motion.status(later(shown, 80));
         let (leaving, opacity) = mid.leaving.unwrap();
         assert_eq!(leaving, notice);
         assert!(opacity > 0.0 && opacity < 1.0);
@@ -2093,7 +2089,7 @@ mod tests {
         );
         let gone_at = shown + 2 * motion::FADE;
         assert!(!motion.tick(gone_at));
-        let gone = motion.status(&session, gone_at);
+        let gone = motion.status(gone_at);
         assert!(gone.leaving.is_none());
         assert_eq!(gone.hints, 1.0);
     }
@@ -2106,12 +2102,12 @@ mod tests {
         motion.observe(&session, (true, true), now);
         session.show_toast("Archived · u", false);
         motion.observe(&session, (true, true), now);
-        assert_eq!(motion.status(&session, now).hints, 1.0, "no pop");
-        let mid = motion.status(&session, later(now, 40));
+        assert_eq!(motion.status(now).hints, 1.0, "no pop");
+        let mid = motion.status(later(now, 40));
         assert!(mid.hints > 0.0 && mid.hints < 1.0);
         let sum = mid.hints + mid.notice.unwrap().1;
         assert!((1.0..1.2).contains(&sum), "never a dip: {sum}");
-        let done = motion.status(&session, later(now, 120));
+        let done = motion.status(later(now, 120));
         assert_eq!(done.hints, 0.0, "gone after FADE");
         assert_eq!(done.notice.unwrap().1, 1.0);
     }
@@ -2127,7 +2123,7 @@ mod tests {
         session.chord.clear();
         session.show_toast("No account is set up", true);
         motion.observe(&session, (true, true), now);
-        assert_eq!(motion.status(&session, now).hints, 0.0);
+        assert_eq!(motion.status(now).hints, 0.0);
     }
 
     #[test]
@@ -2144,7 +2140,7 @@ mod tests {
                 session.clear_toast();
                 motion.observe(&session, (true, true), key);
                 let reply = later(key, gap);
-                assert_eq!(motion.status(&session, reply).sync, 0.0);
+                assert_eq!(motion.status(reply).sync, 0.0);
                 reply
             } else {
                 key
@@ -2153,7 +2149,7 @@ mod tests {
             motion.observe(&session, (true, true), swap);
 
             for ms in [0, 17, 33, 59, 60, 61, 77, 179, 180, 300] {
-                let status = motion.status(&session, later(swap, ms));
+                let status = motion.status(later(swap, ms));
                 let (incoming, opacity) = status.notice.unwrap();
                 assert_eq!(incoming.text, "Undone");
                 let leaving = status.leaving.map_or(0.0, |(old, opacity)| {
@@ -2181,20 +2177,17 @@ mod tests {
         session.show_toast("Sent “Field test notes”", false);
         motion.observe(&session, (true, true), swap);
 
-        let first = motion.status(&session, swap);
+        let first = motion.status(swap);
         assert_eq!(first.leaving.unwrap().0.text, "Reply · Avery Lane");
         assert_eq!(first.notice.unwrap().1, 0.0);
         assert_eq!(first.hints, 0.0);
-        let leaving = motion.status(&session, later(swap, 30));
+        let leaving = motion.status(later(swap, 30));
         assert!(leaving.leaving.unwrap().1 > 0.0);
         assert_eq!(leaving.notice.unwrap().1, 0.0);
-        let arriving = motion.status(&session, later(swap, 100));
+        let arriving = motion.status(later(swap, 100));
         assert_eq!(arriving.leaving.unwrap().1, 0.0);
         assert!((0.0..1.0).contains(&arriving.notice.unwrap().1));
-        assert_eq!(
-            notice_opacity(&motion, &session, later(swap, 180)),
-            Some(1.0)
-        );
+        assert_eq!(notice_opacity(&motion, later(swap, 180)), Some(1.0));
     }
 
     #[test]
@@ -2202,34 +2195,31 @@ mod tests {
         let mut motion = InboxMotion::new(Motion::new(true));
         let mut session = session();
         let now = Instant::now();
-        assert_eq!(motion.status(&session, now).notice_slot, 0.0);
+        assert_eq!(motion.status(now).notice_slot, 0.0);
         session.show_toast("Copied link", false);
         motion.observe(&session, (true, true), now);
-        let entering = motion.status(&session, later(now, 30));
+        let entering = motion.status(later(now, 30));
         assert!((0.0..1.0).contains(&entering.notice_slot));
         assert_eq!(entering.notice_slot, entering.notice.unwrap().1);
 
         let swap = later(now, 200);
         session.show_toast("Couldn't open link", true);
         motion.observe(&session, (true, true), swap);
-        let gap = motion.status(&session, later(swap, 60));
+        let gap = motion.status(later(swap, 60));
         assert_eq!(gap.notice.unwrap().1, 0.0);
         assert_eq!(gap.leaving.unwrap().1, 0.0);
         for ms in [0, 30, 59, 60, 61, 100, 180] {
-            assert_eq!(motion.status(&session, later(swap, ms)).notice_slot, 1.0);
+            assert_eq!(motion.status(later(swap, ms)).notice_slot, 1.0);
         }
 
         let exit = later(swap, 200);
         session.clear_toast();
         motion.observe(&session, (true, true), exit);
-        assert_eq!(motion.status(&session, exit).notice_slot, 1.0);
-        let leaving = motion.status(&session, later(exit, 30));
+        assert_eq!(motion.status(exit).notice_slot, 1.0);
+        let leaving = motion.status(later(exit, 30));
         assert!((0.0..1.0).contains(&leaving.notice_slot));
         assert_eq!(leaving.notice_slot, leaving.leaving.unwrap().1);
-        assert_eq!(
-            motion.status(&session, exit + motion::FADE).notice_slot,
-            0.0
-        );
+        assert_eq!(motion.status(exit + motion::FADE).notice_slot, 0.0);
     }
 
     #[test]
@@ -2242,19 +2232,16 @@ mod tests {
         let swapped = later(now, 180);
         session.show_toast("Sent · retrying server copy", false);
         motion.observe(&session, (true, true), swapped);
-        let exiting = motion.status(&session, later(swapped, 30));
+        let exiting = motion.status(later(swapped, 30));
         assert!(exiting.leaving.unwrap().1 > 0.0);
         assert_eq!(exiting.notice.unwrap().1, 0.0);
         assert!(motion.tick(later(swapped, 60)));
-        let arriving = motion.status(&session, later(swapped, 100));
+        let arriving = motion.status(later(swapped, 100));
         assert_eq!(arriving.leaving.unwrap().1, 0.0);
         let (notice, opacity) = arriving.notice.unwrap();
         assert!(!notice.alert);
         assert!((0.0..1.0).contains(&opacity));
-        assert_eq!(
-            notice_opacity(&motion, &session, later(swapped, 180)),
-            Some(1.0)
-        );
+        assert_eq!(notice_opacity(&motion, later(swapped, 180)), Some(1.0));
     }
 
     #[test]
@@ -2315,19 +2302,16 @@ mod tests {
         motion.observe(&session, (true, true), key);
 
         let shown = later(key, 50);
-        let before = motion.status(&session, shown).leaving.unwrap().1;
+        let before = motion.status(shown).leaving.unwrap().1;
         session.show_toast("Archived · u", false);
         motion.observe(&session, (true, true), shown);
-        let start = motion.status(&session, shown);
+        let start = motion.status(shown);
         assert_eq!(start.leaving.unwrap().1, before);
         assert_eq!(start.notice.unwrap().1, 0.0);
-        let incoming = motion.status(&session, later(shown, 100));
+        let incoming = motion.status(later(shown, 100));
         assert_eq!(incoming.leaving.unwrap().1, 0.0);
         assert!((0.0..1.0).contains(&incoming.notice.unwrap().1));
-        assert_eq!(
-            notice_opacity(&motion, &session, later(shown, 180)),
-            Some(1.0)
-        );
+        assert_eq!(notice_opacity(&motion, later(shown, 180)), Some(1.0));
     }
 
     #[test]
@@ -2340,7 +2324,7 @@ mod tests {
         session.show_toast(fell_core::compose::SERVER_DRAFT_SAVE_RETRYING, true);
         motion.hand_off_notice(session.status_notice().unwrap().clone());
         motion.observe(&session, (true, true), later(now, 1));
-        let status = motion.status(&session, later(now, 1));
+        let status = motion.status(later(now, 1));
         assert_eq!(status.notice.unwrap().1, 1.0);
         assert_eq!(status.notice_dy, 0.0);
         assert!(status.leaving.is_none());
@@ -2359,7 +2343,7 @@ mod tests {
         session.show_toast("Archived · u", false);
         let back = later(now, 10);
         motion.observe(&session, (true, true), back);
-        let status = motion.status(&session, back);
+        let status = motion.status(back);
         assert_eq!(
             status.notice.unwrap().1,
             1.0,
@@ -2946,7 +2930,7 @@ mod tests {
         session.pane = Pane::Conversation;
         motion.observe(&session, (false, true), now);
         assert_eq!(motion.overlay(now), (1.0, 0.0));
-        let status = motion.status(&session, now);
+        let status = motion.status(now);
         assert_eq!(status.notice.unwrap().1, 1.0);
         assert_eq!(status.hints, 0.0);
         assert_eq!(motion.pane_entry(Pane::Conversation, now).opacity, 1.0);
@@ -2955,7 +2939,7 @@ mod tests {
         session.clear_toast();
         motion.observe(&session, (false, true), now);
         assert!(motion.closing_overlay(now).is_none());
-        assert!(motion.status(&session, now).leaving.is_none());
+        assert!(motion.status(now).leaving.is_none());
         motion.body_arrived("a", None, None, now);
         session.quotes_open.insert("a".into());
         session.recipients_open.insert("a".into());

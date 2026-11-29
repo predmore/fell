@@ -6694,7 +6694,7 @@ impl Render for Inbox {
         let scale = window.scale_factor();
         self.motion.reading_slide_limit =
             ReaderColumns::reading_slide_limit(width, split_width, scale, self.theme.ui_px);
-        self.motion.observe(&self.session, panes, now);
+        self.motion.observe_layout(&self.session, panes, now);
         let reflow = self.motion.reading_reflow(now);
         let reading = self.motion.reading_progress(now);
         let reader = ReaderLayout {
@@ -6926,7 +6926,7 @@ impl Render for Inbox {
             .regroup_motion
             .take()
             .filter(|motion| motion.running(now));
-        let web = if self.open_thread.is_some() && panes.1 {
+        let mut web = if self.open_thread.is_some() && panes.1 {
             let viewport = self.conv_scroll.bounds();
             let visible: Vec<_> = (0..self.session.messages.len())
                 .map(|index| {
@@ -6961,6 +6961,28 @@ impl Render for Inbox {
                 self.web_mail.stop();
             }
             HashMap::new()
+        };
+        let image_notice = if reader_current
+            && preview_current
+            && panes.1
+            && !picker_holds_reader
+            && visible_overlay == Overlay::None
+        {
+            self.web_mail
+                .image_notice(&self.session, &mut web, real, cx)
+        } else {
+            None
+        };
+        let session_notice = self.session.status_notice();
+        self.motion.observe_notice(
+            session_notice.or(image_notice.as_ref().map(|notice| &notice.toast)),
+            !self.session.chord.is_empty(),
+            now,
+        );
+        let image_failure = if session_notice.is_none() {
+            image_notice.and_then(|notice| notice.failure_paint)
+        } else {
+            None
         };
         if !picker_holds_reader
             && (picker_exiting
@@ -7145,6 +7167,7 @@ impl Render for Inbox {
                 StatusLabel::new(&self.theme, &self.session, reply_check, width)
             };
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
+        status_labels.image_failure = image_failure;
         status_labels.pan_focused = self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.web_mail.pan_focused();
@@ -7877,7 +7900,7 @@ fn shell(
     let beside = show_conv && width >= present::NARROW_WIDTH;
     let list_entry = motion.pane_entry(Pane::List, now);
     let conv_entry = motion.pane_entry(Pane::Conversation, now);
-    let status = motion.status(session, now);
+    let status = motion.status(now);
     let Shown {
         subject,
         folder,
@@ -14854,6 +14877,7 @@ struct StatusLabels {
 
 struct StatusLabelsFrame {
     pan_focused: bool,
+    image_failure: Option<web_mail::ImageFailurePaint>,
     current: StatusLabel,
     outgoing: Option<(StatusLabel, f32)>,
     count_fade: Option<(String, f32)>,
@@ -14890,6 +14914,7 @@ impl StatusLabels {
         }
         StatusLabelsFrame {
             pan_focused: false,
+            image_failure: None,
             current: next,
             count_fade: self
                 .count_fade
@@ -15208,12 +15233,12 @@ fn status_bar(
     let text = status
         .leaving
         .filter(|(_, opacity)| *opacity > 0.0)
-        .map(|(toast, opacity)| (toast, opacity, leaving_dy))
+        .map(|(toast, opacity)| (toast, opacity, leaving_dy, None))
         .or_else(|| {
             status
                 .notice
                 .filter(|(_, opacity)| *opacity > 0.0)
-                .map(|(toast, opacity)| (toast, opacity, notice_dy))
+                .map(|(toast, opacity)| (toast, opacity, notice_dy, labels.image_failure))
         });
     div()
         .relative()
@@ -15277,8 +15302,13 @@ fn status_bar(
                             .child(narrow_sync.unwrap().min_w_0().truncate()),
                     )
                 })
-                .when_some(text, |cell, (toast, opacity, dy)| {
-                    cell.child(notice_text(&toast, opacity, dy))
+                .when_some(text, |cell, (toast, opacity, dy, image_failure)| {
+                    cell.child(
+                        notice_text(&toast, opacity, dy)
+                            .when_some(image_failure, |notice, failure| {
+                                notice.relative().child(failure.element())
+                            }),
+                    )
                 })
                 .children(link_layer.map(|(text, mismatch, _)| {
                     div()
@@ -18702,15 +18732,15 @@ mod tests {
         let motion = motion::Motion::new(true);
         let mut status_motion = InboxMotion::new(motion);
         status_motion.observe(&session, (true, true), now);
-        let resting = status_motion.status(&session, now);
-        let resting_without_link = status_motion.status(&session, now);
+        let resting = status_motion.status(now);
+        let resting_without_link = status_motion.status(now);
 
         // Start the notice in a wide window, then narrow the window during
         // the handoff. Sync is still fading while the notice is visible.
         session.show_toast(reader_links::OPEN_FAILED, true);
         status_motion.observe(&session, (true, true), now);
         status_motion.narrow_status = true;
-        let entering = || status_motion.status(&session, now + motion::FADE / 4);
+        let entering = || status_motion.status(now + motion::FADE / 4);
         assert!(entering().sync > 0.0);
         assert!((0.0..1.0).contains(&entering().notice_slot));
 
@@ -18773,7 +18803,7 @@ mod tests {
         motion.narrow_status = width < crate::present::NARROW_WIDTH;
         let now = Instant::now();
         motion.observe(session, (true, false), now);
-        let status = motion.status(session, now);
+        let status = motion.status(now);
         let mut app = TestAppContext::single();
         let cx = app.add_empty_window();
         STATUS_DETAILS_COUNT.set(0);
