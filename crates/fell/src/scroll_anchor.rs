@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::{Arc, Weak},
+    time::Instant,
 };
 
 use gpui::{AnyElement, App, Bounds, IntoElement, LayoutId, Pixels, ScrollHandle, Window, px};
@@ -930,15 +931,16 @@ pub(super) struct ColumnSettle(Rc<RefCell<ColumnScroll>>);
 
 #[derive(Default)]
 struct ColumnScroll {
-    offset: Option<Pixels>,
-    settled: bool,
+    deadline: Option<(Pixels, Instant)>,
     wake: Option<gpui::Task<()>>,
 }
 
 impl ColumnSettle {
-    pub fn settled_at(&self, offset: Pixels) -> bool {
-        let scroll = self.0.borrow();
-        scroll.settled && scroll.offset == Some(offset)
+    pub fn settled_at(&self, offset: Pixels, now: Instant) -> bool {
+        self.0
+            .borrow()
+            .deadline
+            .is_some_and(|(painted, deadline)| painted == offset && now >= deadline)
     }
 
     pub fn clear(&self) {
@@ -947,21 +949,21 @@ impl ColumnSettle {
 
     fn painted(&self, offset: Pixels, window: &Window, cx: &App) {
         let mut scroll = self.0.borrow_mut();
-        if scroll.offset == Some(offset) {
+        if scroll
+            .deadline
+            .is_some_and(|(painted, _)| painted == offset)
+        {
             return;
         }
-        scroll.offset = Some(offset);
-        scroll.settled = false;
-        let state = Rc::downgrade(&self.0);
+        let executor = cx.background_executor();
+        scroll.deadline = Some((offset, executor.now() + motion::QUICK));
+        let timer = executor.timer(motion::QUICK);
         let entity = window.current_view();
-        // Every new painted offset cancels the previous deadline, regardless
-        // of which input or layout change moved the scrollport.
+        // Start the timer at paint. Its task only wakes the view; column
+        // learning uses the deadline even if the wake has not run yet.
         scroll.wake = Some(window.spawn(cx, async move |cx| {
-            cx.background_executor().timer(motion::QUICK).await;
-            if let Some(state) = state.upgrade() {
-                state.borrow_mut().settled = true;
-                let _ = cx.update(|_, cx| cx.notify(entity));
-            }
+            timer.await;
+            let _ = cx.update(|_, cx| cx.notify(entity));
         }));
     }
 }
@@ -1139,7 +1141,11 @@ impl gpui::Element for LandingHold {
             } else {
                 bodies.column_settle.clear();
             }
-            let learn_column = keep && has_grid_cells && bodies.column_settle.settled_at(offset);
+            let learn_column = keep
+                && has_grid_cells
+                && bodies
+                    .column_settle
+                    .settled_at(offset, cx.background_executor().now());
             let mut add = |adjustment| match adjustment {
                 Some(BodyShift::Within(delta)) => within = Some(delta),
                 Some(BodyShift::Above(delta)) => {

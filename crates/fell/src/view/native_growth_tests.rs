@@ -158,6 +158,7 @@ fn check_scroll_during_image_growth(
         cx.run_until_parked();
         if rest {
             cx.executor().advance_clock(crate::motion::QUICK);
+            reader.update(cx, |_, cx| cx.notify());
             cx.run_until_parked();
         }
     }
