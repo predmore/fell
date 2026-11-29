@@ -6851,6 +6851,10 @@ impl Render for Inbox {
                 let key = web_mail::reading_binding(&self.session.keymap, Action::ToggleWebView)?;
                 Some((id.to_owned(), key))
             });
+        let entrance = self.motion.arrival(now);
+        if self.open_thread.is_some() && entrance >= 1. {
+            self.opening_reader = None;
+        }
         let opening_pending = self.open_thread.is_none() && self.active_opening_reader().is_some();
         let animate = self.motion.motion.enabled();
         if opening_pending
@@ -6877,6 +6881,7 @@ impl Render for Inbox {
             opening_card: opening_title.map(|_| OpeningCard {
                 pending: opening_pending,
                 notice: opening_notice.unwrap_or(0.),
+                entrance,
             }),
             title_opacity: opening_title.map(|opening| {
                 if animate_title {
@@ -11042,6 +11047,7 @@ struct OpeningReader {
 struct OpeningCard {
     pending: bool,
     notice: f32,
+    entrance: f32,
 }
 
 struct OpeningReaderReply {
@@ -11691,7 +11697,7 @@ fn conversation(
     let collapsed_rows = OnceCell::new();
     let opening = frame.opening_card.filter(|opening| {
         opening.pending
-            || (arrival < 1.
+            || (opening.entrance < 1.
                 && matches!(shown, [message] if message.expanded)
                 && frame.agent_note.is_none())
     });
@@ -12026,7 +12032,7 @@ fn conversation(
                         .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .child(opening_reader_card(theme, columns, focus, opening, arrival))
+                        .child(opening_reader_card(theme, columns, focus, opening))
                         .child(body)
                         .into_any_element()
                 } else {
@@ -12048,15 +12054,14 @@ fn opening_reader_card(
     columns: ReaderColumns,
     focus: f32,
     opening: OpeningCard,
-    arrival: f32,
 ) -> gpui::Div {
     let fill = expanded_card_fill(theme, focus);
     let alpha = if opening.pending {
         1.
     } else {
-        ((1. - arrival) / (1. - motion::ARRIVE_FROM)).clamp(0., 1.)
+        ((1. - opening.entrance) / (1. - motion::ARRIVE_FROM)).clamp(0., 1.)
     };
-    div()
+    let card = div()
         .absolute()
         .top(px(CONVERSATION_TOP_PX))
         .left(px(CONVERSATION_PAD_PX + columns.card.inset))
@@ -12080,7 +12085,12 @@ fn opening_reader_card(
                     .opacity(opening.notice)
                     .child("Loading message…"),
             )
-        })
+        });
+    #[cfg(test)]
+    let card = card.on_children_prepainted(|_, _, _| {
+        tests::READER_OPENING_CARDS.with(|count| count.set(count.get() + 1));
+    });
+    card
 }
 
 fn expanded_card_fill(theme: &Theme, focus: f32) -> u32 {
@@ -16191,6 +16201,9 @@ mod tests {
         pub(super) static STATUS_DETAILS_COUNT: std::cell::Cell<usize> = const {
             std::cell::Cell::new(0)
         };
+        pub(super) static READER_OPENING_CARDS: std::cell::Cell<usize> = const {
+            std::cell::Cell::new(0)
+        };
         pub(super) static READER_TITLES: std::cell::RefCell<Vec<String>> = const {
             std::cell::RefCell::new(Vec::new())
         };
@@ -18645,6 +18658,84 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn an_account_fade_does_not_restore_the_cold_reader_card() {
+        use std::sync::atomic::Ordering;
+
+        let (mut app, window) = pending_inbox();
+        let message = window
+            .update(&mut app, |inbox, window, cx| {
+                inbox.first_preview = FirstPreview::Off;
+                inbox.session.loading = false;
+                inbox.session.pane = Pane::List;
+                let mut row = inbox.session.threads[0].clone();
+                row.id = "cold-thread".into();
+                row.unread = false;
+                inbox.session.set_threads(vec![row.clone()]);
+                inbox.session.cursor_id = Some(row.id);
+
+                let mut message = inbox.session.messages[0].clone();
+                message.id = "cold-message".into();
+                message.rich = super::Rich::Plain;
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                window.focus(&inbox.focus);
+                let before = inbox.before_step();
+                let step = inbox.session.on_key(KeyId::Enter, 10);
+                inbox.apply_step(step, before, cx);
+
+                let now = inbox.motion.clock.now();
+                inbox.opening_reader.as_mut().unwrap().notice = Some(now - motion::FADE);
+                READER_OPENING_CARDS.with(|count| count.set(0));
+                message
+            })
+            .unwrap();
+        READER_OPENING_CARDS.with(|count| assert!(count.get() > 0));
+
+        window
+            .update(&mut app, |inbox, _, cx| {
+                inbox.receive_conversation(
+                    "cold-thread".into(),
+                    inbox.conv_gen.load(Ordering::SeqCst),
+                    std::time::Instant::now(),
+                    Ok(Some(super::ConversationRead {
+                        notes: None,
+                        latest_note: None,
+                        note_generation: inbox.note_generation,
+                        view: vec![message],
+                        reads: Default::default(),
+                        matches: None,
+                    })),
+                    cx,
+                );
+                assert_eq!(inbox.open_thread.as_deref(), Some("cold-thread"));
+                inbox.settle_motion();
+                cx.notify();
+            })
+            .unwrap();
+
+        READER_OPENING_CARDS.with(|count| count.set(0));
+        READER_TITLES.with(|titles| titles.borrow_mut().clear());
+        window
+            .update(&mut app, |inbox, _, cx| {
+                let now = inbox.motion.clock.now();
+                assert_eq!(inbox.motion.arrival(now), 1.);
+                inbox.account_reader_arrival = Some(super::AccountReaderArrival::Fading(
+                    motion::Transition::new(now, motion::FADE),
+                ));
+                cx.notify();
+            })
+            .unwrap();
+        READER_TITLES.with(|titles| assert!(!titles.borrow().is_empty()));
+        READER_OPENING_CARDS.with(|count| assert_eq!(count.get(), 0));
+        window
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.account_reader_arrival.is_some());
+                assert!(inbox.opening_reader.is_none());
+            })
+            .unwrap();
     }
 
     #[test]
