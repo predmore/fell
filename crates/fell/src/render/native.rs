@@ -2787,9 +2787,6 @@ fn blocked_text(alts: &[&str]) -> String {
     }
 }
 
-/// Remote images from `at` on, linked or not, with only spaces between:
-/// where the run ends and each image's alt text. `None` when `at` is not
-/// an image.
 fn summarizes_blocked_image(source: &ImageSource) -> bool {
     match source {
         ImageSource::Remote {
@@ -2806,6 +2803,9 @@ fn summarizes_blocked_image(source: &ImageSource) -> bool {
     }
 }
 
+/// Remote images from `at` on, linked or not, with only spaces between:
+/// where the run ends and each image's alt text. `None` when `at` is not
+/// an image.
 pub(crate) fn image_run(inlines: &[Inline], at: usize) -> Option<(usize, Vec<&str>)> {
     fn image_item<'a>(inline: &'a Inline, alts: &mut Vec<&'a str>) -> bool {
         match inline {
@@ -3247,6 +3247,14 @@ fn remote_image_el(
             .text_color(paint(crate::theme::note_text(palette.dimmed, fill)))
             .child(label)
     };
+
+    if !allowed
+        && width
+            .zip(height)
+            .is_some_and(|(width, height)| width <= 32 && height <= 32)
+    {
+        return layout.prose(caption()).into_any_element();
+    }
 
     // A full declaration reserves the exact rectangle. One dimension
     // reserves a provisional aspect ratio and keeps the declared side

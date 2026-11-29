@@ -588,7 +588,7 @@ impl Shown {
                     .placeholder_resize
                     .is_some_and(|(_, resize)| resize.running(now)),
             image_consent: self.image_consent,
-            native_images: self.native_images.clone(),
+            native_images: self.native_images.as_ref().map(|images| images.at(now)),
         }
     }
 
@@ -1359,7 +1359,6 @@ impl Reader {
                 ..key
             });
         let keys: Vec<_> = key.into_iter().collect();
-        self.native_images.cancel();
         self.request_snapshot(&keys, cx);
         self.prune_cache(&keys, |image| cx.drop_image(image, None));
     }
@@ -1389,8 +1388,8 @@ impl Reader {
     ) -> HashMap<String, Frame> {
         let Some(cursor) = cursor else {
             // The list selection has moved, but the store hasn't returned its
-            // conversation yet. Keep the previous reader intact until then.
-            self.native_images.cancel();
+            // conversation yet. Keep the previous reader and its native
+            // download intact until the replacement actually arrives.
             self.pending = None;
             return self
                 .shown
@@ -1553,12 +1552,19 @@ impl Reader {
                 && (too_wide || check_native && self.too_wide(&key));
             let verified = self.verified(body, key.sender.as_deref());
             let always = verified && self.known_sender(key.sender.as_deref()).1;
-            let native = !web || entry.is_some_and(|entry| entry.picture.is_none());
+            let native = !web
+                || entry.is_some_and(|entry| entry.picture.is_none())
+                || (too_wide && self.native_images.has_download(&key));
             let has_native_images = !body.remote_images.is_empty();
             let native_consent = native && has_native_images && key.images;
             let visible = visible.get(index).copied().unwrap_or(false);
-            if native_consent && (index == cursor || visible) {
-                native_requests.push((index != cursor, key.clone(), &body.remote_images));
+            if native_consent {
+                native_requests.push((
+                    index != cursor,
+                    index == cursor || visible,
+                    key.clone(),
+                    &body.remote_images,
+                ));
             }
             let retry_until = if native_consent {
                 self.retry_until(&key)
@@ -1570,8 +1576,14 @@ impl Reader {
                 Some(Prompt::RasterTooWide { always })
             } else if retry_until.is_some() {
                 Some(Prompt::Retrying)
+            } else if web && failed && !too_wide {
+                // Native images can still render in the fallback, and the
+                // failure notice keeps the action to retry the web view.
+                self.image_prompt(&key, true, verified, always)
             } else if native_consent {
                 Some(self.native_images.prompt(&key, verified, always))
+            } else if too_wide && has_native_images && key.images {
+                Some(Prompt::Loading)
             } else {
                 self.image_prompt(&key, web && !too_wide, verified, always)
             };
@@ -1615,8 +1627,10 @@ impl Reader {
             {
                 self.continue_at.remove(&message.id);
             }
-            shown.native_images =
-                has_native_images.then(|| self.native_images.frame(&key, now, native_consent));
+            shown.native_images = has_native_images.then(|| {
+                self.native_images
+                    .frame(&key, key.images && (native || too_wide))
+            });
             let resume = self.continue_at.get_mut(&message.id);
             let prewarm = index == cursor
                 && visible
@@ -1743,14 +1757,18 @@ impl Reader {
         }
         self.shown.retain(|id, _| frames.contains_key(id));
         self.pans.retain(|id, _| self.wide_for.contains_key(id));
-        native_requests.sort_by_key(|(other, _, _)| *other);
-        if let Some((_, key, urls)) = native_requests
+        if !native_requests
             .iter()
-            .find(|(_, key, _)| self.native_images.needs_download(key))
+            .any(|(_, _, key, _)| self.native_images.pending_for(key))
         {
-            self.native_images.request(key, urls, cx);
-        } else {
             self.native_images.cancel();
+            native_requests.sort_by_key(|(other, _, _, _)| *other);
+            if let Some((_, _, key, urls)) = native_requests
+                .iter()
+                .find(|(_, visible, key, _)| *visible && self.native_images.needs_download(key))
+            {
+                self.native_images.request(key, urls, cx);
+            }
         }
         self.native_images.prune(cx);
         // Keep a one-time snapshot eligible for reuse while its card is native.
@@ -2545,6 +2563,19 @@ mod tests {
             assert!(loading["older"].native_image_frame().unwrap().loading);
             assert!(inbox.web_mail.native_images.awaiting());
             assert!(inbox.web_mail.pending.is_none());
+
+            for cursor in [Some(1), None] {
+                let now = Instant::now();
+                inbox.web_mail.frames(
+                    &inbox.session.messages,
+                    (cursor, &[false, true], &HashSet::new()),
+                    &inbox.theme,
+                    500.,
+                    (Motion::new(false), now, now),
+                    cx,
+                );
+                assert!(inbox.web_mail.native_images.awaiting());
+            }
 
             inbox.html_reading_action("older", Action::AllowSenderImages, cx);
             assert!(inbox.web_mail.known_sender(Some("older@example.test")).1);
@@ -3497,6 +3528,7 @@ mod tests {
                 consent.prompt.unwrap().incoming,
                 Some(Prompt::Loading)
             ));
+            assert!(!inbox.web_mail.native_images.awaiting());
 
             inbox.session.chord.push(inbox.session.keymap.leader);
             inbox.click_html_action(&id, Action::ToggleWebView, cx);

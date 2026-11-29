@@ -200,7 +200,7 @@ pub(crate) fn native_page(
         if pictures.contains(url) || !seen.insert(url) {
             continue;
         }
-        if remaining == 0 {
+        if remaining < MIN_DATA_URI_BYTES {
             UnavailableImages::record(&mut unavailable, Failure::PageLimit);
             break;
         }
@@ -208,15 +208,25 @@ pub(crate) fn native_page(
         let result = fetch_raster(
             AGENT.get_or_init(agent),
             url,
-            |_| remaining,
+            remaining,
             deadline,
             &allowed,
             &mut bytes_read,
-        )
-        .and_then(|(_, bytes)| pictures.insert(url, &bytes));
-        remaining -= bytes_read.min(remaining);
-        if let Err(error) = result {
-            UnavailableImages::record(&mut unavailable, error);
+        );
+        if !allowed() {
+            break;
+        }
+        match result {
+            Ok((mime, bytes)) => {
+                remaining -= data_uri_prefix(mime) + bytes.len().div_ceil(3) * 4;
+                if let Err(error) = pictures.insert(url, &bytes) {
+                    UnavailableImages::record(&mut unavailable, error);
+                }
+            }
+            Err(error) => {
+                remaining = remaining.saturating_sub(bytes_read);
+                UnavailableImages::record(&mut unavailable, error);
+            }
         }
     }
     (pictures, unavailable)
@@ -286,27 +296,20 @@ fn fetch(
     allowed: &impl Fn() -> bool,
     bytes_read: &mut usize,
 ) -> Result<String, Failure> {
-    let (mime, bytes) = fetch_raster(
-        agent,
-        source,
-        |mime| {
-            // The data URI prefix is 13 bytes plus the MIME type. Base64
-            // takes four bytes for every three input bytes, with padding.
-            encoded_limit.saturating_sub(mime.len() + "data:;base64,".len()) / 4 * 3
-        },
-        deadline,
-        allowed,
-        bytes_read,
-    )?;
+    let (mime, bytes) = fetch_raster(agent, source, encoded_limit, deadline, allowed, bytes_read)?;
     let mut data = format!("data:{mime};base64,");
     base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut data);
     Ok(data)
 }
 
+fn data_uri_prefix(mime: &str) -> usize {
+    "data:;base64,".len() + mime.len()
+}
+
 fn fetch_raster(
     agent: &ureq::Agent,
     source: &str,
-    limit: impl FnOnce(&str) -> usize,
+    encoded_limit: usize,
     deadline: Instant,
     allowed: &impl Fn() -> bool,
     bytes_read: &mut usize,
@@ -365,25 +368,34 @@ fn fetch_raster(
             Some("image/gif") => ("image/gif", image::ImageFormat::Gif),
             _ => return Err(Failure::Format),
         };
-        let limit = limit(mime).min(IMAGE_BYTES);
+        let limit = (encoded_limit.saturating_sub(data_uri_prefix(mime)) / 4 * 3).min(IMAGE_BYTES);
         if limit == 0 {
             return Err(Failure::PageLimit);
         }
         let mut bytes = Vec::new();
-        let result = response
-            .into_body()
-            .into_reader()
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes);
-        *bytes_read = bytes.len();
-        result.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                Failure::TimedOut
-            } else {
-                unreachable(Some(&url))
+        let mut reader = response.into_body().into_reader().take(limit as u64 + 1);
+        let mut chunk = [0; 16 * 1024];
+        loop {
+            if !allowed() {
+                return Err(Failure::Address);
             }
-        })?;
-        if !allowed() || bytes.len() > limit {
+            let read = reader.read(&mut chunk).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::TimedOut {
+                    Failure::TimedOut
+                } else {
+                    unreachable(Some(&url))
+                }
+            })?;
+            if read == 0 {
+                break;
+            }
+            *bytes_read += read;
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        if !allowed() {
+            return Err(Failure::Address);
+        }
+        if bytes.len() > limit {
             return Err(Failure::Limit);
         }
         check_raster(&bytes, format)?;

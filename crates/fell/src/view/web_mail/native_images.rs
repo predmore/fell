@@ -67,6 +67,16 @@ pub(super) struct Frame {
     pub prior: Option<Arc<crate::render::RemotePictures>>,
     pub progress: f32,
     pub loading: bool,
+    fade: Option<Transition>,
+}
+
+impl Frame {
+    pub(super) fn at(&self, now: Instant) -> Self {
+        Self {
+            progress: motion::progress(self.fade.as_ref(), now),
+            ..self.clone()
+        }
+    }
 }
 
 impl Downloads {
@@ -76,13 +86,14 @@ impl Downloads {
             .find(|cached| cached.message.matches(key))
     }
 
-    pub(super) fn frame(&self, key: &Key, now: Instant, loading: bool) -> Frame {
+    pub(super) fn frame(&self, key: &Key, loading: bool) -> Frame {
         let loaded = key.images.then(|| self.get(key)).flatten();
         Frame {
             pictures: loaded.map(|loaded| Arc::clone(&loaded.pictures)),
             prior: loaded.and_then(|loaded| loaded.prior.clone()),
-            progress: loaded.map_or(1., |loaded| motion::progress(loaded.fade.as_ref(), now)),
+            progress: 1.,
             loading: loading && loaded.is_none_or(|loaded| loaded.retry),
+            fade: loaded.and_then(|loaded| loaded.fade),
         }
     }
 
@@ -108,6 +119,16 @@ impl Downloads {
         self.get(key).is_none_or(|loaded| loaded.retry)
     }
 
+    pub(super) fn pending_for(&self, key: &Key) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.message.matches(key))
+    }
+
+    pub(super) fn has_download(&self, key: &Key) -> bool {
+        self.get(key).is_some() || self.pending_for(key)
+    }
+
     pub(super) fn awaiting(&self) -> bool {
         self.pending.is_some()
     }
@@ -125,14 +146,7 @@ impl Downloads {
     }
 
     pub(super) fn request(&mut self, key: &Key, urls: &[String], cx: &mut Context<Inbox>) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.message.matches(key))
-        {
-            return;
-        }
-        self.cancel();
+        debug_assert!(self.pending.is_none());
         let previous = self.get(key).map(|loaded| Arc::clone(&loaded.pictures));
         let urls = urls.to_vec();
         let allowed = Arc::new(AtomicBool::new(true));
@@ -223,8 +237,15 @@ impl Downloads {
     }
 
     fn release_pictures(pictures: &crate::render::RemotePictures, app: &mut gpui::App) {
-        for image in pictures.images() {
-            app.drop_image(image.clone(), None);
+        let images: Vec<_> = pictures.images().cloned().collect();
+        if !images.is_empty() {
+            // The active window is temporarily taken out of App during
+            // paint and input. Release its textures after it is restored.
+            app.defer(move |app| {
+                for image in images {
+                    app.drop_image(image, None);
+                }
+            });
         }
     }
 }
