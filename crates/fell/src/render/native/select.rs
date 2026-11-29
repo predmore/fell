@@ -746,7 +746,8 @@ struct Menu {
     at: Point<Pixels>,
     fade: Option<Transition>,
     drawn: bool,
-    hovered: bool,
+    /// The row under the pointer.
+    hovered: Option<usize>,
 }
 
 /// What the inbox draws of the menu this frame.
@@ -958,19 +959,27 @@ impl ReaderSelection {
                 .is_some_and(|(_, _, fade)| fade.is_none_or(|fade| fade.running(now)))
     }
 
-    /// The pointer is over the menu's row.
-    pub(crate) fn menu_hovered(&self) -> bool {
-        self.0
-            .borrow()
-            .menu
-            .as_ref()
-            .is_some_and(|menu| menu.hovered)
+    /// The menu row under the pointer.
+    pub(crate) fn menu_hovered(&self) -> Option<usize> {
+        self.0.borrow().menu.as_ref().and_then(|menu| menu.hovered)
     }
 
-    pub(crate) fn set_menu_hovered(&self, hovered: bool) {
+    /// The pointer entered (or left) menu row `row`.
+    pub(crate) fn set_menu_hovered(&self, row: usize, hovered: bool) {
         if let Some(menu) = self.0.borrow_mut().menu.as_mut() {
-            menu.hovered = hovered;
+            if hovered {
+                menu.hovered = Some(row);
+            } else if menu.hovered == Some(row) {
+                menu.hovered = None;
+            }
         }
+    }
+
+    /// The message the selection is in, by id.
+    pub(crate) fn group(&self) -> Option<SharedString> {
+        let state = self.0.borrow();
+        let ((first, _), _) = state.span_now()?;
+        state.leaves[first].group.clone()
     }
 
     /// Close the context menu; it fades out.
@@ -1990,7 +1999,7 @@ impl Element for Scope {
                             at: event.position,
                             fade: None,
                             drawn: false,
-                            hovered: false,
+                            hovered: None,
                         });
                         state.menu_leaving = None;
                         window.refresh();

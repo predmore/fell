@@ -46,6 +46,19 @@ impl ReplyParts {
             && self.quote_html.is_empty()
             && !self.reply_to_unverified
     }
+
+    /// Quote only `excerpt` of `parent`, text the person selected, under
+    /// the same "On …, … wrote:" line. `excerpt` is plain text, with `> `
+    /// before lines the original itself quoted. A blank excerpt keeps the
+    /// whole quote.
+    pub fn quote_excerpt(&mut self, parent: &Message, offset: i64, excerpt: &str) {
+        let excerpt = normalized(excerpt);
+        let excerpt = excerpt.trim_start_matches('\n');
+        if excerpt.trim().is_empty() {
+            return;
+        }
+        (self.quote_text, self.quote_html) = quote_body(&reply_intro(parent, offset), excerpt);
+    }
 }
 
 /// A reply or forward, ready to start as a draft.
@@ -426,20 +439,33 @@ fn original_text(parent: &Message) -> String {
         .as_deref()
         .filter(|body| !body.trim().is_empty())
         .unwrap_or(&parent.snippet);
-    body.replace("\r\n", "\n")
+    normalized(body)
+}
+
+/// Text with `\n` line ends and no trailing space.
+fn normalized(text: &str) -> String {
+    text.replace("\r\n", "\n")
         .replace('\r', "\n")
         .trim_end()
         .to_string()
 }
 
-/// "On <date>, <sender> wrote:" and the original with `> ` before each line.
-fn reply_quote(parent: &Message, offset: i64) -> (String, String) {
-    let intro = format!(
+/// "On <date>, <sender> wrote:"
+fn reply_intro(parent: &Message, offset: i64) -> String {
+    format!(
         "On {}, {} wrote:",
         quote_date_at(parent.headers.date_unix, offset),
         intro_name(&parent.headers.from)
-    );
-    let body = original_text(parent);
+    )
+}
+
+/// "On <date>, <sender> wrote:" and the original with `> ` before each line.
+fn reply_quote(parent: &Message, offset: i64) -> (String, String) {
+    quote_body(&reply_intro(parent, offset), &original_text(parent))
+}
+
+/// `intro`, then `body` with `> ` before each line, as text and as HTML.
+fn quote_body(intro: &str, body: &str) -> (String, String) {
     let mut text = format!("{intro}\n");
     for line in body.lines() {
         if line.is_empty() {
@@ -452,8 +478,8 @@ fn reply_quote(parent: &Message, offset: i64) -> (String, String) {
     }
     let html = format!(
         "<p>{}</p><blockquote>{}</blockquote>",
-        escape(&intro),
-        quoted_paragraphs(&body)
+        escape(intro),
+        quoted_paragraphs(body)
     );
     (text, html)
 }
@@ -1007,6 +1033,50 @@ mod tests {
         );
         assert_eq!(quote_level("  > >x"), (2, "x"));
         assert_eq!(quote_level("a > b"), (0, "a > b"));
+    }
+
+    #[test]
+    fn a_selected_excerpt_is_quoted_alone_under_the_same_intro() {
+        let mut start = start_reply_in_zone(
+            ReplyKind::ReplyAll,
+            &parent(),
+            "jon@example.com",
+            &me(),
+            0,
+            &FolderRoles::default(),
+        );
+        let whole = start.clone();
+        start.parts.quote_excerpt(
+            &parent(),
+            0,
+            "\r\nThe second shift starts at 7.\r\n\r\n> Can you send the rota?\n>> Who is around?\n\n",
+        );
+        assert_eq!(
+            start.parts.quote_text,
+            "On Tue, 14 Nov 2023 at 22:13, Ada Lovelace wrote:\n\
+             > The second shift starts at 7.\n\
+             >\n\
+             >> Can you send the rota?\n\
+             >>> Who is around?\n"
+        );
+        assert_eq!(
+            start.parts.quote_html,
+            "<p>On Tue, 14 Nov 2023 at 22:13, Ada Lovelace wrote:</p><blockquote>\
+             <p>The second shift starts at 7.</p>\
+             <blockquote><p>Can you send the rota?</p>\
+             <blockquote><p>Who is around?</p></blockquote></blockquote></blockquote>"
+        );
+        // Everything else is the reply's as before.
+        assert_eq!(start.fields, whole.fields);
+        assert_eq!(start.parts.references, whole.parts.references);
+        assert_eq!(
+            start.parts.reply_to_unverified,
+            whole.parts.reply_to_unverified
+        );
+        // A blank selection keeps the whole quote.
+        let mut blank = whole.clone();
+        blank.parts.quote_excerpt(&parent(), 0, " \n\n");
+        assert_eq!(blank, whole);
     }
 
     #[test]
