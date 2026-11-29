@@ -4485,49 +4485,56 @@ fn raw_source_block(
             let measure = |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
             let label_width = measure(&label, paint.text_px * 1.125);
             let prefix = &line[..marker_end];
-            let cols = prefix.chars().count();
-            let (marker, marker_width) = if let Some(col) = cursor {
-                let caret_in_marker = (col < cols).then_some(col);
-                let marker_text = if caret_in_marker.is_some() {
+            let marker_text = prefix.trim_end();
+            let source_width = measure(marker_text, paint.text_px);
+            let gap = 8.;
+            let separator = &prefix[marker_text.len()..];
+            let overhang = if separator == " " {
+                0.
+            } else {
+                (measure(prefix, paint.text_px) - source_width - gap).max(0.)
+            };
+            let marker_column = label_width.max(source_width).ceil();
+            let width = marker_column + overhang.ceil();
+            let marker = if let Some(col) = cursor {
+                let caret_in_marker = (col < prefix.chars().count()).then_some(col);
+                let source_text = if caret_in_marker.is_some() {
                     prefix
                 } else {
-                    prefix.trim_end()
+                    marker_text
                 };
                 let source = Source {
-                    line: marker_text,
-                    cursor: source_cursor_byte(marker_text, caret_in_marker, editor.mode),
+                    line: source_text,
+                    cursor: source_cursor_byte(source_text, caret_in_marker, editor.mode),
                     mode: editor.mode,
                 };
                 let mut pieces = Pieces::default();
                 source.paint(
                     &mut pieces,
-                    (0, marker_text.len()),
+                    (0, source_text.len()),
                     colors.marker,
                     FontWeight::NORMAL,
                     StyleKind::Plain,
                 );
-                let source_marker = pieces.into_row(div().flex().items_center(), colors);
-                let source_width = measure(marker_text, paint.text_px);
-                let marker = if source_width > label_width {
-                    source_marker
-                } else {
-                    div().relative().child(marker.opacity(0.)).child(
-                        source_marker
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .whitespace_nowrap(),
-                    )
-                };
-                (marker, label_width.max(source_width))
+                // The trailing separator shares the gap before the item.
+                // Reserve the same marker column whether the bullet or the
+                // editable source marker is visible.
+                div().relative().w(px(width)).h(paint.line_height()).child(
+                    pieces
+                        .into_row(div().flex().items_center(), colors)
+                        .absolute()
+                        .top_0()
+                        .left(px(marker_column - source_width))
+                        .whitespace_nowrap(),
+                )
             } else {
-                (marker, label_width)
+                marker.w(px(width))
             };
             let paint = SourcePaint {
                 font: paint.font.clone(),
                 view: paint.view.clone(),
                 row,
-                list_prefix: (prefix, marker_width + 8.),
+                list_prefix: (prefix, width + gap),
                 ..*paint
             };
             let content = raw_line(line, cursor, urls, editor.mode, tinted, &paint);
@@ -4774,7 +4781,7 @@ struct ClickableSourceText {
     notes: Vec<Range<usize>>,
     /// Source byte counts omitted at each display offset.
     folds: Vec<(usize, usize)>,
-    insert_caret: Option<usize>,
+    caret: Option<usize>,
 }
 
 fn clickable_source_text(
@@ -4785,14 +4792,14 @@ fn clickable_source_text(
     font: &gpui::Font,
     colors: Palette,
 ) -> ClickableSourceText {
-    let Source { line, cursor, mode } = source;
+    let Source { line, cursor, .. } = source;
     let quiet = if tinted { colors.fg } else { colors.muted };
     let mut text = String::with_capacity(line.len());
     let mut runs = Vec::new();
     let mut notes = Vec::new();
     let mut folds_at = Vec::new();
     let mut label = "";
-    let mut insert_caret = cursor.filter(|_| mode == Mode::Insert);
+    let mut caret = cursor;
     for span in styles {
         let slice = &line[span.start..span.end];
         if span.kind == StyleKind::LinkText {
@@ -4821,7 +4828,7 @@ fn clickable_source_text(
                 StyleKind::Code => font.family = "monospace".into(),
                 _ => {}
             }
-            let run = gpui::TextRun {
+            runs.push(gpui::TextRun {
                 len: range.len(),
                 font,
                 color: rgb(source_color(kind, quiet, colors)).into(),
@@ -4831,30 +4838,7 @@ fn clickable_source_text(
                     ..Default::default()
                 }),
                 strikethrough: None,
-            };
-            if mode != Mode::Insert
-                && let Some(cursor) = cursor.filter(|at| range.contains(at))
-            {
-                let glyph_len = line[cursor..].chars().next().map_or(0, char::len_utf8);
-                runs.extend([
-                    gpui::TextRun {
-                        len: cursor - range.start,
-                        ..run.clone()
-                    },
-                    gpui::TextRun {
-                        len: glyph_len,
-                        color: rgb(colors.bg).into(),
-                        background_color: Some(rgb(colors.caret).into()),
-                        ..run.clone()
-                    },
-                    gpui::TextRun {
-                        len: range.end - cursor - glyph_len,
-                        ..run
-                    },
-                ]);
-            } else {
-                runs.push(run);
-            }
+            });
         }
         if span.kind == StyleKind::LinkUrl
             && let Some(note) = url_note(label, slice, urls)
@@ -4873,7 +4857,7 @@ fn clickable_source_text(
                 strikethrough: None,
             });
             if cursor.is_some_and(|cursor| cursor >= span.end)
-                && let Some(at) = &mut insert_caret
+                && let Some(at) = &mut caret
             {
                 *at += len;
             }
@@ -4884,7 +4868,7 @@ fn clickable_source_text(
         runs,
         notes,
         folds: folds_at,
-        insert_caret,
+        caret,
     }
 }
 
@@ -5014,7 +4998,7 @@ fn clickable_source_line(
         runs,
         notes,
         folds,
-        mut insert_caret,
+        mut caret,
     } = clickable_source_text(source, styles, urls, tinted, &paint.font, paint.colors);
     // The compose body fills the window, less its two px_5 gutters.
     let (prefix, indent) = paint.list_prefix;
@@ -5033,7 +5017,7 @@ fn clickable_source_line(
     let flat_wrap = breaks.is_some();
     let (text, runs, newlines) = match breaks {
         Some(breaks) if !breaks.is_empty() => {
-            if let Some(at) = &mut insert_caret {
+            if let Some(at) = &mut caret {
                 *at += breaks.partition_point(|break_at| *break_at <= *at);
             }
             wrap_focused_link(&text, runs, &breaks)
@@ -5048,7 +5032,15 @@ fn clickable_source_line(
     let line = line.to_owned();
     let expected = format!("{prefix}{line}");
     let prefix_len = prefix.chars().count();
-    let caret_color = paint.colors.caret;
+    let colors = paint.colors;
+    let block_caret = caret.filter(|_| mode != Mode::Insert).map(|at| {
+        let start = newlines
+            .iter()
+            .rev()
+            .find(|&&newline| newline < at)
+            .map_or(0, |newline| newline + 1);
+        source_block_caret(layout.clone(), start, at - start, colors)
+    });
     div()
         .relative()
         .flex()
@@ -5091,7 +5083,8 @@ fn clickable_source_line(
             });
         })
         .child(text)
-        .children(insert_caret.map(|at| {
+        .children(block_caret)
+        .children(caret.filter(|_| mode == Mode::Insert).map(|at| {
             gpui::canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
@@ -5112,13 +5105,129 @@ fn clickable_source_line(
                     }
                     window.paint_quad(gpui::fill(
                         gpui::Bounds::new(position, gpui::size(px(2.), line_height)),
-                        rgb(caret_color),
+                        rgb(colors.caret),
                     ));
                 },
             )
             .absolute()
             .inset_0()
         }))
+}
+
+/// Paint over the cursor's shaped cluster using the same glyphs and positions
+/// as the text. A differently coloured text run would break shaping at the
+/// caret, changing kerning and ligatures.
+fn source_block_caret(
+    layout: gpui::TextLayout,
+    line_start: usize,
+    at: usize,
+    colors: Palette,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            let Some(line) = layout.line_layout_for_index(line_start) else {
+                return;
+            };
+            let Some(mut origin) = layout.position_for_index(line_start) else {
+                return;
+            };
+            origin.x = layout.bounds().left();
+            let line_height = layout.line_height();
+            paint_source_block_caret(&line, origin, line_height, at, colors, window);
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn paint_source_block_caret(
+    line: &gpui::WrappedLineLayout,
+    origin: gpui::Point<Pixels>,
+    line_height: Pixels,
+    at: usize,
+    colors: Palette,
+    window: &mut Window,
+) {
+    let glyphs = || {
+        line.runs().iter().enumerate().flat_map(|(run_ix, run)| {
+            run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
+                (gpui::WrapBoundary { run_ix, glyph_ix }, run.font_id, glyph)
+            })
+        })
+    };
+    // A ligature or combining sequence can cover several source characters.
+    let Some(cluster) = glyphs()
+        .map(|(_, _, glyph)| glyph.index)
+        .filter(|&index| index <= at)
+        .max()
+    else {
+        if line.len() == 0 {
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::new(origin, gpui::size(px(12.), line_height)),
+                rgb(colors.caret),
+            ));
+        }
+        return;
+    };
+    let mut glyphs = glyphs().peekable();
+    let mut wraps = line.wrap_boundaries().iter().peekable();
+    let mut row = 0;
+    let mut row_start_x = px(0.);
+    while let Some((boundary, _, glyph)) = glyphs.peek() {
+        if wraps.next_if_eq(&boundary).is_some() {
+            row += 1;
+            row_start_x = glyph.position.x;
+        }
+        if glyph.index == cluster {
+            break;
+        }
+        glyphs.next();
+    }
+    let Some((_, _, first)) = glyphs.peek() else {
+        return;
+    };
+    let x = first.position.x;
+    let mut cluster_glyphs = SmallVec::<[_; 4]>::new();
+    while let Some((_, font, glyph)) = glyphs.next_if(|(_, _, glyph)| glyph.index == cluster) {
+        cluster_glyphs.push((font, glyph));
+    }
+    let end = glyphs
+        .peek()
+        .map_or(line.unwrapped_layout.width, |(_, _, glyph)| {
+            glyph.position.x
+        });
+    let origin = origin + gpui::point(x - row_start_x, line_height * row as f32);
+    let bounds = gpui::Bounds::new(origin, gpui::size((end - x).max(px(1.)), line_height));
+    window.paint_quad(gpui::fill(bounds, rgb(colors.caret)));
+    let baseline = origin.y + (line_height + line.ascent() - line.descent()) / 2.;
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        for (font, glyph) in cluster_glyphs {
+            let position = gpui::point(origin.x + glyph.position.x - x, baseline);
+            if glyph.is_emoji {
+                let _ = window.paint_emoji(position, font, glyph.id, line.font_size());
+            } else {
+                let _ = window.paint_glyph(
+                    position,
+                    font,
+                    glyph.id,
+                    line.font_size(),
+                    rgb(colors.bg).into(),
+                );
+            }
+        }
+    });
+}
+
+fn source_word(text: String, at: Option<usize>, colors: Palette, word: gpui::Div) -> gpui::Div {
+    let Some(at) = at else {
+        return word.child(text);
+    };
+    let text = gpui::StyledText::new(text);
+    let layout = text.layout().clone();
+    word.relative()
+        .child(text)
+        .child(source_block_caret(layout, 0, at, colors))
 }
 
 fn source_cursor_byte(line: &str, cursor: Option<usize>, mode: Mode) -> Option<usize> {
@@ -5262,12 +5371,7 @@ enum Piece {
         color: u32,
         weight: FontWeight,
         kind: StyleKind,
-    },
-    /// The glyph under the normal-mode cursor.
-    Glyph {
-        text: String,
-        weight: FontWeight,
-        kind: StyleKind,
+        caret: Option<usize>,
     },
     Caret(Mode),
     /// Text in the style around it.
@@ -5277,7 +5381,7 @@ enum Piece {
     /// Anything else, drawn already.
     Drawn(Box<gpui::Div>),
     /// A piece and the spaces after it, which stay on its line.
-    Spaced(Box<Piece>, String),
+    Spaced(Box<Piece>, String, Option<usize>),
 }
 
 impl Piece {
@@ -5290,10 +5394,22 @@ impl Piece {
                 color,
                 weight,
                 kind,
+                caret,
             } => {
+                let mut start = 0;
                 for word in words(&text) {
-                    let item = styled_span(word, color, weight, kind, colors.code);
+                    let end = start + word.len();
+                    let at = caret
+                        .filter(|at| (start..end).contains(at))
+                        .map(|at| at - start);
+                    let item = source_word(
+                        word.to_owned(),
+                        at,
+                        colors,
+                        span_style(color, weight, kind, colors.code),
+                    );
                     out.push((item.min_w(px(0.)), word.ends_with(' ')));
+                    start = end;
                 }
             }
             Piece::Words(text) => {
@@ -5312,15 +5428,11 @@ impl Piece {
                     out.push((item, word.ends_with(' ')));
                 }
             }
-            Piece::Glyph { text, weight, kind } => {
-                let breaks = text == " ";
-                out.push((inverted_span(&text, weight, kind, colors), breaks));
-            }
             Piece::Caret(mode) => out.push((caret(colors, mode), false)),
             Piece::Drawn(div) => out.push((*div, false)),
-            Piece::Spaced(piece, spaces) => {
+            Piece::Spaced(piece, spaces, at) => {
                 piece.render_into(out, colors);
-                let gap = div().flex_shrink_0().child(spaces);
+                let gap = source_word(spaces, at, colors, div().flex_shrink_0());
                 match out.pop() {
                     Some((last, _)) => {
                         out.push((div().flex().min_w(px(0.)).child(last).child(gap), true))
@@ -5359,44 +5471,56 @@ impl Pieces {
     }
 
     /// Spaces after the last piece, wherever the row breaks.
-    fn space(&mut self, spaces: &str) {
+    fn space(&mut self, spaces: &str, caret: Option<usize>) {
         if spaces.is_empty() {
             return;
         }
         match self.0.pop() {
-            Some(Piece::Spaced(piece, mut more)) => {
+            Some(Piece::Spaced(piece, mut more, at)) => {
+                let at = at.or_else(|| caret.map(|caret| more.len() + caret));
                 more.push_str(spaces);
-                self.push(Piece::Spaced(piece, more));
+                self.push(Piece::Spaced(piece, more, at));
             }
-            Some(last) => self.push(Piece::Spaced(Box::new(last), spaces.to_string())),
+            Some(last) => self.push(Piece::Spaced(Box::new(last), spaces.to_string(), caret)),
             None => self.push(Piece::Words(spaces.to_string())),
         }
     }
 
     /// A note after a link, a space away from it.
     fn note(&mut self, note: String, color: u32) {
-        self.space(" ");
+        self.space(" ", None);
         self.push(Piece::Span {
             text: display_safe(&note),
             color,
             weight: FontWeight(400.),
             kind: StyleKind::Plain,
+            caret: None,
         });
     }
 
     /// Text whose leading spaces join the piece before it. A line's own
     /// indent stays where it is.
     fn text(&mut self, text: &str, paint: impl FnOnce(String) -> Piece) {
-        let rest = text.trim_start_matches(' ');
-        if self.0.is_empty() || rest.len() == text.len() {
-            if !text.is_empty() {
-                self.push(paint(text.to_string()));
-            }
-            return;
-        }
-        self.space(&text[..text.len() - rest.len()]);
-        if !rest.is_empty() {
-            self.push(paint(rest.to_string()));
+        self.text_at(text, None, |text, _| paint(text));
+    }
+
+    fn text_at(
+        &mut self,
+        text: &str,
+        caret: Option<usize>,
+        paint: impl FnOnce(String, Option<usize>) -> Piece,
+    ) {
+        let lead = if self.0.is_empty() {
+            0
+        } else {
+            text.len() - text.trim_start_matches(' ').len()
+        };
+        self.space(&text[..lead], caret.filter(|&at| at < lead));
+        if lead < text.len() {
+            self.push(paint(
+                text[lead..].to_string(),
+                caret.and_then(|at| at.checked_sub(lead)),
+            ));
         }
     }
 
@@ -5433,8 +5557,8 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Bytes `start..end` of the line in one style, split where the cursor
-    /// sits in them.
+    /// Paint bytes `start..end` in one style. Only the insert caret takes
+    /// space in the row.
     fn paint(
         &self,
         pieces: &mut Pieces,
@@ -5444,31 +5568,26 @@ impl Source<'_> {
         kind: StyleKind,
     ) {
         let slice = &self.line[start..end];
-        let span = |text: String| Piece::Span {
+        let span = |text, caret| Piece::Span {
             text,
             color,
             weight,
             kind,
+            caret,
         };
-        let Some(at) = self.cursor.filter(|at| *at >= start && *at < end) else {
-            pieces.text(slice, span);
-            return;
-        };
-        let (left, right) = split_at_char_boundary(slice, at - start);
-        pieces.text(left, span);
-        if self.mode != Mode::Insert
-            && let Some(ch) = right.chars().next()
+        let caret = self
+            .cursor
+            .filter(|at| (start..end).contains(at))
+            .map(|at| at - start);
+        if self.mode == Mode::Insert
+            && let Some(at) = caret
         {
-            let (glyph, rest) = right.split_at(ch.len_utf8());
-            pieces.push(Piece::Glyph {
-                text: glyph.to_string(),
-                weight,
-                kind,
-            });
-            pieces.text(rest, span);
-        } else {
+            let (left, right) = split_at_char_boundary(slice, at);
+            pieces.text_at(left, None, span);
             pieces.push(Piece::Caret(self.mode));
-            pieces.text(right, span);
+            pieces.text_at(right, None, span);
+        } else {
+            pieces.text_at(slice, caret, span);
         }
     }
 }
@@ -5519,6 +5638,10 @@ fn styled_span(
     kind: StyleKind,
     code_bg: u32,
 ) -> gpui::Div {
+    span_style(color, weight, kind, code_bg).child(text.to_string())
+}
+
+fn span_style(color: u32, weight: FontWeight, kind: StyleKind, code_bg: u32) -> gpui::Div {
     let mut node = div().text_color(rgb(color)).font_weight(weight);
     if kind == StyleKind::Code {
         node = node.font_family("monospace").bg(rgb(code_bg)).rounded_sm();
@@ -5529,25 +5652,7 @@ fn styled_span(
     if kind == StyleKind::LinkText {
         node = node.underline();
     }
-    node.child(text.to_string())
-}
-
-fn inverted_span(text: &str, weight: FontWeight, kind: StyleKind, colors: Palette) -> gpui::Div {
-    let mut node = div()
-        .bg(rgb(colors.caret))
-        .text_color(rgb(colors.bg))
-        .font_weight(weight)
-        .px(px(1.));
-    if kind == StyleKind::Code {
-        node = node.font_family("monospace");
-    }
-    if kind == StyleKind::Em {
-        node = node.italic();
-    }
-    if kind == StyleKind::LinkText {
-        node = node.underline();
-    }
-    node.child(text.to_string())
+    node
 }
 
 fn caret(colors: Palette, mode: Mode) -> gpui::Div {
@@ -8280,11 +8385,10 @@ mod tests {
     fn piece_text(piece: &super::Piece) -> String {
         match piece {
             super::Piece::Span { text, .. }
-            | super::Piece::Glyph { text, .. }
             | super::Piece::Words(text)
             | super::Piece::Link(text) => text.clone(),
             super::Piece::Caret(_) | super::Piece::Drawn(_) => String::new(),
-            super::Piece::Spaced(piece, spaces) => format!("{}{spaces}", piece_text(piece)),
+            super::Piece::Spaced(piece, spaces, _) => format!("{}{spaces}", piece_text(piece)),
         }
     }
 
@@ -8293,7 +8397,7 @@ mod tests {
         fn walk(piece: &super::Piece, out: &mut Vec<(String, u32)>) {
             match piece {
                 super::Piece::Span { text, color, .. } => out.push((text.clone(), *color)),
-                super::Piece::Spaced(piece, _) => walk(piece, out),
+                super::Piece::Spaced(piece, ..) => walk(piece, out),
                 _ => {}
             }
         }
@@ -8378,7 +8482,7 @@ mod tests {
                 line[..source_byte].chars().count()
             );
         }
-        let display_at = inserted.insert_caret.unwrap();
+        let display_at = inserted.caret.unwrap();
         assert_eq!(display_at, at + note.len());
         assert_eq!(
             source_col(line, &inserted.notes, &inserted.folds, display_at),
@@ -8398,8 +8502,11 @@ mod tests {
             Some(line.len())
         );
 
-        let (wrapped, runs, newlines) =
-            wrap_focused_link(&inserted.text, inserted.runs, &[note.start + 5, display_at]);
+        let (wrapped, runs, newlines) = wrap_focused_link(
+            &inserted.text,
+            inserted.runs.clone(),
+            &[note.start + 5, display_at],
+        );
         assert_eq!(wrapped.replace('\n', ""), inserted.text);
         assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), wrapped.len());
         let wrapped_at = newlines[1] + 1;
@@ -8427,22 +8534,9 @@ mod tests {
             colors,
         );
         assert_eq!(normal.text, inserted.text);
-        let mut start = 0;
-        let mut highlighted = false;
-        for run in normal.runs {
-            let end = start + run.len;
-            let glyphs = &normal.text[start..end];
-            if run.background_color.is_some() {
-                assert!(!highlighted);
-                highlighted = true;
-                assert_eq!(start, display_at);
-                assert_eq!(glyphs, "é");
-                assert_eq!(run.background_color, Some(gpui::rgb(colors.caret).into()));
-            }
-            start = end;
-        }
-        assert!(highlighted);
-        assert_eq!(start, normal.text.len());
+        assert_eq!(normal.caret, Some(display_at));
+        assert_eq!(normal.runs, inserted.runs);
+        assert!(normal.text[display_at..].starts_with('é'));
     }
 
     #[test]
@@ -8477,7 +8571,7 @@ mod tests {
             for piece in pieces.0.iter().skip(1) {
                 // A drawn piece (a link, a bullet) is not a space.
                 let text = match piece {
-                    super::Piece::Spaced(inner, spaces)
+                    super::Piece::Spaced(inner, spaces, _)
                         if matches!(**inner, super::Piece::Drawn(_)) =>
                     {
                         format!("x{spaces}")
@@ -8527,6 +8621,59 @@ mod tests {
             colors,
         );
         assert_eq!(piece_text(&pieces.0[0]), "  indented");
+    }
+
+    #[test]
+    fn the_block_caret_keeps_source_words_and_shaping_runs_intact() {
+        use super::{Mode, Piece, Source, Urls};
+        let colors = super::palette(super::ThemeKind::Dark);
+        let line = "> Wi ffi café";
+        let still =
+            super::source_pieces(line, None, true, Urls::Source, Mode::Normal, true, colors);
+        let pieces = |pieces: &super::Pieces| pieces.0.iter().map(piece_text).collect::<Vec<_>>();
+        for col in [1, 2, 3, 6, 12] {
+            let moving = super::source_pieces(
+                line,
+                Some(col),
+                true,
+                Urls::Source,
+                Mode::Normal,
+                true,
+                colors,
+            );
+            assert_eq!(pieces(&moving), pieces(&still));
+            assert!(
+                moving.0.iter().any(|piece| match piece {
+                    Piece::Span { caret, .. } | Piece::Spaced(_, _, caret) => caret.is_some(),
+                    _ => false,
+                }),
+                "missing caret at column {col}",
+            );
+        }
+
+        let item = "Wi ffi café";
+        let styles = super::line_styles(item);
+        let text = |cursor| {
+            super::clickable_source_text(
+                Source {
+                    line: item,
+                    cursor,
+                    mode: Mode::Normal,
+                },
+                &styles,
+                Urls::Source,
+                true,
+                &gpui::font("sans-serif"),
+                colors,
+            )
+        };
+        let still = text(None);
+        for (at, _) in item.char_indices() {
+            let moving = text(Some(at));
+            assert_eq!(moving.text, still.text);
+            assert_eq!(moving.runs, still.runs);
+            assert_eq!(moving.caret, Some(at));
+        }
     }
 
     #[test]
