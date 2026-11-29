@@ -365,13 +365,23 @@ pub struct RegistryLock {
 }
 
 impl RegistryLock {
+    /// Lock a directory already opened and checked by account setup.
+    /// `dir` identifies that directory in any reported error.
+    pub fn lock_open_directory(dir: &Path, file: File) -> Result<Self, FileError> {
+        Self::acquire_open(dir, file, LockMode::Exclusive)
+    }
+
+    fn acquire(dir: &Path, mode: LockMode) -> Result<Self, FileError> {
+        let file = open_account_directory(dir).map_err(|err| FileError::access(dir, err))?;
+        Self::acquire_open(dir, file, mode)
+    }
+
     /// Takes the in-process lock first, then the flock, in the same mode.
     ///
     /// A nested acquire on a thread that already holds this directory's lock
     /// never waits, since it would wait for itself.
-    fn acquire(dir: &Path, mode: LockMode) -> Result<Self, FileError> {
+    fn acquire_open(dir: &Path, file: File, mode: LockMode) -> Result<Self, FileError> {
         let busy = || FileError::new(LOCK_BUSY, "Try again.");
-        let file = open_account_directory(dir).map_err(|err| FileError::access(dir, err))?;
         let meta = file.metadata().map_err(|err| FileError::access(dir, err))?;
         let identity = (meta.dev(), meta.ino());
         let nested = REGISTRY_LOCKS.with(|held| held.borrow().contains(&identity));
@@ -1550,6 +1560,24 @@ mod tests {
         );
         assert!(worker.join().unwrap());
         drop(held);
+    }
+
+    #[test]
+    fn a_mailbox_open_waits_for_account_setup_on_the_same_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("mail.db");
+        let registry = Registry::at(root.path().to_owned(), base.clone());
+        let dir = registry.directory();
+        let setup =
+            RegistryLock::lock_open_directory(&dir, open_account_directory(&dir).unwrap()).unwrap();
+
+        let (waiting, waits) = std::sync::mpsc::channel();
+        let worker = on_thread(Some(Duration::ZERO), None, Some(waiting), None, move || {
+            registry.lock_for_mailbox_open(&base, "mail").map(drop)
+        });
+        waits.recv_timeout(SIGNAL).unwrap();
+        drop(setup);
+        worker.join().unwrap().unwrap();
     }
 
     #[test]
