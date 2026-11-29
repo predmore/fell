@@ -3,6 +3,7 @@
 Demo mailbox in headless Sway, 1440 × 900 unless noted. Keys were sent with `fell-dev keys` and the mouse with a virtual pointer. Stacked on #477 (PR #492) and #476 (PR #482).
 
 - `dark-ibeam-gap.png`: the pointer midway between "Hi Ines," and "Thanks for…" is an I-beam. Before, it was an arrow in the gaps between paragraphs. Each text element's I-beam now reaches 14 px into the space around it. Code blocks show the I-beam too.
+- `dark-drag-from-gap.png`: a drag that starts in that gap, where the pointer is an I-beam, selects from the nearer paragraph's edge into the next one. [`drag-from-gap.txt`](drag-from-gap.txt) is what `Ctrl-c` copied. Space beside an image or a control still starts nothing.
 - `narrow-520-ibeam-gap.png`: the same at 520 px, with the virtual pointer set up for that width. In round 1 the pointer was mapped for 1440 px and landed elsewhere.
 - `dark-right-click-word.png`, `light-right-click-word.png`: a right-click on "shift" with nothing selected selects the word and opens the menu. Before, it did nothing. Over a space or past a line's end, it still does nothing.
 - `which-key.png`: `Space c` now lists `a Copy sender's address`.
