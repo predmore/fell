@@ -93,6 +93,11 @@ vnc_mtime() {
   else stat -c %Y "$1" 2>/dev/null; fi
 }
 
+vnc_inode() {
+  if [[ $(uname -s) == Darwin ]]; then stat -f %i "$1" 2>/dev/null
+  else stat -c %i "$1" 2>/dev/null; fi
+}
+
 vnc_reservation_quiet() {
   local dir=$1 f now newest mtime
   now=$(date +%s)
@@ -155,6 +160,67 @@ vnc_port_dir_stale() {
   return 0
 }
 
+# Port directories are created with mkdir and removed with rmdir. They are
+# never renamed: on macOS, mv of a directory into an existing directory nests
+# it, so a restore can look successful while two clones keep the same port.
+# Mutations run under vnc_with_lock so one clone cannot reclaim another's
+# directory between the stale check and the rmdir.
+
+vnc_lock_acquire() {
+  local go stop
+  command -v python3 >/dev/null || return 1
+  mkdir -p "$STATE/ports/.scratch"
+  # $$ is the parent shell even in a subshell, so it is not unique here.
+  go=$(mktemp -u "$STATE/ports/.scratch/go.XXXXXX")
+  stop=$(mktemp -u "$STATE/ports/.scratch/stop.XXXXXX")
+  mkfifo "$go" "$stop"
+  python3 -c '
+import fcntl, os, sys
+lock = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o644)
+fcntl.flock(lock, fcntl.LOCK_EX)
+go = os.open(sys.argv[2], os.O_WRONLY)
+os.write(go, b"ok\n")
+os.close(go)
+stop = os.open(sys.argv[3], os.O_RDONLY)
+os.read(stop, 1)
+' "$STATE/ports/.lock" "$go" "$stop" &
+  VNC_LOCK_PY=$!
+  if ! read -r _ < "$go"; then
+    kill "$VNC_LOCK_PY" 2>/dev/null || true
+    wait "$VNC_LOCK_PY" 2>/dev/null || true
+    VNC_LOCK_PY=
+    rm -f "$go" "$stop"
+    return 1
+  fi
+  exec 8>"$stop"
+  rm -f "$go" "$stop"
+}
+
+vnc_lock_release() {
+  [[ -n ${VNC_LOCK_PY:-} ]] || return 0
+  exec 8>&-
+  wait "$VNC_LOCK_PY" 2>/dev/null || true
+  VNC_LOCK_PY=
+}
+
+vnc_with_lock() {
+  local status was
+  if [[ ${vnc_lock_held:-0} == 1 ]]; then
+    "$@"
+    return
+  fi
+  vnc_lock_acquire || return 1
+  vnc_lock_held=1
+  was=$-
+  set +e
+  "$@"
+  status=$?
+  case $was in *e*) set -e ;; esac
+  vnc_lock_held=0
+  vnc_lock_release
+  return "$status"
+}
+
 # 0 when this directory may be removed.
 # With $2 set, only that machine's reservation, and only if its pid is ours
 # or already dead. Without $2, any reservation that vnc_port_dir_stale accepts.
@@ -170,43 +236,32 @@ vnc_may_unlink() {
   vnc_port_dir_stale "$dir"
 }
 
-# Delete the directory inode at $1. The owner is judged in place, then the
-# directory is moved aside, so a second reclaim cannot remove a new clone's
-# directory that reused the path. A kill during the check leaves a live owner
-# where it was. $2, when set, is the machine name release is dropping.
+# Remove the reservation directory. 0 when it is gone. Refuses if the
+# directory inode changed, so a replacement clone is left alone.
 vnc_unlink_port_dir() {
-  local dir=$1 expect=${2-} port held
+  local dir=$1 expect=${2-} port ino f base
   [[ -d $dir ]] || return 0
   port=$(basename "$dir")
   [[ $port =~ ^[0-9]+$ && $dir == "${STATE:?}/ports/$port" ]] || return 1
+  ino=$(vnc_inode "$dir") || return 1
   vnc_may_unlink "$dir" "$expect" || return 1
-  mkdir -p "$STATE/ports/.scratch" || return 1
-  held=$STATE/ports/.scratch/$$.$port.$RANDOM
-  if ! mv "$dir" "$held" 2>/dev/null; then return 1; fi
-  if ! vnc_may_unlink "$held" "$expect"; then
-    if ! mv "$held" "$dir" 2>/dev/null; then
-      local occ=$STATE/ports/.scratch/occ.$$.$port.$RANDOM
-      if mv "$dir" "$occ" 2>/dev/null && mv "$held" "$dir" 2>/dev/null; then
-        if vnc_may_unlink "$occ" "$expect"; then rm -rf "$occ"; fi
-      else
-        mv "$occ" "$dir" 2>/dev/null || true
-        mv "$held" "$dir" 2>/dev/null || true
-      fi
-    fi
-    return 1
-  fi
-  [[ $held == "$STATE/ports/.scratch/"* ]] || return 1
-  rm -rf "$held"
+  [[ $(vnc_inode "$dir") == "$ino" ]] || return 1
+  rm -f "$dir/owner"
+  [[ $(vnc_inode "$dir") == "$ino" ]] || return 1
+  for f in "$dir"/.owner.* "$dir"/.busy.* "$dir"/.reclaim.*; do
+    [[ -f $f ]] || continue
+    base=$(basename "$f")
+    [[ $base =~ ^\.(owner|busy|reclaim)\.[0-9]+$ ]] || continue
+    [[ $(vnc_inode "$dir") == "$ino" ]] || return 1
+    rm -f "$f"
+  done
+  [[ $(vnc_inode "$dir") == "$ino" ]] || return 1
+  [[ -f $dir/owner ]] && return 1
+  rmdir "$dir" 2>/dev/null || return 1
   return 0
 }
 
-# Remove a stale reservation directory. 0 when it is gone.
-vnc_take_stale_port() {
-  vnc_unlink_port_dir "$1"
-}
-
-# Drop reservations recorded for $1. A live pid other than ours is left alone.
-vnc_release_owner() {
+vnc_release_owner_unlocked() {
   local owner=$1 dir port holder pid
   [[ -n $owner && -d ${STATE:-}/ports ]] || return 0
   for dir in "$STATE/ports"/*; do
@@ -223,30 +278,73 @@ vnc_release_owner() {
   return 0
 }
 
+# Drop reservations recorded for $1. A live pid other than ours is left alone.
+vnc_release_owner() { vnc_with_lock vnc_release_owner_unlocked "$@"; }
+
 # Drop $1's reservation and info dir only when that machine is gone.
 # A failed listing keeps both: the machine may already be serving the port.
-vnc_release_if_machine_gone() {
+# Does not delete the OrbStack machine.
+vnc_release_if_machine_gone() { vnc_with_lock vnc_release_if_machine_gone_unlocked "$@"; }
+
+vnc_release_if_machine_gone_unlocked() {
   local owner=$1 machines
   [[ $owner =~ ^[A-Za-z0-9-]+$ && $owner != ports ]] || return 0
   machines=$(vnc_machine_list) || return 0
   if grep -Fqx -- "$owner" <<<"$machines"; then return 0; fi
-  vnc_release_owner "$owner"
+  vnc_release_owner_unlocked "$owner"
   rm -rf "${STATE:?}/$owner"
 }
 
-vnc_reclaim_stale_ports() {
+# One gc entry, called with the port lock held. $1 machine, $2 checkout as
+# read before the lock. A missing machine loses its record only. destroy
+# runs solely when that same checkout is still gone, so a retry that wrote
+# a new record or is still reserving is not deleted.
+vnc_gc_one() {
+  local m=$1 c=$2 now machines
+  [[ $m =~ ^[A-Za-z0-9-]+$ && $m != ports ]] || return 0
+  if vnc_owner_pid_alive "$m"; then return 0; fi
+  now=$(sed -n 's/^checkout=//p' "$STATE/$m/info" 2>/dev/null || true)
+  [[ -n $now && $now == "$c" ]] || return 0
+  if checkout_gone "$now"; then
+    destroy "$m"
+    return 0
+  fi
+  machines=$(vnc_machine_list) || return 0
+  if grep -Fqx -- "$m" <<<"$machines"; then return 0; fi
+  vnc_release_owner_unlocked "$m"
+  rm -rf "${STATE:?}/$m"
+}
+
+vnc_reclaim_stale_ports_unlocked() {
   local dir
   [[ -d ${STATE:-}/ports ]] || return 0
   for dir in "$STATE/ports"/*; do
     [[ -d $dir ]] || continue
-    vnc_take_stale_port "$dir" || true
+    vnc_unlink_port_dir "$dir" || true
   done
   return 0
 }
 
+vnc_reclaim_stale_ports() { vnc_with_lock vnc_reclaim_stale_ports_unlocked; }
+
+vnc_take_stale_port() { vnc_with_lock vnc_unlink_port_dir "$1"; }
+
+# Exclusive info file for clone $1 at checkout $2 on port $3. Fails if a
+# record already exists, so a second worktree cannot replace the first.
+vnc_claim_clone_record() {
+  local m=$1 root=$2 port=$3 machines
+  [[ $m =~ ^[A-Za-z0-9-]+$ && $m != ports ]] || return 1
+  machines=$(vnc_machine_list) || return 1
+  if grep -Fqx -- "$m" <<<"$machines"; then return 1; fi
+  if [[ -e $STATE/$m/info ]]; then return 1; fi
+  mkdir -p "$STATE/$m" || return 1
+  (set -o noclobber
+    printf 'machine=%s\ncheckout=%s\nport=%s\n' "$m" "$root" "$port" > "$STATE/$m/info")
+}
+
 # Print a free port above $2 reserved for machine $1.
-vnc_reserve_port() {
-  local owner=$1 base=$2 port dir tmp
+vnc_reserve_port_unlocked() {
+  local owner=$1 base=$2 port dir tmp ino pid
   [[ $owner =~ ^[A-Za-z0-9-]+$ && $base =~ ^[0-9]+$ ]] || return 1
   mkdir -p "${STATE:?}/ports" || return 1
   port=$((base + 1))
@@ -257,32 +355,44 @@ vnc_reserve_port() {
       continue
     fi
     if [[ -d $dir ]]; then
-      if ! vnc_take_stale_port "$dir"; then
+      if ! vnc_unlink_port_dir "$dir"; then
         port=$((port + 1))
         continue
       fi
     fi
     if mkdir "$dir" 2>/dev/null; then
+      ino=$(vnc_inode "$dir") || { rmdir "$dir" 2>/dev/null || true; return 1; }
       if vnc_port_published "$port"; then
-        rmdir "$dir" 2>/dev/null || true
+        [[ $(vnc_inode "$dir") == "$ino" ]] && rmdir "$dir" 2>/dev/null || true
         port=$((port + 1))
         continue
       fi
-      # Publish the owner by rename, so other clones never see an empty file
-      # from the shell opening the destination before printf writes it.
+      # Rename a complete file into place. The shell would otherwise create
+      # owner empty before printf writes the pid.
       tmp=$dir/.owner.$$
       if ! printf 'pid=%s\nmachine=%s\n' "$$" "$owner" > "$tmp"; then
-        [[ -f $tmp ]] && rm -f "$tmp" && rmdir "$dir" 2>/dev/null || true
+        [[ $(vnc_inode "$dir") == "$ino" && -f $tmp ]] && rm -f "$tmp"
+        [[ $(vnc_inode "$dir") == "$ino" ]] && rmdir "$dir" 2>/dev/null || true
+        port=$((port + 1))
+        continue
+      fi
+      if [[ $(vnc_inode "$dir") != "$ino" ]]; then
+        rm -f "$dir/.owner.$$"
         port=$((port + 1))
         continue
       fi
       if ! mv "$tmp" "$dir/owner"; then
-        [[ -f $tmp ]] && rm -f "$tmp" && rmdir "$dir" 2>/dev/null || true
+        [[ $(vnc_inode "$dir") == "$ino" ]] && rm -f "$tmp" && rmdir "$dir" 2>/dev/null || true
+        port=$((port + 1))
+        continue
+      fi
+      pid=$(sed -n 's/^pid=//p' "$dir/owner" 2>/dev/null || true)
+      if [[ $(vnc_inode "$dir") != "$ino" || $pid != "$$" ]]; then
         port=$((port + 1))
         continue
       fi
       if vnc_port_published "$port"; then
-        vnc_release_owner "$owner"
+        vnc_release_owner_unlocked "$owner"
         port=$((port + 1))
         continue
       fi
@@ -293,6 +403,23 @@ vnc_reserve_port() {
   done
   return 1
 }
+
+vnc_reserve_port() { vnc_with_lock vnc_reserve_port_unlocked "$@"; }
+
+# Reserve $2's next port for machine $1 and record checkout $3. One lock
+# covers both, so another clone cannot overwrite the info file or reuse the
+# port while this record is being published.
+vnc_reserve_and_record_unlocked() {
+  local m=$1 base=$2 root=$3 port
+  port=$(vnc_reserve_port_unlocked "$m" "$base") || return 1
+  if ! vnc_claim_clone_record "$m" "$root" "$port"; then
+    vnc_release_owner_unlocked "$m"
+    return 1
+  fi
+  printf '%s\n' "$port"
+}
+
+vnc_reserve_and_record() { vnc_with_lock vnc_reserve_and_record_unlocked "$@"; }
 
 # ---------------------------------------------------------------- macOS ---
 
@@ -380,15 +507,10 @@ mac_main() {
       exists "$BASE" || die "no base machine '$BASE' (run scripts/fell-dev/setup-macos.sh)"
       exists "$m" && die "machine $m exists"
       base_port=$(vnc_port "$BASE"); base_port=${base_port:-5911}
-      # Reserve, then publish the port, before the machine exists. A later
-      # clone must see the port even if this process dies after configuring VNC.
-      port=$(vnc_reserve_port "$m" "$base_port") \
-        || die "no free VNC port above $base_port"
-      mkdir -p "$STATE/$m"
-      if ! printf 'machine=%s\ncheckout=%s\nport=%s\n' "$m" "$root" "$port" > "$STATE/$m/info"; then
-        vnc_release_if_machine_gone "$m"
-        die "could not record $m"
-      fi
+      # Reserve and publish the info file under one lock, before the machine
+      # exists. A second clone of this name cannot overwrite the record.
+      port=$(vnc_reserve_and_record "$m" "$base_port" "$root") \
+        || die "no free VNC port above $base_port, or $m is already recorded"
       echo "cloning $BASE -> $m (copy-on-write)..."
       if ! orb clone "$BASE" "$m"; then
         vnc_release_if_machine_gone "$m"
@@ -432,25 +554,17 @@ mac_main() {
         printf '%-28s %-8s %-6s %s\n' "$m" "$s" "$p" "$c"
       done ;;
     gc)
-      local f m c machines fresh
+      local f m c
       # A failed listing must not read as "every clone is missing".
-      machines=$(orb list -q) || die "could not list OrbStack machines; nothing deleted"
+      orb list -q >/dev/null || die "could not list OrbStack machines; nothing deleted"
       for f in "$STATE"/*/info; do
         [[ -f $f ]] || continue
         m=$(sed -n 's/^machine=//p' "$f"); c=$(sed -n 's/^checkout=//p' "$f")
         clone_name "$m" || { echo "skipping $f: not a clone name: $m" >&2; continue; }
-        # Info is written before the machine exists. A live reserver is that
-        # clone still running. A machine the first list missed is checked
-        # again before it is deleted.
-        if vnc_owner_pid_alive "$m"; then
-          continue
-        fi
-        if checkout_gone "$c"; then
-          destroy "$m"
-        elif ! grep -qx -- "$m" <<<"$machines"; then
-          fresh=$(vnc_machine_list) || continue
-          if ! grep -Fqx -- "$m" <<<"$fresh"; then destroy "$m"; fi
-        fi
+        # Under the lock: a live reserver or a rewritten checkout is kept.
+        # A missing machine drops its record only. destroy, which deletes
+        # the OrbStack machine, runs only when that checkout is still gone.
+        vnc_with_lock vnc_gc_one "$m" "$c"
       done
       # Reservations whose clone never wrote an info file (the process died
       # first). A live pid is kept: that clone has not registered yet.
