@@ -871,7 +871,7 @@ struct Inbox {
     reader_links: reader_links::ReaderLinks,
     list_scroll: UniformListScrollHandle,
     conv_scroll: ScrollHandle,
-    native_scroll_adjustment: Rc<Cell<gpui::Pixels>>,
+    native_scroll_adjustment: Rc<Cell<Option<gpui::Pixels>>>,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1155,7 +1155,7 @@ impl Inbox {
             theme,
             list_scroll: UniformListScrollHandle::new(),
             conv_scroll: ScrollHandle::new(),
-            native_scroll_adjustment: Rc::new(Cell::new(px(0.))),
+            native_scroll_adjustment: Rc::default(),
             preview_padding: false,
             preview_laid_out: false,
             preview_card_height: Rc::default(),
@@ -3065,7 +3065,11 @@ impl Inbox {
     }
 
     fn apply_native_scroll_adjustment(&mut self) {
-        let adjustment = f32::from(self.native_scroll_adjustment.replace(px(0.)));
+        let Some(adjustment) = self.native_scroll_adjustment.take() else {
+            return;
+        };
+        self.landing.shift_position(adjustment);
+        let adjustment = f32::from(adjustment);
         if let Some(glide) = &mut self.motion.conv_glide {
             glide.from += adjustment;
             glide.to += adjustment;
@@ -6014,7 +6018,7 @@ impl Inbox {
     }
 
     fn invalidate_conversation_layout(&mut self) {
-        self.native_scroll_adjustment.set(px(0.));
+        self.native_scroll_adjustment.set(None);
         self.body_refresh = BodyRefresh::default();
         self.note_visit = None;
         self.instant_conversation_scroll = false;
@@ -6900,11 +6904,7 @@ impl Render for Inbox {
             .collect();
         let native_scroll = (!native_bodies.is_empty()).then(|| NativeScrollHold {
             bodies: native_bodies,
-            glide_adjustment: self
-                .motion
-                .conv_glide
-                .is_some()
-                .then(|| self.native_scroll_adjustment.clone()),
+            adjustment: self.native_scroll_adjustment.clone(),
             keep_position: reader_current
                 && preview_current
                 && self.conv_layout_current

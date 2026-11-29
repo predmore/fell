@@ -45,6 +45,12 @@ impl ReaderLanding {
         self.position.is_some()
     }
 
+    pub fn shift_position(&mut self, delta: Pixels) {
+        if let Some(position) = &mut self.position {
+            *position += delta;
+        }
+    }
+
     pub fn anchor(
         &mut self,
         id: Option<&str>,
@@ -373,6 +379,11 @@ struct NativeBodyLayout {
     blocks: Vec<(usize, Pixels, Pixels)>,
 }
 
+enum NativeShift {
+    Above(Pixels),
+    Within(Pixels),
+}
+
 #[derive(Clone)]
 pub(super) struct NativeBodyProbes {
     previous: NativeBodyPosition,
@@ -407,7 +418,12 @@ impl NativeBodyProbes {
         LayoutProbe { inner, slot }.into_any_element()
     }
 
-    fn update(&self, view: Bounds<Pixels>, offset: Pixels, window: &mut Window) -> Option<Pixels> {
+    fn update(
+        &self,
+        view: Bounds<Pixels>,
+        offset: Pixels,
+        window: &mut Window,
+    ) -> Option<NativeShift> {
         let mut previous = self.previous.0.borrow_mut();
         let old = previous.take();
         let body = window.layout_bounds(self.body.get()?);
@@ -433,16 +449,19 @@ impl NativeBodyProbes {
                 _ => true,
             };
             let top = -offset;
-            if !image_changed
-                || old.width != view.size.width
-                || top <= old.body.0
-                || top >= old.body.1
-            {
+            if !image_changed || old.width != view.size.width || top <= old.body.0 {
                 return None;
+            }
+            if top >= old.body.1 {
+                // Only count this body's growth. Earlier changes may also
+                // have moved its top, and each body contributes once.
+                return Some(NativeShift::Above(
+                    old.body.1 - old.body.0 - body.size.height,
+                ));
             }
             let (index, y, _) = old.blocks.iter().find(|(_, _, bottom)| *bottom > top)?;
             let (_, next, _) = blocks.iter().find(|(key, _, _)| key == index)?;
-            Some(*y - *next)
+            Some(NativeShift::Within(*y - *next))
         });
         if self.keep {
             *previous = Some(NativeBodyLayout {
@@ -459,7 +478,7 @@ impl NativeBodyProbes {
 #[derive(Clone)]
 pub(super) struct NativeScrollHold {
     pub bodies: Vec<NativeBodyProbes>,
-    pub glide_adjustment: Option<Rc<Cell<Pixels>>>,
+    pub adjustment: Rc<Cell<Option<Pixels>>>,
     pub keep_position: bool,
 }
 
@@ -619,21 +638,29 @@ impl gpui::Element for LandingHold {
         cx: &mut App,
     ) {
         let before = self.scroll.offset();
-        let mut native_adjustment = None;
+        let offset = clamped_offset(&self.scroll);
+        let mut above = None;
+        let mut within = None;
         if let Some(native) = &self.native {
-            let offset = clamped_offset(&self.scroll);
             for body in &native.bodies {
                 let adjustment = body.update(bounds, offset, window);
-                if native.keep_position && self.continuation.is_none() && adjustment.is_some() {
-                    native_adjustment = adjustment;
+                if native.keep_position && self.continuation.is_none() {
+                    match adjustment {
+                        Some(NativeShift::Within(delta)) => within = Some(delta),
+                        Some(NativeShift::Above(delta)) => {
+                            above = Some(above.unwrap_or(px(0.)) + delta);
+                        }
+                        None => {}
+                    }
                 }
             }
         }
+        // A block inside the viewport already accounts for everything
+        // that moved above it.
+        let native_adjustment = within.or(above);
         if let Some(adjustment) = native_adjustment {
-            self.scroll.set_offset(gpui::point(
-                before.x,
-                clamped_offset(&self.scroll) + adjustment,
-            ));
+            self.scroll
+                .set_offset(gpui::point(before.x, offset + adjustment));
         } else if let Some(item) = self.probe.get() {
             // Both bounds come from this frame before the scroll offset.
             // The scroll div clamps the result against its new content height.
@@ -683,12 +710,9 @@ impl gpui::Element for LandingHold {
         }
         self.inner.prepaint(window, cx);
         if native_adjustment.is_some()
-            && let Some(adjustment) = self
-                .native
-                .as_ref()
-                .and_then(|native| native.glide_adjustment.as_ref())
+            && let Some(native) = &self.native
         {
-            adjustment.set(self.scroll.offset().y - before.y);
+            native.adjustment.set(Some(self.scroll.offset().y - offset));
         }
         // What the scroll area drew at, once clamped, if it moved.
         let after = f32::from(self.scroll.offset().y);
@@ -1038,112 +1062,135 @@ mod tests {
         assert_eq!(offset_to_reveal(view, below, px(-60.)), px(-110.));
         assert_eq!(offset_to_reveal(view, above, px(-60.)), px(-42.));
     }
-}
-#[test]
-fn an_earlier_native_image_keeps_the_first_visible_block_at_its_viewport_y() {
-    use gpui::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, point};
 
-    struct Reader {
-        scroll: ScrollHandle,
-        position: NativeBodyPosition,
-        pictures: Arc<crate::render::RemotePictures>,
-        adjustment: Rc<Cell<Pixels>>,
-        progress: f32,
-        layered: bool,
-    }
+    #[test]
+    fn an_earlier_native_image_keeps_the_first_visible_block_at_its_viewport_y() {
+        use gpui::{
+            InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, point,
+        };
 
-    impl gpui::Render for Reader {
-        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-            let probes = self
-                .position
-                .frame(
-                    (
-                        (self.progress > 0.).then(|| Arc::downgrade(&self.pictures)),
-                        self.progress,
-                    ),
-                    self.progress < 1.,
-                )
-                .unwrap();
-            let native = div()
-                .flex()
-                .flex_col()
-                .child(probes.block(
-                    0,
-                    div().h(px(20. + 160. * self.progress)).into_any_element(),
-                ))
-                .children(
-                    (1..5).map(|index| probes.block(index, div().h(px(100.)).into_any_element())),
-                )
-                .into_any_element();
-            let native = LayoutProbe {
-                inner: native,
-                slot: probes.root.clone(),
-            }
-            .into_any_element();
-            let native = if self.layered {
-                crate::view::disclosure::reflow(
-                    300.,
-                    motion::ReadingReflow {
-                        alpha: [0., 1.],
-                        height: 1.,
-                    },
-                    [div().h(px(20.)).into_any_element(), native],
-                )
-            } else {
-                native
-            };
-            let body = LayoutProbe {
-                inner: div().child(native).into_any_element(),
-                slot: probes.body.clone(),
-            };
-            let content = div()
-                .id("native-image-scroll")
-                .w(px(300.))
-                .h(px(200.))
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .child(div().h(px(80.)))
-                .child(body)
-                .into_any_element();
-            let mut hold =
-                LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
-            hold.native = Some(NativeScrollHold {
-                bodies: vec![probes],
-                glide_adjustment: Some(self.adjustment.clone()),
-                keep_position: true,
-            });
-            hold
+        struct Reader {
+            scroll: ScrollHandle,
+            position: NativeBodyPosition,
+            pictures: Arc<crate::render::RemotePictures>,
+            adjustment: Rc<Cell<Option<Pixels>>>,
+            progress: f32,
+            layered: bool,
         }
-    }
 
-    for (frames, layered) in [(&[0.25, 0.5, 1.][..], false), (&[1.][..], true)] {
-        let mut app = gpui::TestAppContext::single();
-        let scroll = ScrollHandle::new();
-        let adjustment = Rc::new(Cell::new(px(0.)));
-        let (reader, cx) = app.add_window_view(|_, _| Reader {
-            scroll: scroll.clone(),
-            position: NativeBodyPosition::default(),
-            pictures: Arc::default(),
-            adjustment: adjustment.clone(),
-            progress: 0.,
-            layered,
-        });
-        cx.run_until_parked();
-        scroll.set_offset(point(px(0.), px(-135.)));
-        let mut last = 0.;
-        for &progress in frames {
-            // A wheel event changes where the old layout would be read.
-            let before = scroll.offset().y - px(8.);
-            scroll.set_offset(point(px(0.), before));
-            reader.update(cx, |reader, cx| {
-                reader.progress = progress;
-                cx.notify();
+        impl gpui::Render for Reader {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let probes = self
+                    .position
+                    .frame(
+                        (
+                            (self.progress > 0.).then(|| Arc::downgrade(&self.pictures)),
+                            self.progress,
+                        ),
+                        self.progress < 1.,
+                    )
+                    .unwrap();
+                let native = div()
+                    .flex()
+                    .flex_col()
+                    .child(probes.block(
+                        0,
+                        div().h(px(20. + 160. * self.progress)).into_any_element(),
+                    ))
+                    .children(
+                        (1..5)
+                            .map(|index| probes.block(index, div().h(px(100.)).into_any_element())),
+                    )
+                    .into_any_element();
+                let native = LayoutProbe {
+                    inner: native,
+                    slot: probes.root.clone(),
+                }
+                .into_any_element();
+                let native = if self.layered {
+                    crate::view::disclosure::reflow(
+                        300.,
+                        motion::ReadingReflow::resting(true),
+                        [div().h(px(20.)).into_any_element(), native],
+                    )
+                } else {
+                    native
+                };
+                let body = LayoutProbe {
+                    inner: div().child(native).into_any_element(),
+                    slot: probes.body.clone(),
+                };
+                let content = div()
+                    .id("native-image-scroll")
+                    .w(px(300.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(div().h(px(80.)))
+                    .child(body)
+                    .child(div().h(px(300.)))
+                    .into_any_element();
+                let mut hold =
+                    LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
+                hold.native = Some(NativeScrollHold {
+                    bodies: vec![probes],
+                    adjustment: self.adjustment.clone(),
+                    keep_position: true,
+                });
+                hold
+            }
+        }
+
+        for (frames, layered, y) in [
+            (&[0.25, 0.5, 1.][..], false, -135.),
+            (&[1.][..], true, -135.),
+            (&[1.][..], false, -525.),
+        ] {
+            let mut app = gpui::TestAppContext::single();
+            let scroll = ScrollHandle::new();
+            let adjustment = Rc::<Cell<Option<Pixels>>>::default();
+            let (reader, cx) = app.add_window_view(|_, _| Reader {
+                scroll: scroll.clone(),
+                position: NativeBodyPosition::default(),
+                pictures: Arc::default(),
+                adjustment: adjustment.clone(),
+                progress: 0.,
+                layered,
             });
             cx.run_until_parked();
-            let change = px((progress - last) * 160.);
-            assert_eq!(scroll.offset().y, before - change);
-            assert_eq!(adjustment.take(), -change);
-            last = progress;
+            scroll.set_offset(point(px(0.), px(y)));
+            let mut header = ReaderLanding::default();
+            header.hold_position("reader", px(y));
+            let mut last = 0.;
+            for &progress in frames {
+                // A wheel event changes where the old layout would be read.
+                let before = scroll.offset().y - px(8.);
+                scroll.set_offset(point(px(0.), before));
+                reader.update(cx, |reader, cx| {
+                    reader.progress = progress;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let change = px((progress - last) * 160.);
+                assert_eq!(scroll.offset().y, before - change);
+                let applied = adjustment.take().unwrap();
+                assert_eq!(applied, -change);
+                header.shift_position(applied);
+                let hold = header
+                    .anchor(
+                        Some("reader"),
+                        ScrollAnchor {
+                            index: 0,
+                            y: px(0.),
+                            snap_headers: false,
+                            body_scroll: None,
+                        },
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(hold.y, px(y - 160. * progress));
+                last = progress;
+            }
         }
     }
 }
