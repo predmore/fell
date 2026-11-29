@@ -537,6 +537,26 @@ impl Session {
         }
     }
 
+    pub(crate) fn can_open_selection(&self) -> bool {
+        self.search_results_current()
+            || self
+                .cursor_id
+                .as_deref()
+                .and_then(|id| self.open_search_source(id))
+                .is_some()
+    }
+
+    /// A quiet refresh still displays hits from this query. Opening can
+    /// remember their folder, while marking read waits for confirmation.
+    pub(super) fn open_search_source(&self, id: &str) -> Option<&str> {
+        match &self.search {
+            Some(search) if search.refresh_started.is_some() && !search.editing => {
+                search.hits.get(id)?.folder.as_deref()
+            }
+            _ => self.search_source(id),
+        }
+    }
+
     pub fn search_scopes(&self, ids: &[String]) -> Option<Vec<(fell_core::ThreadId, String)>> {
         let scopes: Vec<_> = ids
             .iter()
@@ -1258,6 +1278,49 @@ mod tests {
             );
             assert_eq!(session.threads[0].unread, !mark_read);
             assert!(session.resume_read_after_search().is_none());
+        }
+    }
+
+    #[test]
+    fn reopening_an_unread_hit_during_refresh_still_marks_it_read() {
+        for dwell_ms in [0, 800] {
+            let mut session = session();
+            session.read_dwell_ms = 800;
+            session.on_key(KeyId::Char('/'), 10);
+            session.type_search("invoice");
+            let unread_hit = || {
+                let mut reply = reply(vec![row_hit("one", "m1")], None);
+                reply.rows[0].unread = true;
+                reply
+            };
+            land(&mut session, unread_hit());
+            session.on_key(KeyId::Enter, 10);
+            let first = session.on_key(KeyId::Enter, 10).read_after.unwrap();
+            assert!(session.refresh_search(Instant::now()));
+            session.on_key(KeyId::Char('h'), 10);
+            assert_eq!(session.pane, Pane::List);
+
+            session.read_dwell_ms = dwell_ms;
+            let step = session.on_key(KeyId::Enter, 10);
+            assert_eq!(session.pane, Pane::Conversation);
+            assert!(step.flags.is_none());
+            let reopened = step
+                .read_after
+                .expect("the normal open schedules mark-read");
+            assert_ne!(reopened.generation, first.generation);
+            assert!(session.read_after_dwell(first).is_none());
+            assert!(session.read_after_dwell(reopened).is_none());
+            assert!(session.threads[0].unread);
+
+            land(&mut session, unread_hit());
+            assert_eq!(
+                session.resume_read_after_search(),
+                Some(FlagEdit {
+                    ids: vec!["one".into()],
+                    change: fell_core::FlagChange::Read,
+                }),
+            );
+            assert!(!session.threads[0].unread);
         }
     }
 

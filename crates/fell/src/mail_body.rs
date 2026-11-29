@@ -4,8 +4,8 @@
 //! only text, structure, links and image references (no script, style or
 //! remote fetch survives into the document), then [`fell_render::fold_history`]
 //! marks quoted history and the signature. The view paints the result with
-//! [`crate::render::blocks_column`]. Remote images stay placeholders here: the
-//! native painter never fetches them.
+//! [`crate::render::blocks_column`]. Remote references are collected here;
+//! the reader applies image consent before scheduling downloads.
 //!
 //! None of this runs on the UI thread. The store thread reads the parts and
 //! prepares the bodies the reader could see above the message they land on,
@@ -44,6 +44,7 @@ pub struct HtmlBody {
     pub rtl: Vec<bool>,
     /// Decoded `data:` images, keyed by the document's own bytes.
     pub gallery: ImageGallery,
+    pub remote_images: Vec<String>,
 }
 
 /// One message's stored HTML, read on the store thread, to prepare elsewhere.
@@ -147,6 +148,7 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
     ));
     // Built after folding: the gallery keys images by their bytes' address.
     let gallery = ImageGallery::from_document(&folded.document);
+    let remote_images = crate::render::remote_image_sources(&folded.document);
     let texts: Vec<String> = folded
         .sections
         .iter()
@@ -178,6 +180,7 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
         fold_lines,
         rtl,
         gallery,
+        remote_images,
     }
 }
 
@@ -931,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn script_and_remote_content_never_reach_the_document() {
+    fn preparation_strips_scripts_and_only_keeps_a_reference_to_the_remote_image() {
         let body = prepare_html(
             "<p onclick=\"steal()\">Hi <a href=\"javascript:steal()\">there</a></p><script>steal()</script><style>p{background:url(https://track.test/p)}</style><img src=\"https://track.test/pixel.gif\" alt=\"Chart\">",
             &[],
@@ -941,9 +944,8 @@ mod tests {
         assert!(!text.contains("background"), "{text}");
         let debug = format!("{:?}", body.folded.document);
         assert!(!debug.contains("javascript"), "{debug}");
-        // The remote image is a reference the painter shows as blocked; it
-        // is never fetched here.
-        assert!(debug.contains("Remote(\"https://track.test/pixel.gif\")"));
+        assert_eq!(body.remote_images, ["https://track.test/pixel.gif"]);
+        assert!(body.gallery.images().next().is_none());
     }
 
     #[test]

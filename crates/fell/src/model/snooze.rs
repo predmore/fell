@@ -288,27 +288,41 @@ pub(crate) fn wake_time(now: i64, until: i64) -> String {
         "Tomorrow".into()
     } else {
         let weekday = crate::present::weekday(date.tm_wday as u8);
-        let month = crate::present::month_name((date.tm_mon + 1) as u8);
-        if today.is_some_and(|today| today.tm_year == date.tm_year) {
-            format!("{weekday} {month} {}", date.tm_mday)
-        } else {
-            format!("{weekday} {month} {} {}", date.tm_mday, date.tm_year + 1900)
-        }
+        format!("{weekday} {}", calendar_day(today, date))
     };
     format!("{day} · {:02}:{:02}", date.tm_hour, date.tm_min)
 }
 
+fn calendar_day(today: Option<libc::tm>, date: libc::tm) -> String {
+    let month = crate::present::month_name((date.tm_mon + 1) as u8);
+    if today.is_some_and(|today| today.tm_year == date.tm_year) {
+        format!("{month} {}", date.tm_mday)
+    } else {
+        format!("{month} {} {}", date.tm_mday, date.tm_year + 1900)
+    }
+}
+
 /// The shorter form of the date used in a transient status notice.
 pub(crate) fn toast_time(now: i64, until: i64) -> String {
+    compact_time(now, until, true)
+}
+
+/// The named reader label has room for a weekday or a calendar date.
+pub(crate) fn compact_header_time(now: i64, until: i64) -> String {
+    compact_time(now, until, false)
+}
+
+fn compact_time(now: i64, until: i64, notice: bool) -> String {
     let Some(date) = local_tm(until) else {
         return wake_time(now, until);
     };
+    let today = local_tm(now);
     let full = wake_time(now, until);
     if let Some(time) = full.strip_prefix("Today · ") {
         format!("today {time}")
-    } else if let Some(time) = full.strip_prefix("Tomorrow · ") {
+    } else if notice && let Some(time) = full.strip_prefix("Tomorrow · ") {
         format!("tomorrow {time}")
-    } else if local_tm(now)
+    } else if today
         .and_then(|today| at(today, 7, 0, 0))
         .is_some_and(|next_week| until < next_week)
     {
@@ -318,8 +332,11 @@ pub(crate) fn toast_time(now: i64, until: i64) -> String {
             date.tm_hour,
             date.tm_min
         )
-    } else {
+    } else if notice {
         full.replace(" · ", " ")
+    } else {
+        let day = calendar_day(today, date);
+        format!("{day} {:02}:{:02}", date.tm_hour, date.tm_min)
     }
 }
 
@@ -485,5 +502,19 @@ mod tests {
             toast_time(monday, next_monday),
             wake_time(monday, next_monday).replace(" · ", " ")
         );
+        let date = local_tm(next_monday).unwrap();
+        assert_eq!(
+            compact_header_time(monday, next_monday),
+            format!("{} 09:00", calendar_day(local_tm(monday), date))
+        );
+    }
+
+    #[test]
+    fn compact_header_time_uses_the_weekday_for_tomorrow() {
+        let local = local_tm(1_893_456_000).unwrap();
+        let monday = at(local, (8 - local.tm_wday) % 7, 10, 0).unwrap();
+        let tomorrow = preset(monday, 1).unwrap();
+        assert_eq!(toast_time(monday, tomorrow), "tomorrow 09:00");
+        assert_eq!(compact_header_time(monday, tomorrow), "Tue 09:00");
     }
 }

@@ -71,6 +71,10 @@ impl AllInboxes {
         serial
     }
 
+    pub(super) fn undo_queued(&self) -> bool {
+        self.undo_requested
+    }
+
     pub fn forget_edit(&mut self, owner: &gpui::WeakEntity<Inbox>, action: i64) {
         for entries in self
             .undo
@@ -527,13 +531,25 @@ impl Inbox {
         let preferences = (changed || self.web_mail.preferences != source.web_mail.preferences)
             .then(|| source.web_mail.preferences.clone());
         if changed {
-            // Hold only the reader painted for the account we are leaving.
-            self.waiting_all_reader = self.take_painted_reader().map(|snapshot| {
-                let now = self.motion.clock.now();
-                super::WaitingReader {
-                    snapshot: Rc::new(snapshot),
-                    dim: self.motion.motion.start(crate::motion::QUICK, now),
-                }
+            self.retain_picker_reader();
+            // Retain paint from the old mailbox while clearing its live reader state.
+            let now = self.motion.clock.now();
+            let picker_snapshot = self
+                .picker_reader
+                .as_ref()
+                .filter(|reader| self.open_thread.as_ref() == Some(&reader.thread))
+                .cloned();
+            // If the store is still busy when the picker finishes, dim the
+            // same snapshot until the replacement conversation is ready.
+            let retained = picker_snapshot
+                .map(|snapshot| (snapshot, self.motion.move_picker_exit_end().unwrap_or(now)))
+                .or_else(|| {
+                    self.take_painted_reader()
+                        .map(|reader| (Rc::new(reader), now))
+                });
+            self.waiting_all_reader = retained.map(|(snapshot, dim_at)| super::WaitingReader {
+                snapshot,
+                dim: self.motion.motion.start(crate::motion::QUICK, dim_at),
             });
             self.clear_open_message();
             self.session.leave_attachments();
@@ -925,6 +941,8 @@ impl Inbox {
             .collect();
         let key = self.selected_key();
         let removes = edit.removes_rows();
+        let picker_move = matches!(&edit, Edit::Move(_)).then(|| self.start_picker_move());
+        self.picker_move_undo.clone_from(&picker_move);
         if removes {
             self.session.picked.clear();
             self.session.visual = false;
@@ -989,7 +1007,7 @@ impl Inbox {
                         format!("Some changes were saved · {error}")
                     };
                     inbox.session.show_toast(text, true);
-                } else {
+                } else if !picker_move.as_ref().is_some_and(|undo| undo.get()) {
                     let undo = crate::keymap::binding_text(
                         &inbox.session.keymap,
                         crate::keymap::Action::Undo,
@@ -1182,6 +1200,7 @@ impl Inbox {
     }
 
     pub(super) fn undo_all(&mut self, cx: &mut Context<Self>) {
+        self.begin_picker_move_undo();
         let all = self.all_inboxes.as_mut().expect("merged inbox");
         if !all.pending.is_empty() || self.undos_in_flight > 0 {
             all.undo_requested = true;
@@ -1191,6 +1210,14 @@ impl Inbox {
             let Some(mut entries) = all.undo.pop() else {
                 self.session
                     .show_toast("Nothing to undo in All inboxes", false);
+                if !self.read_in_flight {
+                    if let Some(intent) = self.read_wanted.take() {
+                        self.request_threads(intent, cx);
+                    } else {
+                        let now = self.motion.clock.now();
+                        self.motion.resume_list(now);
+                    }
+                }
                 return;
             };
             entries.retain(|entry| all.owner(&entry.account).is_some());
@@ -1211,17 +1238,26 @@ impl Inbox {
                     let action = entry.action;
                     inbox.store.call(move |store| {
                         let (undone, restored) = store.undo_notification(&account, action)?;
-                        let key = store.folder_roles(&account).ok().and_then(|roles| {
-                            let folder = roles.name(FolderRole::Inbox);
-                            restored
-                                .iter()
-                                .filter_map(|thread| {
-                                    store.folder_key_of(&account, folder, thread).ok().flatten()
-                                })
-                                .min()
-                                .map(|key| owned_key(&account, key))
-                        });
-                        Ok::<_, fell_core::Error>((undone.kind, key))
+                        let keys = store
+                            .folder_roles(&account)
+                            .ok()
+                            .map(|roles| {
+                                let folder = roles.name(FolderRole::Inbox);
+                                restored
+                                    .iter()
+                                    .filter_map(|thread| {
+                                        store.folder_key_of(&account, folder, thread).ok().flatten()
+                                    })
+                                    .map(|key| owned_key(&account, key))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        let first = keys.iter().min().cloned();
+                        let restored = keys
+                            .into_iter()
+                            .map(|key| key.thread_id)
+                            .collect::<Vec<_>>();
+                        Ok::<_, fell_core::Error>((undone.kind, first, restored))
                     })
                 });
                 async move {
@@ -1237,20 +1273,22 @@ impl Inbox {
             let results = join_all(jobs).await;
             let _ = this.update(cx, |inbox, cx| {
                 inbox.undos_in_flight -= 1;
-                let mut restored = None;
+                let mut select = None;
+                let mut restored = Vec::new();
                 let mut failure = None;
                 let mut remaining = Vec::new();
                 let mut notice = None;
                 for (entry, result) in results {
                     match result {
-                        Some(Ok((kind, key))) => {
+                        Some(Ok((kind, key, rows))) => {
                             let text = super::undo_notice(kind, false);
                             notice = Some(if notice.is_none_or(|previous| previous == text) {
                                 text
                             } else {
                                 "Undone"
                             });
-                            restored = restored.into_iter().chain(key).min();
+                            select = select.into_iter().chain(key).min();
+                            restored.extend(rows);
                             if let Some(owner) = entry.owner.upgrade() {
                                 refresh_owner(&owner, cx);
                             }
@@ -1295,7 +1333,8 @@ impl Inbox {
                     ReadIntent {
                         changed: true,
                         refresh_open: true,
-                        select: restored,
+                        select,
+                        restored,
                         ..ReadIntent::default()
                     },
                     cx,

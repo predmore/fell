@@ -1001,7 +1001,7 @@ fn merge_image_runs(blocks: Vec<Block>) -> Vec<Block> {
     for block in blocks {
         let inlines = match &block {
             Block::Image {
-                source: source @ ImageSource::Remote(_),
+                source: source @ ImageSource::Remote { .. },
                 alt,
             } => Some(vec![Inline::Image {
                 source: source.clone(),
@@ -1036,7 +1036,7 @@ pub(crate) fn is_image_row(inlines: &[Inline]) -> bool {
     fn walk(inlines: &[Inline], images: &mut usize) -> bool {
         inlines.iter().all(|inline| match inline {
             Inline::Image {
-                source: ImageSource::Remote(_),
+                source: ImageSource::Remote { .. },
                 ..
             } => {
                 *images += 1;
@@ -1231,7 +1231,7 @@ fn lone_remote_alt(block: &Block) -> Option<&str> {
     fn inline(inline: &Inline) -> Option<&str> {
         match inline {
             Inline::Image {
-                source: ImageSource::Remote(_),
+                source: ImageSource::Remote { .. },
                 alt,
             } => Some(alt),
             Inline::Link { children, .. } => match children.as_slice() {
@@ -1243,7 +1243,7 @@ fn lone_remote_alt(block: &Block) -> Option<&str> {
     }
     match block {
         Block::Image {
-            source: ImageSource::Remote(_),
+            source: ImageSource::Remote { .. },
             alt,
         } => Some(alt),
         Block::Paragraph { inlines } => match inlines.as_slice() {
@@ -1257,7 +1257,7 @@ fn lone_remote_alt(block: &Block) -> Option<&str> {
 fn inline_alt(inline: &Inline) -> Option<&str> {
     match inline {
         Inline::Image {
-            source: ImageSource::Remote(_),
+            source: ImageSource::Remote { .. },
             alt,
         } => Some(alt),
         _ => None,
@@ -1551,7 +1551,7 @@ fn linearize(rows: Vec<Vec<Cell>>) -> Vec<Block> {
                         (inlines, image)
                     }
                     Some(Block::Image { source, alt }) => {
-                        let image = matches!(source, ImageSource::Remote(_));
+                        let image = matches!(source, ImageSource::Remote { .. });
                         (vec![Inline::Image { source, alt }], image)
                     }
                     _ => continue,
@@ -1935,10 +1935,11 @@ fn image_inline(element: &scraper::node::Element) -> Inline {
     let alt = normalize_ws(&visible(element.attr("alt").unwrap_or("")))
         .trim()
         .to_string();
-    let source = element
-        .attr("src")
-        .map(image_source)
-        .unwrap_or(ImageSource::Remote(String::new()));
+    let mut source = image_source(element.attr("src").unwrap_or_default());
+    if let ImageSource::Remote { width, height, .. } = &mut source {
+        *width = image_dimension(element, "width");
+        *height = image_dimension(element, "height");
+    }
     Inline::Image { source, alt }
 }
 
@@ -1954,7 +1955,11 @@ fn image_source(src: &str) -> ImageSource {
     if let Some(rest) = src.strip_prefix("data:") {
         return data_image(rest);
     }
-    ImageSource::Remote(src.to_string())
+    ImageSource::Remote {
+        url: src.to_owned(),
+        width: None,
+        height: None,
+    }
 }
 
 fn data_image(rest: &str) -> ImageSource {
@@ -1994,7 +1999,11 @@ fn remote_data_uri(rest: &str) -> ImageSource {
     if rest.len() > crate::MAX_DATA_IMAGE_BYTES {
         return placeholder_image("application/octet-stream".to_string());
     }
-    ImageSource::Remote(format!("data:{rest}"))
+    ImageSource::Remote {
+        url: format!("data:{rest}"),
+        width: None,
+        height: None,
+    }
 }
 
 fn placeholder_image(media_type: String) -> ImageSource {
@@ -2456,18 +2465,24 @@ fn is_decorative(element: &scraper::node::Element) -> bool {
 
 /// An image 2 px or smaller on a side: an open-tracking pixel or a spacer.
 fn is_tracking_pixel(element: &scraper::node::Element) -> bool {
-    let attr = |name: &str| {
-        element
-            .attr(name)
-            .and_then(|value| value.trim().trim_end_matches("px").parse::<f32>().ok())
-    };
-    let styled = |name: &str| {
-        style_value(element, name)
-            .and_then(|value| value.strip_suffix("px")?.trim().parse::<f32>().ok())
-    };
-    let width = attr("width").or_else(|| styled("width"));
-    let height = attr("height").or_else(|| styled("height"));
-    width.is_some_and(|w| w <= 2.0) || height.is_some_and(|h| h <= 2.0)
+    ["width", "height"]
+        .iter()
+        .any(|name| image_length_px(element, name).is_some_and(|value| value <= 2.))
+}
+
+fn image_length_px(element: &scraper::node::Element, name: &str) -> Option<f32> {
+    element
+        .attr(name)
+        .and_then(|value| value.trim().trim_end_matches("px").parse().ok())
+        .or_else(|| {
+            style_value(element, name)
+                .and_then(|value| value.strip_suffix("px")?.trim().parse().ok())
+        })
+}
+
+fn image_dimension(element: &scraper::node::Element, name: &str) -> Option<u32> {
+    let value = image_length_px(element, name)?;
+    (value.is_finite() && value > 0.).then(|| value.round().max(1.) as u32)
 }
 
 fn raw_text(node: ego_tree::NodeRef<'_, Node>) -> String {
@@ -2585,6 +2600,42 @@ pub(crate) fn block_is_empty(block: &Block) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_remote_image_dimensions_in_the_native_document() {
+        let doc = html_to_document(
+            r#"<img src="https://example.test/map.png" alt="Map" width="480" style="height: 320px">
+                <img src="https://example.test/portrait.png" alt="Portrait" width="100%">"#,
+        );
+        let [Block::Paragraph { inlines }] = doc.blocks.as_slice() else {
+            panic!("expected a paragraph, got {doc:?}");
+        };
+        assert!(
+            matches!(
+                inlines.as_slice(),
+                [
+                    Inline::Image {
+                        source: ImageSource::Remote {
+                            width: Some(480),
+                            height: Some(320),
+                            ..
+                        },
+                        ..
+                    },
+                    Inline::Text(_),
+                    Inline::Image {
+                        source: ImageSource::Remote {
+                            width: None,
+                            height: None,
+                            ..
+                        },
+                        ..
+                    },
+                ]
+            ),
+            "{doc:?}"
+        );
+    }
 
     #[test]
     fn consecutive_empty_paragraphs_and_styled_breaks_make_one_paragraph_gap() {

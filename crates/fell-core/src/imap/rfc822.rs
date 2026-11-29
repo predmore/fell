@@ -570,17 +570,21 @@ const MAX_BULK_HEADER_VALUE: usize = 2048;
 /// [`body_parts`] of raw RFC 822 bytes. Bytes that do not parse have none.
 #[cfg(test)]
 pub(crate) fn parts_from_raw(raw: &[u8]) -> MessageParts {
-    fetched_body_parts(raw, false).1
+    fetched_body_parts(raw, false, false).1
 }
 
 #[cfg(test)]
 pub(crate) fn parts_from_trusted_raw(raw: &[u8]) -> MessageParts {
-    fetched_body_parts(raw, true).1
+    fetched_body_parts(raw, true, false).1
 }
 
-pub(crate) fn fetched_body_parts(raw: &[u8], trusted: bool) -> (Option<MessageId>, MessageParts) {
+pub(crate) fn fetched_body_parts(
+    raw: &[u8],
+    trusted: bool,
+    foreground: bool,
+) -> (Option<MessageId>, MessageParts, Option<String>) {
     let Some(message) = MessageParser::new().parse(raw) else {
-        return (None, MessageParts::default());
+        return (None, MessageParts::default(), None);
     };
     let id = message
         .message_id()
@@ -590,7 +594,19 @@ pub(crate) fn fetched_body_parts(raw: &[u8], trusted: bool) -> (Option<MessageId
     if trusted {
         keep_sender_attestation(&message, &mut parts);
     }
-    (id, parts)
+    // Use the same first text-body entry as sync's body_text(0). For
+    // HTML-only mail, it is the original HTML before the reader joins parts.
+    let canonical_html = if foreground && parts.plain.is_none() {
+        message
+            .text_body()
+            .next()
+            .filter(|part| matches!(part.kind(), PartKind::Html))
+            .and_then(|part| part.text())
+            .map(|html| html.into_owned())
+    } else {
+        None
+    };
+    (id, parts, canonical_html)
 }
 
 fn keep_sender_attestation(message: &mail_parser::Message<'_>, parts: &mut MessageParts) {

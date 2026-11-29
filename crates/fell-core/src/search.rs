@@ -341,7 +341,7 @@ fn excerpt_columns() -> String {
     // the body of an HTML-only message.
     format!(
         "{EXCERPT},
-         CASE WHEN b.html IS NOT NULL
+         CASE WHEN m.keyword_body IS NULL AND b.html IS NOT NULL
                    AND {EXCERPT} = snippet(messages_fts, 3, char(1), char(2), '…', 18)
               THEN b.html END,
          b.codec"
@@ -631,7 +631,7 @@ fn rebuild_vocabulary_rows(conn: &Connection) -> Result<()> {
         interrupt_vocabulary_rebuild(index)?;
         let row = conn.query_row(
             "SELECT account_id, subject, from_name, from_email,
-                    COALESCE(body_text, snippet), to_line, cc_line, bcc_line, folders, labels
+                    COALESCE(keyword_body, body_text, snippet), to_line, cc_line, bcc_line, folders, labels
              FROM messages WHERE rowid = ?1",
             rusqlite::params![rowid],
             |row| {
