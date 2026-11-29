@@ -7459,11 +7459,6 @@ fn shell(
             if !inbox.dragging {
                 return;
             }
-            if event.pressed_button != Some(MouseButton::Left) {
-                // Released outside the window, where the root saw no mouse-up.
-                inbox.end_divider_drag(cx);
-                return;
-            }
             let width = f32::from(window.viewport_size().width).max(1.0);
             let x = f32::from(event.position.x);
             inbox.split_shift = None;
@@ -7471,12 +7466,14 @@ fn shell(
             inbox.split = (x / width).clamp(0.22, 0.52);
             cx.notify();
         }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|inbox, _: &MouseUpEvent, _, cx| inbox.end_divider_drag(cx)),
-        )
-        // GPUI only reports a release over the root; one outside the window
-        // ends the drag here.
+        // The left button's release ends a divider drag: in the capture
+        // phase, so a child that stops the event cannot keep it alive, and
+        // outside the window. Other buttons never end it.
+        .capture_any_mouse_up(cx.listener(|inbox, event: &MouseUpEvent, _, cx| {
+            if inbox.dragging && event.button == MouseButton::Left {
+                inbox.end_divider_drag(cx);
+            }
+        }))
         .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(|inbox, _: &MouseUpEvent, _, cx| {
