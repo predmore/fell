@@ -360,6 +360,8 @@ pub struct PickerChoice {
 #[derive(Clone, Debug, Default)]
 struct LabelSelection {
     ids: Vec<String>,
+    requested: usize,
+    unavailable: Option<String>,
     subject: Option<String>,
     counts: Option<HashMap<String, usize>>,
     waiting_to_open: bool,
@@ -767,11 +769,15 @@ impl Session {
                 let row = self
                     .cursor_thread()
                     .filter(|row| self.in_drafts() && row.not_on_server)?;
-                Some(if row.server_save_failed {
-                    &*DRAFT_SAVE_FAILED
-                } else {
-                    &*DRAFT_NOT_ON_SERVER
-                })
+                Some(
+                    if let Some(notice) = row.draft_attachment_notice.as_deref() {
+                        notice
+                    } else if row.server_save_failed {
+                        &*DRAFT_SAVE_FAILED
+                    } else {
+                        &*DRAFT_NOT_ON_SERVER
+                    },
+                )
             })
             .or(self.all_inboxes_read_notice.as_ref())
     }
@@ -854,11 +860,21 @@ impl Session {
             return None;
         }
         match self.folder_intent {
-            FolderIntent::Label => match self.label_selection.ids.as_slice() {
-                [] => None,
-                [_] => self.label_selection.subject.clone(),
-                ids => Some(format!("{} conversations", ids.len())),
-            },
+            FolderIntent::Label => {
+                let selection = &self.label_selection;
+                if self.all_inboxes && selection.ids.len() < selection.requested {
+                    let count = format!("{} of {}", selection.ids.len(), selection.requested);
+                    return Some(match &selection.unavailable {
+                        Some(unavailable) => format!("{count} · {unavailable}"),
+                        None => format!("{count} conversations"),
+                    });
+                }
+                match selection.ids.as_slice() {
+                    [] => None,
+                    [_] => selection.subject.clone(),
+                    ids => Some(format!("{} conversations", ids.len())),
+                }
+            }
             FolderIntent::Move => self.move_selection.as_ref()?.subject.clone(),
             FolderIntent::Go
             | FolderIntent::Account
@@ -896,6 +912,7 @@ impl Session {
     pub fn load_label_targets(
         &mut self,
         result: Result<HashMap<String, fell_core::store::ThreadLabels>, String>,
+        unavailable: &[String],
     ) -> Step {
         if !self.label_picker_active() {
             return Step::default();
@@ -921,6 +938,12 @@ impl Session {
         if let [id] = selection.ids.as_slice() {
             selection.subject = Some(targets[id].subject.clone());
         }
+        selection.unavailable = match unavailable {
+            [] => None,
+            [one] => Some(format!("{one} unavailable")),
+            [first, second] => Some(format!("{first}, {second} unavailable")),
+            accounts => Some(format!("{} accounts unavailable", accounts.len())),
+        };
         let mut counts = HashMap::new();
         for id in &selection.ids {
             for label in &targets[id].labels {
@@ -928,7 +951,12 @@ impl Session {
             }
         }
         selection.counts = Some(counts);
-        if let Some(name) = selection.pending_choice.take() {
+        // A queued Enter was made before the narrower scope could be shown.
+        if let Some(name) = selection
+            .pending_choice
+            .take()
+            .filter(|_| unavailable.is_empty())
+        {
             self.apply_picker_choice(name)
         } else {
             Step::default()
@@ -3209,6 +3237,7 @@ impl Session {
                         .flatten()
                         .map(|row| row.subject.clone());
                     self.label_selection = LabelSelection {
+                        requested: targets.len(),
                         ids: targets,
                         subject,
                         waiting_to_open: true,
@@ -3470,6 +3499,8 @@ impl Session {
                 }
             }
             Action::ToggleWebView
+            | Action::PanWebLeft
+            | Action::PanWebRight
             | Action::AllowMessageImages
             | Action::AllowSenderImages
             | Action::BlockSenderImages => {
@@ -4048,10 +4079,7 @@ impl Session {
             {
                 Banner {
                     title: "No drafts".into(),
-                    hint: format!(
-                        "{} compose · gi inbox",
-                        keymap::binding_text(&self.keymap, Action::Compose)
-                    ),
+                    hint: String::new(),
                 }
             }
             SyncKind::FixtureOffline | SyncKind::LocalOffline | SyncKind::Synced { .. } => Banner {
@@ -4274,6 +4302,7 @@ mod tests {
             server_draft: None,
             not_on_server: false,
             server_save_failed: false,
+            draft_attachment_notice: None,
         }
     }
 
@@ -4459,7 +4488,7 @@ mod tests {
 
     fn load_test_label_targets(session: &mut Session) -> Step {
         let ids = session.label_target_ids();
-        session.load_label_targets(Ok(session
+        let targets = session
             .threads
             .iter()
             .filter(|row| ids.contains(&row.id))
@@ -4472,7 +4501,8 @@ mod tests {
                     },
                 )
             })
-            .collect()))
+            .collect();
+        session.load_label_targets(Ok(targets), &[])
     }
 
     #[test]
@@ -4532,7 +4562,7 @@ mod tests {
         session.open_label_picker();
         session.on_key(KeyId::Enter, 10);
 
-        let step = session.load_label_targets(Err("Store unavailable".into()));
+        let step = session.load_label_targets(Err("Store unavailable".into()), &[]);
         assert!(step.labels.is_none());
         assert_eq!(session.visible_overlay(), Overlay::None);
         let toast = session.toast.as_ref().unwrap();
@@ -4697,7 +4727,7 @@ mod tests {
             assert!(session.on_key(KeyId::Char('l'), 10).read_label_targets);
             let ids = session.label_target_ids();
             assert_eq!(ids, [last.as_str(), first.as_str()]);
-            session.load_label_targets(Ok(store.thread_labels(&account.id, ids).unwrap()));
+            session.load_label_targets(Ok(store.thread_labels(&account.id, ids).unwrap()), &[]);
             assert_eq!(session.picker_choices()[0].mark, mark);
             let edit = session.on_key(KeyId::Enter, 10).labels.unwrap();
             assert_eq!(edit.ids, [last.as_str(), first.as_str()]);
@@ -4762,7 +4792,7 @@ mod tests {
             .unwrap();
         let subject = targets[remaining.thread_id.as_str()].subject.clone();
         assert_eq!(targets.len(), 1);
-        session.load_label_targets(Ok(targets));
+        session.load_label_targets(Ok(targets), &[]);
         assert_eq!(session.label_target_subject(), Some(subject.as_str()));
         let edit = session.on_key(KeyId::Enter, 10).labels.unwrap();
         assert_eq!(edit.ids, [remaining.thread_id.as_str()]);
@@ -6259,14 +6289,13 @@ mod tests {
             "No conversations in field notes"
         );
 
-        // An empty drafts list says how to start one.
+        // An empty Drafts list needs only its title.
         session.folder = "Drafts".into();
         let banner = session
             .list_banner(&session.folder, session.label_scope.as_deref())
             .unwrap();
         assert_eq!(banner.title, "No drafts");
-        assert!(banner.hint.starts_with("c compose"), "{}", banner.hint);
-        assert!(banner.hint.contains("gi"));
+        assert!(banner.hint.is_empty());
         session.sync = SyncKind::FirstSync;
         let banner = session
             .list_banner(&session.folder, session.label_scope.as_deref())
@@ -6605,6 +6634,7 @@ mod tests {
                 server_draft: None,
                 not_on_server: false,
                 server_save_failed: false,
+                draft_attachment_notice: None,
                 ..dated(id, date)
             })
             .collect();

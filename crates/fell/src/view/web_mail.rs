@@ -1,5 +1,7 @@
 //! Conversation policy and snapshots for received HTML.
 
+mod pan;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -14,7 +16,7 @@ use gpui::{
 };
 
 use super::{ConvMessage, FontOpt, Inbox, Pane, Rich, Theme};
-use crate::keymap::{self, Action};
+use crate::keymap::{self, Action, KeyId};
 use crate::mail_body::HtmlBody;
 use crate::model::Session;
 use crate::motion::{self, Motion, Transition};
@@ -45,12 +47,16 @@ const CONTINUATION_FEEDBACK: Duration = Duration::from_millis(100);
 #[derive(Default)]
 pub(super) struct Reader {
     pub reading: ReadingDefaults,
+    pub viewport_width: Option<i32>,
     pub trusted_delivery: bool,
     pub preferences: HashMap<String, (Option<bool>, bool)>,
     allowed_once: HashMap<String, (Option<String>, Weak<WebMail>)>,
     show_images_for: HashMap<String, (Option<String>, Weak<WebMail>)>,
     show_native_for: HashSet<String>,
-    fit_wide_for: HashMap<String, Weak<WebMail>>,
+    wide_for: HashMap<String, Weak<WebMail>>,
+    pans: HashMap<String, pan::Pan>,
+    pub(super) pan_focus: Option<String>,
+    pub(super) device_scale: f32,
     continue_at: HashMap<String, ContinueAt>,
     pending: Option<Pending>,
     cache: VecDeque<Cached>,
@@ -176,7 +182,7 @@ struct MeasuredHeight {
     mail: Weak<WebMail>,
     width: i32,
     images: bool,
-    fit_wide: bool,
+    wide_device_scale: Option<f32>,
     text: Option<WebTextStyle>,
     height: f32,
 }
@@ -186,7 +192,7 @@ impl MeasuredHeight {
         self.id == key.id
             && self.width == key.width
             && self.images == key.images
-            && self.fit_wide == key.fit_wide
+            && self.wide_device_scale == key.wide_device_scale
             && self.text == key.text
             && Weak::ptr_eq(&self.mail, &Arc::downgrade(&key.mail))
     }
@@ -202,7 +208,7 @@ struct Key {
     background: Option<u32>,
     text: Option<WebTextStyle>,
     images: bool,
-    fit_wide: bool,
+    wide_device_scale: Option<f32>,
     folds_open: bool,
 }
 
@@ -226,7 +232,7 @@ impl Key {
             && self.scheme == other.scheme
             && self.background == other.background
             && self.text == other.text
-            && self.fit_wide == other.fit_wide
+            && self.wide_device_scale == other.wide_device_scale
             && (self.folds_open == other.folds_open || self.mail.mapped_history())
     }
 
@@ -259,6 +265,8 @@ struct Shown {
     sender: Option<String>,
     picture_key: Option<Key>,
     body: Body,
+    pan_left: f32,
+    native_overflow: Option<NativeOverflow>,
     outgoing: Option<Body>,
     fade: Option<Transition>,
     renderer_painted: Option<Rc<Cell<Option<Instant>>>>,
@@ -266,6 +274,7 @@ struct Shown {
     height: Rc<Cell<Option<f32>>>,
     from_height: Option<f32>,
     placeholder_height: f32,
+    placeholder_resize: Option<(f32, Transition)>,
     prompt: Option<Prompt>,
     outgoing_prompts: Vec<(Prompt, f32)>,
     prompt_from: f32,
@@ -276,6 +285,12 @@ struct Shown {
     reserves_tag: bool,
     image_consent: bool,
     native_wrapping: Option<NativeWrapping>,
+}
+
+struct NativeOverflow {
+    width: i32,
+    text: Option<WebTextStyle>,
+    too_wide: bool,
 }
 
 impl Shown {
@@ -301,6 +316,8 @@ impl Shown {
             sender: None,
             picture_key: None,
             body,
+            pan_left: 0.,
+            native_overflow: None,
             outgoing: None,
             fade: None,
             renderer_painted: None,
@@ -308,6 +325,7 @@ impl Shown {
             height: Rc::default(),
             from_height: None,
             placeholder_height: 100.,
+            placeholder_resize: None,
             prompt,
             outgoing_prompts: Vec::new(),
             prompt_from: 0.,
@@ -331,6 +349,10 @@ impl Shown {
     ) {
         self.reserves_tag |= web;
         if !self.body.same_as(&body) {
+            if self.placeholder_resize.is_some() && matches!(self.body, Body::Placeholder) {
+                self.placeholder_height = self.placeholder_height(now);
+                self.placeholder_resize = None;
+            }
             let renderer_change = self.body.is_web() != body.is_web();
             self.outgoing = Some(std::mem::replace(&mut self.body, body));
             self.from_height = self.height.get();
@@ -453,6 +475,34 @@ impl Shown {
         self.body.is_colorless() || self.outgoing.as_ref().is_some_and(Body::is_colorless)
     }
 
+    fn placeholder_height(&self, now: Instant) -> f32 {
+        self.placeholder_resize
+            .map_or(self.placeholder_height, |(from, resize)| {
+                motion::lerp(
+                    from,
+                    self.placeholder_height,
+                    motion::ease_out(resize.linear(now)),
+                )
+            })
+    }
+
+    fn reserve_placeholder(&mut self, height: f32, motion: Motion, now: Instant) {
+        if !motion.enabled() {
+            self.placeholder_resize = None;
+        }
+        if self.placeholder_height == height {
+            return;
+        }
+        let from = self.placeholder_height(now);
+        self.placeholder_height = height;
+        self.placeholder_resize =
+            if matches!(self.body, Body::Placeholder) && self.height.get().is_some() {
+                motion.start(motion::FADE, now).map(|resize| (from, resize))
+            } else {
+                None
+            };
+    }
+
     fn frame(&self, now: Instant) -> Frame {
         let linear = if self.renderer_painted.is_some() {
             0.
@@ -496,6 +546,10 @@ impl Shown {
         let [incoming_alpha, outgoing_alpha] = self.prompt_opacities(prompt_progress, now);
         Frame {
             body: self.body.clone(),
+            pan_left: self.pan_left,
+            pan_focused: false,
+            panning: false,
+            offer_wide: false,
             outgoing: self.outgoing.clone(),
             body_alpha,
             height_progress,
@@ -523,7 +577,11 @@ impl Shown {
                 .then(|| motion::lerp(previous_tag, current_tag, progress)),
             height: Some(self.height.clone()),
             from_height: self.from_height,
-            placeholder_height: self.placeholder_height,
+            placeholder_height: self.placeholder_height(now),
+            placeholder_resizing: matches!(self.body, Body::Placeholder)
+                && self
+                    .placeholder_resize
+                    .is_some_and(|(_, resize)| resize.running(now)),
             image_consent: self.image_consent,
         }
     }
@@ -599,6 +657,10 @@ impl Body {
 
 pub(super) struct Frame {
     pub body: Body,
+    pub(super) pan_left: f32,
+    pub(super) pan_focused: bool,
+    panning: bool,
+    offer_wide: bool,
     pub outgoing: Option<Body>,
     pub body_alpha: [f32; 2],
     pub height_progress: f32,
@@ -615,10 +677,24 @@ pub(super) struct Frame {
     pub height: Option<Rc<Cell<Option<f32>>>>,
     pub from_height: Option<f32>,
     pub placeholder_height: f32,
+    placeholder_resizing: bool,
     pub image_consent: bool,
 }
 
 impl Frame {
+    pub(super) fn view_action(&self, width: f32) -> Option<&'static str> {
+        match &self.body {
+            Body::Web(picture)
+                if !picture.clipped
+                    && (picture.wide || picture.display_width(width) < 0.8 * picture.css_width) =>
+            {
+                Some("Simple view")
+            }
+            Body::Native if self.offer_wide => Some("Wide view"),
+            _ => None,
+        }
+    }
+
     pub(super) fn has_continuation_row(&self) -> bool {
         std::iter::once(&self.body)
             .chain(&self.outgoing)
@@ -626,7 +702,7 @@ impl Frame {
     }
 
     pub(super) fn body_animating(&self) -> bool {
-        self.height_progress < 1.0
+        self.height_progress < 1.0 || self.placeholder_resizing
     }
 
     pub(super) fn owns_body(&self) -> bool {
@@ -634,8 +710,10 @@ impl Frame {
     }
 
     pub(super) fn animating(&self) -> bool {
-        self.warming_native
+        self.panning
+            || self.warming_native
             || self.fading
+            || self.placeholder_resizing
             || self
                 .prompt
                 .as_ref()
@@ -815,7 +893,9 @@ impl Reader {
                 inset: body.suggested == RenderMode::Web,
             }),
             images,
-            fit_wide: self.fitting_wide(&message.id, body),
+            wide_device_scale: self
+                .showing_wide(&message.id, body)
+                .then_some(self.device_scale.max(1.)),
             folds_open: background.is_none() && folds_open && body.folded.has_folds(),
         }
     }
@@ -829,7 +909,7 @@ impl Reader {
 
     fn prefers_web(&self, id: &str, sender: Option<&str>, body: &HtmlBody) -> bool {
         !self.show_native_for.contains(id)
-            && (self.fitting_wide(id, body)
+            && (self.showing_wide(id, body)
                 || self
                     .show_images_for
                     .get(id)
@@ -840,16 +920,57 @@ impl Reader {
                     .unwrap_or(self.reading.web_view_for_bulk && body.suggested == RenderMode::Web))
     }
 
-    fn fitting_wide(&self, id: &str, body: &HtmlBody) -> bool {
-        self.fit_wide_for
+    fn showing_wide(&self, id: &str, body: &HtmlBody) -> bool {
+        self.wide_for
             .get(id)
             .is_some_and(|mail| Weak::ptr_eq(mail, &Arc::downgrade(&body.web)))
     }
 
     pub(super) fn close_thread(&mut self) {
         self.show_native_for.clear();
-        self.fit_wide_for.clear();
+        self.wide_for.clear();
+        self.pans.clear();
+        self.pan_focus = None;
         self.continue_at.clear();
+    }
+
+    pub(super) fn settle_pans(&mut self) {
+        for pan in self.pans.values_mut() {
+            pan.settle();
+        }
+    }
+
+    pub(super) fn pan_focused(&self) -> bool {
+        self.pan_focus
+            .as_ref()
+            .and_then(|id| self.pans.get(id))
+            .is_some_and(pan::Pan::can_pan)
+    }
+
+    pub(super) fn pan_key(&mut self, key: KeyId) -> Option<Action> {
+        let focused = self.pan_focused();
+        match key {
+            KeyId::Char('h') if focused => Some(Action::PanWebLeft),
+            KeyId::Char('l') if focused => Some(Action::PanWebRight),
+            KeyId::Left
+            | KeyId::Right
+            | KeyId::Up
+            | KeyId::Down
+            | KeyId::Char('j' | 'k' | '0'..='9')
+            | KeyId::Ctrl('d' | 'u') => None,
+            _ => {
+                self.pan_focus = None;
+                None
+            }
+        }
+    }
+
+    pub(super) fn pan_scroll_key(&self, key: KeyId) -> KeyId {
+        match (self.pan_focused(), key) {
+            (true, KeyId::Char('j')) => KeyId::Down,
+            (true, KeyId::Char('k')) => KeyId::Up,
+            _ => key,
+        }
     }
 
     pub(super) fn interrupt_continuation(&mut self) {
@@ -939,16 +1060,23 @@ impl Reader {
     }
 
     fn too_wide(&self, key: &Key) -> bool {
-        self.entry(key)
+        if let Some(entry) = self
+            .entry(key)
             .or_else(|| self.cache.iter().find(|cached| cached.key.same_raster(key)))
-            .map_or_else(
-                || {
-                    key.mail
-                        .estimated_height_with_style(key.width as f32, key.text.as_ref())
-                        .is_none()
-                },
-                |entry| entry.too_wide,
-            )
+        {
+            return entry.too_wide;
+        }
+        if let Some(shown) = self.shown.get(&key.id)
+            && Weak::ptr_eq(&shown.mail, &Arc::downgrade(&key.mail))
+            && let Some(overflow) = &shown.native_overflow
+            && overflow.width == key.width
+            && overflow.text == key.text
+        {
+            return overflow.too_wide;
+        }
+        key.mail
+            .estimated_height_with_style(key.width as f32, key.text.as_ref())
+            .is_none()
     }
 
     fn image(&self, key: &Key) -> Option<(Snapshot, Key)> {
@@ -1097,7 +1225,17 @@ impl Reader {
         let task = cx.spawn(async move |this, cx| {
             let width = fetch.width;
             let background = fetch.background;
-            let fit_wide = fetch.fit_wide;
+            let wide_device_scale = fetch.wide_device_scale;
+            if fetch.mail.has_grouped_layouts() {
+                let mail = fetch.mail.clone();
+                if cx
+                    .background_spawn(async move { mail.prepare_width(width) })
+                    .await
+                {
+                    // Reserve the corrected height before any image download.
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            }
             let (html, image_failure) = cx
                 .background_spawn(async move {
                     if fetch.images {
@@ -1122,7 +1260,7 @@ impl Reader {
                 html,
                 width,
                 background,
-                fit_wide,
+                wide_device_scale,
             })
             .await;
             let _ = this.update(cx, |inbox, cx| {
@@ -1227,7 +1365,11 @@ impl Reader {
                 .map(|(id, shown)| (id.clone(), shown.frame(now)))
                 .collect();
         };
-        let width = width.round().clamp(1., 1600.) as i32;
+        let card_width = width;
+        let width = card_width.round().clamp(1., 1600.) as i32;
+        if self.pan_focus.as_deref() != messages.get(cursor).map(|message| message.id.as_str()) {
+            self.pan_focus = None;
+        }
         let mut native_keys = Vec::new();
         let mut queue: Vec<_> = messages
             .iter()
@@ -1286,7 +1428,7 @@ impl Reader {
             if let (Some(key), Body::Web(picture), None) =
                 (&shown.picture_key, &shown.body, shown.fade)
             {
-                let height = picture.height * key.width as f32 / picture.width
+                let height = picture.display_height(key.width as f32)
                     + if picture.clipped {
                         crate::render::CLIP_NOTICE_HEIGHT
                     } else {
@@ -1307,7 +1449,7 @@ impl Reader {
                         mail: Arc::downgrade(&key.mail),
                         width: key.width,
                         images: key.images,
-                        fit_wide: key.fit_wide,
+                        wide_device_scale: key.wide_device_scale,
                         text: key.text.clone(),
                         height,
                     });
@@ -1366,7 +1508,7 @@ impl Reader {
                 None
             };
             too_wide |= web
-                && !key.fit_wide
+                && key.wide_device_scale.is_none()
                 && entry.is_none()
                 && image.is_none()
                 && placeholder_height.is_none();
@@ -1374,9 +1516,12 @@ impl Reader {
             // the pane width while the worker confirms the document width.
             let wait = placeholder_height.is_some() && !large;
             let stored = placeholder_height.is_some() && large;
+            let check_native = !web && index == cursor && key.wide_device_scale.is_none();
+            let offer_wide = key.wide_device_scale.is_none()
+                && (too_wide || check_native && self.too_wide(&key));
             let verified = self.verified(body, key.sender.as_deref());
             let always = verified && self.known_sender(key.sender.as_deref()).1;
-            let prompt = if too_wide && key.fit_wide {
+            let prompt = if too_wide && key.wide_device_scale.is_some() {
                 Some(Prompt::RasterTooWide { always })
             } else if too_wide {
                 self.image_prompt(&key, false, verified, always)
@@ -1404,6 +1549,19 @@ impl Reader {
             } else if shown.sender.is_none() {
                 // Learn the sender without dropping an existing raster.
                 shown.sender.clone_from(&key.sender);
+            }
+            if check_native
+                && shown.native_overflow.as_ref().is_none_or(|prior| {
+                    prior.width != key.width
+                        || prior.text != key.text
+                        || prior.too_wide != offer_wide
+                })
+            {
+                shown.native_overflow = Some(NativeOverflow {
+                    width: key.width,
+                    text: key.text.clone(),
+                    too_wide: offer_wide,
+                });
             }
             if self
                 .continue_at
@@ -1452,7 +1610,7 @@ impl Reader {
                     frames.insert(message.id.clone(), frame);
                     continue;
                 }
-                self.fit_wide_for.remove(&message.id);
+                self.wide_for.remove(&message.id);
             }
             if !key.mail.mapped_history()
                 && shown
@@ -1472,7 +1630,9 @@ impl Reader {
             } else if web
                 && !failed
                 && shown.picture_key.as_ref().is_some_and(|picture| {
-                    picture.same_raster(&key) && (!picture.images || key.images)
+                    (picture.same_raster(&key)
+                        || picture.wide_device_scale.is_some() && key.wide_device_scale.is_some())
+                        && (!picture.images || key.images)
                 })
             {
                 shown.body.clone()
@@ -1490,13 +1650,31 @@ impl Reader {
                 Body::Native
             };
             if let Some(height) = placeholder_height {
-                shown.placeholder_height = height;
+                shown.reserve_placeholder(height, motion, now);
             }
             shown.start_painted_fade(motion, now, real);
             shown.update(next, prompt, web, motion, now);
             shown.retry_until = retry_until;
             shown.image_consent = key.images;
+            let mut panning = false;
+            let mut can_pan = false;
+            if let Body::Web(picture) = &shown.body
+                && picture.wide
+            {
+                let pan = self.pans.entry(message.id.clone()).or_default();
+                pan.layout(card_width, picture.css_width, now);
+                can_pan = pan.can_pan();
+                (shown.pan_left, panning) = pan.drawn(now);
+            }
+            if (failed || matches!(shown.body, Body::Web(_)) && !can_pan)
+                && self.pan_focus.as_deref() == Some(&message.id)
+            {
+                self.pan_focus = None;
+            }
             let mut frame = shown.frame(now);
+            frame.pan_focused = can_pan && self.pan_focus.as_deref() == Some(&message.id);
+            frame.panning = panning;
+            frame.offer_wide = offer_wide;
             frame.preparing_continuation = self
                 .continue_at
                 .get(&message.id)
@@ -1517,6 +1695,7 @@ impl Reader {
             frames.insert(message.id.clone(), frame);
         }
         self.shown.retain(|id, _| frames.contains_key(id));
+        self.pans.retain(|id, _| self.wide_for.contains_key(id));
         // Keep a one-time snapshot eligible for reuse while its card is native.
         keys.extend(native_keys);
         self.prune_cache(&keys, |image| cx.drop_image(image, None));
@@ -1604,6 +1783,80 @@ impl Inbox {
             && (action != Action::ToggleWebView || !self.web_mail.continue_at.contains_key(id))
     }
 
+    pub(super) fn pan_web(&mut self, direction: f32, cx: &mut Context<Self>) {
+        if (self.session.pane != Pane::Conversation && !self.conv_layout_current)
+            || !self.search_conversation_live()
+            || self.open_thread != self.session.cursor_id
+        {
+            return;
+        }
+        let target = reading_key_target(&self.session);
+        if let Some(pan) = target.and_then(|id| self.web_mail.pans.get_mut(id)) {
+            let now = self.motion.clock.now();
+            if pan.step(direction, self.motion.motion, now) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn reveal_wide_link(&mut self, id: &str, span: (f32, f32)) {
+        if let Some(pan) = self.web_mail.pans.get_mut(id) {
+            pan.reveal(span, self.motion.motion, self.motion.clock.now());
+        }
+    }
+
+    pub(super) fn focus_wide_web(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        if !self.can_use_html_action(id, Action::ToggleWebView)
+            || !self.web_mail.pans.get(id).is_some_and(pan::Pan::can_pan)
+        {
+            return false;
+        }
+        let Some(index) = self
+            .session
+            .messages
+            .iter()
+            .position(|message| message.id == id)
+        else {
+            return false;
+        };
+        self.cancel_pending_keys(cx);
+        self.focus_message(index);
+        self.web_mail.pan_focus = Some(id.to_owned());
+        cx.notify();
+        true
+    }
+
+    pub(super) fn scroll_wide_web(
+        &mut self,
+        id: &str,
+        event: &gpui::ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.overlay != super::Overlay::None
+            || !self.search_conversation_live()
+            || self.open_thread != self.session.cursor_id
+        {
+            return;
+        }
+        let delta = event.delta.pixel_delta(px(32.));
+        let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+        let horizontal = if x.abs() > y.abs() {
+            x
+        } else if event.modifiers.shift {
+            y
+        } else {
+            return;
+        };
+        if horizontal != 0.
+            && let Some(pan) = self.web_mail.pans.get_mut(id).filter(|pan| pan.can_pan())
+            && pan.scroll(-horizontal, self.motion.clock.now())
+        {
+            self.reader_links.clear_hover();
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
     pub(super) fn click_html_action(&mut self, id: &str, action: Action, cx: &mut Context<Self>) {
         if !self.can_use_html_action(id, action) {
             return;
@@ -1614,6 +1867,7 @@ impl Inbox {
             .iter()
             .position(|m| m.id == id && m.expanded)
         {
+            self.cancel_pending_keys(cx);
             self.focus_message(index);
             self.html_reading_action(id, action, cx);
             cx.notify();
@@ -1700,8 +1954,9 @@ impl Inbox {
                 cx.notify();
                 return;
             }
-            if self.web_mail.fitting_wide(id, &body) {
-                self.web_mail.fit_wide_for.remove(id);
+            if self.web_mail.showing_wide(id, &body) {
+                self.web_mail.wide_for.remove(id);
+                self.web_mail.pan_focus = None;
                 self.web_mail.show_images_for.remove(id);
                 self.web_mail.show_native_for.insert(id.to_owned());
                 cx.notify();
@@ -1720,8 +1975,18 @@ impl Inbox {
             }) {
                 self.web_mail.clear_native_override(id);
                 self.web_mail
-                    .fit_wide_for
+                    .wide_for
                     .insert(id.to_owned(), Arc::downgrade(&body.web));
+                self.web_mail.pans.remove(id);
+                // A list shortcut can target another card while the current
+                // reader header still owns the vertical anchor.
+                if self.session.pane == Pane::List && self.session.message_cursor == index {
+                    self.focus_message(index);
+                    self.hold_html_reader_position();
+                }
+                if self.session.pane == Pane::Conversation {
+                    self.web_mail.pan_focus = Some(id.to_owned());
+                }
                 cx.notify();
                 return;
             }
@@ -2294,6 +2559,8 @@ mod tests {
             ])),
             width: width as f32,
             height: height as f32,
+            css_width: width as f32,
+            wide: false,
             clipped: false,
             document_height: height as f32,
             resume_heading: None,
@@ -2543,7 +2810,7 @@ mod tests {
             text: None,
             folds_open: false,
             images: false,
-            fit_wide: false,
+            wide_device_scale: None,
         };
         let second_key = Key {
             id: "second-account".into(),
@@ -2774,6 +3041,30 @@ mod tests {
     }
 
     #[test]
+    fn a_refined_placeholder_resizes_from_the_painted_height() {
+        let now = Instant::now();
+        let mut shown = Shown::new(Weak::new(), None, true, false, None);
+        let motion = Motion::new(true);
+        shown.reserve_placeholder(200., motion, now);
+        assert_eq!(shown.frame(now).placeholder_height, 200.);
+
+        shown.height.set(Some(200.));
+        shown.reserve_placeholder(700., motion, now);
+        let start = shown.frame(now);
+        assert_eq!(start.placeholder_height, 200.);
+        assert!(start.body_animating());
+        let middle = now + motion::FADE / 2;
+        let height = shown.frame(middle).placeholder_height;
+        assert!((200. ..700.).contains(&height));
+
+        shown.reserve_placeholder(500., motion, middle);
+        assert_eq!(shown.frame(middle).placeholder_height, height);
+        shown.reserve_placeholder(500., Motion::new(false), middle);
+        assert_eq!(shown.frame(middle).placeholder_height, 500.);
+        assert!(!shown.frame(middle).body_animating());
+    }
+
+    #[test]
     fn switching_renderers_fades_through_while_loading_images_keeps_the_old_snapshot() {
         let now = Instant::now();
         let motion = Motion::new(true);
@@ -2922,6 +3213,133 @@ mod tests {
     }
 
     #[test]
+    fn shift_wheel_pans_by_the_dominant_axis() {
+        assert_eq!(shift_wheel_over_wide_card(false), (80., px(0.)));
+    }
+
+    #[test]
+    fn shift_wheel_at_the_pan_edge_scrolls_the_parent() {
+        assert_eq!(shift_wheel_over_wide_card(true), (1600., px(-40.)));
+    }
+
+    fn shift_wheel_over_wide_card(start_at_edge: bool) -> (f32, gpui::Pixels) {
+        use gpui::{Entity, Modifiers, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent};
+        use gpui::{VisualTestContext, point};
+
+        struct ReaderScroll {
+            inbox: Entity<Inbox>,
+            scroll: ScrollHandle,
+            pan_left: Rc<Cell<Option<f32>>>,
+            start_at_edge: bool,
+        }
+
+        impl Render for ReaderScroll {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let inbox = self.inbox.clone();
+                let pan_left = self.pan_left.clone();
+                let start_at_edge = self.start_at_edge;
+                div()
+                    .id("wide-scroll-test")
+                    .w(px(400.))
+                    .h(px(300.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(800.))
+                            .on_scroll_wheel(move |event, _, cx| {
+                                inbox.update(cx, |inbox, cx| {
+                                    split_view(inbox);
+                                    let now = inbox.motion.clock.now();
+                                    let pan =
+                                        inbox.web_mail.pans.entry("older".into()).or_default();
+                                    pan.layout(400., 2400., now);
+                                    if start_at_edge {
+                                        pan.scroll(800., now);
+                                    }
+                                    inbox.scroll_wide_web("older", event, cx);
+                                    let pan = inbox.web_mail.pans.get_mut("older").unwrap();
+                                    pan_left.set(Some(pan.drawn(now).0));
+                                });
+                            }),
+                    )
+            }
+        }
+
+        let (mut app, handle) = super::super::tests::pending_inbox();
+        let inbox = handle.root(&mut app).unwrap();
+        let scroll = ScrollHandle::new();
+        let pan_left = Rc::new(Cell::new(None));
+        let scroller = app.add_window(|_, _| ReaderScroll {
+            inbox,
+            scroll: scroll.clone(),
+            pan_left: pan_left.clone(),
+            start_at_edge,
+        });
+        let mut view = VisualTestContext::from_window(*scroller, &app);
+        view.update(|window, app| window.draw(app).clear());
+        assert!(scroll.max_offset().height >= px(40.));
+        view.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(-2.), px(-40.))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            ..ScrollWheelEvent::default()
+        });
+
+        (
+            pan_left.get().expect("wheel reached the card"),
+            scroll.offset().y,
+        )
+    }
+
+    #[test]
+    fn opening_a_wide_preview_keeps_the_selected_message_anchored() {
+        use gpui::VisualTestContext;
+
+        let (mut app, handle) = super::super::tests::pending_inbox();
+        handle
+            .update(&mut app, |inbox, _, _| {
+                split_view(inbox);
+                inbox.session.message_cursor = 0;
+                inbox.reveal = super::super::Reveal::Reading { selected: true };
+                inbox.session.messages[1].rich =
+                    Rich::Html(Arc::new(crate::mail_body::prepare_html(
+                        "<table width='4000'><tr><td>Wide newsletter</td></tr></table>",
+                        &[("Precedence".into(), "bulk".into())],
+                    )));
+            })
+            .unwrap();
+        let mut view = VisualTestContext::from_window(*handle, &app);
+        view.update(|window, app| window.draw(app).clear());
+        handle
+            .update(&mut app, |inbox, _, cx| {
+                assert_eq!(reading_key_target(&inbox.session), Some("newer"));
+                let before = ScrollAnchor::capture_message(
+                    &inbox.conv_scroll,
+                    0,
+                    usize::from(inbox.conv_note_slot),
+                )
+                .expect("selected header is visible");
+                inbox.html_reading_key_action(Action::ToggleWebView, cx);
+
+                assert_eq!(inbox.session.pane, Pane::List);
+                assert_eq!(inbox.session.message_cursor, 0);
+                let landing = inbox
+                    .hold_landing()
+                    .expect("selected header stays anchored");
+                assert_eq!(landing.index, before.index);
+                assert_eq!(landing.y, before.y);
+                assert!(inbox.web_mail.wide_for.contains_key("newer"));
+                assert!(inbox.web_mail.pan_focus.is_none());
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn explicitly_fitting_a_wide_message_is_temporary_and_honors_the_raster_limit() {
         super::super::tests::with_pending_inbox(|inbox, cx| {
             split_view(inbox);
@@ -2974,8 +3392,11 @@ mod tests {
                 Some(Prompt::Native { .. })
             ));
 
-            inbox.html_reading_action(&id, Action::ToggleWebView, cx);
-            assert!(inbox.web_mail.fitting_wide(&id, &body));
+            inbox.session.chord.push(inbox.session.keymap.leader);
+            inbox.click_html_action(&id, Action::ToggleWebView, cx);
+            assert!(inbox.session.chord.is_empty());
+            assert!(inbox.web_mail.showing_wide(&id, &body));
+            assert!(!inbox.web_mail.pan_focused());
             assert!(matches!(frame(inbox, cx).body, Body::Native));
             let key = inbox.web_mail.key(
                 &inbox.session.messages[0],
@@ -2984,7 +3405,7 @@ mod tests {
                 width,
                 false,
             );
-            assert!(key.fit_wide && key.images);
+            assert!(key.wide_device_scale.is_some() && key.images);
             assert!(
                 inbox
                     .web_mail
@@ -2992,26 +3413,62 @@ mod tests {
                     .as_ref()
                     .is_some_and(|pending| pending.key == key)
             );
-            let picture = snapshot();
+            let picture = Snapshot {
+                wide: true,
+                css_width: 1228.,
+                ..snapshot()
+            };
             inbox.web_mail.cache.push_back(Cached {
                 key: key.clone(),
                 picture: Some(picture.clone()),
                 too_wide: false,
                 image_failure: None,
             });
-            assert!(
-                matches!(frame(inbox, cx).body, Body::Web(shown) if shown.image.id == picture.image.id)
+            let painted = frame(inbox, cx);
+            assert_eq!(painted.view_action(1100.), Some("Simple view"));
+            assert!(matches!(painted.body, Body::Web(shown) if shown.image.id == picture.image.id));
+            assert!(inbox.web_mail.pan_focused());
+            assert_eq!(inbox.web_mail.pan_scroll_key(KeyId::Char('j')), KeyId::Down);
+            assert_eq!(inbox.web_mail.pan_scroll_key(KeyId::Char('k')), KeyId::Up);
+            assert_eq!(
+                inbox.web_mail.pan_key(KeyId::Char('h')),
+                Some(Action::PanWebLeft)
             );
+            assert_eq!(
+                inbox.web_mail.pan_key(KeyId::Char('l')),
+                Some(Action::PanWebRight)
+            );
+            assert_eq!(inbox.web_mail.pan_key(KeyId::Ctrl('d')), None);
+            assert!(inbox.web_mail.pan_focus.is_some());
+            assert_eq!(inbox.web_mail.pan_key(KeyId::Escape), None);
+            for (key, normal) in [('h', Action::Back), ('l', Action::Label)] {
+                let key = KeyId::Char(key);
+                assert_eq!(inbox.web_mail.pan_key(key), None);
+                assert!(matches!(
+                    keymap::match_seq(&inbox.session.keymap, &[key]),
+                    keymap::SeqMatch::Action(action) if action == normal
+                ));
+            }
+            inbox.session.chord.push(inbox.session.keymap.leader);
+            assert!(inbox.focus_wide_web(&id, cx));
+            assert!(inbox.session.chord.is_empty());
+            inbox.focus_message(1);
+            assert!(!inbox.web_mail.pan_focused());
+            assert_eq!(
+                inbox.web_mail.pan_scroll_key(KeyId::Char('j')),
+                KeyId::Char('j')
+            );
+            inbox.focus_message(0);
             inbox.html_reading_action(&id, Action::ToggleWebView, cx);
             assert!(matches!(frame(inbox, cx).body, Body::Native));
-            assert!(!inbox.web_mail.fitting_wide(&id, &body));
+            assert!(!inbox.web_mail.showing_wide(&id, &body));
             assert_eq!(inbox.web_mail.known_sender(Some(&address)).0, None);
 
             inbox.html_reading_action(&id, Action::ToggleWebView, cx);
             inbox.web_mail.cache.pop_back();
             assert!(matches!(frame(inbox, cx).body, Body::Native));
             // Install the worker's width refusal for a fitted request. The
-            // WebKit corpus checks that fit_wide still refuses widths over 8192.
+            // WebKit corpus checks that wide rendering still refuses rasters wider than 8192 pixels.
             inbox.web_mail.cache.push_back(Cached {
                 key,
                 picture: None,
@@ -3026,7 +3483,7 @@ mod tests {
             ));
 
             inbox.web_mail.close_thread();
-            assert!(!inbox.web_mail.fitting_wide(&id, &body));
+            assert!(!inbox.web_mail.showing_wide(&id, &body));
             assert_eq!(inbox.web_mail.known_sender(Some(&address)).0, None);
             assert!(matches!(frame(inbox, cx).body, Body::Native));
         });
@@ -3044,7 +3501,7 @@ mod tests {
             text: None,
             folds_open: false,
             images: false,
-            fit_wide: false,
+            wide_device_scale: None,
         };
         let allowed = Key {
             images: true,
@@ -3084,7 +3541,7 @@ mod tests {
             text: None,
             folds_open: false,
             images: false,
-            fit_wide: false,
+            wide_device_scale: None,
         };
         let mut reader = Reader::default();
         reader.cache.push_back(Cached {
@@ -3155,7 +3612,7 @@ mod tests {
             text: None,
             folds_open: false,
             images: false,
-            fit_wide: false,
+            wide_device_scale: None,
         };
         let mut reader = Reader::default();
         let held = snapshot();

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS pending_list_echoes (
     keeper_id TEXT NOT NULL,
     sent_id TEXT NOT NULL,
     action_floor INTEGER NOT NULL,
+    historical INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, alias_id),
     UNIQUE (account_id, keeper_id),
     FOREIGN KEY (account_id, keeper_id) REFERENCES messages(account_id, message_id)
@@ -115,6 +116,15 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
              WHERE account_id = old.account_id AND message_id IN (old.alias_id, old.keeper_id);
          END;"
     ))?;
+    if !bodies::has_column(conn, "pending_list_echoes", "historical")?
+        && let Err(error) = conn.execute(
+            "ALTER TABLE pending_list_echoes ADD COLUMN historical INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        && !super::duplicate_column(&error)
+    {
+        return Err(error.into());
+    }
     for (backup, source, columns) in [
         ("list_echo_sources", "messages", source_cols.as_str()),
         ("list_echo_bodies", "message_bodies", BODY_COLS),
@@ -326,6 +336,31 @@ pub(super) fn matching_parents(
     )
 }
 
+pub(super) fn matching_originals(
+    conn: &Connection,
+    keeper: &Message,
+    alias: &Message,
+) -> Result<Option<HashSet<String>>> {
+    let parents = |message: &Message| {
+        message
+            .headers
+            .parent_ids()
+            .take(MAX_PARENT_IDS + 1)
+            .cloned()
+            .collect()
+    };
+    compatible(
+        conn,
+        &keeper.account_id,
+        [
+            keeper.headers.message_id.as_str(),
+            alias.headers.message_id.as_str(),
+        ],
+        parents(keeper),
+        parents(alias),
+    )
+}
+
 pub(super) fn save_keeper(
     conn: &Connection,
     incoming: &Message,
@@ -339,6 +374,27 @@ pub(super) fn save_keeper(
     } else {
         &keeper.canonical_id
     };
+    save_pending(
+        conn,
+        account,
+        alias,
+        &keeper.canonical_id,
+        sent,
+        &pending.dependencies,
+        false,
+    )?;
+    save_source(conn, account, &keeper.canonical_id)
+}
+
+pub(super) fn save_pending(
+    conn: &Connection,
+    account: &AccountId,
+    alias: &str,
+    keeper: &str,
+    sent: &str,
+    dependencies: &HashSet<String>,
+    historical: bool,
+) -> Result<()> {
     let action_floor = if super::copies::table_exists(conn, "local_actions")? {
         conn.prepare_cached("SELECT coalesce(max(id), 0) FROM local_actions WHERE account_id = ?1")?
             .query_row([account.as_str()], |row| row.get::<_, i64>(0))?
@@ -346,18 +402,58 @@ pub(super) fn save_keeper(
         0
     };
     conn.execute(
-        "INSERT INTO pending_list_echoes (account_id, alias_id, keeper_id, sent_id, action_floor)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            account.as_str(),
-            alias,
-            keeper.canonical_id,
-            sent,
-            action_floor
-        ],
+        "INSERT INTO pending_list_echoes (account_id, alias_id, keeper_id, sent_id, action_floor, historical)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![account.as_str(), alias, keeper, sent, action_floor, historical],
     )?;
-    save_source(conn, account, &keeper.canonical_id)?;
-    record_dependencies(conn, account, alias, &pending.dependencies)
+    record_dependencies(conn, account, alias, dependencies)
+}
+
+pub(super) fn save_verified_source(
+    conn: &Connection,
+    message: &Message,
+    parts: &bodies::StoredParts,
+) -> Result<()> {
+    let headers = &message.headers;
+    let account = &message.account_id;
+    let id = headers.message_id.as_str();
+    let list = parts.mime_parts().unwrap_or_default();
+    conn.prepare_cached(&format!(
+        "INSERT INTO list_echo_sources ({SELECT_MESSAGE_COLS}, date_from_arrival) VALUES
+         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+          ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, 0)"
+    ))?
+    .execute(params![
+        account.as_str(),
+        id,
+        message.remote_id.0,
+        message.thread_id.as_str(),
+        headers.proton_conversation_id,
+        headers.in_reply_to.as_ref().map(MessageId::as_str),
+        references_header(headers),
+        headers.from.name,
+        headers.from.email,
+        headers.subject,
+        headers.date_unix,
+        message.snippet,
+        message.body_text,
+        message.unread,
+        union_tokens("", &message.folders, false),
+        union_tokens("", &message.labels, false),
+        union_tokens("", &message.arrived_via, true),
+        encode_addresses(&message.to),
+        encode_addresses(&message.cc),
+        encode_addresses(&message.bcc),
+        message.starred,
+        crate::imap::has_attachment(list),
+        message.archived,
+        message.snooze_until,
+        clean_list_id(&message.list_id),
+        crate::message::encode_reply_to(message.reply_to.as_deref()),
+        union_tokens("", &crate::imap::attachment_names(list), false),
+    ])?;
+    parts.save_for_echo(conn, account, id)?;
+    Ok(())
 }
 
 pub(super) fn save_source(conn: &Connection, account: &AccountId, id: &str) -> Result<()> {
@@ -614,6 +710,24 @@ pub(super) fn has_affected_pairs(conn: &Connection, account: &AccountId) -> Resu
             .exists([account.as_str()])?)
 }
 
+pub(super) fn mailbox_became_view(
+    conn: &Connection,
+    account: &AccountId,
+    mailbox: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO list_echo_placement_dirty (account_id, alias_id)
+         SELECT p.account_id, p.alias_id FROM pending_list_echoes p
+         WHERE p.account_id = ?1 AND EXISTS (
+             SELECT 1 FROM message_copies c INDEXED BY idx_message_copies_row
+             WHERE c.account_id = p.account_id AND c.message_id IN (p.keeper_id, p.alias_id)
+               AND c.mailbox = ?2
+         ) ON CONFLICT(account_id, alias_id) DO NOTHING",
+    )?
+    .execute(params![account.as_str(), mailbox])?;
+    Ok(())
+}
+
 /// Sync records arrivals and their MIME, then links and flags. Recheck runs
 /// after the final listing, removals and settle so a split sees the final
 /// copies and folders. Keep affected pairs in the same transaction through
@@ -634,7 +748,8 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
     conn.prepare_cached("DELETE FROM list_echo_placement_dirty WHERE account_id = ?1")?
         .execute([account.as_str()])?;
     let mut pairs = conn.prepare_cached(
-        "SELECT keeper_id, sent_id, action_floor FROM pending_list_echoes WHERE account_id = ?1 AND alias_id = ?2",
+        "SELECT keeper_id, sent_id, action_floor, historical FROM pending_list_echoes
+         WHERE account_id = ?1 AND alias_id = ?2",
     )?;
     let mut dependents = conn.prepare_cached(
         "SELECT alias_id FROM list_echo_dependencies
@@ -647,12 +762,13 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
          WHERE account_id = ?1 AND message_id = ?2",
     )?;
     while let Some(alias_id) = queue.pop_first() {
-        let Some((keeper_id, sent_id, action_floor)) = pairs
+        let Some((keeper_id, sent_id, action_floor, historical)) = pairs
             .query_row(params![account.as_str(), alias_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             })
             .optional()?
@@ -668,18 +784,36 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
                 })?,
             )
         };
+        let keeper_parents = parents(&keeper_id)?;
+        let alias_parents = parents(&alias_id)?;
+        let closest = |parents: &[MessageId]| {
+            if historical {
+                parents.first().cloned()
+            } else {
+                None
+            }
+        };
+        let keeper_parent = closest(&keeper_parents);
+        let alias_parent = closest(&alias_parents);
         match compatible(
             conn,
             account,
             [&keeper_id, &alias_id],
-            parents(&keeper_id)?,
-            parents(&alias_id)?,
+            keeper_parents,
+            alias_parents,
         )? {
             Some(dependencies) if !dependencies.is_empty() => {
                 record_dependencies(conn, account, &alias_id, &dependencies)?;
                 continue;
             }
             Some(_) => {}
+            None if historical
+                && super::legacy_list_echoes::parents_may_be_copies(
+                    conn,
+                    account,
+                    keeper_parent.as_ref().map(MessageId::as_str),
+                    alias_parent.as_ref().map(MessageId::as_str),
+                )? => {}
             None => {
                 if !split_echo(
                     conn,
@@ -687,6 +821,7 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
                     source(conn, account, &alias_id)?.expect("saved alias"),
                     &sent_id,
                     action_floor,
+                    historical,
                     &mut moved,
                 )? {
                     continue;
@@ -715,6 +850,7 @@ fn split_echo(
     alias: Source,
     sent_id: &str,
     action_floor: i64,
+    historical: bool,
     moved: &mut Vec<(MessageId, crate::ThreadId)>,
 ) -> Result<bool> {
     let alias_date_from_arrival = alias.date_from_arrival;
@@ -754,7 +890,14 @@ fn split_echo(
     let mut folders = echo_folders(conn, &account, &keeper_id, &alias_id, action_floor)?;
     folders.keeper.extend(keeper.folders.iter().cloned());
     folders.alias.extend(alias.folders.iter().cloned());
-    let actions = route_folder_actions(conn, &account, &keeper_id, action_floor, &mut folders)?;
+    let actions = route_folder_actions(
+        conn,
+        &account,
+        &keeper_id,
+        &alias_id,
+        action_floor,
+        &mut folders,
+    )?;
     let additional: Vec<_> = current_folders
         .iter()
         .filter(|folder| {
@@ -831,7 +974,9 @@ fn split_echo(
         &message_fingerprint(&alias),
         alias_date_from_arrival,
     )?;
-    preserve_untracked_body(conn, &account, &keeper_id, &alias_id)?;
+    if !historical {
+        preserve_untracked_body(conn, &account, &keeper_id, &alias_id)?;
+    }
     restore_parts(conn, &account, &keeper_id)?;
     restore_parts(conn, &account, &alias_id)?;
     if unread.is_some() || starred.is_some() {
@@ -987,6 +1132,11 @@ fn restore_parts(conn: &Connection, account: &AccountId, id: &str) -> Result<()>
 }
 
 fn split_copies(conn: &Connection, account: &AccountId, keeper: &str, alias: &str) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE server_outbox SET message_id = ?3 WHERE account_id = ?1 AND message_id = ?2
+         AND kind = 'move' AND source_message_id = ?3",
+    )?
+    .execute(params![account.as_str(), keeper, alias])?;
     let moved = {
         let mut stmt = conn.prepare_cached(
             "UPDATE message_copies SET message_id = ?3 WHERE account_id = ?1
@@ -1043,13 +1193,13 @@ fn echo_folders(
     alias: &str,
     action_floor: i64,
 ) -> Result<SplitFolders> {
-    let placed = crate::outbox::placed_filing_copies(conn, account, keeper, action_floor)?;
+    let placed = crate::outbox::placed_filing_copies(conn, account, keeper, alias, action_floor)?;
     let mut stmt = conn.prepare_cached(
-        "SELECT c.folder, c.source_message_id IS ?3, v.mailbox IS NULL,
+        "SELECT c.folder, coalesce(c.source_message_id, c.message_id) IS ?3, v.mailbox IS NULL,
                 c.mailbox, c.uidvalidity, c.uid
          FROM message_copies c
          LEFT JOIN mailbox_views v ON v.account_id = c.account_id AND v.mailbox = c.mailbox
-         WHERE c.account_id = ?1 AND c.message_id = ?2",
+         WHERE c.account_id = ?1 AND c.message_id IN (?2, ?3)",
     )?;
     let mut folders = SplitFolders::default();
     for row in stmt.query_map(params![account.as_str(), keeper, alias], |row| {
@@ -1086,6 +1236,7 @@ fn route_folder_actions(
     conn: &Connection,
     account: &AccountId,
     keeper: &str,
+    alias: &str,
     floor: i64,
     folders: &mut SplitFolders,
 ) -> Result<Vec<RoutedAction>> {
@@ -1100,20 +1251,37 @@ fn route_folder_actions(
         "NULL"
     };
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT DISTINCT a.id, s.folders, s.after_folders, coalesce({target}, (
+        "WITH affected(action_id) AS (
+             SELECT action_id FROM local_folder_tombstones
+             WHERE account_id = ?1 AND message_id = ?2 AND action_id > ?3
+             UNION
+             SELECT action_id FROM server_outbox
+             WHERE account_id = ?1 AND message_id = ?2 AND action_id > ?3
+               AND kind = 'move' AND state IN ('pending', 'held', 'done')
+               AND source_message_id IN (?2, ?4)
+         )
+         SELECT a.id, s.folders, s.after_folders, coalesce({target}, (
              SELECT CASE WHEN min(o.target_folder) = max(o.target_folder)
                         THEN min(o.target_folder) END
              FROM server_outbox o WHERE o.action_id = a.id
-                AND o.account_id = t.account_id AND o.message_id = t.message_id AND o.kind = 'move'
+                AND o.account_id = ?1 AND o.message_id = ?2 AND o.kind = 'move'
          ))
-         FROM local_folder_tombstones t JOIN local_actions a ON a.id = t.action_id
-         JOIN local_action_messages s ON s.action_id = a.id AND s.message_id = t.message_id
-         WHERE t.account_id = ?1 AND t.message_id = ?2 AND t.action_id > ?3
-           AND a.undone = 0 AND s.removed = 0
+         FROM affected f JOIN local_actions a ON a.id = f.action_id
+         JOIN local_action_messages s ON s.action_id = a.id AND s.message_id = ?2
+         WHERE a.account_id = ?1 AND a.undone = 0 AND s.removed = 0
          ORDER BY a.id",
     ))?;
+    let mut evidence = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM local_folder_tombstones
+                        WHERE account_id = ?1 AND message_id = ?2 AND action_id = ?3
+                          AND folder = ?4 COLLATE NOCASE),
+                coalesce(max(state IN ('pending', 'held', 'done')), 0),
+                coalesce(max(source_restored), 0)
+         FROM server_outbox WHERE account_id = ?1 AND message_id = ?2 AND action_id = ?3
+           AND kind = 'move' AND source_folder = ?4 COLLATE NOCASE AND source_message_id = ?5",
+    )?;
     let mut routed = Vec::new();
-    for row in stmt.query_map(params![account.as_str(), keeper, floor], |row| {
+    for row in stmt.query_map(params![account.as_str(), keeper, floor, alias], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
@@ -1124,45 +1292,63 @@ fn route_folder_actions(
         let (id, before, after, target) = row?;
         let before = split_field(&before);
         let after = split_field(&after);
-        let assign = |owned: &mut HashSet<String>| {
-            let prior: Vec<_> = before
-                .iter()
-                .filter(|folder| owned.contains(*folder))
-                .cloned()
-                .collect();
-            let removed: Vec<_> = prior
-                .iter()
-                .filter(|folder| !folder_in(&after, folder))
-                .cloned()
-                .collect();
-            if removed.is_empty() {
-                return None;
-            }
-            owned.retain(|folder| !folder_in(&removed, folder));
-            owned.extend(
-                after
+        let mut assign =
+            |source: &str, owned: &mut HashSet<String>| -> Result<Option<FilingUndo>> {
+                let prior: Vec<_> = before
                     .iter()
-                    .filter(|folder| {
-                        !folder_in(&before, folder)
-                            || target
-                                .as_deref()
-                                .is_some_and(|target| target.eq_ignore_ascii_case(folder))
-                    })
-                    .cloned(),
-            );
-            let next: Vec<_> = after
-                .iter()
-                .filter(|folder| owned.contains(*folder))
-                .cloned()
-                .collect();
-            Some(FilingUndo {
-                before: join_tokens(&prior),
-                after: join_tokens(&next),
-                removed,
-            })
-        };
-        let keeper = assign(&mut folders.keeper);
-        let alias = assign(&mut folders.alias);
+                    .filter(|folder| owned.contains(*folder))
+                    .cloned()
+                    .collect();
+                let mut removed = Vec::new();
+                let mut moved = false;
+                for folder in prior.iter().filter(|folder| !folder_in(&after, folder)) {
+                    let (tombstoned, active, restored): (bool, bool, bool) = evidence.query_row(
+                        params![account.as_str(), keeper, id, folder, source],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
+                    // One failed UID can clear the shared tombstone. The other
+                    // source still has an undoable MOVE of its own.
+                    if tombstoned || active {
+                        moved = true;
+                        if !restored {
+                            removed.push(folder.clone());
+                        }
+                    }
+                }
+                if !moved {
+                    return Ok(None);
+                }
+                owned.retain(|folder| !folder_in(&removed, folder));
+                owned.extend(
+                    after
+                        .iter()
+                        .filter(|folder| {
+                            !folder_in(&before, folder)
+                                || target
+                                    .as_deref()
+                                    .is_some_and(|target| target.eq_ignore_ascii_case(folder))
+                        })
+                        .cloned(),
+                );
+                let mut next: Vec<_> = after
+                    .iter()
+                    .filter(|folder| owned.contains(*folder))
+                    .cloned()
+                    .collect();
+                next.extend(
+                    prior
+                        .iter()
+                        .filter(|folder| !folder_in(&after, folder) && owned.contains(*folder))
+                        .cloned(),
+                );
+                Ok(Some(FilingUndo {
+                    before: join_tokens(&prior),
+                    after: join_tokens(&next),
+                    removed,
+                }))
+            };
+        let keeper = assign(keeper, &mut folders.keeper)?;
+        let alias = assign(alias, &mut folders.alias)?;
         if keeper.is_some() || alias.is_some() {
             routed.push(RoutedAction {
                 id,
@@ -1185,6 +1371,25 @@ struct FilingUndo {
     before: String,
     after: String,
     removed: Vec<String>,
+}
+
+impl FilingUndo {
+    fn restore_tombstones(
+        &self,
+        conn: &Connection,
+        account: &AccountId,
+        action_id: i64,
+        message_id: &str,
+    ) -> Result<()> {
+        let mut insert = conn.prepare_cached(
+            "INSERT OR IGNORE INTO local_folder_tombstones (account_id, action_id, message_id, folder)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for folder in &self.removed {
+            insert.execute(params![account.as_str(), action_id, message_id, folder])?;
+        }
+        Ok(())
+    }
 }
 
 struct RoutedAction {
@@ -1213,6 +1418,7 @@ impl RoutedAction {
                  WHERE action_id = ?1 AND message_id = ?2",
             )?
             .execute(params![self.id, keeper, own.before, own.after])?;
+            own.restore_tombstones(conn, account, self.id, keeper)?;
         }
         let Some(alias_undo) = self.alias else {
             return Ok(());
@@ -1234,8 +1440,10 @@ impl RoutedAction {
                  WHERE account_id = ?1 AND action_id = ?2 AND message_id = ?3",
             )?
             .execute(params![account.as_str(), self.id, keeper, alias])?;
+            alias_undo.restore_tombstones(conn, account, self.id, alias)?;
             return Ok(());
         };
+        alias_undo.restore_tombstones(conn, account, self.id, alias)?;
 
         // Ensure the optional destination column exists for older actions
         // before the recovered snapshot writes through the normal action code.
@@ -1252,11 +1460,6 @@ impl RoutedAction {
             self.target.as_deref(),
         )?;
         for folder in alias_undo.removed {
-            conn.prepare_cached(
-                "INSERT OR IGNORE INTO local_folder_tombstones (account_id, action_id, message_id, folder)
-                 SELECT account_id, action_id, ?4, folder FROM local_folder_tombstones
-                 WHERE account_id = ?1 AND action_id = ?2 AND message_id = ?3 AND folder = ?5 COLLATE NOCASE",
-            )?.execute(params![account.as_str(), self.id, keeper, alias, folder])?;
             if !folder_in(&own.removed, &folder) {
                 conn.prepare_cached(
                     "DELETE FROM local_folder_tombstones

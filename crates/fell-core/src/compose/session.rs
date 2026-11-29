@@ -1410,6 +1410,34 @@ impl DraftSession {
         let send_block = self.send_block_listed(&listed, &listed_issues);
         let mut issues = self.issues.clone();
         issues.extend(listed_issues);
+        let mut attachments: Vec<_> = listed
+            .iter()
+            .map(|file| AttachmentView {
+                path: file.path.clone(),
+                name: file.display_name.clone(),
+                bytes: file.len,
+                inline: file.inline,
+                missing: false,
+            })
+            .collect();
+        let mut inline_paths = None;
+        for path in issues
+            .iter()
+            .filter_map(|issue| issue.missing_attachment.as_deref())
+        {
+            if !attachments.iter().any(|file| file.path == path) {
+                attachments.push(AttachmentView {
+                    path: path.to_owned(),
+                    name: workspace::attachment_basename(path).to_owned(),
+                    bytes: 0,
+                    inline: inline_paths
+                        .get_or_insert_with(|| workspace::inline_image_paths(&self.body))
+                        .iter()
+                        .any(|inline| inline == path),
+                    missing: true,
+                });
+            }
+        }
         let hunks = self
             .hunks
             .iter()
@@ -1428,16 +1456,7 @@ impl DraftSession {
             hunks,
             issues,
             notices: self.notices.clone(),
-            attachments: listed
-                .iter()
-                .map(|file| AttachmentView {
-                    path: file.path.clone(),
-                    name: file.display_name.clone(),
-                    bytes: file.len,
-                    inline: file.inline,
-                    missing: false,
-                })
-                .collect(),
+            attachments,
             unreviewed: self.hunks.len(),
             quoted: Some(self.reply.quote_html.clone()).filter(|html| !html.trim().is_empty()),
             open: self.open,
