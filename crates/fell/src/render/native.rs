@@ -474,9 +474,10 @@ impl BlockColumn<'_> {
         let width = intrinsic.min(self.width);
         let prose_width = intrinsic.min(reader.table_measure);
         let prose_grid = table_columns_fit(widths, prose_width);
-        // A grid that needs no more than a cell's padding worth of wrapping
-        // can stay in the card without spilling over its outline.
-        let fits_near_prose = prose_grid && width - prose_width <= TABLE_CELL_PAD_PX;
+        // Compare the natural width with the card's measure. An indent
+        // narrows the space available to the grid without moving the point
+        // at which a table is allowed to extend outside the card.
+        let fits_near_prose = prose_grid && width - reader.measure <= TABLE_CELL_PAD_PX;
         if width > reader.measure && !fits_near_prose && table_columns_fit(widths, width) {
             let reading_width = intrinsic.min(reader.reading_wide);
             TableLayout {
@@ -1606,7 +1607,7 @@ impl Element for TableElement {
         let header = std::mem::take(&mut self.header);
         let rows = std::mem::take(&mut self.rows);
         let table = if layout.grid {
-            self.grid(table, header, rows, &widths)
+            self.grid(table, header, rows, &widths, width)
         } else {
             self.stacked(table, header, rows, &widths, width, (&labels, label_width))
         };
@@ -1712,7 +1713,14 @@ impl TableElement {
         header: Vec<TableCell>,
         rows: Vec<Vec<TableCell>>,
         widths: &[ColumnWidth],
+        table_width: f32,
     ) -> gpui::Div {
+        // In a nested table cell the flex parent supplies the actual width.
+        // Only pre-size columns when the reader sets the table's width.
+        let bases = self
+            .layout
+            .reader
+            .and_then(|_| grid_column_bases(widths, table_width - 2. * TABLE_BORDER_PX));
         for (index, row) in std::iter::once(header).chain(rows).enumerate() {
             if index == 0 && row.is_empty() {
                 continue;
@@ -1725,8 +1733,9 @@ impl TableElement {
                     .bg(paint(self.palette.surface));
             }
             for (column, width) in widths.iter().enumerate() {
+                let basis = bases.as_ref().map_or(width.basis, |bases| bases[column]);
                 let mut slot = div()
-                    .flex_basis(px(width.basis))
+                    .flex_basis(px(basis))
                     .min_w(px(0.))
                     .overflow_hidden()
                     .px(px(TABLE_CELL_PAD_PX / 2.))
@@ -1830,6 +1839,54 @@ const TABLE_QUOTE_RULE_PX: f32 = 2.;
 /// whether the cell is set bold.
 type MeasuredRow<'a> = (bool, Vec<(&'a [String], bool)>);
 
+/// Favor the natural widths for a near-fit grid. Let a dominant column
+/// absorb a small squeeze, after sharing what fits in the rounding slack.
+/// Fade out that preference as the table narrows and use the normal flex
+/// allocation once headers have to wrap anyway.
+fn grid_column_bases(columns: &[ColumnWidth], available: f32) -> Option<Vec<f32>> {
+    let natural = columns.iter().map(|column| column.max).sum::<f32>();
+    let deficit = (natural - available).max(0.);
+    let preference = (1. - (deficit - TABLE_GRID_SQUEEZE_PX) / TABLE_CELL_PAD_PX).clamp(0., 1.);
+    if preference == 0. {
+        return None;
+    }
+    let capacity = |column: &ColumnWidth| column.max - column.basis;
+    let (flexible, column) = columns
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| capacity(a).total_cmp(&capacity(b)))?;
+    let total_capacity = columns.iter().map(capacity).sum::<f32>();
+    let flexible_capacity = capacity(column);
+    let absorbed = if flexible_capacity > total_capacity / 2. {
+        let shared_slack = TABLE_CELL_SLACK_PX * total_capacity / flexible_capacity;
+        (deficit - shared_slack).clamp(0., flexible_capacity)
+    } else {
+        0.
+    };
+    let remaining_capacity = total_capacity - absorbed;
+    let fraction = if remaining_capacity > 0. {
+        ((deficit - absorbed) / remaining_capacity).min(1.)
+    } else {
+        0.
+    };
+    Some(
+        columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let preferred = if index == flexible {
+                    column.max - absorbed
+                } else {
+                    column.max
+                };
+                let compressed = preferred - (preferred - column.basis) * fraction;
+                // Leave any extra space for the original flex-grow weights.
+                crate::motion::lerp(column.basis, compressed, preference)
+            })
+            .collect(),
+    )
+}
+
 /// A column's widths, padding included.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ColumnWidth {
@@ -1846,6 +1903,12 @@ struct ColumnWidth {
 /// Cell padding, both sides together.
 const TABLE_CELL_PAD_PX: f32 = 16.;
 
+/// Allow for rounding when fitting a measured line.
+const TABLE_CELL_SLACK_PX: f32 = 2.;
+
+/// A near-fit grid can let its most flexible column absorb about this much.
+const TABLE_GRID_SQUEEZE_PX: f32 = 2. * TABLE_CELL_PAD_PX;
+
 /// No column asks for more than this as its narrowest, so one long URL
 /// cannot push the table past the pane.
 const TABLE_MAX_MIN_PX: f32 = 180.;
@@ -1855,9 +1918,8 @@ const TABLE_SHORT_PX: f32 = 140.;
 
 /// Each column's widths from its cells' lines (`rows` holds whether each
 /// row is the header, then each cell's lines and whether it is set bold;
-/// `measure` takes text and that flag). The row gives every column
-/// its basis and shares what is left in proportion to `max - basis`, as a
-/// browser's auto table layout shares the room past min-content.
+/// `measure` takes text and that flag). Grid sizing distributes available
+/// space between the minimum fitting bases and those preferred widths.
 fn column_widths(
     rows: &[MeasuredRow<'_>],
     measure: impl Fn(&str, bool) -> f32,
@@ -1884,13 +1946,11 @@ fn column_widths(
             }
         }
     }
-    // A little slack, so rounding never wraps a word that fits.
-    const SLACK: f32 = 2.;
     (0..columns)
         .map(|column| {
-            let min = min[column] + TABLE_CELL_PAD_PX + SLACK;
-            let max = (max[column] + TABLE_CELL_PAD_PX + SLACK).max(min);
-            let short = body_max[column] + TABLE_CELL_PAD_PX + SLACK;
+            let min = min[column] + TABLE_CELL_PAD_PX + TABLE_CELL_SLACK_PX;
+            let max = (max[column] + TABLE_CELL_PAD_PX + TABLE_CELL_SLACK_PX).max(min);
+            let short = body_max[column] + TABLE_CELL_PAD_PX + TABLE_CELL_SLACK_PX;
             let basis = if body_max[column] <= TABLE_SHORT_PX {
                 min.max(short)
             } else {
@@ -4904,6 +4964,103 @@ mod decode_tests {
         assert_eq!(table.inset, 0.);
         assert_eq!(table.width, 600.);
         assert_eq!(table.right, 600.);
+    }
+
+    #[test]
+    fn a_near_fit_table_keeps_a_quotes_indent_and_card_edge() {
+        use super::BlockColumn;
+
+        let layout =
+            BlockColumn::reading((745., 0.), (600., 0., 600.), (745., 0.), (600., 745.), 0);
+        let columns = [ColumnWidth {
+            min: 120.,
+            basis: 148.,
+            max: 201.,
+        }; 3];
+        for (rtl, inset) in [(false, 12.), (true, 0.)] {
+            let (quote, _) = layout.history(12., 2., rtl);
+            let table = quote.table(605., &columns);
+            assert_eq!(
+                table,
+                TableLayout {
+                    width: 588.,
+                    inset,
+                    right: 600.,
+                    grid: true
+                }
+            );
+        }
+        let columns = [ColumnWidth {
+            min: 100.,
+            basis: 200.,
+            max: 201.,
+        }; 3];
+        let (quote, _) = layout.history(12., 2., false);
+        assert_eq!(quote.table(605., &columns), layout.table(605., &columns));
+    }
+
+    #[test]
+    fn a_small_squeeze_preserves_short_headers_and_wraps_the_flexible_column() {
+        let columns = [
+            ColumnWidth {
+                min: 85.,
+                basis: 85.,
+                max: 85.,
+            },
+            ColumnWidth {
+                min: 76.,
+                basis: 76.,
+                max: 106.,
+            },
+            ColumnWidth {
+                min: 84.,
+                basis: 84.,
+                max: 140.,
+            },
+            ColumnWidth {
+                min: 86.,
+                basis: 86.,
+                max: 280.,
+            },
+        ];
+        let bases = super::grid_column_bases;
+        for available in [598., 586., 579.] {
+            let squeezed = bases(&columns, available).unwrap();
+            assert!(squeezed[2] > 139.);
+            assert!(squeezed[3] < 268.);
+            assert!((squeezed.iter().sum::<f32>() - available).abs() < 0.01);
+        }
+        let blended = bases(&columns, 564.).unwrap();
+        for (width, column) in blended.iter().zip(&columns) {
+            assert!((width - column.basis).abs() < 10.);
+        }
+        assert!(bases(&columns, 563.).is_none());
+        assert!(bases(&columns, 420.).is_none());
+    }
+
+    #[test]
+    fn columns_with_the_same_capacity_share_a_small_squeeze() {
+        let columns = [ColumnWidth {
+            min: 85.,
+            basis: 85.,
+            max: 100.,
+        }; 4];
+        assert_eq!(super::grid_column_bases(&columns, 394.).unwrap(), [98.5; 4]);
+
+        let columns = [
+            ColumnWidth {
+                min: 85.,
+                basis: 85.,
+                max: 185.,
+            },
+            ColumnWidth {
+                min: 85.,
+                basis: 85.,
+                max: 175.,
+            },
+        ];
+        let squeezed = super::grid_column_bases(&columns, 357.).unwrap();
+        assert!(squeezed[0] > 183. && squeezed[1] > 173.);
     }
 
     #[test]
