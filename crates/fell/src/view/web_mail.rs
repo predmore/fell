@@ -514,6 +514,7 @@ impl Shown {
 
     fn fade_through(&self) -> bool {
         self.body_start.alpha[0] > 0.
+            && self.body_start.alpha[1] == 0.
             && self.outgoing.as_ref().is_some_and(|outgoing| {
                 matches!(outgoing, Body::Placeholder)
                     || (outgoing.is_web() != self.body.is_web()
@@ -3479,6 +3480,24 @@ mod tests {
         let frame = shown.frame(now);
         assert!(frame.outgoing.is_none());
         assert_eq!(frame.body_alpha, [0., 1.]);
+    }
+
+    #[test]
+    fn returning_to_a_snapshot_keeps_it_painted_under_the_placeholder() {
+        let now = Instant::now();
+        let motion = Motion::new(true);
+        let snapshot = snapshot();
+        let mut shown = Shown::new(Weak::new(), Some(snapshot.clone()), false, false, None);
+        shown.update(Body::Placeholder, None, true, motion, now);
+        let interrupted_at = now + motion::FADE / 2;
+        let painted = shown.frame(interrupted_at);
+        let (slot, paint) = painted.body_paint.unwrap();
+        slot.set(Some(paint));
+        assert!(paint.alpha[0] > 0. && paint.alpha[1] > 0.);
+
+        shown.update(Body::Web(snapshot), None, true, motion, interrupted_at);
+        let reversed = shown.frame(interrupted_at);
+        assert_eq!(reversed.body_alpha, [paint.alpha[1], paint.alpha[0]]);
     }
 
     #[test]
