@@ -1,0 +1,7 @@
+All 12 theme and width stills have the intended viewport size.
+All five before-consent logs have zero map requests.
+Stored preferences for i, I, w and restart: [(0, 0), (0, 1), (1, 1), (1, 1)]
+The mouse click opened https://cabins.test/booking/4821.
+The line containing “Can't wait.” starts at y=605 in native, Web, then native again during the blocked-image renderer swap.
+In the Web image growth replay the first fully visible Milestone line is at y=143 before consent, y=143 while loading, y=142 after the image paints, and y=143 after paging back.
+In both wide personal stills the focus border reaches x=1131 and the table border reaches x=1136.
