@@ -1,0 +1,50 @@
+diff -ru /home/caleb/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-0.2.2/src/platform/linux/wayland/client.rs vendor/gpui/src/platform/linux/wayland/client.rs
+--- /home/caleb/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-0.2.2/src/platform/linux/wayland/client.rs	2006-07-23 18:21:28.000000000 -0700
++++ vendor/gpui/src/platform/linux/wayland/client.rs	2026-11-29 07:58:05.104267303 -0800
+@@ -809,7 +809,7 @@
+         };
+         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+             state.clipboard.set_primary(item);
+-            let serial = state.serial_tracker.get(SerialKind::KeyPress);
++            let serial = state.serial_tracker.get(SerialKind::LastInput);
+             let data_source = primary_selection_manager.create_source(&state.globals.qh, ());
+             for mime_type in TEXT_MIME_TYPES {
+                 data_source.offer(mime_type.to_string());
+@@ -829,7 +829,7 @@
+         };
+         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+             state.clipboard.set(item);
+-            let serial = state.serial_tracker.get(SerialKind::KeyPress);
++            let serial = state.serial_tracker.get(SerialKind::LastInput);
+             let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
+             for mime_type in TEXT_MIME_TYPES {
+                 data_source.offer(mime_type.to_string());
+@@ -1293,6 +1293,7 @@
+                 ..
+             } => {
+                 state.serial_tracker.update(SerialKind::KeyPress, serial);
++                state.serial_tracker.update(SerialKind::LastInput, serial);
+ 
+                 let focused_window = state.keyboard_focused_window.clone();
+                 let Some(focused_window) = focused_window else {
+@@ -1609,6 +1610,7 @@
+                 ..
+             } => {
+                 state.serial_tracker.update(SerialKind::MousePress, serial);
++                state.serial_tracker.update(SerialKind::LastInput, serial);
+                 let button = linux_button_to_gpui(button);
+                 let Some(button) = button else { return };
+                 if state.mouse_focused_window.is_none() {
+diff -ru /home/caleb/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-0.2.2/src/platform/linux/wayland/serial.rs vendor/gpui/src/platform/linux/wayland/serial.rs
+--- /home/caleb/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-0.2.2/src/platform/linux/wayland/serial.rs	2006-07-23 18:21:28.000000000 -0700
++++ vendor/gpui/src/platform/linux/wayland/serial.rs	2026-11-29 07:58:05.103804511 -0800
+@@ -7,6 +7,9 @@
+     MouseEnter,
+     MousePress,
+     KeyPress,
++    /// FELL-PATCH: the latest key or pointer-button serial, whichever came
++    /// last. A selection set from the mouse needs a pointer serial.
++    LastInput,
+ }
+ 
+ #[derive(Debug)]

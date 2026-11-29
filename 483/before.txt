@@ -1,0 +1,2 @@
+primary after double-click: old-primary
+clipboard after menu Copy: old-clipboard

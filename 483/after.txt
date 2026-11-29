@@ -1,0 +1,2 @@
+primary after double-click: Heron
+clipboard after menu Copy: Heron
