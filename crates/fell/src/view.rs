@@ -9855,6 +9855,12 @@ struct ShapedLines<const KEEP: usize> {
 }
 
 impl<const KEEP: usize> ShapedLines<KEEP> {
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.recent.clear();
+        self.older.clear();
+    }
+
     fn get(&mut self, key: LineQuery<'_>) -> Option<Rc<MeasuredLine>> {
         let hash = key.fingerprint;
         if let Some(cached) = self.recent.get(&hash).filter(|cached| key.matches(cached)) {
@@ -15426,6 +15432,7 @@ mod tests {
 
         let mut app = TestAppContext::single();
         app.add_window(|window, _| {
+            FITTED.with_borrow_mut(|cache| cache.clear());
             let style = TextStyle {
                 font_size: px(10.).into(),
                 ..TextStyle::default()
