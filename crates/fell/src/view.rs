@@ -8822,15 +8822,11 @@ fn thread_list(
                                 .child(slot_layer(0.0, progress).child(element))
                         } else if batch_arrival {
                             let element = if ink_above_slider {
-                                revealed_ink.push(
-                                    slot_layer(slot_top(index) - anchor + ROW_INK_INSET, 1.0)
-                                        .h(px(ROW_INK_PX))
-                                        .overflow_hidden()
-                                        .child(
-                                            slot_layer(-ROW_INK_INSET, moving.opacity)
-                                                .child(element),
-                                        ),
-                                );
+                                revealed_ink.push(revealed_row_ink(
+                                    slot_top(index) - anchor,
+                                    moving.opacity,
+                                    element,
+                                ));
                                 None
                             } else {
                                 Some(element)
@@ -8885,17 +8881,23 @@ fn thread_list(
                                 }
                             })
                             .when(index == last_visible, |slot| {
-                                let ink = batch_layers
-                                    .iter_mut()
-                                    .flat_map(|layers| layers.ink.drain(..));
+                                let ink = batch_layers.iter_mut().flat_map(|layers| {
+                                    let slides = &layers.slides;
+                                    layers.ink.drain(..).map(move |(ghost, top, alpha)| {
+                                        let over_slider = slides.iter().any(|slide| {
+                                            overlaps_row_text(slide.painted, slide.painted, top)
+                                        });
+                                        (ghost, top, alpha, over_slider)
+                                    })
+                                });
                                 slot.children(std::mem::take(&mut sliders))
-                                    .children(ink.map(|(ghost, top, alpha)| {
+                                    .children(ink.map(|(ghost, top, alpha, over_slider)| {
                                         ghost_row(
                                             &theme_for_rows,
                                             (ghost, top - anchor, alpha),
                                             text_width,
                                             (bar_dx, inbox.session.list_label.clone(), date_slot),
-                                            GhostLayer::Ink,
+                                            GhostLayer::Ink { over_slider },
                                             window,
                                             cx,
                                         )
@@ -9197,6 +9199,14 @@ fn overflow_row_layer(dy: f32, opacity: f32, row: gpui::AnyElement) -> gpui::Div
         .child(row)
 }
 
+fn revealed_row_ink(dy: f32, opacity: f32, row: gpui::AnyElement) -> gpui::Div {
+    slot_layer(dy + ROW_INK_INSET, 1.0)
+        .h(px(ROW_INK_PX))
+        .overflow_hidden()
+        .block_mouse_except_scroll()
+        .child(slot_layer(-ROW_INK_INSET, opacity).child(row))
+}
+
 fn moving_row_layer(
     top: f32,
     motion: RowMotion,
@@ -9267,7 +9277,7 @@ fn batch_arrival_layer(
 
 enum GhostLayer {
     Row { cover: bool },
-    Ink,
+    Ink { over_slider: bool },
 }
 
 /// Paint a row that left, at its last position and with no input handlers.
@@ -9281,8 +9291,10 @@ fn ghost_row(
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
     let look = RowLook {
-        content_only: matches!(layer, GhostLayer::Ink),
-        selected,
+        content_only: matches!(layer, GhostLayer::Ink { .. }),
+        // The selection fill sits below the sliders, so use the normal
+        // foreground when a slider's background is underneath the ink.
+        selected: selected && !matches!(layer, GhostLayer::Ink { over_slider: true }),
         fading: None,
         ghost: true,
         bar_dx,
@@ -16604,6 +16616,48 @@ mod tests {
         assert_eq!(*clicks.borrow(), ["overflow"]);
         cx.simulate_click(point(px(20.), px(4.)), Modifiers::default());
         assert_eq!(*clicks.borrow(), ["overflow", "arrival"]);
+    }
+
+    #[test]
+    fn revealed_ink_takes_the_click_from_sliding_padding() {
+        use gpui::{
+            InteractiveElement, MouseButton, ParentElement, Render, Styled, TestAppContext, point,
+            px,
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Rows(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for Rows {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let row = |id| {
+                    let clicks = self.0.clone();
+                    div()
+                        .size_full()
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            clicks.borrow_mut().push(id);
+                        })
+                        .into_any_element()
+                };
+                div()
+                    .relative()
+                    .w(px(300.))
+                    .h(px(super::ROW_PX))
+                    .child(super::overflow_row_layer(8.0, 1.0, row("slider")))
+                    .child(super::revealed_row_ink(0.0, 0.5, row("restored")))
+            }
+        }
+
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let mut app = TestAppContext::single();
+        let (_, cx) = app.add_window_view(|_, _| Rows(clicks.clone()));
+        cx.simulate_click(point(px(20.), px(24.)), Modifiers::default());
+        cx.simulate_click(point(px(20.), px(62.)), Modifiers::default());
+        assert_eq!(*clicks.borrow(), ["restored", "slider"]);
     }
 
     #[test]
