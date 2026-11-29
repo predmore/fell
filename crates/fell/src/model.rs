@@ -2168,19 +2168,10 @@ impl Session {
     }
 
     pub fn on_key(&mut self, key: KeyId, page_rows: usize) -> Step {
-        self.on_reader_key(key, page_rows, false)
-    }
-
-    pub(crate) fn on_reader_key(
-        &mut self,
-        key: KeyId,
-        page_rows: usize,
-        reopening_search_hit: bool,
-    ) -> Step {
         if key == KeyId::Escape {
             self.startup_crash_notice = None;
         }
-        self.apply_input(|session| session.handle_key(key, page_rows, reopening_search_hit))
+        self.apply_input(|session| session.handle_key(key, page_rows))
     }
 
     fn apply_input(&mut self, apply: impl FnOnce(&mut Self) -> Step) -> Step {
@@ -2204,7 +2195,7 @@ impl Session {
         self.deferred_read = None;
     }
 
-    fn handle_key(&mut self, key: KeyId, page_rows: usize, reopening_search_hit: bool) -> Step {
+    fn handle_key(&mut self, key: KeyId, page_rows: usize) -> Step {
         if let Some((target, notice)) = self.confirm_attachment.take()
             && notice == self.toast_generation
             && self.focused_attachment() == Some(&target)
@@ -2327,16 +2318,7 @@ impl Session {
         match keymap::match_seq(&self.keymap, &seq) {
             SeqMatch::Action(action) => {
                 self.clear_chord();
-                // Reopen the same reader without marking or requesting stale
-                // results. Its conversation read is already in flight or ready.
-                let action_step =
-                    if reopening_search_hit && self.pane == Pane::List && action == Action::Open {
-                        self.count.clear();
-                        self.pane = Pane::Conversation;
-                        Step::default()
-                    } else {
-                        self.run(action, page_rows)
-                    };
+                let action_step = self.run(action, page_rows);
                 // Everything the action asked for, so a new Step field cannot
                 // be dropped here (sync_now was, so `space s` did nothing).
                 step = Step {
@@ -3028,6 +3010,7 @@ impl Session {
         }
         let mut step = Step::default();
         if !self.search_results_current()
+            && !(action == Action::Open && self.pane == Pane::List && self.can_open_selection())
             && !matches!(
                 action,
                 Action::Search
@@ -3738,11 +3721,11 @@ impl Session {
         if !row.unread || row.draft.is_some() {
             return;
         }
-        let Some(folder) = self.search_source(&row.id) else {
+        let Some(folder) = self.open_search_source(&row.id) else {
             return;
         };
         let id = row.id.clone();
-        if self.read_dwell_ms == 0 {
+        if self.read_dwell_ms == 0 && self.search_results_current() {
             step.flags = self.mark_rows(vec![id], FlagChange::Read);
         } else {
             // The open it belongs to is filled in by `on_key`.
