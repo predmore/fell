@@ -26,6 +26,11 @@ const ALIASES_PER_PASS: usize = 32;
 const COPIES_PER_PAIR: i64 = 4;
 const FETCH_ATTEMPTS: i64 = 3;
 
+#[cfg(test)]
+std::thread_local! {
+    static CREATE_UNDO_TABLES_DURING_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 const UNDO_INDEXES: [(&str, &str); 2] = [
     ("local_action_messages", "idx_local_action_messages_message"),
     ("local_action_flags", "idx_local_action_flags_message"),
@@ -118,6 +123,12 @@ struct Pair {
     starred: bool,
 }
 
+enum Candidate {
+    Ready(Pair),
+    Skipped,
+    UndoIndexMissing,
+}
+
 impl Store {
     /// One page and at most one verified pair per successful sync. Network
     /// reads and MIME compression happen before acquiring the write lock.
@@ -145,6 +156,10 @@ impl Store {
         if page.iter().any(|(_, checked)| !checked) {
             self.ensure_legacy_undo_indexes()?;
         }
+        #[cfg(test)]
+        if CREATE_UNDO_TABLES_DURING_SCAN.replace(false) {
+            crate::actions::ensure_action_schema(&self.conn)?;
+        }
         let mut next = Cursor {
             after: cursor.after.clone(),
             complete: page.len() < ALIASES_PER_PASS,
@@ -156,8 +171,12 @@ impl Store {
             if checked {
                 continue;
             }
-            let Some(pair) = candidate(&self.conn, account, &next.after)? else {
-                continue;
+            let pair = match candidate(&self.conn, account, &next.after)? {
+                Candidate::Ready(pair) => pair,
+                Candidate::Skipped => continue,
+                // Retry the same page after the sync worker builds the
+                // new table's undo index. No cursor change is committed.
+                Candidate::UndoIndexMissing => return Ok(false),
             };
             next.complete = false;
             let originals = match fetch_pair(&pair, backend, stop) {
@@ -188,7 +207,8 @@ impl Store {
             return Ok(false);
         }
         let changed = if let Some((pair, originals)) = &checked_pair {
-            if candidate(&tx, account, &pair.alias)?.as_ref() != Some(pair) {
+            if !matches!(candidate(&tx, account, &pair.alias)?, Candidate::Ready(current) if current == *pair)
+            {
                 // A copy or local edit changed while the fetch was open.
                 return Ok(false);
             }
@@ -229,7 +249,7 @@ impl Store {
 
 /// Only pairs with a unique identity for every current physical copy are
 /// eligible. A projected folder or local edit can hide evidence of ownership.
-fn candidate(conn: &Connection, account: &AccountId, alias: &str) -> Result<Option<Pair>> {
+fn candidate(conn: &Connection, account: &AccountId, alias: &str) -> Result<Candidate> {
     let Some((keeper, folders, fingerprint, unread, starred)) = conn
         .prepare_cached(
             "SELECT m.message_id, m.folders, m.body_fingerprint, m.unread, m.starred
@@ -256,11 +276,11 @@ fn candidate(conn: &Connection, account: &AccountId, alias: &str) -> Result<Opti
         })
         .optional()?
     else {
-        return Ok(None);
+        return Ok(Candidate::Skipped);
     };
     let mut copies = original_copies(conn, account, &keeper)?;
     if copies.len() > COPIES_PER_PAIR as usize {
-        return Ok(None);
+        return Ok(Candidate::Skipped);
     }
     let physical: Vec<_> = copies
         .iter()
@@ -268,18 +288,21 @@ fn candidate(conn: &Connection, account: &AccountId, alias: &str) -> Result<Opti
         .map(|copy| copy.folder.clone())
         .collect();
     let [first, second] = physical.as_slice() else {
-        return Ok(None);
+        return Ok(Candidate::Skipped);
     };
     let current: HashSet<_> = super::split_field(&folders).into_iter().collect();
     if current != HashSet::from([first.clone(), second.clone()]) {
-        return Ok(None);
+        return Ok(Candidate::Skipped);
     }
     let roles = super::listed_folder_roles(conn, account)?
         .unwrap_or_else(|| FolderRoles::from_names(&physical));
-    if roles.is(FolderRole::Sent, first) == roles.is(FolderRole::Sent, second)
-        || protected(conn, account, &keeper, alias)?
-    {
-        return Ok(None);
+    if roles.is(FolderRole::Sent, first) == roles.is(FolderRole::Sent, second) {
+        return Ok(Candidate::Skipped);
+    }
+    match protected(conn, account, &keeper, alias)? {
+        Protection::Clear => {}
+        Protection::Active => return Ok(Candidate::Skipped),
+        Protection::UndoIndexMissing => return Ok(Candidate::UndoIndexMissing),
     }
     // The independently fetched physical sources are first, with Sent
     // before the list delivery. Virtual copies have no folder ownership.
@@ -290,7 +313,7 @@ fn candidate(conn: &Connection, account: &AccountId, alias: &str) -> Result<Opti
             copy.remote.0.clone(),
         )
     });
-    Ok(Some(Pair {
+    Ok(Candidate::Ready(Pair {
         keeper,
         alias: alias.to_owned(),
         copies,
@@ -334,7 +357,18 @@ fn original_copies(
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn protected(conn: &Connection, account: &AccountId, keeper: &str, alias: &str) -> Result<bool> {
+enum Protection {
+    Clear,
+    Active,
+    UndoIndexMissing,
+}
+
+fn protected(
+    conn: &Connection,
+    account: &AccountId,
+    keeper: &str,
+    alias: &str,
+) -> Result<Protection> {
     for sql in [
         "SELECT 1 FROM local_folder_tombstones WHERE account_id = ?1 AND message_id IN (?2, ?3)",
         "SELECT 1 FROM local_flag_intents WHERE account_id = ?1 AND message_id IN (?2, ?3)",
@@ -348,25 +382,27 @@ fn protected(conn: &Connection, account: &AccountId, keeper: &str, alias: &str) 
             .prepare_cached(sql)?
             .exists(params![account.as_str(), keeper, alias])?
         {
-            return Ok(true);
+            return Ok(Protection::Active);
         }
     }
     for (table, index) in UNDO_INDEXES {
         if !super::copies::table_exists(conn, table)? {
             continue;
         }
-        // An action can create its first table while a fetch is in flight.
+        // An action can create its first table while a scan is in flight.
         // Revalidate on a later pass after that table has its index.
-        if !has_undo_index(conn, index)?
-            || conn.prepare_cached(&format!(
+        if !has_undo_index(conn, index)? {
+            return Ok(Protection::UndoIndexMissing);
+        }
+        if conn.prepare_cached(&format!(
                 "SELECT 1 FROM {table} s INDEXED BY {index} JOIN local_actions a ON a.id = s.action_id
                  WHERE s.message_id IN (?2, ?3) AND a.account_id = ?1 AND a.undone = 0",
             ))?.exists(params![account.as_str(), keeper, alias])?
         {
-            return Ok(true);
+            return Ok(Protection::Active);
         }
     }
-    Ok(false)
+    Ok(Protection::Clear)
 }
 
 fn has_undo_index(conn: &Connection, index: &str) -> Result<bool> {
@@ -462,13 +498,10 @@ fn verify(
 }
 
 fn looks_like_pair(sent: &Message, list: &Message, fingerprint: &str) -> bool {
-    let is_list = |message: &Message| {
-        super::list_is_set(&message.list_id)
-            || super::subject_has_list_prefix(&message.headers.subject)
-    };
     let latest = crate::latest_mail_date();
-    !is_list(sent)
-        && is_list(list)
+    // Replies in Sent can keep the same subject prefix as the delivery.
+    !super::list_is_set(&sent.list_id)
+        && super::list_is_set(&list.list_id)
         && super::same_sender(&sent.headers.from.email, &list.headers.from.email)
         && super::subject_key(&sent.headers.subject) == super::subject_key(&list.headers.subject)
         && super::message_fingerprint(sent) == fingerprint
@@ -664,6 +697,14 @@ mod tests {
     }
 
     fn make_snapshot(path: &Path, parent_known: bool) -> (Account, Source) {
+        make_snapshot_with_sent_subject(path, parent_known, "Re: Patch")
+    }
+
+    fn make_snapshot_with_sent_subject(
+        path: &Path,
+        parent_known: bool,
+        sent_subject: &str,
+    ) -> (Account, Source) {
         let account = Account {
             id: AccountId("legacy".into()),
             display_name: "Reviewer".into(),
@@ -673,7 +714,7 @@ mod tests {
         let old = path.with_extension("original.sqlite");
         let store = Store::open(&old).unwrap();
         store.upsert_account(&account).unwrap();
-        let sent_raw = raw("sent@x", "patch@x", "Re: Patch", false, "sent");
+        let sent_raw = raw("sent@x", "patch@x", sent_subject, false, "sent");
         let list_raw = raw("echo@x", "patch-list@x", "[list] Re: Patch", true, "list");
         let sent = crate::imap::to_message(&account.id, "Sent", "Sent", 1, 2, &[], &sent_raw);
         let echo = crate::imap::to_message(&account.id, "INBOX", "INBOX", 1, 3, &[], &list_raw);
@@ -767,6 +808,45 @@ mod tests {
                 Some(id.as_str()),
             );
         }
+    }
+
+    #[test]
+    fn legacy_echoes_recover_when_both_original_subjects_have_the_list_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("snapshot.sqlite");
+        let (account, source) = make_snapshot_with_sent_subject(&path, true, "[list] Re: Patch");
+        let store = Store::open(&path).unwrap();
+        assert!(
+            crate::sync::sync_once(&account, &source, &store)
+                .unwrap()
+                .changed
+        );
+        assert_originals(&store, &account.id);
+    }
+
+    #[test]
+    fn legacy_echoes_retry_when_undo_tables_appear_after_the_scan_page_starts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("snapshot.sqlite");
+        let (account, source) = make_snapshot(&path, true);
+        let store = Store::open(&path).unwrap();
+        assert!(!super::super::copies::table_exists(&store.conn, "local_action_messages").unwrap());
+        CREATE_UNDO_TABLES_DURING_SCAN.set(true);
+        assert!(
+            !store
+                .repair_legacy_list_echoes(&account.id, &source, &|| false)
+                .unwrap()
+        );
+        assert_eq!(source.requests.get(), 0);
+        let cursor = Cursor::read(&store.conn, &account.id).unwrap();
+        assert!(!cursor.complete);
+        assert!(cursor.after.is_empty());
+        assert!(
+            store
+                .repair_legacy_list_echoes(&account.id, &source, &|| false)
+                .unwrap()
+        );
+        assert_originals(&store, &account.id);
     }
 
     #[test]
