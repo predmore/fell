@@ -1159,6 +1159,8 @@ impl Store {
         }
         let has_arrivals = !delta.messages.is_empty();
         let mut rethread = has_arrivals;
+        let track_echo_flags = (!delta.links.is_empty() || !delta.flags.is_empty())
+            && list_echoes::has_pending(&tx, account_id)?;
         let mut linked = false;
         for link in &delta.links {
             let id = &link.message_id;
@@ -1175,7 +1177,7 @@ impl Store {
                 if let Some(date) = link.internal_date {
                     rethread |= dates::keep_earlier_linked_arrival(&tx, account_id, id, date)?;
                 }
-                apply_flag(&tx, account_id, &link.flags, bridge)?;
+                apply_flag(&tx, account_id, &link.flags, bridge, track_echo_flags)?;
                 if check_snoozes && gained_inbox {
                     wake_candidates.push(id);
                     if observer
@@ -1192,7 +1194,7 @@ impl Store {
         for flag in &delta.flags {
             #[cfg(test)]
             self.stop_among_flags()?;
-            apply_flag(&tx, account_id, flag, bridge)?;
+            apply_flag(&tx, account_id, flag, bridge, track_echo_flags)?;
         }
         let copy_work = delta.roles.is_some()
             || !delta.removals.is_empty()
@@ -4644,6 +4646,7 @@ fn apply_flag(
     account_id: &AccountId,
     flag: &crate::backend::FlagUpdate,
     bridge: bool,
+    track_echo_flags: bool,
 ) -> Result<()> {
     let copy = crate::imap::parse_remote_id(&flag.remote_id.0);
     if let Some(copy) = &copy {
@@ -4654,7 +4657,10 @@ fn apply_flag(
         }
     }
     let fresh = if let Some(copy) = &copy
-        && ((flag.unread.is_some() && flag.modseq.is_some()) || (bridge && flag.flagged.is_some()))
+        && ((bridge && flag.flagged.is_some())
+            || (flag.unread.is_some()
+                && (flag.modseq.is_some()
+                    || (track_echo_flags && list_echoes::owns_copy(conn, account_id, copy)?))))
     {
         copies::observe_flags(
             conn,

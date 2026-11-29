@@ -578,10 +578,32 @@ const AFFECTED_PAIRS: &str = "
         SELECT alias_id FROM list_echo_placement_dirty WHERE account_id = ?1
     ) SELECT alias_id FROM affected";
 
-fn has_pending(conn: &Connection, account: &AccountId) -> Result<bool> {
+pub(super) fn has_pending(conn: &Connection, account: &AccountId) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM pending_list_echoes WHERE account_id = ?1 LIMIT 1")?
         .exists([account.as_str()])?)
+}
+
+/// Keep copy-level read evidence for a possible split even without MODSEQ.
+pub(super) fn owns_copy(
+    conn: &Connection,
+    account: &AccountId,
+    copy: &crate::imap::RemoteCopy,
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM message_copies c
+             CROSS JOIN pending_list_echoes p ON p.account_id = c.account_id
+                 AND p.keeper_id = c.message_id
+             WHERE c.account_id = ?1 AND c.mailbox = ?2 AND c.uidvalidity = ?3 AND c.uid = ?4
+             LIMIT 1",
+        )?
+        .exists(params![
+            account.as_str(),
+            copy.mailbox,
+            copy.uidvalidity,
+            copy.uid
+        ])?)
 }
 
 /// A queued pair must stay in the delta's transaction through copy handling.
