@@ -619,6 +619,73 @@ fn replay_logs_out_of_resume_session_when_pending_writes_are_in_backoff() {
 }
 
 #[test]
+fn resending_verifies_the_original_move_and_skips_an_unidentified_reverse() {
+    let fx = Fixture::with_store(Store::open_in_memory().unwrap());
+    let store = &fx.store;
+    let account = &fx.account.id;
+    store
+        .archive_thread(account, &fx.thread("INBOX", "Alpha"), "INBOX")
+        .unwrap();
+    let keeper: String = store
+        .connection()
+        .query_row(
+            "SELECT message_id FROM messages WHERE account_id = ?1 AND subject = 'Bravo'",
+            [account.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // A folded move still carries the original Message-ID for the server.
+    store
+        .connection()
+        .execute(
+            "UPDATE server_outbox SET message_id = ?2 WHERE account_id = ?1 AND kind = 'move'",
+            rusqlite::params![account.as_str(), keeper],
+        )
+        .unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO server_outbox (account_id, kind, state, message_id,
+               source_folder, target_folder, error, created_unix, generation)
+             SELECT account_id, kind, state, message_id, source_folder,
+                    target_folder, ?2, created_unix, generation
+             FROM server_outbox WHERE account_id = ?1 AND kind = 'move'",
+            rusqlite::params![account.as_str(), crate::outbox::UNIDENTIFIED_SPLIT_MOVE],
+        )
+        .unwrap();
+    let legacy = store.connection().last_insert_rowid();
+    let next_server = TestServer::spawn(state_with(vec![
+        mailbox("INBOX", "", 7, &[(91, "Alpha"), (92, "Bravo")]),
+        mailbox("Archive", "\\Archive", 30, &[]),
+    ]));
+    next_server.use_patient_reads();
+    next_server.writes.lock().unwrap().moves = true;
+    let next = crate::AccountConfig {
+        port: next_server.addr.port(),
+        ..fx.account_config()
+    };
+    store.configure_connection(&next).unwrap();
+    assert_eq!(store.held_write_count(account).unwrap(), 2);
+    assert_eq!(next.resend_held_writes(store).unwrap(), 1);
+    assert_eq!(
+        store.outbox_state(account, legacy).unwrap(),
+        Some(OutboxState::Held)
+    );
+    assert_eq!(next.replay_outbox(store).unwrap().sent, 1);
+    let inbox_uids: Vec<_> = next_server.state.lock().unwrap().mailboxes[0]
+        .messages
+        .iter()
+        .map(|message| message.uid)
+        .collect();
+    assert_eq!(inbox_uids, [92]);
+
+    let folders = |folder| fx.subjects(folder);
+    let before = (folders("INBOX"), folders("Archive"));
+    assert_eq!(store.discard_held_writes(account).unwrap(), 1);
+    assert_eq!((folders("INBOX"), folders("Archive")), before);
+}
+
+#[test]
 fn resending_uses_the_listed_folder_and_the_current_archive_destination() {
     let fx = Fixture::with(
         Store::open_in_memory().unwrap(),

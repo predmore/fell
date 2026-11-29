@@ -75,6 +75,10 @@ CREATE TABLE IF NOT EXISTS server_outbox (
     action_id INTEGER,
     -- The stored row this server copy backs.
     message_id TEXT NOT NULL,
+    -- The original copy's stable Message-ID, even after its UID disappears.
+    source_message_id TEXT,
+    -- A failed MOVE put this copy's source folder back in the local row.
+    source_restored INTEGER NOT NULL DEFAULT 0,
     source_folder TEXT NOT NULL,
     -- Raw (modified UTF-7) mailbox name. NULL: found at replay.
     source_mailbox TEXT,
@@ -136,6 +140,12 @@ CREATE INDEX IF NOT EXISTS idx_server_outbox_message ON server_outbox(account_id
 
 /// Columns added after the tables first shipped on a branch build.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("server_outbox", "source_message_id", "TEXT"),
+    (
+        "server_outbox",
+        "source_restored",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
     ("server_outbox", "follows_move", "INTEGER"),
     ("server_outbox", "keyword_parent", "INTEGER"),
     ("server_outbox", "held_endpoint", "TEXT"),
@@ -322,6 +332,7 @@ pub struct OutboxEntry {
     pub state: OutboxState,
     pub action_id: Option<i64>,
     pub message_id: String,
+    pub(crate) source_message_id: Option<String>,
     pub source_folder: String,
     pub source_mailbox: Option<String>,
     pub uidvalidity: Option<u32>,
@@ -437,7 +448,7 @@ const ENTRY_COLS: &str = "id, kind, state, action_id, message_id, source_folder,
     uidvalidity, uid, target_folder, target_mailbox, placed_uidvalidity, placed_uid,
     attempts, retry_unix, error, generation, sent, reverses,
     flag_value, flag_modseq, flag_base, target_uidvalidity, target_uidnext, move_recovery_end,
-    trash_purge_action_id, target_role";
+    trash_purge_action_id, target_role, source_message_id";
 
 impl Store {
     /// Turn write-back on or off for the account (`write_back` in
@@ -807,6 +818,7 @@ pub(crate) fn queue_moves(
                     target_role,
                     reverses: None,
                     follows_move: None,
+                    source_message_id: None,
                 },
                 now,
             )?;
@@ -826,6 +838,7 @@ pub(crate) fn queue_moves(
                     target_role,
                     reverses: None,
                     follows_move: Some(previous),
+                    source_message_id: None,
                 },
                 now,
             )?;
@@ -1002,6 +1015,7 @@ fn queue_reverse_of_unsettled(
             target_role: None,
             reverses: Some(entry.id),
             follows_move: None,
+            source_message_id: entry.source_message_id.as_deref(),
         },
         now,
     )
@@ -1029,6 +1043,7 @@ pub(crate) fn queue_reverse(
             target_role: None,
             reverses: None,
             follows_move: copy.is_none().then_some(entry.id),
+            source_message_id: entry.source_message_id.as_deref(),
         },
         now,
     )
@@ -1045,18 +1060,26 @@ struct NewRow<'a> {
     target_role: Option<FolderRole>,
     reverses: Option<i64>,
     follows_move: Option<i64>,
+    source_message_id: Option<&'a str>,
 }
 
 fn insert(conn: &Connection, account_id: &AccountId, row: &NewRow<'_>, now: i64) -> Result<()> {
+    let source_message_id = match row.source_mailbox.zip(row.copy) {
+        Some((mailbox, (validity, uid))) => {
+            move_source_id(conn, account_id, mailbox, validity, uid)?
+        }
+        None => None,
+    };
     conn.execute(
         "INSERT INTO server_outbox
             (account_id, kind, state, action_id, message_id, source_folder, source_mailbox,
              uidvalidity, uid, target_folder, target_mailbox, created_unix, generation,
-             reverses, target_role, follows_move)
+             reverses, target_role, follows_move, source_message_id)
          VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                  (SELECT COALESCE(MAX(generation), 0) FROM write_back_accounts
                   WHERE account_id = ?1),
-                 ?12, ?13, ?14)",
+                 ?12, ?13, ?14, coalesce(?15, (SELECT source_message_id
+                    FROM server_outbox WHERE account_id = ?1 AND id = coalesce(?14, ?12))))",
         params![
             account_id.as_str(),
             OutboxKind::Move.as_str(),
@@ -1072,9 +1095,52 @@ fn insert(conn: &Connection, account_id: &AccountId, row: &NewRow<'_>, now: i64)
             row.reverses.unwrap_or(0),
             row.target_role.map(FolderRole::key),
             row.follows_move,
+            row.source_message_id.or(source_message_id.as_deref()),
         ],
     )?;
     Ok(())
+}
+
+fn move_source_id(
+    conn: &Connection,
+    account: &AccountId,
+    mailbox: &str,
+    validity: u32,
+    uid: u32,
+) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT coalesce(source_message_id, message_id) FROM message_copies
+         WHERE account_id = ?1 AND mailbox = ?2 AND uidvalidity = ?3 AND uid = ?4",
+        )?
+        .query_row(
+            params![
+                account.as_str(),
+                crate::imap::escape_mailbox(mailbox),
+                validity,
+                uid
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The server searches by the original Message-ID. The replay snapshot
+/// may predate binding the UID or separating a provisional echo.
+pub(crate) fn move_message_id(
+    conn: &Connection,
+    account: &AccountId,
+    entry: &OutboxEntry,
+) -> Result<String> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT coalesce(source_message_id, message_id) FROM server_outbox
+         WHERE account_id = ?1 AND id = ?2 AND kind = 'move'",
+        )?
+        .query_row(params![account.as_str(), entry.id], |row| row.get(0))
+        .optional()?
+        .or_else(|| entry.source_message_id.clone())
+        .unwrap_or_else(|| entry.message_id.clone()))
 }
 
 /// The server's raw name for a folder: its role's, else one a recorded copy
@@ -1169,6 +1235,9 @@ fn inbound(
         .transpose()
 }
 
+pub(crate) const UNIDENTIFIED_SPLIT_MOVE: &str =
+    "The original copy could not be identified after the message split";
+
 /// A folded row separated after concrete UIDs were repointed. Reassign a
 /// UID-less move to the same source as the earlier move it follows.
 pub(crate) fn repoint_echo_followups(
@@ -1178,18 +1247,11 @@ pub(crate) fn repoint_echo_followups(
     alias: &str,
 ) -> Result<()> {
     let mut followups = conn.prepare_cached(
-        "SELECT id, coalesce(nullif(reverses, 0), follows_move)
+        "SELECT id, coalesce(nullif(reverses, 0), follows_move), action_id IS NULL
          FROM server_outbox
          WHERE account_id = ?1 AND message_id = ?2 AND kind = 'move' AND uid IS NULL
-           AND (reverses != 0 OR follows_move IS NOT NULL OR
-                (action_id IS NOT NULL AND state IN ('pending', 'held')))
+           AND state IN ('pending', 'held') AND source_message_id IS NULL
          ORDER BY id",
-    )?;
-    let mut repoint = conn.prepare_cached(
-        "UPDATE server_outbox SET message_id = ?3
-         WHERE id = ?2 AND EXISTS (
-             SELECT 1 FROM server_outbox WHERE id = ?1 AND account_id = ?4 AND message_id = ?3
-         )",
     )?;
     // Older queued moves did not store the earlier move's id. The last
     // move before this action identifies it if that row is still live and
@@ -1205,21 +1267,56 @@ pub(crate) fn repoint_echo_followups(
          WHERE child.id = ?1 AND prior.state IN ('pending', 'done')
            AND prior.target_folder = child.source_folder COLLATE NOCASE",
     )?;
+    let mut prior = conn.prepare_cached(
+        "SELECT message_id, source_message_id FROM server_outbox WHERE account_id = ?1 AND id = ?2",
+    )?;
     for row in followups
         .query_map(params![account.as_str(), keeper], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     {
-        let (id, previous) = row;
-        let previous = match previous {
+        let (id, recorded, reverse) = row;
+        let previous = match recorded {
             Some(previous) => Some(previous),
+            None if reverse => None,
             None => legacy_parent
                 .query_row(params![id, keeper, alias], |row| row.get::<_, i64>(0))
                 .optional()?,
         };
-        if let Some(previous) = previous {
-            repoint.execute(params![previous, id, alias, account.as_str()])?;
+        let parent: Option<(String, Option<String>)> = match previous {
+            Some(previous) => prior
+                .query_row(params![account.as_str(), previous], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?,
+            None => None,
+        };
+        let owner = parent
+            .as_ref()
+            .and_then(|(row, original)| match original.as_deref() {
+                Some(id) if id == alias => Some((alias, id)),
+                Some(id) if row == keeper || row == alias => Some((row.as_str(), id)),
+                None if row == alias => Some((alias, alias)),
+                _ => None,
+            });
+        if let Some((owner, source)) = owner {
+            conn.prepare_cached(
+                "UPDATE server_outbox SET message_id = ?2, source_message_id = ?3 WHERE id = ?1",
+            )?
+            .execute(params![id, owner, source])?;
+        } else if reverse {
+            // An older predecessor can still name the joined row after its
+            // source UID vanished. Its recovery window can contain the
+            // keeper's other copy, so retire this inverse before replay.
+            conn.prepare_cached(
+                "UPDATE server_outbox SET error = ?2, retry_unix = 0 WHERE id = ?1",
+            )?
+            .execute(params![id, UNIDENTIFIED_SPLIT_MOVE])?;
         }
     }
     Ok(())
@@ -1231,6 +1328,7 @@ pub(crate) fn placed_filing_copies(
     conn: &Connection,
     account: &AccountId,
     message_id: &str,
+    alias: &str,
     action_floor: i64,
 ) -> Result<std::collections::HashSet<(String, u32, u32)>> {
     if !crate::store::copies::table_exists(conn, "local_action_messages")? {
@@ -1242,20 +1340,27 @@ pub(crate) fn placed_filing_copies(
            AND o.action_id > ?3 AND o.target_mailbox IS NOT NULL
            AND o.placed_uidvalidity IS NOT NULL AND o.placed_uid IS NOT NULL
            AND EXISTS (
-               SELECT 1 FROM local_folder_tombstones t JOIN local_actions a ON a.id = t.action_id
-               JOIN local_action_messages s ON s.action_id = a.id AND s.message_id = t.message_id
-               WHERE t.account_id = o.account_id AND t.message_id = o.message_id
-                 AND t.action_id = o.action_id AND a.undone = 0 AND s.removed = 0
+               SELECT 1 FROM local_actions a JOIN local_action_messages s ON s.action_id = a.id
+               WHERE a.account_id = o.account_id AND s.message_id = o.message_id
+                 AND a.id = o.action_id AND a.undone = 0 AND s.removed = 0
+                 AND (o.source_message_id IN (?2, ?4) OR EXISTS (
+                     SELECT 1 FROM local_folder_tombstones t
+                     WHERE t.account_id = a.account_id AND t.message_id = s.message_id
+                       AND t.action_id = a.id
+                 ))
            )",
     )?;
-    let copies = stmt.query_map(params![account.as_str(), message_id, action_floor], |row| {
-        let mailbox: String = row.get(0)?;
-        Ok((
-            crate::imap::escape_mailbox(&mailbox),
-            row.get(1)?,
-            row.get(2)?,
-        ))
-    })?;
+    let copies = stmt.query_map(
+        params![account.as_str(), message_id, action_floor, alias],
+        |row| {
+            let mailbox: String = row.get(0)?;
+            Ok((
+                crate::imap::escape_mailbox(&mailbox),
+                row.get(1)?,
+                row.get(2)?,
+            ))
+        },
+    )?;
     Ok(copies.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -1294,6 +1399,7 @@ fn select_entries(
                 row.get::<_, Option<u32>>(24)?,
                 row.get::<_, Option<i64>>(25)?,
                 row.get::<_, Option<String>>(26)?,
+                row.get::<_, Option<String>>(27)?,
             ),
         ))
     })?;
@@ -1327,6 +1433,7 @@ fn select_entries(
                 move_recovery_end,
                 trash_purge_action_id,
                 target_role,
+                source_message_id,
             ),
         ) = row?;
         out.push(OutboxEntry {
@@ -1335,6 +1442,7 @@ fn select_entries(
             state: OutboxState::parse(&state)?,
             action_id,
             message_id,
+            source_message_id,
             source_folder,
             source_mailbox,
             uidvalidity,
@@ -1452,7 +1560,9 @@ pub(crate) fn find_copy(
             "SELECT MAX(c.uid) FROM server_outbox m JOIN message_copies c
                ON c.account_id = m.account_id AND c.message_id = m.message_id
              WHERE m.account_id = ?1 AND m.id = ?2 AND c.mailbox = ?3
-               AND c.uidvalidity = ?4
+               AND c.uidvalidity = ?4 AND m.state = 'pending' AND m.error != ?6
+               AND (m.source_message_id IS NULL
+                    OR coalesce(c.source_message_id, c.message_id) = m.source_message_id)
                AND NOT EXISTS (
                    SELECT 1 FROM server_outbox o
                    WHERE o.account_id = ?1 AND o.state = 'pending'
@@ -1464,6 +1574,7 @@ pub(crate) fn find_copy(
                 crate::imap::escape_mailbox(mailbox),
                 uidvalidity,
                 mailbox,
+                UNIDENTIFIED_SPLIT_MOVE,
             ],
             |row| row.get(0),
         )
@@ -1511,9 +1622,19 @@ pub(crate) fn mark_moves_sent(
                 "UPDATE server_outbox
                  SET sent = 1, source_mailbox = ?2, uidvalidity = ?3, uid = ?4,
                      target_mailbox = ?5, target_uidvalidity = ?6, target_uidnext = ?7,
-                     move_recovery_end = ?7
+                     move_recovery_end = ?7,
+                     source_message_id = coalesce(source_message_id, (
+                         SELECT coalesce(c.source_message_id, c.message_id) FROM message_copies c
+                         WHERE c.account_id = ?8 AND c.mailbox = ?10 AND c.uidvalidity = ?3 AND c.uid = ?4
+                     ))
                  WHERE id = ?1 AND account_id = ?8 AND state = 'pending'
-                   AND generation = ?9 AND sent = 0
+                   AND generation = ?9 AND sent = 0 AND error != ?11
+                   AND ((source_mailbox = ?2 AND uidvalidity = ?3 AND uid = ?4)
+                     OR source_message_id IS NULL OR NOT EXISTS (
+                       SELECT 1 FROM message_copies c
+                       WHERE c.account_id = ?8 AND c.mailbox = ?10 AND c.uidvalidity = ?3 AND c.uid = ?4
+                         AND coalesce(c.source_message_id, c.message_id) != server_outbox.source_message_id
+                   ))
                    AND (uid IS NOT NULL OR NOT EXISTS (
                        SELECT 1 FROM message_copies c
                        WHERE c.account_id = ?8 AND c.mailbox = ?10
@@ -1532,6 +1653,7 @@ pub(crate) fn mark_moves_sent(
                     account_id.as_str(),
                     generation,
                     mailbox,
+                    UNIDENTIFIED_SPLIT_MOVE,
                 ],
             )?;
             if changed != 0 {
@@ -1892,12 +2014,12 @@ pub(crate) fn settle(
     let tx = crate::store::immediate_transaction(store.connection())?;
     ensure_schema(&tx)?;
     let now = now_unix();
-    let live: Option<(i64, bool, bool, bool, String)> = tx
+    let live: Option<(i64, bool, bool, bool, String, Option<String>)> = tx
         .query_row(
-            "SELECT generation, flag_superseded, sent, state = 'pending', message_id FROM server_outbox
+            "SELECT generation, flag_superseded, sent, state = 'pending', message_id, source_message_id FROM server_outbox
              WHERE id = ?1 AND (kind = 'move' OR state = 'pending')",
             params![entry.id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .optional()?;
     let current = enabled(&tx, account_id)?
@@ -1911,7 +2033,7 @@ pub(crate) fn settle(
         tx.commit()?;
         return Ok(Settled::Stale);
     }
-    if matches!(live, Some((_, _, _, false, _)))
+    if matches!(live, Some((_, _, _, false, ..)))
         || (live.is_none() && entry.kind != OutboxKind::Move)
     {
         tx.commit()?;
@@ -1949,14 +2071,15 @@ pub(crate) fn settle(
                  SET attempts = attempts + ?2, retry_unix = ?3, error = ?4,
                      sent = CASE WHEN ?5 THEN 0 ELSE sent END,
                      append_checks = append_checks + ?6
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND error != ?7",
                 params![
                     entry.id,
                     i64::from(counts),
                     retry_unix,
                     error,
                     refused,
-                    append_check
+                    append_check,
+                    UNIDENTIFIED_SPLIT_MOVE,
                 ],
             )?;
             tx.commit()?;
@@ -2022,8 +2145,12 @@ pub(crate) fn settle(
     let mut sent = entry.clone();
     // Sync can split a tentative list join while this move is on the wire.
     // Settle it against the copy's current row, as recorded by the split.
-    if let Some((.., message_id)) = live {
+    if let Some((_, _, _, _, message_id, source_message_id)) = live {
         sent.message_id = message_id;
+        sent.source_message_id = source_message_id.or(sent.source_message_id);
+    }
+    if sent.source_message_id.is_none() {
+        sent.source_message_id = move_source_id(&tx, account_id, source_mailbox, uidvalidity, uid)?;
     }
     sent.state = OutboxState::Done;
     sent.source_mailbox = Some(source_mailbox.to_string());
@@ -2035,7 +2162,8 @@ pub(crate) fn settle(
     tx.execute(
         "UPDATE server_outbox
          SET state = ?2, source_mailbox = ?3, uidvalidity = ?4, uid = ?5, target_mailbox = ?6,
-             placed_uidvalidity = ?7, placed_uid = ?8, error = '', settled_unix = ?9
+             placed_uidvalidity = ?7, placed_uid = ?8, error = '', settled_unix = ?9,
+             source_message_id = ?10, source_restored = 0
          WHERE id = ?1",
         params![
             entry.id,
@@ -2047,6 +2175,7 @@ pub(crate) fn settle(
             sent.placed_uidvalidity,
             sent.placed_uid,
             now,
+            sent.source_message_id,
         ],
     )?;
     move_copy(&tx, account_id, &sent)?;
@@ -2244,6 +2373,7 @@ fn synced_reversal(store: &Store, account: &AccountId, entry: &OutboxEntry) -> R
             "SELECT CASE WHEN COUNT(*) = 1 THEN MAX(c.uid) END FROM message_copies c
              WHERE c.account_id = ?1 AND c.message_id = ?2 AND c.mailbox = ?3
                AND c.uidvalidity = ?4 AND c.uid >= ?5 AND c.uid < ?6
+               AND (?8 IS NULL OR coalesce(c.source_message_id, c.message_id) = ?8)
                AND NOT EXISTS (SELECT 1 FROM server_outbox o
                                WHERE o.account_id = c.account_id AND o.kind = 'move'
                                  AND ((o.state = 'pending' AND o.source_mailbox = ?7
@@ -2258,6 +2388,7 @@ fn synced_reversal(store: &Store, account: &AccountId, entry: &OutboxEntry) -> R
                 first,
                 end,
                 mailbox,
+                entry.source_message_id,
             ],
             |row| row.get(0),
         )?;
@@ -2352,7 +2483,7 @@ fn move_copy(conn: &Connection, account_id: &AccountId, sent: &OutboxEntry) -> R
             seen,
             flagged,
             keywords,
-            source_id,
+            sent.source_message_id.as_deref().or(source_id.as_deref()),
         ],
     )?;
     conn.execute(

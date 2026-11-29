@@ -2,7 +2,9 @@ use rusqlite::params;
 
 use crate::{AccountConfig, AccountId, Result, Store};
 
-use super::{ENTRY_COLS, OutboxEntry, enabled, generation, select_entries};
+use super::{
+    ENTRY_COLS, OutboxEntry, UNIDENTIFIED_SPLIT_MOVE, enabled, generation, select_entries,
+};
 
 impl Store {
     pub fn held_write_count(&self, account: &AccountId) -> Result<usize> {
@@ -22,11 +24,9 @@ impl Store {
             "DELETE FROM server_outbox WHERE account_id = ?1 AND state = 'held'",
             [account.as_str()],
         )?;
-        for row in rows
-            .iter()
-            .rev()
-            .filter(|row| row.kind == super::OutboxKind::Move)
-        {
+        for row in rows.iter().rev().filter(|row| {
+            row.kind == super::OutboxKind::Move && row.error != UNIDENTIFIED_SPLIT_MOVE
+        }) {
             crate::store::copies::discard_held_move(&tx, account, row)?;
         }
         tx.commit()?;
@@ -159,6 +159,7 @@ pub(crate) fn requeue(
     row: &OutboxEntry,
     source: (&str, u32, u32),
     target_mailbox: Option<&str>,
+    verified_message_id: &str,
 ) -> Result<bool> {
     let account = AccountId(config.id.clone());
     let (mailbox, validity, uid) = source;
@@ -173,12 +174,17 @@ pub(crate) fn requeue(
              placed_uidvalidity = NULL, placed_uid = NULL, attempts = 0, retry_unix = 0, error = '',
              settled_unix = NULL, sent = 0, target_uidvalidity = 0, target_uidnext = 0, move_recovery_end = NULL,
              flag_base = NULL, flag_modseq = NULL, flag_superseded = 0, reverses = 0,
-             keyword_parent = NULL, trash_purge_action_id = NULL
-         WHERE account_id = ?1 AND id = ?2 AND state = 'held'
+             keyword_parent = NULL, trash_purge_action_id = NULL,
+             source_message_id = CASE WHEN kind = 'move' THEN ?8 ELSE source_message_id END
+         WHERE account_id = ?1 AND id = ?2 AND state = 'held' AND error != ?9
+           AND CASE WHEN kind = 'move' THEN coalesce(source_message_id, message_id) ELSE message_id END = ?8
            AND NOT EXISTS (SELECT 1 FROM server_outbox o WHERE o.account_id = ?1 AND o.state = 'pending'
              AND o.source_mailbox = ?3 AND o.uidvalidity = ?4 AND o.uid = ?5 AND o.kind = server_outbox.kind
              AND (o.kind != 'keyword' OR o.target_folder = server_outbox.target_folder))",
-        params![config.id, row.id, mailbox, validity, uid, target_mailbox, generation(&tx, &account)?],
+        params![
+            config.id, row.id, mailbox, validity, uid, target_mailbox, generation(&tx, &account)?,
+            verified_message_id, UNIDENTIFIED_SPLIT_MOVE
+        ],
     )?;
     tx.commit()?;
     Ok(changed != 0)

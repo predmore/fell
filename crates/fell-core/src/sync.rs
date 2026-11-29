@@ -467,7 +467,6 @@ impl ReaderBodyFetcher {
             }
         }
 
-        let mut failed = Vec::new();
         if !unknown.is_empty() {
             let (structures, missing) = self.structures(config, cancel, unknown)?;
             if cancel.is_cancelled() {
@@ -480,7 +479,7 @@ impl ReaderBodyFetcher {
             for (id, _, _) in structures {
                 if matches!(
                     store.reader_parts(&account, id.as_str())?,
-                    ReaderParts::Listed { .. }
+                    ReaderParts::Unknown | ReaderParts::Listed { .. }
                 ) {
                     wanted.extend(store.body_request(&account, &id)?);
                 }
@@ -488,10 +487,11 @@ impl ReaderBodyFetcher {
             for request in missing {
                 // A malformed structure does not prevent the full source
                 // from supplying both the body and a verified part list.
-                if store.reader_parts(&account, request.message_id.as_str())?
-                    == ReaderParts::Unknown
-                {
-                    wanted.push(request);
+                if matches!(
+                    store.reader_parts(&account, request.message_id.as_str())?,
+                    ReaderParts::Unknown | ReaderParts::Listed { .. }
+                ) {
+                    wanted.extend(store.body_request(&account, &request.message_id)?);
                 }
             }
         }
@@ -503,43 +503,27 @@ impl ReaderBodyFetcher {
                 .map(|request| request.message_id.clone())
                 .collect::<Vec<_>>(),
         )?;
-        let mut wanted: Vec<_> = wanted
+        let wanted: Vec<_> = wanted
             .into_iter()
             .zip(states)
             .filter_map(|(request, state)| (state != BodyState::TooLarge).then_some(request))
             .collect();
-        while !wanted.is_empty() {
-            let mut fetched =
-                collect_bodies(&wanted, config.trust_verified_sender_header, |copies| {
-                    self.connection
-                        .bodies(|| config.imap_config(), cancel, copies)
-                })?;
-            if cancel.is_cancelled() {
-                return Err(crate::imap::body_fetch_cancelled());
-            }
-            if fetched.is_empty() {
-                failed.extend(wanted.into_iter().map(|request| request.message_id));
-                break;
-            }
-            wanted.retain(|request| !fetched.iter().any(|answer| answer.id == request.message_id));
-            fetched.retain(|answer| {
-                if answer.parts.is_none() {
-                    failed.push(answer.id.clone());
+        let mut failed = fetch_reader_bodies(
+            &account,
+            store,
+            wanted,
+            config.trust_verified_sender_header,
+            |copies| {
+                let result = self
+                    .connection
+                    .bodies(|| config.imap_config(), cancel, copies)?;
+                if cancel.is_cancelled() {
+                    return Err(crate::imap::body_fetch_cancelled());
                 }
-                answer.parts.is_some()
-            });
-            if !fetched.is_empty() {
-                let report = store.store_fetched_parts_from(
-                    &account,
-                    fetched.iter().map(FetchedParts::borrow),
-                    true,
-                )?;
-                failed.extend(report.skipped);
-                if report.recorded != 0 {
-                    stored();
-                }
-            }
-        }
+                Ok(result)
+            },
+            &mut stored,
+        )?;
         // A size cap can leave the full source withheld. That is only a
         // settled result once the message has a part list to show.
         for id in ids {
@@ -608,6 +592,62 @@ impl ReaderBodyFetcher {
 
 type StoredStructure = (MessageId, RemoteId, crate::imap::BodyStructure);
 
+fn fetch_reader_bodies(
+    account: &AccountId,
+    store: &Store,
+    mut wanted: Vec<BodyRequest>,
+    trusted: bool,
+    mut fetch: impl FnMut(&[RemoteId]) -> Result<Vec<crate::backend::FetchedBody>>,
+    mut stored: impl FnMut(),
+) -> Result<Vec<MessageId>> {
+    let mut failed = Vec::new();
+    for can_retry in [true, false] {
+        let mut retries = Vec::new();
+        while !wanted.is_empty() {
+            let fetched = collect_bodies(&wanted, trusted, &mut fetch)?;
+            if fetched.is_empty() {
+                failed.extend(wanted.drain(..).map(|request| request.message_id));
+                break;
+            }
+            let report = store.store_fetched_parts_from(
+                account,
+                fetched
+                    .iter()
+                    .filter(|answer| answer.parts.is_some())
+                    .map(FetchedParts::borrow),
+                true,
+            )?;
+            if report.recorded != 0 {
+                stored();
+            }
+            let answered: HashMap<_, _> = fetched
+                .iter()
+                .map(|answer| (&answer.id, answer.parts.is_some()))
+                .collect();
+            let mut remaining = Vec::new();
+            for request in wanted {
+                let Some(had_parts) = answered.get(&request.message_id) else {
+                    remaining.push(request);
+                    continue;
+                };
+                // A retired UID can have no answer or resolve to the other
+                // side of a split. Retry this row's current copies once.
+                if can_retry
+                    && let Some(current) = store.body_request(account, &request.message_id)?
+                    && current != request
+                {
+                    retries.push(current);
+                } else if !had_parts || report.skipped.contains(&request.message_id) {
+                    failed.push(request.message_id);
+                }
+            }
+            wanted = remaining;
+        }
+        wanted = retries;
+    }
+    Ok(failed)
+}
+
 /// Fetch `wanted` and record what the server answered. Returns how many
 /// were recorded.
 ///
@@ -634,6 +674,7 @@ struct FetchedParts {
     copy: Option<RemoteId>,
     original: Option<MessageId>,
     parts: Option<MessageParts>,
+    checked_missing: Option<Vec<RemoteId>>,
 }
 
 impl FetchedParts {
@@ -643,6 +684,7 @@ impl FetchedParts {
             parts: self.parts.as_ref(),
             copy: self.copy.as_ref(),
             original: self.original.as_ref(),
+            checked_missing: self.checked_missing.as_deref(),
         }
     }
 }
@@ -683,6 +725,7 @@ fn collect_bodies(
                         copy: Some(asked.clone()),
                         original,
                         parts: Some(parts),
+                        checked_missing: None,
                     });
                 }
                 Some(None) if round + 1 < request.copies.len() => next.push(request),
@@ -691,6 +734,7 @@ fn collect_bodies(
                     copy: None,
                     original: None,
                     parts: None,
+                    checked_missing: Some(request.copies.clone()),
                 }),
                 None => capped = true,
             }
@@ -807,6 +851,224 @@ mod tests {
         ) -> Result<crate::send::SentMessage> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn missing_body_response_does_not_retire_a_replacement_copy() {
+        let store = Store::open_in_memory().unwrap();
+        let account = Account {
+            id: AccountId("a1".into()),
+            display_name: "Reader".into(),
+            email: "reader@example.test".into(),
+            backend_kind: BackendKind::Imap,
+        };
+        store.upsert_account(&account).unwrap();
+        let raw = b"From: sender@example.test\r\nMessage-ID: <m@example.test>\r\n\r\nBody";
+        let mut message = crate::imap::to_message(&account.id, "INBOX", "INBOX", 1, 1, &[], raw);
+        message.parts = None;
+        store.upsert_message(&message).unwrap();
+        let id = &message.headers.message_id;
+        let request = store.body_request(&account.id, id).unwrap().unwrap();
+        let fetched = collect_bodies(&[request], false, |copies| {
+            store
+                .conn
+                .execute("UPDATE message_copies SET uid = 33", [])?;
+            Ok(vec![crate::backend::FetchedBody {
+                remote_id: copies[0].clone(),
+                raw: None,
+            }])
+        })
+        .unwrap();
+        let report = store
+            .store_fetched_parts_from(&account.id, fetched.iter().map(FetchedParts::borrow), false)
+            .unwrap();
+        assert_eq!(report.recorded, 0);
+        assert!(store.message_body(&account.id, id).unwrap().is_none());
+        assert_eq!(
+            store.body_request(&account.id, id).unwrap().unwrap().copies,
+            [RemoteId("imap:1:33:INBOX".into())]
+        );
+    }
+
+    #[test]
+    fn reader_retries_a_moved_uid_without_a_message_id() {
+        let store = Store::open_in_memory().unwrap();
+        let account = Account {
+            id: AccountId("a1".into()),
+            display_name: "Reader".into(),
+            email: "reader@example.test".into(),
+            backend_kind: BackendKind::Imap,
+        };
+        store.upsert_account(&account).unwrap();
+        let raw = b"From: sender@example.test\r\n\r\nMoved body";
+        let mut message = crate::imap::to_message(&account.id, "INBOX", "INBOX", 1, 1, &[], raw);
+        message.parts = None;
+        let id = message.headers.message_id.clone();
+        store.upsert_message(&message).unwrap();
+        let old = store.body_request(&account.id, &id).unwrap().unwrap();
+        let new = RemoteId("imap:1:33:Archive".into());
+        let mut fetches = 0;
+        let mut commits = 0;
+        let failed = fetch_reader_bodies(&account.id, &store, vec![old], false, |copies| {
+            fetches += 1;
+            match fetches {
+                1 => {
+                    assert_eq!(copies, std::slice::from_ref(&message.remote_id));
+                    store.conn.execute_batch(
+                        "UPDATE message_copies SET mailbox = 'Archive', folder = 'Archive', uid = 33;
+                         UPDATE messages SET remote_id = 'imap:1:33:Archive', folders = 'Archive';",
+                    )?;
+                }
+                2 => assert_eq!(copies, std::slice::from_ref(&new)),
+                _ => panic!("the reader retried more than once"),
+            }
+            Ok(vec![crate::backend::FetchedBody {
+                remote_id: copies[0].clone(),
+                raw: Some(raw.to_vec()),
+            }])
+        }, || commits += 1).unwrap();
+        assert!(failed.is_empty());
+        assert_eq!((fetches, commits), (2, 1));
+        assert_eq!(
+            store
+                .message_body(&account.id, &id)
+                .unwrap()
+                .unwrap()
+                .plain
+                .as_deref(),
+            Some("Moved body")
+        );
+    }
+
+    #[test]
+    fn reader_retries_its_own_copy_after_a_sent_echo_splits_mid_fetch() {
+        use crate::backend::{
+            CopyLink, FlagUpdate, FolderRemoval, MailboxDelta, RemovalKind, Settle,
+        };
+
+        let store = Store::open_in_memory().unwrap();
+        let account = Account {
+            id: AccountId("a1".into()),
+            display_name: "Reader".into(),
+            email: "reader@example.test".into(),
+            backend_kind: BackendKind::Imap,
+        };
+        store.upsert_account(&account).unwrap();
+        let make = |folder, uid, headers: &str, text| {
+            let raw = format!(
+                "Date: Fri, 9 Feb 2024 21:00:00 +0000\r\nFrom: sender@example.test\r\n{headers}\r\n\r\n{text}"
+            );
+            let mut message =
+                crate::imap::to_message(&account.id, folder, folder, 1, uid, &[], raw.as_bytes());
+            message.parts = None;
+            (message, raw.into_bytes())
+        };
+        let (parent, _) = make(
+            "INBOX",
+            1,
+            "Message-ID: <parent@x>\r\nSubject: Patch",
+            "First patch",
+        );
+        let (other, _) = make(
+            "INBOX",
+            4,
+            "Message-ID: <other@x>\r\nSubject: Patch",
+            "Different patch",
+        );
+        let reply = "I reviewed the patch and it is ready to merge.";
+        let (sent, sent_body) = make(
+            "Sent",
+            2,
+            "Message-ID: <sent@x>\r\nIn-Reply-To: <parent@x>\r\nSubject: Re: Patch",
+            reply,
+        );
+        let (echo, _) = make(
+            "INBOX",
+            3,
+            "Message-ID: <echo@x>\r\nIn-Reply-To: <other@x>\r\nList-Id: <list.example.test>\r\nSubject: [list] Re: Patch",
+            reply,
+        );
+        let (_, echo_body) = make("INBOX", 3, "Message-ID: <echo@x>", "List delivery body");
+        let id = sent.headers.message_id.clone();
+        let echo_id = echo.headers.message_id.clone();
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    messages: vec![parent, sent.clone(), echo.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let request = store.body_request(&account.id, &id).unwrap().unwrap();
+        assert_eq!(request.copies[0], echo.remote_id);
+        let mut fetches = 0;
+        let failed = fetch_reader_bodies(
+            &account.id,
+            &store,
+            vec![request],
+            false,
+            |copies| {
+                fetches += 1;
+                let raw = match fetches {
+                    1 => {
+                        assert_eq!(copies, std::slice::from_ref(&echo.remote_id));
+                        store.apply_delta(
+                            &account.id,
+                            &MailboxDelta {
+                                messages: vec![other.clone()],
+                                links: vec![CopyLink {
+                                    message_id: echo_id.clone(),
+                                    flags: FlagUpdate {
+                                        remote_id: RemoteId("imap:1:33:Archive".into()),
+                                        unread: None,
+                                        flagged: None,
+                                        keywords: None,
+                                        delivery_keywords: None,
+                                        modseq: None,
+                                    },
+                                    internal_date: None,
+                                }],
+                                removals: vec![FolderRemoval {
+                                    mailbox: "INBOX".into(),
+                                    folder: "INBOX".into(),
+                                    kind: RemovalKind::Vanished {
+                                        uidvalidity: 1,
+                                        ranges: vec![(3, 3)],
+                                    },
+                                }],
+                                settle: Settle::All,
+                                ..Default::default()
+                            },
+                        )?;
+                        echo_body.clone()
+                    }
+                    2 => {
+                        assert_eq!(copies, std::slice::from_ref(&sent.remote_id));
+                        sent_body.clone()
+                    }
+                    _ => panic!("the reader retried more than once"),
+                };
+                Ok(vec![crate::backend::FetchedBody {
+                    remote_id: copies[0].clone(),
+                    raw: Some(raw),
+                }])
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(fetches, 2);
+        assert_eq!(
+            store
+                .message_body(&account.id, &id)
+                .unwrap()
+                .unwrap()
+                .plain
+                .as_deref(),
+            Some(reply)
+        );
+        assert!(store.message_body(&account.id, &echo_id).unwrap().is_none());
     }
 
     #[test]
