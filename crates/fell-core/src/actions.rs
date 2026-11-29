@@ -48,7 +48,8 @@ pub const FOLDER_INBOX: &str = "INBOX";
 const SELECT_SAVED: &str = "message_id, remote_id, thread_id, proton_conversation_id,
     in_reply_to, references_header, from_name, from_email, subject,
     date_unix, snippet, body_text, unread, folders, labels, arrived_via,
-    to_line, cc_line, bcc_line, has_attachment, list_id, reply_to_line, attachment_names";
+    to_line, cc_line, bcc_line, has_attachment, list_id, reply_to_line, attachment_names,
+    date_from_arrival";
 
 pub(crate) const FOLDER_TOMBSTONE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS local_folder_tombstones (
@@ -90,12 +91,14 @@ CREATE TABLE IF NOT EXISTS local_action_messages (
     from_email TEXT NOT NULL,
     subject TEXT NOT NULL,
     date_unix INTEGER NOT NULL,
+    date_from_arrival INTEGER,
     snippet TEXT NOT NULL,
     body_text TEXT,
     unread INTEGER NOT NULL,
     folders TEXT NOT NULL,
     labels TEXT NOT NULL,
     after_folders TEXT NOT NULL DEFAULT '',
+    target_folder TEXT,
     after_labels TEXT NOT NULL DEFAULT '',
     label_was_keyword INTEGER,
     arrived_via TEXT NOT NULL,
@@ -292,6 +295,7 @@ struct SavedRow {
     from_email: String,
     subject: String,
     date_unix: i64,
+    date_from_arrival: Option<bool>,
     snippet: String,
     body_text: Option<String>,
     unread: i64,
@@ -317,6 +321,7 @@ struct SavedAlias {
 struct Planned {
     before: SavedRow,
     folders: String,
+    target_folder: Option<String>,
     labels: String,
     remove_row: bool,
     view: ViewRelocation,
@@ -1264,8 +1269,16 @@ fn ensure_snapshot_columns(conn: &Connection) -> Result<()> {
     }
     let missing = [
         (
+            "date_from_arrival",
+            "ALTER TABLE local_action_messages ADD COLUMN date_from_arrival INTEGER",
+        ),
+        (
             "after_folders",
             "ALTER TABLE local_action_messages ADD COLUMN after_folders TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "target_folder",
+            "ALTER TABLE local_action_messages ADD COLUMN target_folder TEXT",
         ),
         (
             "after_labels",
@@ -1736,7 +1749,7 @@ fn replace_message_row(
     values.push(Value::Text(fingerprint));
     values.push(Value::Text(account_id.as_str().to_string()));
     values.push(message_id);
-    debug_assert_eq!(values.len(), 25);
+    debug_assert_eq!(values.len(), 26);
     let changed = conn.execute(
         "UPDATE messages SET
             remote_id = ?1,
@@ -1761,10 +1774,10 @@ fn replace_message_row(
             list_id = ?20,
             reply_to_line = ?21,
             attachment_names = ?22,
-            body_fingerprint = ?23,
-            date_from_arrival = CASE WHEN date_unix = ?9 THEN date_from_arrival END,
+            date_from_arrival = COALESCE(?23, CASE WHEN date_unix = ?9 THEN date_from_arrival END),
+            body_fingerprint = ?24,
             part_cache_stamp = randomblob(16)
-         WHERE account_id = ?24 AND message_id = ?25",
+         WHERE account_id = ?25 AND message_id = ?26",
         params_from_iter(values),
     )?;
     expect_one(changed, &snapshot.message_id)?;
@@ -1841,6 +1854,7 @@ fn plan_relocate(
         plans.push(Planned {
             before: row.clone(),
             folders: join_tokens(&next),
+            target_folder: Some(to.to_owned()),
             labels: row.labels.clone(),
             remove_row: false,
             view: ViewRelocation::default(),
@@ -1900,6 +1914,7 @@ fn plan_view_relocation(
     Ok(Some(Planned {
         before: row.clone(),
         folders: next,
+        target_folder: Some(to.to_owned()),
         labels: row.labels.clone(),
         remove_row,
         view,
@@ -1946,6 +1961,7 @@ fn plan_expunge(rows: &[SavedRow], folder: &str) -> Vec<Planned> {
         plans.push(Planned {
             before: row.clone(),
             folders: join_tokens(&left),
+            target_folder: None,
             labels: row.labels.clone(),
             remove_row: left.is_empty(),
             view: ViewRelocation::default(),
@@ -1968,6 +1984,7 @@ fn plan_label(rows: &[SavedRow], add: bool, label: &str) -> Vec<Planned> {
         plans.push(Planned {
             before: row.clone(),
             folders: row.folders.clone(),
+            target_folder: None,
             labels: join_tokens(&next),
             remove_row: false,
             view: ViewRelocation::default(),
@@ -2209,8 +2226,8 @@ fn read_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<Snapshot> {
         action_id: 0,
         removed: row.get::<_, i64>(0)? != 0,
         row: read_saved_from(row, 1)?,
-        after_folders: row.get(24)?,
-        after_labels: row.get(25)?,
+        after_folders: row.get(25)?,
+        after_labels: row.get(26)?,
         aliases: Vec::new(),
     })
 }
@@ -2244,6 +2261,7 @@ fn read_saved_from(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Saved
         list_id: row.get(at + 20)?,
         reply_to_line: row.get(at + 21)?,
         attachment_names: row.get(at + 22)?,
+        date_from_arrival: row.get(at + 23)?,
     })
 }
 
@@ -2262,18 +2280,20 @@ fn insert_snapshot(
     values.push(Value::Text(plan.folders.clone()));
     values.push(Value::Text(plan.labels.clone()));
     values.push(was_keyword.map_or(Value::Null, |value| Value::Integer(value.into())));
-    debug_assert_eq!(values.len(), 28);
+    values.push(plan.target_folder.clone().map_or(Value::Null, Value::Text));
+    debug_assert_eq!(values.len(), 30);
     conn.execute(
         "INSERT INTO local_action_messages (
             action_id, removed, message_id, remote_id, thread_id, proton_conversation_id,
             in_reply_to, references_header, from_name, from_email, subject,
             date_unix, snippet, body_text, unread, folders, labels, arrived_via,
             to_line, cc_line, bcc_line, has_attachment, list_id, reply_to_line,
-            attachment_names, after_folders, after_labels, label_was_keyword
+            attachment_names, date_from_arrival, after_folders, after_labels, label_was_keyword,
+            target_folder
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
-            ?26, ?27, ?28
+            ?26, ?27, ?28, ?29, ?30
          )",
         params_from_iter(values),
     )?;
@@ -2334,6 +2354,34 @@ fn insert_snapshot(
         )?;
     }
     Ok(())
+}
+
+/// Add an independent undo snapshot for a copy recovered from a folded row.
+pub(crate) fn save_recovered_filing(
+    conn: &Connection,
+    account: &AccountId,
+    action_id: i64,
+    id: &str,
+    folders: String,
+    after_folders: String,
+    target: Option<&str>,
+) -> Result<()> {
+    let mut before = load_one(conn, account, id)?
+        .ok_or_else(|| Error::Action(format!("recovered message {id} is missing")))?;
+    before.folders = folders;
+    let plan = Planned {
+        labels: before.labels.clone(),
+        before,
+        folders: after_folders,
+        target_folder: target.map(str::to_owned),
+        remove_row: false,
+        view: ViewRelocation::default(),
+    };
+    insert_snapshot(conn, action_id, account, &plan, None)
+}
+
+pub(crate) fn filing_has_target(conn: &Connection) -> Result<bool> {
+    crate::store::bodies::has_column(conn, "local_action_messages", "target_folder")
 }
 
 /// Put back what this action removed and drop what it added.
@@ -2730,18 +2778,18 @@ fn insert_message_row(conn: &Connection, account_id: &AccountId, row: &SavedRow)
         _ => String::new(),
     };
     values.push(Value::Text(fingerprint));
-    debug_assert_eq!(values.len(), 25);
+    debug_assert_eq!(values.len(), 26);
     conn.execute(
         "INSERT INTO messages (
             account_id, message_id, remote_id, thread_id, proton_conversation_id,
             in_reply_to, references_header, from_name, from_email, subject,
             date_unix, snippet, body_text, unread, folders, labels, arrived_via,
             to_line, cc_line, bcc_line, has_attachment, list_id, reply_to_line,
-            attachment_names, body_fingerprint, part_cache_stamp
+            attachment_names, date_from_arrival, body_fingerprint, part_cache_stamp
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
-            randomblob(16)
+            ?26, randomblob(16)
          )",
         params_from_iter(values),
     )?;
@@ -2775,6 +2823,8 @@ fn saved_values(row: &SavedRow) -> Vec<Value> {
         opt_text(&row.list_id),
         Value::Text(row.reply_to_line.clone()),
         Value::Text(row.attachment_names.clone()),
+        row.date_from_arrival
+            .map_or(Value::Null, |value| Value::Integer(value.into())),
     ]
 }
 
@@ -4027,6 +4077,7 @@ mod tests {
                     from_email: "from@x".into(),
                     subject: "OLD SENT".into(),
                     date_unix: 1,
+                    date_from_arrival: None,
                     snippet: "old body".into(),
                     body_text: Some("old body".into()),
                     unread: 0,
@@ -4357,6 +4408,126 @@ mod tests {
         store
             .delete_thread(&account("a1"), thread, FOLDER_TRASH)
             .unwrap()
+    }
+
+    #[test]
+    fn undo_restores_date_provenance_for_later_bridge_links() {
+        use crate::backend::{CopyLink, FlagUpdate, MailboxView, MailboxViewKind};
+
+        for (from_arrival, row_exists, legacy) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, true),
+        ] {
+            let store = open(&[("a1", "a@x")]);
+            let account = account("a1");
+            let mut note = sample("a1", "survey@x", "Survey", "Field notes");
+            note.remote_id = RemoteId("imap:7:1:INBOX".into());
+            let date = note.headers.date_unix;
+            let arrival_dates = if from_arrival {
+                [note.remote_id.clone()].into()
+            } else {
+                Default::default()
+            };
+            store
+                .apply_delta(
+                    &account,
+                    &MailboxDelta {
+                        messages: vec![note.clone()],
+                        arrival_dates,
+                        views: Some(vec![MailboxView {
+                            mailbox: "All Mail".into(),
+                            folder: "All Mail".into(),
+                            kind: MailboxViewKind::All,
+                        }]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let thread = store
+                .thread_for_message(&account, &note.headers.message_id)
+                .unwrap()
+                .unwrap();
+            expunge(&store, &thread);
+            assert!(messages(&store, "a1", &thread).is_empty());
+            if row_exists {
+                let mut replacement = note.clone();
+                replacement.headers.date_unix += 3_600;
+                store.upsert_message(&replacement).unwrap();
+            }
+            if legacy {
+                store
+                    .connection()
+                    .execute(
+                        "ALTER TABLE local_action_messages DROP COLUMN date_from_arrival",
+                        [],
+                    )
+                    .unwrap();
+            }
+            store.undo(&account).unwrap();
+            assert_eq!(messages(&store, "a1", &thread)[0].headers.date_unix, date);
+            let source: Option<bool> = store
+                .connection()
+                .query_row(
+                    "SELECT date_from_arrival FROM messages WHERE message_id = 'survey@x'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(source, (!legacy).then_some(from_arrival));
+
+            let linked_date = date - 3_600;
+            let remote_id = RemoteId("imap:8:2:All Mail".into());
+            store
+                .apply_delta(
+                    &account,
+                    &MailboxDelta {
+                        links: vec![CopyLink {
+                            message_id: note.headers.message_id.clone(),
+                            flags: FlagUpdate {
+                                remote_id,
+                                unread: None,
+                                flagged: None,
+                                keywords: None,
+                                delivery_keywords: None,
+                                modseq: None,
+                            },
+                            internal_date: Some(linked_date),
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                messages(&store, "a1", &thread)[0].headers.date_unix,
+                if from_arrival && !legacy {
+                    linked_date
+                } else {
+                    date
+                },
+            );
+            assert_eq!(
+                store.stored_uids(&account, "All Mail", 8, (1, 3)).unwrap(),
+                [2]
+            );
+            if !from_arrival {
+                note.headers.date_unix = linked_date;
+                note.remote_id = RemoteId("imap:9:3:Archive".into());
+                note.folders = vec!["Archive".into()];
+                store
+                    .apply_delta(
+                        &account,
+                        &MailboxDelta {
+                            arrival_dates: [note.remote_id.clone()].into(),
+                            messages: vec![note],
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(messages(&store, "a1", &thread)[0].headers.date_unix, date);
+            }
+        }
     }
 
     #[test]

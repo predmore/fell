@@ -308,7 +308,10 @@ pub(crate) fn toast_time(now: i64, until: i64) -> String {
         format!("today {time}")
     } else if let Some(time) = full.strip_prefix("Tomorrow · ") {
         format!("tomorrow {time}")
-    } else if until <= now.saturating_add(7 * 86_400) {
+    } else if local_tm(now)
+        .and_then(|today| at(today, 7, 0, 0))
+        .is_some_and(|next_week| until < next_week)
+    {
         format!(
             "{} {:02}:{:02}",
             crate::present::weekday(date.tm_wday as u8),
@@ -470,5 +473,17 @@ mod tests {
         assert!(typed(monday, "Monday 9am").unwrap() - monday >= 6 * 86_400);
         assert!((0..3).all(|preset_id| preset(now, preset_id).unwrap() > now));
         assert!(typed(now, "mon 25:00").is_none());
+    }
+
+    #[test]
+    fn folder_switch_review_snooze_compact_time_keeps_the_date_next_week() {
+        let local = local_tm(1_893_456_000).unwrap();
+        let monday = at(local, (8 - local.tm_wday) % 7, 10, 0).unwrap();
+        let next_monday = preset(monday, 2).unwrap();
+        assert_eq!(typed(monday, "mon 9am"), Some(next_monday));
+        assert_eq!(
+            toast_time(monday, next_monday),
+            wake_time(monday, next_monday).replace(" · ", " ")
+        );
     }
 }

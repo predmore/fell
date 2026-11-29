@@ -1313,12 +1313,21 @@ impl LabelNotice {
     }
 }
 
+pub const MOVE_OWNER_GUIDANCE: &str = " · select mail from there";
+
 /// Fit a notice to `max_px`, as `measure` sizes text. Shorten the quoted
 /// name first and remove optional middle clauses if needed. Keep the outcome
 /// and key when the quotes themselves no longer fit.
 pub fn fit_notice(text: &str, max_px: f32, measure: impl Fn(&str) -> f32) -> String {
     if measure(text) <= max_px {
         return text.to_string();
+    }
+    if let Some(location) = text.strip_suffix(MOVE_OWNER_GUIDANCE) {
+        return if measure(location) <= max_px {
+            location.to_owned()
+        } else {
+            cut_to(location, "", "", max_px, &measure)
+        };
     }
     if let Some((switched, kept)) = text.split_once(" · ")
         && switched.starts_with("Switched to ")
