@@ -183,7 +183,8 @@ def enforce_budgets(args, events, replay_keys):
             if action in ("Next", "Inbox input"):
                 continue
             paired = zip(baseline_actions[action], samples)
-            change = median(after - before for before, after in paired)
+            # The trace stores milliseconds to three decimal places.
+            change = round(median(after - before for before, after in paired), 3)
             label = f"{action} paired median change"
             print(f"{label}: {change:+.3f} ms ({len(samples)} pairs, limit +{action_limit} ms)")
             limits.append((label, change, action_limit))
