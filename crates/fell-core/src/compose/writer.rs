@@ -433,12 +433,14 @@ mod tests {
 
     #[test]
     fn a_superseded_inode_cannot_supply_an_outside_edit() {
-        let folder = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("draft");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("draft.md");
         let disk = DraftDisk {
-            folder: folder.path().into(),
+            folder,
             published: Arc::new(Mutex::new("".into())),
         };
-        let path = folder.path().join("draft.md");
         disk.publish("original publication".into()).unwrap();
 
         let read = disk.read_outside_edit_after_open(|| {

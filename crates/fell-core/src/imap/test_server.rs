@@ -629,6 +629,7 @@ fn handle(
                     }
                 }
                 let mut bodies_left = guard.close_after_body_fetches;
+                let mut refused_copy_date = false;
                 let highest = mailbox
                     .messages
                     .iter()
@@ -690,6 +691,17 @@ fn handle(
                         continue;
                     }
                     if let Some((field, prefixes)) = selected_headers(&upper_cmd) {
+                        if field == "DATE LIST-ID"
+                            && header_value(&message.raw, "X-Test-Drop-Copy-Date").is_some()
+                        {
+                            return;
+                        }
+                        if field == "DATE LIST-ID"
+                            && header_value(&message.raw, "X-Test-Refuse-Copy-Date").is_some()
+                        {
+                            refused_copy_date = true;
+                            continue;
+                        }
                         if matches!(message.body_form, BodyForm::Omitted | BodyForm::Absent) {
                             continue;
                         }
@@ -832,7 +844,8 @@ fn handle(
                         }
                     }
                 }
-                let _ = write.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes());
+                let status = if refused_copy_date { "NO" } else { "OK" };
+                let _ = write.write_all(format!("{tag} {status} UID FETCH\r\n").as_bytes());
             }
             "LOGOUT" => {
                 let _ = write.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
@@ -1206,6 +1219,7 @@ fn message_id_header(raw: &[u8]) -> Vec<u8> {
 fn selected_headers(command: &str) -> Option<(&'static str, &'static [&'static str])> {
     [
         ("REPLY-TO", &["reply-to:"][..]),
+        ("DATE LIST-ID", &["date:", "list-id:"][..]),
         ("MESSAGE-ID", &["message-id:"][..]),
         (
             "MESSAGE-ID X-PM-INTERNAL-ID",

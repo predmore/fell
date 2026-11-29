@@ -3,7 +3,8 @@
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Edges, Element, ElementId,
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels,
-    ScrollHandle, Size, Style, Styled, Window, div, px, size,
+    ScrollHandle, Size, Style, Styled, Window, div, fill, linear_color_stop, linear_gradient,
+    point, prelude::FluentBuilder, px, rgb, size,
 };
 
 use crate::motion;
@@ -140,7 +141,58 @@ pub(crate) fn reflow(
     frame: motion::ReadingReflow,
     layers: [AnyElement; 2],
 ) -> AnyElement {
-    layered(width, layers, frame.alpha, frame.height, [true; 2])
+    layer_pair(width, layers, frame.alpha, frame.measure, [true; 2], true).into_any_element()
+}
+
+/// The layers fade their own ink over a backing that covers the card edges.
+pub(crate) fn table_reflow(
+    width: f32,
+    frame: motion::ReadingReflow,
+    layers: [AnyElement; 2],
+    edges: Option<[TableEdgeFade; 2]>,
+) -> AnyElement {
+    let mut reflow = layer_pair(
+        width,
+        layers,
+        frame.alpha,
+        frame.table_height,
+        [true; 2],
+        false,
+    );
+    reflow.edge_fade = edges;
+    reflow.into_any_element()
+}
+
+pub(crate) struct TableEdgeFade {
+    pub inset: f32,
+    pub width: f32,
+    pub background: u32,
+}
+
+impl TableEdgeFade {
+    fn paint(&self, bounds: Bounds<Pixels>, full_height: f32, window: &mut Window) {
+        let hidden = px(full_height) - bounds.size.height;
+        if hidden <= px(0.0) {
+            return;
+        }
+        // Fade the last visible line into the card before the moving edge
+        // reaches it. At rest the whole table is drawn at full strength.
+        let height = (hidden * 2.0).min(px(30.0)).min(bounds.size.height / 3.0);
+        let fade = Bounds::new(
+            point(bounds.left() + px(self.inset), bounds.bottom() - height),
+            size(px(self.width), height),
+        );
+        let solid = gpui::Hsla::from(rgb(self.background));
+        let clear = gpui::Hsla { a: 0.0, ..solid };
+        window.paint_quad(fill(
+            fade,
+            linear_gradient(
+                180.0,
+                linear_color_stop(clear, 0.0),
+                linear_color_stop(solid, 0.8),
+            ),
+        ));
+    }
 }
 
 /// Lay out the two mail bodies while their shared slot changes height.
@@ -151,7 +203,7 @@ pub(super) fn body_transition(
     from_height: Option<f32>,
     layers: [AnyElement; 2],
 ) -> AnyElement {
-    let mut fade = layer_pair(width, layers, alpha, height_progress, [true; 2]);
+    let mut fade = layer_pair(width, layers, alpha, [height_progress; 2], [true; 2], true);
     fade.from_height = from_height;
     fade.into_any_element()
 }
@@ -189,20 +241,21 @@ pub(crate) fn layered(
     height: f32,
     clipped: [bool; 2],
 ) -> AnyElement {
-    layer_pair(width, layers, alpha, height, clipped).into_any_element()
+    layer_pair(width, layers, alpha, [height; 2], clipped, true).into_any_element()
 }
 
 fn layer_pair(
     width: f32,
     layers: [AnyElement; 2],
     alpha: [f32; 2],
-    height: f32,
+    height: [f32; 2],
     clipped: [bool; 2],
+    fade_layers: bool,
 ) -> Layered {
     let layer = |element, opacity| {
         div()
             .w(px(width))
-            .opacity(opacity)
+            .when(fade_layers, |layer| layer.opacity(opacity))
             .child(element)
             .into_any_element()
     };
@@ -213,15 +266,17 @@ fn layer_pair(
         height,
         clipped,
         from_height: None,
+        edge_fade: None,
     }
 }
 
 struct Layered {
     layers: [AnyElement; 2],
     alpha: [f32; 2],
-    height: f32,
+    height: [f32; 2],
     clipped: [bool; 2],
     from_height: Option<f32>,
+    edge_fade: Option<[TableEdgeFade; 2]>,
 }
 
 impl IntoElement for Layered {
@@ -233,7 +288,7 @@ impl IntoElement for Layered {
 }
 
 impl Element for Layered {
-    type RequestLayoutState = ();
+    type RequestLayoutState = [f32; 2];
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -250,13 +305,15 @@ impl Element for Layered {
         _: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (LayoutId, ()) {
+    ) -> (LayoutId, Self::RequestLayoutState) {
         let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
-        let [from, to] = self
+        let natural = self
             .layers
             .each_mut()
             .map(|layer| f32::from(layer.layout_as_root(space, window, cx).height));
-        let height = motion::lerp(self.from_height.unwrap_or(from), to, self.height);
+        let [from, to] = natural;
+        let from = self.from_height.unwrap_or(from);
+        let height = motion::lerp(from, to, self.height[usize::from(to > from)]);
         let style = Style {
             size: Size {
                 height: px(height).into(),
@@ -264,7 +321,7 @@ impl Element for Layered {
             },
             ..Style::default()
         };
-        (window.request_layout(style, [], cx), ())
+        (window.request_layout(style, [], cx), natural)
     }
 
     fn prepaint(
@@ -272,7 +329,7 @@ impl Element for Layered {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
+        _: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -293,7 +350,7 @@ impl Element for Layered {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
+        natural: &mut Self::RequestLayoutState,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
@@ -304,6 +361,9 @@ impl Element for Layered {
                     self.clipped[index].then_some(ContentMask { bounds }),
                     |window| {
                         layer.paint(window, cx);
+                        if let Some(edges) = &self.edge_fade {
+                            edges[index].paint(bounds, natural[index], window);
+                        }
                     },
                 );
             }

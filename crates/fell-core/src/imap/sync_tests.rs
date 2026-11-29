@@ -3260,24 +3260,291 @@ fn usable_dates_for_headerless_copies_keep_the_earliest_arrival() {
             .push(message(second.0, second.1));
 
         let store = Store::open(&path).unwrap();
-        sync_once(&acct, &backend, &store).unwrap();
-        let kept = stored(&store, &acct, "survey@x").unwrap();
         let context = format!("legacy={legacy}, {first:?}, {second:?}");
-        assert_eq!(kept.headers.date_unix, expected, "{context}");
-        assert_eq!(kept.folders.len(), 2, "{context}");
-        if legacy {
-            let source: Option<bool> = store
-                .connection()
-                .query_row(
-                    "SELECT date_from_arrival FROM messages WHERE message_id = 'survey@x'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(source, (second.0 == header).then_some(false), "{context}");
-        }
+        let mut saw_copy = false;
+        // The arrival write must preserve unknown provenance. The separate
+        // post-sync repair may then learn the original Date and INTERNALDATEs.
+        sync_with_progress(&acct, &backend, &store, &mut |_| {
+            let kept = stored(&store, &acct, "survey@x").unwrap();
+            if kept.folders.len() != 2 {
+                return;
+            }
+            saw_copy = true;
+            assert_eq!(kept.headers.date_unix, expected, "{context}");
+            if legacy {
+                let source: Option<bool> = store
+                    .connection()
+                    .query_row(
+                        "SELECT date_from_arrival FROM messages WHERE message_id = 'survey@x'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(source, (second.0 == header).then_some(false), "{context}");
+            }
+        })
+        .unwrap();
+        assert!(saw_copy, "{context}");
         assert!(store.missing_internal_dates(&acct.id).unwrap().is_empty());
     }
+}
+
+#[test]
+fn legacy_duplicate_date_repair_continues_after_a_mailbox_disconnects() {
+    let arrival = |uid, id, hour, behavior| {
+        literal(
+            uid,
+            &[],
+            1,
+            format!(
+                "From: Rowan <rowan@example.test>\r\nSubject: Survey\r\nMessage-ID: <{id}>\r\n\
+                 X-Test-Internal-Date: 09-Feb-2024 {hour}:00:00 +0000\r\n{behavior}\r\nReport for {id}."
+            )
+            .into_bytes(),
+        )
+    };
+    let server = TestServer::spawn(TestState {
+        mailboxes: vec![
+            FixtureMailbox {
+                messages: vec![arrival(
+                    1,
+                    "disconnected@x",
+                    18,
+                    "X-Test-Drop-Copy-Date: yes\r\n",
+                )],
+                ..empty_mailbox("ABroken", 20)
+            },
+            FixtureMailbox {
+                messages: vec![
+                    arrival(1, "healthy@x", 20, ""),
+                    arrival(2, "disconnected@x", 22, ""),
+                    arrival(3, "refused@x", 22, ""),
+                ],
+                ..empty_mailbox("BHealthy", 21)
+            },
+            FixtureMailbox {
+                messages: vec![
+                    arrival(1, "healthy@x", 22, ""),
+                    arrival(3, "refused@x", 20, "X-Test-Refuse-Copy-Date: yes\r\n"),
+                ],
+                ..empty_mailbox("CHealthy", 22)
+            },
+        ],
+        ..sample_state()
+    });
+    let acct = account("legacy-mailbox-disconnect", BackendKind::Imap);
+    let backend = ImapBackend {
+        account_id: acct.id.clone(),
+        config: config(server.addr.port()),
+        smtp: unused_smtp(),
+    };
+    let store = Store::open_in_memory().unwrap();
+    sync_once(&acct, &backend, &store).unwrap();
+    let conn = store.connection();
+    let stale_date = 1_707_516_000;
+    conn.execute(
+        "UPDATE messages SET date_unix = ?1, date_from_arrival = NULL",
+        [stale_date],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM legacy_date_scan_v1", []).unwrap();
+
+    assert!(store.repair_legacy_copy_dates(&acct.id, &backend).unwrap());
+    assert_eq!(
+        stored(&store, &acct, "healthy@x")
+            .unwrap()
+            .headers
+            .date_unix,
+        1_707_508_800
+    );
+    assert_eq!(
+        stored(&store, &acct, "disconnected@x")
+            .unwrap()
+            .headers
+            .date_unix,
+        stale_date
+    );
+    conn.execute("UPDATE legacy_date_pending SET retry_after = 0", [])
+        .unwrap();
+    assert!(!store.repair_legacy_copy_dates(&acct.id, &backend).unwrap());
+    let attempts = |id| {
+        conn.query_row(
+            "SELECT unchecked_attempts FROM legacy_date_pending WHERE message_id = ?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        attempts("disconnected@x"),
+        0,
+        "transport failure preserves the retry budget"
+    );
+    assert_eq!(
+        attempts("refused@x"),
+        1,
+        "the tagged refusal counts even after the other mailbox failed"
+    );
+}
+
+#[test]
+fn legacy_duplicate_date_backfill_resumes_with_only_unverified_copies() {
+    let original_date = "Date: Fri, 9 Feb 2024 21:00:00 +0000\r\n";
+    let sample = |uid, id, date, arrival| {
+        literal(
+            uid,
+            &[],
+            1,
+            format!(
+                "From: Rowan <rowan@example.test>\r\nSubject: Survey\r\n\
+                 Message-ID: <{id}>\r\n{date}X-Test-Internal-Date: {arrival}\r\n\r\nField report for {id}."
+            )
+            .into_bytes(),
+        )
+    };
+    let server = TestServer::spawn(TestState {
+        mailboxes: vec![
+            FixtureMailbox {
+                messages: vec![
+                    sample(1, "arrived@x", "", "09-Feb-2024 20:00:00 +0000"),
+                    sample(2, "dated@x", "", "09-Feb-2024 19:00:00 +0000"),
+                    sample(3, "list@x", "", "09-Feb-2024 18:00:00 +0000"),
+                    sample(4, "blocked@x", "", "09-Feb-2024 17:00:00 +0000"),
+                ],
+                ..empty_mailbox("INBOX", 20)
+            },
+            FixtureMailbox {
+                messages: vec![
+                    sample(1, "arrived@x", "", "09-Feb-2024 22:00:00 +0000"),
+                    sample(2, "dated@x", original_date, "09-Feb-2024 22:00:00 +0000"),
+                    sample(
+                        3,
+                        "list@x",
+                        "List-Id: <survey.example.test>\r\n",
+                        "09-Feb-2024 22:00:00 +0000",
+                    ),
+                    sample(
+                        4,
+                        "blocked@x",
+                        "X-Test-Refuse-Copy-Date: yes\r\n",
+                        "09-Feb-2024 22:00:00 +0000",
+                    ),
+                ],
+                ..empty_mailbox("ZArchive", 21)
+            },
+        ],
+        ..sample_state()
+    });
+    let acct = account("legacy-duplicate-dates", BackendKind::Imap);
+    let backend = ImapBackend {
+        account_id: acct.id.clone(),
+        config: config(server.addr.port()),
+        smtp: unused_smtp(),
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mail.db");
+    let stale_date = 1_707_516_000;
+    let date = |store: &Store, id| stored(store, &acct, id).unwrap().headers.date_unix;
+
+    {
+        let store = Store::open(&path).unwrap();
+        sync_once(&acct, &backend, &store).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE messages SET date_unix = ?1, date_from_arrival = NULL, list_id = NULL",
+                [stale_date],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute("DELETE FROM legacy_date_scan_v1", [])
+            .unwrap();
+        // Keep INBOX's four untagged replies even when its tagged completion
+        // is lost. The reconnected session gets no evidence from Archive yet.
+        {
+            let mut state = server.state.lock().unwrap();
+            state.close_after_body_fetches = Some(4);
+            for copy in &mut mailbox(&mut state, "ZArchive").messages {
+                copy.body_form = BodyForm::Omitted;
+            }
+        }
+
+        assert!(!store.repair_legacy_copy_dates(&acct.id, &backend).unwrap());
+        assert_eq!(date(&store, "arrived@x"), stale_date);
+        assert_eq!(date(&store, "dated@x"), stale_date);
+        let checked: i64 = store
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM legacy_date_evidence WHERE mailbox = 'INBOX'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(checked, 4);
+    }
+
+    {
+        let mut state = server.state.lock().unwrap();
+        state.commands.clear();
+        state.close_after_body_fetches = None;
+        for copy in &mut mailbox(&mut state, "INBOX").messages {
+            copy.body_form = BodyForm::Omitted;
+        }
+        for copy in &mut mailbox(&mut state, "ZArchive").messages {
+            copy.body_form = BodyForm::Literal;
+        }
+    }
+    let store = Store::open(&path).unwrap();
+    store
+        .connection()
+        .execute("UPDATE legacy_date_pending SET retry_after = 0", [])
+        .unwrap();
+    assert!(store.repair_legacy_copy_dates(&acct.id, &backend).unwrap());
+    assert_eq!(date(&store, "arrived@x"), 1_707_508_800);
+    assert_eq!(date(&store, "dated@x"), 1_707_512_400);
+    assert_eq!(date(&store, "list@x"), stale_date);
+    assert_eq!(date(&store, "blocked@x"), stale_date);
+    let source = |id| {
+        store
+            .connection()
+            .query_row(
+                "SELECT date_from_arrival FROM messages WHERE message_id = ?1",
+                [id],
+                |row| row.get::<_, Option<bool>>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(source("arrived@x"), Some(true));
+    assert_eq!(source("dated@x"), Some(false));
+    assert_eq!(source("list@x"), None);
+    assert_eq!(source("blocked@x"), None);
+    assert_eq!(
+        commands(&server)
+            .iter()
+            .filter(|cmd| cmd.contains("HEADER.FIELDS (DATE LIST-ID)"))
+            .count(),
+        1,
+    );
+    assert!(body_fetches(&server).is_empty());
+
+    // The fetch's tagged NO still delivered the other verified copies.
+    // Give the refused copy enough unsuccessful attempts to exhaust its budget.
+    for _ in 1..5 {
+        store
+            .connection()
+            .execute("UPDATE legacy_date_pending SET retry_after = 0", [])
+            .unwrap();
+        assert!(!store.repair_legacy_copy_dates(&acct.id, &backend).unwrap());
+    }
+    let pending: i64 = store
+        .connection()
+        .query_row("SELECT count(*) FROM legacy_date_pending", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(pending, 0);
+    assert_eq!(date(&store, "blocked@x"), stale_date);
 }
 
 #[test]

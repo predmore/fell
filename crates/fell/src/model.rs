@@ -4073,10 +4073,7 @@ impl Session {
             {
                 Banner {
                     title: "No drafts".into(),
-                    hint: format!(
-                        "{} compose · gi inbox",
-                        keymap::binding_text(&self.keymap, Action::Compose)
-                    ),
+                    hint: String::new(),
                 }
             }
             SyncKind::FixtureOffline | SyncKind::LocalOffline | SyncKind::Synced { .. } => Banner {
@@ -6285,14 +6282,13 @@ mod tests {
             "No conversations in field notes"
         );
 
-        // An empty drafts list says how to start one.
+        // An empty Drafts list needs only its title.
         session.folder = "Drafts".into();
         let banner = session
             .list_banner(&session.folder, session.label_scope.as_deref())
             .unwrap();
         assert_eq!(banner.title, "No drafts");
-        assert!(banner.hint.starts_with("c compose"), "{}", banner.hint);
-        assert!(banner.hint.contains("gi"));
+        assert!(banner.hint.is_empty());
         session.sync = SyncKind::FirstSync;
         let banner = session
             .list_banner(&session.folder, session.label_scope.as_deref())

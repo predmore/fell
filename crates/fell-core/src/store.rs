@@ -31,6 +31,8 @@ mod imap_namespace;
 pub(crate) mod inbox_arrivals;
 pub(crate) mod intents;
 pub(crate) mod keywords;
+mod legacy_dates;
+mod legacy_list_echoes;
 mod list_echoes;
 mod part_cache;
 mod roles;
@@ -133,6 +135,7 @@ CREATE TABLE IF NOT EXISTS message_aliases (
     canonical_message_id TEXT NOT NULL,
     remote_id TEXT NOT NULL DEFAULT '',
     folder TEXT NOT NULL DEFAULT '',
+    header_chain_checked INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, message_id)
 );
 
@@ -734,6 +737,7 @@ impl Store {
         outbox_tx.commit()?;
         threads::ensure_thread_schema(&conn)?;
         list_echoes::ensure_schema(&conn)?;
+        legacy_list_echoes::ensure_schema(&conn)?;
         // Version 3 is stamped only after the fingerprint backfill finishes.
         // Batches commit on their own so a large mailbox is not one transaction.
         let version = schema_version(&conn)?
@@ -768,6 +772,7 @@ impl Store {
             bodies::queue_unlisted_mail(&conn)?;
         }
         dates::ensure_date_repair(&conn)?;
+        conn.execute_batch(legacy_dates::SCHEMA)?;
         crate::actions::migrate_purge_snapshots(&conn)?;
         keywords::migrate_reserved_labels(&conn)?;
         correspondents::ensure(&conn)?;
@@ -1176,6 +1181,7 @@ impl Store {
                 linked = true;
                 if let Some(date) = link.internal_date {
                     rethread |= dates::keep_earlier_linked_arrival(&tx, account_id, id, date)?;
+                    legacy_dates::queue_earlier_arrival(&tx, account_id, id, date)?;
                 }
                 apply_flag(&tx, account_id, &link.flags, bridge, track_echo_flags)?;
                 if check_snoozes && gained_inbox {
@@ -3497,6 +3503,14 @@ fn insert_message(
 ) -> Result<ArrivalWrite> {
     let arrival = insert_arrival(conn, message, date_from_arrival, roles)?;
     copies::record(conn, message)?;
+    if date_from_arrival {
+        legacy_dates::queue_earlier_arrival(
+            conn,
+            &message.account_id,
+            &message.headers.message_id,
+            message.headers.date_unix,
+        )?;
+    }
     if let ArrivalWrite::Folded { keeper, .. } = &arrival {
         intents::finish_fold(conn, &message.account_id, keeper)?;
     }
@@ -4776,8 +4790,8 @@ fn remember_alias(conn: &Connection, message: &Message, canonical_id: &str) -> R
     let folder = union_tokens("", &message.folders, false);
     conn.execute(
         "INSERT INTO message_aliases (
-            account_id, message_id, canonical_message_id, remote_id, folder
-         ) VALUES (?1, ?2, ?3, ?4, ?5)
+            account_id, message_id, canonical_message_id, remote_id, folder, header_chain_checked
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 1)
          ON CONFLICT(account_id, message_id) DO UPDATE SET
             remote_id = excluded.remote_id,
             folder = excluded.folder",
@@ -5327,6 +5341,10 @@ fn ensure_alias_columns(conn: &Connection) -> Result<()> {
         (
             "folder",
             "ALTER TABLE message_aliases ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "header_chain_checked",
+            "ALTER TABLE message_aliases ADD COLUMN header_chain_checked INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         if have.iter().any(|column| column == name) {
@@ -6196,6 +6214,64 @@ mod tests {
         body: &str,
     ) -> Message {
         msg_for("a1", id, proton, in_reply_to, subject, body)
+    }
+
+    #[test]
+    fn earlier_link_queues_a_legacy_duplicate_after_the_scan_finishes() {
+        use crate::backend::{CopyLink, FlagUpdate};
+
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let mut mail = msg("late-copy@x", None, None, "Field notes", "Field report");
+        mail.headers.date_unix = 1_700_000_000;
+        mail.remote_id = RemoteId("imap:1:1:INBOX".into());
+        store.upsert_message(&mail).unwrap();
+        store
+            .conn
+            .execute("UPDATE messages SET date_from_arrival = NULL", [])
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO legacy_date_scan_v1 VALUES (?1, -1)",
+                [account.id.as_str()],
+            )
+            .unwrap();
+
+        let earlier = mail.headers.date_unix - 3_600;
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    links: vec![CopyLink {
+                        message_id: mail.headers.message_id.clone(),
+                        flags: FlagUpdate {
+                            remote_id: RemoteId("imap:2:1:All Mail".into()),
+                            unread: None,
+                            flagged: None,
+                            keywords: None,
+                            delivery_keywords: None,
+                            modseq: None,
+                        },
+                        internal_date: Some(earlier),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let kept = store
+            .message(&account.id, &mail.headers.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.headers.date_unix, mail.headers.date_unix);
+        let pending: String = store
+            .conn
+            .query_row("SELECT message_id FROM legacy_date_pending", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, mail.headers.message_id.as_str());
     }
 
     fn legacy_date_repair(previous: i64, latest: i64) -> (Store, AccountId, RemoteId) {
