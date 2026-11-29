@@ -151,8 +151,10 @@ def compositor(args, root, env):
             yield app_env, lambda batches: send_wayland_keys(app_env, batches)
         return
 
+    config = root / "weston.ini"
+    config.write_text("[core]\nrepaint-window=14\n")
     compositor_log = args.output / "weston.log"
-    command = ["weston", "--no-config", "--backend=x11", "--shell=kiosk",
+    command = ["weston", f"--config={config}", "--backend=x11", "--shell=kiosk",
                f"--renderer={args.renderer}", f"--width={width}", f"--height={height}",
                "--socket=fell-replay", f"--log={compositor_log}"]
     app_env["WAYLAND_DISPLAY"] = "fell-replay"
