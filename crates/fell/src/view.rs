@@ -884,6 +884,9 @@ struct Inbox {
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
     preview_laid_out: bool,
+    // Retain the scroll range after reader input releases the header anchor.
+    // Removing it on a click or scroll would clamp the shorter card and jump.
+    renderer_tail: Option<(String, gpui::Pixels)>,
     tail_card_height: Rc<Cell<gpui::Pixels>>,
     palette_scroll: ScrollHandle,
     folder_scroll: ScrollHandle,
@@ -1179,6 +1182,7 @@ impl Inbox {
             native_scroll_adjustment: Rc::default(),
             preview_padding: false,
             preview_laid_out: false,
+            renderer_tail: None,
             tail_card_height: Rc::default(),
             palette_scroll: ScrollHandle::new(),
             folder_scroll: ScrollHandle::new(),
@@ -3524,9 +3528,11 @@ impl Inbox {
                     let bottom = preview || inbox.conversation_at_bottom();
                     let padding = inbox.preview_padding;
                     let laid_out = inbox.preview_laid_out;
+                    let renderer_tail = inbox.renderer_tail.take();
                     inbox.invalidate_conversation_layout();
                     inbox.preview_padding = padding;
                     inbox.preview_laid_out = laid_out;
+                    inbox.renderer_tail = renderer_tail;
                     let follow = inbox.session.refresh_messages(view, bottom);
                     inbox.finish_body_refresh(generation, true);
                     if preview {
@@ -6144,6 +6150,11 @@ impl Inbox {
         self.reveal != (Reveal::Reading { selected: false })
     }
 
+    fn renderer_tail_y(&self) -> Option<gpui::Pixels> {
+        let (id, y) = self.renderer_tail.as_ref()?;
+        (&self.session.messages.last()?.id == id).then_some(*y)
+    }
+
     fn invalidate_conversation_layout(&mut self) {
         self.native_scroll_adjustment.set(None);
         self.body_refresh = BodyRefresh::default();
@@ -6153,6 +6164,7 @@ impl Inbox {
         self.regroup_motion = None;
         self.preview_padding = false;
         self.preview_laid_out = false;
+        self.renderer_tail = None;
         if self.reveal == Reveal::Preview {
             self.reveal = Reveal::Waiting;
         }
@@ -6199,7 +6211,7 @@ impl Inbox {
             .is_some_and(|message| refresh.rich.contains_key(&message.id));
         let layout_current = self.conv_layout_current;
         let scroll = &self.conv_scroll;
-        let padded_last = (self.preview_padding || self.landing.tail_y().is_some())
+        let padded_last = (self.preview_padding || self.renderer_tail_y().is_some())
             .then(|| self.session.messages.len().saturating_sub(1));
         let height = |index| {
             if !layout_current {
@@ -6890,7 +6902,7 @@ impl Render for Inbox {
                 })
         };
         let tail_padding = preview_padding.or_else(|| {
-            let y = self.landing.tail_y()?;
+            let y = self.renderer_tail_y()?;
             Some(ReaderTailPadding {
                 viewport: self.conv_scroll.bounds().size.height,
                 held_y: Some(y),
@@ -7021,9 +7033,6 @@ impl Render for Inbox {
             disclosure::follow_scroll_end(&self.conv_scroll);
         }
         if self.landing.preserves_position()
-            // Keep enough scroll range for a switched card until the
-            // reader moves. Releasing it at fade-out would clamp the header.
-            && self.landing.tail_y().is_none()
             && !self.web_mail.awaiting_body_assets()
             && !web.values().any(web_mail::Frame::animating)
         {

@@ -28,14 +28,12 @@ pub(super) struct ScrollAnchor {
 pub(super) struct ReaderLanding {
     id: Option<String>,
     position: Option<Rc<Cell<Pixels>>>,
-    keep_tail: bool,
 }
 
 impl ReaderLanding {
     pub fn hold(&mut self, id: Option<&str>) {
         self.id = id.map(str::to_owned);
         self.position = None;
-        self.keep_tail = false;
     }
 
     pub fn hold_position(&mut self, id: &str, y: Pixels) {
@@ -45,17 +43,6 @@ impl ReaderLanding {
 
     pub fn preserves_position(&self) -> bool {
         self.position.is_some()
-    }
-
-    pub fn keep_tail(&mut self) {
-        self.keep_tail = self.position.is_some();
-    }
-
-    pub fn tail_y(&self) -> Option<Pixels> {
-        self.position
-            .as_ref()
-            .filter(|_| self.keep_tail)
-            .map(|position| position.get())
     }
 
     pub fn position(&self) -> Option<Rc<Cell<Pixels>>> {

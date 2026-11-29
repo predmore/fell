@@ -2417,8 +2417,12 @@ impl Inbox {
                 return;
             }
             let next = !self.web_mail.prefers_web(id, sender.as_deref(), &body);
-            if index == self.session.message_cursor && index + 1 == self.session.messages.len() {
-                self.landing.keep_tail();
+            if !self.preview_padding
+                && index == self.session.message_cursor
+                && index + 1 == self.session.messages.len()
+                && let Some(position) = self.landing.position()
+            {
+                self.renderer_tail = Some((id.to_owned(), position.get()));
             }
             self.web_mail.show_web_for.remove(id);
             self.web_mail.clear_native_override(id);
@@ -2474,7 +2478,6 @@ impl Inbox {
     }
 
     fn hold_html_reader_position(&mut self) {
-        let keep_tail = self.landing.tail_y().is_some();
         self.release_landing();
         self.reveal.cancel_pending();
         // List-focus shortcuts can target a different HTML card. Keep the
@@ -2489,9 +2492,6 @@ impl Inbox {
             )
         {
             self.landing.hold_position(&message.id, anchor.y);
-            if keep_tail {
-                self.landing.keep_tail();
-            }
         }
     }
 
@@ -3564,6 +3564,15 @@ mod tests {
                 .unwrap();
         }
         if shorter {
+            // The shorter card is already at the end. An ordinary scroll
+            // key releases the anchor but must keep the same scroll range.
+            app.dispatch_keystroke(window.into(), gpui::Keystroke::parse("down").unwrap());
+            window
+                .update(&mut app, |inbox, _, _| {
+                    assert!(!inbox.landing.preserves_position());
+                    assert_eq!(geometry(inbox).0, original_y);
+                })
+                .unwrap();
             app.dispatch_keystroke(window.into(), gpui::Keystroke::parse(binding).unwrap());
             window
                 .update(&mut app, |inbox, _, cx| {
