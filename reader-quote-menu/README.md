@@ -17,3 +17,5 @@ Captured in an isolated `fell-dev clone` with demo mail, Tokyo Night and Catppuc
 | Leader set to 2 | [Before](numeric-leader-before.png), [normal mode](numeric-leader-after.png), [reader visual mode](numeric-leader-visual-after.png), [keyboard recording](numeric-leader-flow.mp4), [frames](numeric-leader-frames.png) |
 
 The agent-note demo used a temporary fixture on “Cabin weekend”. The fixture adds a reply suggestion so the visible-note and scrolled-away states can be exercised on the same message. The configured-leader captures each use a temporary profile.
+
+The keyboard recording and its six frames show visual selection, the folded reply, and the expanded quote after `Space m q`.
