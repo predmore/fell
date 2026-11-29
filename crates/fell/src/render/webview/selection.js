@@ -15,9 +15,10 @@
     const inlineBoxes = new Set(['inline-block', 'inline-flex', 'inline-grid', 'inline-table']);
     const layoutBoxes = new Set(['flex', 'inline-flex', 'grid', 'inline-grid']);
     const caretRuns = [];
-    const deadline = performance.now() + 100;
+    const maxNodes = 30000;
     let remaining = 20000;
     let nodes = 0;
+    let tableNodes = 0;
     let previous = null;
     let previousInlineBox = null;
     let previousItem = null;
@@ -31,9 +32,10 @@
     const readsAsData = table => {
         let dataRows = 0;
         for (const row of table.rows) {
-            if (performance.now() > deadline) return false;
+            if (++tableNodes > maxNodes) return false;
             let filled = 0;
             for (const cell of row.cells) {
+                if (++tableNodes > maxNodes) return false;
                 const text = cell.textContent.trim();
                 if (text.length > 60 || cell.querySelector('br')) return false;
                 if (text) filled++;
@@ -136,7 +138,7 @@
     if (context(body).hidden) return blocks;
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
-            if (++nodes > 30000 || performance.now() > deadline) return NodeFilter.FILTER_ACCEPT;
+            if (++nodes > maxNodes) return NodeFilter.FILTER_ACCEPT;
             if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
             return context(node).hidden ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
         }
@@ -251,7 +253,7 @@
         }
         return {rects, clipped};
     };
-    const spend = () => --remaining >= 0 && performance.now() < deadline;
+    const spend = () => --remaining >= 0;
     const appendMeasured = (ctx, node, start, text, rects, space) => {
         const run = append(ctx, text, rects, space);
         if (!space && rects.length === 1 && text.length > 1 && text.length <= 32) {
@@ -287,7 +289,7 @@
         const bounded = text.slice(0, 65536).replace(/[\uD800-\uDBFF]$/, '');
         for (const match of bounded.matchAll(ctx.preserve || ctx.keepNewlines
             ? /\r\n|[\r\n]|[^\r\n]+/g : /[\s\S]+/g)) {
-            if (remaining <= 0 || performance.now() > deadline) break;
+            if (remaining <= 0) break;
             if (/^[\r\n]/.test(match[0]) && (ctx.preserve || ctx.keepNewlines)) {
                 if (ctx.block === previous) pending += '\n';
                 trailingSpace = false;
@@ -323,7 +325,7 @@
             }
         }
     };
-    while (walker.nextNode() && nodes <= 30000 && remaining > 0 && performance.now() < deadline) {
+    while (remaining > 0 && walker.nextNode() && nodes <= maxNodes) {
         const node = walker.currentNode;
         if (node.nodeType !== Node.TEXT_NODE) {
             if (node.tagName === 'BR' && context(node).visible &&
@@ -366,15 +368,16 @@
         }
     }
 
-    // Use spare work for proportional carets only after collecting the text.
+    // A slow pass may skip proportional carets, but keeps the text it collected.
     // A run with ambiguous advances still has its original word geometry.
     remaining = Math.min(remaining, 3500);
+    const deadline = performance.now() + 100;
     for (const {node, start, run} of caretRuns) {
         if (remaining <= 0 || performance.now() >= deadline) break;
         const rects = [];
         const [x, y, width, height] = run.rects[0];
         for (const part of graphemes.segment(run.text)) {
-            if (!spend()) { rects.length = 0; break; }
+            if (!spend() || performance.now() >= deadline) { rects.length = 0; break; }
             range.setStart(node, start + part.index);
             range.setEnd(node, start + part.index + part.segment.length);
             const boxes = range.getClientRects();
