@@ -1375,13 +1375,11 @@ impl InboxMotion {
         })
     }
 
-    /// How much of the selection highlight row `id` still shows, when the
-    /// selection just left it.
-    pub fn selection_left(&self, id: &str, now: Instant) -> Option<f32> {
+    /// The row that just lost the selection and its remaining highlight fill.
+    pub fn leaving_selection(&self, now: Instant) -> Option<(&str, f32)> {
         self.selection_out
             .as_ref()
-            .filter(|(old, _)| old == id)
-            .map(|(_, fade)| SELECTION_FROM * (1.0 - fade.progress(now)))
+            .map(|(old, fade)| (old.as_str(), SELECTION_FROM * (1.0 - fade.progress(now))))
     }
 
     /// A list change put the selection directly on its new row.
@@ -2633,10 +2631,9 @@ mod tests {
         motion.observe(&session, (true, true), now);
         session.cursor_id = Some("b".into());
         motion.observe(&session, (true, true), now);
-        assert_eq!(motion.selection_left("a", now), Some(SELECTION_FROM));
-        assert_eq!(motion.selection_left("b", now), None);
+        assert_eq!(motion.leaving_selection(now), Some(("a", SELECTION_FROM)));
         assert!(!motion.tick(later(now, 100)));
-        assert_eq!(motion.selection_left("a", later(now, 100)), None);
+        assert_eq!(motion.leaving_selection(later(now, 100)), None);
     }
 
     #[test]

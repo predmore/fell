@@ -2276,10 +2276,17 @@ impl Inbox {
             // Retarget the label and the painted rows at the same instant.
             self.observe_list_header(now);
         }
+        // Undo can fade the previous highlight if the picker had finished
+        // bringing it in. Otherwise that fade would brighten the old row.
         if let Some(key) = &intent.select
             && self.session.select_if_present(key.thread_id.as_str())
             && self.session.cursor_id != before_id
-            && restoration.is_none()
+            && (restoration.is_none()
+                || self
+                    .motion
+                    .list
+                    .as_ref()
+                    .is_some_and(|shift| shift.cursor_fill(self.frame_now) < 1.0))
         {
             self.motion.land_selection(self.session.cursor_id.clone());
         }
@@ -8537,6 +8544,26 @@ fn thread_list(
                         )
                     });
                 let batch_motion = batch_layers.is_some();
+                let leaving_selection = inbox
+                    .motion
+                    .leaving_selection(now)
+                    .map(|(id, fill)| (id.to_owned(), fill));
+                let selection_fill =
+                    |id: &str, selected, shift: Option<&ListShift<ThreadGhost>>| {
+                        if selected {
+                            shift.map_or(1.0, |shift| shift.cursor_fill(now))
+                        } else {
+                            shift
+                                .and_then(|shift| shift.restored_mark_fill(id, now))
+                                .or_else(|| {
+                                    leaving_selection
+                                        .as_ref()
+                                        .filter(|(old, _)| old == id)
+                                        .map(|(_, fill)| *fill)
+                                })
+                                .unwrap_or(0.0)
+                        }
+                    };
                 let rows: Vec<_> = range
                     .map(|index| {
                         let row = inbox.session.threads[index].clone();
@@ -8556,14 +8583,7 @@ fn thread_list(
                             inbox.row_widths.labels_frame(&row.id, &row.labels, now);
                         let selected = highlighted.contains(&row.id);
                         let shift = inbox.motion.list.as_ref();
-                        let fill = if selected {
-                            shift.map_or(1.0, |shift| shift.cursor_fill(now))
-                        } else {
-                            shift
-                                .and_then(|shift| shift.restored_mark_fill(&row.id, now))
-                                .or_else(|| inbox.motion.selection_left(&row.id, now))
-                                .unwrap_or(0.0)
-                        };
+                        let fill = selection_fill(&row.id, selected, shift);
                         let regroup = inbox
                             .regroup_selection
                             .as_ref()
@@ -8648,11 +8668,7 @@ fn thread_list(
                                         motion::snap(painted - top, scale)
                                     };
                                     let selected = highlighted.contains(&row.id);
-                                    let fill = if selected {
-                                        shift.cursor_fill(now)
-                                    } else {
-                                        shift.restored_mark_fill(&row.id, now).unwrap_or(0.0)
-                                    };
+                                    let fill = selection_fill(&row.id, selected, Some(shift));
                                     let look = RowLook {
                                         content_only: false,
                                         selected: selected && fill == 1.0,
@@ -16754,11 +16770,13 @@ mod tests {
 
     #[test]
     fn undo_reuses_departures_on_the_first_frame_after_the_picker_hold() {
-        use super::{Drawn, ListChange, ListShift, ROW_PX, ThreadGhost};
+        use super::{
+            Drawn, ListChange, ListKey, ListRead, ListShift, ROW_PX, ReadIntent, ThreadGhost,
+        };
 
         let (mut app, inbox) = pending_inbox();
         inbox
-            .update(&mut app, |inbox, _, _| {
+            .update(&mut app, |inbox, _, cx| {
                 let painted = Instant::now();
                 let h = ROW_PX;
                 let old = ["first", "second", "survivor"].map(row);
@@ -16788,9 +16806,10 @@ mod tests {
                 outgoing.begin_frame(painted);
                 let painted_alpha = outgoing.ghosts()[0].ink_opacity(painted);
                 assert!(!outgoing.holding(painted));
+                assert_eq!(outgoing.cursor_fill(painted), 0.0);
                 inbox.motion.clock.idle();
                 inbox.frame_now = painted;
-                inbox.motion.list = Some(outgoing);
+                inbox.motion.list = Some(outgoing.clone());
                 inbox.session.set_threads(old.to_vec());
                 inbox.session.cursor_id = Some("first".into());
                 inbox.start_list_shift(
@@ -16822,6 +16841,40 @@ mod tests {
                 let fill = undo.restored_mark_fill("second", first).unwrap();
                 let opacity = undo.row("second", h, h, None, first).opacity;
                 assert_eq!(fill * opacity, painted_alpha);
+
+                inbox.motion.list = Some(outgoing);
+                inbox.session.set_threads(vec![old[2].clone()]);
+                inbox.session.cursor_id = Some("survivor".into());
+                inbox.motion.observe(&inbox.session, (true, true), painted);
+                inbox.show_threads(
+                    (inbox.session.list_folder.clone(), None),
+                    Ok(ListRead {
+                        rows: old.to_vec(),
+                        more_before: false,
+                        more_after: false,
+                        unread: old.len(),
+                        names: vec![],
+                        labels: None,
+                        followed: None,
+                        drafts: vec![],
+                        roles: Default::default(),
+                        partial_notice: None,
+                    }),
+                    ReadIntent {
+                        changed: true,
+                        select: Some(ListKey {
+                            date_unix: 0,
+                            thread_id: "first".into(),
+                        }),
+                        restored: vec!["first".into(), "second".into()],
+                        ..ReadIntent::default()
+                    },
+                    false,
+                    cx,
+                );
+                assert_eq!(inbox.session.cursor_id.as_deref(), Some("first"));
+                inbox.motion.observe(&inbox.session, (true, true), painted);
+                assert_eq!(inbox.motion.leaving_selection(painted), None);
             })
             .unwrap();
     }
