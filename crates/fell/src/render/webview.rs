@@ -1364,6 +1364,125 @@ mod tests {
     }
 
     #[test]
+    fn webkit_selection_keeps_flex_and_grid_rows() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_keeps_flex_and_grid_rows",
+            || {
+                let picture = futures::executor::block_on(render(WebRequest {
+                    html: r#"<div style="display:flex"><b>THE LAKESIDE DISPATCH</b><span>No. 42</span></div>
+                        <div style="display:flex;flex-wrap:wrap;width:140px"><span style="width:60px">East</span><span style="width:60px">Pier</span><span style="width:90px">Tomorrow</span></div>
+                        <div style="display:grid;grid-template-columns:repeat(2,1fr)"><b>Name</b><span>Ada</span><b>Time</b><span>Today</span></div>
+                        <div style="display:flex;flex-direction:column"><b>North</b><span>South</span></div>
+                        <div style="display:flex">Ferry<span>08:15</span></div>
+                        <p>Work<b>bench</b></p>"#
+                        .into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    picture.text.unwrap().text.as_ref(),
+                    "THE LAKESIDE DISPATCH No. 42\n\nEast Pier\nTomorrow\n\nName Ada\nTime Today\n\nNorth\nSouth\n\nFerry 08:15\n\nWorkbench"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_reaches_the_end_of_heavily_wrapped_mail() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_reaches_the_end_of_heavily_wrapped_mail",
+            || {
+                let mut html = String::from(
+                    "<style>body{margin:0;font:13px/16px monospace} p{margin:0;overflow-wrap:anywhere}</style>",
+                );
+                let mut expected = String::new();
+                for line in 0..130 {
+                    let token = format!("{line:04}{}", "ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(6));
+                    html.push_str(&format!("<p>{token}</p>"));
+                    expected.push_str(&token);
+                    expected.push_str("\n\n");
+                }
+                html.push_str("<footer>End of the dispatch.</footer>");
+                expected.push_str("End of the dispatch.");
+                let picture = futures::executor::block_on(render(WebRequest {
+                    html,
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                assert!(!picture.clipped, "fixture fits in the bitmap");
+                let map = picture.text.unwrap();
+                assert_eq!(map.blocks.len(), 131);
+                assert_eq!(map.text.as_ref(), expected);
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_respects_pointer_disabled_clip_paths_at_wide_offsets() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_respects_pointer_disabled_clip_paths_at_wide_offsets",
+            || {
+                let picture = futures::executor::block_on(render(WebRequest {
+                    html: r#"<div style="width:1400px;font:16px/24px monospace">
+                        <p style="clip-path:circle(80px at 64px 12px);pointer-events:none">Harbour<span style="margin-left:180px">Masked</span></p>
+                        <p style="clip-path:circle(80px at 64px 12px);margin-left:650px;pointer-events:none!important">Ferry<span style="margin-left:180px">Secret</span></p>
+                        <p>Outside</p></div>"#
+                        .into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput { wide: true, scale: 1.25 },
+                }))
+                .unwrap()
+                .unwrap();
+                let map = picture.text.as_ref().unwrap();
+                assert_eq!(map.text.as_ref(), "Harbour\n\nFerry\n\nOutside");
+                let ferry = map.blocks[1].range.start;
+                let fragment = map
+                    .between(0., picture.height)
+                    .iter()
+                    .find(|part| part.range.start == ferry)
+                    .unwrap();
+                assert!(css_rect(&picture, fragment.rect)[0] > 650.);
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_measures_proportional_graphemes() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_measures_proportional_graphemes",
+            || {
+                let picture = futures::executor::block_on(render(WebRequest {
+                    html: "<body style='font:32px sans-serif'><p>i\u{301}llWW</p><p dir='rtl'>וולשמ</p></body>"
+                        .into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                let map = picture.text.unwrap();
+                let [left, right] = map.between(0., picture.height) else {
+                    panic!("expected two proportional text runs");
+                };
+                for (part, rtl) in [(left, false), (right, true)] {
+                    let carets = part.carets.as_ref().expect("measured proportional carets");
+                    assert_eq!(carets.rtl, rtl);
+                    assert_eq!(carets.advances.len(), 4, "five graphemes");
+                    assert!(carets.advances[0] < 0.2);
+                }
+                assert_eq!(map.text.as_ref(), "i\u{301}llWW\n\nוולשמ");
+            },
+        );
+    }
+
+    #[test]
     fn webkit_selection_keeps_bulleted_newsletters() {
         run_webkit_test(
             "render::webview::tests::webkit_selection_keeps_bulleted_newsletters",
@@ -1372,6 +1491,7 @@ mod tests {
                     <h1>Today at the harbour</h1>
                     <ul style="list-style:disc"><li>Ferry updates</li><li>Weather</li></ul>
                     <ol style="list-style:square"><li>Book ahead</li><li>Bring ID</li></ol>
+                    <ul style="list-style:circle"><li>Last ferry</li></ul>
                     <p>See you on the pier.</p>
                     </body>"#;
                 for output in [
@@ -1392,12 +1512,12 @@ mod tests {
                     let map = picture.text.as_ref().expect("bulleted newsletter text");
                     assert_eq!(
                         map.text.as_ref(),
-                        "Today at the harbour\n\nFerry updates\n\nWeather\n\nBook ahead\n\nBring ID\n\nSee you on the pier.",
+                        "Today at the harbour\n\nFerry updates\n\nWeather\n\nBook ahead\n\nBring ID\n\nLast ferry\n\nSee you on the pier.",
                     );
-                    for block in &map.blocks[1..5] {
+                    for (block, shape) in map.blocks[1..6].iter().zip([0, 0, 2, 2, 1]) {
                         assert_eq!(
                             block.ctx.marker,
-                            Some(super::super::native::Marker::Bullet(0))
+                            Some(super::super::native::Marker::Bullet(shape))
                         );
                     }
                 }
@@ -1498,13 +1618,13 @@ mod tests {
                     assert_eq!(map.blocks[7].ctx.cell, Some((1, 1, 1)));
                     assert_eq!(map.blocks[8].ctx.cell, None, "layout table");
                     let letters = &map.blocks[11].range;
-                    assert!(
-                        map.between(0., picture.height)
-                            .iter()
-                            .filter(|part| { letters.contains(&part.range.start) })
-                            .all(|part| part.range.len() == 1),
-                        "a wrapped token maps to individual graphemes"
-                    );
+                    let parts: Vec<_> = map
+                        .between(0., picture.height)
+                        .iter()
+                        .filter(|part| letters.contains(&part.range.start))
+                        .collect();
+                    assert_eq!(parts.iter().map(|part| part.range.len()).sum::<usize>(), 26);
+                    assert!(parts.first().unwrap().rect[1] < parts.last().unwrap().rect[1]);
                     assert_eq!(
                         map.blocks[12].ctx.marker,
                         Some(super::super::native::Marker::SignedDecimal(-1))

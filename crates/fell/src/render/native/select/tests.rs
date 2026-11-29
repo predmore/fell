@@ -770,6 +770,10 @@ fn check_snapshot_selection(wide: bool) {
     window.update(|_, cx| assert!(cx.global::<OpenedLinks>().0.is_empty()));
 
     if wide {
+        drag(&mut window, at(499., 32.), at(474., -3.));
+        assert_eq!(state.text().as_deref(), Some("ra"));
+        drag(&mut window, at(503., 77.), at(543., 221.));
+        assert_eq!(state.text().as_deref(), Some("ond"));
         for y in [77., 221.] {
             drag(&mut window, start, at(820., y));
             assert_eq!(

@@ -9,6 +9,53 @@ use super::{Highlight, LineHit, Piece, strong_direction};
 
 type RasterBand = ([f32; 4], f32);
 
+struct CaretSlots<'a> {
+    edges: &'a [usize],
+    advances: Option<&'a [f32]>,
+    rtl: bool,
+}
+
+impl CaretSlots<'_> {
+    fn len(&self) -> usize {
+        self.edges.len() - 1
+    }
+
+    fn advance(&self, index: usize) -> f32 {
+        match &self.advances {
+            Some(advances) if index > 0 => advances.get(index - 1).copied().unwrap_or(1.),
+            _ => index as f32 / self.len() as f32,
+        }
+    }
+
+    fn fraction(&self, x: f32, left: f32, width: f32) -> f32 {
+        let fraction = ((x - left) / width).clamp(0., 1.);
+        if self.rtl { 1. - fraction } else { fraction }
+    }
+
+    fn under(&self, fraction: f32) -> usize {
+        match &self.advances {
+            Some(advances) => advances.partition_point(|&advance| advance <= fraction),
+            None => ((fraction * self.len() as f32) as usize).min(self.len() - 1),
+        }
+    }
+
+    fn center(&self, index: usize) -> f32 {
+        (self.advance(index) + self.advance(index + 1)) * 0.5
+    }
+
+    /// Offscreen graphemes cannot be endpoints, even when a run straddles the card.
+    fn visible(&self, clip: &Range<f32>, left: f32, width: f32) -> Range<usize> {
+        let a = self.fraction(clip.start, left, width);
+        let b = self.fraction(clip.end, left, width);
+        let edge = |fraction| {
+            let index = self.under(fraction);
+            let center = self.center(index);
+            index + usize::from(center < fraction || (self.rtl && center == fraction))
+        };
+        edge(a.min(b))..edge(a.max(b))
+    }
+}
+
 /// The snapshot may be moved by Wide view or scaled to fit the current card.
 #[derive(Clone)]
 pub(in crate::render::native) struct SnapshotLayout {
@@ -45,11 +92,28 @@ impl SnapshotLayout {
         )
     }
 
-    fn is_rtl(&self, part: &TextFragment) -> bool {
-        self.map.text[part.range.clone()]
+    fn slots<'a>(&'a self, part: &'a TextFragment) -> CaretSlots<'a> {
+        let edges = self.map.grapheme_edges(&part.range);
+        if let Some(carets) = &part.carets
+            && carets.advances.len() + 2 == edges.len()
+            && edges[0] == part.range.start
+            && edges[edges.len() - 1] == part.range.end
+        {
+            return CaretSlots {
+                edges,
+                advances: Some(&carets.advances),
+                rtl: carets.rtl,
+            };
+        }
+        let rtl = self.map.text[part.range.clone()]
             .chars()
             .find_map(strong_direction)
-            .unwrap_or(part.rtl)
+            .unwrap_or(part.rtl);
+        CaretSlots {
+            edges,
+            advances: None,
+            rtl,
+        }
     }
 
     pub(super) fn hit(&self, pointer: Point<Pixels>, on_text: bool) -> Option<LineHit> {
@@ -90,27 +154,35 @@ impl SnapshotLayout {
                     }
                     let dx = distance(x, left, width);
                     let dy = distance(y, top, height);
-                    (dy <= radius && (!on_text || dx == 0.)).then_some((part, dx, dy))
+                    if dy > radius || (on_text && dx != 0.) {
+                        return None;
+                    }
+                    let clipped = if left < visible.start || left + width > visible.end {
+                        let slots = self.slots(part);
+                        let active = slots.visible(visible, left, width);
+                        if active.is_empty() {
+                            return None;
+                        }
+                        Some((slots, active))
+                    } else {
+                        None
+                    };
+                    Some((part, dx, dy, clipped))
                 })
-                .min_by(|(_, ax, ay), (_, bx, by)| ay.total_cmp(by).then(ax.total_cmp(bx)));
-            if let Some((part, _, _)) = nearest {
+                .min_by(|(_, ax, ay, _), (_, bx, by, _)| ay.total_cmp(by).then(ax.total_cmp(bx)));
+            if let Some((part, _, _, clipped)) = nearest {
                 let [left, _, width, _] = part.rect;
-                let edges = self.map.grapheme_edges(&part.range);
-                let graphemes = edges.len() - 1;
-                let fraction = ((x - left) / width).clamp(0., 1.);
-                let fraction = if above {
-                    0.
-                } else if below {
-                    1.
-                } else if self.is_rtl(part) {
-                    1. - fraction
-                } else {
-                    fraction
-                };
-                let advance = fraction * graphemes as f32;
+                let (slots, active) = clipped.unwrap_or_else(|| {
+                    let slots = self.slots(part);
+                    let active = 0..slots.len();
+                    (slots, active)
+                });
+                let fraction = slots.fraction(x, left, width);
+                let under = slots.under(fraction);
+                let caret = under + usize::from(fraction >= slots.center(under));
                 return Some(LineHit {
-                    caret: edges[advance.round() as usize],
-                    under: edges[(advance.floor() as usize).min(graphemes - 1)],
+                    caret: slots.edges[caret.clamp(active.start, active.end)],
+                    under: slots.edges[under.clamp(active.start, active.end - 1)],
                 });
             }
             if on_text || radius >= height {
@@ -197,15 +269,14 @@ impl SnapshotLayout {
                 rects.push((part.rect, *alpha));
                 continue;
             }
-            let (edges, rtl) = *slots
-                .get_or_insert_with(|| (self.map.grapheme_edges(&part.range), self.is_rtl(part)));
+            let slots = slots.get_or_insert_with(|| self.slots(part));
             let offset = |byte| {
-                let step = edges.partition_point(|&edge| edge <= byte) - 1;
-                w * step as f32 / (edges.len() - 1) as f32
+                let step = slots.edges.partition_point(|&edge| edge <= byte) - 1;
+                w * slots.advance(step)
             };
             let (from, to) = (offset(start), offset(end));
             if to > from {
-                let left = if rtl { x + w - to } else { x + from };
+                let left = if slots.rtl { x + w - to } else { x + from };
                 rects.push(([left, y, to - from, h], *alpha));
             }
         }
@@ -285,4 +356,70 @@ fn disjoint_ranges(ranges: &[(Range<usize>, f32)]) -> SmallVec<[(Range<usize>, f
             (alpha > 0.).then_some((range, alpha))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(json: &str, clip: Range<f32>) -> SnapshotLayout {
+        SnapshotLayout {
+            map: Arc::new(SnapshotText::fixture(json)),
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(800.), px(220.))),
+            scale: 1.,
+            horizontal_clip: clip,
+        }
+    }
+
+    #[test]
+    fn panned_side_exits_exclude_hidden_graphemes_in_both_directions() {
+        let layout = layout(
+            r#"[{"quote":0,"list":0,"line":false,"runs":[
+                {"before":"","text":"ABCDE","rects":[[285,20,50,24]],"rtl":false},
+                {"before":" ","text":"אבגדה","rects":[[445,20,50,24]],"rtl":true}
+            ]}]"#,
+            302. ..478.,
+        );
+        for (inside, outside, expected) in [(334., 280., "CDE"), (446., 510., "גדה")] {
+            let at = |x| point(px(x), px(32.));
+            let a = layout.hit(at(inside), true).unwrap().caret;
+            let b = layout.hit(at(outside), false).unwrap().caret;
+            for (anchor, head) in [(a, b), (b, a)] {
+                let pieces: Vec<_> = layout.pieces(anchor.min(head)..anchor.max(head)).collect();
+                assert_eq!(super::super::plain_text(&pieces), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn measured_carets_and_tint_follow_combining_and_rtl_graphemes() {
+        let layout = layout(
+            r#"[{"quote":0,"list":0,"line":false,"runs":[
+                {"before":"","text":"íllWW","rects":[[0,20,100,24]],"rtl":false,
+                    "carets":{"rtl":false,"advances":[0.1,0.2,0.3,0.65]}},
+                {"before":" ","text":"ולש","rects":[[100,20,100,24]],"rtl":true,
+                    "carets":{"rtl":true,"advances":[0.1,0.4]}}
+            ]}]"#,
+            0. ..800.,
+        );
+        for (part, x, bytes, tint) in [
+            (&layout.map.between(20., 44.)[0], 8., 3, 0.),
+            (&layout.map.between(20., 44.)[1], 192., 2, 190.),
+        ] {
+            let start = part.range.start;
+            let end = start + bytes;
+            let hit = layout.hit(point(px(x), px(32.)), true).unwrap();
+            assert_eq!(
+                hit,
+                LineHit {
+                    caret: end,
+                    under: start
+                }
+            );
+            assert_eq!(
+                layout.selection_rects(part, &[(start..end, 1.)]).as_slice(),
+                &[([tint, 20., 10., 24.], 1.)],
+            );
+        }
+    }
 }
