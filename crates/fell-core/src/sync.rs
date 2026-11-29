@@ -767,80 +767,92 @@ mod tests {
 
     #[test]
     fn html_keyword_foreground_fill_indexes_the_same_mime_body_as_sync() {
-        let raw = concat!(
-            "From: survey@example.test\r\nSubject: Field notes\r\nMessage-ID: <multipart@x>\r\n",
-            "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
-            "--parts\r\nContent-Type: text/html\r\n\r\n",
-            "<h1>Quasar</h1><p>Junction report</p>\r\n<p>Local schedule</p>\r\n",
-            "--parts\r\nContent-Type: text/html\r\n\r\n",
-            "<p>Tailchronicle</p>\r\n--parts--\r\n",
-        );
-        let account = Account {
-            id: AccountId("a1".into()),
-            display_name: "Caleb".into(),
-            email: "c@x".into(),
-            backend_kind: BackendKind::Bridge,
-        };
-        let full =
-            crate::imap::to_message(&account.id, "INBOX", "INBOX", 7, 1, &[], raw.as_bytes());
-        assert!(
-            full.body_text
-                .as_deref()
-                .unwrap()
-                .contains("QuasarJunction")
-        );
-        let mut header = full.clone();
-        header.parts = None;
-        header.body_text = None;
-        header.snippet.clear();
-        let sync = Store::open_in_memory().unwrap();
-        let reader = Store::open_in_memory().unwrap();
-        for store in [&sync, &reader] {
-            store.upsert_account(&account).unwrap();
-        }
-        sync.upsert_message(&full).unwrap();
-        reader.upsert_message(&header).unwrap();
-        let request = BodyRequest {
-            message_id: full.headers.message_id.clone(),
-            copies: vec![full.remote_id.clone()],
-        };
-        let failed = fetch_reader_bodies(
-            &account.id,
-            &reader,
-            vec![request],
-            false,
-            |copies| {
-                Ok(vec![crate::backend::FetchedBody {
-                    remote_id: copies[0].clone(),
-                    raw: Some(raw.as_bytes().to_vec()),
-                }])
-            },
-            || {},
-        )
-        .unwrap();
-        assert!(failed.is_empty());
-
-        // Search both stores before the background keyword pass can run.
-        for (store, path) in [(&sync, "sync"), (&reader, "reader")] {
-            let hits = store.search(&account.id, "junction").unwrap();
-            assert_eq!(hits.hits.len(), 1, "{path}");
-            assert_eq!(hits.did_you_mean, None, "{path}");
-            let hits = store.search(&account.id, "tailchronicle").unwrap();
-            assert!(hits.hits.is_empty(), "{path} indexed a later MIME part");
-        }
-        let body = reader
-            .message_body(&account.id, &full.headers.message_id)
-            .unwrap()
+        for (first_part, indexed, absent) in [
+            (
+                "<h1>Quasar</h1><p>Junction report</p>\r\n<p>Local schedule</p>",
+                "junction",
+                "tailchronicle",
+            ),
+            ("<div><br></div>", "tailchronicle", "junction"),
+        ] {
+            let raw = format!(
+                concat!(
+                    "From: survey@example.test\r\nSubject: Field notes\r\nMessage-ID: <multipart@x>\r\n",
+                    "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
+                    "--parts\r\nContent-Type: text/html\r\n\r\n",
+                    "{}\r\n",
+                    "--parts\r\nContent-Type: text/html\r\n\r\n",
+                    "<p>Tailchronicle</p>\r\n--parts--\r\n",
+                ),
+                first_part
+            );
+            let account = Account {
+                id: AccountId("a1".into()),
+                display_name: "Caleb".into(),
+                email: "c@x".into(),
+                backend_kind: BackendKind::Bridge,
+            };
+            let full =
+                crate::imap::to_message(&account.id, "INBOX", "INBOX", 7, 1, &[], raw.as_bytes());
+            assert_eq!(
+                full.body_text
+                    .as_deref()
+                    .map(|body| body.contains("QuasarJunction")),
+                (indexed == "junction").then_some(true),
+            );
+            let mut header = full.clone();
+            header.parts = None;
+            header.body_text = None;
+            header.snippet.clear();
+            let sync = Store::open_in_memory().unwrap();
+            let reader = Store::open_in_memory().unwrap();
+            for store in [&sync, &reader] {
+                store.upsert_account(&account).unwrap();
+            }
+            sync.upsert_message(&full).unwrap();
+            reader.upsert_message(&header).unwrap();
+            let request = BodyRequest {
+                message_id: full.headers.message_id.clone(),
+                copies: vec![full.remote_id.clone()],
+            };
+            let failed = fetch_reader_bodies(
+                &account.id,
+                &reader,
+                vec![request],
+                false,
+                |copies| {
+                    Ok(vec![crate::backend::FetchedBody {
+                        remote_id: copies[0].clone(),
+                        raw: Some(raw.as_bytes().to_vec()),
+                    }])
+                },
+                || {},
+            )
             .unwrap();
-        assert!(body.html.unwrap().contains("Tailchronicle"));
-        assert_eq!(
-            reader
-                .message(&account.id, &full.headers.message_id)
+            assert!(failed.is_empty());
+
+            // Search both stores before the background keyword pass can run.
+            for (store, path) in [(&sync, "sync"), (&reader, "reader")] {
+                let hits = store.search(&account.id, indexed).unwrap();
+                assert_eq!(hits.hits.len(), 1, "{path} should index {indexed}");
+                assert_eq!(hits.did_you_mean, None, "{path} should index {indexed}");
+                let hits = store.search(&account.id, absent).unwrap();
+                assert!(hits.hits.is_empty(), "{path} should omit {absent}");
+            }
+            let body = reader
+                .message_body(&account.id, &full.headers.message_id)
                 .unwrap()
-                .unwrap()
-                .body_text,
-            full.body_text,
-        );
+                .unwrap();
+            assert!(body.html.unwrap().contains("Tailchronicle"));
+            assert_eq!(
+                reader
+                    .message(&account.id, &full.headers.message_id)
+                    .unwrap()
+                    .unwrap()
+                    .body_text,
+                full.body_text,
+            );
+        }
     }
 
     #[test]

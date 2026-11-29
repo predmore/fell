@@ -409,7 +409,8 @@ pub(crate) enum ReplyToVerification<'a> {
 pub(crate) struct FetchedPartsInput<'a> {
     pub(crate) requested: &'a MessageId,
     pub(crate) parts: Option<&'a crate::MessageParts>,
-    /// The first text-body part for an HTML-only foreground fetch.
+    /// HTML for the foreground search body, taken from the first
+    /// text-body part when parsing RFC 822.
     pub(crate) canonical_html: Option<&'a str>,
     pub(crate) copy: Option<&'a RemoteId>,
     pub(crate) original: Option<&'a MessageId>,
@@ -2043,9 +2044,8 @@ impl Store {
             let listed = bodies::write(&tx, account_id, &canonical, parts, bodies::Write::FillGap)?;
             if let Some(text) = text {
                 fill_fetched_body_text(&tx, account_id, &canonical, parts, text)?;
-            }
-            if !foreground && let Some(full_snippet) = full_snippet {
-                // Retain the legacy spacing repair on the background lane.
+            } else if let Some(full_snippet) = full_snippet {
+                // HTML without canonical text can still supply the preview.
                 bodies::fill_fetched_html_snippet(
                     &tx,
                     account_id,
