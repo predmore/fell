@@ -66,3 +66,21 @@ Cold paint took about 3.4 times the UI-thread CPU of the cached reopen. The prev
 The existing ignored benchmark measured the cached 50-message store read and body assembly at 0.58 ms median and 0.67 ms maximum in the same quiet VM. That measurement ends before layout, paint, and presentation, so the 16 ms end-to-end target stays open.
 
 [Recording](quiet-timing/cold-warm.mp4) · [Opening frames](quiet-timing/first-open-strip.png) · [App frame log](quiet-timing/frames.jsonl) · [Presentation trace](quiet-timing/trace.jsonl) · [Store benchmark](quiet-timing/cached-store.txt)
+
+## Third capture
+
+| Scenario | Tokyo Night | Catppuccin Latte | Narrow |
+| --- | --- | --- | --- |
+| Native personal reply | [Dark](round3/dark-personal.png) | [Light](round3/light-personal.png) | [490 px](round3/narrow-personal.png) |
+| Newsletter in WebKit | [Dark](round3/dark-newsletter.png) | [Light](round3/light-newsletter.png) | [490 px](round3/narrow-newsletter.png) |
+| Blocked image prompt | [Dark](round3/dark-blocked.png) | [Light](round3/light-blocked.png) | [490 px](round3/narrow-blocked.png) |
+| Folded Outlook chain | [Dark](round3/dark-outlook.png) | [Light](round3/light-outlook.png) | [490 px](round3/narrow-outlook.png) |
+
+- Renderer swaps and image-prompt changes retain at least 40% opacity through the handoff. The two renderings of a personal message with remote images no longer overlap. The sheets sample the slowed clips in video-frame order. [Slowed w clip](round3/w-slow.mp4) · [Frames](round3/w-slow-frames.png) · [Timestamps](round3/w-slow-pts.csv) · [Slowed i clip](round3/i-slow.mp4) · [Frames](round3/i-slow-frames.png) · [Timestamps](round3/i-slow-pts.csv)
+- Alt text fits the newsletter logo tile, including in a variant with authored white text on a dark surface. A failed tile says “Image unavailable” in both themes. [Dark authored colours](round3/dark-authored-caption.png) · [Failed image in Tokyo Night](round3/image-failed.png) · [Failed image in Catppuccin Latte](round3/light-image-failed.png)
+- A verified sender can still be granted persistent permission after a one-time load. The same private image fixture and SQLite check were repeated. [One-time load](round3/one-time-loaded.png) · [Verified sender allowed](round3/sender-allowed.png) · [Revoked](round3/sender-revoked.png) · [SQLite check](round3/sender-preference-check.txt)
+- The divider-only Outlook fixture still folds its earlier reply. [Screenshot](round3/appendonsend-only.png)
+
+The third independent Opus 5.5 review scored **9.0/10** against the issue's 9.5 bar. It verified the transition handoff, image states, sender permissions, and Outlook folding. The switch to WebKit while loading images in personal mail remains in [#352](https://github.com/predmore/fell/issues/352).
+
+A separate retake used the 143 KB synthetic Dispatch with a fixed-width table and 400 additional stories. At 490 px, the rendered web body clips the right side of the heading and paragraphs. The stock responsive Dispatch still fits at that width. [Heavy newsletter retake](round3/heavy-narrow.png)
