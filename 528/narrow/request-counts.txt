@@ -1,0 +1,5 @@
+before-consent 0
+after-native-load 1
+after-web-handoff 1
+after-revoke-then-switch 1
+after-new-consent 2
