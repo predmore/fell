@@ -68,6 +68,7 @@ pub(super) struct Reader {
     measured: VecDeque<MeasuredHeight>,
     opening: Option<Opening>,
     shown: HashMap<String, Shown>,
+    native_columns: HashMap<String, crate::scroll_anchor::NativeReadingColumn>,
     retired: Vec<Arc<gpui::RenderImage>>,
     last_key: Option<Instant>,
 }
@@ -1562,6 +1563,7 @@ impl Reader {
         self.native_images.release(app);
         self.pending.take();
         self.shown.clear();
+        self.native_columns.clear();
         retire_images(
             self.cache
                 .drain(..)
@@ -2032,7 +2034,17 @@ impl Reader {
             });
             // The reader may find the column before allowing the image.
             if body.has_unsized_remote_images && (key.images || body.track_blocked_table_position) {
-                shown.native_position.get_or_insert_with(Default::default);
+                shown.native_position.get_or_insert_with(|| {
+                    let column = if body.track_blocked_table_position {
+                        self.native_columns
+                            .entry(message.id.clone())
+                            .or_default()
+                            .clone()
+                    } else {
+                        Default::default()
+                    };
+                    crate::scroll_anchor::NativeBodyPosition::with_column(column)
+                });
             }
             let resume = self.continue_at.get_mut(&message.id);
             let prewarm = index == cursor

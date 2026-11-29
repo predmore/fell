@@ -76,7 +76,7 @@ use crate::render::reading_measure;
 use crate::reply_check::{ReplyCheck, ReplyChecks};
 use crate::row_widths::{self, RowFrame, RowWidths};
 use crate::scroll_anchor::{
-    BodyScrollHold, Continuation, LandingGlide, LandingHold, LayoutProbe, LayoutSlot,
+    BodyScrollHold, ColumnSettle, Continuation, LandingGlide, LandingHold, LayoutProbe, LayoutSlot,
     MessageProbes, NativeBodyProbes, NativeElementProbes, ReaderLanding, Reveal, RevealPhase,
     ScrollAnchor, clamped_offset,
 };
@@ -866,7 +866,7 @@ struct Inbox {
     note_view: agent_notes::NoteView,
     conv_note_slot: bool,
     instant_conversation_scroll: bool,
-    reader_wheel_settle: Option<gpui::Task<()>>,
+    reader_column_settle: ColumnSettle,
     note_pin: agent_notes::NotePin,
     note_band: Pixels,
     note_visit: Option<NoteVisit>,
@@ -1172,7 +1172,7 @@ impl Inbox {
             note_view: agent_notes::NoteView::default(),
             conv_note_slot: false,
             instant_conversation_scroll: false,
-            reader_wheel_settle: None,
+            reader_column_settle: ColumnSettle::default(),
             note_pin: agent_notes::NotePin::default(),
             note_band: px(0.),
             note_visit: None,
@@ -7203,6 +7203,9 @@ impl Render for Inbox {
             .values()
             .filter_map(|frame| frame.web_probes.clone())
             .collect();
+        if native_bodies.is_empty() {
+            self.reader_column_settle.clear();
+        }
         let body_scroll =
             (!native_bodies.is_empty() || !web_bodies.is_empty()).then(|| BodyScrollHold {
                 native: native_bodies,
@@ -7213,8 +7216,7 @@ impl Render for Inbox {
                     .as_ref()
                     .map(|_| self.native_scroll_adjustment.clone()),
                 held_header,
-                learn_column: self.motion.conv_glide.is_none()
-                    && self.reader_wheel_settle.is_none(),
+                column_settle: self.reader_column_settle.clone(),
                 keep_position: reader_current
                     && preview_current
                     && self.conv_layout_current
@@ -8055,25 +8057,6 @@ fn observe_wheel(scroll: ScrollHandle, showing: bool, cx: &mut Context<Inbox>) -
                                 inbox.reader_took_over(false);
                             } else {
                                 inbox.reveal.cancel_pending();
-                            }
-                            if over_reader
-                                && moved
-                                && inbox.session.messages.iter().any(|message| {
-                                    message.expanded
-                                        && matches!(&message.rich, Rich::Html(body)
-                                            if body.track_blocked_table_position)
-                                })
-                            {
-                                // Wheel events can traverse a cell's gaps in
-                                // consecutive frames. Learn after input rests.
-                                inbox.reader_wheel_settle =
-                                    Some(cx.spawn(async move |this, cx| {
-                                        cx.background_executor().timer(motion::QUICK).await;
-                                        let _ = this.update(cx, |inbox, cx| {
-                                            inbox.reader_wheel_settle = None;
-                                            cx.notify();
-                                        });
-                                    }));
                             }
                             inbox.motion.cancel_glides();
                             cx.notify();
@@ -19545,6 +19528,126 @@ mod tests {
             })
             .unwrap();
         (app, inbox)
+    }
+
+    #[test]
+    fn reduced_motion_reader_keys_restart_column_settle() {
+        reader_offsets_restart_column_settle(|app, reader| {
+            reader
+                .update(app, |inbox, window, cx| {
+                    inbox.motion.motion = motion::Motion::new(false);
+                    inbox.on_key_down(
+                        &gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse("down").unwrap(),
+                            is_held: false,
+                        },
+                        window,
+                        cx,
+                    );
+                    assert!(inbox.motion.conv_glide.is_none());
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn reader_wheel_offsets_restart_column_settle() {
+        reader_offsets_restart_column_settle(|app, reader| {
+            let position = reader
+                .update(app, |inbox, _, _| {
+                    let bounds = inbox.conv_scroll.bounds();
+                    gpui::point(bounds.left() + gpui::px(30.), bounds.top() + gpui::px(30.))
+                })
+                .unwrap();
+            gpui::VisualTestContext::from_window(*reader, app).simulate_event(
+                gpui::ScrollWheelEvent {
+                    position,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-24.))),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                },
+            );
+        });
+    }
+
+    #[test]
+    fn scrollbar_drag_offsets_restart_reader_column_settle() {
+        reader_offsets_restart_column_settle(|app, reader| {
+            reader
+                .update(app, |inbox, _, cx| {
+                    // A thumb drag writes successive offsets directly to the
+                    // scroll handle without going through reader input actions.
+                    let mut offset = inbox.conv_scroll.offset();
+                    offset.y -= gpui::px(24.);
+                    inbox.conv_scroll.set_offset(offset);
+                    cx.notify();
+                })
+                .unwrap();
+        });
+    }
+
+    fn reader_offsets_restart_column_settle(
+        move_scroll: impl Fn(&mut gpui::TestAppContext, gpui::WindowHandle<super::Inbox>),
+    ) {
+        let (mut app, reader) = pending_inbox();
+        reader
+            .update(&mut app, |inbox, window, cx| {
+                inbox.session.loading = false;
+                inbox.session.pane = super::Pane::Conversation;
+                inbox.reveal = super::Reveal::Reading { selected: false };
+                let mut messages = inbox.session.messages.clone();
+                let message = messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                let text = "<p>Reader marker</p>".repeat(48);
+                let html = format!(
+                    "<table><tr><td><img src='https://example.test/map'></td><td>{text}</td></tr></table>"
+                );
+                message.rich = super::Rich::Html(std::sync::Arc::new(
+                    crate::mail_body::prepare_html(&html, &[]),
+                ));
+                inbox.session.set_messages(messages);
+                inbox.settle_pending_bodies();
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        let handle: gpui::AnyWindowHandle = reader.into();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            app.run_until_parked();
+        };
+        let advance = |app: &mut gpui::TestAppContext, duration| {
+            app.executor().advance_clock(duration);
+            app.run_until_parked();
+        };
+        let state = |app: &mut gpui::TestAppContext| {
+            reader
+                .update(app, |inbox, _, _| {
+                    let offset = inbox.conv_scroll.offset().y;
+                    (offset, inbox.reader_column_settle.settled_at(offset))
+                })
+                .unwrap()
+        };
+        draw(&mut app);
+        advance(&mut app, motion::QUICK);
+        let (initial, settled) = state(&mut app);
+        assert!(settled);
+        move_scroll(&mut app, reader);
+        draw(&mut app);
+        let (first, settled) = state(&mut app);
+        assert!(first < initial && !settled);
+        advance(&mut app, motion::QUICK / 2);
+        move_scroll(&mut app, reader);
+        draw(&mut app);
+        advance(&mut app, motion::QUICK / 2);
+        let (second, settled) = state(&mut app);
+        assert!(second < first && !settled);
+        advance(&mut app, motion::QUICK / 2);
+        assert_eq!(state(&mut app), (second, true));
     }
 
     #[test]

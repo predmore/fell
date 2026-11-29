@@ -370,7 +370,13 @@ pub(super) struct MessageProbes {
 
 /// Previous native layout for a message whose remote images can still resize.
 #[derive(Clone, Default)]
-pub(super) struct NativeBodyPosition(Rc<RefCell<Option<NativeBodyLayout>>>);
+pub(super) struct NativeReadingColumn(Rc<RefCell<Option<NativeElementPath>>>);
+
+#[derive(Clone, Default)]
+pub(super) struct NativeBodyPosition {
+    previous: Rc<RefCell<Option<NativeBodyLayout>>>,
+    column: NativeReadingColumn,
+}
 
 type ImageLayout = (Option<Weak<crate::render::RemotePictures>>, f32);
 type NativeElementPath = smallvec::SmallVec<[usize; 4]>;
@@ -433,13 +439,13 @@ struct NativeBodyLayout {
     body: (Pixels, Pixels),
     elements: Vec<NativeElementBounds>,
     table_cells: Vec<NativeElementBounds>,
-    reading_column: Option<NativeElementPath>,
 }
 
 impl NativeBodyLayout {
     fn anchor(
         &self,
         top: Pixels,
+        reading_column: Option<&NativeElementPath>,
         learn_column: bool,
     ) -> (Option<NativeAnchor<'_>>, Option<&NativeElementPath>) {
         if top <= self.body.0 || top >= self.body.1 {
@@ -454,11 +460,7 @@ impl NativeBodyLayout {
         // A cell's content bounds include the gaps between its blocks.
         // Keep reading that column while its content spans the viewport top.
         let column = cells_at_top()
-            .filter(|cell| {
-                self.reading_column
-                    .as_ref()
-                    .is_some_and(|path| path.starts_with(cell))
-            })
+            .filter(|cell| reading_column.is_some_and(|path| path.starts_with(cell)))
             .max_by_key(|path| path.len());
         let in_column = |path: &NativeElementPath| column.is_none_or(|cell| path.starts_with(cell));
         let mut common_leaf_path: Option<&[usize]> = None;
@@ -534,9 +536,16 @@ pub(super) struct NativeBodyProbes {
 }
 
 impl NativeBodyPosition {
+    pub fn with_column(column: NativeReadingColumn) -> Self {
+        Self {
+            previous: Rc::default(),
+            column,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn element_bounds(&self, path: &[usize]) -> (Pixels, Pixels) {
-        let previous = self.0.borrow();
+        let previous = self.previous.borrow();
         let (_, start, end) = previous
             .as_ref()
             .unwrap()
@@ -548,7 +557,7 @@ impl NativeBodyPosition {
     }
 
     pub fn frame(&self, images: ImageLayout, keep: bool) -> Option<NativeBodyProbes> {
-        (keep || self.0.borrow().is_some()).then(|| NativeBodyProbes {
+        (keep || self.previous.borrow().is_some()).then(|| NativeBodyProbes {
             previous: self.clone(),
             body: LayoutSlot::default(),
             root: LayoutSlot::default(),
@@ -560,7 +569,7 @@ impl NativeBodyPosition {
     }
 
     pub fn clear(&self) {
-        self.0.borrow_mut().take();
+        self.previous.borrow_mut().take();
     }
 }
 
@@ -577,10 +586,11 @@ impl NativeBodyProbes {
         &self,
         view: Bounds<Pixels>,
         offset: Pixels,
+        keep_position: bool,
         learn_column: bool,
         window: &mut Window,
     ) -> Option<BodyShift> {
-        let mut previous = self.previous.0.borrow_mut();
+        let mut previous = self.previous.previous.borrow_mut();
         let old = previous.take();
         let body = window.layout_bounds(self.body.get()?);
         let root = window.layout_bounds(self.root.get()?);
@@ -598,14 +608,21 @@ impl NativeBodyProbes {
                 })
                 .collect()
         };
-        let mut layout = NativeBodyLayout {
+        let layout = NativeBodyLayout {
             images: self.images.clone(),
             width: view.size.width,
             body: (body_top, body.bottom() - view.top()),
             elements: measure(&self.elements),
             table_cells: measure(&self.table_cells),
-            reading_column: None,
         };
+        let mut reading_column = self.previous.column.0.borrow_mut();
+        if keep_position
+            && reading_column
+                .as_ref()
+                .is_some_and(|column| !layout.table_cells.iter().any(|(path, _, _)| path == column))
+        {
+            *reading_column = None;
+        }
         let top = -offset;
         let old = old.filter(|old| old.width == layout.width);
         let image_changed = old.as_ref().is_some_and(|old| {
@@ -617,8 +634,8 @@ impl NativeBodyProbes {
                 }
         });
         let anchor_layout = old.as_ref().unwrap_or(&layout);
-        let (anchor, reading_column) = if image_changed || !anchor_layout.table_cells.is_empty() {
-            anchor_layout.anchor(top, learn_column)
+        let (anchor, learned_column) = if image_changed || !anchor_layout.table_cells.is_empty() {
+            anchor_layout.anchor(top, reading_column.as_ref(), learn_column)
         } else {
             (None, None)
         };
@@ -639,7 +656,9 @@ impl NativeBodyProbes {
             Some(BodyShift::Within(y - next))
         });
         if self.keep {
-            layout.reading_column = reading_column.cloned();
+            if let Some(column) = learned_column {
+                *reading_column = Some(column.clone());
+            }
             *previous = Some(layout);
         }
         adjustment
@@ -903,7 +922,48 @@ pub(super) struct BodyScrollHold {
     pub glide_adjustment: Option<Rc<Cell<Option<Pixels>>>>,
     pub held_header: Option<Rc<Cell<Pixels>>>,
     pub keep_position: bool,
-    pub learn_column: bool,
+    pub column_settle: ColumnSettle,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ColumnSettle(Rc<RefCell<ColumnScroll>>);
+
+#[derive(Default)]
+struct ColumnScroll {
+    offset: Option<Pixels>,
+    settled: bool,
+    wake: Option<gpui::Task<()>>,
+}
+
+impl ColumnSettle {
+    pub fn settled_at(&self, offset: Pixels) -> bool {
+        let scroll = self.0.borrow();
+        scroll.settled && scroll.offset == Some(offset)
+    }
+
+    pub fn clear(&self) {
+        *self.0.borrow_mut() = ColumnScroll::default();
+    }
+
+    fn painted(&self, offset: Pixels, window: &Window, cx: &App) {
+        let mut scroll = self.0.borrow_mut();
+        if scroll.offset == Some(offset) {
+            return;
+        }
+        scroll.offset = Some(offset);
+        scroll.settled = false;
+        let state = Rc::downgrade(&self.0);
+        let entity = window.current_view();
+        // Every new painted offset cancels the previous deadline, regardless
+        // of which input or layout change moved the scrollport.
+        scroll.wake = Some(window.spawn(cx, async move |cx| {
+            cx.background_executor().timer(motion::QUICK).await;
+            if let Some(state) = state.upgrade() {
+                state.borrow_mut().settled = true;
+                let _ = cx.update(|_, cx| cx.notify(entity));
+            }
+        }));
+    }
 }
 
 impl MessageProbes {
@@ -1065,10 +1125,21 @@ impl gpui::Element for LandingHold {
         let offset = clamped_offset(&self.scroll);
         let mut above = None;
         let mut within = None;
+        let mut settle_columns = None;
         if let Some(bodies) = &self.bodies {
             let keep = bodies.keep_position && self.continuation.is_none();
-            let learn_column =
-                keep && bodies.learn_column && self.glide.is_none() && self.body_scroll.is_none();
+            let has_grid_cells = bodies.native.iter().any(|body| {
+                body.table_cells
+                    .borrow()
+                    .iter()
+                    .any(|(_, slot)| slot.get().is_some())
+            });
+            if has_grid_cells {
+                settle_columns = Some(&bodies.column_settle);
+            } else {
+                bodies.column_settle.clear();
+            }
+            let learn_column = keep && has_grid_cells && bodies.column_settle.settled_at(offset);
             let mut add = |adjustment| match adjustment {
                 Some(BodyShift::Within(delta)) => within = Some(delta),
                 Some(BodyShift::Above(delta)) => {
@@ -1077,7 +1148,7 @@ impl gpui::Element for LandingHold {
                 None => {}
             };
             for body in &bodies.native {
-                let adjustment = body.update(bounds, offset, learn_column, window);
+                let adjustment = body.update(bounds, offset, keep, learn_column, window);
                 if keep {
                     add(adjustment);
                 }
@@ -1140,6 +1211,9 @@ impl gpui::Element for LandingHold {
             self.scroll.set_offset(offset);
         }
         self.inner.prepaint(window, cx);
+        if let Some(settle) = settle_columns {
+            settle.painted(self.scroll.offset().y, window, cx);
+        }
         if body_adjustment.is_some()
             && let Some(bodies) = &self.bodies
         {
@@ -1735,7 +1809,7 @@ mod tests {
                     glide_adjustment: None,
                     held_header: None,
                     keep_position: true,
-                    learn_column: true,
+                    column_settle: ColumnSettle::default(),
                 });
                 hold
             }
@@ -1876,7 +1950,7 @@ mod tests {
                     glide_adjustment: Some(self.adjustment.clone()),
                     held_header: self.landing.position(),
                     keep_position: true,
-                    learn_column: false,
+                    column_settle: ColumnSettle::default(),
                 });
                 hold
             }

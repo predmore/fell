@@ -13,7 +13,7 @@ use crate::render::{
     blocks_column_with_headings,
 };
 use crate::scroll_anchor::{
-    BodyScrollHold, LandingHold, LayoutProbe, LayoutSlot, NativeBodyPosition,
+    BodyScrollHold, ColumnSettle, LandingHold, LayoutProbe, LayoutSlot, NativeBodyPosition,
 };
 
 const MAP: &str = "https://images.example.test/grouped-map.png";
@@ -46,7 +46,7 @@ struct Reader {
     pictures: Arc<RemotePictures>,
     progress: f32,
     fold: Option<Fold>,
-    learn_column: bool,
+    column_settle: ColumnSettle,
 }
 
 impl Render for Reader {
@@ -117,7 +117,7 @@ impl Render for Reader {
             glide_adjustment: None,
             held_header: None,
             keep_position: true,
-            learn_column: self.learn_column,
+            column_settle: self.column_settle.clone(),
         });
         hold
     }
@@ -146,19 +146,20 @@ fn check_scroll_during_image_growth(
         pictures: Arc::new(pictures),
         progress: 0.,
         fold,
-        learn_column: true,
+        column_settle: ColumnSettle::default(),
     });
     cx.run_until_parked();
     let initial_height = scroll.bounds_for_item(0).unwrap().size.height;
     let tops = reading_tops(&position);
-    let (&(top, learn_column), approach) = tops.split_last().unwrap();
-    for &(top, learn_column) in approach {
+    let top = tops.last().unwrap().0;
+    for (top, rest) in tops {
         scroll.set_offset(point(px(0.), -top));
-        reader.update(cx, |reader, cx| {
-            reader.learn_column = learn_column;
-            cx.notify();
-        });
+        reader.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
+        if rest {
+            cx.executor().advance_clock(crate::motion::QUICK);
+            cx.run_until_parked();
+        }
     }
     let initial_offset = -top;
     assert!(initial_height > -initial_offset + scroll.bounds().size.height);
@@ -167,7 +168,6 @@ fn check_scroll_during_image_growth(
     for progress in [0.25, 0.5, 0.75, 1.] {
         reader.update(cx, |reader, cx| {
             reader.progress = progress;
-            reader.learn_column = learn_column;
             cx.notify();
         });
         cx.run_until_parked();
@@ -255,15 +255,20 @@ fn holds_text_beside_a_growing_image_in_a_table_row() {
 
 #[test]
 fn holds_the_right_column_when_scrolling_into_a_table_cell_gap() {
-    holds_the_right_column_after_scrolling(true);
+    holds_the_right_column_after_scrolling(true, false);
 }
 
 #[test]
 fn holds_right_column_text_after_scrolling_past_overlapping_left_text() {
-    holds_the_right_column_after_scrolling(false);
+    holds_the_right_column_after_scrolling(false, false);
 }
 
-fn holds_the_right_column_after_scrolling(stop_in_gap: bool) {
+#[test]
+fn remembers_the_right_column_after_leaving_and_returning_to_the_message() {
+    holds_the_right_column_after_scrolling(true, true);
+}
+
+fn holds_the_right_column_after_scrolling(stop_in_gap: bool, leave_message: bool) {
     let right = |index| [0, 1, 1, index];
     let left = |index| [0, 1, 0, index];
     check_scroll_during_image_growth(
@@ -296,6 +301,9 @@ fn holds_the_right_column_after_scrolling(stop_in_gap: bool) {
             if stop_in_gap {
                 // Land briefly on right text before the second scroll into its gap.
                 tops.iter_mut().find(|(top, _)| *top >= reading).unwrap().1 = true;
+            }
+            if leave_message {
+                tops.push((px(0.), true));
             }
             tops.push((stop, true));
             tops
