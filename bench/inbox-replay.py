@@ -132,9 +132,16 @@ def enforce_budgets(args, events):
         # push a few frames over a refresh interval without moving p50.
         delta = frame_p50 - baseline_p50
         print(f"Presentation p50 change: {delta:+.3f} ms (limit +12 ms)")
-        if usable > 1800 or frame_p95 > 96 or delta > 12:
-            raise RuntimeError("UI budget exceeded (startup ≤ 1800 ms, "
-                               "presentation p95 ≤ 96 ms, p50 change ≤ +12 ms)")
+        limits = (
+            ("startup", usable, 1800),
+            ("presentation p50", frame_p50, 48),
+            ("presentation p95", frame_p95, 96),
+            ("presentation p50 change", delta, 12),
+        )
+        failures = [f"{name} {value:.3f} ms > {limit} ms"
+                    for name, value, limit in limits if value > limit]
+        if failures:
+            raise RuntimeError(f"UI budget exceeded ({', '.join(failures)})")
 
 
 def warm_shaders(args, root, env):

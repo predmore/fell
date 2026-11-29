@@ -122,8 +122,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Match the target of the tested PR merge, or the previous main tip.
-          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ref: ${{ github.event_name == 'pull_request' && github.sha || github.event.before }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - name: Select the target of the tested merge
+        if: ${{ github.event_name == 'pull_request' }}
+        run: git checkout --detach HEAD^1
       - *benchmark_toolchain
       - *benchmark_build_deps
       - *benchmark_cache
