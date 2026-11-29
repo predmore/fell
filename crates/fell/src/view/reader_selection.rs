@@ -178,7 +178,10 @@ impl Inbox {
             target.has_text.then(|| {
                 (
                     "Copy",
-                    Some(keymap::key_label(KeyId::Ctrl('c'), "")),
+                    self.session
+                        .chord
+                        .is_empty()
+                        .then(|| keymap::key_label(KeyId::Ctrl('c'), "")),
                     MenuItem::Copy,
                 )
             }),
