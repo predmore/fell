@@ -894,6 +894,7 @@ struct Inbox {
     /// The open thread's subject when its messages arrived, for when its
     /// row has left the list (an archive) before the next thread's arrive.
     open_subject: String,
+    opening_reader: Option<OpeningReader>,
     /// A body fill in a short conversation can reveal the newest message
     /// once the new bodies are laid out.
     reveal: Reveal,
@@ -1172,6 +1173,7 @@ impl Inbox {
             dragging: false,
             open_thread: None,
             open_subject: String::new(),
+            opening_reader: None,
             reveal: Reveal::Waiting,
             body_refresh: BodyRefresh::default(),
             pending_bodies: PendingBodies::default(),
@@ -3035,6 +3037,9 @@ impl Inbox {
     /// A key goes straight to the destination while outgoing paint fades.
     fn settle_motion(&mut self) {
         self.web_mail.settle_pans();
+        if let Some(opening) = &mut self.opening_reader {
+            opening.title = None;
+        }
         self.reveal.cancel_pending();
         self.setup_exit = None;
         let now = self.motion.clock.now();
@@ -3274,6 +3279,19 @@ impl Inbox {
                 .as_ref()
                 .is_some_and(|open| open.thread.as_str() == id)
         {
+            return;
+        }
+        if let Some(opening) = self
+            .opening_reader
+            .as_mut()
+            .filter(|opening| opening.id == id && opening.first_frame)
+        {
+            opening.reply = Some(OpeningReaderReply {
+                generation,
+                opened_at,
+                result,
+            });
+            cx.notify();
             return;
         }
         let inbox = self;
@@ -5084,6 +5102,7 @@ impl Inbox {
             self.web_mail.close_thread();
         }
         self.open_subject.clear();
+        self.opening_reader = None;
         self.note_pin = agent_notes::NotePin::default();
     }
 
@@ -5183,16 +5202,83 @@ impl Inbox {
             .find(|row| row.id == id)
             .map(|row| row.subject.clone())
             .unwrap_or_default();
+        if self
+            .opening_reader
+            .as_ref()
+            .is_some_and(|opening| opening.id != id)
+        {
+            self.opening_reader = None;
+        }
         self.open_thread = Some(id);
     }
 
-    /// The subject over the conversation: the thread whose messages show.
-    /// The selection moves at once, but the messages follow when their
-    /// read lands; the subject goes with them, so it never names another
-    /// thread than the body under it.
+    fn start_opening_reader(&mut self) {
+        if self.open_thread == self.session.cursor_id || !self.session.search_results_current() {
+            return;
+        }
+        let Some(row) = self.session.cursor_thread() else {
+            return;
+        };
+        // Preserve the first-frame guard if the reader was closed and
+        // reopened before the same store request came back.
+        if self
+            .opening_reader
+            .as_ref()
+            .is_some_and(|opening| opening.id == row.id)
+        {
+            return;
+        }
+        let id = row.id.clone();
+        self.clear_open_message();
+        self.motion
+            .show_thread(&mut self.session, Vec::new(), motion::QUICK);
+        self.motion.conv_glide = None;
+        self.opening_reader = Some(OpeningReader {
+            id,
+            title: self
+                .motion
+                .motion
+                .start(motion::QUICK, self.motion.clock.now()),
+            first_frame: true,
+            reply: None,
+        });
+    }
+
+    fn opening_reader_row(&self) -> Option<&ThreadRow> {
+        let opening = self.opening_reader.as_ref()?;
+        let row = self.session.cursor_thread()?;
+        (self.open_thread.is_none()
+            && opening.id == row.id
+            && self.session.search_results_current())
+        .then_some(row)
+    }
+
+    /// Give the selected row a frame before any ready reply lays out its body.
+    fn release_opening_reader_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(opening) = &mut self.opening_reader else {
+            return;
+        };
+        opening.first_frame = false;
+        let Some(reply) = opening.reply.take() else {
+            return;
+        };
+        let this = cx.entity().downgrade();
+        let id = opening.id.clone();
+        window.on_next_frame(move |_, cx| {
+            let _ = this.update(cx, |inbox, cx| {
+                inbox.receive_conversation(id, reply.generation, reply.opened_at, reply.result, cx);
+            });
+        });
+        window.request_animation_frame();
+    }
+
+    /// The open thread's title. During a cold open the cursor row supplies
+    /// the same title while the previous thread's cards are out of the reader.
     fn shown_subject(&self) -> String {
         let Some(open) = &self.open_thread else {
-            return String::new();
+            return self
+                .opening_reader_row()
+                .map_or_else(String::new, |row| row.subject.clone());
         };
         self.session
             .threads
@@ -5494,6 +5580,7 @@ impl Inbox {
         }
         if pane_before != Pane::Conversation && self.session.pane == Pane::Conversation {
             self.reader_entered_conversation();
+            self.start_opening_reader();
         }
         if self.session.pane != Pane::Conversation {
             self.web_mail.pan_focus = None;
@@ -5762,6 +5849,7 @@ impl Inbox {
         } else if step.reveal_search_hit {
             self.scroll_conversation();
         } else if !step.reveal_attachment
+            && !self.session.messages.is_empty()
             && (step.jump_to_message || self.session.message_cursor != message_before)
         {
             if self.session.cursor_id == thread_before {
@@ -6352,6 +6440,7 @@ impl Render for Inbox {
         } else {
             self.picker_reader = None;
         }
+        self.release_opening_reader_reply(window, cx);
         let scrolling_to_target = self.motion.conv_glide.is_some()
             || std::mem::take(&mut self.instant_conversation_scroll);
         self.advance_glides(now, window.scale_factor());
@@ -6721,8 +6810,32 @@ impl Render for Inbox {
                 let key = web_mail::reading_binding(&self.session.keymap, Action::ToggleWebView)?;
                 Some((id.to_owned(), key))
             });
+        let opening_title = self.opening_reader.as_ref().filter(|opening| {
+            self.session.cursor_id.as_deref() == Some(opening.id.as_str())
+                && self
+                    .open_thread
+                    .as_ref()
+                    .is_none_or(|open| open == &opening.id)
+        });
+        // The pane transition already provides the narrow reader's title fade.
+        let animate_title = width >= present::NARROW_WIDTH && self.motion.motion.enabled();
+        let opening_title_animating = animate_title
+            && opening_title
+                .is_some_and(|opening| opening.title.is_some_and(|title| title.running(now)));
         let conv = ConvFrame {
             warm_card: None,
+            opening_snippet: self.opening_reader_row().map(|row| row.snippet.clone()),
+            title_opacity: opening_title.map(|opening| {
+                if animate_title {
+                    motion::lerp(
+                        motion::ARRIVE_FROM,
+                        1.,
+                        motion::progress(opening.title.as_ref(), now),
+                    )
+                } else {
+                    1.
+                }
+            }),
             account_opacity: self.account_reader_opacity(real, now),
             web,
             continuation_key,
@@ -6812,6 +6925,7 @@ impl Render for Inbox {
         let (merge_feedback, merge_animating) = self.merge_feedback(real);
         self.account_arrival = self.account_arrival.filter(|fade| fade.running(now));
         let animating = self.motion.tick(now)
+            | opening_title_animating
             | frame_readout.as_ref().is_some_and(|frame| frame.animating)
             | self.account_arrival.is_some_and(|fade| fade.running(now))
             | self
@@ -7032,7 +7146,13 @@ impl Render for Inbox {
                 },
             )
         });
-        let warm = self.warm_layer(width, panes, animating, window, cx);
+        let warm = self.warm_layer(
+            width,
+            panes,
+            animating || conv.opening_snippet.is_some(),
+            window,
+            cx,
+        );
         let subject = self.shown_subject();
         let cached_preview = self.search_preview_for(panes, animating || refreshing_body, &subject);
         let cached_search_rows = self.search_rows_for(animating);
@@ -7356,6 +7476,8 @@ struct ConvFrame {
     attachment_download: Option<(String, String, Download)>,
     attachment_metadata: HashMap<(String, String), attachment_chips::MetadataFrame>,
     reveal_attachment: bool,
+    opening_snippet: Option<String>,
+    title_opacity: Option<f32>,
     preview_current: bool,
     quiet_preview: bool,
     match_line: search::MatchLineFrame,
@@ -10857,6 +10979,19 @@ struct ConversationRead {
     matches: Option<(u64, Vec<fell_core::SearchMatch>)>,
 }
 
+struct OpeningReader {
+    id: String,
+    title: Option<Transition>,
+    first_frame: bool,
+    reply: Option<OpeningReaderReply>,
+}
+
+struct OpeningReaderReply {
+    generation: u64,
+    opened_at: Instant,
+    result: Result<Option<ConversationRead>, String>,
+}
+
 struct ReaderRequest {
     ids: Vec<MessageId>,
     generation: u64,
@@ -11496,7 +11631,17 @@ fn conversation(
         .filter(|_| leaving.is_none() && scroll.is_some() && chip_probe.is_none())
         .map(|anchor| MessageProbes::new(anchor, shown.len(), frame.return_glide));
     let collapsed_rows = OnceCell::new();
-    let retained = !frame.preview_current && session.search.is_some() && !subject.is_empty();
+    let retained = !frame.preview_current
+        && frame.opening_snippet.is_none()
+        && session.search.is_some()
+        && !subject.is_empty();
+    let title_opacity = if leaving.is_some() {
+        arrival
+    } else {
+        frame.title_opacity.map_or(arrival, |title| {
+            title.min(frame.account_opacity.unwrap_or(1.))
+        })
+    };
     let render_title = |title: &str| {
         let title_width = columns.reflow.map_or(f32::INFINITY, |_| {
             let style = conversation_line_style(window, theme, px(theme.ui_px + 11.0));
@@ -11507,7 +11652,17 @@ fn conversation(
                 width: columns.header.width.min(title_width),
                 ..columns.header
             },
-            |_, _| div().child(title.to_owned()).into_any_element(),
+            |_, _active| {
+                let text = div().child(title.to_owned());
+                #[cfg(test)]
+                let text = text.when(_active, |text| {
+                    let title = title.to_owned();
+                    text.on_children_prepainted(move |_, _, _| {
+                        tests::READER_TITLES.with_borrow_mut(|drawn| drawn.push(title.clone()));
+                    })
+                });
+                text.into_any_element()
+            },
         )
     };
     let padding = frame.preview_padding.as_ref().filter(|_| scroll.is_some());
@@ -11703,7 +11858,7 @@ fn conversation(
                         div()
                             .relative()
                             .px(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
-                            .when(arrival < 1.0, |text| text.opacity(arrival))
+                            .when(title_opacity < 1.0, |text| text.opacity(title_opacity))
                             .map(|title| {
                                 let swap = regroup
                                     .and_then(|fade| fade.title.as_ref())
@@ -11783,7 +11938,20 @@ fn conversation(
                     })
                     .map(IntoElement::into_any_element);
                 conversation_body(
-                    note.into_iter().chain(messages),
+                    note.into_iter()
+                        .chain(messages)
+                        .chain(frame.opening_snippet.as_ref().map(|snippet| {
+                            columns
+                                .prose
+                                .place(
+                                    div()
+                                        .pt(px(CONVERSATION_TOP_PX + 10.))
+                                        .min_h(px(100.))
+                                        .text_color(rgb(theme.dimmed))
+                                        .child(div().truncate().child(snippet.clone())),
+                                )
+                                .into_any_element()
+                        })),
                     scroll,
                     hold,
                     leaving
@@ -15917,6 +16085,9 @@ mod tests {
         pub(super) static STATUS_DETAILS_COUNT: std::cell::Cell<usize> = const {
             std::cell::Cell::new(0)
         };
+        pub(super) static READER_TITLES: std::cell::RefCell<Vec<String>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
         pub(super) static STATUS_NOTICE_TEXT: std::cell::RefCell<Option<String>> = const {
             std::cell::RefCell::new(None)
         };
@@ -18232,6 +18403,68 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_cold_open_paints_the_selected_subject_before_laying_out_its_body() {
+        use std::sync::atomic::Ordering;
+
+        const TITLE: &str = "A different newsletter";
+        for reply_is_ready in [false, true] {
+            let (mut app, window) = pending_inbox();
+            window
+                .update(&mut app, |inbox, window, cx| {
+                    inbox.first_preview = FirstPreview::Off;
+                    inbox.session.loading = false;
+                    inbox.session.pane = Pane::List;
+                    let mut rows = inbox.session.threads.clone();
+                    let mut row = rows[0].clone();
+                    row.id = "cold-newsletter".into();
+                    row.subject = TITLE.into();
+                    row.snippet = "Stored newsletter preview".into();
+                    row.unread = false;
+                    rows.push(row.clone());
+                    inbox.session.set_threads(rows);
+                    inbox.session.cursor_id = Some(row.id.clone());
+                    window.focus(&inbox.focus);
+                    cx.notify();
+                })
+                .unwrap();
+            READER_TITLES.with_borrow_mut(Vec::clear);
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    let before = inbox.before_step();
+                    let step = inbox.session.on_key(KeyId::Enter, 10);
+                    let mut ready = inbox.session.messages.clone();
+                    inbox.apply_step(step, before, cx);
+                    if reply_is_ready {
+                        ready.retain(|message| message.expanded);
+                        for message in &mut ready {
+                            message.id = "cold-newsletter-body".into();
+                        }
+                        inbox.receive_conversation(
+                            "cold-newsletter".into(),
+                            inbox.conv_gen.load(Ordering::SeqCst),
+                            std::time::Instant::now(),
+                            Ok(Some(super::ConversationRead {
+                                notes: None,
+                                latest_note: None,
+                                note_generation: inbox.note_generation,
+                                view: ready,
+                                reads: Default::default(),
+                                matches: None,
+                            })),
+                            cx,
+                        );
+                    }
+                    assert!(inbox.session.messages.is_empty());
+                })
+                .unwrap();
+            READER_TITLES.with_borrow(|drawn| {
+                assert_eq!(drawn.first().map(String::as_str), Some(TITLE));
+                assert!(drawn.iter().all(|title| title == TITLE));
+            });
+        }
     }
 
     #[test]
