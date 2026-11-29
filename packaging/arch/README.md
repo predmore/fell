@@ -12,10 +12,10 @@ Both ways check Fell's signature, so import the key once:
 curl -fsSLO https://raw.githubusercontent.com/predmore/fell/main/packaging/arch/fell.asc
 gpg --show-keys fell.asc
 sudo pacman-key --add fell.asc
-sudo pacman-key --lsign-key FINGERPRINT
+sudo pacman-key --lsign-key EFC25BDBD59E71E03C7CF0C2C44FCC830D7F0C2E
 ```
 
-`gpg --show-keys` must print the fingerprint `FINGERPRINT`. Don't continue if it prints anything else.
+`gpg --show-keys` must print the fingerprint `EFC25BDBD59E71E03C7CF0C2C44FCC830D7F0C2E`. Don't continue if it prints anything else.
 
 ## Install from the pacman repository
 
