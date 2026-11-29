@@ -934,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn script_and_remote_content_never_reach_the_document() {
+    fn preparation_strips_scripts_and_only_keeps_a_reference_to_the_remote_image() {
         let body = prepare_html(
             "<p onclick=\"steal()\">Hi <a href=\"javascript:steal()\">there</a></p><script>steal()</script><style>p{background:url(https://track.test/p)}</style><img src=\"https://track.test/pixel.gif\" alt=\"Chart\">",
             &[],
@@ -944,9 +944,8 @@ mod tests {
         assert!(!text.contains("background"), "{text}");
         let debug = format!("{:?}", body.folded.document);
         assert!(!debug.contains("javascript"), "{debug}");
-        // The remote image is a reference the painter shows as blocked; it
-        // is never fetched here.
-        assert!(debug.contains("Remote(\"https://track.test/pixel.gif\")"));
+        assert_eq!(body.remote_images, ["https://track.test/pixel.gif"]);
+        assert!(body.gallery.images().next().is_none());
     }
 
     #[test]

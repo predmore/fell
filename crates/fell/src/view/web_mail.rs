@@ -2612,8 +2612,20 @@ mod tests {
                 )
             };
             let blocked = frames(inbox, cx);
-            assert!(matches!(blocked["older"].body, Body::Native));
+            let blocked = &blocked["older"];
+            assert!(matches!(blocked.body, Body::Native));
+            assert!(matches!(
+                blocked.prompt.as_ref().unwrap().incoming,
+                Some(Prompt::Blocked { verified: true })
+            ));
+            assert!(!blocked.image_consent);
+            let images = blocked.native_image_frame().unwrap();
+            assert!(!images.loading);
+            assert!(images.pictures.is_none());
+            // This frame must schedule neither the native HTTP job nor a
+            // WebKit snapshot. The consent step below exercises scheduling.
             assert!(!inbox.web_mail.native_images.awaiting());
+            assert!(inbox.web_mail.pending.is_none());
 
             inbox.click_html_action("older", Action::AllowMessageImages, cx);
             let loading = frames(inbox, cx);
