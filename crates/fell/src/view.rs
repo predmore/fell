@@ -13866,7 +13866,7 @@ fn web_message_body(
                     folds.columns.card.width,
                     folds.fill,
                     theme.dimmed,
-                    live.then_some(message.id.as_str()),
+                    live.then_some((message.id.as_str(), theme.accent)),
                     continuation,
                     (
                         web.pan_left,

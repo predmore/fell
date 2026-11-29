@@ -653,7 +653,7 @@ fn a_drag_from_a_panned_snapshot_link_copies_the_text_and_leaves_the_link_closed
                 240.,
                 0xffffff,
                 0x222222,
-                Some("message"),
+                Some(("message", 0x2244cc)),
                 None,
                 (300., None),
             );

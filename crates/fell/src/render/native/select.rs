@@ -49,6 +49,7 @@ pub(crate) enum Lead {
 pub(crate) enum Marker {
     Bullet(usize),
     Ordinal(ListLabelStyle, u64),
+    SignedDecimal(i32),
 }
 
 impl Marker {
@@ -56,6 +57,7 @@ impl Marker {
         match self {
             Self::Bullet(depth) => LIST_BULLETS[depth % LIST_BULLETS.len()].to_owned(),
             Self::Ordinal(style, value) => style.label(value),
+            Self::SignedDecimal(value) => format!("{value}."),
         }
     }
 }
@@ -620,6 +622,13 @@ impl Leaf {
         }
     }
 
+    fn word_at(&self, offset: usize) -> Range<usize> {
+        match &self.lines {
+            Lines::Snapshot(layout) => layout.map.word_at(offset),
+            _ => word_at(&self.text, offset),
+        }
+    }
+
     fn on_text(&self, position: Point<Pixels>, window: &Window) -> bool {
         let hovered = match &self.hitbox {
             Some(hitbox) => hitbox.is_hovered(window),
@@ -987,7 +996,7 @@ impl State {
                 } else {
                     offset.saturating_sub(1)
                 };
-                word_at(text, floor_char(text, probe))
+                self.leaves[at].word_at(floor_char(text, probe))
             }
             Unit::Paragraph => self.leaves[at].paragraph_at(offset),
         };
@@ -1113,10 +1122,9 @@ impl State {
         };
         let hit = self.leaves[at].hit(event.position, window);
         let group = self.leaves[at].group.clone();
-        let text = &self.leaves[at].text;
         let (unit, range) = match event.click_count {
             0 | 1 => (Unit::Char, hit.caret..hit.caret),
-            2 => (Unit::Word, word_at(text, hit.under)),
+            2 => (Unit::Word, self.leaves[at].word_at(hit.under)),
             _ => (Unit::Paragraph, self.leaves[at].paragraph_at(hit.under)),
         };
         if unit == Unit::Char {

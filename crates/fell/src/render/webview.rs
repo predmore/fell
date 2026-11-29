@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use gpui::RenderImage;
@@ -458,6 +458,20 @@ fn wait_for_images(
                     context.getImageData(0, 0, 1, 1);
                 }
             }
+            if (collectLinks) {
+                // Freeze CSS motion at the same instant for text hit testing,
+                // link controls and the bitmap the reader will display.
+                for (const animation of document.getAnimations?.() ?? []) {
+                    try {
+                        const time = animation.currentTime;
+                        animation.pause();
+                        if (time !== null) animation.currentTime = time;
+                    } catch {
+                        // A detached target or unresolved timeline can
+                        // reject pause. That should not prevent capture.
+                    }
+                }
+            }
             // A full-document capture allocates its surface before Rust can
             // inspect or downsample it. Reject widths outside our raster budget.
             const body = document.body;
@@ -727,7 +741,8 @@ fn map_selection(
     } else {
         document.height
     };
-    let script = format!("{}({}, {height})", selection::PROBE, document.capture_width,);
+    let script = format!("{}({}, {height})", selection::PROBE, document.capture_width);
+    let settled_at = Instant::now() + PAINT_SETTLE;
     let view = widget.clone();
     widget.run_javascript_in_world(
         &script,
@@ -743,9 +758,12 @@ fn map_selection(
                 .and_then(|value| value.to_json(0))
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default();
-            glib::timeout_add_local_once(PAINT_SETTLE, move || {
-                capture(&view, active, token, document, region, true);
-            });
+            // Measuring text is read-only. Use the same paint-settle window
+            // the snapshot already waits through after the link probe.
+            glib::timeout_add_local_once(
+                settled_at.saturating_duration_since(Instant::now()),
+                move || capture(&view, active, token, document, region, true),
+            );
         },
     );
 }
@@ -1204,11 +1222,14 @@ mod tests {
                     <div style="display:none">Hidden</div>
                     <div style="height:0;overflow:hidden">Preview</div>
                     <div style="opacity:0"><span>Invisible</span></div>
-                    <p>Ships <b>to</b>day<br>Bring   ID</p>
+                    <p><span style="overflow:hidden">Ships</span> <b>to</b>day<br>Bring   ID</p>
                     <blockquote><p>Café and 余白</p></blockquote>
                     <ol type="A" start="4"><li>First</li><li>Second</li></ol>
                     <table style="width:1400px"><tr><td>One</td><td>Two</td></tr>
                     <tr><td>Three</td><td>Four</td></tr></table>
+                    <table role="presentation"><tr><td>Layout</td><td>only</td></tr></table>
+                    <p style="clip-path:inset(50%)">Clipped out</p>
+                    <p style="font:16px monospace;width:4ch;overflow:hidden;white-space:nowrap">ABCDHIDDEN</p>
                     </body></html>"#;
                 for scale in [1., 1.25, 2.] {
                     let picture = futures::executor::block_on(render(WebRequest {
@@ -1222,7 +1243,10 @@ mod tests {
                     let map = picture.text.as_ref().expect("WebKit text");
                     assert_eq!(
                         map.text.as_ref(),
-                        "Ships today\nBring ID\n\nCafé and 余白\n\nFirst\n\nSecond\n\nOne\n\nTwo\n\nThree\n\nFour",
+                        concat!(
+                            "Ships today\nBring ID\n\nCafé and 余白\n\nFirst\n\nSecond",
+                            "\n\nOne\n\nTwo\n\nThree\n\nFour\n\nLayout\n\nonly\n\nABCD",
+                        ),
                         "at {scale}×"
                     );
                     assert_eq!(map.blocks[1].ctx.quote, 1);
@@ -1235,6 +1259,7 @@ mod tests {
                     );
                     assert_eq!(map.blocks[4].ctx.cell, Some((1, 0, 0)));
                     assert_eq!(map.blocks[7].ctx.cell, Some((1, 1, 1)));
+                    assert_eq!(map.blocks[8].ctx.cell, None, "layout table");
                     let fragment = map
                         .between(0., picture.height)
                         .iter()
@@ -1255,6 +1280,35 @@ mod tests {
                 .unwrap();
                 assert!(clipped.clipped);
                 assert_eq!(clipped.text.unwrap().text.as_ref(), "Visible text");
+
+                let animated = futures::executor::block_on(render(WebRequest {
+                    html: r#"<style>
+                        @keyframes across { from {left:0} to {left:240px} }
+                        #moving {position:absolute;top:40px;animation:across 800ms linear infinite;
+                            color:red;font:24px sans-serif}
+                    </style><p id="moving">Moving</p>"#
+                        .into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                let map = animated.text.as_ref().unwrap();
+                let [left, _, width, _] = map.between(0., animated.height)[0].rect;
+                let mut red = animated
+                    .image
+                    .as_bytes(0)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, [b, g, r, _])| *r > 220 && *b < 40 && *g < 40)
+                    .map(|(i, _)| (i % animated.width as usize) as f32)
+                    .peekable();
+                assert!(red.peek().is_some(), "WebKit painted the moving text");
+                assert!(red.all(|x| x >= left - 2. && x <= left + width + 2.));
             },
         );
     }

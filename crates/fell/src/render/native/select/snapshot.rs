@@ -105,21 +105,29 @@ impl SnapshotLayout {
             })
     }
 
-    pub(in crate::render::native) fn paint(&self, highlight: &Highlight, window: &mut Window) {
+    pub(in crate::render::native) fn paint(
+        &self,
+        highlight: &Highlight,
+        accent: u32,
+        window: &mut Window,
+    ) {
         let visible = self.bounds.intersect(&window.content_mask().bounds);
         if visible.is_empty() {
             return;
         }
         let (left, top) = self.raster_point(visible.origin);
         let (right, bottom) = self.raster_point(point(visible.right(), visible.bottom()));
-        let ink = gpui::Hsla::from(gpui::rgb(highlight.color));
+        // The raster carries both foreground and background. A translucent
+        // tint preserves the authored ink, with enough accent to show on
+        // paper near the theme's selection colour.
+        let ink = gpui::Hsla::from(gpui::rgb(crate::motion::mix(highlight.color, accent, 0.55)));
         let mut previous: Option<([f32; 4], f32)> = None;
         let paint = |([x, y, w, h], alpha): ([f32; 4], f32), window: &mut Window| {
             let bounds = Bounds {
                 origin: self.bounds.origin + point(px(x * self.scale), px(y * self.scale)),
                 size: size(px(w * self.scale), px(h * self.scale)),
             };
-            window.paint_quad(gpui::fill(bounds, ink.opacity(0.4 * alpha)));
+            window.paint_quad(gpui::fill(bounds, ink.opacity(0.32 * alpha)));
         };
         for part in self.map.between(top, bottom) {
             let [x, y, w, h] = part.rect;

@@ -8,6 +8,7 @@ use std::{
 use fell_render::ListLabelStyle;
 use gpui::SharedString;
 use serde::Deserialize;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::render::native::{Lead, Marker, TextCtx};
 
@@ -38,8 +39,9 @@ impl ListMarker {
             "upper-roman" => ListLabelStyle::UpperRoman,
             _ => ListLabelStyle::Decimal,
         };
-        match self.ordinal.and_then(|value| u64::try_from(value).ok()) {
-            Some(value) => Marker::Ordinal(style, value),
+        match self.ordinal {
+            Some(value) if value >= 0 => Marker::Ordinal(style, value as u64),
+            Some(value) => Marker::SignedDecimal(value),
             None => Marker::Bullet(usize::from(depth.saturating_sub(1))),
         }
     }
@@ -70,6 +72,7 @@ pub(crate) struct SnapshotText {
     pub text: SharedString,
     pub fingerprint: u64,
     pub blocks: Vec<TextBlock>,
+    word_edges: Vec<usize>,
     fragments: Vec<Fragment>,
     /// Prefix maximum of the bottom edge. Together with the sorted tops,
     /// this finds visible text without walking the entire message per frame.
@@ -133,6 +136,11 @@ impl SnapshotText {
             return None;
         }
         text.hash(&mut hash);
+        let word_edges = text
+            .split_word_bound_indices()
+            .map(|(start, _)| start)
+            .chain([text.len()])
+            .collect();
         fragments.sort_by(|a, b| {
             a.rect[1]
                 .total_cmp(&b.rect[1])
@@ -150,6 +158,7 @@ impl SnapshotText {
             text: text.into(),
             fingerprint: hash.finish(),
             blocks: paragraphs,
+            word_edges,
             fragments,
             bottoms,
         })
@@ -161,5 +170,14 @@ impl SnapshotText {
             .fragments
             .partition_point(|fragment| fragment.rect[1] <= bottom);
         &self.fragments[start.min(end)..end]
+    }
+
+    pub(crate) fn word_at(&self, offset: usize) -> Range<usize> {
+        let at = self
+            .word_edges
+            .partition_point(|&edge| edge <= offset)
+            .saturating_sub(1)
+            .min(self.word_edges.len() - 2);
+        self.word_edges[at]..self.word_edges[at + 1]
     }
 }

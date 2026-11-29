@@ -6,6 +6,7 @@
     const ordinals = new WeakMap();
     const markedItems = new WeakSet();
     const segmenter = new Intl.Segmenter(undefined, {granularity: 'word'});
+    const graphemes = new Intl.Segmenter(undefined, {granularity: 'grapheme'});
     const range = document.createRange();
     const transparent = color => color === 'transparent' ||
         /^rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\s*\)$/.test(color) ||
@@ -39,7 +40,9 @@
         if (tag === 'UL' || tag === 'OL') current.list = Math.min(parent.list + 1, 20);
         if (tag === 'LI') current.item = element;
         if (tag === 'TABLE') {
-            current.table = ++tableId;
+            const layout = /^(presentation|none)$/i.test(element.getAttribute('role') ?? '') ||
+                !Array.prototype.some.call(element.rows, row => row.cells.length > 1);
+            current.table = layout ? null : ++tableId;
             current.cell = null;
         }
         if ((tag === 'TD' || tag === 'TH') && current.table !== null) {
@@ -51,9 +54,11 @@
         }
         // Limit the text to the part the bitmap can actually show, including
         // common overflow-hidden wrappers used for newsletter preheaders.
-        const cropX = /^(hidden|clip|scroll|auto)$/.test(style.overflowX);
-        const cropY = /^(hidden|clip|scroll|auto)$/.test(style.overflowY);
-        if (!hidden && (cropX || cropY || style.clip !== 'auto')) {
+        const clipsOverflow = style.display !== 'inline' && style.display !== 'contents';
+        const cropX = clipsOverflow && /^(hidden|clip|scroll|auto)$/.test(style.overflowX);
+        const cropY = clipsOverflow && /^(hidden|clip|scroll|auto)$/.test(style.overflowY);
+        const inset = /^inset\(([^()]*)\)$/.exec(style.clipPath);
+        if (!hidden && (cropX || cropY || style.clip !== 'auto' || inset)) {
             const box = element.getBoundingClientRect();
             const [left, top, right, bottom] = parent.box;
             const x = box.left + element.clientLeft;
@@ -66,6 +71,19 @@
                 Math.min(right, cropX ? x + element.clientWidth : right, box.left + edge(2, Infinity)),
                 Math.min(bottom, cropY ? y + element.clientHeight : bottom, box.top + edge(3, Infinity))
             ];
+            if (inset) {
+                const offsets = inset[1].split(' round ')[0].trim().split(/\s+/);
+                const [t, r = t, b = t, l = r] = offsets;
+                const px = (value, size) => value.endsWith('%')
+                    ? parseFloat(value) * size / 100 : parseFloat(value);
+                const [left, top, right, bottom] = current.box;
+                current.box = [
+                    Math.max(left, box.left + px(l, box.width)),
+                    Math.max(top, box.top + px(t, box.height)),
+                    Math.min(right, box.right - px(r, box.width)),
+                    Math.min(bottom, box.bottom - px(b, box.height))
+                ];
+            }
         }
         contexts.set(element, current);
         return current;
@@ -110,6 +128,32 @@
         pending = '';
         trailingSpace = false;
     };
+    const append = (ctx, text, rects, isSpace) => {
+        if (previous !== ctx.block) newBlock(ctx);
+        const value = isSpace && !ctx.preserve ? ' ' : text;
+        block.runs.push({before: pending, text: value, rects, rtl: ctx.rtl});
+        pending = '';
+        trailingSpace = isSpace && !ctx.preserve;
+    };
+    const measure = (node, start, length, [left, top, right, bottom], cluster) => {
+        range.setStart(node, start);
+        range.setEnd(node, start + length);
+        const rects = [];
+        let clipped = false;
+        for (const rect of range.getClientRects()) {
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            const x = Math.max(left, rect.left);
+            const y = Math.max(top, rect.top);
+            const end = Math.min(right, rect.right);
+            const endY = Math.min(bottom, rect.bottom);
+            clipped ||= x !== rect.left || y !== rect.top || end !== rect.right || endY !== rect.bottom;
+            // At a crop edge, only keep a grapheme whose center is visible.
+            if (cluster && (end - x < rect.width / 2 || endY - y < rect.height / 2)) continue;
+            if (end > x && endY > y) rects.push([x, y, end - x, endY - y]);
+            if (rects.length === 32) break;
+        }
+        return {rects, clipped};
+    };
     while (walker.nextNode() && nodes <= 30000 && remaining > 0 && performance.now() < deadline) {
         const node = walker.currentNode;
         if (node.nodeType !== Node.TEXT_NODE) {
@@ -149,27 +193,21 @@
                 if (isSpace && !ctx.preserve &&
                     (ctx.block !== previous || trailingSpace || pending)) continue;
                 const start = match.index + index;
-                range.setStart(node, start);
-                range.setEnd(node, start + segment.length);
-                const rects = [];
-                for (const rect of range.getClientRects()) {
-                    const x = Math.max(left, rect.left);
-                    const y = Math.max(top, rect.top);
-                    const end = Math.min(right, rect.right);
-                    const endY = Math.min(bottom, rect.bottom);
-                    if (end > x && endY > y) rects.push([x, y, end - x, endY - y]);
-                    if (rects.length === 32) break;
-                }
+                const {rects, clipped} = measure(node, start, segment.length, ctx.box, false);
                 if (!rects.length) {
                     // Collapsed spaces at a soft wrap still separate words.
                     if (isSpace && previous === ctx.block && !trailingSpace && !pending) pending = ' ';
                     continue;
                 }
-                if (previous !== ctx.block) newBlock(ctx);
-                const value = isSpace && !ctx.preserve ? ' ' : segment;
-                block.runs.push({before: pending, text: value, rects, rtl: ctx.rtl});
-                pending = '';
-                trailingSpace = isSpace && !ctx.preserve;
+                if (clipped && !isSpace) {
+                    for (const part of graphemes.segment(segment)) {
+                        if (--remaining < 0 || performance.now() > deadline) break;
+                        const {rects} = measure(node, start + part.index, part.segment.length, ctx.box, true);
+                        if (rects.length) append(ctx, part.segment, rects, false);
+                    }
+                } else {
+                    append(ctx, segment, rects, isSpace);
+                }
             }
         }
     }

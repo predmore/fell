@@ -381,6 +381,7 @@ pub(crate) struct SnapshotOverlay {
     pub id: ElementId,
     pub links: Arc<[crate::render::webview::WebLink]>,
     pub text: Option<Arc<crate::render::webview::SnapshotText>>,
+    pub accent: u32,
     pub width: f32,
     pub height: f32,
     pub drawn_width: f32,
@@ -521,7 +522,7 @@ impl gpui::Element for SnapshotOverlay {
                 bounds,
                 scale: f32::from(bounds.size.width) / self.width,
             }
-            .paint(&highlight, window);
+            .paint(&highlight, self.accent, window);
         }
         for control in &mut controls.links {
             control.paint(window, cx);
@@ -698,7 +699,7 @@ pub(super) mod tests {
                         240.,
                         palette.surface,
                         palette.dimmed,
-                        Some(id),
+                        Some((id, 0x2244cc)),
                         None,
                         (0., None),
                     )

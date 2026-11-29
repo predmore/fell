@@ -434,7 +434,7 @@ fn message_body(
                 f32::from(window.viewport_size().width),
                 palette.background,
                 palette.foreground,
-                Some("fixture"),
+                Some(("fixture", palette.accent)),
                 None,
                 (0., None),
             ))
@@ -489,7 +489,7 @@ pub(crate) fn web_snapshot(
     width: f32,
     fill: u32,
     text: u32,
-    links: Option<&str>,
+    interactive: Option<(&str, u32)>,
     continuation: Option<gpui::AnyElement>,
     (pan_left, pan_accent): (f32, Option<u32>),
 ) -> gpui::Div {
@@ -522,12 +522,13 @@ pub(crate) fn web_snapshot(
                     )),
             )
         });
-    let overlay = links
+    let overlay = interactive
         .filter(|_| !snapshot.links.is_empty() || snapshot.text.is_some())
-        .map(|id| native::SnapshotOverlay {
+        .map(|(id, accent)| native::SnapshotOverlay {
             id: gpui::ElementId::from((gpui::ElementId::from("snapshot-links"), id.to_owned())),
             links: snapshot.links.clone(),
             text: snapshot.text.clone(),
+            accent,
             width: snapshot.width,
             height,
             drawn_width,
