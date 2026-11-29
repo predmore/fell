@@ -12761,7 +12761,7 @@ fn web_message_body(
                     card.children(html_sections(
                         theme,
                         (body, None, true),
-                        web.native_image_frame(),
+                        None,
                         FoldView { live, ..folds },
                         reveal,
                         markers,

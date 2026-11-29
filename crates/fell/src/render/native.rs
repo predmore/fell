@@ -921,9 +921,7 @@ fn placeholder_caption(block: &Block, allow_remote: bool, gallery: &ImageGallery
 fn paints_placeholder(source: &ImageSource, allow_remote: bool, gallery: &ImageGallery) -> bool {
     match source {
         ImageSource::Data { bytes, .. } => gallery.placed(bytes, false).is_none(),
-        ImageSource::Remote { width, height, .. } => {
-            !allow_remote && width.is_none() && height.is_none()
-        }
+        ImageSource::Remote { .. } => !allow_remote && summarizes_blocked_image(source),
         ImageSource::Cid(_) => true,
     }
 }
@@ -2792,18 +2790,26 @@ fn blocked_text(alts: &[&str]) -> String {
 /// Remote images from `at` on, linked or not, with only spaces between:
 /// where the run ends and each image's alt text. `None` when `at` is not
 /// an image.
+fn summarizes_blocked_image(source: &ImageSource) -> bool {
+    match source {
+        ImageSource::Remote {
+            width: None,
+            height: None,
+            ..
+        } => true,
+        ImageSource::Remote {
+            width: Some(width),
+            height: Some(height),
+            ..
+        } => *width <= 32 && *height <= 32,
+        _ => false,
+    }
+}
+
 pub(crate) fn image_run(inlines: &[Inline], at: usize) -> Option<(usize, Vec<&str>)> {
     fn image_item<'a>(inline: &'a Inline, alts: &mut Vec<&'a str>) -> bool {
         match inline {
-            Inline::Image {
-                source:
-                    ImageSource::Remote {
-                        width: None,
-                        height: None,
-                        ..
-                    },
-                alt,
-            } => {
+            Inline::Image { source, alt } if summarizes_blocked_image(source) => {
                 alts.push(alt.as_str());
                 true
             }
@@ -2847,15 +2853,7 @@ pub(crate) fn image_run(inlines: &[Inline], at: usize) -> Option<(usize, Vec<&st
 fn blocked_image_line(inlines: &[Inline], allow_remote: bool) -> Option<String> {
     fn collect<'a>(inlines: &'a [Inline], alts: &mut Vec<&'a str>) -> bool {
         inlines.iter().all(|inline| match inline {
-            Inline::Image {
-                source:
-                    ImageSource::Remote {
-                        width: None,
-                        height: None,
-                        ..
-                    },
-                alt,
-            } => {
+            Inline::Image { source, alt } if summarizes_blocked_image(source) => {
                 alts.push(alt.as_str());
                 true
             }
@@ -3296,10 +3294,19 @@ fn remote_image_el(
         .relative()
         .overflow_hidden()
         .h(px(drawn_height))
-        .when(reserved.is_some(), |tile| {
-            tile.rounded_sm()
-                .bg(paint(crate::theme::mix(fill, palette.dimmed, 0.07)))
-        })
+        .when(
+            reserved.is_some() && (picture.is_none() || progress < 1.),
+            |tile| {
+                tile.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_sm()
+                        .bg(paint(crate::theme::mix(fill, palette.dimmed, 0.07)))
+                        .opacity(if picture.is_some() { 1. - progress } else { 1. }),
+                )
+            },
+        )
         .when(picture.is_none() || progress < 1., |tile| {
             tile.child(
                 caption()

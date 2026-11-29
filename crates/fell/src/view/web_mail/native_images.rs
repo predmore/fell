@@ -182,12 +182,14 @@ impl Downloads {
         });
     }
 
-    pub(super) fn prune(&mut self, wanted: &[&Key], cx: &mut Context<Inbox>) {
+    pub(super) fn prune(&mut self, cx: &mut Context<Inbox>) {
         while self.cached.len() > CACHE_SIZE {
+            // A frame can still use an expanded card above the viewport to
+            // lay out the conversation and keep the scroll position steady.
             let Some(old) = self
                 .cached
                 .iter()
-                .position(|entry| !wanted.iter().any(|key| entry.message.matches(key)))
+                .position(|entry| Arc::strong_count(&entry.pictures) == 1)
             else {
                 break;
             };

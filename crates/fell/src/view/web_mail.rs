@@ -1553,7 +1553,7 @@ impl Reader {
                 && (too_wide || check_native && self.too_wide(&key));
             let verified = self.verified(body, key.sender.as_deref());
             let always = verified && self.known_sender(key.sender.as_deref()).1;
-            let native = !web || too_wide;
+            let native = !web || entry.is_some_and(|entry| entry.picture.is_none());
             let has_native_images = !body.remote_images.is_empty();
             let native_consent = native && has_native_images && key.images;
             let visible = visible.get(index).copied().unwrap_or(false);
@@ -1752,8 +1752,7 @@ impl Reader {
         } else {
             self.native_images.cancel();
         }
-        let wanted: Vec<_> = native_requests.iter().map(|(_, key, _)| key).collect();
-        self.native_images.prune(&wanted, cx);
+        self.native_images.prune(cx);
         // Keep a one-time snapshot eligible for reuse while its card is native.
         keys.extend(native_keys);
         self.prune_cache(&keys, |image| cx.drop_image(image, None));
