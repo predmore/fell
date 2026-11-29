@@ -105,6 +105,12 @@ pub struct StatusMotion {
     pub sync: f32,
 }
 
+/// Opacity of an exiting card's surface and its contents.
+pub struct OverlayFade {
+    pub surface: f32,
+    pub content: f32,
+}
+
 struct BodyArrival {
     fade: Transition,
     height: Option<(f32, Transition)>,
@@ -143,6 +149,23 @@ impl Layer {
 
     fn is_move_picker(&self) -> bool {
         self.overlay == Overlay::Folders && self.folder_intent == FolderIntent::Move
+    }
+
+    pub fn exit_opacity(&self, fade: &Transition, now: Instant) -> OverlayFade {
+        if self.is_move_picker() {
+            // Keep the reader and list behind a solid surface until the
+            // picker text has gone. Both phases share the same exit clock.
+            let progress = fade.linear(now);
+            OverlayFade {
+                surface: motion::fade_out(2.0 * progress - 1.0),
+                content: motion::fade_out(2.0 * progress),
+            }
+        } else {
+            OverlayFade {
+                surface: fade.remaining(now),
+                content: 1.0,
+            }
+        }
     }
 
     fn of(session: &Session, overlay: Overlay, label_marks: f32) -> Self {
@@ -1307,11 +1330,12 @@ impl InboxMotion {
         (p, drop)
     }
 
-    /// An overlay that just closed, as it was, and its opacity.
-    pub fn closing_overlay(&mut self, now: Instant) -> Option<(&mut Layer, f32)> {
-        self.overlay_out
-            .as_mut()
-            .map(|(layer, fade)| (layer, fade.remaining(now)))
+    /// An overlay that just closed, as it was, and its fade.
+    pub fn closing_overlay(&mut self, now: Instant) -> Option<(&mut Layer, OverlayFade)> {
+        self.overlay_out.as_mut().map(|(layer, fade)| {
+            let opacity = layer.exit_opacity(fade, now);
+            (layer, opacity)
+        })
     }
 
     /// The which-key popup that just closed, as it was, and its opacity.
@@ -2381,6 +2405,13 @@ mod tests {
             motion.accept_move_picker(now);
             let exit = motion.move_picker_exit_end().unwrap();
             assert_eq!(exit, now + motion::QUICK);
+            let (_, fade) = motion.closing_overlay(now).unwrap();
+            assert_eq!((fade.surface, fade.content), (1.0, 1.0));
+            let (_, fade) = motion.closing_overlay(now + motion::QUICK / 4).unwrap();
+            assert_eq!(fade.surface, 1.0);
+            assert!(fade.content > 0.0 && fade.content < 1.0);
+            let (_, fade) = motion.closing_overlay(now + motion::QUICK / 2).unwrap();
+            assert_eq!((fade.surface, fade.content), (1.0, 0.0));
             let mut shift = ListShift::start(
                 &motion.motion,
                 vec![("departing".into(), 0.0), ("next".into(), row_height)],
@@ -2401,7 +2432,9 @@ mod tests {
             motion.hold_thread_arrival();
             motion.observe(&session, (true, false), before_exit);
             assert!(motion.tick(before_exit));
-            assert!(motion.closing_overlay(before_exit).unwrap().1 > 0.0);
+            let (_, fade) = motion.closing_overlay(before_exit).unwrap();
+            assert!(fade.surface > 0.0 && fade.surface < 1.0);
+            assert_eq!(fade.content, 0.0);
             assert_eq!(motion.arrival(before_exit), motion::ARRIVE_FROM);
             shift.begin_frame(before_exit);
             assert_eq!(shift.offset_of("next", 0.0, before_exit), row_height);
@@ -2454,7 +2487,7 @@ mod tests {
         session.palette_query.clear();
         motion.observe(&session, (true, true), now);
         let (layer, opacity) = motion.closing_overlay(now).unwrap();
-        assert_eq!(opacity, 1.0);
+        assert_eq!((opacity.surface, opacity.content), (1.0, 1.0));
         assert_eq!(layer.overlay, Overlay::Palette);
         layer.swap(&mut session);
         assert_eq!(session.palette_query, "arch", "drawn as it was");
@@ -2464,9 +2497,11 @@ mod tests {
         assert!(session.palette_query.is_empty());
         // A key during the fade does not cut it off, and it ends in FADE.
         motion.settle(later(now, 40));
-        assert!(motion.closing_overlay(later(now, 40)).unwrap().1 < 1.0);
+        let (_, fade) = motion.closing_overlay(later(now, 40)).unwrap();
+        assert!(fade.surface < 1.0);
+        assert_eq!(fade.content, 1.0);
         assert!(
-            motion.closing_overlay(later(now, 17)).unwrap().1 > 0.7,
+            motion.closing_overlay(later(now, 17)).unwrap().1.surface > 0.7,
             "no cut on the first frame"
         );
         assert!(motion.tick(later(now, 80)));
@@ -2505,12 +2540,12 @@ mod tests {
         motion.fit_card(Some(510.), switched);
         let (leaving, opacity) = motion.closing_overlay(switched).unwrap();
         assert_eq!(leaving.overlay, Overlay::Agents);
-        assert_eq!(opacity, 1.);
+        assert_eq!(opacity.surface, 1.);
         assert_eq!(motion.overlay(switched), (0., 0.));
         assert_eq!(motion.card_height(switched), Some(300.));
 
         let midpoint = later(switched, 60);
-        assert!(motion.closing_overlay(midpoint).unwrap().1 > 0.);
+        assert!(motion.closing_overlay(midpoint).unwrap().1.surface > 0.);
         assert!(motion.overlay(midpoint).0 > 0.);
         assert!((300. ..510.).contains(&motion.card_height(midpoint).unwrap()));
         motion.tick(later(switched, 120));

@@ -145,7 +145,7 @@ impl Reader {
                 html,
                 width,
                 background,
-                wide_device_scale: None,
+                output: webview::WebOutput::FITTED,
             })
             .await;
             let _ = this.update(cx, |reader, cx| {
@@ -155,7 +155,9 @@ impl Reader {
                         reader.web_image = image;
                     }
                     Err(webview::RenderError::Superseded) => reader.web_key = None,
-                    Err(webview::RenderError::TooWide) => reader.web_too_wide = true,
+                    Err(webview::RenderError::TooWide | webview::RenderError::TooLarge) => {
+                        reader.web_too_wide = true;
+                    }
                 }
                 cx.notify();
             });

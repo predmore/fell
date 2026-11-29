@@ -14,7 +14,7 @@ use super::{Action, QueryFault, ReadIntent, present};
 use super::{
     DRAFT_MAILBOX_UNAVAILABLE, ExternalCompose, FontOpt, Inbox, InboxWindow, Onboarding, mailbox,
 };
-use crate::inbox_motion::Layer;
+use crate::inbox_motion::{Layer, OverlayFade};
 use crate::model::settings::AccountRemovalKind;
 use crate::model::{
     ALL_INBOXES, FolderIntent, Overlay, PickerChoice, SyncKind, TOGGLE_ALL_INBOXES,
@@ -1483,7 +1483,7 @@ impl AccountWindow {
         }
     }
 
-    fn picker_opacity(&mut self, real: Instant) -> Option<f32> {
+    fn picker_opacity(&mut self, real: Instant) -> Option<OverlayFade> {
         let now = self.picker_clock.frame(real);
         self.picker_exit = self
             .picker_exit
@@ -1491,7 +1491,7 @@ impl AccountWindow {
             .filter(|exit| exit.fade.running(now));
         self.picker_exit
             .as_ref()
-            .map(|exit| exit.fade.remaining(now))
+            .map(|exit| exit.layer.exit_opacity(&exit.fade, now))
     }
 }
 
@@ -1557,7 +1557,7 @@ impl Render for AccountWindow {
                     let picker = super::overlay(
                         &inbox.theme,
                         &inbox.session,
-                        (opacity, 0.0),
+                        (opacity.surface, 0.0),
                         height,
                         false,
                         (0.0, super::CARD_TOP_PX),
@@ -1569,6 +1569,7 @@ impl Render for AccountWindow {
                             target: layer.folder_target.as_deref(),
                             mark_opacity: layer.label_marks,
                             merge_feedback: 0.0,
+                            content_opacity: opacity.content,
                         },
                         None,
                         settings,
@@ -2162,12 +2163,12 @@ pub(super) mod tests {
                         })
                     };
                     let mut arrival = opacity(first, cx);
-                    let mut exit = view.picker_opacity(first).unwrap();
+                    let mut exit = view.picker_opacity(first).unwrap().surface;
                     assert!(arrival < 1.0 && exit > 0.9);
                     for millis in [20, 40, 60, 80] {
                         let frame = first + Duration::from_millis(millis);
                         let next_arrival = opacity(frame, cx);
-                        let next_exit = view.picker_opacity(frame).unwrap();
+                        let next_exit = view.picker_opacity(frame).unwrap().surface;
                         assert!(next_arrival > arrival && next_arrival < 1.0);
                         assert!(next_exit < exit && next_exit > 0.0);
                         arrival = next_arrival;
@@ -2218,7 +2219,7 @@ pub(super) mod tests {
                 });
                 view.switch_with_input("work", true, window, cx);
                 let at = Instant::now();
-                assert!(view.picker_opacity(at).unwrap() > 0.9);
+                assert!(view.picker_opacity(at).unwrap().surface > 0.9);
                 for millis in [20, 40, 60, 80, 100] {
                     assert!(
                         view.picker_opacity(at + Duration::from_millis(millis))

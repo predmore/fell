@@ -38,6 +38,12 @@ pub struct WebTextStyle {
     pub inset: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WebHeightLimit {
+    Width,
+    ClippedWidth,
+}
+
 fn web_page(content: &str, scheme: &str, body_css: &str, link_css: &str) -> String {
     format!(
         r#"<!DOCTYPE html>
@@ -295,12 +301,20 @@ impl WebMail {
         self.layout.height(width, Self::image_height_limit(width))
     }
 
-    /// Returns no web height when the snapshot would be unreadable or too wide to rasterize.
+    /// Returns no web height when the snapshot would clip columns or exceed its width budget.
     pub fn estimated_height_with_style(
         &self,
         width: f32,
         style: Option<&WebTextStyle>,
     ) -> Option<f32> {
+        self.snapshot_height(width, style).ok()
+    }
+
+    pub fn snapshot_height(
+        &self,
+        width: f32,
+        style: Option<&WebTextStyle>,
+    ) -> Result<f32, WebHeightLimit> {
         let size = style.map_or(layout::BODY_FONT_SIZE, |style| style.size);
         self.layout.height_at_size(
             width,
@@ -2185,6 +2199,16 @@ mod tests {
         ] {
             assert_eq!(WebMail::prepare(&html).estimated_height_with_style(440., None), None);
         }
+    }
+
+    #[test]
+    fn a_tall_document_reserves_web_height_only_where_its_width_fits() {
+        let tall = WebMail::prepare("<div style='width:600px;height:9000px'>Newsletter</div>");
+        assert_eq!(
+            tall.snapshot_height(432., None),
+            Err(WebHeightLimit::ClippedWidth)
+        );
+        assert_eq!(tall.snapshot_height(680., None), Ok(8192.));
     }
 
     #[test]

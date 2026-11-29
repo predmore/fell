@@ -45,6 +45,7 @@ pub struct HtmlBody {
     /// Decoded `data:` images, keyed by the document's own bytes.
     pub gallery: ImageGallery,
     pub remote_images: Vec<String>,
+    pub has_unsized_remote_images: bool,
 }
 
 /// One message's stored HTML, read on the store thread, to prepare elsewhere.
@@ -148,7 +149,8 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
     ));
     // Built after folding: the gallery keys images by their bytes' address.
     let gallery = ImageGallery::from_document(&folded.document);
-    let remote_images = crate::render::remote_image_sources(&folded.document);
+    let (remote_images, has_unsized_remote_images) =
+        crate::render::remote_image_sources(&folded.document);
     let texts: Vec<String> = folded
         .sections
         .iter()
@@ -181,6 +183,7 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
         rtl,
         gallery,
         remote_images,
+        has_unsized_remote_images,
     }
 }
 
