@@ -564,10 +564,24 @@ struct WebRasterGeometry {
     height: Pixels,
 }
 
-#[derive(Clone, Copy)]
 struct WebBodyShift {
+    from: Rc<WebRasterGeometry>,
+    top: Option<Pixels>,
     distance: Pixels,
     applied: Pixels,
+}
+
+impl WebBodyShift {
+    fn follow(&mut self, top: Option<Pixels>, raster: &WebRasterGeometry) {
+        let moved = match (self.top, top) {
+            (Some(before), Some(now)) => (before - now).abs() > px(1.),
+            (before, now) => before != now,
+        };
+        if moved {
+            self.top = top;
+            self.distance = top.map_or(px(0.), |top| self.from.distance(raster, top));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -626,25 +640,30 @@ impl WebBodyProbes {
             if old.width != view.size.width {
                 return None;
             }
-            let shift = if Weak::ptr_eq(&old.raster.image, &self.raster.image) {
+            let mut shift = if Weak::ptr_eq(&old.raster.image, &self.raster.image) {
                 old.active?
             } else if keep && self.replacement {
-                let distance = if top > old.bounds.0 && top < old.bounds.1 {
-                    old.raster.distance(&self.raster, top - old.bounds.0)
-                } else {
-                    px(0.)
-                };
                 WebBodyShift {
-                    distance,
+                    from: old.raster,
+                    top: None,
+                    distance: px(0.),
                     applied: px(0.),
                 }
             } else {
                 return None;
             };
+            if keep {
+                // Track where the viewport is in the outgoing raster so a
+                // scroll during the fade can choose the newly visible text.
+                let local = (top > old.bounds.0 && top < old.bounds.1)
+                    .then(|| top - old.bounds.0 - shift.applied);
+                shift.follow(local, &self.raster);
+            }
             let applied = shift.distance * self.progress;
             // As the scroll moves, move each raster by its share of the
             // same distance. The text stays aligned during the crossfade.
             self.layer_offsets.set([applied, applied - shift.distance]);
+            let delta = old.bounds.0 - bounds.0 + shift.applied - applied;
             if self.progress < 1. {
                 active = Some(WebBodyShift { applied, ..shift });
             }
@@ -655,7 +674,6 @@ impl WebBodyProbes {
                 let delta = old.bounds.1 - old.bounds.0 - body.size.height;
                 return (delta != px(0.)).then_some(BodyShift::Above(delta));
             }
-            let delta = old.bounds.0 - bounds.0 + shift.applied - applied;
             (delta != px(0.)).then_some(BodyShift::Within(delta))
         });
         *previous = Some(WebBodyLayout {
@@ -1074,6 +1092,7 @@ impl gpui::Element for LayoutProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{point, size};
 
     #[test]
     fn content_after_a_clipped_raster_follows_its_height() {
@@ -1091,8 +1110,35 @@ mod tests {
         assert_eq!(before.distance(&after, px(320.)), px(240.));
         assert_eq!(before.distance(&after, px(610.)), px(0.));
     }
-    use gpui::{point, size};
 
+    #[test]
+    fn a_scroll_during_a_web_fade_uses_the_new_line() {
+        let raster = |height, line| WebRasterGeometry {
+            image: Weak::new(),
+            anchors: Arc::new([crate::render::webview::WebAnchor {
+                text: true,
+                lines: vec![[20., 40.], [line, line + 20.]],
+            }]),
+            scale: 1.,
+            height: px(height),
+        };
+        let mut shift = WebBodyShift {
+            from: Rc::new(raster(600., 310.)),
+            top: None,
+            distance: px(0.),
+            applied: px(0.),
+        };
+        let fresh = raster(840., 550.);
+        for (top, distance) in [
+            (Some(px(315.)), px(240.)),
+            (Some(px(25.)), px(0.)),
+            (None, px(0.)),
+            (Some(px(315.)), px(240.)),
+        ] {
+            shift.follow(top, &fresh);
+            assert_eq!(shift.distance, distance);
+        }
+    }
     fn vertical_bounds(y: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(y)), size(px(100.), px(height)))
     }
