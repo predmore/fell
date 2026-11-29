@@ -33,7 +33,7 @@ pub(crate) use rfc822::{
 /// Fell sends.
 #[cfg(test)]
 pub(crate) use rfc822::{parts_from_raw, to_message};
-pub(crate) use stored_metadata::{fetch_internal_dates, fetch_reply_to};
+pub(crate) use stored_metadata::{fetch_copy_dates, fetch_internal_dates, fetch_reply_to};
 pub use structure::BodyStructure;
 
 #[cfg(test)]
