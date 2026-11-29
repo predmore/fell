@@ -1283,15 +1283,7 @@ pub(crate) fn repoint_echo_followups(
         let (id, recorded, reverse) = row;
         let previous = match recorded {
             Some(previous) => Some(previous),
-            None if reverse => {
-                // A remaining inverse MOVE can belong to an earlier undo.
-                // The actual predecessor may already have been pruned.
-                conn.prepare_cached(
-                    "UPDATE server_outbox SET error = ?2, retry_unix = 0 WHERE id = ?1",
-                )?
-                .execute(params![id, UNIDENTIFIED_SPLIT_MOVE])?;
-                continue;
-            }
+            None if reverse => None,
             None => legacy_parent
                 .query_row(params![id, keeper, alias], |row| row.get::<_, i64>(0))
                 .optional()?,
@@ -1317,6 +1309,14 @@ pub(crate) fn repoint_echo_followups(
                 "UPDATE server_outbox SET message_id = ?2, source_message_id = ?3 WHERE id = ?1",
             )?
             .execute(params![id, owner, source])?;
+        } else if reverse {
+            // An older predecessor can still name the joined row after its
+            // source UID vanished. Its recovery window can contain the
+            // keeper's other copy, so retire this inverse before replay.
+            conn.prepare_cached(
+                "UPDATE server_outbox SET error = ?2, retry_unix = 0 WHERE id = ?1",
+            )?
+            .execute(params![id, UNIDENTIFIED_SPLIT_MOVE])?;
         }
     }
     Ok(())

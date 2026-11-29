@@ -10080,6 +10080,78 @@ mod tests {
     }
 
     #[test]
+    fn sent_echo_legacy_reverse_with_an_unidentified_predecessor_cannot_move_the_keeper() {
+        use crate::outbox::{DropReason, MoveSource};
+
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.configure_account(&account, true).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let mut archive = sent.clone();
+        archive.folders = vec!["Archive".into()];
+        archive.remote_id = RemoteId("imap:1:91:Archive".into());
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, archive, echo.clone()]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        let thread = store
+            .thread_for_message(&account.id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        store.archive_thread(&account.id, &thread, "INBOX").unwrap();
+        let forward = crate::outbox::unfinished(&store, &account.id, true, None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(forward.uid, Some(3));
+        // An older build sent this MOVE and recorded a recovery window, but
+        // never recorded the source Message-ID or found the destination UID.
+        store
+            .conn
+            .execute(
+                "UPDATE server_outbox SET sent = 1, source_message_id = NULL,
+                target_mailbox = 'Archive', target_uidvalidity = 1,
+                target_uidnext = 91, move_recovery_end = 92 WHERE id = ?1",
+                [forward.id],
+            )
+            .unwrap();
+        store.conn.execute(
+            "DELETE FROM message_copies WHERE account_id = ?1 AND mailbox = 'INBOX' AND uid = 3",
+            [account.id.as_str()],
+        ).unwrap();
+        assert_eq!(
+            crate::outbox::give_up_move(&store, &account.id, &forward, MoveSource::Gone, None)
+                .unwrap(),
+            Some(DropReason::MoveSourceGone)
+        );
+        store.undo(&account.id).unwrap();
+        let reverse = crate::outbox::unfinished(&store, &account.id, true, None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(reverse.reverses, Some(forward.id));
+        assert_eq!(reverse.uid, None);
+        assert_eq!(reverse.source_message_id, None);
+
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        let reverse = crate::outbox::unfinished(&store, &account.id, true, None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(reverse.error, crate::outbox::UNIDENTIFIED_SPLIT_MOVE);
+        assert!(
+            crate::outbox::mark_moves_sent(
+                &store,
+                &account.id,
+                &[(reverse.id, 91)],
+                ("Archive", 1),
+                "INBOX",
+                (1, 12),
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn sent_echo_legacy_reverse_cannot_bind_or_lose_its_retirement_marker() {
         for has_unrelated_history in [false, true] {
             let store = Store::open_in_memory().unwrap();
