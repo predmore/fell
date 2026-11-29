@@ -8068,8 +8068,29 @@ fn thread_list(
         leaving_list_rows(theme.clone(), rows, opacity, row_text_width(list_width), cx)
     });
     let folder_arriving = content.folder_arriving.unwrap_or(1.0);
+    // Handle wheel input in capture, before the uniform list consumes the
+    // event in bubble. The scroll handle and GPUI's normal delta stay live.
+    let folder_wheel = (folder_arriving < 1.0).then(|| {
+        use gpui::{DispatchPhase, HitboxBehavior, ScrollWheelEvent};
+
+        let entity = cx.entity().downgrade();
+        gpui::canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                window.on_mouse_event(move |_: &ScrollWheelEvent, phase, window, app| {
+                    if phase == DispatchPhase::Capture && hitbox.should_handle_scroll(window) {
+                        let _ = entity.update(app, |inbox, cx| {
+                            inbox.motion.settle_folder_switch();
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    });
     // The outgoing folder is paint only. A click reveals the new rows.
-    // Wheel input reveals them and reaches the live list in the same event.
     let leaving_shield = (folder_arriving == 0.0).then(|| {
         div()
             .id("leaving-folder")
@@ -8081,12 +8102,8 @@ fn thread_list(
                 cx.notify();
                 cx.stop_propagation();
             }))
-            .on_scroll_wheel(cx.listener(|inbox, _, _, cx| {
-                inbox.motion.settle_folder_switch();
-                cx.notify();
-            }))
     });
-    pane = pane.relative();
+    pane = pane.relative().children(folder_wheel);
     if session.threads.is_empty() {
         return pane
             .children(content.banner.map(|(mut banner, opacity)| {
@@ -8112,13 +8129,11 @@ fn thread_list(
             entity.update(app, |inbox, cx| {
                 let count = inbox.session.threads.len();
                 let range = range.start.min(count)..range.end.min(count);
-                // Paging follows the visible folder, including when a
-                // wheel gesture settles the switch and reveals these rows.
-                if folder_arriving > 0.0 {
-                    inbox.session.need_rows(Some(range.clone()));
-                    if inbox.session.has_fetch() {
-                        cx.defer_in(window, |inbox, _, cx| inbox.issue_fetch(cx));
-                    }
+                // Register the laid-out range even under the departing rows.
+                // A wheel can reveal this viewport before the fade ends.
+                inbox.session.need_rows(Some(range.clone()));
+                if folder_arriving > 0.0 && inbox.session.has_fetch() {
+                    cx.defer_in(window, |inbox, _, cx| inbox.issue_fetch(cx));
                 }
                 if range.is_empty() {
                     return Vec::new();
@@ -11520,19 +11535,20 @@ fn expanded_header_widths(width: f32, fields: [f32; 4]) -> [f32; 4] {
     let [sender, email, triage, date] = fields;
     let date = date.min(width);
     let room = (width - date - expanded_header_gaps(fields)).max(0.0);
-    // Keep triage status visible. Give the sender first use of the rest
-    // so an address that appears as the pane grows cannot shorten the name.
-    let identity = room - triage.min(room * 0.6);
+    // Let whole labels use any spare room beside the identity. When they
+    // compete for space, keep enough room for the sender.
+    let triage_room = (room - sender - email).max(room * 0.6);
+    let triage = if triage <= triage_room { triage } else { 0.0 };
+    let identity = room - triage;
     let sender = sender.min(identity);
     let email = email.min(identity - sender);
-    let triage = triage.min((room - sender - email).max(0.0));
     [sender, email, triage, date]
 }
 
 fn expanded_header_flow(
     columns: ReaderColumns,
     fields: [f32; 4],
-    mut layer: impl FnMut([f32; 4]) -> gpui::AnyElement,
+    mut layer: impl FnMut(f32) -> gpui::AnyElement,
 ) -> gpui::AnyElement {
     // A header that fits both modes keeps one layer, just like a short subject.
     let full_width = fields.iter().sum::<f32>() + expanded_header_gaps(fields);
@@ -11541,7 +11557,7 @@ fn expanded_header_flow(
             width: columns.header.width.min(full_width),
             ..columns.header
         },
-        |width, _| layer(expanded_header_widths(width, fields)),
+        |width, _| layer(width),
     )
 }
 
@@ -11593,7 +11609,8 @@ fn expanded_message_header(
     // The live reader is built before the inbox font is active. The cached
     // search preview is built inside it, so both need the same themed height.
     let line_height = sender_style.line_height_in_pixels(window.rem_size());
-    let date = present::relative_date(now_unix(), message.date_unix);
+    let now = now_unix();
+    let date = present::relative_date(now, message.date_unix);
     let date_width = line_px_with_style(window, &sender_style, &date, FontWeight::NORMAL).ceil();
     let web = web_alpha.and_then(|_| {
         shape_ui_line(
@@ -11617,22 +11634,35 @@ fn expanded_message_header(
     });
     let sender = present::display_safe(&message.sender);
     let email = present::display_safe(&message.email);
-    let wake = message.wake_at.map(|at| {
-        format!(
-            "Snoozed until {}",
-            crate::model::snooze::wake_time(now_unix(), at)
+    let wake = message.wake_at.and_then(|at| {
+        let text = crate::model::snooze::wake_time(now, at);
+        shape_ui_line(
+            window,
+            &style,
+            &format!("Snoozed until {text}"),
+            FontWeight::NORMAL,
+            Some(theme.dimmed),
         )
     });
+    let short_wake = || {
+        let text = crate::model::snooze::toast_time(now, message.wake_at?);
+        shape_ui_line(
+            window,
+            &style,
+            &format!("Until {text}"),
+            FontWeight::NORMAL,
+            Some(theme.dimmed),
+        )
+    };
     let mute_width = message.muted.then(|| mute_chip_width(theme, window));
     let mute_room = mute_width.map_or(0.0, |width| width + MESSAGE_HEADER_GAP_PX);
     let measure = |style: &TextStyle, text: &str, weight, color| {
         shape_ui_line(window, style, text, weight, Some(color))
             .map_or(0.0, |line| f32::from(line.width).ceil())
     };
-    let triage_width = mute_room
-        + wake.as_ref().map_or(0.0, |text| {
-            measure(&style, text, FontWeight::NORMAL, theme.dimmed)
-        });
+    let triage_width = |wake: Option<&gpui::ShapedLine>| {
+        mute_room + wake.map_or(0.0, |line| f32::from(line.width).ceil())
+    };
     let mut widths = [
         measure(
             &sender_style,
@@ -11641,7 +11671,7 @@ fn expanded_message_header(
             theme.foreground,
         ),
         measure(&style, &email, FontWeight::NORMAL, theme.dimmed),
-        triage_width,
+        triage_width(wake.as_ref()),
         date_width
             + web_width
             + if status.is_some() {
@@ -11683,50 +11713,43 @@ fn expanded_message_header(
         clip_shaped(window, style, text, width.floor(), weight, Some(color))
             .filter(|line| !line.text.is_empty() && f32::from(line.width).ceil() <= width)
     };
-    let leading = expanded_header_flow(
-        columns,
-        widths,
-        |[sender_width, email_width, triage_width, _]| {
-            let email = clip_address(window, &style, &email, email_width.floor(), theme.dimmed, 1);
-            let sender = fit(
-                &sender_style,
-                &sender,
-                sender_width,
-                FontWeight::SEMIBOLD,
-                theme.foreground,
-            );
-            let line_width = |line: &Option<gpui::ShapedLine>| {
-                line.as_ref()
-                    .map_or(0., |line| f32::from(line.width).ceil())
-            };
-            let email_gap = if email.is_none() && email_width > 0.0 {
-                MESSAGE_HEADER_GAP_PX
-            } else {
-                0.0
-            };
-            let wake_room = (triage_width - mute_room
-                + (sender_width - line_width(&sender))
-                + (email_width - line_width(&email))
-                + email_gap)
-                .max(0.0);
-            let wake = wake.as_deref().and_then(|text| {
-                fit(&style, text, wake_room, FontWeight::NORMAL, theme.dimmed)
-                    .filter(|line| line.text == text)
-            });
-            div()
-                .flex()
-                .items_center()
-                .gap(px(MESSAGE_HEADER_GAP_PX))
-                .children(
-                    [sender, email, wake]
-                        .into_iter()
-                        .flatten()
-                        .map(|line| paint_shaped_text(line, line_height, false)),
-                )
-                .children(mute_width.map(|width| mute_chip(theme, width, theme.dimmed)))
-                .into_any_element()
-        },
-    );
+    let leading = expanded_header_flow(columns, widths, |width| {
+        let layout = |wake: Option<&gpui::ShapedLine>| {
+            let triage = triage_width(wake);
+            expanded_header_widths(width, [widths[0], widths[1], triage, widths[3]])
+        };
+        let fits = |line: &gpui::ShapedLine| layout(Some(line))[2] >= triage_width(Some(line));
+        let full = wake.clone().filter(fits);
+        let wake = match full {
+            Some(line) if layout(Some(&line))[0] == widths[0] => Some(line),
+            full => short_wake().filter(fits).or(full),
+        };
+        let [sender_width, email_width, reserved_triage, _] = layout(wake.as_ref());
+        let email = clip_address(window, &style, &email, email_width.floor(), theme.dimmed, 1);
+        let sender = fit(
+            &sender_style,
+            &sender,
+            sender_width,
+            FontWeight::SEMIBOLD,
+            theme.foreground,
+        );
+        div()
+            .flex()
+            .items_center()
+            .gap(px(MESSAGE_HEADER_GAP_PX))
+            .children(
+                [sender, email, wake]
+                    .into_iter()
+                    .flatten()
+                    .map(|line| paint_shaped_text(line, line_height, false)),
+            )
+            .children(
+                mute_width
+                    .filter(|_| reserved_triage >= mute_room)
+                    .map(|width| mute_chip(theme, width, theme.dimmed)),
+            )
+            .into_any_element()
+    });
     let date = fit(
         &sender_style,
         &date,
@@ -15843,6 +15866,90 @@ mod tests {
     }
 
     #[test]
+    fn folder_switch_review_scroll_uses_the_live_list_during_the_fade() {
+        use gpui::{
+            Context, Entity, Render, ScrollDelta, ScrollStrategy, ScrollWheelEvent, Styled, Window,
+            point, px,
+        };
+
+        struct FolderListProbe(Entity<super::Inbox>);
+
+        impl Render for FolderListProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |inbox, cx| {
+                    super::thread_list(
+                        &inbox.theme,
+                        &inbox.session,
+                        true,
+                        340.,
+                        inbox.list_scroll.clone(),
+                        super::ListContent {
+                            folder_arriving: Some(
+                                inbox.motion.folder_list_opacities(inbox.frame_now).1,
+                            ),
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                    .h(px(2. * super::ROW_PX))
+                })
+            }
+        }
+
+        for elapsed in [Duration::ZERO, motion::FADE / 2] {
+            let leaving = elapsed.is_zero();
+            let (mut app, inbox) = pending_inbox();
+            let entity = inbox.root(&mut app).unwrap();
+            let now = inbox
+                .update(&mut app, |inbox, window, _| {
+                    inbox
+                        .session
+                        .set_threads((0..20).map(|n| row(&format!("row-{n}"))).collect());
+                    inbox.session.more_after = leaving;
+                    inbox.session.margin = 3;
+                    inbox.session.take_fetch();
+                    inbox
+                        .list_scroll
+                        .scroll_to_item_strict(17, ScrollStrategy::Top);
+                    let start = inbox.motion.clock.now();
+                    inbox.motion.observe_header("Sent", None, Some(0), start);
+                    inbox.motion.observe_header("INBOX", None, Some(20), start);
+                    let now = start + elapsed;
+                    inbox.frame_now = now;
+                    assert_eq!(inbox.motion.folder_list_opacities(now).1 == 0.0, leaving);
+                    // Only the probe window should lay out this scroll handle.
+                    window.remove_window();
+                    now
+                })
+                .unwrap();
+            let (_, app) = app.add_window_view(|_, _| FolderListProbe(entity.clone()));
+            app.update(|window, app| window.draw(app).clear());
+            let (before, requested) = app.update(|_, cx| {
+                let inbox = entity.read(cx);
+                (inbox.list_offset(), inbox.session.has_fetch())
+            });
+            assert!(
+                before < -40.0,
+                "the initially laid-out viewport is near the page edge"
+            );
+            assert_eq!(
+                requested, leaving,
+                "register the range even at opacity zero"
+            );
+            app.simulate_event(ScrollWheelEvent {
+                position: point(px(100.), px(35.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(40.))),
+                ..Default::default()
+            });
+            app.update(|_, cx| {
+                let inbox = entity.read(cx);
+                assert_eq!(inbox.list_offset(), before + 40.0);
+                assert_eq!(inbox.motion.folder_list_opacities(now), (0.0, 1.0));
+            });
+        }
+    }
+
+    #[test]
     fn which_key_column_uses_the_widest_key_and_scaled_padding() {
         use crate::keymap::WhichItem;
         use gpui::px;
@@ -17837,6 +17944,16 @@ mod tests {
     }
 
     #[test]
+    fn folder_switch_review_snooze_releases_the_space_of_a_label_that_cannot_fit() {
+        let [sender, _, snooze, _] = expanded_header_widths(310., [390., 0., 220., 32.]);
+        assert_eq!(snooze, 0.);
+        assert_eq!(sender, 258.);
+
+        let fields = [26., 0., 173., 16.];
+        assert_eq!(expanded_header_widths(280., fields), fields);
+    }
+
+    #[test]
     fn expanded_header_field_widths_hold_during_the_reading_slide() {
         let long = [900.0, 450.0, 250.0, 55.0];
         let short = [80.0, 120.0, 60.0, 55.0];
@@ -17845,8 +17962,8 @@ mod tests {
                 |reading, progress| ReaderColumns::new(width, split, reading, progress, 2.0, 15.0);
             let measure = |columns, fields| {
                 let mut layers = Vec::new();
-                expanded_header_flow(columns, fields, |widths| {
-                    layers.push(widths);
+                expanded_header_flow(columns, fields, |width| {
+                    layers.push(expanded_header_widths(width, fields));
                     div().into_any_element()
                 });
                 layers
