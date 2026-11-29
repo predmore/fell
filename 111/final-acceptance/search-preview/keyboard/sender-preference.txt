@@ -1,0 +1,4 @@
+After i: (0, 0)
+After I: (0, 1)
+After w: (1, 1)
+After restart: (1, 1)
