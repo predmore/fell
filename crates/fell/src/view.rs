@@ -8723,7 +8723,7 @@ fn thread_list(
                         .iter()
                         .flat_map(ListShift::ghosts)
                         .map(|ghost| &ghost.row.row);
-                    inbox
+                    let measured = inbox
                         .session
                         .threads
                         .iter()
@@ -8734,7 +8734,8 @@ fn thread_list(
                         .map(|date| {
                             line_px_with_style(window, &style, date, FontWeight::NORMAL).ceil()
                         })
-                        .fold(0., f32::max)
+                        .fold(0., f32::max);
+                    inbox.row_widths.keep_date_slot(list_width, measured)
                 });
                 let frame_now = inbox.frame_now;
                 let now = inbox
@@ -17179,7 +17180,7 @@ mod tests {
     }
 
     #[test]
-    fn all_inboxes_keeps_the_date_column_wide_enough_for_departing_rows() {
+    fn all_inboxes_keeps_the_date_column_through_move_and_undo() {
         use super::{FolderIntent, Overlay, now_unix};
         use gpui::VisualTestContext;
 
@@ -17212,15 +17213,31 @@ mod tests {
                 .date_slot
                 .unwrap()
         };
-        let before = inbox
+        let (before, departing) = inbox
             .update(&mut app, |inbox, _, cx| {
                 let width = date_slot(inbox);
+                let departing = inbox.session.threads[0].clone();
                 let now = inbox.motion.clock.now();
                 inbox.session.dismiss_overlay();
                 inbox.motion.accept_move_picker(now);
                 assert!(inbox.motion.move_picker_exit_end().is_some());
                 inbox.remove_list_rows(&["departing".into()], cx);
-                width
+                (width, departing)
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(date_slot(inbox), before);
+                inbox.motion.list = None;
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(date_slot(inbox), before);
+                let survivor = inbox.session.threads[0].clone();
+                inbox.session.set_threads(vec![departing, survivor]);
             })
             .unwrap();
         view.update(|window, app| window.draw(app).clear());
