@@ -513,15 +513,19 @@ impl ReaderBodyFetcher {
                 failed.extend(wanted.into_iter().map(|request| request.message_id));
                 break;
             }
-            wanted.retain(|request| !fetched.iter().any(|(id, _)| *id == request.message_id));
-            fetched.retain(|(id, parts)| {
-                if parts.is_none() {
-                    failed.push(id.clone());
+            wanted.retain(|request| !fetched.iter().any(|answer| answer.id == request.message_id));
+            fetched.retain(|answer| {
+                if answer.parts.is_none() {
+                    failed.push(answer.id.clone());
                 }
-                parts.is_some()
+                answer.parts.is_some()
             });
             if !fetched.is_empty() {
-                store.store_fetched_parts_with(&account, &fetched, true)?;
+                store.store_fetched_parts_from(
+                    &account,
+                    fetched.iter().map(FetchedParts::borrow),
+                    true,
+                )?;
                 stored();
             }
         }
@@ -609,16 +613,28 @@ fn fetch_bodies(
     let results = collect_bodies(wanted, backend.trust_verified_sender_header(), |copies| {
         backend.fetch_bodies(copies)
     })?;
-    store.store_fetched_parts(account_id, &results)?;
+    store.store_fetched_parts_from(account_id, results.iter().map(FetchedParts::borrow), false)?;
     Ok(results.len())
+}
+
+struct FetchedParts {
+    id: MessageId,
+    copy: Option<RemoteId>,
+    parts: Option<MessageParts>,
+}
+
+impl FetchedParts {
+    fn borrow(&self) -> (&MessageId, Option<&MessageParts>, Option<&RemoteId>) {
+        (&self.id, self.parts.as_ref(), self.copy.as_ref())
+    }
 }
 
 fn collect_bodies(
     wanted: &[BodyRequest],
     trusted: bool,
     mut fetch: impl FnMut(&[RemoteId]) -> Result<Vec<crate::backend::FetchedBody>>,
-) -> Result<Vec<(MessageId, Option<MessageParts>)>> {
-    let mut results: Vec<(MessageId, Option<MessageParts>)> = Vec::new();
+) -> Result<Vec<FetchedParts>> {
+    let mut results = Vec::new();
     // Copy `round` of each message still waiting. Most are found in round 0.
     let mut waiting: Vec<&BodyRequest> = wanted.iter().collect();
     let mut round = 0;
@@ -642,16 +658,21 @@ fn collect_bodies(
             };
             match answers.remove(asked) {
                 // Parsed one at a time, so each source is dropped once read.
-                Some(Some(raw)) => results.push((
-                    request.message_id.clone(),
-                    Some(if trusted {
+                Some(Some(raw)) => results.push(FetchedParts {
+                    id: request.message_id.clone(),
+                    copy: Some(asked.clone()),
+                    parts: Some(if trusted {
                         crate::imap::parts_from_trusted_raw(&raw)
                     } else {
                         crate::imap::parts_from_raw(&raw)
                     }),
-                )),
+                }),
                 Some(None) if round + 1 < request.copies.len() => next.push(request),
-                Some(None) => results.push((request.message_id.clone(), None)),
+                Some(None) => results.push(FetchedParts {
+                    id: request.message_id.clone(),
+                    copy: None,
+                    parts: None,
+                }),
                 None => capped = true,
             }
         }

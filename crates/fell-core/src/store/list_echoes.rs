@@ -40,6 +40,49 @@ CREATE TABLE IF NOT EXISTS list_echo_dependencies (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_list_echo_dependencies_alias
     ON list_echo_dependencies(account_id, alias_id);
+
+CREATE TABLE IF NOT EXISTS list_echo_placement_dirty (
+    account_id TEXT NOT NULL,
+    alias_id TEXT NOT NULL,
+    PRIMARY KEY (account_id, alias_id),
+    FOREIGN KEY (account_id, alias_id) REFERENCES pending_list_echoes(account_id, alias_id)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS list_echo_folders_changed AFTER UPDATE OF folders ON messages
+WHEN old.folders IS NOT new.folders BEGIN
+    INSERT INTO list_echo_placement_dirty
+    SELECT account_id, alias_id FROM pending_list_echoes
+    WHERE account_id = new.account_id AND keeper_id = new.message_id
+    ON CONFLICT(account_id, alias_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS list_echo_copy_inserted AFTER INSERT ON message_copies BEGIN
+    INSERT INTO list_echo_placement_dirty
+    SELECT account_id, alias_id FROM pending_list_echoes
+    WHERE account_id = new.account_id AND keeper_id = new.message_id
+    ON CONFLICT(account_id, alias_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS list_echo_copy_deleted AFTER DELETE ON message_copies BEGIN
+    INSERT INTO list_echo_placement_dirty
+    SELECT account_id, alias_id FROM pending_list_echoes
+    WHERE account_id = old.account_id AND keeper_id = old.message_id
+    ON CONFLICT(account_id, alias_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS list_echo_copy_settled AFTER DELETE ON copy_orphans BEGIN
+    INSERT INTO list_echo_placement_dirty
+    SELECT account_id, alias_id FROM pending_list_echoes
+    WHERE account_id = old.account_id AND keeper_id = old.message_id
+    ON CONFLICT(account_id, alias_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS list_echo_copy_changed
+AFTER UPDATE OF message_id, folder, source_message_id ON message_copies
+WHEN old.message_id IS NOT new.message_id OR old.folder IS NOT new.folder
+  OR old.source_message_id IS NOT new.source_message_id BEGIN
+    INSERT INTO list_echo_placement_dirty
+    SELECT account_id, alias_id FROM pending_list_echoes
+    WHERE account_id = new.account_id AND keeper_id IN (old.message_id, new.message_id)
+    ON CONFLICT(account_id, alias_id) DO NOTHING;
+END;
 ";
 
 const BODY_COLS: &str = "account_id, message_id, codec, html, plain, bulk_headers,
@@ -335,6 +378,33 @@ pub(super) fn save_source(conn: &Connection, account: &AccountId, id: &str) -> R
     Ok(())
 }
 
+pub(super) fn has_source(conn: &Connection, account: &AccountId, id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM list_echo_sources WHERE account_id = ?1 AND message_id = ?2",
+        )?
+        .exists(params![account.as_str(), id])?)
+}
+
+pub(super) fn set_attachments(
+    conn: &Connection,
+    account: &AccountId,
+    id: &str,
+    list: &[crate::MimePart],
+) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE list_echo_sources SET has_attachment = ?3, attachment_names = ?4
+         WHERE account_id = ?1 AND message_id = ?2",
+    )?
+    .execute(params![
+        account.as_str(),
+        id,
+        crate::imap::has_attachment(list),
+        union_tokens("", &crate::imap::attachment_names(list), false),
+    ])?;
+    Ok(())
+}
+
 /// Update the source of a same-id arrival independently of the joined row.
 pub(super) fn refresh_source(conn: &Connection, message: &Message) -> Result<()> {
     let ids = &message.headers;
@@ -467,12 +537,12 @@ fn source(conn: &Connection, account: &AccountId, id: &str) -> Result<Option<Mes
 
 /// Read only pairs linked to the rows and aliases changed by this batch.
 /// A resolved pair can in turn be a parent of another provisional pair.
-pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<()> {
+pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
     if !conn
         .prepare_cached("SELECT 1 FROM pending_list_echoes WHERE account_id = ?1 LIMIT 1")?
         .exists([account.as_str()])?
     {
-        return Ok(());
+        return Ok(false);
     }
     let mut queue = {
         let mut stmt = conn.prepare_cached(
@@ -489,11 +559,15 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<()> {
              CROSS JOIN pending_list_echoes p ON p.account_id = ?1 AND p.alias_id = c.id
              UNION
              SELECT p.alias_id FROM changed c
-             CROSS JOIN pending_list_echoes p ON p.account_id = ?1 AND p.keeper_id = c.id",
+             CROSS JOIN pending_list_echoes p ON p.account_id = ?1 AND p.keeper_id = c.id
+             UNION
+             SELECT alias_id FROM list_echo_placement_dirty WHERE account_id = ?1",
         )?;
         stmt.query_map([account.as_str()], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<BTreeSet<_>>>()?
     };
+    conn.prepare_cached("DELETE FROM list_echo_placement_dirty WHERE account_id = ?1")?
+        .execute([account.as_str()])?;
     let mut pairs = conn.prepare_cached(
         "SELECT keeper_id, sent_id, action_floor FROM pending_list_echoes WHERE account_id = ?1 AND alias_id = ?2",
     )?;
@@ -502,6 +576,7 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<()> {
          WHERE account_id = ?1 AND parent_id IN (?2, ?3)",
     )?;
     let mut moved = Vec::new();
+    let mut split = false;
     let mut source_parents = conn.prepare_cached(
         "SELECT in_reply_to, references_header FROM list_echo_sources
          WHERE account_id = ?1 AND message_id = ?2",
@@ -541,14 +616,17 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<()> {
             }
             Some(_) => {}
             None => {
-                split_echo(
+                if !split_echo(
                     conn,
                     source(conn, account, &keeper_id)?.expect("saved keeper"),
                     source(conn, account, &alias_id)?.expect("saved alias"),
                     &sent_id,
                     action_floor,
                     &mut moved,
-                )?;
+                )? {
+                    continue;
+                }
+                split = true;
             }
         }
         conn.prepare_cached(
@@ -561,7 +639,8 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<()> {
             queue.insert(id?);
         }
     }
-    super::threads::reseed_echo_replies(conn, account, moved)
+    super::threads::reseed_echo_replies(conn, account, moved)?;
+    Ok(split)
 }
 
 /// Rebuild the individual copies without changing the keeper's rowid.
@@ -572,7 +651,7 @@ fn split_echo(
     sent_id: &str,
     action_floor: i64,
     moved: &mut Vec<(MessageId, crate::ThreadId)>,
-) -> Result<()> {
+) -> Result<bool> {
     let account = keeper.account_id.clone();
     let keeper_id = keeper.headers.message_id.0.clone();
     let alias_id = alias.headers.message_id.0.clone();
@@ -615,7 +694,16 @@ fn split_echo(
             // A hidden or locally filed copy may still be live. Keep its
             // existing representation when we can't place it independently.
             if has_copy || crate::imap::parse_remote_id(&copy.remote_id.0).is_none() {
-                return Ok(());
+                return Ok(false);
+            }
+            if conn
+                .prepare_cached(
+                    "SELECT 1 FROM copy_orphans WHERE account_id = ?1 AND message_id = ?2 LIMIT 1",
+                )?
+                .exists(params![account.as_str(), keeper_id])?
+            {
+                // The pass may still discover the UID that replaced it.
+                return Ok(false);
             }
             gone.push(copy.headers.message_id.clone());
         }
@@ -630,7 +718,7 @@ fn split_echo(
         copy.snooze_until = current.snooze_until;
     }
     if gone.len() == 2 {
-        return Ok(());
+        return Ok(false);
     }
     split_copies(conn, &account, &keeper_id, &alias_id)?;
     for action in actions {
@@ -663,6 +751,7 @@ fn split_echo(
     }
     restore_keeper(conn, &keeper, &current)?;
     insert_new(conn, &alias, &message_fingerprint(&alias))?;
+    preserve_untracked_body(conn, &account, &keeper_id, &alias_id)?;
     restore_parts(conn, &account, &keeper_id)?;
     restore_parts(conn, &account, &alias_id)?;
     if unread.is_some() || starred.is_some() {
@@ -717,7 +806,7 @@ fn split_echo(
             moved.push((copy.headers.message_id.clone(), joined_thread.clone()));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn restore_keeper(conn: &Connection, source: &Message, current: &Arrival) -> Result<()> {
@@ -754,6 +843,40 @@ fn restore_keeper(conn: &Connection, source: &Message, current: &Arrival) -> Res
         &terms_for_indexed(restored.indexed_text(&restored.body)),
     )?;
     invalidate_message_embedding(conn, account, id, &restored.body)?;
+    Ok(())
+}
+
+/// A body written by an older store may exist only on the keeper. Preserve
+/// its missing formats unless the alias already has its own saved copy of
+/// that format. Only source-specific snapshots supply MIME lists and headers.
+fn preserve_untracked_body(
+    conn: &Connection,
+    account: &AccountId,
+    keeper: &str,
+    alias: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "WITH untracked AS (
+             SELECT b.account_id, b.message_id, b.codec,
+                 CASE WHEN a.html IS NULL THEN b.html END AS html,
+                 CASE WHEN a.plain IS NULL THEN b.plain END AS plain
+             FROM message_bodies b LEFT JOIN list_echo_bodies a
+               ON a.account_id = b.account_id AND a.message_id = ?3
+             WHERE b.account_id = ?1 AND b.message_id = ?2
+         )
+         INSERT INTO list_echo_bodies
+             (account_id, message_id, codec, html, plain, bulk_headers, parts_listed, withheld)
+         SELECT account_id, message_id, codec, html, plain, '', 0, 0 FROM untracked
+         WHERE html IS NOT NULL OR plain IS NOT NULL
+         ON CONFLICT(account_id, message_id) DO UPDATE SET
+             html = coalesce(list_echo_bodies.html, excluded.html),
+             plain = coalesce(list_echo_bodies.plain, excluded.plain),
+             withheld = 0
+         WHERE list_echo_bodies.codec = excluded.codec
+           AND ((list_echo_bodies.html IS NULL AND excluded.html IS NOT NULL)
+             OR (list_echo_bodies.plain IS NULL AND excluded.plain IS NOT NULL))",
+    )?
+    .execute(params![account.as_str(), keeper, alias])?;
     Ok(())
 }
 

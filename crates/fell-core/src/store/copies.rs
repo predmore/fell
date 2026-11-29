@@ -251,6 +251,29 @@ pub(super) fn record(conn: &Connection, message: &Message) -> Result<()> {
     Ok(())
 }
 
+/// The row and original Message-ID of the exact UID we fetched. A pending
+/// echo may have separated while the network request was in flight.
+pub(super) fn fetched_source(
+    conn: &Connection,
+    account: &AccountId,
+    remote: &crate::RemoteId,
+) -> Result<Option<(String, String)>> {
+    let Some(copy) = crate::imap::parse_remote_id(&remote.0) else {
+        return Ok(None);
+    };
+    Ok(conn
+        .prepare_cached(
+            "SELECT message_id, coalesce(source_message_id, message_id)
+             FROM message_copies WHERE account_id = ?1 AND mailbox = ?2
+               AND uidvalidity = ?3 AND uid = ?4",
+        )?
+        .query_row(
+            params![account.as_str(), copy.mailbox, copy.uidvalidity, copy.uid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 /// UIDs from `low` to `high` that have a stored copy in `mailbox` (escaped
 /// as remote ids spell it) under `uidvalidity`, ascending.
 ///

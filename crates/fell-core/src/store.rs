@@ -1132,11 +1132,8 @@ impl Store {
             if can_wake {
                 wake_candidates.push(id);
             }
-            if let Some(structure) = delta.body_structures.get(&message.remote_id)
-                && let Some(id) = canonical_id_on(&tx, account_id, &message.headers.message_id)?
-                && bodies::write_structure(&tx, account_id, &id, &message.remote_id, structure)?
-            {
-                set_attachments_from_list(&tx, account_id, &id, &structure.parts)?;
+            if let Some(structure) = delta.body_structures.get(&message.remote_id) {
+                store_copy_structure(&tx, account_id, &message.remote_id, structure)?;
             }
             if let Some(date) = delta.deferred_dates.get(&message.remote_id)
                 && message.headers.date_unix == 0
@@ -1221,7 +1218,11 @@ impl Store {
         };
         let took_over = copies::apply_removals(&tx, account_id, &delta.removals)?;
         let settled = copies::settle(&tx, account_id, delta.settle)?;
-        if (rethread && !split) || repaired || took_over || settled {
+        let needs_rethread = (rethread && !split) || repaired || took_over || settled;
+        // A copy can disappear from a folder that was already hidden on
+        // the joined row, so settle may have had no folder change to report.
+        let echo_split = !needs_rethread && list_echoes::recheck(&tx, account_id)?;
+        if needs_rethread || echo_split {
             self.rethread_written(&tx, account_id)?;
         }
         let woken = if split {
@@ -1246,7 +1247,8 @@ impl Store {
                 || linked
                 || repaired
                 || took_over
-                || settled,
+                || settled
+                || echo_split,
             confirmed_drafts: confirmed,
         })
     }
@@ -1687,13 +1689,8 @@ impl Store {
                 .behind_waiting_writes(|| immediate_transaction(&self.conn))?
         };
         let mut changed = 0;
-        for (id, copy, structure) in fetched {
-            if let Some(id) = canonical_id_on(&tx, account, id)?
-                && bodies::write_structure(&tx, account, &id, copy, structure)?
-            {
-                set_attachments_from_list(&tx, account, &id, &structure.parts)?;
-                changed += 1;
-            }
+        for (_, copy, structure) in fetched {
+            changed += usize::from(store_copy_structure(&tx, account, copy, structure)?);
         }
         tx.commit()?;
         Ok(changed)
@@ -1847,19 +1844,31 @@ impl Store {
         fetched: &[(MessageId, Option<crate::MessageParts>)],
         foreground: bool,
     ) -> Result<usize> {
-        if fetched.is_empty() {
-            return Ok(0);
-        }
+        self.store_fetched_parts_from(
+            account_id,
+            fetched.iter().map(|(id, parts)| (id, parts.as_ref(), None)),
+            foreground,
+        )
+    }
+
+    pub(crate) fn store_fetched_parts_from<'a>(
+        &self,
+        account_id: &AccountId,
+        fetched: impl Iterator<
+            Item = (
+                &'a MessageId,
+                Option<&'a crate::MessageParts>,
+                Option<&'a RemoteId>,
+            ),
+        >,
+        foreground: bool,
+    ) -> Result<usize> {
         // Deflate and render before the write lock: archive and mark-read wait on it.
         let compressed: Vec<_> = fetched
-            .iter()
-            .map(|(message_id, parts)| {
-                let stored = parts
-                    .as_ref()
-                    .map(bodies::StoredParts::new)
-                    .unwrap_or_default();
-                let full_snippet = parts.as_ref().and_then(crate::imap::html_only_snippet_text);
-                let plain = parts.as_ref().and_then(|parts| parts.plain.as_deref());
+            .map(|(message_id, parts, copy)| {
+                let stored = parts.map(bodies::StoredParts::new).unwrap_or_default();
+                let full_snippet = parts.and_then(crate::imap::html_only_snippet_text);
+                let plain = parts.and_then(|parts| parts.plain.as_deref());
                 let body = plain
                     .map(Cow::Borrowed)
                     .or_else(|| {
@@ -1883,9 +1892,12 @@ impl Store {
                     let fingerprint = fingerprint_of(Some(&body));
                     (body, snippet, fingerprint)
                 });
-                (message_id, stored, full_snippet, text)
+                (message_id, copy, stored, full_snippet, text)
             })
             .collect();
+        if compressed.is_empty() {
+            return Ok(0);
+        }
         // A CID-only answer can require inspecting the kept HTML again.
         // Snapshot that input before contending for the mailbox write lock.
         let read = rusqlite::Transaction::new_unchecked(
@@ -1894,8 +1906,9 @@ impl Store {
         )?;
         let repairs = compressed
             .iter()
-            .map(|(id, parts, ..)| {
-                let Some(canonical) = canonical_id_on(&read, account_id, id)? else {
+            .map(|(id, copy, parts, ..)| {
+                let Some((canonical, _)) = fetched_parts_target(&read, account_id, id, *copy)?
+                else {
                     return Ok(None);
                 };
                 bodies::cid_upgrade::prepare_fetched(
@@ -1914,10 +1927,29 @@ impl Store {
                 .behind_waiting_writes(|| immediate_transaction(&self.conn))?
         };
         let mut filled = 0;
-        for ((message_id, parts, full_snippet, text), repair) in compressed.iter().zip(repairs) {
-            let Some(canonical) = canonical_id_on(&tx, account_id, message_id)? else {
+        for ((message_id, copy, parts, full_snippet, text), repair) in
+            compressed.iter().zip(repairs)
+        {
+            let Some((canonical, source)) =
+                fetched_parts_target(&tx, account_id, message_id, *copy)?
+            else {
                 continue;
             };
+            if parts.mime_parts().is_some() && list_echoes::has_source(&tx, account_id, &source)? {
+                if parts.fill_echo_gap(&tx, account_id, &source)?
+                    && let Some(list) = parts.mime_parts()
+                {
+                    list_echoes::set_attachments(&tx, account_id, &source, list)?;
+                }
+                parts.fill_echo_text(
+                    &tx,
+                    account_id,
+                    &source,
+                    text.as_ref()
+                        .map(|(body, snippet, _)| (body.as_ref(), snippet.as_str())),
+                    full_snippet.as_deref(),
+                )?;
+            }
             if bodies::cid_upgrade::apply_fetched(&tx, account_id, &canonical, repair)? {
                 bodies::refresh_sender_attestation(&tx, account_id, &canonical, parts)?;
                 continue;
@@ -2510,6 +2542,21 @@ fn fill_fetched_body_text(
     ])?;
     sync_terms(conn, account.as_str(), &old, &new)?;
     invalidate_message_embedding(conn, account.as_str(), canonical, body)
+}
+
+fn fetched_parts_target(
+    conn: &Connection,
+    account: &AccountId,
+    requested: &MessageId,
+    copy: Option<&RemoteId>,
+) -> Result<Option<(String, String)>> {
+    if let Some(copy) = copy {
+        return copies::fetched_source(conn, account, copy);
+    }
+    Ok(
+        canonical_id_on(conn, account, requested)?
+            .map(|canonical| (canonical, requested.0.clone())),
+    )
 }
 
 fn arrival_without_body(
@@ -4178,6 +4225,23 @@ fn set_attachments_from_list(
         ],
     )?;
     Ok(())
+}
+
+fn store_copy_structure(
+    conn: &Connection,
+    account: &AccountId,
+    copy: &RemoteId,
+    structure: &crate::imap::BodyStructure,
+) -> Result<bool> {
+    let Some((canonical, source)) = copies::fetched_source(conn, account, copy)? else {
+        return Ok(false);
+    };
+    let echo_source = list_echoes::has_source(conn, account, &source)?.then_some(source.as_str());
+    let changed = bodies::write_structure(conn, account, &canonical, copy, structure, echo_source)?;
+    if changed {
+        set_attachments_from_list(conn, account, &canonical, &structure.parts)?;
+    }
+    Ok(changed)
 }
 
 /// Fold `message`'s existing row into `keeper`, then drop the duplicate row.
@@ -9468,6 +9532,245 @@ mod tests {
             assert_eq!(survivor.headers.in_reply_to, Some(MessageId::new(parent)));
             assert_eq!(survivor.folders, [surviving_folder]);
         }
+    }
+
+    #[test]
+    fn sent_echo_retries_a_disproved_join_when_a_hidden_copy_is_expunged() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo]);
+        // Model a folder that was hidden locally while its server UID remained.
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET folders = 'Sent' WHERE message_id = 'sent@x'",
+                [],
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        store
+            .apply_delta(
+                &account().id,
+                &MailboxDelta {
+                    removals: vec![crate::backend::FolderRemoval {
+                        mailbox: "INBOX".into(),
+                        folder: "INBOX".into(),
+                        kind: crate::backend::RemovalKind::Vanished {
+                            uidvalidity: 1,
+                            ranges: vec![(3, 3)],
+                        },
+                    }],
+                    settle: crate::backend::Settle::Later,
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        let settled = store
+            .apply_sync_delta(
+                &account().id,
+                &MailboxDelta {
+                    settle: crate::backend::Settle::All,
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        assert!(settled.changed);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert!(!message_row_present(&store, "echo@x"));
+        assert!(message_row_present(&store, "sent@x"));
+    }
+
+    #[test]
+    fn sent_echo_retries_a_disproved_join_when_a_non_imap_copy_returns() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, mut echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo.remote_id = RemoteId("local:echo".into());
+        echo_delta(&store, vec![root, sent, echo.clone()]);
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET folders = 'Sent' WHERE message_id = 'sent@x'",
+                [],
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        echo_delta(&store, vec![echo]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert!(message_row_present(&store, "echo@x"));
+        assert!(message_row_present(&store, "sent@x"));
+    }
+
+    #[test]
+    fn sent_echo_retries_a_disproved_join_when_one_of_two_missing_copies_returns() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo.clone()]);
+        // The joined message can outlive its server copies during a move.
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM message_copies WHERE message_id = 'sent@x';
+             UPDATE messages SET folders = '' WHERE message_id = 'sent@x';",
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        echo_delta(&store, vec![echo]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert!(message_row_present(&store, "echo@x"));
+        assert!(!message_row_present(&store, "sent@x"));
+    }
+
+    #[test]
+    fn sent_echo_restores_body_fetched_after_join_to_its_source() {
+        for split_first in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (sent, mut echo) = sent_and_rewritten_echo();
+            echo.parts = Some(crate::MessageParts::default());
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+            let request = store
+                .body_request(&account().id, &sent.headers.message_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.copies[0], echo.remote_id);
+            if split_first {
+                echo_delta(&store, vec![other.clone()]);
+            }
+            let parts = crate::MessageParts {
+                html: Some("<p>List version</p>".into()),
+                ..Default::default()
+            };
+            store
+                .store_fetched_parts_from(
+                    &account().id,
+                    std::iter::once((&request.message_id, Some(&parts), request.copies.first())),
+                    false,
+                )
+                .unwrap();
+            if !split_first {
+                echo_delta(&store, vec![other]);
+            }
+            assert_eq!(
+                store
+                    .message_body(&account().id, &echo.headers.message_id)
+                    .unwrap()
+                    .unwrap()
+                    .html,
+                parts.html,
+            );
+            assert!(
+                store
+                    .message_body(&account().id, &sent.headers.message_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn sent_echo_preserves_live_body_bytes_missing_from_both_snapshots() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+        let parts = crate::MessageParts {
+            html: Some("<p>Already downloaded</p>".into()),
+            ..Default::default()
+        };
+        // An earlier writer had kept the body on the canonical row only.
+        bodies::write(
+            &store.conn,
+            &account().id,
+            sent.headers.message_id.as_str(),
+            &bodies::StoredParts::new(&parts),
+            bodies::Write::FillGap,
+        )
+        .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(
+            store
+                .message_body(&account().id, &sent.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .html,
+            parts.html
+        );
+        assert!(
+            store
+                .message_body(&account().id, &echo.headers.message_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sent_echo_restores_structure_to_the_copy_that_supplied_it() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (mut sent, echo) = sent_and_rewritten_echo();
+        sent.parts = Some(crate::MessageParts::default());
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        let structure = crate::imap::BodyStructure {
+            html: true,
+            parts: vec![crate::MimePart {
+                section: "2".into(),
+                role: crate::PartRole::Attachment,
+                mime_type: "application/pdf".into(),
+                filename: Some("list.pdf".into()),
+                size: 3,
+                encoded_size: 3,
+                encoding: crate::TransferEncoding::Identity,
+                content_id: None,
+                disposition: crate::Disposition::Attachment,
+                nested: false,
+            }],
+        };
+        store
+            .apply_delta(
+                &account().id,
+                &MailboxDelta {
+                    messages: vec![root, sent.clone(), echo.clone()],
+                    body_structures: [(echo.remote_id.clone(), structure.clone())].into(),
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        let message = store
+            .message(&account().id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.attachment_names, ["list.pdf"]);
+        assert_eq!(
+            bodies::list(&store.conn, &account().id, "echo@x").unwrap(),
+            Some(structure.parts),
+        );
+        assert_eq!(
+            store.reader_parts(&account().id, "echo@x").unwrap(),
+            ReaderParts::Listed { html: true }
+        );
+        assert_eq!(
+            bodies::list(&store.conn, &account().id, "sent@x").unwrap(),
+            Some(vec![])
+        );
     }
 
     /// Insert a row as an older Fell stored it, before the copies were joined.
