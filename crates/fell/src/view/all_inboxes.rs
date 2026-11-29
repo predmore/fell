@@ -19,6 +19,7 @@ pub(super) struct AllInboxes {
     pub members: HashMap<String, Entity<Inbox>>,
     pub previous: String,
     pub positions: HashMap<String, ListPosition>,
+    pub entered: bool,
     reader: Option<Entity<Inbox>>,
     destinations: HashMap<String, Destination>,
     undo: Vec<Vec<UndoEntry>>,
@@ -33,6 +34,7 @@ impl AllInboxes {
             members,
             previous,
             positions: HashMap::new(),
+            entered: false,
             reader: None,
             destinations: HashMap::new(),
             undo: Vec::new(),
@@ -107,6 +109,12 @@ impl AllInboxes {
 pub(super) struct ListPosition {
     cursor: String,
     top: Option<f32>,
+}
+
+impl ListPosition {
+    pub(super) fn new(cursor: String) -> Self {
+        Self { cursor, top: None }
+    }
 }
 
 // Reuse the session's list keys and mark handling. The encoded ID sorts by
@@ -515,9 +523,19 @@ impl Inbox {
             .clone_from(&source.session.account_email);
         self.session.sync = source.session.sync.clone();
         let trusted_delivery = source.web_mail.trusted_delivery;
-        let preferences = changed.then(|| source.web_mail.preferences.clone());
-        if let Some(preferences) = preferences {
+        let preferences = (changed || self.web_mail.preferences != source.web_mail.preferences)
+            .then(|| source.web_mail.preferences.clone());
+        if changed {
+            // Retain paint from the old mailbox while clearing its live reader state.
+            if let Some(reader) = self.take_painted_reader() {
+                let now = self.motion.clock.now();
+                self.waiting_all_reader = Some(super::WaitingReader {
+                    snapshot: reader,
+                    dim: self.motion.motion.start(crate::motion::QUICK, now),
+                });
+            }
             self.clear_open_message();
+            self.session.leave_attachments();
             self.bodies = Default::default();
             self.body_loads.clear_mailbox();
             self.pending_bodies = Default::default();
@@ -528,8 +546,10 @@ impl Inbox {
             self.session.agent_notes = Default::default();
             self.web_mail.release(cx);
             self.web_mail = super::web_mail::Reader::new(self.web_mail.reading);
-            self.web_mail.trusted_delivery = trusted_delivery;
-            self.web_mail.preferences = preferences;
+        }
+        self.web_mail.trusted_delivery = trusted_delivery;
+        if let Some(preferences) = preferences {
+            self.web_mail.refresh_sender_preferences(preferences, cx);
         }
         true
     }
@@ -552,6 +572,20 @@ impl Inbox {
             source.roles.clone(),
             source.folders.clone(),
             folder.to_owned(),
+        )
+    }
+
+    pub(super) fn all_reader_account(&self, cx: &gpui::App) -> Option<String> {
+        let all = self.all_inboxes.as_ref()?;
+        let (_, account) = split_row_id(self.session.cursor_id.as_deref()?)?;
+        let owner = all.members.get(account).map(|view| {
+            let source = &view.read(cx).session;
+            super::reader_account(&source.account_name, &source.account_email)
+        });
+        Some(
+            owner
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| account.to_owned()),
         )
     }
 }
@@ -1043,44 +1077,82 @@ impl Inbox {
 
     pub(super) fn read_all_label_targets(&mut self, cx: &mut Context<Self>) {
         self.label_targets_read += 1;
+        self.motion.reset_label_marks();
         let generation = self.label_targets_read;
         let all = self.all_inboxes.as_ref().expect("merged inbox");
         let jobs: Vec<_> = by_account(self.session.label_target_ids())
             .into_iter()
-            .filter_map(|(account, threads)| {
-                let store = &all.owner(&account)?.read(cx).store;
-                Some(store.call(move |store| {
-                    let ids = threads
-                        .into_iter()
-                        .map(|thread| thread.0)
-                        .collect::<Vec<_>>();
-                    store.thread_labels(&account, &ids).map(|labels| {
-                        labels
-                            .into_iter()
-                            .map(|(id, row)| (row_id(&account, &ThreadId(id)), row))
-                            .collect::<HashMap<_, _>>()
+            .map(|(account, threads)| {
+                let owner = all.owner(&account).map(|view| view.read(cx));
+                let name = owner
+                    .map(|inbox| {
+                        super::account_header(
+                            &inbox.session.account_name,
+                            &inbox.session.account_email,
+                        )
+                        .0
                     })
-                }))
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(account.as_str());
+                let name = present::display_safe(name);
+                let reply = owner
+                    .filter(|inbox| !inbox.retired && inbox.session.sync != SyncKind::StoreError)
+                    .map(|inbox| {
+                        inbox.store.call(move |store| {
+                            let ids = threads
+                                .into_iter()
+                                .map(|thread| thread.0)
+                                .collect::<Vec<_>>();
+                            store.thread_labels(&account, &ids).map(|labels| {
+                                labels
+                                    .into_iter()
+                                    .map(|(id, row)| (row_id(&account, &ThreadId(id)), row))
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                    });
+                async move {
+                    let Some(reply) = reply else { return Err(name) };
+                    reply.await.ok().and_then(Result::ok).ok_or(name)
+                }
             })
             .collect();
-        cx.spawn(async move |this, cx| {
-            let results = join_all(jobs).await;
+        let read = cx.background_executor().spawn(async move {
             let mut labels = HashMap::new();
-            let result = results
-                .into_iter()
-                .try_for_each(|result| {
-                    labels.extend(
-                        result
-                            .map_err(|_| "A mailbox store stopped".to_string())?
-                            .map_err(|err| err.to_string())?,
-                    );
-                    Ok::<_, String>(())
-                })
-                .map(|()| labels);
+            let mut unavailable = Vec::new();
+            let mut read_any = false;
+            for result in join_all(jobs).await {
+                match result {
+                    Ok(rows) => {
+                        read_any = true;
+                        labels.extend(rows);
+                    }
+                    Err(name) => unavailable.push(name),
+                }
+            }
+            unavailable.sort_unstable();
+            (labels, unavailable, read_any)
+        });
+        cx.spawn(async move |this, cx| {
+            let (labels, unavailable, read_any) = read.await;
             let _ = this.update(cx, |inbox, cx| {
                 if inbox.label_targets_read == generation && inbox.session.label_picker_active() {
-                    inbox.session.load_label_targets(result);
-                    cx.notify();
+                    let before = inbox.before_step();
+                    let partial = read_any && !unavailable.is_empty();
+                    let result = if !read_any && !unavailable.is_empty() {
+                        Err(unavailable.join(", "))
+                    } else {
+                        Ok(labels)
+                    };
+                    let step = inbox.session.load_label_targets(result);
+                    if partial {
+                        inbox.session.show_toast(
+                            format!("Labels unavailable · {}", unavailable.join(", ")),
+                            true,
+                        );
+                        inbox.expire_action_notice(cx);
+                    }
+                    inbox.apply_step(step, before, cx);
                 }
             });
         })

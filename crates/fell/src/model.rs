@@ -433,6 +433,7 @@ pub struct Step {
     /// The reader expanded or folded a message, its quotes, or recipients.
     pub message_disclosure_changed: bool,
     pub move_edit: Option<MoveEdit>,
+    pub expire_notice: bool,
     pub read_label_targets: bool,
     pub search_merge_targets: bool,
     pub threading: Option<ThreadEdit>,
@@ -2802,6 +2803,21 @@ impl Session {
             return Step::default();
         };
         if chosen.unavailable {
+            if let Some(detail) = chosen.detail {
+                self.show_toast(
+                    format!(
+                        "{} is {}{}",
+                        present::display_safe(&chosen.title),
+                        present::display_safe(&detail),
+                        present::MOVE_OWNER_GUIDANCE,
+                    ),
+                    false,
+                );
+                return Step {
+                    expire_notice: true,
+                    ..Step::default()
+                };
+            }
             return Step::default();
         }
         if self.label_picker_active() && self.label_selection.counts.is_none() {

@@ -256,6 +256,7 @@ impl Drop for Pending {
 
 struct Shown {
     mail: Weak<WebMail>,
+    sender: Option<String>,
     picture_key: Option<Key>,
     body: Body,
     outgoing: Option<Body>,
@@ -297,6 +298,7 @@ impl Shown {
         );
         Self {
             mail,
+            sender: None,
             picture_key: None,
             body,
             outgoing: None,
@@ -967,9 +969,35 @@ impl Reader {
             })
     }
 
+    pub(super) fn refresh_sender_preferences(
+        &mut self,
+        preferences: HashMap<String, (Option<bool>, bool)>,
+        cx: &mut Context<Inbox>,
+    ) {
+        let previous = std::mem::replace(&mut self.preferences, preferences);
+        for (sender, (_, allowed)) in previous {
+            if allowed && !self.known_sender(Some(&sender)).1 {
+                self.revoke_sender_images(&sender, cx);
+            }
+        }
+    }
+
+    fn revoke_sender_images(&mut self, sender: &str, cx: &mut Context<Inbox>) {
+        self.allowed_once
+            .retain(|_, (address, _)| address.as_deref() != Some(sender));
+        self.show_images_for
+            .retain(|_, (address, _)| address.as_deref() != Some(sender));
+        self.evict_sender(sender, cx);
+    }
+
     fn evict_sender(&mut self, sender: &str, cx: &mut Context<Inbox>) {
-        self.pending.take();
-        self.shown.clear();
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.key.images && pending.key.sender.as_deref() == Some(sender)
+        }) {
+            self.pending = None;
+        }
+        self.shown
+            .retain(|_, shown| shown.sender.as_deref() != Some(sender));
         self.cache.retain(|cached| {
             let remove = cached.key.images && cached.key.sender.as_deref() == Some(sender);
             if remove && let Some(picture) = &cached.picture {
@@ -1361,14 +1389,21 @@ impl Reader {
             let mail = Arc::downgrade(&key.mail);
             let initial = || {
                 let picture = image.as_ref().map(|(image, _)| image.clone());
-                Shown::new(mail.clone(), picture, wait, stored, prompt.clone())
+                let mut shown = Shown::new(mail.clone(), picture, wait, stored, prompt.clone());
+                shown.sender.clone_from(&key.sender);
+                shown
             };
             let shown = self
                 .shown
                 .entry(message.id.clone())
                 .or_insert_with(&initial);
-            if !Weak::ptr_eq(&shown.mail, &mail) {
+            if !Weak::ptr_eq(&shown.mail, &mail)
+                || (shown.sender.is_some() && shown.sender != key.sender)
+            {
                 *shown = initial();
+            } else if shown.sender.is_none() {
+                // Learn the sender without dropping an existing raster.
+                shown.sender.clone_from(&key.sender);
             }
             if self
                 .continue_at
@@ -1736,13 +1771,7 @@ impl Inbox {
                 self.web_mail
                     .show_web_for(id.to_owned(), Some(sender.clone()), body);
             } else {
-                self.web_mail
-                    .allowed_once
-                    .retain(|_, (address, _)| address.as_deref() != Some(&sender));
-                self.web_mail
-                    .show_images_for
-                    .retain(|_, (address, _)| address.as_deref() != Some(&sender));
-                self.web_mail.evict_sender(&sender, cx);
+                self.web_mail.revoke_sender_images(&sender, cx);
             }
             self.hold_html_reader_position();
             self.persist_html_choice(sender, action, allow, cx);
@@ -1793,15 +1822,7 @@ impl Inbox {
                 } else {
                     prefs.1 = value;
                     if !value {
-                        inbox
-                            .web_mail
-                            .allowed_once
-                            .retain(|_, (address, _)| address.as_deref() != Some(&sender));
-                        inbox
-                            .web_mail
-                            .show_images_for
-                            .retain(|_, (address, _)| address.as_deref() != Some(&sender));
-                        inbox.web_mail.evict_sender(&sender, cx);
+                        inbox.web_mail.revoke_sender_images(&sender, cx);
                     }
                 }
                 cx.notify();
@@ -2173,6 +2194,92 @@ mod tests {
                     .prefers_message_web(&inbox.session.messages[1])
             );
             assert!(inbox.web_mail.allowed_once.contains_key("older"));
+        });
+    }
+
+    #[test]
+    fn refreshing_sender_preferences_keeps_unrelated_images_and_pending_loads() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.html_reading_action("older", Action::AllowMessageImages, cx);
+            inbox.html_reading_action("older", Action::AllowSenderImages, cx);
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+
+            let width = 450;
+            let keys: Vec<_> = inbox
+                .session
+                .messages
+                .iter()
+                .map(|message| {
+                    let Rich::Html(body) = &message.rich else {
+                        panic!("HTML fixture");
+                    };
+                    inbox
+                        .web_mail
+                        .key(message, body, &inbox.theme, width, false)
+                })
+                .collect();
+            for key in &keys {
+                assert!(key.images);
+                inbox.web_mail.cache.push_back(Cached {
+                    key: key.clone(),
+                    picture: Some(snapshot()),
+                    too_wide: false,
+                    image_failure: None,
+                });
+            }
+            let now = Instant::now();
+            inbox.web_mail.frames(
+                &inbox.session.messages,
+                (Some(1), &[true, true], &HashSet::new()),
+                &inbox.theme,
+                width as f32,
+                (Motion::new(false), now, now),
+                cx,
+            );
+            assert!(inbox.web_mail.shown["older"].body.is_web());
+            let Body::Web(newer) = &inbox.web_mail.shown["newer"].body else {
+                panic!("newer snapshot has not landed");
+            };
+            let newer_image = newer.image.clone();
+
+            // The newer card is showing its current raster while its next
+            // render is pending. No real image download is needed in this test.
+            let pending = Arc::new(AtomicBool::new(true));
+            inbox.web_mail.pending = Some(Pending {
+                key: Key {
+                    width: width + 16,
+                    ..keys[1].clone()
+                },
+                allowed: pending.clone(),
+                _task: gpui::Task::ready(()),
+            });
+            let mut preferences = inbox.web_mail.preferences.clone();
+            preferences.get_mut("older@example.test").unwrap().1 = false;
+            inbox.web_mail.refresh_sender_preferences(preferences, cx);
+
+            let reader = &inbox.web_mail;
+            assert!(!reader.known_sender(Some("older@example.test")).1);
+            assert!(!reader.allowed_once.contains_key("older"));
+            assert!(!reader.show_images_for.contains_key("older"));
+            assert!(!reader.shown.contains_key("older"));
+            assert!(reader.entry(&keys[0]).is_none());
+            assert!(reader.allowed_once.contains_key("newer"));
+            assert!(reader.show_images_for.contains_key("newer"));
+            assert!(
+                matches!(reader.shown.get("newer").map(|shown| &shown.body), Some(Body::Web(picture))
+                    if Arc::ptr_eq(&picture.image, &newer_image)),
+                "the other sender's visible snapshot disappeared",
+            );
+            assert!(reader.entry(&keys[1]).is_some());
+            assert_eq!(reader.pending.as_ref().unwrap().key.id, "newer");
+            assert!(pending.load(Ordering::Acquire));
+
+            inbox
+                .web_mail
+                .revoke_sender_images("newer@example.test", cx);
+            assert!(inbox.web_mail.pending.is_none());
+            assert!(!pending.load(Ordering::Acquire));
         });
     }
 
@@ -2835,7 +2942,7 @@ mod tests {
             let id = message.id.clone();
             let address = message.email.clone();
             let width = 432;
-            let mut columns = super::super::ReaderColumns::split(490.);
+            let mut columns = super::super::ReaderColumns::split(490., inbox.theme.ui_px);
             columns.header.width = width as f32;
             inbox.painted_reader = Some(super::super::ReaderLayout {
                 columns,

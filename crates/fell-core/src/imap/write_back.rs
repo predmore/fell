@@ -1363,13 +1363,8 @@ impl Pass<'_> {
                 return self.drop_row(index, DropReason::FolderReset, "UIDVALIDITY changed");
             }
             None => {
-                let found = outbox::find_copy(
-                    self.store,
-                    self.account_id,
-                    &entry.message_id,
-                    &source,
-                    uidvalidity,
-                )?;
+                let found =
+                    outbox::find_copy(self.store, self.account_id, entry.id, &source, uidvalidity)?;
                 match found {
                     Some(uid) => uid,
                     None => {

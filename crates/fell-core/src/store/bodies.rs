@@ -254,6 +254,21 @@ pub(super) enum Write {
     FillGap,
 }
 
+#[derive(Clone, Copy)]
+enum PartTarget {
+    Live,
+    Echo,
+}
+
+impl PartTarget {
+    fn tables(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Live => ("message_bodies", "message_parts"),
+            Self::Echo => ("list_echo_bodies", "list_echo_parts"),
+        }
+    }
+}
+
 /// Parts compressed and encoded as `message_bodies` keeps them. Built before
 /// a write transaction, so deflate does not run under the write lock.
 #[derive(Debug, Clone, Default)]
@@ -285,6 +300,76 @@ impl StoredParts {
     /// The part list this source gave, when one was parsed.
     pub(crate) fn mime_parts(&self) -> Option<&[MimePart]> {
         self.mime_parts.as_deref()
+    }
+
+    /// Save the MIME source of an unresolved fingerprint join, keyed by
+    /// the original Message-ID even if sync wrote to its keeper row.
+    pub(super) fn save_for_echo(
+        &self,
+        conn: &Connection,
+        account: &AccountId,
+        id: &str,
+    ) -> Result<bool> {
+        let Some(list) = &self.mime_parts else {
+            return Ok(false);
+        };
+        let wrote = conn.prepare_cached(
+            "INSERT INTO list_echo_bodies
+                (account_id, message_id, codec, html, plain, bulk_headers, parts_listed, withheld)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0)
+             ON CONFLICT(account_id, message_id) DO UPDATE SET
+                codec = excluded.codec,
+                html = coalesce(excluded.html, list_echo_bodies.html),
+                plain = coalesce(excluded.plain, list_echo_bodies.plain),
+                bulk_headers = CASE WHEN excluded.html IS NOT NULL OR excluded.plain IS NOT NULL
+                                    THEN excluded.bulk_headers ELSE list_echo_bodies.bulk_headers END,
+                parts_listed = 1,
+                structure_copy = NULL,
+                withheld = 0
+             WHERE excluded.html IS NOT NULL OR excluded.plain IS NOT NULL
+                OR list_echo_bodies.parts_listed != 1",
+        )?
+        .execute(params![
+            account.as_str(),
+            id,
+            CODEC_DEFLATE,
+            self.html,
+            self.plain,
+            self.bulk_headers
+        ])?;
+        if wrote == 0 {
+            return Ok(false);
+        }
+        replace_list_in(conn, PartTarget::Echo, account, id, list, 1, None)?;
+        Ok(true)
+    }
+
+    /// Backfill uses the same fill-gap rule on each source as on the reader row.
+    pub(super) fn fill_echo_gap(
+        &self,
+        conn: &Connection,
+        account: &AccountId,
+        id: &str,
+    ) -> Result<bool> {
+        let Some(list) = self.mime_parts() else {
+            return Ok(false);
+        };
+        let target = PartTarget::Echo;
+        conn.prepare_cached(&FILL_GAP_SQL.replace("message_bodies", target.tables().0))?
+            .execute(params![
+                account.as_str(),
+                id,
+                CODEC_DEFLATE,
+                self.html,
+                self.plain,
+                self.bulk_headers,
+            ])?;
+        refresh_attestation_in(conn, target, account, id, self)?;
+        if structure_source_in(conn, target, account, id)?.0 == 1 {
+            return Ok(false);
+        }
+        replace_list_in(conn, target, account, id, list, 1, None)?;
+        Ok(true)
     }
 
     /// Replace the parts saved for undo on every open action that removed
@@ -563,24 +648,61 @@ pub(super) fn write_structure(
     id: &str,
     copy: &RemoteId,
     structure: &crate::imap::BodyStructure,
+    echo_source: Option<&str>,
 ) -> Result<bool> {
-    let (code, source) = structure_source(conn, account, id)?;
+    if let Some(echo_source) = echo_source
+        && write_structure_in(
+            conn,
+            PartTarget::Echo,
+            account,
+            echo_source,
+            copy,
+            structure,
+        )?
+    {
+        super::list_echoes::set_attachments(conn, account, echo_source, &structure.parts)?;
+    }
+    write_structure_in(conn, PartTarget::Live, account, id, copy, structure)
+}
+
+fn write_structure_in(
+    conn: &Connection,
+    target: PartTarget,
+    account: &AccountId,
+    id: &str,
+    copy: &RemoteId,
+    structure: &crate::imap::BodyStructure,
+) -> Result<bool> {
+    let (code, source) = structure_source_in(conn, target, account, id)?;
     if code == 1 {
         return Ok(false);
     }
-    let copies = copies_of(conn, account, id)?;
-    if !copies.contains(copy)
-        || source.is_some_and(|source| copies.iter().any(|copy| copy.0 == source))
-    {
-        return Ok(false);
+    if let Some(source) = source {
+        if source == copy.0 {
+            return Ok(false);
+        }
+        if let Some((canonical, original)) =
+            super::copies::fetched_source(conn, account, &RemoteId(source))?
+        {
+            let owner = match target {
+                PartTarget::Live => canonical,
+                PartTarget::Echo => original,
+            };
+            if owner == id {
+                return Ok(false);
+            }
+        }
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO message_bodies (account_id, message_id, codec)
-         VALUES (?1, ?2, ?3)",
-        params![account.as_str(), id, CODEC_DEFLATE],
-    )?;
-    replace_list(
+    let (bodies, _) = target.tables();
+    conn.prepare_cached(&format!(
+        "INSERT OR IGNORE INTO {bodies}
+            (account_id, message_id, codec, bulk_headers, parts_listed, withheld)
+         VALUES (?1, ?2, ?3, '', 0, 0)"
+    ))?
+    .execute(params![account.as_str(), id, CODEC_DEFLATE])?;
+    replace_list_in(
         conn,
+        target,
         account,
         id,
         &structure.parts,
@@ -599,28 +721,52 @@ fn replace_list(
     code: i64,
     source: Option<&str>,
 ) -> Result<()> {
-    conn.execute(
-        "DELETE FROM message_parts WHERE account_id = ?1 AND message_id = ?2",
-        params![account_id.as_str(), message_id],
-    )?;
+    replace_list_in(
+        conn,
+        PartTarget::Live,
+        account_id,
+        message_id,
+        list,
+        code,
+        source,
+    )
+}
+
+fn replace_list_in(
+    conn: &Connection,
+    target: PartTarget,
+    account_id: &AccountId,
+    message_id: &str,
+    list: &[MimePart],
+    code: i64,
+    source: Option<&str>,
+) -> Result<()> {
+    let (bodies, parts) = target.tables();
+    conn.prepare_cached(&format!(
+        "DELETE FROM {parts} WHERE account_id = ?1 AND message_id = ?2"
+    ))?
+    .execute(params![account_id.as_str(), message_id])?;
+    let insert = format!(
+        "INSERT INTO {parts} (account_id, message_id, section, position, role,
+            mime_type, filename, size, encoded_size, encoding, content_id, disposition,
+            nested)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+    );
     for (position, part) in list.iter().enumerate() {
         insert_part(
             conn,
-            "INSERT INTO message_parts (account_id, message_id, section, position, role,
-                mime_type, filename, size, encoded_size, encoding, content_id, disposition,
-                nested)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            &insert,
             rusqlite::types::Value::Text(account_id.as_str().to_string()),
             message_id,
             position,
             part,
         )?;
     }
-    conn.execute(
-        "UPDATE message_bodies SET parts_listed = ?3, structure_copy = ?4
-         WHERE account_id = ?1 AND message_id = ?2",
-        params![account_id.as_str(), message_id, code, source],
-    )?;
+    conn.prepare_cached(&format!(
+        "UPDATE {bodies} SET parts_listed = ?3, structure_copy = ?4
+         WHERE account_id = ?1 AND message_id = ?2"
+    ))?
+    .execute(params![account_id.as_str(), message_id, code, source])?;
     Ok(())
 }
 
@@ -644,11 +790,21 @@ fn structure_source(
     account: &AccountId,
     id: &str,
 ) -> Result<(i64, Option<String>)> {
+    structure_source_in(conn, PartTarget::Live, account, id)
+}
+
+fn structure_source_in(
+    conn: &Connection,
+    target: PartTarget,
+    account: &AccountId,
+    id: &str,
+) -> Result<(i64, Option<String>)> {
+    let (bodies, _) = target.tables();
     Ok(conn
-        .prepare_cached(
-            "SELECT parts_listed, structure_copy FROM message_bodies
-         WHERE account_id = ?1 AND message_id = ?2",
-        )?
+        .prepare_cached(&format!(
+            "SELECT parts_listed, structure_copy FROM {bodies}
+             WHERE account_id = ?1 AND message_id = ?2"
+        ))?
         .query_row(params![account.as_str(), id], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
@@ -750,11 +906,20 @@ pub(super) fn write(
 }
 
 fn read_headers(conn: &Connection, account: &AccountId, id: &str) -> Result<Option<String>> {
+    read_headers_in(conn, PartTarget::Live, account, id)
+}
+
+fn read_headers_in(
+    conn: &Connection,
+    target: PartTarget,
+    account: &AccountId,
+    id: &str,
+) -> Result<Option<String>> {
+    let (bodies, _) = target.tables();
     Ok(conn
-        .prepare_cached(
-            "SELECT bulk_headers FROM message_bodies
-            WHERE account_id = ?1 AND message_id = ?2",
-        )?
+        .prepare_cached(&format!(
+            "SELECT bulk_headers FROM {bodies} WHERE account_id = ?1 AND message_id = ?2"
+        ))?
         .query_row(params![account.as_str(), id], |row| row.get(0))
         .optional()?)
 }
@@ -778,20 +943,30 @@ pub(super) fn refresh_sender_attestation(
     id: &str,
     parts: &StoredParts,
 ) -> Result<()> {
+    refresh_attestation_in(conn, PartTarget::Live, account, id, parts)
+}
+
+fn refresh_attestation_in(
+    conn: &Connection,
+    target: PartTarget,
+    account: &AccountId,
+    id: &str,
+    parts: &StoredParts,
+) -> Result<()> {
     if parts.trusted_sender_delivery
-        && let Some(headers) = read_headers(conn, account, id)?
+        && let Some(headers) = read_headers_in(conn, target, account, id)?
     {
         let attestation = sender_attestation(&parts.bulk_headers);
         if sender_attestation(&headers) != attestation {
-            conn.execute(
-                "UPDATE message_bodies SET bulk_headers = ?3
-                 WHERE account_id = ?1 AND message_id = ?2",
-                params![
-                    account.as_str(),
-                    id,
-                    with_attestation(&headers, attestation)
-                ],
-            )?;
+            let (bodies, _) = target.tables();
+            conn.prepare_cached(&format!(
+                "UPDATE {bodies} SET bulk_headers = ?3 WHERE account_id = ?1 AND message_id = ?2"
+            ))?
+            .execute(params![
+                account.as_str(),
+                id,
+                with_attestation(&headers, attestation)
+            ])?;
         }
     }
     Ok(())
@@ -800,8 +975,8 @@ pub(super) fn refresh_sender_attestation(
 /// Insert a row, or fill each empty column of the stored one. Rows of
 /// another codec are left alone rather than mixed.
 const FILL_GAP_SQL: &str = "INSERT INTO message_bodies
-        (account_id, message_id, codec, html, plain, bulk_headers)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        (account_id, message_id, codec, html, plain, bulk_headers, parts_listed, withheld)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)
      ON CONFLICT(account_id, message_id) DO UPDATE SET
         html = COALESCE(message_bodies.html, excluded.html),
         plain = COALESCE(message_bodies.plain, excluded.plain),
@@ -819,18 +994,33 @@ pub(super) fn mark_withheld(
     account_id: &AccountId,
     message_id: &str,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO message_bodies (account_id, message_id, codec, withheld)
-         VALUES (?1, ?2, ?3, 1)
-         ON CONFLICT(account_id, message_id) DO UPDATE SET withheld = 1
-         WHERE message_bodies.html IS NULL AND message_bodies.plain IS NULL",
-        params![account_id.as_str(), message_id, CODEC_DEFLATE],
-    )?;
+    mark_withheld_in(conn, PartTarget::Live, account_id, message_id)?;
     conn.execute(
         "DELETE FROM body_backfill WHERE account_id = ?1 AND message_id = ?2
          AND refresh_cid_roles = 0",
         params![account_id.as_str(), message_id],
     )?;
+    Ok(())
+}
+
+pub(super) fn mark_echo_withheld(conn: &Connection, account: &AccountId, id: &str) -> Result<()> {
+    mark_withheld_in(conn, PartTarget::Echo, account, id)
+}
+
+fn mark_withheld_in(
+    conn: &Connection,
+    target: PartTarget,
+    account: &AccountId,
+    id: &str,
+) -> Result<()> {
+    let (bodies, _) = target.tables();
+    conn.prepare_cached(&format!(
+        "INSERT INTO {bodies} (account_id, message_id, codec, bulk_headers, parts_listed, withheld)
+         VALUES (?1, ?2, ?3, '', 0, 1)
+         ON CONFLICT(account_id, message_id) DO UPDATE SET withheld = 1
+         WHERE {bodies}.html IS NULL AND {bodies}.plain IS NULL"
+    ))?
+    .execute(params![account.as_str(), id, CODEC_DEFLATE])?;
     Ok(())
 }
 
@@ -1048,14 +1238,25 @@ impl StoredParts {
         account: &AccountId,
         message: &str,
     ) -> Result<bool> {
+        self.matches_search_body_in(conn, PartTarget::Live, account, message)
+    }
+
+    fn matches_search_body_in(
+        &self,
+        conn: &Connection,
+        target: PartTarget,
+        account: &AccountId,
+        message: &str,
+    ) -> Result<bool> {
+        let (bodies, _) = target.tables();
         Ok(conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT EXISTS (
-                     SELECT 1 FROM message_bodies
+                     SELECT 1 FROM {bodies}
                      WHERE account_id = ?1 AND message_id = ?2 AND codec = ?3
                        AND (plain = ?4 OR (?4 IS NULL AND plain IS NULL AND html = ?5))
                  )",
-            )?
+            ))?
             .query_row(
                 params![
                     account.as_str(),
@@ -1066,6 +1267,32 @@ impl StoredParts {
                 ],
                 |row| row.get(0),
             )?)
+    }
+
+    pub(super) fn fill_echo_text(
+        &self,
+        conn: &Connection,
+        account: &AccountId,
+        id: &str,
+        text: Option<(&str, &str)>,
+        html_snippet: Option<&str>,
+    ) -> Result<()> {
+        if (text.is_none() && html_snippet.is_none())
+            || !self.matches_search_body_in(conn, PartTarget::Echo, account, id)?
+        {
+            return Ok(());
+        }
+        let (body, snippet) = match text {
+            Some((body, snippet)) => (Some(body), snippet),
+            None => (None, html_snippet.map_or("", cap_snippet)),
+        };
+        conn.prepare_cached(
+            "UPDATE list_echo_sources SET body_text = coalesce(body_text, ?3),
+                 snippet = CASE WHEN snippet = '' THEN ?4 ELSE snippet END
+             WHERE account_id = ?1 AND message_id = ?2",
+        )?
+        .execute(params![account.as_str(), id, body, snippet])?;
+        Ok(())
     }
 }
 
