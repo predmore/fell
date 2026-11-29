@@ -175,18 +175,17 @@ def enforce_budgets(args, events, replay_keys):
             ("presentation p95", frame_p95, 96),
             ("presentation p50 change", delta, 12),
         ]
-        # The 200 navigation keys dominate the overall median. Measure each
-        # repeated action separately so a slow open cannot hide among them.
-        action_limit = 18
+        # Compare corresponding repetitions before taking the median. In
+        # particular, the opens include conversations of different sizes, so
+        # the middle sample can belong to a different conversation on each side.
+        action_limit = 15
         for action, samples in candidate_actions.items():
             if action in ("Next", "Inbox input"):
                 continue
-            before = median(baseline_actions[action])
-            after = median(samples)
-            change = after - before
-            label = f"{action} median change"
-            print(f"{label}: {change:+.3f} ms "
-                  f"({before:.3f} → {after:.3f} ms, limit +{action_limit} ms)")
+            paired = zip(baseline_actions[action], samples)
+            change = median(after - before for before, after in paired)
+            label = f"{action} paired median change"
+            print(f"{label}: {change:+.3f} ms ({len(samples)} pairs, limit +{action_limit} ms)")
             limits.append((label, change, action_limit))
         failures = [f"{name} {value:.3f} ms > {limit} ms"
                     for name, value, limit in limits if value > limit]
