@@ -9231,7 +9231,7 @@ mod tests {
             previous: String::new(),
         });
         let seen = sweep(&snap);
-        assert!(seen.iter().any(|parts| parts == keys));
+        assert!(seen.iter().any(|parts| *parts == keys));
         assert_eq!(
             seen.last().unwrap()[1..],
             ["1 of 2", keys[0], keys[1], keys[2]]
