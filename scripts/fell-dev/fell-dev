@@ -174,15 +174,53 @@ vnc_lock_acquire() {
   go=$(mktemp -u "$STATE/ports/.scratch/go.XXXXXX")
   stop=$(mktemp -u "$STATE/ports/.scratch/stop.XXXXXX")
   mkfifo "$go" "$stop"
+  # The helper polls its parent. A killed waiter must not sit in flock or a
+  # blocking fifo open: that would hold the lock after the shell is gone.
   python3 -c '
-import fcntl, os, sys
-lock = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o644)
-fcntl.flock(lock, fcntl.LOCK_EX)
-go = os.open(sys.argv[2], os.O_WRONLY)
+import errno, fcntl, os, sys, time
+lock_path, go_path, stop_path = sys.argv[1:4]
+parent = os.getppid()
+
+def parent_alive():
+    return os.getppid() == parent
+
+lock = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+while True:
+    if not parent_alive():
+        sys.exit(0)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError as err:
+        if err.errno not in (errno.EAGAIN, errno.EACCES):
+            raise
+        time.sleep(0.05)
+if not parent_alive():
+    sys.exit(0)
+go = None
+while go is None:
+    if not parent_alive():
+        sys.exit(0)
+    try:
+        go = os.open(go_path, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as err:
+        if err.errno != errno.ENXIO:
+            raise
+        time.sleep(0.05)
 os.write(go, b"ok\n")
 os.close(go)
-stop = os.open(sys.argv[3], os.O_RDONLY)
-os.read(stop, 1)
+stop = os.open(stop_path, os.O_RDWR | os.O_NONBLOCK)
+while parent_alive():
+    try:
+        got = os.read(stop, 1)
+    except OSError as err:
+        if err.errno != errno.EAGAIN:
+            raise
+        time.sleep(0.05)
+        continue
+    if got:
+        break
+sys.exit(0)
 ' "$STATE/ports/.lock" "$go" "$stop" &
   VNC_LOCK_PY=$!
   if ! read -r _ < "$go"; then
@@ -198,6 +236,7 @@ os.read(stop, 1)
 
 vnc_lock_release() {
   [[ -n ${VNC_LOCK_PY:-} ]] || return 0
+  printf '\n' >&8 || true
   exec 8>&-
   wait "$VNC_LOCK_PY" 2>/dev/null || true
   VNC_LOCK_PY=
@@ -295,24 +334,42 @@ vnc_release_if_machine_gone_unlocked() {
   rm -rf "${STATE:?}/$owner"
 }
 
+# Drop info and the reservation for $1. 0 only when this call removed them.
+# A live reserver or a machine that is present now keeps both, so a replacement
+# clone is not cleaned up by an older destroy.
+vnc_drop_clone_record() {
+  local m=$1 machines checkout gd
+  [[ $m =~ ^[A-Za-z0-9-]+$ && $m != ports ]] || return 1
+  if vnc_owner_pid_alive "$m"; then return 1; fi
+  machines=$(vnc_machine_list) || return 1
+  if grep -Fqx -- "$m" <<<"$machines"; then return 1; fi
+  checkout=$(sed -n 's/^checkout=//p' "$STATE/$m/info" 2>/dev/null || true)
+  rm -rf "${STATE:?}/$m"
+  vnc_release_owner_unlocked "$m"
+  if [[ -n $checkout && -d $checkout ]]; then
+    gd=$(git -C "$checkout" rev-parse --absolute-git-dir 2>/dev/null || true)
+    if [[ -n $gd && $(cat "$gd/fell-dev-machine" 2>/dev/null) == "$m" ]]; then
+      rm -f "$gd/fell-dev-machine"
+    fi
+  fi
+  return 0
+}
+
 # One gc entry, called with the port lock held. $1 machine, $2 checkout as
 # read before the lock. A missing machine loses its record only. destroy
 # runs solely when that same checkout is still gone, so a retry that wrote
 # a new record or is still reserving is not deleted.
 vnc_gc_one() {
-  local m=$1 c=$2 now machines
+  local m=$1 c=$2 now
   [[ $m =~ ^[A-Za-z0-9-]+$ && $m != ports ]] || return 0
   if vnc_owner_pid_alive "$m"; then return 0; fi
   now=$(sed -n 's/^checkout=//p' "$STATE/$m/info" 2>/dev/null || true)
   [[ -n $now && $now == "$c" ]] || return 0
   if checkout_gone "$now"; then
-    destroy "$m"
+    destroy "$m" || true
     return 0
   fi
-  machines=$(vnc_machine_list) || return 0
-  if grep -Fqx -- "$m" <<<"$machines"; then return 0; fi
-  vnc_release_owner_unlocked "$m"
-  rm -rf "${STATE:?}/$m"
+  vnc_drop_clone_record "$m" || true
 }
 
 vnc_reclaim_stale_ports_unlocked() {
@@ -477,20 +534,16 @@ mac_main() {
     [[ $1 == "$BASE-"* && $rest =~ $re ]]
   }
   destroy() {
-    local m=$1 checkout gd machines
+    local m=$1 machines
     clone_name "$m" || die "refusing to delete $m: only $BASE-<letters, digits, -> clones are managed here"
-    # Keep the records unless the machine is known to be deleted or absent.
-    machines=$(orb list -q) || die "could not list OrbStack machines; $m not deleted"
-    if grep -qx -- "$m" <<<"$machines"; then orb delete -f "$m" >/dev/null; fi
-    checkout=$(sed -n 's/^checkout=//p' "$STATE/$m/info" 2>/dev/null || true)
-    rm -rf "${STATE:?}/$m"
-    vnc_release_owner "$m"
-    if [[ -n $checkout && -d $checkout ]]; then
-      gd=$(git -C "$checkout" rev-parse --absolute-git-dir 2>/dev/null || true)
-      if [[ -n $gd && $(cat "$gd/fell-dev-machine" 2>/dev/null) == "$m" ]]; then
-        rm -f "$gd/fell-dev-machine"
-      fi
+    # Keep the records unless this delete is known to have removed the machine.
+    # A failed delete must not free the port, and a clone created after the
+    # first listing must not lose the record this command already skipped.
+    machines=$(orb list -q) || return 1
+    if grep -qx -- "$m" <<<"$machines"; then
+      if ! orb delete -f "$m" >/dev/null; then return 1; fi
     fi
+    if ! vnc_with_lock vnc_drop_clone_record "$m"; then return 1; fi
     echo "deleted $m"
   }
 
@@ -534,7 +587,7 @@ mac_main() {
     destroy)
       local m=${2:-$(bound)}
       [[ -n $m ]] || die "no clone bound to this checkout; name one (fell-dev machines)"
-      destroy "$m" ;;
+      destroy "$m" || die "could not delete $m; records kept" ;;
     machines)
       local f m c p s
       printf '%-28s %-8s %-6s %s\n' MACHINE STATE PORT CHECKOUT
@@ -580,7 +633,9 @@ mac_main() {
       open "vnc://localhost:$port" ;;
     release)
       local m; m=$(bound)
-      if [[ -n $m ]]; then destroy "$m"; fi
+      if [[ -n $m ]]; then
+        destroy "$m" || die "could not delete $m; records kept"
+      fi
       forward "$BASE" release ;;
     help|-h|--help) usage; mac_usage ;;
     *) forward "$(machine)" "$@" ;;
