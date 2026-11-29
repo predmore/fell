@@ -459,7 +459,7 @@ impl WebMail {
                          padding: 0;
                          filter: none;
                          font: inherit;
-                         font-size: 0.875em;
+                         font-size: 0.875rem;
                          line-height: {line_height};
                      }}
                      li + li {{ margin-top: {READER_LIST_GAP}px; }}
