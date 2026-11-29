@@ -6169,15 +6169,30 @@ fn undo_after_server_draft_expunge_replaces_the_local_failure() {
 
 #[test]
 fn undo_keeps_a_server_draft_with_missing_attachments_local() {
-    for legacy in [false, true] {
+    for (legacy, declared) in [(false, false), (true, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
         let hub = draft_hub(&dir.path().join("drafts"), &fx);
 
         queue_draft_body(&hub, "Original");
         assert!(fx.replay().draft_copy_placed);
-        let incomplete = "Hi ![chart](chart.png)";
+        let incomplete = if declared {
+            "Hi"
+        } else {
+            "Hi ![chart](chart.png)"
+        };
         queue_draft_body(&hub, incomplete);
+        if declared {
+            let stored = fx.store.load_compose("draft-test").unwrap().unwrap();
+            let mut review = fx.store.load_compose_review("draft-test").unwrap().unwrap();
+            assert!(review.text.contains("attachments: []"));
+            review.text = review
+                .text
+                .replace("attachments: []", "attachments:\n  - path: chart.png");
+            fx.store
+                .save_compose_parts(&stored, None, Some(&review))
+                .unwrap();
+        }
         if legacy {
             // Emulate a draft that predates stored review and failure data.
             let conn = fx.store.connection();
@@ -6205,7 +6220,7 @@ fn undo_keeps_a_server_draft_with_missing_attachments_local() {
         assert_eq!(fx.replay().sent, 0);
         assert!(fx.on_server(SERVER_DRAFTS).is_empty());
 
-        queue_draft_body(&hub, "Hi");
+        queue_draft_body(&hub, "Attachment reference removed.");
         assert!(fx.replay().draft_copy_placed);
         assert!(!read().not_on_server);
     }
