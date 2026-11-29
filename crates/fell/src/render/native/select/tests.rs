@@ -1423,3 +1423,24 @@ fn a_visual_start_that_waited_for_its_text_asks_to_be_revealed_once() {
     window.update(|window, cx| window.draw(cx).clear());
     assert!(!state.take_visual_reveal());
 }
+
+#[test]
+fn a_reply_keeps_the_quote_depth_of_a_selection_inside_quoted_history() {
+    let (_app, mut window, state) =
+        reader("<p>Yes.</p><blockquote><p>Can you send the rota?</p></blockquote>");
+    let quoted = leaf_bounds(&state)[1];
+    let viewport = Bounds {
+        origin: quoted.origin,
+        size: gpui::size(quoted.size.width, quoted.size.height),
+    };
+    assert!(state.start_visual("message", viewport));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::WordEnd, 1);
+    // A copy is just the characters; a reply says whose words they were.
+    assert_eq!(state.text().as_deref(), Some("Can"));
+    assert_eq!(state.reply_text().as_deref(), Some("> Can"));
+    // Across paragraphs the copy already carries the depth.
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(state.reply_text(), state.text());
+}

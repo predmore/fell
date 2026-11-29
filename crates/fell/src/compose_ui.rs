@@ -3032,6 +3032,8 @@ impl ComposeView {
         let html = stored_quote(snap)?;
         let what = if snap.forwarded.is_some() {
             "Forwarded message"
+        } else if snap.quoted_excerpt {
+            "Quoted selection"
         } else {
             "Quoted original"
         };
@@ -7178,6 +7180,7 @@ fn empty_snapshot(id: &str) -> Snapshot {
         attachments: Vec::new(),
         unreviewed: 0,
         quoted: None,
+        quoted_excerpt: false,
         open: false,
         focused: false,
         send_block: None,

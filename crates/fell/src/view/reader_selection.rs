@@ -95,8 +95,20 @@ impl Inbox {
         let theme = &self.theme;
         let surface = theme.recipient_surface;
         let hovered_row = self.reader_selection.menu_hovered().filter(|_| live);
-        let reply_key =
-            crate::keymap::binding_text(&self.session.keymap, crate::keymap::Action::Reply);
+        // `r` does the same only while the reader has the keys on the
+        // selection's message; otherwise it answers another message.
+        let selection_message = self.reader_selection.group();
+        let r_quotes = self.session.pane == Pane::Conversation
+            && self
+                .session
+                .reply_target()
+                .zip(selection_message.as_ref())
+                .is_some_and(|(target, group)| target.id == group.as_ref());
+        let reply_key = if r_quotes {
+            crate::keymap::binding_text(&self.session.keymap, crate::keymap::Action::Reply)
+        } else {
+            String::new()
+        };
         let rows = [
             (
                 "Copy",
@@ -201,7 +213,7 @@ impl Inbox {
         self.reader_selection
             .group()
             .filter(|group| group.as_ref() == id)
-            .and_then(|_| self.reader_selection.text())
+            .and_then(|_| self.reader_selection.reply_text())
     }
 }
 

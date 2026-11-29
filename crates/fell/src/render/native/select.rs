@@ -856,6 +856,31 @@ impl ReaderSelection {
         Some(plain_text(&pieces)).filter(|text| !text.is_empty())
     }
 
+    /// The selection as text to quote in a reply: as [`Self::text`] copies
+    /// it, but a selection inside one quoted paragraph keeps its `> `
+    /// depth, so the reply shows whose words they were.
+    pub(crate) fn reply_text(&self) -> Option<String> {
+        let text = self.text()?;
+        let state = self.0.borrow();
+        let ((first, _), (last, _)) = state.span_now()?;
+        let depth = usize::from(state.leaves[first].ctx.quote);
+        if first != last || depth == 0 {
+            return Some(text);
+        }
+        let prefix = "> ".repeat(depth);
+        let lines: Vec<String> = text
+            .split('\n')
+            .map(|line| {
+                if line.is_empty() {
+                    prefix.trim_end().to_owned()
+                } else {
+                    format!("{prefix}{line}")
+                }
+            })
+            .collect();
+        Some(lines.join("\n"))
+    }
+
     /// A selection is showing in the reader: not an empty drag.
     pub(crate) fn is_active(&self) -> bool {
         let state = self.0.borrow();

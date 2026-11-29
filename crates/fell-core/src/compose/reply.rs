@@ -37,6 +37,8 @@ pub struct ReplyParts {
     pub quote_html: String,
     /// The draft was started before the original's Reply-To was verified.
     pub reply_to_unverified: bool,
+    /// The quote is a selected excerpt of the original, not all of it.
+    pub quote_excerpt: bool,
 }
 
 impl ReplyParts {
@@ -58,6 +60,7 @@ impl ReplyParts {
             return;
         }
         (self.quote_text, self.quote_html) = quote_body(&reply_intro(parent, offset), excerpt);
+        self.quote_excerpt = true;
     }
 }
 
@@ -120,6 +123,7 @@ pub fn start_reply_in_zone(
                     quote_text,
                     quote_html,
                     reply_to_unverified: recipients.withheld,
+                    quote_excerpt: false,
                 },
             }
         }
@@ -136,6 +140,7 @@ pub fn start_reply_in_zone(
                     quote_text,
                     quote_html,
                     reply_to_unverified: false,
+                    quote_excerpt: false,
                 },
             }
         }
@@ -1066,6 +1071,8 @@ mod tests {
              <blockquote><p>Can you send the rota?</p>\
              <blockquote><p>Who is around?</p></blockquote></blockquote></blockquote>"
         );
+        assert!(start.parts.quote_excerpt);
+        assert!(!whole.parts.quote_excerpt);
         // Everything else is the reply's as before.
         assert_eq!(start.fields, whole.fields);
         assert_eq!(start.parts.references, whole.parts.references);
