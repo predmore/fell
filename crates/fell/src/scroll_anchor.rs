@@ -370,7 +370,13 @@ pub(super) struct MessageProbes {
 
 /// Previous native layout for a message whose remote images can still resize.
 #[derive(Clone, Default)]
-pub(super) struct NativeBodyPosition(Rc<RefCell<Option<NativeBodyLayout>>>);
+pub(super) struct NativeReadingColumn(Rc<RefCell<Option<NativeElementPath>>>);
+
+#[derive(Clone, Default)]
+pub(super) struct NativeBodyPosition {
+    previous: Rc<RefCell<Option<NativeBodyLayout>>>,
+    column: NativeReadingColumn,
+}
 
 type ImageLayout = (Option<Weak<crate::render::RemotePictures>>, f32);
 type NativeElementPath = smallvec::SmallVec<[usize; 4]>;
@@ -413,13 +419,104 @@ impl NativeElementProbes<'_> {
             .push((self.key(index), slot.clone()));
         LayoutProbe { inner, slot }.into_any_element()
     }
+
+    pub fn table_cell_slot(&self) -> LayoutSlot {
+        let slot = LayoutSlot::default();
+        self.body
+            .table_cells
+            .borrow_mut()
+            .push((self.parent.clone(), slot.clone()));
+        slot
+    }
 }
+
+type NativeElementBounds = (NativeElementPath, Pixels, Pixels);
+type NativeAnchor<'a> = (&'a NativeElementPath, Pixels, bool);
 
 struct NativeBodyLayout {
     images: ImageLayout,
     width: Pixels,
     body: (Pixels, Pixels),
-    elements: Vec<(NativeElementPath, Pixels, Pixels)>,
+    elements: Vec<NativeElementBounds>,
+    table_cells: Vec<NativeElementBounds>,
+}
+
+impl NativeBodyLayout {
+    fn anchor(
+        &self,
+        top: Pixels,
+        reading_column: Option<&NativeElementPath>,
+        learn_column: bool,
+    ) -> (Option<NativeAnchor<'_>>, Option<&NativeElementPath>) {
+        if top <= self.body.0 || top >= self.body.1 {
+            return (None, None);
+        }
+        let cells_at_top = || {
+            self.table_cells
+                .iter()
+                .filter(|(_, start, end)| *start <= top && top < *end)
+                .map(|(path, _, _)| path)
+        };
+        // A cell's content bounds include the gaps between its blocks.
+        // Keep reading that column while its content spans the viewport top.
+        let column = cells_at_top()
+            .filter(|cell| reading_column.is_some_and(|path| path.starts_with(cell)))
+            .max_by_key(|path| path.len());
+        let in_column = |path: &NativeElementPath| column.is_none_or(|cell| path.starts_with(cell));
+        let mut common_leaf_path: Option<&[usize]> = None;
+        let leaf = self
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(index, (path, start, end))| {
+                in_column(path)
+                    && *start <= top
+                    && top < *end
+                    // Each container's descendants are recorded before it.
+                    && (*index == 0 || !self.elements[*index - 1].0.starts_with(path))
+            })
+            .inspect(|(_, (path, _, _))| {
+                if learn_column {
+                    common_leaf_path = Some(match common_leaf_path {
+                        Some(common) => {
+                            let length =
+                                common.iter().zip(path).take_while(|(a, b)| a == b).count();
+                            &common[..length]
+                        }
+                        None => path,
+                    });
+                }
+            })
+            .min_by(|(_, (_, a_start, a_end)), (_, (_, b_start, b_end))| {
+                f32::from(*a_end - *a_start).total_cmp(&f32::from(*b_end - *b_start))
+            })
+            .map(|(_, (path, start, _))| (path, *start, false));
+        // Learn only from a resting viewport with leaves in a single column.
+        // The previous column can still hold its position through a gap.
+        let reading_column = common_leaf_path
+            .and_then(|path| {
+                cells_at_top()
+                    .filter(|cell| path.starts_with(cell))
+                    .max_by_key(|cell| cell.len())
+            })
+            .or(column);
+        let edge = leaf.or_else(|| {
+            // With only gaps at the top, use table reading order if there
+            // is no prior column. Elsewhere use the nearest preceding edge.
+            let column = column.or_else(|| cells_at_top().min());
+            self.elements
+                .iter()
+                .filter(|(path, _, _)| column.is_none_or(|cell| path.starts_with(cell)))
+                .flat_map(|(path, start, end)| [(path, *start, false), (path, *end, true)])
+                .filter(|(_, y, _)| *y <= top)
+                .max_by(|(_, a, a_end), (_, b, b_end)| {
+                    f32::from(*a)
+                        .total_cmp(&f32::from(*b))
+                        .then_with(|| a_end.cmp(b_end))
+                })
+        });
+        (edge, reading_column)
+    }
 }
 
 enum BodyShift {
@@ -433,24 +530,46 @@ pub(super) struct NativeBodyProbes {
     pub body: LayoutSlot,
     pub root: LayoutSlot,
     elements: Rc<RefCell<Vec<(NativeElementPath, LayoutSlot)>>>,
+    table_cells: Rc<RefCell<Vec<(NativeElementPath, LayoutSlot)>>>,
     images: ImageLayout,
     keep: bool,
 }
 
 impl NativeBodyPosition {
+    pub fn with_column(column: NativeReadingColumn) -> Self {
+        Self {
+            previous: Rc::default(),
+            column,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn element_bounds(&self, path: &[usize]) -> (Pixels, Pixels) {
+        let previous = self.previous.borrow();
+        let (_, start, end) = previous
+            .as_ref()
+            .unwrap()
+            .elements
+            .iter()
+            .find(|(candidate, _, _)| candidate.as_slice() == path)
+            .unwrap();
+        (*start, *end)
+    }
+
     pub fn frame(&self, images: ImageLayout, keep: bool) -> Option<NativeBodyProbes> {
-        (keep || self.0.borrow().is_some()).then(|| NativeBodyProbes {
+        (keep || self.previous.borrow().is_some()).then(|| NativeBodyProbes {
             previous: self.clone(),
             body: LayoutSlot::default(),
             root: LayoutSlot::default(),
             elements: Rc::default(),
+            table_cells: Rc::default(),
             images,
             keep,
         })
     }
 
     pub fn clear(&self) {
-        self.0.borrow_mut().take();
+        self.previous.borrow_mut().take();
     }
 }
 
@@ -467,9 +586,11 @@ impl NativeBodyProbes {
         &self,
         view: Bounds<Pixels>,
         offset: Pixels,
+        keep_position: bool,
+        learn_column: bool,
         window: &mut Window,
     ) -> Option<BodyShift> {
-        let mut previous = self.previous.0.borrow_mut();
+        let mut previous = self.previous.previous.borrow_mut();
         let old = previous.take();
         let body = window.layout_bounds(self.body.get()?);
         let root = window.layout_bounds(self.root.get()?);
@@ -477,24 +598,49 @@ impl NativeBodyProbes {
         // An arriving native renderer is laid out as a separate root. Its
         // blocks are mounted at the body slot's origin when it paints.
         let origin = body_top - root.top();
-        let elements: Vec<_> = self
-            .elements
-            .borrow()
-            .iter()
-            .filter_map(|(index, slot)| {
-                let block = window.layout_bounds(slot.get()?);
-                Some((index.clone(), block.top() + origin, block.bottom() + origin))
-            })
-            .collect();
-        let adjustment = old.and_then(|old| {
-            let image_changed = old.images.1 != self.images.1
+        let mut measure = |probes: &RefCell<Vec<(NativeElementPath, LayoutSlot)>>| {
+            probes
+                .borrow()
+                .iter()
+                .filter_map(|(index, slot)| {
+                    let block = window.layout_bounds(slot.get()?);
+                    Some((index.clone(), block.top() + origin, block.bottom() + origin))
+                })
+                .collect()
+        };
+        let layout = NativeBodyLayout {
+            images: self.images.clone(),
+            width: view.size.width,
+            body: (body_top, body.bottom() - view.top()),
+            elements: measure(&self.elements),
+            table_cells: measure(&self.table_cells),
+        };
+        let mut reading_column = self.previous.column.0.borrow_mut();
+        if keep_position
+            && reading_column
+                .as_ref()
+                .is_some_and(|column| !layout.table_cells.iter().any(|(path, _, _)| path == column))
+        {
+            *reading_column = None;
+        }
+        let top = -offset;
+        let old = old.filter(|old| old.width == layout.width);
+        let image_changed = old.as_ref().is_some_and(|old| {
+            old.images.1 != self.images.1
                 || match (&old.images.0, &self.images.0) {
                     (Some(before), Some(after)) => !Weak::ptr_eq(before, after),
                     (None, None) => false,
                     _ => true,
-                };
-            let top = -offset;
-            if !image_changed || old.width != view.size.width || top <= old.body.0 {
+                }
+        });
+        let anchor_layout = old.as_ref().unwrap_or(&layout);
+        let (anchor, learned_column) = if image_changed || !anchor_layout.table_cells.is_empty() {
+            anchor_layout.anchor(top, reading_column.as_ref(), learn_column)
+        } else {
+            (None, None)
+        };
+        let adjustment = old.as_ref().and_then(|old| {
+            if !image_changed || top <= old.body.0 {
                 return None;
             }
             if top >= old.body.1 {
@@ -502,49 +648,18 @@ impl NativeBodyProbes {
                 // have moved its top, and each body contributes once.
                 return Some(BodyShift::Above(old.body.1 - old.body.0 - body.size.height));
             }
-            // Prefer a leaf that spans the top. Its neighbor in a grid
-            // table can resize without moving the visible leaf.
-            let leaf = old
-                .elements
-                .iter()
-                .enumerate()
-                .filter(|(index, (path, start, end))| {
-                    // Each container's descendants are recorded before it.
-                    *start <= top
-                        && top < *end
-                        && (*index == 0 || !old.elements[*index - 1].0.starts_with(path))
-                })
-                .min_by(|(_, (_, a_start, a_end)), (_, (_, b_start, b_end))| {
-                    f32::from(*a_end - *a_start).total_cmp(&f32::from(*b_end - *b_start))
-                })
-                .map(|(_, (path, start, _))| (path, *start, false));
-            // In a gap, use the closest edge at or above the top so the
-            // gap follows growth above it and stays still for growth below.
-            let edge = leaf.or_else(|| {
-                old.elements
-                    .iter()
-                    .flat_map(|(path, start, end)| [(path, *start, false), (path, *end, true)])
-                    .filter(|(_, y, _)| *y <= top)
-                    .max_by(|(_, a, a_end), (_, b, b_end)| {
-                        f32::from(*a)
-                            .total_cmp(&f32::from(*b))
-                            .then_with(|| a_end.cmp(b_end))
-                    })
-            });
-            let Some((path, y, at_end)) = edge else {
+            let Some((path, y, at_end)) = anchor else {
                 return Some(BodyShift::Within(old.body.0 - body_top));
             };
-            let (_, start, end) = elements.iter().find(|(key, _, _)| key == path)?;
+            let (_, start, end) = layout.elements.iter().find(|(key, _, _)| key == path)?;
             let next = if at_end { *end } else { *start };
             Some(BodyShift::Within(y - next))
         });
         if self.keep {
-            *previous = Some(NativeBodyLayout {
-                images: self.images.clone(),
-                width: view.size.width,
-                body: (body_top, body.bottom() - view.top()),
-                elements,
-            });
+            if let Some(column) = learned_column {
+                *reading_column = Some(column.clone());
+            }
+            *previous = Some(layout);
         }
         adjustment
     }
@@ -807,6 +922,48 @@ pub(super) struct BodyScrollHold {
     pub glide_adjustment: Option<Rc<Cell<Option<Pixels>>>>,
     pub held_header: Option<Rc<Cell<Pixels>>>,
     pub keep_position: bool,
+    pub column_settle: ColumnSettle,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ColumnSettle(Rc<RefCell<ColumnScroll>>);
+
+#[derive(Default)]
+struct ColumnScroll {
+    offset: Option<Pixels>,
+    settled: bool,
+    wake: Option<gpui::Task<()>>,
+}
+
+impl ColumnSettle {
+    pub fn settled_at(&self, offset: Pixels) -> bool {
+        let scroll = self.0.borrow();
+        scroll.settled && scroll.offset == Some(offset)
+    }
+
+    pub fn clear(&self) {
+        *self.0.borrow_mut() = ColumnScroll::default();
+    }
+
+    fn painted(&self, offset: Pixels, window: &Window, cx: &App) {
+        let mut scroll = self.0.borrow_mut();
+        if scroll.offset == Some(offset) {
+            return;
+        }
+        scroll.offset = Some(offset);
+        scroll.settled = false;
+        let state = Rc::downgrade(&self.0);
+        let entity = window.current_view();
+        // Every new painted offset cancels the previous deadline, regardless
+        // of which input or layout change moved the scrollport.
+        scroll.wake = Some(window.spawn(cx, async move |cx| {
+            cx.background_executor().timer(motion::QUICK).await;
+            if let Some(state) = state.upgrade() {
+                state.borrow_mut().settled = true;
+                let _ = cx.update(|_, cx| cx.notify(entity));
+            }
+        }));
+    }
 }
 
 impl MessageProbes {
@@ -968,8 +1125,21 @@ impl gpui::Element for LandingHold {
         let offset = clamped_offset(&self.scroll);
         let mut above = None;
         let mut within = None;
+        let mut settle_columns = None;
         if let Some(bodies) = &self.bodies {
             let keep = bodies.keep_position && self.continuation.is_none();
+            let has_grid_cells = bodies.native.iter().any(|body| {
+                body.table_cells
+                    .borrow()
+                    .iter()
+                    .any(|(_, slot)| slot.get().is_some())
+            });
+            if has_grid_cells {
+                settle_columns = Some(&bodies.column_settle);
+            } else {
+                bodies.column_settle.clear();
+            }
+            let learn_column = keep && has_grid_cells && bodies.column_settle.settled_at(offset);
             let mut add = |adjustment| match adjustment {
                 Some(BodyShift::Within(delta)) => within = Some(delta),
                 Some(BodyShift::Above(delta)) => {
@@ -978,7 +1148,7 @@ impl gpui::Element for LandingHold {
                 None => {}
             };
             for body in &bodies.native {
-                let adjustment = body.update(bounds, offset, window);
+                let adjustment = body.update(bounds, offset, keep, learn_column, window);
                 if keep {
                     add(adjustment);
                 }
@@ -1041,6 +1211,9 @@ impl gpui::Element for LandingHold {
             self.scroll.set_offset(offset);
         }
         self.inner.prepaint(window, cx);
+        if let Some(settle) = settle_columns {
+            settle.painted(self.scroll.offset().y, window, cx);
+        }
         if body_adjustment.is_some()
             && let Some(bodies) = &self.bodies
         {
@@ -1636,6 +1809,7 @@ mod tests {
                     glide_adjustment: None,
                     held_header: None,
                     keep_position: true,
+                    column_settle: ColumnSettle::default(),
                 });
                 hold
             }
@@ -1776,6 +1950,7 @@ mod tests {
                     glide_adjustment: Some(self.adjustment.clone()),
                     held_header: self.landing.position(),
                     keep_position: true,
+                    column_settle: ColumnSettle::default(),
                 });
                 hold
             }

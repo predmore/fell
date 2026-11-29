@@ -68,6 +68,7 @@ pub(super) struct Reader {
     measured: VecDeque<MeasuredHeight>,
     opening: Option<Opening>,
     shown: HashMap<String, Shown>,
+    native_columns: HashMap<String, crate::scroll_anchor::NativeReadingColumn>,
     retired: Vec<Arc<gpui::RenderImage>>,
     last_key: Option<Instant>,
 }
@@ -701,7 +702,7 @@ impl Shown {
                     images.pictures.as_ref().map(Arc::downgrade),
                     images.progress,
                 ),
-                images.loading || images.progress < 1.,
+                !self.image_consent || images.loading || images.progress < 1.,
             )
         });
         Frame {
@@ -1562,6 +1563,7 @@ impl Reader {
         self.native_images.release(app);
         self.pending.take();
         self.shown.clear();
+        self.native_columns.clear();
         retire_images(
             self.cache
                 .drain(..)
@@ -2030,8 +2032,19 @@ impl Reader {
                 self.native_images
                     .frame(&key, key.images && (native || width_fallback))
             });
-            if body.has_unsized_remote_images && key.images {
-                shown.native_position.get_or_insert_with(Default::default);
+            // The reader may find the column before allowing the image.
+            if body.has_unsized_remote_images && (key.images || body.track_blocked_table_position) {
+                shown.native_position.get_or_insert_with(|| {
+                    let column = if body.track_blocked_table_position {
+                        self.native_columns
+                            .entry(message.id.clone())
+                            .or_default()
+                            .clone()
+                    } else {
+                        Default::default()
+                    };
+                    crate::scroll_anchor::NativeBodyPosition::with_column(column)
+                });
             }
             let resume = self.continue_at.get_mut(&message.id);
             let prewarm = index == cursor
@@ -3125,6 +3138,29 @@ mod tests {
         inbox.session.pane = Pane::List;
         inbox.conv_layout_current = true;
         inbox.web_mail.trusted_delivery = true;
+    }
+
+    #[test]
+    fn a_blocked_native_table_can_track_the_column_before_consent() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.session.messages[1].rich = Rich::Html(Arc::new(crate::mail_body::prepare_html(
+                "<table><tr><td><img src='https://example.test/map' alt='Map'></td>+                 <td><p>First line</p><p>Second line</p></td></tr></table>",
+                &[],
+            )));
+            let now = Instant::now();
+            let frames = inbox.web_mail.frames(
+                &inbox.session.messages,
+                (Some(1), &[true; 2], &HashSet::new()),
+                &inbox.theme,
+                600.,
+                (Motion::new(false), now, now),
+                cx,
+            );
+            assert!(!frames["newer"].image_consent);
+            assert!(frames["newer"].native_probes.is_some());
+            assert!(frames["older"].native_probes.is_none());
+        });
     }
 
     #[test]

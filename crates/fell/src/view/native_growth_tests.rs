@@ -13,7 +13,7 @@ use crate::render::{
     blocks_column_with_headings,
 };
 use crate::scroll_anchor::{
-    BodyScrollHold, LandingHold, LayoutProbe, LayoutSlot, NativeBodyPosition,
+    BodyScrollHold, ColumnSettle, LandingHold, LayoutProbe, LayoutSlot, NativeBodyPosition,
 };
 
 const MAP: &str = "https://images.example.test/grouped-map.png";
@@ -46,6 +46,7 @@ struct Reader {
     pictures: Arc<RemotePictures>,
     progress: f32,
     fold: Option<Fold>,
+    column_settle: ColumnSettle,
 }
 
 impl Render for Reader {
@@ -116,6 +117,7 @@ impl Render for Reader {
             glide_adjustment: None,
             held_header: None,
             keep_position: true,
+            column_settle: self.column_settle.clone(),
         });
         hold
     }
@@ -124,6 +126,7 @@ impl Render for Reader {
 fn check_scroll_during_image_growth(
     group: Block,
     fold: Option<Fold>,
+    reading_tops: impl FnOnce(&NativeBodyPosition) -> Vec<(Pixels, bool)>,
     expected_offset_change: impl Fn(Pixels) -> Pixels,
 ) -> Pixels {
     let mut png = Cursor::new(Vec::new());
@@ -135,19 +138,30 @@ fn check_scroll_during_image_growth(
 
     let mut app = TestAppContext::single();
     let scroll = ScrollHandle::new();
+    let position = NativeBodyPosition::default();
     let (reader, cx) = app.add_window_view(|_, _| Reader {
         scroll: scroll.clone(),
-        position: NativeBodyPosition::default(),
+        position: position.clone(),
         group,
         pictures: Arc::new(pictures),
         progress: 0.,
         fold,
+        column_settle: ColumnSettle::default(),
     });
     cx.run_until_parked();
     let initial_height = scroll.bounds_for_item(0).unwrap().size.height;
-    // The entire body is the group under test. At 100 px the top lies
-    // below the 20 px loading slot but well inside the group's text.
-    let initial_offset = px(-100.);
+    let tops = reading_tops(&position);
+    let top = tops.last().unwrap().0;
+    for (top, rest) in tops {
+        scroll.set_offset(point(px(0.), -top));
+        reader.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        if rest {
+            cx.executor().advance_clock(crate::motion::QUICK);
+            cx.run_until_parked();
+        }
+    }
+    let initial_offset = -top;
     assert!(initial_height > -initial_offset + scroll.bounds().size.height);
     scroll.set_offset(point(px(0.), initial_offset));
     let mut growth = px(0.);
@@ -168,7 +182,9 @@ fn check_scroll_during_image_growth(
 }
 
 fn stays_at_the_visible_text(group: Block, fold: Option<Fold>) {
-    let growth = check_scroll_during_image_growth(group, fold, |growth| -growth);
+    // At 100 px the top lies below the loading slot, inside the text.
+    let growth =
+        check_scroll_during_image_growth(group, fold, |_| vec![(px(100.), true)], |growth| -growth);
     assert!(growth > px(100.), "the unsized image grew by {growth:?}");
 }
 
@@ -230,10 +246,109 @@ fn holds_text_beside_a_growing_image_in_a_table_row() {
             align: vec![Align::Start; 2],
         },
         None,
+        |_| vec![(px(100.), true)],
         |_| px(0.),
     );
     // The two cells fit side by side and the text determines the row height.
     assert_eq!(growth, px(0.));
+}
+
+#[test]
+fn holds_the_right_column_when_scrolling_into_a_table_cell_gap() {
+    holds_the_right_column_after_scrolling(true, false);
+}
+
+#[test]
+fn holds_right_column_text_after_scrolling_past_overlapping_left_text() {
+    holds_the_right_column_after_scrolling(false, false);
+}
+
+#[test]
+fn remembers_the_right_column_after_leaving_and_returning_to_the_message() {
+    holds_the_right_column_after_scrolling(true, true);
+}
+
+fn holds_the_right_column_after_scrolling(stop_in_gap: bool, leave_message: bool) {
+    let right = |index| [0, 1, 1, index];
+    let left = |index| [0, 1, 0, index];
+    check_scroll_during_image_growth(
+        Block::Table {
+            header: Vec::new(),
+            rows: vec![vec![
+                std::iter::once(map()).chain(paragraphs().take(2)).collect(),
+                paragraphs().collect(),
+            ]],
+            align: vec![Align::Start; 2],
+        },
+        None,
+        |position| {
+            let (image_start, image_end) = position.element_bounds(&left(0));
+            let (left_start, left_end) = position.element_bounds(&left(1));
+            let (right_start, right_end) = position.element_bounds(&right(0));
+            let (next_right, _) = position.element_bounds(&right(1));
+            let reading = image_end.max(right_start) + px(1.);
+            let gap = left_start.max(right_end) + px(1.);
+            let mut y = image_start.max(right_start) + px(1.);
+            assert!(y < image_end.min(right_end));
+            assert!(reading < left_start.min(right_end));
+            assert!(gap < next_right.min(left_end));
+            let stop = if stop_in_gap { gap } else { reading };
+            let mut tops = Vec::new();
+            while y < stop {
+                tops.push((y, false));
+                y += px(1.);
+            }
+            if stop_in_gap {
+                // Land briefly on right text before the second scroll into its gap.
+                tops.iter_mut().find(|(top, _)| *top >= reading).unwrap().1 = true;
+            }
+            if leave_message {
+                tops.push((px(0.), true));
+            }
+            tops.push((stop, true));
+            tops
+        },
+        |_| px(0.),
+    );
+}
+
+#[test]
+fn gliding_past_a_gap_cannot_claim_the_other_column() {
+    let paragraph = |line: &str, count| Block::Paragraph {
+        inlines: vec![Inline::Text(vec![line; count].join("\n"))],
+    };
+    check_scroll_during_image_growth(
+        Block::Table {
+            header: Vec::new(),
+            rows: vec![vec![
+                vec![paragraph("Intro", 5), map(), paragraph("Caption", 6)],
+                (1..=24).map(|_| paragraph("Reader", 3)).collect(),
+            ]],
+            align: vec![Align::Start; 2],
+        },
+        None,
+        |position| {
+            let (intro_start, intro_end) = position.element_bounds(&[0, 1, 0, 0]);
+            let (caption_start, caption_end) = position.element_bounds(&[0, 1, 0, 2]);
+            let (right_start, right_end) = position.element_bounds(&[0, 1, 1, 0]);
+            let (next_right, _) = position.element_bounds(&[0, 1, 1, 1]);
+            let (stop_start, stop_end) = position.element_bounds(&[0, 1, 1, 2]);
+            assert!(right_end + px(1.) < next_right.min(intro_end));
+            assert!(
+                stop_end - stop_start < caption_end - caption_start,
+                "right {stop_start:?}..{stop_end:?}, caption {caption_start:?}..{caption_end:?}"
+            );
+            let stop = caption_start.max(stop_start) + px(1.);
+            assert!(stop < stop_end.min(caption_end));
+            let first = intro_start.max(right_start) + px(1.);
+            std::iter::successors(Some(first), |top| Some(*top + px(1.)))
+                .take_while(|top| *top < stop)
+                .map(|top| (top, false))
+                .chain([(stop, true)])
+                .collect()
+        },
+        |_| px(0.),
+    );
 }
 
 #[test]
