@@ -14588,18 +14588,21 @@ fn status_bar(
     let link_visibility = link_layer
         .as_ref()
         .map_or(0.0, |_| link_preview.link_visibility);
-    let narrow_sync_opacity = status.sync * (1.0 - 2.0 * link_visibility).max(0.0);
     // A wide notice can already be visible when a resize puts it in the
-    // same cell as the preview.
-    let link_opacity = (if narrow && notice_opacity > 0.0 {
+    // same cell as sync and the preview.
+    let narrow_opacity = if notice_opacity > 0.0 {
         0.0
-    } else if narrow {
-        status.sync * link_opacity.min((2.0 * link_visibility - 1.0).max(0.0))
+    } else {
+        status.sync
+    };
+    let narrow_sync_opacity = narrow_opacity * (1.0 - 2.0 * link_visibility).max(0.0);
+    let link_opacity = (if narrow {
+        narrow_opacity * link_opacity.min((2.0 * link_visibility - 1.0).max(0.0))
     } else {
         link_opacity
     }) * (1.0 - status.notice_slot);
     #[cfg(test)]
-    tests::STATUS_LINK_OPACITY.set(link_opacity);
+    tests::STATUS_TEXT_OPACITIES.set((link_opacity, narrow_sync_opacity));
     let text = status
         .leaving
         .filter(|(_, opacity)| *opacity > 0.0)
@@ -15960,8 +15963,8 @@ mod tests {
         pub(super) static STATUS_NOTICE_TEXT: std::cell::RefCell<Option<String>> = const {
             std::cell::RefCell::new(None)
         };
-        pub(super) static STATUS_LINK_OPACITY: std::cell::Cell<f32> = const {
-            std::cell::Cell::new(0.0)
+        pub(super) static STATUS_TEXT_OPACITIES: std::cell::Cell<(f32, f32)> = const {
+            std::cell::Cell::new((0.0, 0.0))
         };
     }
     use super::{
@@ -17719,7 +17722,7 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_notice_covers_the_link_preview_during_resize() {
+    fn a_narrow_notice_owns_the_shared_cell_during_resize() {
         use super::{InboxMotion, StatusLabel, StatusLabels, reader_links};
         use crate::model::Session;
         use gpui::{TestAppContext, point, px, size};
@@ -17737,33 +17740,43 @@ mod tests {
         let mut status_motion = InboxMotion::new(motion);
         status_motion.observe(&session, (true, true), now);
         let resting = status_motion.status(&session, now);
+        let resting_without_link = status_motion.status(&session, now);
 
         // Start the notice in a wide window, then narrow the window during
         // the handoff. Sync is still fading while the notice is visible.
         session.show_toast(reader_links::OPEN_FAILED, true);
         status_motion.observe(&session, (true, true), now);
         status_motion.narrow_status = true;
-        let entering = status_motion.status(&session, now + motion::FADE / 4);
-        assert!(entering.sync > 0.0);
-        assert!((0.0..1.0).contains(&entering.notice_slot));
+        let entering = || status_motion.status(&session, now + motion::FADE / 4);
+        assert!(entering().sync > 0.0);
+        assert!((0.0..1.0).contains(&entering().notice_slot));
 
+        let link = || reader_links::PreviewFrame {
+            visible: Some((
+                reader_links::LinkPreview {
+                    scheme: "https://",
+                    destination: "field.example.test".into(),
+                    tail: "/reports/2026/seasonal/routes/observation-sheet?view=field".into(),
+                    mismatch: false,
+                },
+                1.0,
+            )),
+            link_visibility: 1.0,
+        };
         let mut app = TestAppContext::single();
         let cx = app.add_empty_window();
-        for (status, preview_opacity, notice) in [
-            (resting, 1.0, None),
-            (entering, 0.0, Some(reader_links::OPEN_FAILED)),
+        let notice = Some(reader_links::OPEN_FAILED);
+        for (status, preview, opacities, notice) in [
+            (resting, link(), (1.0, 0.0), None),
+            (resting_without_link, Default::default(), (0.0, 1.0), None),
+            (entering(), link(), (0.0, 0.0), notice),
+            (entering(), Default::default(), (0.0, 0.0), notice),
         ] {
             let labels = StatusLabels::default().update(
                 StatusLabel::new(&theme, &session, None, width),
                 motion,
                 now,
             );
-            let preview = reader_links::LinkPreview {
-                scheme: "https://",
-                destination: "field.example.test".into(),
-                tail: "/reports/2026/seasonal/routes/observation-sheet?view=field".into(),
-                mismatch: false,
-            };
             STATUS_NOTICE_TEXT.take();
             cx.draw(
                 point(px(0.), px(0.)),
@@ -17774,17 +17787,14 @@ mod tests {
                         &session,
                         status,
                         (labels, None),
-                        reader_links::PreviewFrame {
-                            visible: Some((preview, 1.0)),
-                            link_visibility: 1.0,
-                        },
+                        preview,
                         width,
                         window,
                     )
                 },
             );
             assert_eq!(STATUS_NOTICE_TEXT.take().as_deref(), notice);
-            assert_eq!(STATUS_LINK_OPACITY.get(), preview_opacity);
+            assert_eq!(STATUS_TEXT_OPACITIES.get(), opacities);
         }
     }
 
