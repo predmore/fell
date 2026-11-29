@@ -136,6 +136,8 @@ pub struct Snapshot {
     pub attachments: Vec<AttachmentView>,
     pub unreviewed: usize,
     pub quoted: Option<String>,
+    /// The quote is a selected excerpt of the original.
+    pub quoted_excerpt: bool,
     pub open: bool,
     pub focused: bool,
     pub send_block: Option<String>,
@@ -1459,6 +1461,7 @@ impl DraftSession {
             attachments,
             unreviewed: self.hunks.len(),
             quoted: Some(self.reply.quote_html.clone()).filter(|html| !html.trim().is_empty()),
+            quoted_excerpt: self.reply.quote_excerpt,
             open: self.open,
             focused: self.focused,
             send_block,

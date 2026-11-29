@@ -103,6 +103,12 @@ impl Session {
                 .is_none_or(|search| search.matches_thread(self.cursor_id.as_deref()))
     }
 
+    /// Whether `key` would accept a suggestion of the agent note in view
+    /// rather than do its usual action.
+    pub fn note_takes_key(&self, key: KeyId) -> bool {
+        self.pane == Pane::Conversation && self.accept_note_key(key).is_some()
+    }
+
     pub(super) fn accept_note_key(&self, key: KeyId) -> Option<NoteRequest> {
         if !self.can_act_on_note()
             || self.agent_notes.collapsed

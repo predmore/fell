@@ -5080,6 +5080,11 @@ impl Inbox {
             return;
         };
         let parent_id = fell_core::MessageId::new(&target.id);
+        // Selected text in the message being answered: the reply quotes
+        // just that.
+        let excerpt = (!forwarding)
+            .then(|| self.reply_excerpt(&target.id))
+            .flatten();
         let Some(hub) = cx
             .try_global::<crate::draft_host::AgentDrafts>()
             .map(|drafts| drafts.0.clone())
@@ -5150,9 +5155,12 @@ impl Inbox {
                         .map(fell_core::Identity::from_header)
                         .unwrap_or(email);
                     let offset = crate::present::local_offset(parent.headers.date_unix);
-                    let start = fell_core::compose::start_reply_in_zone(
+                    let mut start = fell_core::compose::start_reply_in_zone(
                         kind, &parent, &from, &own, offset, &roles,
                     );
+                    if let Some(excerpt) = &excerpt {
+                        start.parts.quote_excerpt(&parent, offset, excerpt);
+                    }
                     if start.parts.reply_to_unverified {
                         let id = parent.headers.message_id;
                         let _ = this.update(cx, |inbox, cx| {
@@ -19492,6 +19500,58 @@ mod tests {
             })
             .unwrap();
         (app, inbox)
+    }
+
+    #[test]
+    fn a_reply_quotes_selected_text_only_from_its_own_message() {
+        use super::{BodyBlock, Pane, Rich};
+
+        let (mut app, inbox) = pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        let id = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = Rich::Plain;
+                message.body.blocks =
+                    vec![BodyBlock::Text("Ships on Monday from the harbour.".into())];
+                let id = message.id.clone();
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                cx.notify();
+                id
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, window, _| {
+                let everywhere = gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(10_000.), gpui::px(10_000.)),
+                };
+                assert!(inbox.reader_selection.start_visual(&id, everywhere));
+                inbox.reader_selection.visual_move(
+                    crate::render::SelectionMove::WordEnd,
+                    1,
+                    window,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.reply_excerpt(&id).as_deref(), Some("Ships"));
+                // A reply to another message quotes all of it.
+                assert_eq!(inbox.reply_excerpt("another message"), None);
+            })
+            .unwrap();
     }
 
     #[test]

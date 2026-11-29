@@ -291,8 +291,9 @@ pub(crate) fn confirm_synced_sends(
 const UPSERT_COMPOSE: &str = "INSERT INTO compose_drafts (
         id, account_id, from_addr, to_addrs, cc_addrs, bcc_addrs,
         subject, body, in_reply_to, identities, owner, updated_unix,
-        references_header, quote_text, quote_html, reply_to_unverified, managed_signature
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        references_header, quote_text, quote_html, reply_to_unverified, managed_signature,
+        quote_excerpt
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
      ON CONFLICT(id) DO UPDATE SET
         from_addr = excluded.from_addr,
         to_addrs = excluded.to_addrs,
@@ -310,6 +311,8 @@ const UPSERT_COMPOSE: &str = "INSERT INTO compose_drafts (
             THEN compose_drafts.quote_text ELSE excluded.quote_text END,
         quote_html = CASE WHEN excluded.quote_html = ''
             THEN compose_drafts.quote_html ELSE excluded.quote_html END,
+        quote_excerpt = CASE WHEN excluded.quote_html = ''
+            THEN compose_drafts.quote_excerpt ELSE excluded.quote_excerpt END,
         reply_to_unverified = compose_drafts.reply_to_unverified OR excluded.reply_to_unverified,
         managed_signature = excluded.managed_signature
      WHERE compose_drafts.discarded_action_id IS NULL";
@@ -340,6 +343,7 @@ fn save_compose_in(
             draft.reply.quote_html,
             draft.reply.reply_to_unverified,
             draft.managed_signature,
+            draft.reply.quote_excerpt,
         ],
     )?;
     if written == 0 {
@@ -747,7 +751,8 @@ impl Store {
             .query_row(
                 "SELECT account_id, from_addr, to_addrs, cc_addrs, bcc_addrs,
                         subject, body, in_reply_to, identities, owner,
-                        references_header, quote_text, quote_html, reply_to_unverified, managed_signature
+                        references_header, quote_text, quote_html, reply_to_unverified, managed_signature,
+                        quote_excerpt
                  FROM compose_drafts WHERE id = ?1 AND discarded_action_id IS NULL",
                 params![id],
                 |row| {
@@ -767,6 +772,7 @@ impl Store {
                             quote_text: row.get(11)?,
                             quote_html: row.get(12)?,
                             reply_to_unverified: row.get(13)?,
+                            quote_excerpt: row.get(15)?,
                         },
                         row.get::<_, Option<String>>(14)?,
                     ))
@@ -1853,6 +1859,59 @@ mod tests {
         assert_eq!(loaded.body, "![chart](chart.png)\n");
         assert_eq!(loaded.files[0].bytes, b"png");
         assert_eq!(loaded.fields.to, vec!["ada@example.com".to_string()]);
+    }
+
+    #[test]
+    fn a_quoted_selection_stays_marked_through_saves() {
+        let store = Store::open_in_memory().unwrap();
+        let account = Account {
+            id: AccountId("a".into()),
+            display_name: "Jon".into(),
+            email: "jon@example.com".into(),
+            backend_kind: BackendKind::Bridge,
+        };
+        store.upsert_account(&account).unwrap();
+        let draft = |reply: super::super::ReplyParts| StoredCompose {
+            id: "d1".into(),
+            account_id: account.id.clone(),
+            fields: DraftFields {
+                from: "jon@example.com".into(),
+                to: vec!["ada@example.com".into()],
+                subject: "Re: Q3".into(),
+                ..DraftFields::default()
+            },
+            body: "Yes.\n".into(),
+            files: Vec::new(),
+            identities: vec!["jon@example.com".into()],
+            managed_signature: None,
+            owner: String::new(),
+            reply,
+        };
+        store
+            .save_compose(&draft(super::super::ReplyParts {
+                quote_text: "On a day, Ada wrote:\n> the part\n".into(),
+                quote_html: "<p>On a day, Ada wrote:</p><blockquote><p>the part</p></blockquote>"
+                    .into(),
+                quote_excerpt: true,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(
+            store
+                .load_compose("d1")
+                .unwrap()
+                .unwrap()
+                .reply
+                .quote_excerpt
+        );
+        // A later save without the quote keeps it, and keeps it marked.
+        store.save_compose(&draft(Default::default())).unwrap();
+        let loaded = store.load_compose("d1").unwrap().unwrap();
+        assert_eq!(
+            loaded.reply.quote_text,
+            "On a day, Ada wrote:\n> the part\n"
+        );
+        assert!(loaded.reply.quote_excerpt);
     }
 
     #[test]
