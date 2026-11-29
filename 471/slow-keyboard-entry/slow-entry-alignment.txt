@@ -1,0 +1,5 @@
+slow-old-text dy counts [(-167, 52), (-165, 1), (-164, 3), (-160, 1), (-154, 2), (-149, 1), (-139, 1), (-121, 2), (-106, 1), (-94, 2), (-69, 1), (-35, 1), (0, 57)] last (125, -167, 0.84) max error 0.88
+slow-fixed-text dy counts [(0, 138)] last (138, 0, 0.71) max error 0.71
+slow-fixed-gap dy counts [(0, 126)] last (126, 0, 0.79) max error 0.79
+slow-fixed-light dy counts [(0, 138)] last (138, 0, 0.82) max error 0.82
+slow-fixed-narrow dy counts [(0, 138)] last (138, 0, 0.92) max error 0.93
