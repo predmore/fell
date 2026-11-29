@@ -2545,13 +2545,13 @@ mod tests {
             )
             .unwrap();
             shift.begin_frame(now);
-            for elapsed in [0, 16, 60, 120] {
+            for elapsed in [0, 16, 32, 60, 120] {
                 let at = later(now, elapsed);
                 let c = shift.row("c", first_slot, 68.0, None, at);
                 let d = shift.row("d", first_slot + 68.0, 68.0, None, at);
                 assert_eq!(c, d);
                 assert_eq!(c.opacity, 1.0);
-                if elapsed == 0 {
+                if elapsed <= 16 {
                     assert_eq!(c.dy, dy);
                 } else if elapsed == 120 {
                     assert_eq!(c.dy, 0.0);
@@ -2586,7 +2586,7 @@ mod tests {
             .unwrap();
             shift.begin_frame(now);
             assert!(68.0 + dy + 68.0 <= tracked_top.min(0.0));
-            for elapsed in [0, 16, 60, 120] {
+            for elapsed in [0, 16, 32, 60, 120] {
                 let at = later(now, elapsed);
                 let a = shift.row("a", 0.0, 68.0, None, at);
                 let b = shift.row("b", 68.0, 68.0, None, at);
@@ -2594,7 +2594,7 @@ mod tests {
                 assert_eq!(a, b);
                 assert_eq!(a.opacity, 1.0);
                 assert!(b.dy <= c.dy, "the incoming rows stay above the tracked row");
-                if elapsed == 0 {
+                if elapsed <= 16 {
                     assert_eq!(a.dy, dy);
                 } else if elapsed == 120 {
                     assert_eq!(a.dy, 0.0);

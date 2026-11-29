@@ -6662,7 +6662,10 @@ impl Render for Inbox {
                 || (visible_overlay == Overlay::Folders
                     && self.session.folder_intent == FolderIntent::Move))
         {
-            self.picker_web.clone_from(&web);
+            self.picker_web = web
+                .iter()
+                .map(|(id, frame)| (id.clone(), frame.retained()))
+                .collect();
         } else if !picker_exiting {
             self.picker_web.clear();
         }

@@ -84,6 +84,7 @@ struct NativeWrapping {
     prepared: Rc<Cell<usize>>,
 }
 
+#[derive(Clone)]
 pub(super) struct ContinuationBatch {
     pub blocks: std::ops::Range<usize>,
     prepared: Rc<Cell<usize>>,
@@ -693,6 +694,17 @@ impl Frame {
             }
             Body::Native if self.offer_wide => Some("Wide view"),
             _ => None,
+        }
+    }
+
+    /// Keep the rendered layers without measuring or warming a frozen copy.
+    pub(super) fn retained(&self) -> Self {
+        Self {
+            renderer_painted: None,
+            continuation: None,
+            continuation_batch: None,
+            height: None,
+            ..self.clone()
         }
     }
 
@@ -3020,6 +3032,11 @@ mod tests {
             let mut warmed = 0;
             loop {
                 let frame = render(inbox, cx, loading_at);
+                let retained = frame.retained();
+                assert!(retained.body.same_as(&frame.body));
+                assert!(retained.continuation_batch.is_none());
+                assert!(retained.continuation.is_none());
+                assert!(retained.height.is_none());
                 let Some(batch) = frame.continuation_batch else {
                     assert!(matches!(frame.body, Body::Native));
                     assert!(frame.continuation.is_some());
