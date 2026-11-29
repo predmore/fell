@@ -507,7 +507,9 @@ impl Leaf {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines.len(),
             Lines::Pre { rows, .. } => rows.len(),
-            Lines::Snapshot(_) => unreachable!("snapshot uses measured rectangles"),
+            // Snapshot text has no lines of its own here: as one line, so
+            // anything asking for lines gets an answer rather than a panic.
+            Lines::Snapshot(_) => 1,
         }
     }
 
@@ -515,7 +517,7 @@ impl Leaf {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines[line].range.clone(),
             Lines::Pre { rows, .. } => rows[line].0.clone(),
-            Lines::Snapshot(_) => unreachable!("snapshot uses measured rectangles"),
+            Lines::Snapshot(_) => 0..self.text.len(),
         }
     }
 
@@ -1156,8 +1158,17 @@ impl State {
                 .is_some_and(|at| self.leaves[at].group == group);
             if on_group && let Some((at, hit)) = self.hit(event.position, group.as_ref(), window) {
                 let head = self.point(at, hit.caret);
+                // Into web view text, which has no lines for the keys:
+                // whole lines become characters and visual mode ends.
+                let keyed = self.leaves[at].keyed();
+                if !keyed {
+                    self.visual = None;
+                }
                 if let Some(current) = self.current.as_mut() {
                     current.head = head;
+                    if !keyed && current.unit == Unit::Line {
+                        current.unit = Unit::Char;
+                    }
                     // The pointer sets a caret, not a character.
                     if current.unit == Unit::Char {
                         current.inclusive = false;

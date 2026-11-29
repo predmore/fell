@@ -1245,3 +1245,117 @@ fn check_snapshot_selection(wide: bool) {
     click(&mut window, start, 1);
     window.update(|_, cx| assert_eq!(cx.global::<OpenedLinks>().0[0].as_ref(), TARGET));
 }
+
+#[test]
+fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
+    use crate::render::{
+        web_snapshot,
+        webview::{Snapshot, SnapshotText},
+    };
+    use std::sync::Arc;
+
+    // One message holding native text and a web snapshot, as a mixed body
+    // could.
+    struct Mixed {
+        doc: StyledDocument,
+        state: ReaderSelection,
+        picture: Snapshot,
+        gallery: ImageGallery,
+    }
+
+    impl gpui::Render for Mixed {
+        fn render(&mut self, window: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let palette = ThemeKind::Light.palette();
+            let markers = ListMarkerFont::new(window, window.text_style(), None);
+            let native = document_column(&self.doc, &palette, false, &self.gallery, 360., &markers);
+            let web = web_snapshot(
+                &self.picture,
+                240.,
+                0xffffff,
+                0x222222,
+                Some(("message", 0x2244cc)),
+                None,
+                (300., None),
+            );
+            let body = div().flex().flex_col().child(native).child(web);
+            div().size_full().p(px(20.)).child(Scope::new(
+                self.state.clone(),
+                group("message", body.into_any_element()).into_any_element(),
+                (Instant::now(), Motion::new(false)),
+                0x99bbff,
+                None,
+            ))
+        }
+    }
+
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shared = state.clone();
+    let handle = app.add_window(move |_, _| Mixed {
+        doc: html_to_document("<p>Native first line.</p><p>Native second line.</p>"),
+        state: shared,
+        gallery: ImageGallery::default(),
+        picture: Snapshot {
+            image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                image::Frame::new(image::RgbaImage::new(2, 2))
+            ])),
+            width: 800.,
+            height: 220.,
+            css_width: 800.,
+            wide: false,
+            clipped: false,
+            document_height: 220.,
+            resume_heading: None,
+            last_row_color: None,
+            links: Arc::new([]),
+            text: Some(Arc::new(SnapshotText::fixture(
+                r#"[{"quote":0,"list":0,"line":false,"runs":[
+                    {"before":"","text":"Web","rects":[[400,20,56,24]],"rtl":false},
+                    {"before":" ","text":"words","rects":[[462,20,100,24]],"rtl":false}
+                ]}]"#,
+            ))),
+            fallback_links: Arc::new([]),
+            scroll_anchors: Arc::default(),
+        },
+    });
+    let mut window = VisualTestContext::from_window(handle.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    state.set_visual_kind(VisualKind::Line);
+    assert_eq!(state.text().as_deref(), Some("Native first line."));
+    let web = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .find(|leaf| !leaf.keyed())
+            .map(|leaf| leaf.bounds)
+            .expect("the snapshot registers its text")
+    };
+    // On "words": its rectangle's middle in the page, scaled to the width
+    // the snapshot is drawn at.
+    let scale = web.size.width / px(800.);
+    let on_web = point(web.left() + px(512.) * scale, web.top() + px(32.) * scale);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: on_web,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: on_web,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    // Visual mode ends, the selection runs from the native text into the
+    // web text, and nothing asked a snapshot for lines it does not have.
+    assert_eq!(state.visual(), None);
+    let text = state.text().unwrap();
+    assert!(text.starts_with("Native first line."), "{text:?}");
+    assert!(text.contains("Native second line."), "{text:?}");
+    assert!(text.contains("Web"), "{text:?}");
+}
