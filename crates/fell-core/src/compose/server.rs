@@ -7,8 +7,9 @@ use crate::{Result, Store, diagnostic, outbox};
 
 pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
 
-pub const SERVER_DRAFT_SAVE_FAILED: &str = "Not on server · kept in Fell · edit to retry";
-pub const SERVER_DRAFT_SAVE_RETRYING: &str = "Not on server · kept in Fell · retrying";
+pub const SERVER_DRAFT_SAVE_FAILED: &str = "Draft not on server · kept in Fell · edit to retry";
+pub const SERVER_DRAFT_SAVE_RETRYING: &str = "Draft not on server · kept in Fell · retrying";
+pub const SERVER_DRAFT_SAVE_DELAYED: &str = "Draft not on server · kept in Fell · still saving";
 
 /// What the writer saved for one exact editor revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub enum SaveReceipt {
 pub enum DraftSaveStatus {
     Local,
     Server,
+    ServerDelayed,
     ServerRetrying,
     ServerFailed,
 }
@@ -30,6 +32,7 @@ pub enum DraftSaveStatus {
 impl DraftSaveStatus {
     pub fn warning(self) -> Option<&'static str> {
         match self {
+            Self::ServerDelayed => Some(SERVER_DRAFT_SAVE_DELAYED),
             Self::ServerRetrying => Some(SERVER_DRAFT_SAVE_RETRYING),
             Self::ServerFailed => Some(SERVER_DRAFT_SAVE_FAILED),
             _ => None,
@@ -65,7 +68,7 @@ impl Store {
         draft: &str,
         digest: &[u8; 32],
     ) -> Result<Option<DraftSaveStatus>> {
-        outbox::drafts::save_status(self, account, draft, digest)
+        outbox::drafts::save_status(self, account, draft, digest, false)
     }
 }
 
@@ -164,18 +167,9 @@ fn queue_if_enabled(
         return Ok(SaveReceipt::Local);
     }
     let fields = &draft.fields;
-    if fields.subject.is_empty()
-        && draft.body.trim().is_empty()
-        && fields.to.is_empty()
-        && fields.cc.is_empty()
-        && fields.bcc.is_empty()
-        && fields.attachments.is_empty()
-        && fields.in_reply_to.is_none()
-    {
+    if !has_content(draft) && !outbox::drafts::has_copy(store, &draft.account_id, &draft.id)? {
         // Closing a fresh, untouched compose window does not create server mail.
-        if !outbox::drafts::has_copy(store, &draft.account_id, &draft.id)? {
-            return Ok(SaveReceipt::Pending);
-        }
+        return Ok(SaveReceipt::Pending);
     }
     let closure = workspace::resolve_closure(folder, fields, &draft.body);
     if closure.issues.iter().any(|issue| issue.blocks_send) {
@@ -194,6 +188,17 @@ fn queue_if_enabled(
         wake();
     }
     Ok(SaveReceipt::Server(digest))
+}
+
+pub(super) fn has_content(draft: &StoredCompose) -> bool {
+    let fields = &draft.fields;
+    !fields.subject.is_empty()
+        || !draft.body.trim().is_empty()
+        || !fields.to.is_empty()
+        || !fields.cc.is_empty()
+        || !fields.bcc.is_empty()
+        || !fields.attachments.is_empty()
+        || fields.in_reply_to.is_some()
 }
 
 pub(crate) fn server_draft_payload(

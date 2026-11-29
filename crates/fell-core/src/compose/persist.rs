@@ -52,10 +52,12 @@ pub struct DraftSummary {
     pub updated_unix: i64,
     /// A send that may have gone out. Sent drafts are not listed.
     pub maybe_sent: bool,
-    /// With write-back enabled, this draft's current content has no confirmed server copy.
+    /// A server save is late, retrying or has failed.
     pub not_on_server: bool,
     /// The save for this content failed and no retry is queued.
     pub server_save_failed: bool,
+    /// The exact Markdown and frontmatter saved in the mailbox.
+    pub saved_text_digest: Option<[u8; 32]>,
     /// What a reply answers, when the mailbox still holds the original.
     pub reply_context: Option<super::ReplyContext>,
     /// Whose message a forward passes on.
@@ -65,6 +67,13 @@ pub struct DraftSummary {
     /// Names the mailbox already has for the draft's recipients, from mail
     /// they sent, by lowercase address. A name is never made up.
     pub known_names: std::collections::BTreeMap<String, String>,
+}
+
+impl DraftSummary {
+    pub fn matches_saved_text(&self, text: &str) -> Option<bool> {
+        self.saved_text_digest
+            .map(|digest| digest == super::digest::sha256(text.as_bytes()))
+    }
 }
 
 /// Agent hunks waiting for review, and the serialized draft their byte
@@ -822,13 +831,11 @@ impl Store {
                         WHERE c.account_id = d.account_id AND c.draft_id = d.id)
                       OR EXISTS (SELECT 1 FROM server_outbox o
                         WHERE o.account_id = d.account_id AND o.draft_id = d.id
-                          AND o.kind = 'append_draft' AND o.placed_uid IS NOT NULL)),
-                    ?4 AND EXISTS (SELECT 1 FROM compose_attachments a WHERE a.draft_id = d.id),
-                    ?4 AND EXISTS (SELECT 1 FROM server_outbox o
-                        WHERE o.account_id = d.account_id AND o.draft_id = d.id
-                          AND o.kind = 'append_draft')
+                          AND o.kind = 'append_draft')),
+                    CASE WHEN ?4 THEN f.edit_digest END
              FROM compose_drafts d
              LEFT JOIN compose_send s ON s.account_id = d.account_id AND s.draft_id = d.id
+             LEFT JOIN server_draft_failures f ON f.draft_id = d.id
              WHERE d.account_id = ?1
                AND d.discarded_action_id IS NULL
                AND IFNULL(s.state, ?2) != ?3
@@ -848,8 +855,7 @@ impl Store {
                     in_reply_to.unwrap_or_default(),
                     quote_text.unwrap_or_default(),
                     row.get::<_, bool>(12)?,
-                    row.get::<_, bool>(13)?,
-                    row.get::<_, bool>(14)?,
+                    row.get::<_, Option<Vec<u8>>>(13)?,
                     DraftSummary {
                         id: row.get(0)?,
                         from: row.get(1)?,
@@ -864,6 +870,7 @@ impl Store {
                         maybe_sent: state.is_some_and(|state| state != SEND_CLEAR),
                         not_on_server: false,
                         server_save_failed: false,
+                        saved_text_digest: None,
                         reply_context: None,
                         forwarded: None,
                         in_reply_to: None,
@@ -876,30 +883,34 @@ impl Store {
         // The drafts list is short; each reply reads its original as the
         // compose window does, so the two say the same thing.
         let mut drafts = Vec::with_capacity(rows.len());
-        for (in_reply_to, quote_text, has_copy, has_files, attempted, mut draft) in rows {
-            if write_back && !draft.maybe_sent {
-                draft.not_on_server = if has_copy || attempted {
-                    // The existing digest also identifies drafts saved by older versions.
-                    // Compare it with the copy and outbox for this revision.
-                    if let Some(current) = self.load_compose(&draft.id)? {
-                        let digest = super::server::digest(&current, &current.files);
-                        let status =
-                            self.server_draft_save_status(account_id, &draft.id, &digest)?;
-                        draft.server_save_failed = status == Some(DraftSaveStatus::ServerFailed);
-                        status != Some(DraftSaveStatus::Server)
-                    } else {
-                        false
-                    }
-                } else {
-                    draft.owner.is_empty()
-                        && (!draft.subject.is_empty()
-                            || !draft.body.trim().is_empty()
-                            || !draft.to.is_empty()
-                            || !draft.cc.is_empty()
-                            || !draft.bcc.is_empty()
-                            || !in_reply_to.is_empty()
-                            || has_files)
-                };
+        for (in_reply_to, quote_text, attempted, local_failure, mut draft) in rows {
+            let failed = local_failure.and_then(|digest| <[u8; 32]>::try_from(digest).ok());
+            if let Some(failed) = failed.filter(|_| !draft.maybe_sent)
+                && let Some(review) = self.load_compose_review(&draft.id)?
+                && super::digest::sha256(review.text.as_bytes()) == failed
+            {
+                draft.server_save_failed = true;
+                draft.not_on_server = true;
+                draft.saved_text_digest = Some(failed);
+            } else if attempted
+                && !draft.maybe_sent
+                && let Some(current) = self.load_compose(&draft.id)?
+            {
+                let digest = super::server::digest(&current, &current.files);
+                let status = crate::outbox::drafts::save_status(
+                    self,
+                    account_id,
+                    &draft.id,
+                    &digest,
+                    super::server::has_content(&current),
+                )?;
+                draft.server_save_failed = status == Some(DraftSaveStatus::ServerFailed);
+                draft.not_on_server = status.is_some_and(|status| status.warning().is_some());
+                if draft.server_save_failed {
+                    draft.saved_text_digest = self
+                        .load_compose_review(&draft.id)?
+                        .map(|review| super::digest::sha256(review.text.as_bytes()));
+                }
             }
             if !in_reply_to.trim().is_empty() {
                 draft.reply_context = self

@@ -24,6 +24,11 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
              mailbox TEXT NOT NULL,
              UNIQUE (account_id, mailbox)
          );
+         CREATE TABLE IF NOT EXISTS server_draft_failures (
+             draft_id TEXT PRIMARY KEY,
+             edit_digest BLOB NOT NULL,
+             FOREIGN KEY(draft_id) REFERENCES compose_drafts(id) ON DELETE CASCADE
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS discarded_server_draft_copies (
              account_id TEXT NOT NULL,
              action_id INTEGER NOT NULL,
@@ -40,6 +45,28 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A local problem can reject a save before there is an APPEND to track.
+pub(crate) fn record_local_failure(
+    store: &Store,
+    draft: &str,
+    edit_digest: Option<[u8; 32]>,
+) -> Result<()> {
+    let conn = store.connection();
+    if let Some(digest) = edit_digest {
+        conn.execute(
+            "INSERT INTO server_draft_failures (draft_id, edit_digest) VALUES (?1, ?2)
+             ON CONFLICT(draft_id) DO UPDATE SET edit_digest = excluded.edit_digest",
+            params![draft, digest],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM server_draft_failures WHERE draft_id = ?1",
+            [draft],
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Copy {
     /// Raw IMAP mailbox name.
@@ -53,35 +80,49 @@ pub(crate) fn save_status(
     account: &AccountId,
     draft: &str,
     digest: &[u8; 32],
+    show_replacement: bool,
 ) -> Result<Option<crate::compose::DraftSaveStatus>> {
     use crate::compose::DraftSaveStatus;
+    const SAVE_LATE_SECONDS: i64 = 10;
     let conn = store.connection();
-    let (state, confirmed): (Option<String>, bool) = conn
+    let (state, confirmed, replacing_failure): (Option<String>, bool, bool) = conn
         .prepare_cached(
             "SELECT (SELECT CASE WHEN o.state = 'pending' AND o.placed_uid IS NOT NULL THEN 'placed'
                                  WHEN o.state = 'pending' AND (o.error != '' OR
                                     (SELECT (p.state = 'pending' AND p.sent AND p.placed_uid IS NULL)
-                                            OR (p.state = 'dropped' AND p.append_checks > 0)
+                                            OR (p.state = 'dropped' AND
+                                                (p.append_checks > 0 OR p.draft_digest != o.draft_digest))
                                      FROM server_outbox p
                                      WHERE p.account_id = o.account_id AND p.draft_id = o.draft_id
                                        AND p.generation = o.generation AND p.kind = 'append_draft'
                                        AND p.id < o.id ORDER BY p.id DESC LIMIT 1))
-                                 THEN 'retrying' ELSE o.state END
+                                 THEN 'retrying'
+                                 WHEN o.state = 'pending' AND o.created_unix <= ?5 THEN 'delayed'
+                                 ELSE o.state END
                     FROM server_outbox o WHERE o.account_id = ?1 AND o.draft_id = ?2
                     AND o.kind = 'append_draft' AND o.draft_digest = ?3 AND o.generation = ?4
                     ORDER BY o.id DESC LIMIT 1),
                 EXISTS (SELECT 1 FROM server_draft_copies
-                    WHERE account_id = ?1 AND draft_id = ?2 AND digest = ?3)",
+                    WHERE account_id = ?1 AND draft_id = ?2 AND digest = ?3),
+                ?6 AND COALESCE((SELECT o.state = 'dropped' AND o.draft_digest != ?3
+                    FROM server_outbox o WHERE o.account_id = ?1 AND o.draft_id = ?2
+                    AND o.kind = 'append_draft' AND o.generation = ?4
+                    ORDER BY o.id DESC LIMIT 1), 0)",
         )?
         .query_row(
-            params![account.as_str(), draft, digest, generation(conn, account)?],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            params![
+                account.as_str(), draft, digest, generation(conn, account)?,
+                now_unix() - SAVE_LATE_SECONDS, show_replacement,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
     Ok(match state.as_deref() {
         _ if confirmed => Some(DraftSaveStatus::Server),
         Some("placed") => Some(DraftSaveStatus::Server),
         Some("dropped") => Some(DraftSaveStatus::ServerFailed),
         Some("retrying") => Some(DraftSaveStatus::ServerRetrying),
+        Some("delayed") => Some(DraftSaveStatus::ServerDelayed),
+        None if replacing_failure => Some(DraftSaveStatus::ServerRetrying),
         _ => None,
     })
 }

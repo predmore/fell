@@ -2328,7 +2328,13 @@ impl Store {
                 let html = parts.as_ref().and_then(|parts| parts.html.as_deref());
                 let (body, html_snippet) =
                     if html.is_some_and(|html| html.len() as u64 > STORE_PREPARE_BYTES) {
-                        (None, Some(row.get(7)?))
+                        // A plain alternative is already editable. Keep the
+                        // size limit for previews that require parsing HTML.
+                        if let Some(plain) = parts.as_ref().and_then(Self::plain_draft_part) {
+                            (Some(plain.to_owned()), None)
+                        } else {
+                            (None, Some(row.get(7)?))
+                        }
                     } else {
                         let body = Self::editable_draft_text(parts.as_ref(), fallback.as_deref());
                         let snippet = if body.is_none() {
@@ -2385,11 +2391,8 @@ impl Store {
             return None;
         }
         Some(
-            parts
-                .plain
-                .as_ref()
-                .filter(|plain| !plain.trim().is_empty())
-                .cloned()
+            Self::plain_draft_part(parts)
+                .map(str::to_owned)
                 .or_else(|| {
                     parts
                         .html
@@ -2398,6 +2401,13 @@ impl Store {
                 })
                 .unwrap_or_else(|| fallback.unwrap_or_default().to_owned()),
         )
+    }
+
+    fn plain_draft_part(parts: &crate::MessageParts) -> Option<&str> {
+        parts
+            .plain
+            .as_deref()
+            .filter(|plain| !plain.trim().is_empty())
     }
 
     /// One window of the list [`Store::folder_threads`] returns, whether the
