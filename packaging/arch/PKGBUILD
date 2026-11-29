@@ -1,0 +1,62 @@
+# Fell for Arch Linux and Omarchy.
+#
+# This repackages a release tarball: the binaries are the same files the
+# tarball and AppImage carry, already tested on Ubuntu and clean Arch.
+# packaging/arch/package.sh stages the tarball contents next to this file and
+# sets FELL_PKGVER, so run that script instead of calling makepkg directly.
+
+pkgname=fell
+pkgver=${FELL_PKGVER:?run packaging/arch/package.sh}
+pkgrel=1
+pkgdesc='Keyboard-first native mail client, with an MCP server for agents'
+arch=(x86_64 aarch64)
+url='https://github.com/predmore/fell'
+license=(MIT)
+# fell links the GTK and WebKitGTK stack and libxkbcommon, loads Wayland and
+# Vulkan at runtime, and opens links and files with xdg-open. fell-mcp needs
+# only glibc and gcc-libs. packaging/arch/check.sh checks this list on a
+# clean installation.
+depends=(
+  cairo
+  gcc-libs
+  glib2
+  glibc
+  gtk3
+  hicolor-icon-theme
+  libsoup3
+  libxkbcommon
+  vulkan-driver
+  vulkan-icd-loader
+  wayland
+  webkit2gtk-4.1
+  xdg-utils
+)
+optdepends=(
+  'org.freedesktop.secrets: keep account passwords in the desktop keyring'
+  'xdg-terminal-exec: open the diagnostic report in $EDITOR in a terminal'
+)
+install=fell.install
+# Ship the tested release binaries byte for byte.
+options=(!strip !debug)
+source=(
+  fell
+  fell-mcp
+  dev.predmore.fell.desktop
+  dev.predmore.fell.compose.desktop
+  dev.predmore.fell.png
+  dev.predmore.fell.svg
+  LICENSE
+)
+# Local files staged from a release tarball that package.sh has checked.
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
+
+package() {
+  install -Dm755 -t "$pkgdir/usr/bin" fell fell-mcp
+  install -Dm644 -t "$pkgdir/usr/share/applications" \
+    dev.predmore.fell.desktop dev.predmore.fell.compose.desktop
+  install -Dm644 dev.predmore.fell.png \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/dev.predmore.fell.png"
+  install -Dm644 dev.predmore.fell.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.predmore.fell.svg"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+}

@@ -22,9 +22,21 @@ crates/fell           GPUI app (Wayland window, one message body)
 crates/fell-mcp       MCP server (search / read / triage / review drafts; no send)
 ```
 
+## Install on Arch Linux and Omarchy
+
+Fell has a signed pacman repository for `x86_64` and `aarch64`. Import the key and add the repository as the [Arch install guide](packaging/arch/README.md) shows:
+
+```ini
+[fell]
+SigLevel = Required DatabaseRequired
+Server = https://predmore.github.io/fell/pacman/$arch
+```
+
+Then run `sudo pacman -Syu fell`. Later updates arrive with `pacman -Syu`. Each release also has a `fell-<version>-1-<arch>.pkg.tar.zst` with its signature, which you can install with `sudo pacman -U`. If you installed Fell by hand before, the guide shows how to retire those copies without touching your mail and settings.
+
 ## Install from GitHub Releases
 
-Install WebKitGTK 4.1 from your distro first. Use `sudo pacman -S webkit2gtk-4.1` on Arch or `sudo apt install libwebkit2gtk-4.1-0` on Debian and Ubuntu. Download the tarball or AppImage from [GitHub Releases](https://github.com/predmore/fell/releases). Pick `x86_64` for amd64 or `aarch64` for arm64.
+The tarball and AppImage work on any distribution. Install WebKitGTK 4.1 from your distro first. Use `sudo pacman -S webkit2gtk-4.1` on Arch or `sudo apt install libwebkit2gtk-4.1-0` on Debian and Ubuntu. Download the tarball or AppImage from [GitHub Releases](https://github.com/predmore/fell/releases). Pick `x86_64` for amd64 or `aarch64` for arm64.
 
 To download and verify the latest stable tarball with the GitHub CLI, run the following in an empty directory on either architecture.
 
