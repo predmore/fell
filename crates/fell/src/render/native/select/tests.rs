@@ -1250,8 +1250,9 @@ fn check_snapshot_selection(wide: bool) {
     window.update(|_, cx| assert_eq!(cx.global::<OpenedLinks>().0[0].as_ref(), TARGET));
 }
 
-#[test]
-fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
+/// One message holding native paragraphs and a web view snapshot with
+/// "Web words", as a mixed body could.
+fn mixed_reader() -> (TestAppContext, VisualTestContext, ReaderSelection) {
     use crate::render::{
         web_snapshot,
         webview::{Snapshot, SnapshotText},
@@ -1324,6 +1325,12 @@ fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
     });
     let mut window = VisualTestContext::from_window(handle.into(), &app);
     window.update(|window, cx| window.draw(cx).clear());
+    (app, window, state)
+}
+
+#[test]
+fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
+    let (_app, mut window, state) = mixed_reader();
     assert!(state.start_visual("message", whole()));
     window.update(|window, cx| window.draw(cx).clear());
     state.set_visual_kind(VisualKind::Line);
@@ -1872,4 +1879,63 @@ fn a_drag_along_a_paragraph_gap_selects_nothing() {
         point(leaves[1].left() + px(40.), y),
     );
     assert_eq!(state.text(), None);
+}
+
+/// The middle of "words" in `mixed_reader`'s snapshot, on screen.
+fn web_words(state: &ReaderSelection) -> Point<Pixels> {
+    let web = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .find(|leaf| !leaf.keyed())
+            .map(|leaf| leaf.bounds)
+            .expect("the snapshot registers its text")
+    };
+    let scale = web.size.width / px(800.);
+    point(web.left() + px(512.) * scale, web.top() + px(32.) * scale)
+}
+
+#[test]
+fn v_leaves_a_selection_in_web_view_text_alone() {
+    let (_app, mut window, state) = mixed_reader();
+    click(&mut window, web_words(&state), 2);
+    assert_eq!(state.text().as_deref(), Some("words"));
+    // Visual mode can't walk web view text: `v` neither starts nor replaces
+    // the selection with one native character.
+    assert!(!state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.visual(), None);
+    assert_eq!(state.text().as_deref(), Some("words"));
+}
+
+#[test]
+fn shift_click_from_visual_lines_into_web_text_keeps_the_whole_anchor_line() {
+    let (_app, mut window, state) = mixed_reader();
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // The anchor mid-line, on "first"; the head at the line's start.
+    moved(&mut window, &state, Move::WordNext, 1);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::LineStart, 1);
+    state.set_visual_kind(VisualKind::Line);
+    assert_eq!(state.text().as_deref(), Some("Native first line."));
+    let on_web = web_words(&state);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: on_web,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: on_web,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+    });
+    let text = state.text().unwrap();
+    // The whole anchor line stays, not just from "first" on.
+    assert!(text.starts_with("Native first line."), "{text:?}");
+    assert!(text.contains("Web"), "{text:?}");
 }

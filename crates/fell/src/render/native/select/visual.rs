@@ -235,8 +235,18 @@ impl State {
     }
 
     pub(super) fn start_visual(&mut self, group: &str, viewport: Bounds<Pixels>) -> bool {
+        let selected = self
+            .current
+            .as_ref()
+            .and_then(|current| self.span_of(current))
+            .is_some_and(|(start, end)| start != end);
         if self.adopt_visual() {
             return true;
+        }
+        // A selection visual mode can't take over (it touches web view
+        // text) stays as it is; a fresh start is only for no selection.
+        if selected {
+            return false;
         }
         self.start_visual_in(group, viewport)
     }

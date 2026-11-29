@@ -343,6 +343,14 @@ impl Inbox {
     /// Why `v` found nothing to select: a message in the web view selects
     /// in the native view (`w`); otherwise it has no text.
     fn visual_miss_toast(&self) -> crate::model::Toast {
+        // A selection is there but runs into web view text, which visual
+        // mode can't walk: it stays, and the notice says why.
+        if self.reader_selection.is_active() {
+            return crate::model::Toast::plain(
+                "Visual mode can't extend a selection in Web view text",
+                false,
+            );
+        }
         let web = self
             .session
             .messages

@@ -1281,10 +1281,22 @@ impl State {
                         let after = visual::next_grapheme(&self.leaves[leaf].text, offset);
                         (self.point(leaf, offset), self.point(leaf, after))
                     });
+                // Whole lines into web view text become characters: the
+                // stationary end keeps its whole line, not just one point.
+                let anchor_line = self
+                    .current
+                    .as_ref()
+                    .filter(|current| !keyed && current.unit == Unit::Line)
+                    .and_then(|current| self.resolve(&current.anchor.0))
+                    .map(|(leaf, offset)| {
+                        let line = self.leaves[leaf].line_of(offset).1;
+                        (self.point(leaf, line.start), self.point(leaf, line.end))
+                    });
                 if let Some(current) = self.current.as_mut() {
                     current.head = head;
-                    if !keyed && current.unit == Unit::Line {
+                    if let Some(line) = anchor_line {
                         current.unit = Unit::Char;
+                        current.anchor = line;
                     }
                     if current.unit == Unit::Char {
                         current.inclusive = false;
