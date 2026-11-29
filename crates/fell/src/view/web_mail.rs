@@ -1595,6 +1595,7 @@ impl Reader {
         self.pending = None;
         let allowed = Arc::new(AtomicBool::new(key.images));
         let permission = allowed.clone();
+        let reuse = self.native_images.rasters_for(&key);
         let fetch = key.clone();
         let install = key.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -1618,6 +1619,7 @@ impl Reader {
                             &fetch.mail,
                             fetch.scheme,
                             fetch.text.as_ref(),
+                            reuse.as_deref(),
                             || permission.load(Ordering::Acquire),
                         );
                         (html, result.err())
@@ -3647,7 +3649,7 @@ mod tests {
             );
 
             // A malformed URL produces a retryable failure before any fetch.
-            let (_, failure) =
+            let (_, _, failure) =
                 remote_images::native_page(&["not a URL".into()], Default::default(), || true);
             shown.prompt = Some(Prompt::NativeUnavailable {
                 verified: true,
@@ -3687,7 +3689,7 @@ mod tests {
                 .unwrap()
                 .banner_visible
                 .set(Some(false));
-            let (_, failure) =
+            let (_, _, failure) =
                 remote_images::native_page(&["not a URL".into()], Default::default(), || true);
             let mut shown = Shown::new(
                 Weak::new(),
@@ -3879,6 +3881,70 @@ mod tests {
             assert!(matches!(blocked["older"].body, Body::Native));
             assert!(!blocked["older"].image_consent);
             assert!(!blocked["older"].native_image_frame().unwrap().loading);
+        });
+    }
+
+    #[test]
+    fn revoking_loaded_native_images_before_switching_to_web_drops_the_rasters() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            let key = |inbox: &Inbox| {
+                let message = &inbox.session.messages[1];
+                let Rich::Html(body) = &message.rich else {
+                    panic!("HTML fixture");
+                };
+                inbox.web_mail.key(message, body, &inbox.theme, 500, false)
+            };
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            let allowed = key(inbox);
+            inbox
+                .web_mail
+                .native_images
+                .install_test_pictures(&allowed, Default::default());
+            let downloads = &inbox.web_mail.native_images;
+            let rasters = downloads.rasters_for(&allowed).unwrap();
+            assert!(
+                downloads
+                    .rasters_for(&Key {
+                        images: false,
+                        ..allowed.clone()
+                    })
+                    .is_none()
+            );
+            assert!(
+                downloads
+                    .rasters_for(&Key {
+                        mail: Arc::new(WebMail::prepare("<img src='https://example.test/image'>")),
+                        ..allowed.clone()
+                    })
+                    .is_none()
+            );
+            assert!(
+                Reader::default()
+                    .native_images
+                    .rasters_for(&allowed)
+                    .is_none()
+            );
+            let retained = Arc::downgrade(&rasters);
+            drop(rasters);
+
+            inbox.html_reading_action("newer", Action::BlockSenderImages, cx);
+            assert!(retained.upgrade().is_none());
+            inbox.html_reading_action("newer", Action::ToggleWebView, cx);
+            let blocked = key(inbox);
+            assert!(!blocked.images);
+            inbox.web_mail.request_snapshot(&[blocked], cx);
+            let pending = inbox.web_mail.pending.as_ref().unwrap();
+            assert!(!pending.allowed.load(Ordering::Acquire));
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            assert!(key(inbox).images);
+            assert!(
+                inbox
+                    .web_mail
+                    .native_images
+                    .rasters_for(&key(inbox))
+                    .is_none()
+            );
         });
     }
 
@@ -5486,7 +5552,7 @@ mod tests {
             assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
             assert!(frames[&id].prompt.as_ref().unwrap().raster_limited);
 
-            let (_, failure) =
+            let (_, _, failure) =
                 remote_images::native_page(&["not a URL".into()], Default::default(), || true);
             reader.shown.get_mut(&id).unwrap().prompt = Some(Prompt::NativeUnavailable {
                 verified: false,

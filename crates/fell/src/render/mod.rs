@@ -133,7 +133,7 @@ impl Reader {
             let html = cx
                 .background_spawn(async move {
                     if allowed {
-                        remote_images::inline_page(&mail, scheme, Some(&text), || {
+                        remote_images::inline_page(&mail, scheme, Some(&text), None, || {
                             permission.load(Ordering::Acquire)
                         })
                         .0

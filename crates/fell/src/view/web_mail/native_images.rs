@@ -55,6 +55,7 @@ impl Drop for Pending {
 struct Loaded {
     message: Message,
     pictures: Arc<crate::render::RemotePictures>,
+    rasters: Arc<remote_images::RasterCache>,
     prior: Option<Arc<crate::render::RemotePictures>>,
     failure: Option<remote_images::UnavailableImages>,
     fade: Option<Transition>,
@@ -90,6 +91,7 @@ impl Downloads {
         self.cached.push_back(Loaded {
             message: Message::new(key),
             pictures: Arc::new(pictures),
+            rasters: Arc::default(),
             prior: None,
             failure: None,
             fade: None,
@@ -102,6 +104,13 @@ impl Downloads {
         self.cached
             .iter()
             .find(|cached| cached.message.matches(key))
+    }
+
+    pub(super) fn rasters_for(&self, key: &Key) -> Option<Arc<remote_images::RasterCache>> {
+        if !key.images {
+            return None;
+        }
+        self.get(key).map(|loaded| Arc::clone(&loaded.rasters))
     }
 
     pub(super) fn frame(&self, key: &Key, loading: bool) -> Frame {
@@ -171,6 +180,7 @@ impl Downloads {
     pub(super) fn request(&mut self, key: &Key, urls: &[String], cx: &mut Context<Inbox>) {
         debug_assert!(self.pending.is_none());
         let previous = self.get(key).map(|loaded| Arc::clone(&loaded.pictures));
+        let rasters = self.rasters_for(key);
         let urls = urls.to_vec();
         let allowed = Arc::new(AtomicBool::new(true));
         let permission = Arc::clone(&allowed);
@@ -178,9 +188,13 @@ impl Downloads {
         let message = Message::new(key);
         let install = message.clone();
         let task = cx.spawn(async move |this, cx| {
-            let reuse = previous.as_deref().cloned().unwrap_or_default();
-            let (pictures, failure) = cx
+            let native = previous.clone();
+            let (pictures, rasters, failure) = cx
                 .background_spawn(async move {
+                    let reuse = (
+                        native.as_deref().cloned().unwrap_or_default(),
+                        rasters.as_deref().cloned().unwrap_or_default(),
+                    );
                     remote_images::native_page(&urls, reuse, || permission.load(Ordering::Acquire))
                 })
                 .await;
@@ -202,6 +216,7 @@ impl Downloads {
                     retried: previous.is_some(),
                     message: install,
                     pictures: Arc::new(pictures),
+                    rasters: Arc::new(rasters),
                     prior: previous,
                     failure,
                     fade: inbox
