@@ -18524,7 +18524,10 @@ mod tests {
         ] {
             let (mut app, window) = pending_inbox();
             if reopen {
-                app.simulate_window_resize(window.into(), gpui::size(px(490.), px(720.)));
+                app.simulate_window_resize(
+                    window.into(),
+                    gpui::size(gpui::px(490.), gpui::px(720.)),
+                );
             }
             window
                 .update(&mut app, |inbox, window, cx| {
