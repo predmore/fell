@@ -419,9 +419,9 @@ pub(super) fn save_verified_source(
     let id = headers.message_id.as_str();
     let list = parts.mime_parts().unwrap_or_default();
     conn.prepare_cached(&format!(
-        "INSERT INTO list_echo_sources ({SELECT_MESSAGE_COLS}) VALUES
+        "INSERT INTO list_echo_sources ({SELECT_MESSAGE_COLS}, date_from_arrival) VALUES
          (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-          ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"
+          ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, 0)"
     ))?
     .execute(params![
         account.as_str(),

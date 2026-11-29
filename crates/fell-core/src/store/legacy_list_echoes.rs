@@ -745,6 +745,15 @@ mod tests {
             let id = MessageId::new(id);
             let message = store.message(account, &id).unwrap().unwrap();
             assert_eq!(message.headers.in_reply_to, Some(MessageId::new(parent)));
+            let date_from_arrival: Option<bool> = store
+                .conn
+                .query_row(
+                    "SELECT date_from_arrival FROM messages WHERE account_id = ?1 AND message_id = ?2",
+                    params![account.as_str(), id.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(date_from_arrival, Some(false));
             assert_eq!(message.folders, [folder]);
             assert_eq!(message.remote_id.0, remote);
             assert_eq!(message.attachment_names, [format!("{copy}.txt")]);
