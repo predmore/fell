@@ -1863,6 +1863,24 @@ fn returning_to_the_starting_gap_selects_nothing() {
 }
 
 #[test]
+fn an_adjacent_table_cells_text_is_not_part_of_the_starting_gap() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td><p>One</p><p>Two</p></td><td>First<br>Second<br>Third</td></tr></table>",
+    );
+    let leaves = leaf_bounds(&state);
+    let y = (leaves[0].bottom() + leaves[1].top()) / 2.;
+    let start = point(leaves[0].left() + px(4.), y);
+    let right = point(leaves[2].right() - px(4.), y);
+    assert!(leaves[2].contains(&right));
+    let modifiers = Modifiers::default();
+    window.simulate_mouse_down(start, MouseButton::Left, modifiers);
+    window.simulate_mouse_move(leaves[0].center(), Some(MouseButton::Left), modifiers);
+    window.simulate_mouse_move(right, Some(MouseButton::Left), modifiers);
+    window.simulate_mouse_up(right, MouseButton::Left, modifiers);
+    assert!(state.text().unwrap().contains("Second"));
+}
+
+#[test]
 fn a_drag_beside_a_short_inline_image_does_not_start_selecting() {
     // A 12 × 4 PNG leaves the total gap shorter than 28 px.
     let (_app, mut window, state) = reader(concat!(

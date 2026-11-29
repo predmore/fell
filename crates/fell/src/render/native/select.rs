@@ -1559,26 +1559,37 @@ impl State {
         let Some(selection) = self.current.as_ref() else {
             return false;
         };
-        // The first edge crossed fixes the anchor. Returning to the gap
-        // empties the selection without letting the anchor switch sides.
-        let mut gap_anchor = None;
-        let mut in_gap = false;
-        if let Some(gap) = &press.gap
-            && let (Some((upper, _)), Some((lower, _))) =
-                (self.resolve(&gap.above), self.resolve(&gap.below))
-        {
-            if position.y <= self.leaves[upper].bounds.bottom() {
-                gap_anchor = (!gap.anchored).then(|| gap.above.clone());
-            } else if position.y >= self.leaves[lower].bounds.top() {
-                gap_anchor = (!gap.anchored).then(|| gap.below.clone());
-            } else {
-                in_gap = true;
-            }
-        }
-        let head = if in_gap {
-            selection.anchor.0.clone()
+        let gap = press.gap.as_ref().and_then(|gap| {
+            let (upper, _) = self.resolve(&gap.above)?;
+            let (lower, _) = self.resolve(&gap.below)?;
+            Some((
+                gap,
+                self.leaves[upper].bounds,
+                self.leaves[lower].bounds,
+                lower,
+            ))
+        });
+        // Returning to the gap empties the selection, without mistaking
+        // text in a neighboring table cell for the original gap.
+        let in_gap = gap.is_some_and(|(_, upper, lower, _)| {
+            position.y > upper.bottom()
+                && position.y < lower.top()
+                && position.x >= upper.left().max(lower.left())
+                && position.x <= upper.right().min(lower.right())
+        });
+        let (head, gap_anchor) = if in_gap {
+            (selection.anchor.0.clone(), None)
         } else if let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) {
-            self.point(at, hit.caret)
+            let anchor = gap
+                .filter(|(gap, ..)| !gap.anchored)
+                .map(|(gap, upper, lower, after)| {
+                    if position.y <= upper.bottom() || (position.y < lower.top() && at < after) {
+                        gap.above.clone()
+                    } else {
+                        gap.below.clone()
+                    }
+                });
+            (self.point(at, hit.caret), anchor)
         } else {
             return false;
         };
