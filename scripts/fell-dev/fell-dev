@@ -66,6 +66,110 @@ Evidence
 EOF
 }
 
+# Hold $STATE/.lock across the port scan and the info write. mkdir is atomic.
+# The pid inside is this process; a dead holder is removed so a killed clone
+# cannot block the next one.
+# Remove a dead lock without taking the directory away first. Moving the
+# directory opens a gap where another clone can mkdir it and scan. The pid
+# file is claimed instead; the directory stays until that pid is still dead.
+clone_reclaim_lock() {
+  local lock=$1 pid=$2 claim=$STATE/.reclaim.$$.$RANDOM now
+  if [[ -z $pid ]]; then
+    # rmdir fails if a holder linked a pid file after we looked. Do not
+    # unlink that name: the size check and the unlink are not one step.
+    [[ -e $lock/pid ]] && return 1
+    rmdir "$lock" 2>/dev/null || return 1
+    return 0
+  fi
+  if ! mv "$lock/pid" "$claim" 2>/dev/null; then return 1; fi
+  now=$(cat "$claim" 2>/dev/null || true)
+  if [[ $now == "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$claim"
+    rmdir "$lock" 2>/dev/null || true
+    return 0
+  fi
+  # Hard link the finished claim. ln fails if pid already exists and never
+  # creates an empty file the way a noclobber redirect does.
+  if [[ -d $lock ]]; then
+    ln "$claim" "$lock/pid" 2>/dev/null || true
+  fi
+  rm -f "$claim"
+  return 1
+}
+
+clone_lock() {
+  local lock=$STATE/.lock pid i=0 mtime claim
+  mkdir -p "$STATE" || return 1
+  while [[ $i -lt 200 ]]; do
+    if mkdir "$lock" 2>/dev/null; then
+      # Publish a finished pid file. A redirect into the lock would leave
+      # an empty pid if this process were killed mid-write.
+      claim=$STATE/.pid.$$.$RANDOM
+      if echo $$ > "$claim" && ln "$claim" "$lock/pid" 2>/dev/null; then
+        rm -f "$claim"
+        return 0
+      fi
+      rm -f "$claim"
+      continue
+    fi
+    pid=$(cat "$lock/pid" 2>/dev/null || true)
+    if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+      # The locked section only takes seconds. A lock older than a minute
+      # is stuck, even if the recorded pid is still alive.
+      mtime=$(stat -f %m "$lock" 2>/dev/null || echo 0)
+      if [[ $(( $(date +%s) - mtime )) -ge 60 ]]; then rm -rf "$lock"; else sleep 0.05; fi
+    elif [[ -n $pid ]]; then
+      clone_reclaim_lock "$lock" "$pid" || true
+    else
+      # mkdir has won, but the pid file is not there yet. Reclaim only
+      # after the directory has sat empty, so we do not drop a live holder.
+      mtime=$(stat -f %m "$lock" 2>/dev/null || echo 0)
+      if [[ $(( $(date +%s) - mtime )) -ge 5 ]]; then
+        clone_reclaim_lock "$lock" "" || true
+      else
+        sleep 0.05
+      fi
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Remove $STATE/$1 only when a fresh listing shows that VM is gone.
+clone_drop_if_gone() {
+  local m=$1 machines
+  [[ $m =~ ^[A-Za-z0-9-]+$ && $m != .lock ]] || return 1
+  machines=$(orb list -q) || return 1
+  if grep -qx -- "$m" <<<"$machines"; then return 1; fi
+  rm -rf "${STATE:?}/$m"
+}
+
+# Record a free port above $3 for machine $1 at checkout $2. Prints the port.
+clone_record_port() {
+  local m=$1 root=$2 base=$3 port tmp
+  clone_lock || return 1
+  port=$((base + 1))
+  while grep -qsx "port=$port" "$STATE"/*/info; do port=$((port + 1)); done
+  if [[ -e $STATE/$m/info ]]; then
+    rm -rf "${STATE:?}/.lock"
+    return 1
+  fi
+  tmp=$STATE/$m/.info.$$
+  # Write the record aside and rename it into place, so a crash cannot
+  # publish a partial info file. On failure, drop the directory before
+  # the lock is released.
+  if ! mkdir -p "$STATE/$m" \
+      || ! printf 'machine=%s\ncheckout=%s\nport=%s\npid=%s\n' \
+           "$m" "$root" "$port" "$$" > "$tmp" \
+      || ! mv "$tmp" "$STATE/$m/info"; then
+    rm -f "$tmp"
+    rm -rf "${STATE:?}/$m" "${STATE:?}/.lock"
+    return 1
+  fi
+  rm -rf "${STATE:?}/.lock"
+  printf '%s\n' "$port"
+}
+
 # ---------------------------------------------------------------- macOS ---
 
 mac_usage() {
@@ -141,7 +245,7 @@ mac_main() {
   local cmd=${1:-help}
   case $cmd in
     clone)
-      local gd root name m port base_port
+      local gd root name m port base_port tmp
       gd=$(git_dir); [[ -n $gd ]] || die "run inside the checkout to bind"
       root=$(checkout_root)
       [[ -z $(bound) ]] || die "this checkout already uses $(bound) (fell-dev destroy first)"
@@ -151,19 +255,37 @@ mac_main() {
       exists "$BASE" || die "no base machine '$BASE' (run scripts/fell-dev/setup-macos.sh)"
       exists "$m" && die "machine $m exists"
       base_port=$(vnc_port "$BASE"); base_port=${base_port:-5911}
-      port=$((base_port + 1))
-      while grep -qsx "port=$port" "$STATE"/*/info; do port=$((port + 1)); done
+      # Publish the port before cloning. The lock makes the scan and the
+      # info write one step, so two clones cannot take the same port.
+      port=$(clone_record_port "$m" "$root" "$base_port") \
+        || die "could not choose a VNC port"
       echo "cloning $BASE -> $m (copy-on-write)..."
-      orb clone "$BASE" "$m"
-      orb start "$m" >/dev/null
+      # A duplicate name fails here. Do not orb-delete: that VM may be the
+      # clone that already owns this name. Only drop the record we published.
+      if ! orb clone "$BASE" "$m"; then
+        rm -rf "${STATE:?}/$m"
+        die "could not clone $m"
+      fi
+      if ! orb start "$m" >/dev/null; then
+        orb delete -f "$m" >/dev/null 2>&1 || true
+        clone_drop_if_gone "$m" || true
+        die "could not start $m"
+      fi
       # The clone's user manager (linger) comes up a moment after it starts.
       orb -m "$m" bash -lc "
         sed -i 's/^port=.*/port=$port/' ~/.config/fell-dev/wayvnc.conf 2>/dev/null || true
         for _ in \$(seq 100); do systemctl --user is-system-running >/dev/null 2>&1 && break; sleep 0.1; done
         systemctl --user stop fell-dev-session 2>/dev/null || true" \
-        || { orb delete -f "$m"; die "could not prepare $m"; }
-      mkdir -p "$STATE/$m"
-      printf 'machine=%s\ncheckout=%s\nport=%s\n' "$m" "$root" "$port" > "$STATE/$m/info"
+        || { orb delete -f "$m" >/dev/null 2>&1 || true
+             clone_drop_if_gone "$m" || true
+             die "could not prepare $m"; }
+      # The clone is up, so drop pid=. A reused pid must not make gc skip it.
+      tmp=$STATE/$m/.info.$$
+      if grep -v '^pid=' "$STATE/$m/info" > "$tmp"; then
+        mv "$tmp" "$STATE/$m/info"
+      else
+        rm -f "$tmp"
+      fi
       echo "$m" > "$gd/fell-dev-machine"
       echo "$m is bound to $root; VNC on localhost:$port once the session is up" ;;
     destroy)
@@ -189,14 +311,43 @@ mac_main() {
         printf '%-28s %-8s %-6s %s\n' "$m" "$s" "$p" "$c"
       done ;;
     gc)
-      local f m c machines
+      local f m c machines pid current snapshot now
       # A failed listing must not read as "every clone is missing".
       machines=$(orb list -q) || die "could not list OrbStack machines; nothing deleted"
       for f in "$STATE"/*/info; do
         [[ -f $f ]] || continue
-        m=$(sed -n 's/^machine=//p' "$f"); c=$(sed -n 's/^checkout=//p' "$f")
+        # One read. A concurrent gc may remove the file before sed could
+        # open it, and set -e would then skip prune.
+        snapshot=$(cat "$f" 2>/dev/null) || continue
+        [[ -n $snapshot ]] || continue
+        m=$(printf '%s\n' "$snapshot" | sed -n 's/^machine=//p')
+        c=$(printf '%s\n' "$snapshot" | sed -n 's/^checkout=//p')
+        pid=$(printf '%s\n' "$snapshot" | sed -n 's/^pid=//p')
         clone_name "$m" || { echo "skipping $f: not a clone name: $m" >&2; continue; }
-        if checkout_gone "$c" || ! grep -qx -- "$m" <<<"$machines"; then destroy "$m"; fi
+        # fell-dev clone writes info before the VM exists. Leave that record
+        # while its process is still running.
+        if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
+        if checkout_gone "$c"; then
+          destroy "$m"
+        elif ! grep -qx -- "$m" <<<"$machines"; then
+          # Drop this record only while the lock is held and the file is
+          # still the one we read. A new clone cannot publish under the same
+          # path until we release, and a second gc cannot delete that file.
+          if clone_lock; then
+            now=$(cat "$STATE/$m/info" 2>/dev/null || true)
+            current=$(orb list -q) || current="?"
+            # Read from the snapshot we already loaded. sed on the deleted
+            # path exits under set -e and skips the lock release.
+            pid=$(printf '%s\n' "$now" | sed -n 's/^pid=//p' || true)
+            if [[ $now == "$snapshot" && -n $snapshot && $current != "?" ]] \
+                && ! grep -qx -- "$m" <<<"$current" \
+                && ! { [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; }; then
+              rm -f "$STATE/$m/info"
+              rmdir "$STATE/$m" 2>/dev/null || true
+            fi
+            rm -rf "${STATE:?}/.lock"
+          fi
+        fi
       done
       forward "$BASE" prune ;;
     view)
@@ -640,8 +791,11 @@ linux_main() {
   esac
 }
 
-case $(uname -s) in
-  Darwin) mac_main "$@" ;;
-  Linux) linux_main "$@" ;;
-  *) die "unsupported system $(uname -s)" ;;
-esac
+# Tests source this file with FELL_DEV_LIB_ONLY=1 and call clone_record_port.
+if [[ ${FELL_DEV_LIB_ONLY:-} != 1 ]]; then
+  case $(uname -s) in
+    Darwin) mac_main "$@" ;;
+    Linux) linux_main "$@" ;;
+    *) die "unsupported system $(uname -s)" ;;
+  esac
+fi

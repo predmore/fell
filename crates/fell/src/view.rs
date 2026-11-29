@@ -19,7 +19,7 @@ mod snooze;
 mod threading;
 mod web_mail;
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
@@ -39,7 +39,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy,
     SharedString, StatefulInteractiveElement, Styled, StyledText, TextStyle, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb,
-    size, uniform_list,
+    rgba, size, uniform_list,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -66,7 +66,7 @@ use crate::motion::{
 use crate::onboarding::Onboarding;
 use crate::present::{self, ConvMessage, Pane, Rich, ThreadRow, now_unix};
 use crate::reader_body_worker;
-use crate::render::READING_MEASURE_PX;
+use crate::render::reading_measure;
 use crate::reply_check::{ReplyCheck, ReplyChecks};
 use crate::row_widths::{self, RowFrame, RowWidths};
 use crate::scroll_anchor::{
@@ -920,10 +920,12 @@ struct Inbox {
     switch_enter_guard: Option<AccountSwitchEnterGuard>,
     legacy_account_focus: Option<usize>,
     /// Visible label rows as they looked in the last list prepaint.
-    painted_label_rows: Vec<LeavingRow>,
+    painted_list_rows: Vec<LeavingRow>,
     leaving_rows: Option<Arc<[LeavingRow]>>,
+    folder_leaving_rows: Option<Arc<[LeavingRow]>>,
     /// Paint-only reader when the last rows leave a label list.
     leaving_reader: Option<Arc<LeavingReader>>,
+    waiting_all_reader: Option<WaitingReader>,
     /// One folder read at a time is on the store thread.
     read_in_flight: bool,
     /// The read in flight was only a sync refresh, on the background lane.
@@ -1181,9 +1183,11 @@ impl Inbox {
             account_reader_arrival: None,
             switch_enter_guard: None,
             legacy_account_focus: None,
-            painted_label_rows: Vec::new(),
+            painted_list_rows: Vec::new(),
             leaving_rows: None,
+            folder_leaving_rows: None,
             leaving_reader: None,
+            waiting_all_reader: None,
             read_in_flight: false,
             refresh_in_flight: false,
             read_gen: 0,
@@ -2011,6 +2015,22 @@ impl Inbox {
         }
     }
 
+    fn observe_list_header(&mut self, now: Instant) {
+        let waiting_for_total = self.waiting_for_inbox_total
+            && self
+                .session
+                .roles
+                .is(FolderRole::Inbox, &self.session.list_folder);
+        let unread = (!self.waiting_for_first_rows && !waiting_for_total)
+            .then(|| self.session.unread_threads());
+        self.motion.observe_header(
+            &self.session.list_folder,
+            self.session.list_label.as_deref(),
+            unread,
+            now,
+        );
+    }
+
     fn show_threads(
         &mut self,
         scope: (String, Option<String>),
@@ -2133,6 +2153,8 @@ impl Inbox {
         if let Some(labels) = labels {
             self.session.set_labels(labels);
         }
+        let folder_switch = switched && label.is_none() && self.session.list_label.is_none();
+        let now = self.motion.clock.now();
         self.session.list_folder = folder;
         self.session.list_label = label;
         if switched {
@@ -2140,7 +2162,13 @@ impl Inbox {
             self.session
                 .picked
                 .retain(|id, _| rows.iter().any(|row| &row.id == id));
-            self.painted_label_rows.clear();
+            let painted = std::mem::take(&mut self.painted_list_rows);
+            if folder_switch
+                && self.motion.motion.enabled()
+                && self.motion.folder_list_opacities(now).1 > 0.0
+            {
+                self.folder_leaving_rows = Some(painted.into());
+            }
             self.row_widths.clear();
             if let Some(id) = &self.session.cursor_id
                 && !rows.iter().any(|row| &row.id == id)
@@ -2161,8 +2189,11 @@ impl Inbox {
                 .first()
                 .is_some_and(|first| !self.session.threads.iter().any(|row| row.id == first.id));
         let row_height = self.list_row_height();
-        let now = self.motion.clock.now();
-        let drawn = self.drawn_rows();
+        let drawn = if folder_switch {
+            Vec::new()
+        } else {
+            self.drawn_rows()
+        };
         let had_rows = !self.session.threads.is_empty();
         let emptied = !switched
             && self.session.list_label.is_some()
@@ -2172,26 +2203,10 @@ impl Inbox {
         if emptied {
             let full_width = self.motion.list_emptied(now);
             if !full_width && self.motion.motion.enabled() {
-                self.leaving_rows = Some(std::mem::take(&mut self.painted_label_rows).into());
+                self.leaving_rows = Some(std::mem::take(&mut self.painted_list_rows).into());
             }
-            if self.motion.motion.enabled()
-                && self.conv_layout_current
-                && self.open_thread.is_some()
-                && let Some(layout) = self.painted_reader
-            {
-                let disclosures = self.motion.disclosures(&self.session, self.frame_now);
-                self.leaving_reader = Some(Arc::new(LeavingReader {
-                    subject: self.shown_subject(),
-                    messages: std::mem::take(&mut self.session.messages),
-                    offset: f32::from(clamped_offset(&self.conv_scroll)),
-                    layout,
-                    quotes: self.session.quotes_open.clone(),
-                    recipients: self.session.recipients_open.clone(),
-                    arrival: self.motion.arrival(self.frame_now),
-                    alphas: self.motion.body_alphas(self.frame_now),
-                    disclosures,
-                    feedback: self.reader_bodies.painted.clone(),
-                }));
+            if self.motion.motion.enabled() {
+                self.leaving_reader = self.take_painted_reader();
             }
             self.session.pane = Pane::List;
             self.session.full_width = false;
@@ -2242,6 +2257,10 @@ impl Inbox {
         }
         self.waiting_for_first_rows &= rows.is_empty();
         self.session.set_page(rows, more_before, more_after, unread);
+        if folder_switch {
+            // Retarget the label and the painted rows at the same instant.
+            self.observe_list_header(now);
+        }
         if let Some(key) = &intent.select
             && self.session.select_if_present(key.thread_id.as_str())
             && self.session.cursor_id != before_id
@@ -2290,7 +2309,10 @@ impl Inbox {
         if intent.hold_selection && !switched {
             self.fade_regroup_selection(regroup_previous, now);
         }
-        if !emptied && (switched || had_rows || !self.session.threads.is_empty()) {
+        if folder_switch {
+            // Both folder lists follow the same clock as the folder labels.
+            self.motion.list = None;
+        } else if !emptied && (switched || had_rows || !self.session.threads.is_empty()) {
             let change = if switched {
                 ListChange::Replace
             } else {
@@ -2502,7 +2524,7 @@ impl Inbox {
                         &self.motion,
                         now,
                         None,
-                        ReaderColumns::split(conv_width),
+                        ReaderColumns::split(conv_width, theme.ui_px),
                         Live(false),
                         &ConvFrame::default(),
                         window,
@@ -2981,6 +3003,7 @@ impl Inbox {
         let Some(id) = self.session.cursor_id.clone() else {
             self.conv_gen.fetch_add(1, Ordering::SeqCst);
             self.clear_open_message();
+            self.waiting_all_reader = None;
             self.settle_pending_bodies();
             return;
         };
@@ -3012,6 +3035,7 @@ impl Inbox {
             if !self.bind_all_reader(cx) || self.account_id != account {
                 self.conv_gen.fetch_add(1, Ordering::SeqCst);
                 self.clear_open_message();
+                self.waiting_all_reader = None;
                 self.settle_pending_bodies();
                 return;
             }
@@ -3218,6 +3242,7 @@ impl Inbox {
                 latest_note,
                 note_generation,
             })) => {
+                inbox.waiting_all_reader = None;
                 if let Some(notes) = notes {
                     inbox.update_agent_notes(note_generation, &id, notes);
                 }
@@ -3339,6 +3364,7 @@ impl Inbox {
                 if inbox.open_thread.as_deref() != Some(id.as_str()) {
                     inbox.clear_open_message();
                 }
+                inbox.waiting_all_reader = None;
                 inbox.settle_pending_bodies();
                 inbox.session.fail_query(QueryFault::Message, err);
             }
@@ -3696,7 +3722,7 @@ impl Inbox {
         } else if self
             .session
             .status_notice()
-            .is_some_and(|notice| notice.text == fell_core::compose::SERVER_DRAFT_SAVE_RETRYING)
+            .is_some_and(|notice| present::is_pending_draft_save_warning(&notice.text))
         {
             self.session.show_toast("Draft saved", false);
             cx.notify();
@@ -4985,8 +5011,31 @@ impl Inbox {
             .map_or_else(|| self.open_subject.clone(), |row| row.subject.clone())
     }
 
+    fn take_painted_reader(&mut self) -> Option<Arc<LeavingReader>> {
+        let layout = self.painted_reader?;
+        if self.open_thread.is_none()
+            || !self.conv_layout_current
+            || self.session.messages.is_empty()
+        {
+            return None;
+        }
+        Some(Arc::new(LeavingReader {
+            subject: self.shown_subject(),
+            messages: std::mem::take(&mut self.session.messages),
+            offset: f32::from(clamped_offset(&self.conv_scroll)),
+            layout,
+            quotes: self.session.quotes_open.clone(),
+            recipients: self.session.recipients_open.clone(),
+            arrival: self.motion.arrival(self.frame_now),
+            alphas: self.motion.body_alphas(self.frame_now),
+            disclosures: self.motion.disclosures(&self.session, self.frame_now),
+            feedback: self.reader_bodies.painted.clone(),
+        }))
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let started = Instant::now();
+        self.web_mail.key_started(started);
         if key_from(&event.keystroke) == Some(KeyId::Enter)
             && self.swallow_switch_enter(event.is_held, started)
         {
@@ -5320,6 +5369,9 @@ impl Inbox {
         if step.read_label_targets {
             self.read_label_targets(cx);
         }
+        if step.expire_notice {
+            self.expire_action_notice(cx);
+        }
         if let Some(edit) = step.triage {
             self.apply_triage(edit, cx);
         }
@@ -5572,6 +5624,7 @@ impl Inbox {
     }
 
     fn reader_took_over(&mut self, selected: bool) {
+        self.web_mail.interrupt_continuation();
         self.reveal = Reveal::Reading { selected };
         self.note_visit = None;
         self.note_pin.release_reader();
@@ -6122,6 +6175,7 @@ impl Render for Inbox {
                 self.motion.reading_target(),
                 reading,
                 scale,
+                self.theme.ui_px,
             )
             .with_reflow(reflow),
             left: ReaderColumns::pane_left(split_width, reading, scale),
@@ -6135,19 +6189,7 @@ impl Render for Inbox {
         } else {
             reveal_attachment
         };
-        let waiting_for_total = self.waiting_for_inbox_total
-            && self
-                .session
-                .roles
-                .is(FolderRole::Inbox, &self.session.list_folder);
-        let unread = (!self.waiting_for_first_rows && !waiting_for_total)
-            .then(|| self.session.unread_threads());
-        self.motion.observe_header(
-            &self.session.list_folder,
-            self.session.list_label.as_deref(),
-            unread,
-            now,
-        );
+        self.observe_list_header(now);
         let banner = self
             .session
             .search
@@ -6160,13 +6202,17 @@ impl Render for Inbox {
             })
             .flatten();
         let banner = self.motion.list_banner(banner, now);
+        let (folder_leaving, folder_arriving) = self.motion.folder_list_opacities(now);
+        if folder_leaving == 0.0 {
+            self.folder_leaving_rows = None;
+        }
         let exit = self.motion.empty_list_exit(now);
         if exit == 0.0 {
             self.leaving_reader = None;
             self.leaving_rows = None;
         }
-        if !panes.0 {
-            self.painted_label_rows.clear();
+        if !panes.0 || self.session.threads.is_empty() || self.session.search.is_some() {
+            self.painted_list_rows.clear();
         }
         let visible_overlay = self.session.visible_overlay();
         let picker_choices = if visible_overlay == Overlay::Folders {
@@ -6379,8 +6425,8 @@ impl Render for Inbox {
             HashMap::new()
         };
         // A passive web refresh at the end follows the height drawn in this
-        // frame. An explicit renderer switch keeps the reader's header in
-        // place while the height eases, subject to the current scroll range.
+        // frame. An explicit renderer or image action keeps the reader's
+        // header in place while the height eases, within the scroll range.
         if reader_current
             && self.conv_layout_current
             && !scrolling_to_target
@@ -6403,9 +6449,19 @@ impl Render for Inbox {
         if !holding_arrival {
             self.motion.release_thread_arrival(now);
         }
+        let continuation_key = web_mail::reading_key_target(&self.session)
+            .filter(|id| {
+                web.get(*id)
+                    .is_some_and(web_mail::Frame::has_continuation_row)
+            })
+            .and_then(|id| {
+                let key = web_mail::reading_binding(&self.session.keymap, Action::ToggleWebView)?;
+                Some((id.to_owned(), key))
+            });
         let conv = ConvFrame {
             account_opacity: self.account_reader_opacity(real, now),
             web,
+            continuation_key,
             syncing: self.pending_bodies.downloading(&self.session.sync),
             missing_fade: self.pending_bodies.fade(now),
             feedback,
@@ -6440,7 +6496,10 @@ impl Render for Inbox {
             preview_current,
             quiet_preview: self.quiet_search_preview(),
             match_line: self.search_match_frame(now, preview_current),
-            leaving: self.leaving_reader.clone().map(|reader| (reader, exit)),
+            leaving: self.waiting_all_reader.as_ref().map(|reader| {
+                let dim = motion::progress(reader.dim.as_ref(), now);
+                (reader.snapshot.clone(), motion::lerp(1., 0.65, dim))
+            }),
         };
         self.conv_layout_current = panes.1;
         let agents_animating = self.agents_motion.observe(
@@ -6487,6 +6546,11 @@ impl Render for Inbox {
         let animating = self.motion.tick(now)
             | frame_readout.as_ref().is_some_and(|frame| frame.animating)
             | self.account_arrival.is_some_and(|fade| fade.running(now))
+            | self
+                .waiting_all_reader
+                .as_ref()
+                .and_then(|reader| reader.dim)
+                .is_some_and(|fade| fade.running(now))
             | conv.account_opacity.is_some()
             | link_fading
             | holding_arrival
@@ -6708,6 +6772,12 @@ impl Render for Inbox {
         let leaving_banner = self.motion.leaving_banner(now);
         let recipient_popup = self.search_recipient_popup(window, cx);
         let account_opacity = self.account_opacity(now);
+        let account_blend = self
+            .session
+            .all_inboxes
+            .then(|| accounts::all_inboxes_blend(window, &cx.entity(), cx))
+            .flatten();
+        let reader_account = panes.1.then(|| self.all_reader_account(cx)).flatten();
         let root = shell(
             theme,
             &self.session,
@@ -6721,12 +6791,23 @@ impl Render for Inbox {
                 warm,
                 active_overlay,
                 conv,
+                departing_reader: self.leaving_reader.clone().map(|reader| (reader, exit)),
                 reader,
                 cached_preview,
                 list: ListContent {
                     banner,
                     leaving_banner,
-                    leaving: self.leaving_rows.clone().map(|rows| (rows, exit)),
+                    leaving: self
+                        .folder_leaving_rows
+                        .clone()
+                        .map(|rows| (rows, folder_leaving))
+                        .or_else(|| {
+                            self.leaving_rows
+                                .as_ref()
+                                .filter(|_| self.session.threads.is_empty())
+                                .map(|rows| (rows.clone(), exit))
+                        }),
+                    folder_arriving: Some(folder_arriving),
                     cached_results: cached_search_rows,
                     legacy_account_actions: (self.settings_view.broken_legacy_path().is_some()
                         && self.session.sync == SyncKind::StoreError)
@@ -6739,13 +6820,17 @@ impl Render for Inbox {
                 link_preview,
                 recipient_popup,
                 account_opacity,
-                account_header_fade: self.account_arrival.map(|fade| {
-                    let old = self
-                        .account_header_leaving
-                        .as_ref()
-                        .map(|(name, email)| (name.as_str(), email.as_str()));
-                    (old, fade.progress(now))
-                }),
+                account_blend,
+                account_header: AccountHeaderFrame {
+                    owner: reader_account,
+                    fade: self.account_arrival.map(|fade| {
+                        let old = self
+                            .account_header_leaving
+                            .as_ref()
+                            .map(|(name, email)| (name.as_str(), email.as_str()));
+                        (old, fade.progress(now))
+                    }),
+                },
             },
             width,
             (list_width, split_width),
@@ -6904,7 +6989,15 @@ struct Shown<'a> {
     link_preview: reader_links::PreviewFrame,
     recipient_popup: Option<gpui::Deferred>,
     account_opacity: f32,
-    account_header_fade: Option<(Option<(&'a str, &'a str)>, f32)>,
+    account_blend: Option<f32>,
+    account_header: AccountHeaderFrame<'a>,
+    departing_reader: Option<(Arc<LeavingReader>, f32)>,
+}
+
+#[derive(Default)]
+struct AccountHeaderFrame<'a> {
+    owner: Option<String>,
+    fade: Option<(Option<(&'a str, &'a str)>, f32)>,
 }
 
 struct LeavingReader {
@@ -6918,6 +7011,11 @@ struct LeavingReader {
     alphas: HashMap<String, f32>,
     disclosures: Disclosures,
     feedback: Arc<ReaderFeedback>,
+}
+
+struct WaitingReader {
+    snapshot: Arc<LeavingReader>,
+    dim: Option<Transition>,
 }
 
 #[derive(Clone, Copy)]
@@ -6941,6 +7039,7 @@ struct ListContent {
     banner: Option<(Banner, f32)>,
     leaving_banner: Option<(Banner, f32)>,
     leaving: Option<(Arc<[LeavingRow]>, f32)>,
+    folder_arriving: Option<f32>,
     cached_results: Option<(u64, gpui::AnyView)>,
     legacy_account_actions: Option<[bool; 2]>,
 }
@@ -6950,6 +7049,7 @@ struct ListContent {
 struct ConvFrame {
     account_opacity: Option<f32>,
     web: HashMap<String, web_mail::Frame>,
+    continuation_key: Option<(String, String)>,
     agent_note: Option<agent_notes::NoteFrame>,
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
@@ -7049,29 +7149,37 @@ fn observe_wheel(scroll: ScrollHandle, showing: bool, cx: &mut Context<Inbox>) -
         |_, _, _| (),
         move |_, (), window, _| {
             let mut before = px(0.);
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| match phase {
-                DispatchPhase::Capture => before = clamped_offset(&scroll),
-                DispatchPhase::Bubble => {
-                    let over_reader = showing && scroll.bounds().contains(&event.position);
-                    let moved = clamped_offset(&scroll) != before;
-                    let _ = inbox.update(cx, |inbox, cx| {
-                        if inbox.reveal == Reveal::Preview && inbox.session.overlay == Overlay::None
+            window.on_mouse_event(
+                move |event: &ScrollWheelEvent, phase, window, cx| match phase {
+                    DispatchPhase::Capture => before = clamped_offset(&scroll),
+                    DispatchPhase::Bubble => {
+                        if accounts::active_inbox(window, cx)
+                            .is_some_and(|active| active.downgrade() != inbox)
                         {
-                            inbox.reader_took_over(false);
-                        } else if over_reader && inbox.session.overlay == Overlay::None {
-                            if !moved {
-                                return;
-                            }
-                            inbox.reader_links.clear_hover();
-                            inbox.reader_took_over(false);
-                        } else {
-                            inbox.reveal.cancel_pending();
+                            return;
                         }
-                        inbox.motion.cancel_glides();
-                        cx.notify();
-                    });
-                }
-            });
+                        let over_reader = showing && scroll.bounds().contains(&event.position);
+                        let moved = clamped_offset(&scroll) != before;
+                        let _ = inbox.update(cx, |inbox, cx| {
+                            if inbox.reveal == Reveal::Preview
+                                && inbox.session.overlay == Overlay::None
+                            {
+                                inbox.reader_took_over(false);
+                            } else if over_reader && inbox.session.overlay == Overlay::None {
+                                if !moved {
+                                    return;
+                                }
+                                inbox.reader_links.clear_hover();
+                                inbox.reader_took_over(false);
+                            } else {
+                                inbox.reveal.cancel_pending();
+                            }
+                            inbox.motion.cancel_glides();
+                            cx.notify();
+                        });
+                    }
+                },
+            );
         },
     )
     .absolute()
@@ -7114,16 +7222,19 @@ fn shell(
         link_preview,
         recipient_popup,
         account_opacity,
-        account_header_fade,
+        account_blend,
+        account_header,
+        departing_reader,
     } = shown;
     let frames = conv.frames.clone();
     let same_scope = session.search.is_none()
         && session.folder == folder
         && session.label_scope.as_deref() == label.as_deref();
     let empty_list_pane = motion.empty_list_pane(same_scope, now);
+    // The backdrop blends under the chrome and list. Only the current
+    // conversation paints inside the reader's opaque pane.
     let mut subject = Some(subject);
-    let mut conv = conv;
-    let departing = conv.leaving.take().map(|(reader, opacity)| {
+    let departing = departing_reader.map(|(reader, opacity)| {
         let layout = reader.layout;
         let frame = ConvFrame {
             leaving: Some((reader, opacity)),
@@ -7162,7 +7273,7 @@ fn shell(
                 motion,
                 now,
                 Some(conv_scroll.clone()),
-                ReaderColumns::split(width),
+                ReaderColumns::split(width, theme.ui_px),
                 // Paint only: the shield over it takes the pointer too.
                 Live(false),
                 &conv,
@@ -7231,7 +7342,9 @@ fn shell(
         .size_full()
         .flex()
         .flex_col()
-        .bg(rgb(theme.background))
+        .when(account_blend.is_none(), |root| {
+            root.bg(rgb(theme.background))
+        })
         .text_color(rgb(theme.foreground))
         .text_size(px(theme.ui_px))
         .font_family_opt(theme.ui_family.clone())
@@ -7249,18 +7362,21 @@ fn shell(
                 .size_0(),
             )
         })
-        .child(match &session.search {
-            Some(search) => search::header(&theme, search, session, width, window, cx),
-            None => header(
-                &theme,
-                session,
-                (&folder, label.as_deref()),
-                motion,
-                now,
-                (width, window),
-                account_header_fade,
-            ),
-        })
+        .child(
+            match &session.search {
+                Some(search) => search::header(&theme, search, session, width, window, cx),
+                None => header(
+                    &theme,
+                    session,
+                    (&folder, label.as_deref()),
+                    motion,
+                    now,
+                    (width, window),
+                    account_header,
+                ),
+            }
+            .opacity(account_blend.unwrap_or(1.)),
+        )
         .children(recipient_popup)
         .child(
             div()
@@ -7289,6 +7405,9 @@ fn shell(
                                 .flex_none()
                                 .w(px(reader.left))
                                 .overflow_hidden()
+                                .when_some(account_blend, |list, blend| {
+                                    list.bg(rgb(theme.background)).opacity(blend)
+                                })
                                 .child(
                                     div()
                                         .absolute()
@@ -7316,7 +7435,12 @@ fn shell(
                         )
                     } else {
                         row.child(entering(
-                            list.opacity(empty_list_pane * account_opacity),
+                            list.opacity(
+                                empty_list_pane * account_opacity * account_blend.unwrap_or(1.),
+                            )
+                            .when(account_blend.is_some(), |list| {
+                                list.bg(rgb(theme.background))
+                            }),
                             list_entry,
                         ))
                     }
@@ -7359,7 +7483,10 @@ fn shell(
                                 &conv,
                                 window,
                                 cx,
-                            ),
+                            )
+                            .when(account_blend.is_some(), |reader| {
+                                reader.bg(rgb(theme.background))
+                            }),
                             conv_entry,
                         ))
                     },
@@ -7405,6 +7532,7 @@ fn shell(
                 width,
                 window,
             )
+            .opacity(account_blend.unwrap_or(1.))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|inbox, _, _, cx| {
@@ -7482,14 +7610,9 @@ fn fit_folder_path<T>(
         let prefix = format!("{first}/…/");
         let shortened = format!("{prefix}{leaf}");
         if matches!(mode, FolderFit::Header) {
-            return fit(&shortened)
-                .filter(|line| {
-                    text(line)
-                        .strip_prefix(&prefix)
-                        .is_some_and(|leaf| !leaf.is_empty() && leaf != "…")
-                })
+            return exact(&shortened)
                 .or_else(|| exact(&format!("…/{leaf}")))
-                .or_else(|| clip(leaf));
+                .or_else(|| fit(leaf));
         }
         if let Some(line) = exact(&shortened).filter(&keeps_match) {
             return Some(line);
@@ -7633,10 +7756,11 @@ fn useful_header_email(email: &str, fitted: &str) -> bool {
         return true;
     }
     let kept = fitted.strip_suffix('…').unwrap_or(fitted);
-    kept.chars().take(12).count() == 12
-        || email.rsplit_once('@').is_some_and(|(local, _)| {
-            !local.is_empty() && kept.starts_with(local) && kept.len() > local.len()
-        })
+    kept.graphemes(true).take(5).count() == 5
+        && (kept.graphemes(true).take(12).count() == 12
+            || email.rsplit_once('@').is_some_and(|(local, _)| {
+                !local.is_empty() && kept.starts_with(local) && kept.len() > local.len()
+            }))
 }
 
 struct HeaderAccount {
@@ -7650,8 +7774,8 @@ impl HeaderAccount {
         account: (&str, &str),
         room: f32,
         gap: f32,
-        show_email: bool,
         fit: &impl Fn(&str, f32, FontWeight) -> Option<gpui::ShapedLine>,
+        fit_email: &impl Fn(&str, f32) -> Option<gpui::ShapedLine>,
     ) -> Self {
         let (name, email) = account_header(account.0, account.1);
         let full = fit(name, room, FontWeight::SEMIBOLD).filter(|line| line.text == name);
@@ -7659,16 +7783,8 @@ impl HeaderAccount {
         let name = full.or_else(|| fit(name, room, FontWeight::NORMAL));
         let email = name
             .as_ref()
-            .filter(|_| show_email && !quiet)
-            .and_then(|line| {
-                let email = email?;
-                fit(
-                    email,
-                    room - f32::from(line.width).ceil() - gap,
-                    FontWeight::NORMAL,
-                )
-                .filter(|line| useful_header_email(email, &line.text))
-            });
+            .filter(|_| !quiet)
+            .and_then(|line| fit_email(email?, room - f32::from(line.width).ceil() - gap));
         Self {
             name: name.map(|line| line.text),
             email: email.map(|line| line.text),
@@ -7709,7 +7825,7 @@ fn header(
     motion: &mut InboxMotion,
     now: Instant,
     (width, window): (f32, &Window),
-    account_fade: Option<(Option<(&str, &str)>, f32)>,
+    account_frame: AccountHeaderFrame<'_>,
 ) -> gpui::Div {
     const PAD: f32 = 16.;
     const FOLDER_GAP: f32 = 24.;
@@ -7751,14 +7867,19 @@ fn header(
         let (old, shown) = count_fade.unwrap_or((None, 1.));
         let inbox = label.is_none() && session.roles.is(FolderRole::Inbox, folder);
         let measure = |unread| count_width(&count_text(unread));
-        let count_room = if inbox {
+        let count_room = (if inbox {
             inbox_count_room(count_width)
         } else {
             measure(888)
                 .max(unread.map_or(0., measure))
                 .max(old.map_or(0., measure))
+        })
+        .min(room);
+        let count_space = if drafts {
+            0.
+        } else {
+            (COUNT_GAP + count_room).min(room)
         };
-        let count_space = if drafts { 0. } else { COUNT_GAP + count_room };
         let name_room = (room - ACCOUNT_MIN - count_space).max(0.);
         let title = if session.all_inboxes {
             String::new()
@@ -7777,16 +7898,7 @@ fn header(
             fit_folder_path(
                 &title,
                 FolderFit::Header,
-                |path| {
-                    clip_shaped(
-                        window,
-                        &style,
-                        path,
-                        name_room.floor(),
-                        FontWeight::SEMIBOLD,
-                        None,
-                    )
-                },
+                |path| fit(path, name_room, FontWeight::SEMIBOLD),
                 |line| &line.text,
             )
         };
@@ -7811,6 +7923,8 @@ fn header(
                     .flex()
                     .items_baseline()
                     .gap(px(6.))
+                    .w(px(name_width + detail_space))
+                    .overflow_hidden()
                     .children(name.map(|line| {
                         #[cfg(test)]
                         let text = line.text.clone();
@@ -7875,16 +7989,25 @@ fn header(
             account,
             room - folder_width,
             COUNT_GAP,
-            width >= DETAIL_MIN_WIDTH || session.all_inboxes,
             &fit,
+            &|address, room| {
+                if session.all_inboxes {
+                    // The reader account is a composed name and address label.
+                    fit(address, room, FontWeight::NORMAL)
+                        .filter(|line| useful_header_email(address, &line.text))
+                } else if width >= DETAIL_MIN_WIDTH {
+                    clip_address(window, &style, address, room.floor(), theme.dimmed, 3)
+                } else {
+                    None
+                }
+            },
         )
     };
-    let owner = (session.all_inboxes
-        && present::visible_panes(width, session.pane, session.full_width).1
-        && !session.messages.is_empty())
-    .then(|| reader_account(&session.account_name, &session.account_email));
     let account_text = if session.all_inboxes {
-        (all_inboxes::TITLE, owner.as_deref().unwrap_or_default())
+        (
+            all_inboxes::TITLE,
+            account_frame.owner.as_deref().unwrap_or_default(),
+        )
     } else {
         (
             session.account_name.as_str(),
@@ -7903,7 +8026,7 @@ fn header(
     } else {
         (account, [1.; 2])
     };
-    let (account_opacities, leaving_account) = match account_fade {
+    let (account_opacities, leaving_account) = match account_frame.fade {
         Some((Some(old), shown)) if old != account_text => (
             account_opacities.map(|value| value * shown),
             Some(fit_account(old, current_width).render(theme, COUNT_GAP, [1. - shown; 2])),
@@ -8010,9 +8133,54 @@ fn thread_list(
             pane.child(search::rows(theme, count, scroll, cx))
         };
     }
+    let leaving_banner = content.leaving_banner.map(|(banner, opacity)| {
+        empty_state(theme, banner)
+            .absolute()
+            .inset_0()
+            .opacity(opacity)
+    });
+    let leaving_rows = content.leaving.map(|(rows, opacity)| {
+        leaving_list_rows(theme.clone(), rows, opacity, row_text_width(list_width), cx)
+    });
+    let folder_arriving = content.folder_arriving.unwrap_or(1.0);
+    // Handle wheel input in capture, before the uniform list consumes the
+    // event in bubble. The scroll handle and GPUI's normal delta stay live.
+    let folder_wheel = (folder_arriving < 1.0).then(|| {
+        use gpui::{DispatchPhase, HitboxBehavior, ScrollWheelEvent};
+
+        let entity = cx.entity().downgrade();
+        gpui::canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                window.on_mouse_event(move |_: &ScrollWheelEvent, phase, window, app| {
+                    if phase == DispatchPhase::Capture && hitbox.should_handle_scroll(window) {
+                        let _ = entity.update(app, |inbox, cx| {
+                            inbox.motion.settle_folder_switch();
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    });
+    // The outgoing folder is paint only. A click reveals the new rows.
+    let leaving_shield = (folder_arriving == 0.0).then(|| {
+        div()
+            .id("leaving-folder")
+            .absolute()
+            .inset_0()
+            .block_mouse_except_scroll()
+            .on_any_mouse_down(cx.listener(|inbox, _, _, cx| {
+                inbox.motion.settle_folder_switch();
+                cx.notify();
+                cx.stop_propagation();
+            }))
+    });
+    pane = pane.relative().children(folder_wheel);
     if session.threads.is_empty() {
         return pane
-            .relative()
             .children(content.banner.map(|(mut banner, opacity)| {
                 let actions = content.legacy_account_actions.map(|focus| {
                     banner.hint.clear();
@@ -8022,21 +8190,9 @@ fn thread_list(
                     .children(actions)
                     .opacity(opacity)
             }))
-            .children(content.leaving_banner.map(|(banner, opacity)| {
-                empty_state(theme, banner)
-                    .absolute()
-                    .inset_0()
-                    .opacity(opacity)
-            }))
-            .when_some(content.leaving, |pane, (rows, opacity)| {
-                pane.child(leaving_label_rows(
-                    theme.clone(),
-                    rows,
-                    opacity,
-                    row_text_width(list_width),
-                    cx,
-                ))
-            });
+            .children(leaving_banner)
+            .children(leaving_rows)
+            .children(leaving_shield);
     }
 
     let entity = cx.entity();
@@ -8048,9 +8204,10 @@ fn thread_list(
             entity.update(app, |inbox, cx| {
                 let count = inbox.session.threads.len();
                 let range = range.start.min(count)..range.end.min(count);
-                // Scrolling near an end of the loaded rows loads more.
+                // Register the laid-out range even under the departing rows.
+                // A wheel can reveal this viewport before the fade ends.
                 inbox.session.need_rows(Some(range.clone()));
-                if inbox.session.has_fetch() {
+                if folder_arriving > 0.0 && inbox.session.has_fetch() {
                     cx.defer_in(window, |inbox, _, cx| inbox.issue_fetch(cx));
                 }
                 if range.is_empty() {
@@ -8082,7 +8239,7 @@ fn thread_list(
                 let viewport = inbox.list_viewport().unwrap_or(0.0);
                 let last = count - 1;
                 let bar_dx = unread_bar_dx(inbox.motion.pane_entry(Pane::List, now).dx);
-                let capture = inbox.session.list_label.is_some();
+                let capture = inbox.motion.motion.enabled();
                 let mut painted = Vec::new();
                 let ids = inbox.session.threads.iter().map(|row| row.id.as_str());
                 inbox.row_widths.keep_drawn(range.clone(), ids);
@@ -8125,7 +8282,11 @@ fn thread_list(
                         let frame = inbox.row_widths.frame(
                             &row.id,
                             &row.subject,
-                            (row.unread, row.starred, row.not_on_server),
+                            (
+                                row.unread,
+                                row.starred,
+                                (row.not_on_server, row.server_save_failed),
+                            ),
                             |unread| line_px(window, &row.subject, row_weight(unread)),
                             now,
                             true,
@@ -8415,7 +8576,7 @@ fn thread_list(
                     })
                     .collect();
                 if capture {
-                    inbox.painted_label_rows = painted;
+                    inbox.painted_list_rows = painted;
                 }
                 // A row that turned read, unread or starred this frame
                 // needs the next one; render keeps asking while it moves.
@@ -8429,7 +8590,10 @@ fn thread_list(
     .flex_1()
     .min_h(px(0.))
     .track_scroll(scroll);
-    pane.child(rows)
+    pane.child(rows.opacity(folder_arriving))
+        .children(leaving_banner)
+        .children(leaving_rows)
+        .children(leaving_shield)
 }
 
 /// The last slot paints the moving batch rows over every arrival's fill.
@@ -8586,13 +8750,13 @@ fn fixed_inbox_rows(
 
 /// Shape the leaving rows during list prepaint, where the same font and
 /// text size are inherited as in the uniform list.
-fn leaving_label_rows(
+fn leaving_list_rows(
     theme: Theme,
     rows: Arc<[LeavingRow]>,
     opacity: f32,
     text_width: f32,
-    cx: &mut Context<Inbox>,
-) -> impl IntoElement {
+    cx: &Context<Inbox>,
+) -> gpui::Canvas<gpui::AnyElement> {
     let entity = cx.entity();
     gpui::canvas(
         move |bounds, window, app| {
@@ -8779,7 +8943,12 @@ fn ghost_row(
 /// or one shaped ahead of time.
 fn still_frame(row: &ThreadRow, window: &Window) -> RowFrame {
     let natural = line_px(window, &row.subject, row_weight(row.unread));
-    RowFrame::still(natural, row.unread, row.starred, row.not_on_server)
+    RowFrame::still(
+        natural,
+        row.unread,
+        row.starred,
+        (row.not_on_server, row.server_save_failed),
+    )
 }
 
 /// The cursors, folder and search state before a key ([`Inbox::before_step`]).
@@ -8922,7 +9091,7 @@ fn thread_row(
 
 const THREAD_LINE_GAP: f32 = 8.0;
 const THREAD_ATTACHMENT_MARK: &str = "⧉";
-const DRAFT_MARKER_SIZE: f32 = 6.0;
+const DRAFT_MARKER_SIZE: f32 = 7.0;
 const DRAFT_MARKER_GAP: f32 = 6.0;
 
 fn thread_date(row: &ThreadRow, now: i64) -> String {
@@ -9106,15 +9275,21 @@ fn thread_line_one(
                 .items_center()
                 .gap(px(DRAFT_MARKER_GAP))
                 .when(row.draft.is_some(), |line| {
+                    let color = motion::mix(
+                        theme.draft_pending_mark,
+                        theme.draft_failure_mark,
+                        frame.draft_error_mix,
+                    );
+                    // Fill the same ring as a save moves to terminal failure.
+                    // The shape remains readable when the hues look alike.
+                    let fill_alpha = (frame.draft_error_mix * 255.).round() as u32;
                     line.child(
                         div()
                             .size(px(DRAFT_MARKER_SIZE))
                             .rounded_full()
-                            .bg(rgb(if row.server_save_failed {
-                                theme.error
-                            } else {
-                                theme.star
-                            }))
+                            .border_1()
+                            .border_color(rgb(color))
+                            .bg(rgba((color << 8) | fill_alpha))
                             .opacity(frame.draft_marker),
                     )
                 })
@@ -9158,8 +9333,11 @@ fn thread_label_group(
         let mut width = 0.0;
         let mut chips = Vec::new();
         let overflow = |hidden| format!("+{hidden}");
-        for (index, label) in labels.iter().take(2).enumerate() {
-            let hidden = labels.len() - index - 1;
+        for (index, label) in labels.iter().enumerate() {
+            if chips.len() == 2 {
+                break;
+            }
+            let hidden = labels.len() - chips.len() - 1;
             let reserve = if hidden > 0 {
                 line_px_with_style(window, &style, &overflow(hidden), FontWeight::NORMAL).ceil()
                     + LABEL_CHIP_CHROME
@@ -9175,20 +9353,20 @@ fn thread_label_group(
             let label = present::display_safe(label);
             let Some(line) = clip_shaped(window, &style, &label, budget, FontWeight::NORMAL, None)
             else {
-                break;
+                continue;
             };
             let chip_width = f32::from(line.width).ceil() + LABEL_CHIP_CHROME;
             let too_short = line.text != label
                 && line
                     .text
                     .trim_end_matches('…')
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
+                    .graphemes(true)
+                    .filter(|cluster| !cluster.chars().all(char::is_whitespace))
                     .take(5)
                     .count()
                     < 5;
             if chip_width > budget + LABEL_CHIP_CHROME || too_short {
-                break;
+                continue;
             }
             width += gap + chip_width;
             chips.push(label_chip(
@@ -9992,6 +10170,7 @@ fn splitter(theme: &Theme, cx: &mut Context<Inbox>) -> impl IntoElement {
 
 const CONVERSATION_RULE_PX: f32 = 2.;
 const CONVERSATION_PAD_PX: f32 = 20.;
+const CONVERSATION_TOP_PX: f32 = 6.;
 const CONVERSATION_BOTTOM_PX: f32 = 28.;
 const MESSAGE_GAP_PX: f32 = 8.;
 const MESSAGE_PAD_PX: f32 = 8.;
@@ -10027,6 +10206,7 @@ struct ReaderColumns {
     card: ReaderColumn,
     wide: ReaderColumn,
     split_width: f32,
+    measure: f32,
     reading_prose: f32,
     reading_wide: f32,
     pane_right: f32,
@@ -10035,23 +10215,32 @@ struct ReaderColumns {
 }
 
 impl ReaderColumns {
-    fn split(width: f32) -> Self {
-        Self::new(width, 0.0, false, 0.0, 1.0)
+    fn split(width: f32, ui_px: f32) -> Self {
+        Self::new(width, 0.0, false, 0.0, 1.0, ui_px)
     }
 
     fn pane_left(split: f32, progress: f32, scale: f32) -> f32 {
         motion::snap(split * (1.0 - progress), scale)
     }
 
-    fn new(window: f32, split_left: f32, reading: bool, progress: f32, scale: f32) -> Self {
+    fn new(
+        window: f32,
+        split_left: f32,
+        reading: bool,
+        progress: f32,
+        scale: f32,
+        ui_px: f32,
+    ) -> Self {
         let pane_left = Self::pane_left(split_left, progress, scale);
         let split = message_content_width(window - split_left);
         let full = message_content_width(window);
         let available = message_content_width(window - pane_left);
-        let reading_prose = full.min(READING_MEASURE_PX);
+        let measure = reading_measure(ui_px);
+        let reading_prose = full.min(measure);
         let reading_wide = full
             .min(READING_WIDE_PX)
-            .min((window - 2.0 * READING_GUTTER_PX).max(split));
+            .min((window - 2.0 * READING_GUTTER_PX).max(split))
+            .max(reading_prose);
         let centered_inset = |to_width: f32| {
             let to_left = ((full - to_width) * 0.5).round();
             let left = motion::snap(motion::lerp(split_left, to_left, progress), scale);
@@ -10059,7 +10248,7 @@ impl ReaderColumns {
         };
         let inset = centered_inset(reading_prose);
         let card = ReaderColumn {
-            width: motion::lerp(split, reading_prose, progress)
+            width: motion::lerp(split.min(measure), reading_prose, progress)
                 .round()
                 .min((available - inset).max(0.0).floor()),
             inset,
@@ -10073,6 +10262,7 @@ impl ReaderColumns {
                 inset: centered_inset(reading_wide),
             },
             split_width: split,
+            measure,
             reading_prose,
             reading_wide,
             pane_right: available,
@@ -10086,9 +10276,9 @@ impl ReaderColumns {
         self.header.width = if reading {
             self.reading_prose
         } else {
-            self.split_width
+            self.split_width.min(self.measure)
         };
-        self.prose.width = self.header.width.min(READING_MEASURE_PX);
+        self.prose.width = self.header.width;
         self.wide.width = if reading {
             self.reading_wide
         } else {
@@ -10104,13 +10294,6 @@ impl ReaderColumns {
 
     fn card_right(self) -> f32 {
         self.card.inset + self.card.width
-    }
-
-    fn moving_prose(self) -> ReaderColumn {
-        ReaderColumn {
-            width: self.card.width.min(READING_MEASURE_PX),
-            ..self.card
-        }
     }
 
     fn flow(
@@ -10150,7 +10333,7 @@ impl ReaderColumns {
         let layout = |columns: Self| {
             crate::render::BlockColumn::reading(
                 (columns.wide.width, columns.wide.inset),
-                (columns.prose.width, columns.prose.inset),
+                (columns.prose.width, columns.prose.inset, columns.measure),
                 (columns.reading_wide, columns.progress),
                 (columns.card_right(), columns.pane_right),
                 fill,
@@ -10991,6 +11174,14 @@ fn conversation(
                 split_key.as_deref().filter(|_| focused),
                 live,
             );
+            let block = if index == 0 {
+                div()
+                    .pt(px(CONVERSATION_TOP_PX))
+                    .child(block)
+                    .into_any_element()
+            } else {
+                block
+            };
             let added = regroup.filter(|frame| frame.arriving.contains(&message.id));
             let block = if let Some(alpha) = frame.card_alphas.get(&message.id) {
                 div().opacity(*alpha).child(block).into_any_element()
@@ -11508,32 +11699,119 @@ fn collapsed_message(
     .into_any_element()
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct ReaderAddressKey {
+    address: String,
+    font: gpui::Font,
+    size: u32,
+    color: u32,
+    width: u32,
+    min_local: usize,
+}
+
+type ReaderAddressLines = HashMap<ReaderAddressKey, Option<gpui::ShapedLine>>;
+
+thread_local! {
+    // A header is rebuilt on every animation frame, even when the width
+    // and address are unchanged. Keep both visible fits and hidden stubs.
+    static READER_ADDRESSES: RefCell<ReaderAddressLines> = RefCell::default();
+}
+
+fn clip_address(
+    window: &Window,
+    style: &TextStyle,
+    address: &str,
+    room: f32,
+    color: u32,
+    min_local: usize,
+) -> Option<gpui::ShapedLine> {
+    if room <= 0.0 || address.is_empty() {
+        return None;
+    }
+    let fit = || {
+        fit_reader_address(address, min_local, |text| {
+            shape_ui_line(window, style, text, FontWeight::NORMAL, Some(color))
+                .filter(|line| f32::from(line.width).ceil() <= room)
+        })
+    };
+    if address.len() > 2048 {
+        return fit();
+    }
+    let mut font = style.font();
+    font.weight = FontWeight::NORMAL;
+    let key = ReaderAddressKey {
+        address: address.to_owned(),
+        font,
+        size: f32::from(style.font_size.to_pixels(window.rem_size())).to_bits(),
+        color,
+        width: room.to_bits(),
+        min_local,
+    };
+    READER_ADDRESSES.with_borrow_mut(|cache| {
+        if let Some(line) = cache.get(&key) {
+            return line.clone();
+        }
+        let line = fit();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, line.clone());
+        line
+    })
+}
+
+fn fit_reader_address<T>(
+    address: &str,
+    min_local: usize,
+    fit: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    if let Some(full) = fit(address) {
+        return Some(full);
+    }
+    let (local, domain) = address.rsplit_once('@')?;
+    if domain.is_empty() {
+        return None;
+    }
+    // A clipped address keeps the whole domain and enough ink to be useful.
+    let minimum = 8usize
+        .saturating_sub(1 + domain.graphemes(true).count())
+        .max(min_local);
+    let ends: Vec<_> = local
+        .grapheme_indices(true)
+        .skip(minimum)
+        .map(|(end, _)| end)
+        .filter(|&end| !local[..end].ends_with(['.', '-', '_']))
+        .collect();
+    let candidate = |end| format!("{}…@{domain}", &local[..end]);
+    let count = ends.partition_point(|&end| fit(&candidate(end)).is_some());
+    fit(&candidate(*ends.get(count.checked_sub(1)?)?))
+}
+
 const MESSAGE_HEADER_GAP_PX: f32 = 10.0;
 
 fn expanded_header_gaps([sender, email, ..]: [f32; 4]) -> f32 {
-    // The folder group also acts as the spacer before the date when empty.
+    // The status group also acts as the spacer before the date when empty.
     (1 + usize::from(sender > 0.0) + usize::from(email > 0.0)) as f32 * MESSAGE_HEADER_GAP_PX
 }
 
-fn expanded_header_widths(width: f32, fields: [f32; 4], folder_status: f32) -> [f32; 4] {
-    let [sender, email, folders, date] = fields;
+fn expanded_header_widths(width: f32, fields: [f32; 4]) -> [f32; 4] {
+    let [sender, email, triage, date] = fields;
     let date = date.min(width);
     let room = (width - date - expanded_header_gaps(fields)).max(0.0);
-    // Give the sender up to two thirds of the room, reserving extra space
-    // for triage status so the wake time survives a long sender address.
-    let folder_room = (room / 3.0).max(folder_status.min(room * 0.6));
-    let identity = (room - folders.min(folder_room)).min(sender + email);
-    let email = email.min(identity - sender.min(identity / 2.0));
-    let sender = sender.min(identity - email);
-    let folders = folders.min((room - sender - email).max(0.0));
-    [sender, email, folders, date]
+    // Let whole labels use any spare room beside the identity. When they
+    // compete for space, keep enough room for the sender.
+    let triage_room = (room - sender - email).max(room * 0.6);
+    let triage = if triage <= triage_room { triage } else { 0.0 };
+    let identity = room - triage;
+    let sender = sender.min(identity);
+    let email = email.min(identity - sender);
+    [sender, email, triage, date]
 }
 
 fn expanded_header_flow(
     columns: ReaderColumns,
     fields: [f32; 4],
-    folder_status: f32,
-    mut layer: impl FnMut([f32; 4]) -> gpui::AnyElement,
+    mut layer: impl FnMut(f32) -> gpui::AnyElement,
 ) -> gpui::AnyElement {
     // A header that fits both modes keeps one layer, just like a short subject.
     let full_width = fields.iter().sum::<f32>() + expanded_header_gaps(fields);
@@ -11542,7 +11820,7 @@ fn expanded_header_flow(
             width: columns.header.width.min(full_width),
             ..columns.header
         },
-        |width, _| layer(expanded_header_widths(width, fields, folder_status)),
+        |width, _| layer(width),
     )
 }
 
@@ -11586,7 +11864,7 @@ fn expanded_message_header(
     columns: ReaderColumns,
     status: Option<ReaderStatusSlot<'_>>,
     marker: GroupingMarker<'_>,
-    (web_alpha, fill): (Option<f32>, u32),
+    (web_alpha, fill, metadata_below): (Option<f32>, u32, bool),
     window: &Window,
 ) -> gpui::Div {
     let style = conversation_line_style(window, theme, px(theme.ui_px - 1.));
@@ -11594,7 +11872,8 @@ fn expanded_message_header(
     // The live reader is built before the inbox font is active. The cached
     // search preview is built inside it, so both need the same themed height.
     let line_height = sender_style.line_height_in_pixels(window.rem_size());
-    let date = present::relative_date(now_unix(), message.date_unix);
+    let now = now_unix();
+    let date = present::relative_date(now, message.date_unix);
     let date_width = line_px_with_style(window, &sender_style, &date, FontWeight::NORMAL).ceil();
     let web = web_alpha.and_then(|_| {
         shape_ui_line(
@@ -11608,18 +11887,80 @@ fn expanded_message_header(
     let web_width = web.as_ref().map_or(0., |line| {
         f32::from(line.width).ceil() + MESSAGE_HEADER_GAP_PX
     });
+    let status_width = status.map_or(0.0, |(_, retry)| {
+        reader_status_width(
+            theme,
+            retry,
+            columns.card.width - date_width - web_width - 96.,
+            window,
+        )
+    });
+    let sender = present::display_safe(&message.sender);
+    let email = present::display_safe(&message.email);
+    let wake = message.wake_at.and_then(|at| {
+        let text = crate::model::snooze::wake_time(now, at);
+        shape_ui_line(
+            window,
+            &style,
+            &format!("Snoozed until {text}"),
+            FontWeight::NORMAL,
+            Some(theme.dimmed),
+        )
+    });
+    let short_wake = || {
+        let text = crate::model::snooze::toast_time(now, message.wake_at?);
+        shape_ui_line(
+            window,
+            &style,
+            &format!("Until {text}"),
+            FontWeight::NORMAL,
+            Some(theme.dimmed),
+        )
+    };
+    let mute_width = message.muted.then(|| mute_chip_width(theme, window));
+    let mute_room = mute_width.map_or(0.0, |width| width + MESSAGE_HEADER_GAP_PX);
+    let measure = |style: &TextStyle, text: &str, weight, color| {
+        shape_ui_line(window, style, text, weight, Some(color))
+            .map_or(0.0, |line| f32::from(line.width).ceil())
+    };
+    let triage_width = |wake: Option<&gpui::ShapedLine>| {
+        mute_room + wake.map_or(0.0, |line| f32::from(line.width).ceil())
+    };
+    let mut widths = [
+        measure(
+            &sender_style,
+            &sender,
+            FontWeight::SEMIBOLD,
+            theme.foreground,
+        ),
+        measure(&style, &email, FontWeight::NORMAL, theme.dimmed),
+        triage_width(wake.as_ref()),
+        date_width
+            + web_width
+            + if status.is_some() {
+                status_width + MESSAGE_HEADER_GAP_PX
+            } else {
+                0.
+            },
+    ];
+    // Grouping metadata only uses the room left after the sender and date.
+    let marker_room = columns.card.width
+        - widths.iter().sum::<f32>()
+        - expanded_header_gaps(widths)
+        - MESSAGE_HEADER_GAP_PX;
     let marker = marker.render(
         |text| {
-            let available = (columns.card.width - date_width - web_width - 64.).max(0.);
-            clip_shaped(
-                window,
-                &style,
-                text,
-                available,
-                FontWeight::NORMAL,
-                Some(theme.dimmed),
-            )
-            .filter(|line| f32::from(line.width).ceil() <= available)
+            if marker_room <= 0. {
+                return None;
+            }
+            let fit_marker = |text| {
+                shape_ui_line(window, &style, text, FontWeight::NORMAL, Some(theme.dimmed))
+                    .filter(|line| f32::from(line.width).ceil() <= marker_room)
+            };
+            fit_marker(text).or_else(|| {
+                text.split_once(" · ")
+                    .and_then(|(label, _)| fit_marker(label))
+            })
         },
         |line| {
             div()
@@ -11628,139 +11969,50 @@ fn expanded_message_header(
                 .child(shaped_text(line, window))
         },
     );
-    let marker_width = marker
-        .as_ref()
-        .map_or(0., |(_, width)| width + MESSAGE_HEADER_GAP_PX);
-    let status_width = status.map_or(0.0, |(_, retry)| {
-        reader_status_width(
-            theme,
-            retry,
-            columns.card.width - date_width - web_width - marker_width - 96.,
-            window,
-        )
-    });
-    let sender = present::display_safe(&message.sender);
-    let email = present::display_safe(&message.email);
-    let wake = message.wake_at.map(|at| {
-        format!(
-            "Snoozed until {}",
-            crate::model::snooze::wake_time(now_unix(), at)
-        )
-    });
-    let folders = wake
-        .iter()
-        .cloned()
-        .chain(
-            message
-                .folders
-                .iter()
-                .map(|folder| present::display_safe(folder)),
-        )
-        .collect::<Vec<_>>();
-    let joined = folders.join(" · ");
-    let mute_width = message.muted.then(|| mute_chip_width(theme, window));
-    let mute_room = mute_width.map_or(0.0, |width| width + MESSAGE_HEADER_GAP_PX);
-    let measure = |style: &TextStyle, text: &str, weight, color| {
-        shape_ui_line(window, style, text, weight, Some(color))
-            .map_or(0.0, |line| f32::from(line.width).ceil())
-    };
-    let folder_status = mute_room
-        + wake.as_ref().map_or(0.0, |text| {
-            measure(&style, text, FontWeight::NORMAL, theme.dimmed)
-        });
-    let widths = [
-        measure(
-            &sender_style,
-            &sender,
-            FontWeight::SEMIBOLD,
-            theme.foreground,
-        ),
-        measure(&style, &email, FontWeight::NORMAL, theme.dimmed),
-        measure(&style, &joined, FontWeight::NORMAL, theme.dimmed) + mute_room,
-        date_width
-            + web_width
-            + marker_width
-            + if status.is_some() {
-                status_width + MESSAGE_HEADER_GAP_PX
-            } else {
-                0.
-            },
-    ];
+    if let Some((_, width)) = &marker {
+        widths[3] += width + MESSAGE_HEADER_GAP_PX;
+    }
     let fit = |style: &TextStyle, text: &str, width: f32, weight, color| {
         clip_shaped(window, style, text, width.floor(), weight, Some(color))
             .filter(|line| !line.text.is_empty() && f32::from(line.width).ceil() <= width)
     };
-    let leading = expanded_header_flow(
-        columns,
-        widths,
-        folder_status,
-        |[sender_width, email_width, folder_width, _]| {
-            let sender = fit(
-                &sender_style,
-                &sender,
-                sender_width,
-                FontWeight::SEMIBOLD,
-                theme.foreground,
-            );
-            let email = fit(
-                &style,
-                &email,
-                email_width,
-                FontWeight::NORMAL,
-                theme.dimmed,
-            );
-            let line_width = |line: &Option<gpui::ShapedLine>| {
-                line.as_ref()
-                    .map_or(0., |line| f32::from(line.width).ceil())
-            };
-            let folder_width = (folder_width - mute_room
-                + (sender_width - line_width(&sender))
-                + (email_width - line_width(&email)))
-            .max(0.0);
-            let fit_folders =
-                |text: &str| fit(&style, text, folder_width, FontWeight::NORMAL, theme.dimmed);
-            let fit_whole = |text: &str| fit_folders(text).filter(|line| line.text == text);
-            let folders = fit_whole(&joined)
-                .or_else(|| {
-                    let shortened = folders
-                        .iter()
-                        .map(|path| match path.split_once('/') {
-                            Some((first, rest)) if rest.contains('/') => {
-                                let leaf = rest.rsplit('/').next().unwrap_or(rest);
-                                format!("{first}/…/{leaf}")
-                            }
-                            _ => path.clone(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    fit_whole(&shortened)
-                })
-                .or_else(|| wake.as_deref().and_then(fit_whole))
-                .or_else(|| {
-                    let leaves = folders
-                        .iter()
-                        .map(|path| match path.rsplit_once('/') {
-                            Some((_, leaf)) => format!("…/{leaf}"),
-                            None => path.clone(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    fit_folders(&leaves)
-                });
-            div()
-                .flex()
-                .items_center()
-                .gap(px(MESSAGE_HEADER_GAP_PX))
-                .children(
-                    [sender, email, folders]
-                        .into_iter()
-                        .flatten()
-                        .map(|line| paint_shaped_text(line, line_height, false)),
-                )
-                .children(mute_width.map(|width| mute_chip(theme, width, theme.dimmed)))
-                .into_any_element()
-        },
-    );
+    let leading = expanded_header_flow(columns, widths, |width| {
+        let layout = |wake: Option<&gpui::ShapedLine>| {
+            let triage = triage_width(wake);
+            expanded_header_widths(width, [widths[0], widths[1], triage, widths[3]])
+        };
+        let fits = |line: &gpui::ShapedLine| layout(Some(line))[2] >= triage_width(Some(line));
+        let full = wake.clone().filter(fits);
+        let wake = match full {
+            Some(line) if layout(Some(&line))[0] == widths[0] => Some(line),
+            full => short_wake().filter(fits).or(full),
+        };
+        let [sender_width, email_width, reserved_triage, _] = layout(wake.as_ref());
+        let email = clip_address(window, &style, &email, email_width.floor(), theme.dimmed, 1);
+        let sender = fit(
+            &sender_style,
+            &sender,
+            sender_width,
+            FontWeight::SEMIBOLD,
+            theme.foreground,
+        );
+        div()
+            .flex()
+            .items_center()
+            .gap(px(MESSAGE_HEADER_GAP_PX))
+            .children(
+                [sender, email, wake]
+                    .into_iter()
+                    .flatten()
+                    .map(|line| paint_shaped_text(line, line_height, false)),
+            )
+            .children(
+                mute_width
+                    .filter(|_| reserved_triage >= mute_room)
+                    .map(|width| mute_chip(theme, width, theme.dimmed)),
+            )
+            .into_any_element()
+    });
     let date = fit(
         &sender_style,
         &date,
@@ -11774,7 +12026,7 @@ fn expanded_message_header(
         div()
             .w(px(columns.card_right()))
             // The recipient line belongs to this header, so it sits close.
-            .pb(px(if message.recipients.is_some() { 2. } else { 8. })),
+            .pb(px(if metadata_below { 2. } else { 8. })),
         MESSAGE_HEADER_GAP_PX,
         div().child(leading),
         date.map(|line| {
@@ -11814,6 +12066,12 @@ fn expanded_message(
     let status = frame.reader_feedback().part_status.get(&message.id);
     let retry = status.map(|_| keymap::binding_text(&session.keymap, Action::SyncNow));
     let status = status.zip(retry.as_deref());
+    let folder_only = message
+        .recipients
+        .is_none()
+        .then(|| reader_folder_caption(&message.folders, columns.card.width, theme, window))
+        .flatten();
+    let metadata_below = message.recipients.is_some() || folder_only.is_some();
     let dim = theme.dimmed;
     div()
         .id(id)
@@ -11858,6 +12116,7 @@ fn expanded_message(
             (
                 frame.web.get(&message.id).and_then(|frame| frame.web_tag),
                 fill,
+                metadata_below,
             ),
             window,
         ))
@@ -11874,11 +12133,22 @@ fn expanded_message(
                     frame.disclosures().recipients.get(&message.id).copied(),
                     index,
                     columns.card.width,
+                    &message.folders,
                     status,
                     live,
                     window,
                     cx,
                 )))
+        }))
+        .children(folder_only.map(|folder| {
+            columns.card.place(
+                div()
+                    .flex()
+                    .justify_end()
+                    .pb(px(10.))
+                    .text_size(px(theme.ui_px - 1.))
+                    .child(folder_caption(theme, folder)),
+            )
         }))
         .child(
             columns.card.place(
@@ -11888,8 +12158,8 @@ fn expanded_message(
                     .children(message.context.as_ref().map(|line| {
                         div()
                             .max_w(px(680.))
-                            // Close under the recipient line, as one header block.
-                            .when(message.recipients.is_some(), |line| line.mt(px(-6.)))
+                            // Keep the context with the rest of the header.
+                            .when(metadata_below, |line| line.mt(px(-6.)))
                             .pb(px(10.))
                             .text_size(px(theme.ui_px - 1.0))
                             .text_color(rgb(dim))
@@ -12210,36 +12480,8 @@ fn web_message_body(
     let reveal = frame.disclosures().quotes.get(&message.id).copied();
     let colorless =
         web.body.is_colorless() || web.outgoing.as_ref().is_some_and(Body::is_colorless);
-    let web_column =
-        |card: gpui::AnyElement, links: &[fell_render::Block], live, showing_links: bool| {
-            div()
-                .child(card)
-                .when(!links.is_empty(), |pane| {
-                    let palette = mail_body::palette(theme);
-                    pane.child(
-                        div()
-                            .mt(px(7.))
-                            .when(!showing_links, |links| links.opacity(0.))
-                            .child(crate::render::blocks_column_spaced(
-                                links,
-                                &palette,
-                                false,
-                                &body.gallery,
-                                folds.columns.blocks(folds.fill).with_links(live),
-                                3.0,
-                                markers,
-                            )),
-                    )
-                })
-                .into_any_element()
-        };
     let mut layer = |shown: &Body, live| match shown {
-        Body::Placeholder => web_column(
-            web_placeholder(theme, message, folds.columns, web.placeholder_height),
-            &body.web_links,
-            false,
-            false,
-        ),
+        Body::Placeholder => web_placeholder(theme, message, folds.columns, web.placeholder_height),
         Body::StoredText => native_link_scope(&message.id)
             .child(plain_message_body(
                 theme,
@@ -12275,6 +12517,41 @@ fn web_message_body(
             }
         }
         Body::Web(picture) => {
+            let accent = picture.last_row_color.map_or(theme.accent, |paper| {
+                crate::theme::ensure_all(theme.accent, &[paper], crate::theme::MARK_CONTRAST)
+            });
+            let continuation = picture.clipped.then(|| {
+                let id = message.id.clone();
+                crate::render::web_continuation_row(
+                    folds.fill,
+                    theme.dimmed,
+                    if web.preparing_continuation {
+                        "Opening simple view…"
+                    } else {
+                        "Continue in simple view"
+                    },
+                    live,
+                )
+                .id("continue-in-simple-view")
+                .gap(px(6.))
+                .children(
+                    frame
+                        .continuation_key
+                        .as_ref()
+                        .filter(|(target, _)| *target == message.id && !web.preparing_continuation)
+                        .map(|(_, key)| web_mail::reading_key_chip(theme, key.clone())),
+                )
+                .when(live && !web.preparing_continuation, |row| {
+                    row.cursor(gpui::CursorStyle::PointingHand)
+                        .hover(|row| row.text_color(rgb(theme.foreground)))
+                        .on_click(cx.listener(move |inbox, _, window, cx| {
+                            window.focus(&inbox.focus);
+                            inbox.click_html_action(&id, Action::ToggleWebView, cx);
+                            cx.stop_propagation();
+                        }))
+                })
+                .into_any_element()
+            });
             let snapshot = div()
                 .relative()
                 .child(crate::render::web_snapshot(
@@ -12282,15 +12559,21 @@ fn web_message_body(
                     folds.columns.card.width,
                     folds.fill,
                     theme.dimmed,
-                    live.then_some((&message.id, theme.accent)),
+                    live.then_some((&message.id, accent)),
+                    continuation,
                 ))
                 .when(picture.clipped && live, |snapshot| {
                     let geometry = web.snapshot_geometry.clone();
                     let height = picture.height * folds.columns.card.width / picture.width;
                     snapshot.child(
                         gpui::canvas(
-                            move |bounds, _, _| {
-                                geometry.set(Some((f32::from(bounds.top()), height)))
+                            move |bounds, window, _| {
+                                if geometry
+                                    .replace(Some((f32::from(bounds.top()), height)))
+                                    .is_none()
+                                {
+                                    window.request_animation_frame();
+                                }
                             },
                             |_, _, _, _| {},
                         )
@@ -12299,22 +12582,23 @@ fn web_message_body(
                     )
                 });
             let colorless = shown.is_colorless();
-            let card = web_column(
-                folds.columns.card.place(snapshot).into_any_element(),
-                if colorless {
-                    &picture.fallback_links
-                } else {
-                    &body.web_links
-                },
-                live,
-                true,
-            );
             div()
                 .id(ElementId::from((
                     ElementId::from("snapshot-body"),
                     message.id.clone(),
                 )))
-                .child(card)
+                .child(folds.columns.card.place(snapshot))
+                .when(!picture.fallback_links.is_empty(), |card| {
+                    card.child(div().mt(px(7.)).child(crate::render::blocks_column_spaced(
+                        &picture.fallback_links,
+                        &mail_body::palette(theme),
+                        false,
+                        &body.gallery,
+                        folds.columns.blocks(folds.fill).with_links(live),
+                        3.0,
+                        markers,
+                    )))
+                })
                 .when(colorless && body.web.mapped_history(), |card| {
                     card.children(html_sections(
                         theme,
@@ -12329,6 +12613,33 @@ fn web_message_body(
         }
     };
     let incoming = layer(&web.body, folds.live);
+    let incoming = if let Some(batch) = &web.continuation_batch {
+        let palette = mail_body::palette(theme);
+        let gap = fell_render::reader_paragraph_gap(theme.ui_px);
+        let blocks = &body.folded.document.blocks[batch.blocks.clone()];
+        let markers = markers.with_top_level_lists(&body.folded.document.blocks);
+        div()
+            .child(incoming)
+            .child(
+                batch.warm(
+                    div()
+                        .w(px(folds.columns.pane_right))
+                        .child(crate::render::blocks_column_spaced(
+                            blocks,
+                            &palette,
+                            web.image_consent,
+                            &body.gallery,
+                            folds.columns.blocks(folds.fill).with_links(false),
+                            gap,
+                            &markers,
+                        ))
+                        .into_any_element(),
+                ),
+            )
+            .into_any_element()
+    } else {
+        incoming
+    };
     if let Some(outgoing) = &web.outgoing {
         disclosure::body_transition(
             folds.columns.pane_right,
@@ -12521,7 +12832,7 @@ fn plain_message_body(
                             rtl,
                         },
                         folds,
-                        (folds.columns.moving_prose(), folds.columns.pane_right),
+                        (folds.columns.card, folds.columns.pane_right),
                         reveal,
                         || {
                             folds.columns.flow(
@@ -12634,7 +12945,7 @@ fn html_sections(
                             rtl,
                         },
                         folds,
-                        (columns.moving_prose(), columns.pane_right),
+                        (columns.card, columns.pane_right),
                         reveal,
                         || {
                             history_section(
@@ -12664,7 +12975,7 @@ pub(crate) fn gmail_reply_geometry(
     let entity = inbox.root(&mut app).unwrap();
     let mut app = VisualTestContext::from_window(*inbox, &app);
     let width = snapshot.width + CONVERSATION_RULE_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
-    let columns = ReaderColumns::split(width);
+    let columns = ReaderColumns::split(width, 15.);
     [false, true].map(|web| {
         let measured = Rc::new(Cell::new(None));
         let output = measured.clone();
@@ -12694,6 +13005,7 @@ pub(crate) fn gmail_reply_geometry(
                                 columns.card.width,
                                 theme.surface,
                                 theme.dimmed,
+                                None,
                                 None,
                             )))
                         })
@@ -12922,7 +13234,7 @@ fn folded_line(
         .items_center()
         .truncate()
         .when(label.rtl, |line| {
-            line.max_w(px(READING_MEASURE_PX)).justify_end()
+            line.max_w(px(reading_measure(theme.ui_px))).justify_end()
         })
         .text_color(rgb(theme.dimmed))
         .child(label.text())
@@ -12946,6 +13258,55 @@ fn folded_line(
         .into_any_element()
 }
 
+fn reader_folder_caption(
+    folders: &[String],
+    width: f32,
+    theme: &Theme,
+    window: &Window,
+) -> Option<gpui::ShapedLine> {
+    let first = folders.first()?;
+    if width <= 0.0 {
+        return None;
+    }
+    let style = conversation_line_style(window, theme, px(theme.ui_px - 1.));
+    let fit = |text: &str| {
+        shape_ui_line(window, &style, text, FontWeight::NORMAL, Some(theme.dimmed))
+            .filter(|line| f32::from(line.width).ceil() <= width)
+    };
+    let first_folder = || {
+        fit_folder_path(
+            &present::display_safe(first),
+            FolderFit::Header,
+            fit,
+            |line| &line.text,
+        )
+    };
+    if folders.len() == 1 {
+        return first_folder();
+    }
+    let labels: Vec<_> = folders
+        .iter()
+        .map(|folder| present::display_safe(folder))
+        .collect();
+    fit(&labels.join(" · "))
+        .or_else(|| {
+            let leaves: Vec<_> = labels
+                .iter()
+                .map(|folder| folder.rsplit('/').next().unwrap_or(folder))
+                .collect();
+            fit(&leaves.join(" · "))
+        })
+        .or_else(first_folder)
+}
+
+fn folder_caption(theme: &Theme, folder: gpui::ShapedLine) -> gpui::Div {
+    div()
+        .flex_none()
+        .whitespace_nowrap()
+        .text_color(rgb(theme.dimmed))
+        .child(folder.text)
+}
+
 /// Who else got the message, under its sender. Closed: one line of names
 /// that never wraps, then "+N more" and the key. Open (`q`, or a click): a
 /// row per group with every address.
@@ -12957,6 +13318,7 @@ fn recipient_lines(
     reveal: Option<f32>,
     index: usize,
     width: f32,
+    folders: &[String],
     status: Option<ReaderStatusSlot<'_>>,
     live: Live,
     window: &Window,
@@ -12978,13 +13340,23 @@ fn recipient_lines(
     let status_width = status.map_or(0.0, |(_, retry)| {
         reader_status_width(theme, retry, width - 54., window)
     });
-    let status = status.map(|slot| reader_status_text(theme, slot, status_width));
-    let recipient_width = (if status_width > 0.0 {
-        width - status_width - 8.
+    const GAP: f32 = 8.;
+    let status = status
+        .filter(|_| status_width > 0.0)
+        .map(|slot| reader_status_text(theme, slot, status_width));
+    let occupied = if status.is_some() {
+        status_width + GAP
     } else {
-        width
-    })
-    .min(680.);
+        0.
+    };
+    // The folder gets a steady place under the date. The recipient names
+    // keep most of the row, and loading and retry feedback keep their slot.
+    let room = (width * 0.45).min(width - occupied - 90. - GAP);
+    let folder = reader_folder_caption(folders, room, theme, window);
+    let folder_width = folder
+        .as_ref()
+        .map_or(0., |line| f32::from(line.width).ceil() + GAP);
+    let recipient_width = (width - occupied - folder_width).min(680.);
     let details = || {
         div()
             .flex()
@@ -13080,12 +13452,25 @@ fn recipient_lines(
         .child(
             div()
                 .relative()
-                .when(live.0, |body| {
-                    body.cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, toggle)
-                })
-                .child(disclosure(recipient_width, open, reveal, summary, details))
-                .children(status.map(|status| status.absolute().right_0().top_0())),
+                .child(
+                    div()
+                        .w(px(recipient_width))
+                        .when(live.0, |body| {
+                            body.cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, toggle)
+                        })
+                        .child(disclosure(recipient_width, open, reveal, summary, details)),
+                )
+                .children((folder.is_some() || status.is_some()).then(|| {
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .flex()
+                        .gap(px(GAP))
+                        .children(status)
+                        .children(folder.map(|folder| folder_caption(theme, folder)))
+                })),
         )
         .into_any_element()
 }
@@ -13462,8 +13847,9 @@ fn status_bar(
             } else {
                 0.
             };
-            let width =
-                bar_px(window, &format!("{text} · {key} for log"), size, ui) + details_width;
+            let width = bar_px(window, text, size, ui)
+                + status_hint_width(window, (&key, " for log"), size, ui, mono)
+                + details_width;
             let label = div()
                 .flex()
                 .items_baseline()
@@ -13518,23 +13904,21 @@ fn status_bar(
             .hint
             .as_ref()
             .map(|(key, suffix)| (key.as_str(), *suffix));
-        let tail = hint.map(|(key, suffix)| format!(" · {key}{suffix}"));
-        // The wide status label owns the hint through its transition. In
-        // the narrow shared cell, fit the notice with room for an active
-        // or fading hint.
+        // The wide status label owns the hint through its transition.
+        // A plain notice takes over the narrow cell on its own.
         let own_details = toast.details && (narrow || !status_has_details);
-        let reserve_details = own_details || (narrow && status_has_details);
+        let share_details = narrow && (toast.alert || toast.label.is_some() || hint.is_some());
+        let reserve_details = own_details || (share_details && status_has_details);
         let shown_details = if own_details {
             1.0
-        } else if narrow {
+        } else if share_details {
             details_opacity
         } else {
             0.0
         };
         let tail_width = |size| {
-            let hint_width = tail
-                .as_deref()
-                .map_or(0.0, |tail| bar_px(window, tail, size, ui));
+            let hint_width =
+                hint.map_or(0.0, |hint| status_hint_width(window, hint, size, ui, mono));
             hint_width
                 + if reserve_details {
                     bar_px(window, DETAILS_SUFFIX, size, ui)
@@ -13543,13 +13927,13 @@ fn status_bar(
                 }
         };
         let room = (width - used).max(0.0);
-        let text = present::draft_status_text(&toast.text, width);
+        let text = toast.text.as_str();
         let notice_size = if narrow
             && toast.alert
             && toast.label.is_none()
             && (hint.is_none() || !toast.text.contains('“'))
         {
-            let natural = bar_px(window, &text, size, ui) + tail_width(size);
+            let natural = bar_px(window, text, size, ui) + tail_width(size);
             if natural > room {
                 (size * (room - 2.).max(0.) / natural).max(11.)
             } else {
@@ -13561,7 +13945,7 @@ fn status_bar(
         let room = (room - tail_width(notice_size)).max(0.0);
         let measure = |text: &str| bar_px(window, text, notice_size, ui);
         let text = toast.label.as_ref().map_or_else(
-            || present::fit_notice(&text, room, measure),
+            || present::fit_notice(text, room, measure),
             |label| label.fit(room, measure),
         );
         #[cfg(test)]
@@ -13573,18 +13957,29 @@ fn status_bar(
             .whitespace_nowrap()
             .text_ellipsis()
             .text_size(px(notice_size))
-            .text_color(rgb(if toast.alert {
-                theme.error
-            } else {
-                theme.foreground
-            }))
+            .text_color(rgb(
+                if toast.text == present::DRAFT_SAVE_PREFIX
+                    || present::is_pending_draft_save_warning(&toast.text)
+                {
+                    theme.star
+                } else if toast.alert {
+                    theme.error
+                } else {
+                    theme.foreground
+                },
+            ))
             .when(opacity < 1.0, |text| text.opacity(opacity))
             .when(dy.abs() >= 0.01, |text| {
                 text.relative().top(px(motion::snap(dy, scale)))
             })
             .child(status_text(text, hint, theme))
             .when(shown_details > 0.0, |text| {
-                text.child(status_details_suffix(theme).opacity(shown_details))
+                let details = status_details_suffix(theme)
+                    .when(!toast.alert, |details| {
+                        details.text_color(rgb(theme.dimmed))
+                    })
+                    .opacity(shown_details);
+                text.child(details)
             });
         #[cfg(test)]
         let notice = notice.on_children_prepainted(move |_, _, _| {
@@ -13693,11 +14088,12 @@ fn status_bar(
                     // throughout the fade, including the first and last frame.
                     let notice_room = bar_px(window, reader_links::OPEN_FAILED, size, ui).ceil();
                     let link_room = width - used - notice_room - gap - 2.;
+                    let mismatch_label = "Link mismatch";
                     let title_width = bar_px(window, &preview.destination, size, ui)
                         + dot_width
                         + 8.
                         + if preview.mismatch {
-                            bar_px(window, "Opens", size, ui) + 4.
+                            bar_px(window, mismatch_label, size, ui) + 4.
                         } else {
                             0.
                         };
@@ -13723,7 +14119,7 @@ fn status_bar(
                                 .gap(px(4.))
                                 .text_color(rgb(theme.dimmed))
                                 .when(preview.mismatch, |line| {
-                                    line.child(div().flex_none().child("Opens"))
+                                    line.child(div().flex_none().child(mismatch_label))
                                 })
                                 .child(
                                     div()
@@ -13769,6 +14165,12 @@ fn overlay_live_draft(
 ) -> Option<DraftSummary> {
     use fell_core::compose::{AddressView, SaveReceipt, SendLock};
 
+    let raw = |items: Vec<AddressView>| -> Vec<String> {
+        items.into_iter().map(|item| item.raw).collect()
+    };
+    let to = raw(snap.to);
+    let cc = raw(snap.cc);
+    let bcc = raw(snap.bcc);
     match lock {
         Some(SendLock::Sent) => return None,
         Some(_) => {
@@ -13780,19 +14182,36 @@ fn overlay_live_draft(
             Some(SaveReceipt::ServerFailed) => {
                 draft.not_on_server = true;
                 draft.server_save_failed = true;
+                draft.local_server_save_failed = true;
             }
-            None | Some(SaveReceipt::Local | SaveReceipt::Pending) if snap.open => {
-                draft.not_on_server = true;
+            Some(SaveReceipt::Server(_)) if draft.local_server_save_failed => {
+                // This revision reached the outbox. A stale local failure
+                // cannot keep it red, even when the Markdown is unchanged.
+                draft.not_on_server = false;
                 draft.server_save_failed = false;
+            }
+            _ if draft.server_save_failed => {
+                // Editing a failed save starts a retry. An ordinary pending
+                // revision stays quiet until its own save runs late.
+                draft.server_save_failed =
+                    draft.matches_saved_text(&snap.text).unwrap_or_else(|| {
+                        draft.from == snap.from
+                            && draft.to == to
+                            && draft.cc == cc
+                            && draft.bcc == bcc
+                            && draft.subject == snap.subject
+                            && draft.body.trim_end_matches('\n') == snap.body.trim_end_matches('\n')
+                            && draft.in_reply_to == snap.in_reply_to
+                    });
             }
             _ => {}
         },
         None => {}
     }
-    let raw = |items: Vec<AddressView>| items.into_iter().map(|item| item.raw).collect();
-    draft.to = raw(snap.to);
-    draft.cc = raw(snap.cc);
-    draft.bcc = raw(snap.bcc);
+    draft.local_server_save_failed &= draft.server_save_failed;
+    draft.to = to;
+    draft.cc = cc;
+    draft.bcc = bcc;
     draft.subject = snap.subject;
     draft.body = snap.body;
     draft.from = snap.from;
@@ -13820,22 +14239,38 @@ fn draft_notice(keymap: &keymap::Keymap, text: String, alert: bool) -> Toast {
     }
 }
 
-fn status_text(mut text: String, hint: Option<(&str, &str)>, theme: &Theme) -> StyledText {
-    let highlight = hint.map(|(key, suffix)| {
-        text.push_str(" · ");
-        let start = text.len();
-        text.push_str(key);
-        let end = text.len();
-        text.push_str(suffix);
-        (
-            start..end,
-            HighlightStyle {
-                color: Some(rgb(theme.accent).into()),
-                ..HighlightStyle::default()
-            },
+fn status_hint_width(
+    window: &Window,
+    (key, suffix): (&str, &str),
+    size: f32,
+    ui: Option<&String>,
+    mono: Option<&String>,
+) -> f32 {
+    bar_px(window, " · ", size, ui)
+        + bar_px(window, key, size, mono)
+        + bar_px(window, suffix, size, ui)
+}
+
+fn status_text(text: String, hint: Option<(&str, &str)>, theme: &Theme) -> gpui::Div {
+    let Some((key, suffix)) = hint else {
+        return div().child(text);
+    };
+    div()
+        .flex()
+        .items_baseline()
+        .child(format!("{text} · "))
+        .child(
+            div()
+                .font_family(
+                    theme
+                        .mono_family
+                        .clone()
+                        .unwrap_or_else(|| "monospace".into()),
+                )
+                .text_color(rgb(theme.accent))
+                .child(key.to_owned()),
         )
-    });
-    StyledText::new(text).with_highlights(highlight)
+        .child(suffix.to_owned())
 }
 
 /// `(opacity, rise)`: the popup fades in as it rises the last few pixels.
@@ -14567,7 +15002,7 @@ fn folder_picker(
                     } else {
                         theme.dimmed
                     };
-                    let detail_color = if accounts {
+                    let detail_color = if accounts || choice.unavailable {
                         theme::account_detail_color(
                             detail_color,
                             if selected {
@@ -14964,8 +15399,8 @@ mod tests {
     }
     use super::{
         FIRST_PREVIEW_WAIT, FirstPreview, FolderFit, LIST_BORDER_PX, MESSAGE_HEADER_GAP_PX,
-        MESSAGE_PAD_PX, READING_MEASURE_PX, ReaderColumns, account_header, collapsed_sender_budget,
-        ctrl_letter, expanded_header_flow, expanded_header_widths, fit_folder_path, key_from,
+        MESSAGE_PAD_PX, ReaderColumns, account_header, collapsed_sender_budget, ctrl_letter,
+        expanded_header_flow, expanded_header_widths, fit_folder_path, key_from,
         message_content_width, picker_card_height, should_follow_visible, unread_bar_dx,
         useful_header_email, write_back_notice,
     };
@@ -14975,6 +15410,7 @@ mod tests {
     use crate::present::Pane;
     use gpui::{IntoElement, Keystroke, Modifiers, div};
     use std::time::{Duration, Instant};
+    use unicode_segmentation::UnicodeSegmentation;
 
     #[test]
     fn fitted_lines_follow_the_width_text_font_and_color() {
@@ -15769,6 +16205,90 @@ mod tests {
     }
 
     #[test]
+    fn folder_switch_review_scroll_uses_the_live_list_during_the_fade() {
+        use gpui::{
+            Context, Entity, Render, ScrollDelta, ScrollStrategy, ScrollWheelEvent, Styled, Window,
+            point, px,
+        };
+
+        struct FolderListProbe(Entity<super::Inbox>);
+
+        impl Render for FolderListProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |inbox, cx| {
+                    super::thread_list(
+                        &inbox.theme,
+                        &inbox.session,
+                        true,
+                        340.,
+                        inbox.list_scroll.clone(),
+                        super::ListContent {
+                            folder_arriving: Some(
+                                inbox.motion.folder_list_opacities(inbox.frame_now).1,
+                            ),
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                    .h(px(2. * super::ROW_PX))
+                })
+            }
+        }
+
+        for elapsed in [Duration::ZERO, motion::FADE / 2] {
+            let leaving = elapsed.is_zero();
+            let (mut app, inbox) = pending_inbox();
+            let entity = inbox.root(&mut app).unwrap();
+            let now = inbox
+                .update(&mut app, |inbox, window, _| {
+                    inbox
+                        .session
+                        .set_threads((0..20).map(|n| row(&format!("row-{n}"))).collect());
+                    inbox.session.more_after = leaving;
+                    inbox.session.margin = 3;
+                    inbox.session.take_fetch();
+                    inbox
+                        .list_scroll
+                        .scroll_to_item_strict(17, ScrollStrategy::Top);
+                    let start = inbox.motion.clock.now();
+                    inbox.motion.observe_header("Sent", None, Some(0), start);
+                    inbox.motion.observe_header("INBOX", None, Some(20), start);
+                    let now = start + elapsed;
+                    inbox.frame_now = now;
+                    assert_eq!(inbox.motion.folder_list_opacities(now).1 == 0.0, leaving);
+                    // Only the probe window should lay out this scroll handle.
+                    window.remove_window();
+                    now
+                })
+                .unwrap();
+            let (_, app) = app.add_window_view(|_, _| FolderListProbe(entity.clone()));
+            app.update(|window, app| window.draw(app).clear());
+            let (before, requested) = app.update(|_, cx| {
+                let inbox = entity.read(cx);
+                (inbox.list_offset(), inbox.session.has_fetch())
+            });
+            assert!(
+                before < -40.0,
+                "the initially laid-out viewport is near the page edge"
+            );
+            assert_eq!(
+                requested, leaving,
+                "register the range even at opacity zero"
+            );
+            app.simulate_event(ScrollWheelEvent {
+                position: point(px(100.), px(35.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(40.))),
+                ..Default::default()
+            });
+            app.update(|_, cx| {
+                let inbox = entity.read(cx);
+                assert_eq!(inbox.list_offset(), before + 40.0);
+                assert_eq!(inbox.motion.folder_list_opacities(now), (0.0, 1.0));
+            });
+        }
+    }
+
+    #[test]
     fn which_key_column_uses_the_widest_key_and_scaled_padding() {
         use crate::keymap::WhichItem;
         use gpui::px;
@@ -15873,12 +16393,15 @@ mod tests {
         assert_eq!(fit(long, 16, FolderFit::Search), "…coordination");
         let sibling = long.replace("coordination", "training");
         assert_eq!(fit(&sibling, 16, FolderFit::Search), "…training");
-        assert_eq!(fit(path, 17, FolderFit::Header), "Projects/…/Field…");
+        assert_eq!(fit(path, 23, FolderFit::Header), "Projects/…/Field survey");
+        assert_eq!(fit(path, 17, FolderFit::Header), "…/Field survey");
+        assert_eq!(fit(path, 12, FolderFit::Header), "Field survey");
         assert_eq!(fit("Field survey", 8, FolderFit::Search), "…survey");
         for mode in [FolderFit::Picker("2026"), FolderFit::Header] {
             assert_eq!(fit(path, 5, mode), "Fiel…");
-            assert_eq!(fit(path, 1, mode), "…");
         }
+        assert_eq!(fit(path, 1, FolderFit::Picker("2026")), "…");
+        assert!(fit_folder_path(path, FolderFit::Header, |_| Some("…"), |line| line).is_none());
         assert!(fit_folder_path(path, FolderFit::Search, |_| Some("…"), |line| line).is_none());
     }
 
@@ -16031,11 +16554,11 @@ mod tests {
                 SERVER_DRAFT_SAVE_FAILED.into(),
                 Some(("Space ? l".into(), " for log"))
             ),
-            "Not on server · edit to retry",
+            "Draft not on server · edit to retry",
         );
         assert_eq!(
             fit(&mut session, SERVER_DRAFT_SAVE_RETRYING.into(), None),
-            "Not on server · retrying",
+            "Draft not on server · retrying",
         );
         for error in [
             Error::DraftBodyUnavailable,
@@ -16061,7 +16584,7 @@ mod tests {
     }
 
     #[test]
-    fn newer_live_draft_text_marks_a_previously_confirmed_row() {
+    fn an_open_draft_keeps_its_saved_status_until_the_text_changes() {
         use fell_core::{
             AccountId,
             compose::{DraftFields, DraftSession, DraftSummary, SaveReceipt},
@@ -16081,6 +16604,8 @@ mod tests {
             maybe_sent: false,
             not_on_server: false,
             server_save_failed: false,
+            local_server_save_failed: false,
+            saved_text_digest: None,
             reply_context: None,
             forwarded: None,
             in_reply_to: None,
@@ -16091,6 +16616,7 @@ mod tests {
             &stored.id,
             AccountId("demo".into()),
             DraftFields {
+                from: stored.from.clone(),
                 subject: stored.subject.clone(),
                 ..Default::default()
             },
@@ -16098,9 +16624,13 @@ mod tests {
         )
         .unwrap();
         editor.open_for_edit();
-        let overlay = |editor: &DraftSession, receipt, write_back| {
+        let overlay = |editor: &DraftSession, failed: bool, receipt, write_back| {
             super::overlay_live_draft(
-                stored.clone(),
+                DraftSummary {
+                    not_on_server: failed,
+                    server_save_failed: failed,
+                    ..stored.clone()
+                },
                 editor.snapshot(),
                 editor.send_lock(),
                 receipt,
@@ -16108,13 +16638,52 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(!overlay(&editor, Some(SaveReceipt::Server([0; 32])), true).not_on_server);
+        assert!(!overlay(&editor, false, None, true).not_on_server);
+        assert!(overlay(&editor, true, None, true).server_save_failed);
+        {
+            use sha2::{Digest, Sha256};
+
+            let snapshot = editor.snapshot();
+            let local_failure = DraftSummary {
+                not_on_server: true,
+                server_save_failed: true,
+                local_server_save_failed: true,
+                saved_text_digest: Some(Sha256::digest(snapshot.text.as_bytes()).into()),
+                ..stored.clone()
+            };
+            let live = |summary, receipt| {
+                super::overlay_live_draft(
+                    summary,
+                    editor.snapshot(),
+                    editor.send_lock(),
+                    receipt,
+                    true,
+                )
+                .unwrap()
+            };
+            for receipt in [None, Some(SaveReceipt::Pending), Some(SaveReceipt::Local)] {
+                assert!(live(local_failure.clone(), receipt).server_save_failed);
+            }
+            let queued = Some(SaveReceipt::Server([0; 32]));
+            let network_failure = DraftSummary {
+                local_server_save_failed: false,
+                ..local_failure.clone()
+            };
+            assert!(live(network_failure, queued).server_save_failed);
+            let retried = live(local_failure, queued);
+            assert!(!retried.server_save_failed);
+            assert!(!retried.not_on_server);
+            assert!(!retried.local_server_save_failed);
+        }
         editor.set_body_from_user("New text".into());
-        let draft = overlay(&editor, editor.save_receipt(), true);
+        let draft = overlay(&editor, false, editor.save_receipt(), true);
         assert_eq!(draft.body, "New text");
-        assert!(draft.not_on_server);
+        assert!(!draft.not_on_server);
         assert!(!draft.server_save_failed);
-        assert!(!overlay(&editor, editor.save_receipt(), false).not_on_server);
+        let retried = overlay(&editor, true, editor.save_receipt(), true);
+        assert!(retried.not_on_server);
+        assert!(!retried.server_save_failed);
+        assert!(overlay(&editor, false, Some(SaveReceipt::ServerFailed), true).server_save_failed);
     }
 
     #[test]
@@ -16231,6 +16800,35 @@ mod tests {
         );
         assert!(fitted.ends_with("…” · u"), "{fitted}");
         assert_ne!(fitted, with_details);
+    }
+
+    #[test]
+    fn a_narrow_move_notice_does_not_show_an_unrelated_sync_details_hint() {
+        use super::{StatusLabel, StatusLabels};
+        use crate::model::{Session, SyncFailure};
+
+        let theme = crate::theme::load();
+        let mut session = Session::new(
+            "Demo",
+            "demo@example.test",
+            SyncKind::Failed(SyncFailure {
+                kind: fell_core::SyncFailureKind::Unreachable,
+                bridge: false,
+                detail: "Connection refused".into(),
+                recovery: None,
+            }),
+            Default::default(),
+        );
+        let notice = "Clients is only in Studio · select mail from there";
+        session.show_toast(notice, false);
+
+        let status = StatusLabel::new(&theme, &session, None, 490.);
+        assert!(status.details);
+        let frame =
+            StatusLabels::default().update(status, motion::Motion::new(false), Instant::now());
+        let (text, suffixes) = draw_status_notice(&theme, &session, frame, 490.);
+        assert!(text == notice || text == "Clients is only in Studio");
+        assert_eq!(suffixes, 0);
     }
 
     fn draw_status_notice(
@@ -16423,6 +17021,7 @@ mod tests {
         assert!(useful_header_email(email, "robin@…"));
         assert!(useful_header_email(email, email));
         assert!(useful_header_email("r@x.test", "r@x.test"));
+        assert!(!useful_header_email("r@demo.test", "r@…"));
 
         let long = "abcdefghijklmnop@demo.test";
         assert!(!useful_header_email(long, "abcdefghijk…"));
@@ -16431,6 +17030,40 @@ mod tests {
         let unicode = "ééééééééééééé@demo.test";
         assert!(!useful_header_email(unicode, "éééééé…"));
         assert!(useful_header_email("rōbin@demo.test", "rōbin@…"));
+    }
+
+    #[test]
+    fn reader_address_keeps_whole_domain_and_discards_stubs() {
+        let fit = |address, width, min_local| {
+            super::fit_reader_address(address, min_local, |text| {
+                (text.graphemes(true).count() <= width).then(|| text.to_owned())
+            })
+        };
+        let address = "alexandria.winterbourne-fair@demo.test";
+        assert_eq!(
+            fit(address, 26, 1).as_deref(),
+            Some("alexandria.wint…@demo.test")
+        );
+        assert_eq!(
+            fit(address, 22, 1).as_deref(),
+            Some("alexandria…@demo.test")
+        );
+        assert_eq!(
+            fit("name_-long@demo.test", 17, 1).as_deref(),
+            Some("name…@demo.test")
+        );
+        assert_eq!(fit(address, 11, 1), None);
+        assert_eq!(fit("a@demo.test", 11, 1).as_deref(), Some("a@demo.test"));
+        assert_eq!(fit("alexandria@x.t", 8, 1), None);
+        assert_eq!(fit("robin@demo.test", 12, 3), None);
+        assert_eq!(
+            fit("robin@demo.test", 14, 3).as_deref(),
+            Some("rob…@demo.test")
+        );
+        assert_eq!(
+            fit("e\u{301}clair@demo.test", 12, 1).as_deref(),
+            Some("e\u{301}…@demo.test")
+        );
     }
 
     #[test]
@@ -16709,7 +17342,7 @@ mod tests {
                     .insert(self.message.id.clone(), self.measured.clone());
                 div().child(measured_message_body(
                     &self.message,
-                    ReaderColumns::split(500.),
+                    ReaderColumns::split(500., 15.),
                     &frame,
                     div().h(px(self.preview_height)).into_any_element(),
                 ))
@@ -17394,7 +18027,7 @@ mod tests {
                                 &mut motion,
                                 at + Duration::from_millis(60),
                                 (width, window),
-                                None,
+                                super::AccountHeaderFrame::default(),
                             )
                         }),
                     )
@@ -17648,33 +18281,46 @@ mod tests {
     }
 
     #[test]
-    fn expanded_sender_truncates_without_losing_the_address_or_date() {
+    fn expanded_header_gives_the_sender_first_use_of_room_after_the_date() {
         let fields = [900.0, 135.0, 35.0, 30.0];
-        assert_eq!(expanded_header_widths(1_200.0, fields, 0.0), fields);
+        assert_eq!(expanded_header_widths(1_200.0, fields), fields);
         assert_eq!(
-            expanded_header_widths(502.0, fields, 0.0),
-            [272.0, 135.0, 35.0, 30.0]
+            expanded_header_widths(502.0, [900.0, 135.0, 0.0, 30.0]),
+            [442.0, 0.0, 0.0, 30.0]
         );
 
         let width = 150.0;
         let [sender, email, folders, date] =
-            expanded_header_widths(width, [300.0, 225.0, 200.0, 55.0], 0.0);
+            expanded_header_widths(width, [300.0, 225.0, 0.0, 55.0]);
         assert_eq!(date, 55.0);
-        assert!(sender > 0.0 && email > 0.0 && folders > 0.0);
+        assert_eq!(sender, 65.0);
+        assert_eq!(email, 0.0);
         assert!(sender + email + folders + date + MESSAGE_HEADER_GAP_PX * 3.0 <= width);
 
-        let [sender, email, folders, date] = expanded_header_widths(
-            super::message_content_width(360.0),
-            [300.0, 225.0, 0.0, 55.0],
-            0.0,
+        let names = [360.0, 420.0, 460.0, 500.0, 560.0, 600.0]
+            .map(|width| expanded_header_widths(width, [325.0, 280.0, 0.0, 55.0])[0]);
+        assert!(names.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(names[5], 325.0);
+        assert_eq!(
+            expanded_header_widths(600.0, [400.0, 300.0, 0.0, 55.0]),
+            [400.0, 115.0, 0.0, 55.0]
         );
-        assert_eq!([sender, email, folders, date], [108.5, 108.5, 0.0, 55.0]);
 
-        let fields = [180.0, 205.0, 250.0, 40.0];
-        let [sender, email, folders, date] = expanded_header_widths(540.0, fields, 223.0);
+        let fields = [180.0, 205.0, 223.0, 40.0];
+        let [sender, email, folders, date] = expanded_header_widths(540.0, fields);
         assert_eq!(folders, 223.0);
         assert!(sender > 0.0 && email > 0.0);
         assert_eq!(date, 40.0);
+    }
+
+    #[test]
+    fn folder_switch_review_snooze_releases_the_space_of_a_label_that_cannot_fit() {
+        let [sender, _, snooze, _] = expanded_header_widths(310., [390., 0., 220., 32.]);
+        assert_eq!(snooze, 0.);
+        assert_eq!(sender, 258.);
+
+        let fields = [26., 0., 173., 16.];
+        assert_eq!(expanded_header_widths(280., fields), fields);
     }
 
     #[test]
@@ -17683,11 +18329,11 @@ mod tests {
         let short = [80.0, 120.0, 60.0, 55.0];
         for (width, split) in [(760.0, 0.0), (1000.0, 387.0), (1920.0, 724.0)] {
             let columns_at =
-                |reading, progress| ReaderColumns::new(width, split, reading, progress, 2.0);
+                |reading, progress| ReaderColumns::new(width, split, reading, progress, 2.0, 15.0);
             let measure = |columns, fields| {
                 let mut layers = Vec::new();
-                expanded_header_flow(columns, fields, 0.0, |widths| {
-                    layers.push(widths);
+                expanded_header_flow(columns, fields, |width| {
+                    layers.push(expanded_header_widths(width, fields));
                     div().into_any_element()
                 });
                 layers
@@ -17696,7 +18342,7 @@ mod tests {
                 measure(columns_at(false, 0.0), long)[0],
                 measure(columns_at(true, 1.0), long)[0],
             ];
-            assert_ne!(split_layer, reading_layer);
+            assert_eq!(split_layer != reading_layer, width == 1000.0);
             for reading in [false, true] {
                 for step in 0..=100 {
                     let progress = if reading { step } else { 100 - step } as f32 / 100.0;
@@ -17705,7 +18351,11 @@ mod tests {
                             alpha: [1.0 - progress, progress],
                             height: progress,
                         }));
-                    assert_eq!(measure(columns, long), [split_layer, reading_layer]);
+                    if split_layer == reading_layer {
+                        assert_eq!(measure(columns, long), [split_layer]);
+                    } else {
+                        assert_eq!(measure(columns, long), [split_layer, reading_layer]);
+                    }
                     assert_eq!(measure(columns, short), [short]);
                     let card_right = columns.card.inset + columns.card.width + 2.0 * MESSAGE_PAD_PX;
                     assert_eq!(
@@ -17741,10 +18391,10 @@ mod tests {
                         super::expanded_message_header(
                             &theme,
                             &message,
-                            ReaderColumns::split(600.),
+                            ReaderColumns::split(600., theme.ui_px),
                             None,
                             super::GroupingMarker::default(),
-                            (None, theme.surface),
+                            (None, theme.surface, message.recipients.is_some()),
                             window,
                         )
                     });
@@ -17780,12 +18430,12 @@ mod tests {
         ] {
             for reading in [true, false] {
                 let end_progress = if reading { 1.0 } else { 0.0 };
-                let end = ReaderColumns::new(width, split, reading, end_progress, 2.0);
+                let end = ReaderColumns::new(width, split, reading, end_progress, 2.0, 15.0);
                 let end_pane = ReaderColumns::pane_left(split, end_progress, 2.0);
                 let mut previous: Option<[f32; 2]> = None;
                 for step in 0..=100 {
                     let progress = if reading { step } else { 100 - step } as f32 / 100.0;
-                    let columns = ReaderColumns::new(width, split, reading, progress, 2.0);
+                    let columns = ReaderColumns::new(width, split, reading, progress, 2.0, 15.0);
                     let pane_left = ReaderColumns::pane_left(split, progress, 2.0);
                     let dates = columns.date_column();
                     let [header, prose, card, wide] =
@@ -17821,13 +18471,24 @@ mod tests {
                     previous = Some(origins);
                 }
             }
-            let reading = ReaderColumns::new(width, split, true, 1.0, 2.0);
+            let reading = ReaderColumns::new(width, split, true, 1.0, 2.0, 15.0);
             assert_eq!(
                 reading.prose.width,
-                message_content_width(width).min(READING_MEASURE_PX)
+                message_content_width(width).min(super::reading_measure(15.0))
             );
             assert_eq!(reading.card.width, reading.prose.width);
             assert!(reading.wide.width >= reading.prose.width);
+        }
+    }
+
+    #[test]
+    fn split_cards_and_headers_scale_with_the_ui_font() {
+        for ui_px in [15.0, 18.0, 20.0] {
+            let split = ReaderColumns::new(1500.0, 430.0, false, 0.0, 1.0, ui_px);
+            assert_eq!(split.card.width, ui_px * 40.0);
+            assert_eq!(split.header.width, split.card.width);
+            assert_eq!(split.prose.width, split.card.width);
+            assert!(split.wide.width > split.card.width);
         }
     }
 

@@ -57,7 +57,7 @@ pub enum Block {
     },
     /// Outlook's `From:` / `Sent:` / `Subject:` block over the message it
     /// answers (`#divRplyFwdMsg`). Painted as its blocks; quoted history
-    /// starts here.
+    /// starts here. An empty block marks Outlook's `#appendonsend` divider.
     ReplyHeader {
         blocks: Vec<Block>,
     },

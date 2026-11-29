@@ -49,6 +49,8 @@ pub struct Theme {
     pub border: u32,
     pub input_border: u32,
     pub star: u32,
+    pub draft_pending_mark: u32,
+    pub draft_failure_mark: u32,
     pub ui_family: Option<String>,
     pub ui_px: f32,
     pub mono_family: Option<String>,
@@ -298,6 +300,8 @@ fn map_palette(
         ),
         // The star shows on the selected row too, so it meets AA there.
         star: ensure_all(star_raw, &[background, surface, selection], TEXT_CONTRAST),
+        draft_pending_mark: ensure_all(star_raw, &[background, surface, selection], MARK_CONTRAST),
+        draft_failure_mark: ensure_all(error_raw, &[background, surface, selection], MARK_CONTRAST),
         ui_family: fonts.ui_family.clone(),
         ui_px: fonts.ui_px,
         mono_family: fonts.mono_family.clone(),
@@ -375,9 +379,16 @@ pub fn contrast_ok(theme: &Theme) -> bool {
             return false;
         }
     }
-    [theme.search_match, theme.selected_search_match]
+    [theme.draft_pending_mark, theme.draft_failure_mark]
         .into_iter()
-        .all(|(fg, fill)| contrast(fg, fill) >= TEXT_CONTRAST)
+        .all(|mark| {
+            [theme.background, theme.surface, theme.selection]
+                .into_iter()
+                .all(|bg| contrast(mark, bg) >= MARK_CONTRAST)
+        })
+        && [theme.search_match, theme.selected_search_match]
+            .into_iter()
+            .all(|(fg, fill)| contrast(fg, fill) >= TEXT_CONTRAST)
         && contrast(theme.on_selection, theme.selection) >= TEXT_CONTRAST
         && contrast(theme.star, theme.selection) >= TEXT_CONTRAST
         && contrast(theme.on_selection_dim, theme.selection) >= TEXT_CONTRAST

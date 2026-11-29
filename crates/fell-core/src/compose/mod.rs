@@ -30,7 +30,7 @@ pub(crate) use markdown::content_id as draft_content_id;
 pub(crate) use markdown::document_to_markdown;
 pub use markdown::{
     Block, BlockBody, Inline, StyleKind, StyleSpan, StyledDoc, doc_to_html, html_to_doc,
-    line_styles, markdown_to_doc, verbatim_markdown,
+    line_styles, list_marker, markdown_to_doc, verbatim_markdown,
 };
 pub use merge::HunkKind;
 pub use mime::{Outgoing, ResolvedFile};
@@ -50,8 +50,8 @@ pub use reply::{
 };
 pub(crate) use server::server_draft_payload;
 pub use server::{
-    DraftSaveStatus, SERVER_DRAFT_SAVE_FAILED, SERVER_DRAFT_SAVE_RETRYING, SaveReceipt,
-    server_draft_open_notice,
+    DraftSaveStatus, SERVER_DRAFT_SAVE_DELAYED, SERVER_DRAFT_SAVE_FAILED,
+    SERVER_DRAFT_SAVE_RETRYING, SaveReceipt, server_draft_open_notice,
 };
 pub(crate) use session::signature_range;
 pub use session::{
@@ -64,4 +64,4 @@ pub use workspace::{
     draft_root, draft_socket_path, image_file, materialize_in, materialize_workspace, read_account,
     read_owner, require_owner, resolve_inside, write_owner, write_store_link,
 };
-pub use writer::SaveWaiter;
+pub use writer::{DraftDisk, SaveWaiter};

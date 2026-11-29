@@ -44,11 +44,17 @@ pub struct RowFrame {
     /// How much of the star shows (its opacity; its scale follows).
     pub star: f32,
     pub draft_marker: f32,
+    pub draft_error_mix: f32,
 }
 
 impl RowFrame {
     /// A row drawn as it is, with nothing moving: `subject_w` wide.
-    pub fn still(subject_w: f32, unread: bool, starred: bool, not_on_server: bool) -> Self {
+    pub fn still(
+        subject_w: f32,
+        unread: bool,
+        starred: bool,
+        (not_on_server, server_save_failed): (bool, bool),
+    ) -> Self {
         Self {
             subject_w,
             subject_room: subject_w,
@@ -56,6 +62,7 @@ impl RowFrame {
             bold: unread,
             star: f32::from(u8::from(starred)),
             draft_marker: f32::from(u8::from(not_on_server)),
+            draft_error_mix: f32::from(u8::from(server_save_failed)),
         }
     }
 
@@ -85,6 +92,8 @@ struct Kept {
     star: Option<Transition>,
     not_on_server: bool,
     draft_marker: Option<(f32, Transition)>,
+    server_save_failed: bool,
+    draft_color: Option<(f32, Transition)>,
     attached: Option<bool>,
     attachment: Option<Transition>,
     labels: Option<Vec<String>>,
@@ -93,7 +102,12 @@ struct Kept {
 
 impl Kept {
     fn frame(&self, now: Instant) -> RowFrame {
-        let mut frame = RowFrame::still(self.width, self.unread, self.starred, self.not_on_server);
+        let mut frame = RowFrame::still(
+            self.width,
+            self.unread,
+            self.starred,
+            (self.not_on_server, self.server_save_failed),
+        );
         if let Some(change) = self.unread_change {
             let progress = change.fade.progress(now);
             frame.subject_w = motion::lerp(change.old_box, self.width, progress);
@@ -104,6 +118,9 @@ impl Kept {
         if let Some((from, fade)) = self.draft_marker {
             frame.draft_marker = motion::lerp(from, frame.draft_marker, fade.progress(now));
         }
+        if let Some((from, fade)) = self.draft_color {
+            frame.draft_error_mix = motion::lerp(from, frame.draft_error_mix, fade.progress(now));
+        }
         frame
     }
 
@@ -112,6 +129,7 @@ impl Kept {
             .is_some_and(|change| change.fade.running(now))
             || self.star.is_some_and(|t| t.running(now))
             || self.draft_marker.is_some_and(|(_, t)| t.running(now))
+            || self.draft_color.is_some_and(|(_, t)| t.running(now))
             || self.attachment.is_some_and(|t| t.running(now))
             || self
                 .previous_labels
@@ -163,7 +181,7 @@ impl RowWidths {
         &mut self,
         id: &str,
         subject: &str,
-        (unread, starred, not_on_server): (bool, bool, bool),
+        (unread, starred, (not_on_server, server_save_failed)): (bool, bool, (bool, bool)),
         natural: impl Fn(bool) -> f32,
         now: Instant,
         record: bool,
@@ -184,6 +202,8 @@ impl RowWidths {
                         star: None,
                         not_on_server,
                         draft_marker: None,
+                        server_save_failed,
+                        draft_color: None,
                         attached: None,
                         attachment: None,
                         labels: None,
@@ -191,7 +211,7 @@ impl RowWidths {
                     },
                 );
             }
-            return RowFrame::still(width, unread, starred, not_on_server);
+            return RowFrame::still(width, unread, starred, (not_on_server, server_save_failed));
         };
         if !record {
             return kept.frame(now);
@@ -218,6 +238,14 @@ impl RowWidths {
         if starred != kept.starred {
             kept.starred = starred;
             kept.star = motion.start(STAR, now);
+        }
+        if not_on_server && server_save_failed != kept.server_save_failed {
+            let drawn = kept.frame(now);
+            kept.server_save_failed = server_save_failed;
+            kept.draft_color = motion
+                .start(motion::FADE, now)
+                .filter(|_| drawn.draft_marker > 0.)
+                .map(|fade| (drawn.draft_error_mix, fade));
         }
         if not_on_server != kept.not_on_server {
             let from = kept.frame(now).draft_marker;
@@ -323,7 +351,14 @@ mod tests {
         let now = Instant::now();
         let mut widths = RowWidths::new(Motion::new(true));
         let mut draw = |marked, now| {
-            widths.frame("draft", SUBJECT, (false, false, marked), natural, now, true)
+            widths.frame(
+                "draft",
+                SUBJECT,
+                (false, false, (marked, false)),
+                natural,
+                now,
+                true,
+            )
         };
         assert_eq!(draw(false, now).draft_marker, 0.);
         assert_eq!(draw(true, now).draft_marker, 0.);
@@ -334,13 +369,42 @@ mod tests {
         assert_eq!(draw(false, now + 2 * motion::FADE).draft_marker, 0.);
     }
 
+    #[test]
+    fn a_retry_blends_the_visible_marker_from_red_to_amber() {
+        let mut widths = RowWidths::default();
+        let now = Instant::now();
+        let mut draw = |failed, at| {
+            widths.frame(
+                "draft",
+                SUBJECT,
+                (false, false, (true, failed)),
+                natural,
+                at,
+                true,
+            )
+        };
+        assert_eq!(draw(true, now).draft_error_mix, 1.);
+        assert_eq!(draw(false, now).draft_error_mix, 1.);
+        let mid = draw(false, now + Duration::from_millis(24));
+        assert!(mid.draft_error_mix > 0. && mid.draft_error_mix < 1.);
+        assert_eq!(mid.draft_marker, 1.);
+        assert_eq!(draw(false, now + motion::FADE).draft_error_mix, 0.);
+    }
+
     fn at(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)
     }
 
     /// Row `id` drawn at `now`, unread or not, unstarred.
     fn draw(widths: &mut RowWidths, id: &str, unread: bool, now: Instant) -> RowFrame {
-        widths.frame(id, SUBJECT, (unread, false, false), natural, now, true)
+        widths.frame(
+            id,
+            SUBJECT,
+            (unread, false, (false, false)),
+            natural,
+            now,
+            true,
+        )
     }
 
     fn snippet_x(frame: RowFrame) -> f32 {
@@ -395,7 +459,7 @@ mod tests {
         let half = snippet_x(widths.frame(
             "t1",
             SUBJECT,
-            (true, false, false),
+            (true, false, (false, false)),
             natural,
             at(key, 60),
             false,
@@ -497,7 +561,7 @@ mod tests {
         let unread = widths.frame(
             "t1",
             SUBJECT,
-            (true, true, false),
+            (true, true, (false, false)),
             natural,
             at(t0, 16),
             true,
@@ -552,7 +616,14 @@ mod tests {
         let mut widths = RowWidths::default();
         let t0 = Instant::now();
         let star = |widths: &mut RowWidths, on: bool, ms: u64| {
-            widths.frame("t1", SUBJECT, (false, on, false), natural, at(t0, ms), true)
+            widths.frame(
+                "t1",
+                SUBJECT,
+                (false, on, (false, false)),
+                natural,
+                at(t0, ms),
+                true,
+            )
         };
         assert_eq!(star(&mut widths, false, 0).star, 0.0);
         let start = star(&mut widths, true, 16);
@@ -579,7 +650,7 @@ mod tests {
             let frame = widths.frame(
                 id,
                 SUBJECT,
-                (unread, false, false),
+                (unread, false, (false, false)),
                 |bold| {
                     measured.set(Some(bold));
                     natural(bold)
@@ -611,7 +682,14 @@ mod tests {
     fn a_measuring_pass_records_and_starts_nothing() {
         let mut widths = RowWidths::default();
         let t0 = Instant::now();
-        widths.frame("t0", SUBJECT, (false, false, false), natural, t0, false);
+        widths.frame(
+            "t0",
+            SUBJECT,
+            (false, false, (false, false)),
+            natural,
+            t0,
+            false,
+        );
         // First drawn unread: laid out bold, nothing moving.
         let frame = draw(&mut widths, "t0", true, at(t0, 16));
         assert_eq!(snippet_x(frame), BOLD + SUBJECT_GAP);
@@ -620,7 +698,7 @@ mod tests {
         let measured = widths.frame(
             "t0",
             SUBJECT,
-            (false, false, false),
+            (false, false, (false, false)),
             natural,
             at(t0, 32),
             false,
@@ -642,7 +720,7 @@ mod tests {
         let other = widths.frame(
             "t1",
             "Other",
-            (true, false, false),
+            (true, false, (false, false)),
             |_| 40.0,
             at(t0, 32),
             true,

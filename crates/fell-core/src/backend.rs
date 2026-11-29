@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::account::{AccountId, BackendKind};
 use crate::account_config::AccountConfig;
@@ -108,6 +108,8 @@ pub type KnownCopies<'a> = dyn Fn(&str, u32, (u32, u32)) -> Result<Vec<u32>> + '
 pub struct CopyLink {
     pub message_id: crate::MessageId,
     pub flags: FlagUpdate,
+    /// The copy's server arrival, when returned with its identity.
+    pub internal_date: Option<i64>,
 }
 
 /// How an IMAP mailbox contributes to the local mail lists.
@@ -155,6 +157,8 @@ pub struct MailboxDelta {
     pub messages: Vec<Message>,
     /// Clock-skew candidates for undated arrivals, keyed by server copy.
     pub deferred_dates: HashMap<crate::RemoteId, DeferredMailDate>,
+    /// Copies whose usable date came from INTERNALDATE.
+    pub arrival_dates: HashSet<crate::RemoteId>,
     /// Metadata returned with the headers, keyed by the copy that supplied it.
     pub body_structures: HashMap<crate::RemoteId, crate::BodyStructure>,
     pub flags: Vec<FlagUpdate>,
@@ -646,6 +650,7 @@ fn collect_imap(
                     .and_modify(|saved| saved.merge(date))
                     .or_insert(date);
             }
+            combined.arrival_dates.extend(delta.arrival_dates);
             combined.flags.append(&mut delta.flags);
             combined.links.append(&mut delta.links);
             combined.too_large.append(&mut delta.too_large);

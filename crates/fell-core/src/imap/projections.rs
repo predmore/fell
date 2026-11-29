@@ -122,6 +122,7 @@ pub(super) fn link(
                 links.push(CopyLink {
                     message_id,
                     flags: flag_update(copies.uidvalidity, copies.mailbox, &item, mode),
+                    internal_date: item.internal_date,
                 });
             }
             Ok(())

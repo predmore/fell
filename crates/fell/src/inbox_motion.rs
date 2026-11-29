@@ -58,9 +58,10 @@ impl FolderHeaderFade {
     pub fn label_opacities(&self, now: Instant) -> (f32, f32) {
         let (leaving, opacity) = self.phase(now);
         if leaving {
-            (self.folder_from * opacity, 0.0)
+            let floor = self.folder_from.min(motion::ARRIVE_FROM);
+            (motion::lerp(floor, self.folder_from, opacity), 0.0)
         } else {
-            (0.0, opacity)
+            (0.0, motion::lerp(motion::ARRIVE_FROM, 1.0, opacity))
         }
     }
 
@@ -136,6 +137,10 @@ pub struct Layer {
 }
 
 impl Layer {
+    pub fn is_settings(&self) -> bool {
+        self.overlay == Overlay::Settings
+    }
+
     fn is_move_picker(&self) -> bool {
         self.overlay == Overlay::Folders && self.folder_intent == FolderIntent::Move
     }
@@ -603,11 +608,13 @@ impl InboxMotion {
     }
 
     /// The window owns the outgoing account picker or Settings card once
-    /// its inbox goes away.
+    /// its inbox goes away. A return to All inboxes also carries its folder
+    /// picker or Settings exit over the account crossfade.
     pub fn settle_account_switch(
         &mut self,
         session: &Session,
         now: Instant,
+        returning_to_all: bool,
     ) -> Option<(Layer, Option<f32>)> {
         let card = self.card_height(now);
         let closing = self.overlay_out.take();
@@ -617,9 +624,12 @@ impl InboxMotion {
             closing
                 .map(|(layer, _)| layer)
                 .or_else(|| self.last_layer.take())
-                .filter(|layer| {
-                    layer.overlay == Overlay::Folders
-                        && layer.folder_intent == FolderIntent::Account
+                .filter(|layer| match layer.overlay {
+                    Overlay::Folders => {
+                        returning_to_all || layer.folder_intent == FolderIntent::Account
+                    }
+                    Overlay::Settings => returning_to_all,
+                    _ => false,
                 })
         };
         self.last_layer = None;
@@ -764,6 +774,7 @@ impl InboxMotion {
         self.quotes.transitions.clear();
         self.recipients.transitions.clear();
         self.unread_fade = motion::NumberFade::default();
+        self.settle_folder_switch();
         self.label_header_in = None;
         self.banner_out = None;
         Settled {
@@ -968,12 +979,12 @@ impl InboxMotion {
                 if let Some(old) = old {
                     let (leaving, opacity) = old.phase(now);
                     next.account_from = old.account_opacities(leaving, opacity);
-                    next.folder_from = opacity;
+                    let (outgoing, incoming) = old.label_opacities(now);
+                    next.folder_from = outgoing.max(incoming);
                     if leaving {
                         next.folder = old.folder;
                         next.unread = old.unread;
                         next.banner = old.banner;
-                        next.folder_from *= old.folder_from;
                     }
                 }
                 next
@@ -987,6 +998,16 @@ impl InboxMotion {
 
     pub fn folder_header(&mut self) -> Option<&mut FolderHeaderFade> {
         self.folder_out.as_mut()
+    }
+
+    pub fn folder_list_opacities(&self, now: Instant) -> (f32, f32) {
+        self.folder_out
+            .as_ref()
+            .map_or((0.0, 1.0), |fade| fade.label_opacities(now))
+    }
+
+    pub fn settle_folder_switch(&mut self) {
+        self.folder_out = None;
     }
 
     pub fn label_header_opacity(&self, now: Instant) -> f32 {
@@ -1057,15 +1078,8 @@ impl InboxMotion {
                 .zip(self.motion.start(motion::FADE, now));
         }
         let banner = banner?;
-        if let Some(fade) = &self.folder_out {
-            let (leaving, opacity) = fade.phase(now);
-            if leaving {
-                return fade
-                    .banner
-                    .clone()
-                    .map(|old| (old, opacity * fade.folder_from));
-            }
-            return Some((banner, opacity));
+        if self.folder_out.is_some() {
+            return Some((banner, self.folder_list_opacities(now).1));
         }
         if let Some((_, fade)) = &self.banner_out {
             return Some((
@@ -1084,6 +1098,14 @@ impl InboxMotion {
     }
 
     pub fn leaving_banner(&self, now: Instant) -> Option<(Banner, f32)> {
+        if let Some(folder) = &self.folder_out {
+            let opacity = folder.label_opacities(now).0;
+            return folder
+                .banner
+                .clone()
+                .filter(|_| opacity > 0.0)
+                .map(|banner| (banner, opacity));
+        }
         let (banner, fade) = self.banner_out.as_ref()?;
         fade.running(now)
             .then(|| (banner.clone(), 1. - fade.progress(now)))
@@ -1891,6 +1913,31 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_folder_banner_swaps_at_the_same_frame_as_the_folder() {
+        let mut motion = InboxMotion::new(Motion::new(true));
+        let now = Instant::now();
+        let empty = Banner {
+            title: "No mail in Sent".into(),
+            hint: String::new(),
+        };
+        motion.observe_header("Sent", None, Some(0), now);
+        motion.list_banner(Some(empty.clone()), now);
+        motion.observe_header("INBOX", None, Some(4), now);
+        assert!(motion.list_banner(None, now).is_none());
+        assert_eq!(motion.leaving_banner(now), Some((empty, 1.0)));
+        assert_eq!(motion.folder_list_opacities(now), (1.0, 0.0));
+
+        let midpoint = now + motion::FADE / 2;
+        assert!(motion.leaving_banner(midpoint).is_none());
+        assert_eq!(
+            motion.folder_list_opacities(midpoint),
+            (0.0, motion::ARRIVE_FROM)
+        );
+        motion.settle(midpoint);
+        assert_eq!(motion.folder_list_opacities(midpoint), (0.0, 1.0));
+    }
+
+    #[test]
     fn a_switch_during_the_header_exit_keeps_the_outgoing_folder() {
         let mut motion = InboxMotion::new(Motion::new(true));
         let now = Instant::now();
@@ -1900,10 +1947,10 @@ mod tests {
         let interrupted = now + motion::FADE / 4;
         let fade = motion.folder_header().unwrap();
         let before = fade.label_opacities(interrupted);
-        assert!((before.0 - 0.25).abs() <= f32::EPSILON);
+        assert_eq!(before.0, motion::lerp(motion::ARRIVE_FROM, 1.0, 0.25));
         assert_eq!(before.1, 0.0);
         let account = fade.account_frame([false, true], interrupted);
-        assert_eq!(account, (true, [1.0, before.0]));
+        assert_eq!(account, (true, [1.0, 0.25]));
 
         motion.observe_header("Spam", None, Some(5), interrupted);
         let fade = motion.folder_header().unwrap();
@@ -1926,14 +1973,23 @@ mod tests {
         let fade = motion.folder_header().unwrap();
         let before = fade.label_opacities(interrupted);
         assert_eq!(before.0, 0.0);
-        assert!((before.1 - 0.75).abs() <= f32::EPSILON);
+        let expected = motion::lerp(motion::ARRIVE_FROM, 1.0, 0.75);
+        assert!((before.1 - expected).abs() <= f32::EPSILON);
         let account = fade.account_frame([true, true], interrupted);
-        assert_eq!(account, (false, [before.1; 2]));
+        assert!(!account.0);
+        assert!(
+            account
+                .1
+                .iter()
+                .all(|alpha| (alpha - 0.75).abs() <= f32::EPSILON)
+        );
 
         motion.observe_header("Spam", None, Some(5), interrupted);
         let fade = motion.folder_header().unwrap();
         assert_eq!((fade.folder.as_str(), fade.unread), ("Archive", Some(7)));
-        assert_eq!(fade.label_opacities(interrupted), (before.1, 0.0));
+        let (outgoing, incoming) = fade.label_opacities(interrupted);
+        assert!((outgoing - before.1).abs() <= f32::EPSILON);
+        assert_eq!(incoming, 0.0);
         assert_eq!(
             fade.account_frame([false, true], interrupted),
             (true, account.1)
@@ -2645,6 +2701,8 @@ mod tests {
             maybe_sent: false,
             not_on_server: false,
             server_save_failed: false,
+            local_server_save_failed: false,
+            saved_text_digest: None,
             reply_context: None,
             forwarded: None,
             in_reply_to: None,

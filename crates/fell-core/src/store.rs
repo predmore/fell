@@ -31,6 +31,7 @@ mod imap_namespace;
 pub(crate) mod inbox_arrivals;
 pub(crate) mod intents;
 pub(crate) mod keywords;
+mod list_echoes;
 mod part_cache;
 mod roles;
 mod sent;
@@ -44,6 +45,7 @@ pub use triage::{MUTED, SNOOZED};
 pub(crate) mod views;
 mod write_lock;
 
+pub(crate) use bodies::html_excerpt_text;
 pub use bodies::{BodyRequest, PartKinds, PartStamp};
 pub use intents::PendingFlags;
 pub(crate) use summaries::folder_names as message_folder_names;
@@ -99,6 +101,7 @@ CREATE TABLE IF NOT EXISTS messages (
     from_email TEXT NOT NULL,
     subject TEXT NOT NULL,
     date_unix INTEGER NOT NULL,
+    date_from_arrival INTEGER,
     snippet TEXT NOT NULL,
     body_text TEXT,
     unread INTEGER NOT NULL DEFAULT 1,
@@ -397,6 +400,21 @@ pub(crate) enum ReplyToVerification<'a> {
     Absent(&'a [RemoteId]),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FetchedPartsInput<'a> {
+    pub(crate) requested: &'a MessageId,
+    pub(crate) parts: Option<&'a crate::MessageParts>,
+    pub(crate) copy: Option<&'a RemoteId>,
+    pub(crate) original: Option<&'a MessageId>,
+}
+
+#[derive(Default)]
+pub(crate) struct StoredPartsReport {
+    pub(crate) recorded: usize,
+    pub(crate) skipped: Vec<MessageId>,
+    filled: usize,
+}
+
 /// On-disk mailbox. The UI reads this; sync writes it.
 pub struct Store {
     /// File-backed stores fill body vectors here. In-memory stores leave this
@@ -678,8 +696,9 @@ impl Store {
         keywords::upgrade_undo_schema(&conn)?;
         bodies::ensure_bodies(&conn)?;
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_messages_fingerprint
-                ON messages(account_id, body_fingerprint);
+            "CREATE INDEX IF NOT EXISTS idx_messages_fingerprint_date
+                ON messages(account_id, body_fingerprint, date_unix);
+             DROP INDEX IF EXISTS idx_messages_fingerprint;
              -- Per-thread lookups ordered by date (folder lists pick each
              -- thread's first subject and latest sender). Without it SQLite
              -- walks every message in the account once per thread.
@@ -714,6 +733,7 @@ impl Store {
         crate::outbox::ensure_schema(&outbox_tx)?;
         outbox_tx.commit()?;
         threads::ensure_thread_schema(&conn)?;
+        list_echoes::ensure_schema(&conn)?;
         // Version 3 is stamped only after the fingerprint backfill finishes.
         // Batches commit on their own so a large mailbox is not one transaction.
         let version = schema_version(&conn)?
@@ -1012,7 +1032,7 @@ impl Store {
     ///
     /// The end of a mailbox can carry a flag for every copy and, on its first
     /// listing, every copy's Message-ID. A delta with at least
-    /// [`SPLIT_DELTA_AT`] flags and work on copies is two transactions, and
+    /// [`SPLIT_DELTA_AT`] flags and work on copies can use two transactions, and
     /// the second begins behind any write that is waiting:
     ///
     /// 1. its new messages and every flag;
@@ -1026,8 +1046,8 @@ impl Store {
     /// action reading them in between (an archive queueing the UIDs to move)
     /// never sees half a listing. The cursor is written only in the second
     /// part, so a pass cut short after the first is done again by the next.
-    /// Any other delta is one transaction, including deltas that confirm
-    /// a send so the Sent copy and confirmed claim become visible together.
+    /// A delta confirming a send or with an echo recheck already queued
+    /// after the arrivals and flags commits together with the copy work.
     pub fn apply_delta(&self, account_id: &AccountId, delta: &MailboxDelta) -> Result<()> {
         self.apply_sync_delta(account_id, delta).map(|_| ())
     }
@@ -1107,7 +1127,8 @@ impl Store {
                 message.labels.clear();
             }
             // A combined delta can carry the listing for these messages.
-            let write = insert_message(&tx, &message, &mut merge_roles)?;
+            let date_from_arrival = delta.arrival_dates.contains(&message.remote_id);
+            let write = insert_message(&tx, &message, date_from_arrival, &mut merge_roles)?;
             let can_wake = check_snoozes && write.can_wake();
             if matches!(write, ArrivalWrite::Inserted) {
                 new_messages += 1;
@@ -1126,11 +1147,8 @@ impl Store {
             if can_wake {
                 wake_candidates.push(id);
             }
-            if let Some(structure) = delta.body_structures.get(&message.remote_id)
-                && let Some(id) = canonical_id_on(&tx, account_id, &message.headers.message_id)?
-                && bodies::write_structure(&tx, account_id, &id, &message.remote_id, structure)?
-            {
-                set_attachments_from_list(&tx, account_id, &id, &structure.parts)?;
+            if let Some(structure) = delta.body_structures.get(&message.remote_id) {
+                store_copy_structure(&tx, account_id, &message.remote_id, structure)?;
             }
             if let Some(date) = delta.deferred_dates.get(&message.remote_id)
                 && message.headers.date_unix == 0
@@ -1140,11 +1158,9 @@ impl Store {
             }
         }
         let has_arrivals = !delta.messages.is_empty();
-        for message_id in &delta.too_large {
-            if let Some(canonical) = canonical_id_on(&tx, account_id, message_id)? {
-                bodies::mark_withheld(&tx, account_id, &canonical)?;
-            }
-        }
+        let mut rethread = has_arrivals;
+        let track_echo_flags = (!delta.links.is_empty() || !delta.flags.is_empty())
+            && list_echoes::has_pending(&tx, account_id)?;
         let mut linked = false;
         for link in &delta.links {
             let id = &link.message_id;
@@ -1158,7 +1174,10 @@ impl Store {
                 )?
             {
                 linked = true;
-                apply_flag(&tx, account_id, &link.flags, bridge)?;
+                if let Some(date) = link.internal_date {
+                    rethread |= dates::keep_earlier_linked_arrival(&tx, account_id, id, date)?;
+                }
+                apply_flag(&tx, account_id, &link.flags, bridge, track_echo_flags)?;
                 if check_snoozes && gained_inbox {
                     wake_candidates.push(id);
                     if observer
@@ -1175,47 +1194,58 @@ impl Store {
         for flag in &delta.flags {
             #[cfg(test)]
             self.stop_among_flags()?;
-            apply_flag(&tx, account_id, flag, bridge)?;
+            apply_flag(&tx, account_id, flag, bridge, track_echo_flags)?;
         }
         let copy_work = delta.roles.is_some()
             || !delta.removals.is_empty()
             || delta.settle != crate::backend::Settle::Later;
         let confirmed = crate::compose::confirm_synced_sends(&tx, account_id, delta)?;
-        let split = copy_work && delta.flags.len() >= SPLIT_DELTA_AT && confirmed.is_empty();
-        let woken = if split {
-            if has_arrivals {
-                self.rethread_written(&tx, account_id)?;
+        let split = copy_work
+            && delta.flags.len() >= SPLIT_DELTA_AT
+            && confirmed.is_empty()
+            && !list_echoes::has_affected_pairs(&tx, account_id)?;
+        let mut woken = HashSet::new();
+        if split {
+            if rethread {
+                self.rethread_rows(&tx, account_id)?;
             }
-            let woken =
-                triage::wake_arrivals(&tx, account_id, &wake_candidates, delta.roles.as_ref())?;
+            woken = triage::wake_arrivals(&tx, account_id, &wake_candidates, delta.roles.as_ref())?;
             tx.commit()?;
             #[cfg(test)]
             if let Some(hook) = self.on_sync_commit.borrow_mut().as_mut() {
                 hook()?;
             }
             tx = self.begin_sync_write()?;
-            woken
-        } else {
-            HashSet::new()
-        };
-        let repaired = if let Some(found) = &delta.roles {
+        }
+        let sent_changed = if let Some(found) = &delta.roles {
             correspondents::roles_changed(&tx, account_id, found)?;
             roles::replace(&tx, account_id, found)?;
-            let sent_changed = sent::on_listing(&tx, account_id, found)?;
-            sent_echo_repair::on_listing(&tx, account_id, found)? || sent_changed
+            sent::on_listing(&tx, account_id, found)?
         } else {
             false
         };
         let took_over = copies::apply_removals(&tx, account_id, &delta.removals)?;
         let settled = copies::settle(&tx, account_id, delta.settle)?;
-        if (has_arrivals && !split) || repaired || took_over || settled {
-            self.rethread_written(&tx, account_id)?;
-        }
-        let woken = if split {
-            woken
+        let repaired = if let Some(found) = &delta.roles {
+            sent_echo_repair::on_listing(&tx, account_id, found)? || sent_changed
         } else {
-            triage::wake_arrivals(&tx, account_id, &wake_candidates, None)?
+            false
         };
+        let echo_split = list_echoes::recheck(&tx, account_id)?;
+        for message_id in &delta.too_large {
+            if let Some(canonical) = canonical_id_on(&tx, account_id, message_id)? {
+                bodies::mark_withheld(&tx, account_id, &canonical)?;
+                if list_echoes::has_source(&tx, account_id, message_id.as_str())? {
+                    bodies::mark_echo_withheld(&tx, account_id, message_id.as_str())?;
+                }
+            }
+        }
+        if (rethread && !split) || repaired || took_over || settled || echo_split {
+            self.rethread_rows(&tx, account_id)?;
+        }
+        if !split {
+            woken = triage::wake_arrivals(&tx, account_id, &wake_candidates, None)?;
+        }
         if let Some(cursor) = &delta.cursor {
             set_sync_cursor_on(&tx, account_id, cursor)?;
         }
@@ -1233,7 +1263,8 @@ impl Store {
                 || linked
                 || repaired
                 || took_over
-                || settled,
+                || settled
+                || echo_split,
             confirmed_drafts: confirmed,
         })
     }
@@ -1304,6 +1335,15 @@ impl Store {
         conn: &Connection,
         account_id: &AccountId,
     ) -> Result<HashMap<MessageId, ThreadId>> {
+        list_echoes::recheck(conn, account_id)?;
+        self.rethread_rows(conn, account_id)
+    }
+
+    fn rethread_rows(
+        &self,
+        conn: &Connection,
+        account_id: &AccountId,
+    ) -> Result<HashMap<MessageId, ThreadId>> {
         #[cfg(test)]
         if self.full_rethread.get() {
             threads::index_queued_subjects(conn)?;
@@ -1316,7 +1356,7 @@ impl Store {
 
     pub fn upsert_message(&self, message: &Message) -> Result<ThreadId> {
         let tx = immediate_transaction(&self.conn)?;
-        let write = insert_message(&tx, message, &mut MergeRoles::new(None))?;
+        let write = insert_message(&tx, message, false, &mut MergeRoles::new(None))?;
         self.rethread_written(&tx, &message.account_id)?;
         if write.can_wake() && triage::has_snoozes(&tx, &message.account_id)? {
             triage::wake_arrivals(
@@ -1673,13 +1713,8 @@ impl Store {
                 .behind_waiting_writes(|| immediate_transaction(&self.conn))?
         };
         let mut changed = 0;
-        for (id, copy, structure) in fetched {
-            if let Some(id) = canonical_id_on(&tx, account, id)?
-                && bodies::write_structure(&tx, account, &id, copy, structure)?
-            {
-                set_attachments_from_list(&tx, account, &id, &structure.parts)?;
-                changed += 1;
-            }
+        for (_, copy, structure) in fetched {
+            changed += usize::from(store_copy_structure(&tx, account, copy, structure)?);
         }
         tx.commit()?;
         Ok(changed)
@@ -1833,19 +1868,33 @@ impl Store {
         fetched: &[(MessageId, Option<crate::MessageParts>)],
         foreground: bool,
     ) -> Result<usize> {
-        if fetched.is_empty() {
-            return Ok(0);
-        }
+        Ok(self
+            .store_fetched_parts_from(
+                account_id,
+                fetched.iter().map(|(id, parts)| FetchedPartsInput {
+                    requested: id,
+                    parts: parts.as_ref(),
+                    copy: None,
+                    original: None,
+                }),
+                foreground,
+            )?
+            .filled)
+    }
+
+    pub(crate) fn store_fetched_parts_from<'a>(
+        &self,
+        account_id: &AccountId,
+        fetched: impl Iterator<Item = FetchedPartsInput<'a>>,
+        foreground: bool,
+    ) -> Result<StoredPartsReport> {
         // Deflate and render before the write lock: archive and mark-read wait on it.
         let compressed: Vec<_> = fetched
-            .iter()
-            .map(|(message_id, parts)| {
-                let stored = parts
-                    .as_ref()
-                    .map(bodies::StoredParts::new)
-                    .unwrap_or_default();
-                let full_snippet = parts.as_ref().and_then(crate::imap::html_only_snippet_text);
-                let plain = parts.as_ref().and_then(|parts| parts.plain.as_deref());
+            .map(|input| {
+                let parts = input.parts;
+                let stored = parts.map(bodies::StoredParts::new).unwrap_or_default();
+                let full_snippet = parts.and_then(crate::imap::html_only_snippet_text);
+                let plain = parts.and_then(|parts| parts.plain.as_deref());
                 let body = plain
                     .map(Cow::Borrowed)
                     .or_else(|| {
@@ -1869,9 +1918,12 @@ impl Store {
                     let fingerprint = fingerprint_of(Some(&body));
                     (body, snippet, fingerprint)
                 });
-                (message_id, stored, full_snippet, text)
+                (input, stored, full_snippet, text)
             })
             .collect();
+        if compressed.is_empty() {
+            return Ok(StoredPartsReport::default());
+        }
         // A CID-only answer can require inspecting the kept HTML again.
         // Snapshot that input before contending for the mailbox write lock.
         let read = rusqlite::Transaction::new_unchecked(
@@ -1880,8 +1932,8 @@ impl Store {
         )?;
         let repairs = compressed
             .iter()
-            .map(|(id, parts, ..)| {
-                let Some(canonical) = canonical_id_on(&read, account_id, id)? else {
+            .map(|(input, parts, ..)| {
+                let Some((canonical, _)) = fetched_parts_target(&read, account_id, *input)? else {
                     return Ok(None);
                 };
                 bodies::cid_upgrade::prepare_fetched(
@@ -1899,17 +1951,42 @@ impl Store {
             self.lock_wait
                 .behind_waiting_writes(|| immediate_transaction(&self.conn))?
         };
-        let mut filled = 0;
-        for ((message_id, parts, full_snippet, text), repair) in compressed.iter().zip(repairs) {
-            let Some(canonical) = canonical_id_on(&tx, account_id, message_id)? else {
+        let mut report = StoredPartsReport::default();
+        for ((input, parts, full_snippet, text), repair) in compressed.iter().zip(repairs) {
+            let Some((canonical, source)) = fetched_parts_target(&tx, account_id, *input)? else {
+                report.skipped.push(input.requested.clone());
                 continue;
             };
-            if bodies::cid_upgrade::apply_fetched(&tx, account_id, &canonical, repair)? {
-                bodies::refresh_sender_attestation(&tx, account_id, &canonical, parts)?;
-                continue;
+            if parts.mime_parts().is_some() && list_echoes::has_source(&tx, account_id, &source)? {
+                if parts.fill_echo_gap(&tx, account_id, &source)?
+                    && let Some(list) = parts.mime_parts()
+                {
+                    list_echoes::set_attachments(&tx, account_id, &source, list)?;
+                }
+                parts.fill_echo_text(
+                    &tx,
+                    account_id,
+                    &source,
+                    text.as_ref()
+                        .map(|(body, snippet, _)| (body.as_ref(), snippet.as_str())),
+                    full_snippet.as_deref(),
+                )?;
+            }
+            use bodies::cid_upgrade::FetchedCid;
+            match bodies::cid_upgrade::apply_fetched(&tx, account_id, &canonical, repair)? {
+                FetchedCid::FullBody => {}
+                FetchedCid::Recorded => {
+                    bodies::refresh_sender_attestation(&tx, account_id, &canonical, parts)?;
+                    report.recorded += 1;
+                    continue;
+                }
+                FetchedCid::Stale => {
+                    report.skipped.push(input.requested.clone());
+                    continue;
+                }
             }
             if parts.has_body() {
-                filled += 1;
+                report.filled += 1;
             }
             let listed = bodies::write(&tx, account_id, &canonical, parts, bodies::Write::FillGap)?;
             if let Some((body, snippet, fingerprint)) = text {
@@ -1937,9 +2014,10 @@ impl Store {
                 // The first list replaces flags an older classifier set.
                 set_attachments_from_list(&tx, account_id, &canonical, list)?;
             }
+            report.recorded += 1;
         }
         tx.commit()?;
-        Ok(filled)
+        Ok(report)
     }
 
     fn canonical_id(
@@ -2325,22 +2403,33 @@ impl Store {
                 let fallback: Option<String> = row.get(4)?;
                 let parts = bodies::read_body_text(&self.conn, account_id, &id)?;
                 let html = parts.as_ref().and_then(|parts| parts.html.as_deref());
-                let (body, html_snippet) =
-                    if html.is_some_and(|html| html.len() as u64 > STORE_PREPARE_BYTES) {
-                        (None, Some(row.get(7)?))
+                let (body, html_snippet) = if let Some(html) =
+                    html.filter(|html| html.len() as u64 > STORE_PREPARE_BYTES)
+                {
+                    // Keep list preparation bounded. A cheap formatting
+                    // check can fall back to the saved snippet. Import always
+                    // checks the full HTML before using the plain alternative.
+                    let plain = parts.as_ref().and_then(Self::plain_draft_part);
+                    if let Some(plain) = plain.filter(|_| !Self::large_draft_formatting_hint(html))
+                    {
+                        let end = plain.floor_char_boundary(STORE_PREPARE_BYTES as usize);
+                        (Some(plain[..end].to_owned()), None)
                     } else {
-                        let body = Self::editable_draft_text(parts.as_ref(), fallback.as_deref());
-                        let snippet = if body.is_none() {
-                            html.map(|html| {
-                                crate::imap::rfc822::html_snippet_text(html)
-                                    .map(|text| crate::imap::rfc822::cap_snippet(&text).to_owned())
-                                    .unwrap_or_default()
-                            })
-                        } else {
-                            None
-                        };
-                        (body, snippet)
+                        (None, Some(row.get(7)?))
+                    }
+                } else {
+                    let body = Self::editable_draft_text(parts.as_ref(), fallback.as_deref());
+                    let snippet = if body.is_none() {
+                        html.map(|html| {
+                            crate::imap::rfc822::html_snippet_text(html)
+                                .map(|text| crate::imap::rfc822::cap_snippet(&text).to_owned())
+                                .unwrap_or_default()
+                        })
+                    } else {
+                        None
                     };
+                    (body, snippet)
+                };
                 out.insert(
                     thread.clone(),
                     SyncedDraftPreview {
@@ -2384,11 +2473,8 @@ impl Store {
             return None;
         }
         Some(
-            parts
-                .plain
-                .as_ref()
-                .filter(|plain| !plain.trim().is_empty())
-                .cloned()
+            Self::plain_draft_part(parts)
+                .map(str::to_owned)
                 .or_else(|| {
                     parts
                         .html
@@ -2397,6 +2483,37 @@ impl Store {
                 })
                 .unwrap_or_else(|| fallback.unwrap_or_default().to_owned()),
         )
+    }
+
+    fn plain_draft_part(parts: &crate::MessageParts) -> Option<&str> {
+        parts
+            .plain
+            .as_deref()
+            .filter(|plain| !plain.trim().is_empty())
+    }
+
+    fn large_draft_formatting_hint(html: &str) -> bool {
+        html.match_indices(['<', 'd', 'D', 'l', 'L'])
+            .any(|(at, marker)| {
+                let rest = &html.as_bytes()[at..];
+                let begins = |prefix: &[u8]| {
+                    rest.get(..prefix.len())
+                        .is_some_and(|text| text.eq_ignore_ascii_case(prefix))
+                };
+                match marker {
+                    "<" => {
+                        begins(b"<table")
+                            || begins(b"<del")
+                            || begins(b"<strike")
+                            || (begins(b"<s")
+                                && rest.get(2).is_some_and(|byte| {
+                                    byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/')
+                                }))
+                    }
+                    "d" | "D" => begins(b"data:"),
+                    _ => begins(b"line-through"),
+                }
+            })
     }
 
     /// One window of the list [`Store::folder_threads`] returns, whether the
@@ -2496,6 +2613,37 @@ fn fill_fetched_body_text(
     ])?;
     sync_terms(conn, account.as_str(), &old, &new)?;
     invalidate_message_embedding(conn, account.as_str(), canonical, body)
+}
+
+fn fetched_parts_target(
+    conn: &Connection,
+    account: &AccountId,
+    input: FetchedPartsInput<'_>,
+) -> Result<Option<(String, String)>> {
+    if let Some(copy) = input.copy
+        && let Some(target) = copies::fetched_source(conn, account, copy)?
+    {
+        return Ok(Some(target));
+    }
+    let Some(canonical) = canonical_id_on(conn, account, input.requested)? else {
+        return Ok(None);
+    };
+    if let Some(copy) = input.copy {
+        // A MOVE may retire the fetched UID. The fetched Message-ID must
+        // still name this row, or a split could give it the other body.
+        // Without a Message-ID, only the row's own recorded UID suffices.
+        let matches = if let Some(original) = input.original {
+            canonical_id_on(conn, account, original)?.as_ref() == Some(&canonical)
+        } else {
+            conn.prepare_cached(
+                "SELECT 1 FROM messages WHERE account_id = ?1 AND message_id = ?2 AND remote_id = ?3",
+            )?.exists(params![account.as_str(), canonical, copy.0])?
+        };
+        if !matches || list_echoes::has_source(conn, account, &canonical)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((canonical, input.requested.0.clone())))
 }
 
 fn arrival_without_body(
@@ -3344,9 +3492,10 @@ pub(crate) struct DeltaWrites {
 fn insert_message(
     conn: &Connection,
     message: &Message,
+    date_from_arrival: bool,
     roles: &mut MergeRoles<'_>,
 ) -> Result<ArrivalWrite> {
-    let arrival = insert_arrival(conn, message, roles)?;
+    let arrival = insert_arrival(conn, message, date_from_arrival, roles)?;
     copies::record(conn, message)?;
     if let ArrivalWrite::Folded { keeper, .. } = &arrival {
         intents::finish_fold(conn, &message.account_id, keeper)?;
@@ -3372,8 +3521,10 @@ impl ArrivalWrite {
 fn insert_arrival(
     conn: &Connection,
     message: &Message,
+    date_from_arrival: bool,
     roles: &mut MergeRoles<'_>,
 ) -> Result<ArrivalWrite> {
+    let date_from_arrival = (message.headers.date_unix > 0).then_some(date_from_arrival);
     let fingerprint = message_fingerprint(message);
     if let Some((stored, via_alias)) =
         find_stored(conn, &message.account_id, &message.headers.message_id)?
@@ -3389,28 +3540,71 @@ fn insert_arrival(
                 roles,
             )?
         {
-            let gained_inbox = absorb_duplicate(conn, message, &stored, &other, roles)?;
+            let gained_inbox =
+                absorb_duplicate(conn, message, &stored, &other, date_from_arrival, roles)?;
             return Ok(ArrivalWrite::Folded {
-                keeper: other.canonical_id,
+                keeper: other.row.canonical_id,
                 gained_inbox,
             });
         }
-        let gained_inbox = write_kept(conn, message, &stored, via_alias, &[], None, roles)?;
+        list_echoes::refresh_source(conn, message, date_from_arrival)?;
+        let gained_inbox = write_kept(
+            conn,
+            message,
+            &stored,
+            CopySource {
+                alias: via_alias,
+                date_from_arrival,
+            },
+            &[],
+            None,
+            roles,
+        )?;
         return Ok(ArrivalWrite::Updated { gained_inbox });
     }
-    if let Some(stored) = find_list_collapse(conn, message, &fingerprint, None, false, roles)? {
+    if let Some(hit) = find_list_collapse(conn, message, &fingerprint, None, false, roles)? {
+        let stored = &hit.row;
+        if hit.pending.is_some() {
+            // Stage the incoming copy with the same fields and MIME parts
+            // it would have had as an independent message.
+            insert_new(conn, message, &fingerprint, date_from_arrival)?;
+            let (source, _) = find_stored(conn, &message.account_id, &message.headers.message_id)?
+                .expect("source just inserted");
+            let gained_inbox =
+                absorb_duplicate(conn, message, &source, &hit, date_from_arrival, roles)?;
+            return Ok(ArrivalWrite::Folded {
+                keeper: hit.row.canonical_id,
+                gained_inbox,
+            });
+        }
         remember_alias(conn, message, &stored.canonical_id)?;
-        let gained_inbox = write_kept(conn, message, &stored, true, &[], None, roles)?;
+        let gained_inbox = write_kept(
+            conn,
+            message,
+            stored,
+            CopySource {
+                alias: true,
+                date_from_arrival,
+            },
+            &[],
+            None,
+            roles,
+        )?;
         return Ok(ArrivalWrite::Folded {
-            keeper: stored.canonical_id,
+            keeper: hit.row.canonical_id,
             gained_inbox,
         });
     }
-    insert_new(conn, message, &fingerprint)?;
+    insert_new(conn, message, &fingerprint, date_from_arrival)?;
     Ok(ArrivalWrite::Inserted)
 }
 
-fn insert_new(conn: &Connection, message: &Message, fingerprint: &str) -> Result<ThreadId> {
+fn insert_new(
+    conn: &Connection,
+    message: &Message,
+    fingerprint: &str,
+    date_from_arrival: Option<bool>,
+) -> Result<ThreadId> {
     let account_id = &message.account_id;
     let thread_id = threads::initial_thread(conn, account_id, &message.headers)?;
     let references = references_header(&message.headers);
@@ -3441,10 +3635,11 @@ fn insert_new(conn: &Connection, message: &Message, fingerprint: &str) -> Result
             in_reply_to, references_header, from_name, from_email, subject,
             date_unix, snippet, body_text, unread, folders, labels, arrived_via,
             to_line, cc_line, bcc_line, starred, has_attachment, archived, snooze_until,
-            body_fingerprint, list_id, reply_to_line, attachment_names, part_cache_stamp
+            body_fingerprint, list_id, reply_to_line, attachment_names, part_cache_stamp,
+            date_from_arrival
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, randomblob(16)
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, randomblob(16), ?29
          )",
         params![
             message.account_id.as_str(),
@@ -3475,6 +3670,7 @@ fn insert_new(conn: &Connection, message: &Message, fingerprint: &str) -> Result
             list_id,
             crate::message::encode_reply_to(message.reply_to.as_deref()),
             attachment_names,
+            date_from_arrival,
         ],
     )?;
     if let Some(parts) = &message.parts {
@@ -3507,6 +3703,11 @@ fn insert_new(conn: &Connection, message: &Message, fingerprint: &str) -> Result
     Ok(thread_id)
 }
 
+struct CopySource {
+    alias: bool,
+    date_from_arrival: Option<bool>,
+}
+
 /// Write `message` onto `stored`.
 ///
 /// `alias` is a list-echo collapse, or a later sync of an id that already
@@ -3521,11 +3722,15 @@ fn write_kept(
     conn: &Connection,
     message: &Message,
     stored: &Arrival,
-    alias: bool,
+    source: CopySource,
     extra_folders: &[String],
     merged_labels: Option<String>,
     roles: &mut MergeRoles<'_>,
 ) -> Result<bool> {
+    let CopySource {
+        alias,
+        date_from_arrival,
+    } = source;
     let stored_list = list_is_set(&stored.list_id);
     let incoming_list = clean_list_id(&message.list_id).is_some();
     // The list copy can be the canonical id. A later sync of that id must not
@@ -3661,13 +3866,11 @@ fn write_kept(
         incoming_list,
         !like_alias,
     );
-    // A later copy or body fetch can omit a date we already learned.
-    let date_unix =
-        if stored.date_unix != 0 && (alias || incoming_list || message.headers.date_unix == 0) {
-            stored.date_unix
-        } else {
-            message.headers.date_unix
-        };
+    let (date_unix, date_from_arrival) = dates::preferred_copy_date(
+        (stored.date_unix, stored.date_from_arrival),
+        (message.headers.date_unix, date_from_arrival),
+        alias || incoming_list,
+    );
     // The message row keeps the first copy's server id. The other copy's id
     // and folder live on the alias, so neither is discarded. A kept row with
     // no server id still records that alias, so a later sync or reply finds
@@ -3720,8 +3923,9 @@ fn write_kept(
             body_fingerprint = ?23,
             list_id = ?24,
             reply_to_line = ?25,
-            attachment_names = ?26
-         WHERE account_id = ?27 AND message_id = ?28",
+            attachment_names = ?26,
+            date_from_arrival = ?27
+         WHERE account_id = ?28 AND message_id = ?29",
         params![
             remote_id,
             thread_id.as_str(),
@@ -3749,6 +3953,7 @@ fn write_kept(
             list_id,
             reply_to_line,
             attachment_names,
+            date_from_arrival,
             message.account_id.as_str(),
             stored.canonical_id,
         ],
@@ -3776,6 +3981,7 @@ struct Arrival {
     from_email: String,
     subject: String,
     date_unix: i64,
+    date_from_arrival: Option<bool>,
     snippet: String,
     body_text: Option<String>,
     body: String,
@@ -3814,7 +4020,7 @@ const ARRIVAL_COLS: &str = "m.message_id, m.remote_id, m.proton_conversation_id,
     m.references_header, m.from_name, m.from_email, m.subject, m.date_unix, m.snippet,
     m.body_text, m.folders, m.labels, m.arrived_via, m.to_line, m.cc_line, m.bcc_line,
     m.has_attachment, m.archived, m.starred, m.list_id, m.snooze_until, m.reply_to_line,
-    m.attachment_names";
+    m.attachment_names, m.date_from_arrival";
 
 fn map_arrival(row: &rusqlite::Row<'_>) -> rusqlite::Result<Arrival> {
     let snippet: String = row.get(9)?;
@@ -3833,6 +4039,7 @@ fn map_arrival(row: &rusqlite::Row<'_>) -> rusqlite::Result<Arrival> {
         from_email: row.get(6)?,
         subject: row.get(7)?,
         date_unix: row.get(8)?,
+        date_from_arrival: row.get(24)?,
         snippet,
         body_text,
         body,
@@ -3905,7 +4112,7 @@ fn find_stored(
     account_id: &AccountId,
     message_id: &MessageId,
 ) -> Result<Option<(Arrival, bool)>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {ARRIVAL_COLS}, 0
          FROM messages m
          WHERE m.account_id = ?1 AND m.message_id = ?2
@@ -3920,7 +4127,7 @@ fn find_stored(
     let hit = stmt
         .query_row(params![account_id.as_str(), message_id.as_str()], |row| {
             let stored = map_arrival(row)?;
-            let via_alias: i64 = row.get(24)?;
+            let via_alias: i64 = row.get(25)?;
             Ok((stored, via_alias != 0))
         })
         .optional()?;
@@ -3928,14 +4135,19 @@ fn find_stored(
 }
 
 /// Six hours. A list echo of one send, not next week's copy of the same text.
-const LIST_ECHO_WINDOW_SECS: u64 = 6 * 60 * 60;
+const LIST_ECHO_WINDOW_SECS: i64 = 6 * 60 * 60;
+
+struct ListCollapse {
+    row: Arrival,
+    pending: Option<list_echoes::Pending>,
+}
 
 /// Same sender, exact body fingerprint, and a delivery this close.
 ///
 /// One side must be a list rewrite, and Proton conversation ids must be absent
 /// or equal. A short reply joins only when it is the same post. A longer list
-/// copy joins a Sent copy only when the subject key matches; a different
-/// parent is still that post. Any other pair must share the subject key and
+/// copy joins a Sent copy with the same subject unless the headers identify
+/// separate parent chains. Any other pair must share the subject key and
 /// parent. More than one candidate stays as separate rows.
 fn find_list_collapse(
     conn: &Connection,
@@ -3944,17 +4156,29 @@ fn find_list_collapse(
     exclude: Option<&str>,
     unlabeled_ok: bool,
     role_lookup: &mut MergeRoles<'_>,
-) -> Result<Option<Arrival>> {
-    if fingerprint.is_empty() {
+) -> Result<Option<ListCollapse>> {
+    if fingerprint.is_empty() || message.headers.date_unix == 0 {
         return Ok(None);
     }
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {ARRIVAL_COLS}
          FROM messages m
-         WHERE m.account_id = ?1 AND m.body_fingerprint = ?2 AND m.body_fingerprint != ''"
+         WHERE m.account_id = ?1 AND m.body_fingerprint = ?2
+           AND m.date_unix BETWEEN ?3 AND ?4 AND m.date_unix != 0"
     ))?;
     let rows = stmt.query_map(
-        params![message.account_id.as_str(), fingerprint],
+        params![
+            message.account_id.as_str(),
+            fingerprint,
+            message
+                .headers
+                .date_unix
+                .saturating_sub(LIST_ECHO_WINDOW_SECS),
+            message
+                .headers
+                .date_unix
+                .saturating_add(LIST_ECHO_WINDOW_SECS),
+        ],
         map_arrival,
     )?;
     let incoming_list = list_is_set(&message.list_id);
@@ -3967,7 +4191,6 @@ fn find_list_collapse(
         if exclude == Some(stored.canonical_id.as_str())
             || (!incoming_list && !stored_list && !unlabeled_ok)
             || !same_sender(&message.headers.from.email, &stored.from_email)
-            || !dates_within_echo_window(stored.date_unix, message.headers.date_unix)
             || !proton_compatible(
                 &stored.proton_conversation_id,
                 &message.headers.proton_conversation_id,
@@ -3994,33 +4217,62 @@ fn find_list_collapse(
         if short && (both_list || !same_parent) {
             continue;
         }
-        // A long list echo with the same parent already matches. The Sent
-        // role only matters for the remaining plausible Sent/list pairs.
-        let matches = if !short && either_list && same_parent {
-            true
-        } else if !both_list
-            && (either_list
-                || subject_has_list_prefix(&message.headers.subject)
-                || subject_has_list_prefix(&stored.subject))
-        {
-            let roles = role_lookup.resolve(conn, message, &mut fallback_roles)?;
-            sent_list_echo(message, &stored, incoming_list, stored_list, short, roles)
-        } else {
-            false
-        };
-        if matches {
-            if found.is_some() {
-                return Ok(None);
+        let same_list_parent = !short && either_list && same_parent;
+        // The same-parent policy remains independent of the Sent role.
+        // When both In-Reply-To fields are absent, References can still
+        // distinguish two Sent/list replies.
+        let check_references = same_list_parent
+            && message
+                .headers
+                .in_reply_to
+                .as_ref()
+                .is_none_or(|id| id.as_str().is_empty())
+            && (!message.headers.references.is_empty() || !stored.references_header.is_empty());
+        let mut pending = None;
+        if !same_list_parent || check_references {
+            let sent_side = if !both_list
+                && (either_list
+                    || subject_has_list_prefix(&message.headers.subject)
+                    || subject_has_list_prefix(&stored.subject))
+            {
+                let roles = role_lookup.resolve(conn, message, &mut fallback_roles)?;
+                sent_list_echo(message, &stored, incoming_list, stored_list, short, roles)
+            } else {
+                None
+            };
+            match sent_side {
+                Some(incoming_is_sent) if !short => {
+                    let Some(dependencies) = list_echoes::matching_parents(conn, message, &stored)?
+                    else {
+                        continue;
+                    };
+                    if !dependencies.is_empty() {
+                        pending = Some(list_echoes::Pending {
+                            dependencies,
+                            incoming_is_sent,
+                        });
+                    }
+                }
+                None if !same_list_parent => continue,
+                _ => {}
             }
-            found = Some(stored);
         }
+        // The indexed fingerprint window bounds the search. Only a second
+        // match that survives the header check can make the first ambiguous.
+        if found.is_some() {
+            return Ok(None);
+        }
+        found = Some(ListCollapse {
+            row: stored,
+            pending,
+        });
     }
     let Some(only) = found else {
         return Ok(None);
     };
     // A row that already absorbed another Message-ID is not a unique target.
     // A later message with the same body stays its own row.
-    if alias_points_at(conn, &message.account_id, &only.canonical_id)? {
+    if alias_points_at(conn, &message.account_id, &only.row.canonical_id)? {
         return Ok(None);
     }
     Ok(Some(only))
@@ -4047,6 +4299,23 @@ fn set_attachments_from_list(
     Ok(())
 }
 
+fn store_copy_structure(
+    conn: &Connection,
+    account: &AccountId,
+    copy: &RemoteId,
+    structure: &crate::imap::BodyStructure,
+) -> Result<bool> {
+    let Some((canonical, source)) = copies::fetched_source(conn, account, copy)? else {
+        return Ok(false);
+    };
+    let echo_source = list_echoes::has_source(conn, account, &source)?.then_some(source.as_str());
+    let changed = bodies::write_structure(conn, account, &canonical, copy, structure, echo_source)?;
+    if changed {
+        set_attachments_from_list(conn, account, &canonical, &structure.parts)?;
+    }
+    Ok(changed)
+}
+
 /// Fold `message`'s existing row into `keeper`, then drop the duplicate row.
 ///
 /// Local triage lives on the stored row. The sync payload only carries the
@@ -4055,9 +4324,16 @@ fn absorb_duplicate(
     conn: &Connection,
     message: &Message,
     doomed: &Arrival,
-    keeper: &Arrival,
+    hit: &ListCollapse,
+    date_from_arrival: Option<bool>,
     roles: &mut MergeRoles<'_>,
 ) -> Result<bool> {
+    let keeper = &hit.row;
+    if let Some(pending) = &hit.pending {
+        list_echoes::save_keeper(conn, message, keeper, pending)?;
+        list_echoes::save_source(conn, &message.account_id, &doomed.canonical_id)?;
+        list_echoes::refresh_source(conn, message, date_from_arrival)?;
+    }
     let extra_folders = split_field(&doomed.folders);
     let labels = keywords::merge(conn, &message.account_id, doomed, keeper, &message.labels)?;
     copies::repoint(
@@ -4077,7 +4353,10 @@ fn absorb_duplicate(
         conn,
         message,
         &keeper,
-        true,
+        CopySource {
+            alias: true,
+            date_from_arrival,
+        },
         &extra_folders,
         Some(labels),
         roles,
@@ -4189,8 +4468,15 @@ fn merge_backfilled_duplicates(conn: &Connection) -> Result<()> {
             else {
                 continue;
             };
-            absorb_duplicate(&tx, message, &stored, &other, &mut roles)?;
-            intents::finish_fold(&tx, &message.account_id, &other.canonical_id)?;
+            absorb_duplicate(
+                &tx,
+                message,
+                &stored,
+                &other,
+                stored.date_from_arrival,
+                &mut roles,
+            )?;
+            intents::finish_fold(&tx, &message.account_id, &other.row.canonical_id)?;
         }
         tx.commit()?;
     }
@@ -4308,7 +4594,11 @@ fn rethread_accounts(conn: &Connection) -> Result<()> {
     }
     drop(stmt);
     for account_id in accounts {
-        threads::rethread_all(conn, &AccountId(account_id))?;
+        let tx = begin_immediate(conn)?;
+        let account = AccountId(account_id);
+        list_echoes::recheck(&tx, &account)?;
+        threads::rethread_all(&tx, &account)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -4337,7 +4627,7 @@ fn sent_list_echo(
     stored_list: bool,
     short: bool,
     roles: &FolderRoles,
-) -> bool {
+) -> Option<bool> {
     let incoming_sent = incoming
         .folders
         .iter()
@@ -4347,14 +4637,16 @@ fn sent_list_echo(
         .split('\u{1e}')
         .any(|f| roles.is(FolderRole::Sent, f));
     if incoming_sent == stored_sent {
-        return false;
+        return None;
     }
     let (listed, subject) = if stored_sent {
         (incoming_list, incoming.headers.subject.as_str())
     } else {
         (stored_list, stored.subject.as_str())
     };
-    listed || (!(short && (incoming_list || stored_list)) && subject_has_list_prefix(subject))
+    let is_echo =
+        listed || (!(short && (incoming_list || stored_list)) && subject_has_list_prefix(subject));
+    is_echo.then_some(incoming_sent)
 }
 
 /// Both copies name the same `In-Reply-To`, or both have none.
@@ -4393,6 +4685,7 @@ fn apply_flag(
     account_id: &AccountId,
     flag: &crate::backend::FlagUpdate,
     bridge: bool,
+    track_echo_flags: bool,
 ) -> Result<()> {
     let copy = crate::imap::parse_remote_id(&flag.remote_id.0);
     if let Some(copy) = &copy {
@@ -4403,7 +4696,10 @@ fn apply_flag(
         }
     }
     let fresh = if let Some(copy) = &copy
-        && ((flag.unread.is_some() && flag.modseq.is_some()) || (bridge && flag.flagged.is_some()))
+        && ((bridge && flag.flagged.is_some())
+            || (flag.unread.is_some()
+                && (flag.modseq.is_some()
+                    || (track_echo_flags && list_echoes::owns_copy(conn, account_id, copy)?))))
     {
         copies::observe_flags(
             conn,
@@ -4507,12 +4803,6 @@ fn fingerprint_of(body: Option<&str>) -> String {
         Some(text) if !text.trim().is_empty() => body_fingerprint(text),
         _ => String::new(),
     }
-}
-
-/// Both copies need a real timestamp. Zero is "no date", not the Unix epoch,
-/// so two undated messages are not within six hours of each other.
-fn dates_within_echo_window(stored: i64, incoming: i64) -> bool {
-    stored != 0 && incoming != 0 && stored.abs_diff(incoming) <= LIST_ECHO_WINDOW_SECS
 }
 
 fn clean_list_id(value: &Option<String>) -> Option<String> {
@@ -5110,6 +5400,10 @@ fn add_missing_message_columns(conn: &Connection) -> Result<()> {
             "ALTER TABLE messages ADD COLUMN body_fingerprint TEXT NOT NULL DEFAULT ''",
         ),
         ("list_id", "ALTER TABLE messages ADD COLUMN list_id TEXT"),
+        (
+            "date_from_arrival",
+            "ALTER TABLE messages ADD COLUMN date_from_arrival INTEGER",
+        ),
         (
             "reply_to_line",
             "ALTER TABLE messages ADD COLUMN reply_to_line TEXT NOT NULL DEFAULT ''",
@@ -7113,6 +7407,60 @@ mod tests {
     }
 
     #[test]
+    fn cached_html_search_excerpts_keep_block_spacing_and_highlights() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mail.db");
+        let account = account();
+        let html = "<h1>From the café</h1><p>The latest survey is ready.</p>";
+        let legacy_body = mail_parser::decoders::html::html_to_text(html);
+        assert!(legacy_body.contains("caféThe"));
+        let mut message = msg("html-excerpt@msg", None, None, "Field notes", &legacy_body);
+        message.snippet = "From the café The latest survey is ready.".into();
+        message.parts = Some(crate::MessageParts {
+            html: Some(html.into()),
+            ..Default::default()
+        });
+        let id = &message.headers.message_id;
+        let thread = {
+            let store = Store::open(&path).unwrap();
+            store.upsert_account(&account).unwrap();
+            store.upsert_message(&message).unwrap()
+        };
+
+        let store = Store::open(&path).unwrap();
+        let previews = |query| {
+            store
+                .search_previews(&account.id, query, std::slice::from_ref(id))
+                .unwrap()
+                .remove(id)
+                .unwrap()
+        };
+        let preview = previews("survey");
+        assert_eq!(preview.text.trim_end(), message.snippet);
+        assert_eq!(preview.highlights.len(), 1);
+        assert_eq!(&preview.text[preview.highlights[0].clone()], "survey");
+        let inside_thread = store
+            .search_thread_matches(&account.id, "survey", &thread)
+            .unwrap();
+        assert_eq!(inside_thread[0].preview.as_ref(), Some(&preview));
+
+        let subject = previews("subject:field");
+        assert_eq!(subject.text, "Field notes");
+        assert_eq!(subject.highlights, vec![0..5]);
+        let (body, fingerprint): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT body_text, body_fingerprint FROM messages
+                 WHERE account_id = ?1 AND message_id = ?2",
+                params![account.id.as_str(), id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(body, legacy_body);
+        assert_eq!(fingerprint, fingerprint_of(Some(&legacy_body)));
+    }
+
+    #[test]
     fn filtered_search_ranks_matching_messages_and_checks_dirty_folders() {
         let store = seed_search();
         let account = AccountId("a1".into());
@@ -8949,6 +9297,1228 @@ mod tests {
         assert!(!message_row_present(&store, "echo@x"));
     }
 
+    fn sent_and_rewritten_echo() -> (Message, Message) {
+        let body = "Looks right to me, merging this afternoon.";
+        let mut sent = msg("sent@x", None, Some("patch@x"), "Re: Patch", body);
+        sent.folders = vec!["Sent".into()];
+        sent.remote_id = RemoteId("imap:1:2:Sent".into());
+        sent.labels = vec!["sent label".into()];
+        let mut echo = msg(
+            "echo@x",
+            None,
+            Some("patch-list@x"),
+            "[list] Re: Patch",
+            body,
+        );
+        echo.list_id = Some("list.example".into());
+        echo.folders = vec!["INBOX".into()];
+        echo.remote_id = RemoteId("imap:1:3:INBOX".into());
+        echo.labels = vec!["list label".into()];
+        (sent, echo)
+    }
+
+    fn echo_delta(store: &Store, messages: Vec<Message>) {
+        store
+            .apply_delta(
+                &account().id,
+                &MailboxDelta {
+                    messages,
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn sent_echo_joins_its_rewritten_parent_in_one_batch() {
+        for parents_first in [true, false] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let mut parent_alias = msg(
+                "patch-alias@x",
+                None,
+                None,
+                "[list] Patch",
+                "Patch original",
+            );
+            parent_alias.list_id = Some("list.example".into());
+            let mut list_parent = msg(
+                "patch-list@x",
+                None,
+                None,
+                "[list] Patch",
+                "Patch as delivered",
+            );
+            list_parent.headers.references = vec![MessageId::new("patch-alias@x")];
+            let messages = if parents_first {
+                vec![list_parent, root, parent_alias, sent, echo]
+            } else {
+                vec![sent, echo, list_parent, root, parent_alias]
+            };
+            echo_delta(&store, messages);
+            assert_eq!(
+                alias_target(&store, "patch-alias@x").as_deref(),
+                Some("patch@x")
+            );
+            assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+            assert!(!message_row_present(&store, "echo@x"));
+        }
+    }
+
+    #[test]
+    fn sent_echo_stays_apart_when_known_parent_chains_disagree() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        // Proton grouped both roots in the same thread. That does not make
+        // these replies to two independent originals copies of one post.
+        let root = msg("patch@x", Some("shared"), None, "Patch", "Patch original");
+        let other = msg(
+            "patch-list@x",
+            Some("shared"),
+            None,
+            "Patch",
+            "Another patch",
+        );
+        assert_eq!(
+            store.upsert_message(&root).unwrap(),
+            store.upsert_message(&other).unwrap()
+        );
+
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        // Some senders supply only References.
+        for message in [&mut sent, &mut echo] {
+            message.headers.references = message.headers.in_reply_to.take().into_iter().collect();
+        }
+        echo_delta(&store, vec![sent, echo]);
+        assert!(message_row_present(&store, "sent@x"));
+        assert!(message_row_present(&store, "echo@x"));
+        assert_eq!(alias_target(&store, "echo@x"), None);
+    }
+
+    #[test]
+    fn sent_echo_joins_the_only_match_among_many_disjoint_rewrites() {
+        for match_first in [true, false] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (mut sent, echo) = sent_and_rewritten_echo();
+            sent.headers.date_unix = if match_first { 1 } else { 30 };
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let list_parent = msg(
+                "patch-list@x",
+                None,
+                Some("patch@x"),
+                "Separate parent id",
+                "Forwarded patch",
+            );
+            let mut messages = vec![root, list_parent, sent.clone()];
+            for index in 0..18 {
+                let id = format!("independent-parent-{index}@x");
+                messages.push(msg(&id, None, None, "Patch", &id));
+                let mut decoy = sent.clone();
+                decoy.headers.message_id = MessageId::new(format!("independent-sent-{index}@x"));
+                decoy.headers.in_reply_to = Some(MessageId::new(&id));
+                decoy.headers.references = vec![MessageId::new(&id)];
+                decoy.headers.date_unix = 2 + index;
+                decoy.remote_id = RemoteId(format!("imap:1:{}:Sent", index + 100));
+                messages.push(decoy);
+            }
+            echo_delta(&store, messages);
+            echo_delta(&store, vec![echo]);
+            assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        }
+    }
+
+    #[test]
+    fn repeated_references_do_not_exhaust_the_sent_echo_walk() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        let mut parents = Vec::new();
+        for (prefix, copy) in [("sent", &mut sent), ("list", &mut echo)] {
+            let mut references = Vec::<MessageId>::new();
+            for index in 0..20 {
+                let id = format!("{prefix}-ancestor-{index}@x");
+                let mut parent = msg(&id, None, None, "Patch", &id);
+                parent.headers.in_reply_to = references.last().cloned();
+                parent.headers.references.clone_from(&references);
+                references.push(MessageId::new(id));
+                parents.push(parent);
+            }
+            copy.headers.in_reply_to = references.last().cloned();
+            copy.headers.references = references;
+        }
+        parents.extend([sent, echo]);
+        echo_delta(&store, parents);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert!(message_row_present(&store, "echo@x"));
+        assert!(message_row_present(&store, "sent@x"));
+    }
+
+    #[test]
+    fn same_parent_list_copies_keep_joining_without_sent() {
+        for from_two_lists in [true, false] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (mut first, mut second) = sent_and_rewritten_echo();
+            first.folders = vec!["INBOX".into()];
+            first.remote_id = RemoteId("imap:1:2:INBOX".into());
+            if from_two_lists {
+                first.list_id = Some("another-list.example".into());
+            }
+            second.headers.in_reply_to = first.headers.in_reply_to.clone();
+            second
+                .headers
+                .references
+                .clone_from(&first.headers.references);
+
+            echo_delta(&store, vec![first, second]);
+            assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        }
+    }
+
+    #[test]
+    fn a_later_parent_splits_a_tentative_sent_echo_in_either_arrival_order() {
+        for sent_first in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("list-echo.sqlite");
+            let store = Store::open(&path).unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (mut sent, mut echo) = sent_and_rewritten_echo();
+            sent.parts = Some(crate::MessageParts {
+                html: Some("<p>Sent version</p>".into()),
+                ..Default::default()
+            });
+            echo.parts = Some(crate::MessageParts {
+                html: Some("<p>List version</p>".into()),
+                ..Default::default()
+            });
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            let (first, second) = if sent_first {
+                (sent.clone(), echo.clone())
+            } else {
+                (echo.clone(), sent.clone())
+            };
+            echo_delta(&store, vec![root, first.clone(), second.clone()]);
+            let first_id = first.headers.message_id.as_str();
+            let second_id = second.headers.message_id.as_str();
+            assert_eq!(alias_target(&store, second_id).as_deref(), Some(first_id));
+            echo.parts.as_mut().unwrap().html = Some("<p>Refetched list version</p>".into());
+            let reply = msg("reply@x", None, Some("echo@x"), "Re: Patch", "List reply");
+            echo_delta(&store, vec![echo.clone(), reply.clone()]);
+            assert_eq!(alias_target(&store, second_id).as_deref(), Some(first_id));
+            drop(store);
+            // The decision survives a restart between sync passes.
+            let store = Store::open(&path).unwrap();
+            let child = msg("child@x", None, Some("reply@x"), "Re: Patch", "Followup");
+            echo_delta(&store, vec![child.clone(), other.clone()]);
+            assert_eq!(alias_target(&store, second_id), None);
+            assert_ne!(
+                store
+                    .thread_for_message(&account().id, &sent.headers.message_id)
+                    .unwrap(),
+                store
+                    .thread_for_message(&account().id, &echo.headers.message_id)
+                    .unwrap()
+            );
+            for descendant in [reply, child] {
+                assert_eq!(
+                    store
+                        .thread_for_message(&account().id, &descendant.headers.message_id)
+                        .unwrap(),
+                    store
+                        .thread_for_message(&account().id, &echo.headers.message_id)
+                        .unwrap(),
+                );
+            }
+            for source in [&sent, &echo] {
+                let id = &source.headers.message_id;
+                let found = listed(&store)
+                    .into_iter()
+                    .find(|row| row.headers.message_id == *id)
+                    .unwrap();
+                assert_eq!(found.headers.in_reply_to, source.headers.in_reply_to);
+                assert_eq!(found.headers.subject, source.headers.subject);
+                assert_eq!(found.folders, source.folders);
+                assert_eq!(found.labels, source.labels);
+                assert_eq!(
+                    super::bodies::read(&store.conn, &account().id, id.as_str())
+                        .unwrap()
+                        .unwrap()
+                        .html,
+                    source.parts.as_ref().unwrap().html,
+                );
+                let copy = crate::imap::parse_remote_id(&source.remote_id.0).unwrap();
+                assert_eq!(
+                    super::copies::row_of(&store.conn, &account().id, &copy)
+                        .unwrap()
+                        .as_deref(),
+                    Some(id.as_str()),
+                );
+            }
+            echo_delta(&store, vec![sent, echo, other]);
+            assert_eq!(alias_target(&store, second_id), None);
+        }
+    }
+
+    #[test]
+    fn splitting_a_tentative_sent_echo_keeps_the_inbox_copys_local_archive() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+        let thread = store
+            .thread_for_message(&account().id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        store
+            .archive_thread(&account().id, &thread, "INBOX")
+            .unwrap();
+        echo_delta(&store, vec![other]);
+
+        let get = |source: &Message| {
+            store
+                .message(&account().id, &source.headers.message_id)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert_eq!(get(&sent).folders, ["Sent"]);
+        assert_eq!(get(&echo).folders, ["Archive"]);
+        store.undo(&account().id).unwrap();
+        assert_eq!(get(&sent).folders, ["Sent"]);
+        assert_eq!(get(&echo).folders, ["INBOX"]);
+    }
+
+    #[test]
+    fn undo_restores_both_sources_after_a_shared_folder_echo_split() {
+        for (destination_already_on_sent, placed) in [(false, false), (true, false), (true, true)] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.configure_account(&account, true).unwrap();
+            let (mut sent, echo) = sent_and_rewritten_echo();
+            sent.folders.push("INBOX".into());
+            if destination_already_on_sent {
+                sent.folders.push("Archive".into());
+            }
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            let mut inbox_copy = sent.clone();
+            inbox_copy.folders = vec!["INBOX".into()];
+            inbox_copy.remote_id = RemoteId("imap:1:11:INBOX".into());
+            echo_delta(&store, vec![root, inbox_copy, sent.clone(), echo.clone()]);
+            let thread = store
+                .thread_for_message(&account.id, &echo.headers.message_id)
+                .unwrap()
+                .unwrap();
+            let action = store
+                .move_thread(&account.id, &thread, "INBOX", "Archive")
+                .unwrap();
+            if placed {
+                for entry in crate::outbox::unfinished(&store, &account.id, true, None).unwrap() {
+                    let uid = entry.uid.unwrap();
+                    crate::outbox::settle(
+                        &store,
+                        &account.id,
+                        &entry,
+                        Some(("INBOX", 1, uid)),
+                        Some("Archive"),
+                        crate::outbox::Outcome::Done {
+                            placed: (1, uid + 100),
+                            uidplus: true,
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+
+            echo_delta(&store, vec![other]);
+            let folders = |source: &Message| {
+                store
+                    .message(&account.id, &source.headers.message_id)
+                    .unwrap()
+                    .unwrap()
+                    .folders
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            };
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            assert_eq!(
+                folders(&sent),
+                HashSet::from(["Sent".into(), "Archive".into()])
+            );
+            assert_eq!(folders(&echo), HashSet::from(["Archive".into()]));
+            for source in [&sent, &echo] {
+                assert_eq!(
+                    crate::actions::tombstoned_folders(
+                        &store.conn,
+                        &account.id,
+                        source.headers.message_id.as_str()
+                    )
+                    .unwrap(),
+                    ["INBOX"]
+                );
+            }
+
+            let moves = || {
+                let mut stmt = store.conn.prepare(
+                    "SELECT message_id, uid FROM server_outbox WHERE action_id = ?1 ORDER BY uid",
+                ).unwrap();
+                stmt.query_map([action.id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            };
+            assert_eq!(moves(), [("echo@x".into(), 3), ("sent@x".into(), 11)]);
+
+            let (_, restored) = store.undo_with_threads(&account.id).unwrap();
+            assert_eq!(restored.len(), 2);
+            if placed {
+                let mut reversed = crate::outbox::unfinished(&store, &account.id, true, None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| (row.message_id, row.uid.unwrap()))
+                    .collect::<Vec<_>>();
+                reversed.sort_by_key(|(_, uid)| *uid);
+                assert_eq!(reversed, [("echo@x".into(), 103), ("sent@x".into(), 111)]);
+            } else {
+                assert!(moves().is_empty());
+            }
+            assert_eq!(folders(&sent), sent.folders.iter().cloned().collect());
+            assert_eq!(folders(&echo), echo.folders.iter().cloned().collect());
+        }
+    }
+
+    #[test]
+    fn undo_does_not_copy_the_unchanged_sides_destination_to_the_moved_side() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.configure_account(&account, true).unwrap();
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        sent.folders.push("INBOX".into());
+        echo.folders = vec!["Lists".into()];
+        echo.remote_id = RemoteId("imap:1:3:Lists".into());
+        let mut inbox_copy = sent.clone();
+        inbox_copy.folders = vec!["INBOX".into()];
+        inbox_copy.remote_id = RemoteId("imap:1:11:INBOX".into());
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, inbox_copy, sent.clone(), echo.clone()]);
+        let thread = store
+            .thread_for_message(&account.id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        store
+            .move_thread(&account.id, &thread, "INBOX", "Lists")
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        let filed = store
+            .message(&account.id, &sent.headers.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            filed.folders.into_iter().collect::<HashSet<_>>(),
+            HashSet::from(["Sent".into(), "Lists".into()])
+        );
+        store.undo(&account.id).unwrap();
+        for source in [sent, echo] {
+            let mut expected = source.folders;
+            expected.sort();
+            let mut actual = store
+                .message(&account.id, &source.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .folders;
+            actual.sort();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn undo_cancels_a_followup_move_queued_before_its_echo_copy_was_placed() {
+        for legacy in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.configure_account(&account, true).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let mut archive_copy = sent.clone();
+            archive_copy.folders = vec!["Archive".into()];
+            archive_copy.remote_id = RemoteId("imap:1:11:Archive".into());
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, archive_copy, sent, echo.clone()]);
+            let thread = store
+                .thread_for_message(&account.id, &echo.headers.message_id)
+                .unwrap()
+                .unwrap();
+            let first = store
+                .move_thread(&account.id, &thread, "INBOX", "Archive")
+                .unwrap();
+            let second = store
+                .move_thread(&account.id, &thread, "Archive", "Projects")
+                .unwrap();
+            if legacy {
+                store
+                    .conn
+                    .execute(
+                        "UPDATE server_outbox SET follows_move = NULL WHERE action_id = ?1",
+                        [second.id],
+                    )
+                    .unwrap();
+            }
+            echo_delta(&store, vec![other]);
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            let moves = |action| {
+                let mut stmt = store.conn.prepare(
+                "SELECT message_id, uid FROM server_outbox WHERE action_id = ?1 ORDER BY uid",
+            ).unwrap();
+                stmt.query_map([action], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<u32>>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            };
+            assert_eq!(moves(first.id), [("echo@x".into(), Some(3))]);
+            assert_eq!(
+                moves(second.id),
+                [("echo@x".into(), None), ("sent@x".into(), Some(11))]
+            );
+            let followup: i64 = store
+                .conn
+                .query_row(
+                    "SELECT id FROM server_outbox WHERE action_id = ?1 AND uid IS NULL",
+                    [second.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            // A replay pass might have resolved this UID before the split.
+            assert!(
+                crate::outbox::mark_moves_sent(
+                    &store,
+                    &account.id,
+                    &[(followup, 11)],
+                    ("Archive", 1),
+                    "Projects",
+                    (1, 100),
+                )
+                .unwrap()
+                .is_empty()
+            );
+            store.undo(&account.id).unwrap();
+            assert!(moves(second.id).is_empty());
+        }
+    }
+
+    #[test]
+    fn undo_reverse_for_an_unsettled_move_follows_the_split_echo() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.configure_account(&account, true).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo.clone()]);
+        let thread = store
+            .thread_for_message(&account.id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        let action = store
+            .move_thread(&account.id, &thread, "INBOX", "Archive")
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE server_outbox SET sent = 1 WHERE action_id = ?1",
+                [action.id],
+            )
+            .unwrap();
+        store.undo(&account.id).unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        let (forward, reverse): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT f.message_id, r.message_id FROM server_outbox f
+             JOIN server_outbox r ON r.reverses = f.id WHERE f.action_id = ?1",
+                [action.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(forward, "echo@x");
+        assert_eq!(reverse, forward);
+
+        let entries = crate::outbox::unfinished(&store, &account.id, true, None).unwrap();
+        let [forward, reverse] = entries.as_slice() else {
+            panic!("expected a move and its reverse")
+        };
+        crate::outbox::settle(
+            &store,
+            &account.id,
+            forward,
+            Some(("INBOX", 1, 3)),
+            Some("Archive"),
+            crate::outbox::Outcome::Done {
+                placed: (1, 103),
+                uidplus: true,
+            },
+        )
+        .unwrap();
+        // Re-folding the message reassigns its recorded copy without changing
+        // the forward and reversal ledger rows.
+        copies::repoint(&store.conn, &account.id, "echo@x", "sent@x").unwrap();
+        assert_eq!(
+            crate::outbox::mark_moves_sent(
+                &store,
+                &account.id,
+                &[(reverse.id, 103)],
+                ("Archive", 1),
+                "INBOX",
+                (1, 111),
+            )
+            .unwrap(),
+            [reverse.id],
+        );
+    }
+
+    #[test]
+    fn a_placed_echo_keeps_its_folder_after_the_joined_tombstone_disappears() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.configure_account(&account, true).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+        let thread = store
+            .thread_for_message(&account.id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        let action = store
+            .move_thread(&account.id, &thread, "INBOX", "Archive")
+            .unwrap();
+        let entry = crate::outbox::unfinished(&store, &account.id, true, None)
+            .unwrap()
+            .remove(0);
+        crate::outbox::settle(
+            &store,
+            &account.id,
+            &entry,
+            Some(("INBOX", 1, 3)),
+            Some("Archive"),
+            crate::outbox::Outcome::Done {
+                placed: (1, 103),
+                uidplus: true,
+            },
+        )
+        .unwrap();
+        // Another copy's refused MOVE can clear the joined action's shared tombstone.
+        store
+            .conn
+            .execute(
+                "DELETE FROM local_folder_tombstones WHERE action_id = ?1",
+                [action.id],
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert_eq!(
+            store
+                .message(&account.id, &echo.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .folders,
+            ["Archive"]
+        );
+        assert_eq!(
+            store
+                .message(&account.id, &sent.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .folders,
+            ["Sent"]
+        );
+    }
+
+    #[test]
+    fn a_later_parent_does_not_restore_an_expunged_sent_echo_copy() {
+        for lost_folder in ["INBOX", "Sent"] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent, echo]);
+            let (uid, gone, surviving_id, surviving_folder, parent) = if lost_folder == "INBOX" {
+                (3, "echo@x", "sent@x", "Sent", "patch@x")
+            } else {
+                (2, "sent@x", "echo@x", "INBOX", "patch-list@x")
+            };
+            store
+                .apply_delta(
+                    &account().id,
+                    &MailboxDelta {
+                        removals: vec![crate::backend::FolderRemoval {
+                            mailbox: lost_folder.into(),
+                            folder: lost_folder.into(),
+                            kind: crate::backend::RemovalKind::Vanished {
+                                uidvalidity: 1,
+                                ranges: vec![(uid, uid)],
+                            },
+                        }],
+                        settle: crate::backend::Settle::All,
+                        ..MailboxDelta::default()
+                    },
+                )
+                .unwrap();
+            echo_delta(&store, vec![other]);
+
+            assert!(
+                store
+                    .message(&account().id, &MessageId::new(gone))
+                    .unwrap()
+                    .is_none()
+            );
+            let survivor = store
+                .message(&account().id, &MessageId::new(surviving_id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(survivor.headers.message_id.as_str(), surviving_id);
+            assert_eq!(survivor.headers.in_reply_to, Some(MessageId::new(parent)));
+            assert_eq!(survivor.folders, [surviving_folder]);
+        }
+    }
+
+    #[test]
+    fn sent_echo_waits_for_a_copy_link_in_the_disproving_delta() {
+        for many_flags in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.upsert_account(&account).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent, echo.clone()]);
+            store
+                .conn
+                .execute_batch(
+                    "DELETE FROM message_copies WHERE source_message_id = 'echo@x';
+                 UPDATE messages SET folders = 'Sent' WHERE message_id = 'sent@x';",
+                )
+                .unwrap();
+            let flags = crate::backend::FlagUpdate {
+                remote_id: RemoteId("imap:1:33:INBOX".into()),
+                unread: Some(false),
+                flagged: None,
+                keywords: None,
+                delivery_keywords: None,
+                modseq: None,
+            };
+            let fills = if many_flags {
+                vec![flags.clone(); SPLIT_DELTA_AT]
+            } else {
+                vec![]
+            };
+            store
+                .apply_delta(
+                    &account.id,
+                    &MailboxDelta {
+                        messages: vec![other],
+                        links: vec![crate::backend::CopyLink {
+                            message_id: echo.headers.message_id.clone(),
+                            flags: flags.clone(),
+                            internal_date: None,
+                        }],
+                        flags: fills,
+                        settle: crate::backend::Settle::All,
+                        ..MailboxDelta::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            let restored = store
+                .message(&account.id, &echo.headers.message_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.folders, ["INBOX"]);
+            assert!(!restored.unread);
+            let copy = crate::imap::parse_remote_id(&flags.remote_id.0).unwrap();
+            assert_eq!(
+                copies::row_of(&store.conn, &account.id, &copy)
+                    .unwrap()
+                    .as_deref(),
+                Some("echo@x")
+            );
+        }
+    }
+
+    #[test]
+    fn sent_echo_recheck_and_same_delta_expunge_commit_together() {
+        use crate::backend::Settle;
+
+        for settle in [Settle::Later, Settle::KeepRows, Settle::All] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.upsert_account(&account).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            let copy = crate::imap::parse_remote_id(&echo.remote_id.0).unwrap();
+            let repeated = crate::backend::FlagUpdate {
+                remote_id: echo.remote_id.clone(),
+                unread: Some(false),
+                flagged: None,
+                keywords: None,
+                delivery_keywords: None,
+                modseq: None,
+            };
+            echo_delta(&store, vec![root, sent, echo]);
+            *store.on_sync_commit.borrow_mut() = Some(Box::new(|| {
+                panic!("another writer could recheck before the expunge")
+            }));
+            store
+                .apply_delta(
+                    &account.id,
+                    &MailboxDelta {
+                        messages: vec![other],
+                        flags: vec![repeated; SPLIT_DELTA_AT],
+                        removals: vec![crate::backend::FolderRemoval {
+                            mailbox: copy.mailbox,
+                            folder: copy.folder,
+                            kind: crate::backend::RemovalKind::Vanished {
+                                uidvalidity: copy.uidvalidity,
+                                ranges: vec![(copy.uid, copy.uid)],
+                            },
+                        }],
+                        settle,
+                        ..MailboxDelta::default()
+                    },
+                )
+                .unwrap();
+            if settle != Settle::All {
+                assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+                store
+                    .apply_delta(
+                        &account.id,
+                        &MailboxDelta {
+                            settle: Settle::All,
+                            ..MailboxDelta::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            assert!(!message_row_present(&store, "echo@x"));
+            assert!(message_row_present(&store, "sent@x"));
+        }
+    }
+
+    #[test]
+    fn sent_echo_restores_dates_with_their_original_provenance() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        sent.headers.date_unix = 100;
+        echo.headers.date_unix = 120;
+        let original_date = sent.headers.date_unix;
+        echo_delta(&store, vec![root, sent.clone()]);
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET date_from_arrival = NULL WHERE message_id = 'sent@x'",
+                [],
+            )
+            .unwrap();
+        let echo_arrival = echo.remote_id.clone();
+        let echo_date = echo.headers.date_unix - 10;
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    messages: vec![echo],
+                    arrival_dates: HashSet::from([echo_arrival]),
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        sent.headers.date_unix -= 20;
+        let earlier = sent.remote_id.clone();
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    messages: vec![sent, other],
+                    arrival_dates: HashSet::from([earlier]),
+                    links: vec![crate::backend::CopyLink {
+                        message_id: MessageId::new("echo@x"),
+                        flags: crate::backend::FlagUpdate {
+                            remote_id: RemoteId("imap:1:33:INBOX".into()),
+                            unread: None,
+                            flagged: None,
+                            keywords: None,
+                            delivery_keywords: None,
+                            modseq: None,
+                        },
+                        internal_date: Some(echo_date),
+                    }],
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        for (id, expected) in [
+            ("sent@x", (original_date, None)),
+            ("echo@x", (echo_date, Some(true))),
+        ] {
+            let stored = store
+                .conn
+                .query_row(
+                    "SELECT date_unix, date_from_arrival FROM messages WHERE message_id = ?1",
+                    [id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<bool>>(1)?)),
+                )
+                .unwrap();
+            assert_eq!(stored, expected);
+        }
+    }
+
+    #[test]
+    fn sent_echo_restores_a_size_limit_marker_written_while_joined() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo.clone()]);
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    too_large: vec![echo.headers.message_id],
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert!(store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_bodies WHERE message_id = 'echo@x' AND withheld = 1)",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
+        assert!(!store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_bodies WHERE message_id = 'sent@x' AND withheld = 1)",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
+    }
+
+    #[test]
+    fn sent_echo_retries_a_disproved_join_when_a_hidden_copy_is_expunged() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo]);
+        // Model a folder that was hidden locally while its server UID remained.
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET folders = 'Sent' WHERE message_id = 'sent@x'",
+                [],
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        store
+            .apply_delta(
+                &account().id,
+                &MailboxDelta {
+                    removals: vec![crate::backend::FolderRemoval {
+                        mailbox: "INBOX".into(),
+                        folder: "INBOX".into(),
+                        kind: crate::backend::RemovalKind::Vanished {
+                            uidvalidity: 1,
+                            ranges: vec![(3, 3)],
+                        },
+                    }],
+                    settle: crate::backend::Settle::Later,
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        let settled = store
+            .apply_sync_delta(
+                &account().id,
+                &MailboxDelta {
+                    settle: crate::backend::Settle::All,
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        assert!(settled.changed);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert!(!message_row_present(&store, "echo@x"));
+        assert!(message_row_present(&store, "sent@x"));
+    }
+
+    #[test]
+    fn sent_echo_retries_a_disproved_join_when_a_non_imap_copy_returns() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, mut echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo.remote_id = RemoteId("local:echo".into());
+        echo_delta(&store, vec![root, sent, echo.clone()]);
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET folders = 'Sent' WHERE message_id = 'sent@x'",
+                [],
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        echo_delta(&store, vec![echo]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert!(message_row_present(&store, "echo@x"));
+        assert!(message_row_present(&store, "sent@x"));
+    }
+
+    #[test]
+    fn sent_echo_retries_a_disproved_join_when_one_of_two_missing_copies_returns() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo.clone()]);
+        // The joined message can outlive its server copies during a move.
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM message_copies WHERE message_id = 'sent@x';
+             UPDATE messages SET folders = '' WHERE message_id = 'sent@x';",
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        echo_delta(&store, vec![echo]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        assert!(message_row_present(&store, "echo@x"));
+        assert!(!message_row_present(&store, "sent@x"));
+    }
+
+    #[test]
+    fn sent_echo_restores_body_fetched_after_join_to_its_source() {
+        for split_first in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (sent, mut echo) = sent_and_rewritten_echo();
+            echo.parts = Some(crate::MessageParts::default());
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+            let request = store
+                .body_request(&account().id, &sent.headers.message_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.copies[0], echo.remote_id);
+            if split_first {
+                echo_delta(&store, vec![other.clone()]);
+            }
+            let parts = crate::MessageParts {
+                html: Some("<p>List version</p>".into()),
+                ..Default::default()
+            };
+            store
+                .store_fetched_parts_from(
+                    &account().id,
+                    std::iter::once(FetchedPartsInput {
+                        requested: &request.message_id,
+                        parts: Some(&parts),
+                        copy: request.copies.first(),
+                        original: Some(&echo.headers.message_id),
+                    }),
+                    false,
+                )
+                .unwrap();
+            if !split_first {
+                echo_delta(&store, vec![other]);
+            }
+            assert_eq!(
+                store
+                    .message_body(&account().id, &echo.headers.message_id)
+                    .unwrap()
+                    .unwrap()
+                    .html,
+                parts.html,
+            );
+            assert!(
+                store
+                    .message_body(&account().id, &sent.headers.message_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn sent_echo_does_not_store_a_vanished_alias_uid_on_the_requested_keeper() {
+        for split_first in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account()).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+            if split_first {
+                echo_delta(&store, vec![other.clone()]);
+            }
+            store
+                .conn
+                .execute(
+                    "UPDATE message_copies SET uid = 33 WHERE mailbox = 'INBOX' AND uid = 3",
+                    [],
+                )
+                .unwrap();
+            let parts = crate::MessageParts {
+                html: Some("<p>List version</p>".into()),
+                ..Default::default()
+            };
+            let report = store
+                .store_fetched_parts_from(
+                    &account().id,
+                    std::iter::once(FetchedPartsInput {
+                        requested: &sent.headers.message_id,
+                        parts: Some(&parts),
+                        copy: Some(&echo.remote_id),
+                        original: Some(&echo.headers.message_id),
+                    }),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(report.recorded, 0);
+            assert_eq!(
+                report.skipped,
+                std::slice::from_ref(&sent.headers.message_id)
+            );
+            if !split_first {
+                echo_delta(&store, vec![other]);
+            }
+            assert!(
+                store
+                    .message_body(&account().id, &sent.headers.message_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn sent_echo_preserves_live_body_bytes_missing_from_both_snapshots() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent.clone(), echo.clone()]);
+        let parts = crate::MessageParts {
+            html: Some("<p>Already downloaded</p>".into()),
+            ..Default::default()
+        };
+        // An earlier writer had kept the body on the canonical row only.
+        bodies::write(
+            &store.conn,
+            &account().id,
+            sent.headers.message_id.as_str(),
+            &bodies::StoredParts::new(&parts),
+            bodies::Write::FillGap,
+        )
+        .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(
+            store
+                .message_body(&account().id, &sent.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .html,
+            parts.html
+        );
+        assert!(
+            store
+                .message_body(&account().id, &echo.headers.message_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sent_echo_restores_structure_to_the_copy_that_supplied_it() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_account(&account()).unwrap();
+        let (mut sent, echo) = sent_and_rewritten_echo();
+        sent.parts = Some(crate::MessageParts::default());
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        let structure = crate::imap::BodyStructure {
+            html: true,
+            parts: vec![crate::MimePart {
+                section: "2".into(),
+                role: crate::PartRole::Attachment,
+                mime_type: "application/pdf".into(),
+                filename: Some("list.pdf".into()),
+                size: 3,
+                encoded_size: 3,
+                encoding: crate::TransferEncoding::Identity,
+                content_id: None,
+                disposition: crate::Disposition::Attachment,
+                nested: false,
+            }],
+        };
+        store
+            .apply_delta(
+                &account().id,
+                &MailboxDelta {
+                    messages: vec![root, sent.clone(), echo.clone()],
+                    body_structures: [(echo.remote_id.clone(), structure.clone())].into(),
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        let message = store
+            .message(&account().id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.attachment_names, ["list.pdf"]);
+        assert_eq!(
+            bodies::list(&store.conn, &account().id, "echo@x").unwrap(),
+            Some(structure.parts),
+        );
+        assert_eq!(
+            store.reader_parts(&account().id, "echo@x").unwrap(),
+            ReaderParts::Listed { html: true }
+        );
+        assert_eq!(
+            bodies::list(&store.conn, &account().id, "sent@x").unwrap(),
+            Some(vec![])
+        );
+    }
+
     /// Insert a row as an older Fell stored it, before the copies were joined.
     fn insert_raw_row(
         store: &Store,
@@ -9024,12 +10594,18 @@ mod tests {
         // are one message: exactly one of the two rows stays.
         assert!(message_row_present(&store, "sent-a@x"));
         assert_eq!(alias_target(&store, "sent-a@x"), None);
-        let b_rows = ["sent-b@x", "list-b@x"]
+        assert_eq!(
+            alias_target(&store, "sent-b@x").as_deref(),
+            Some("list-b@x")
+        );
+        assert!(!message_row_present(&store, "sent-b@x"));
+        let rows = listed(&store);
+        assert_eq!(rows.len(), 2);
+        let echo = rows
             .iter()
-            .filter(|id| message_row_present(&store, id))
-            .count();
-        assert_eq!(b_rows, 1);
-        assert_eq!(listed(&store).len(), 2);
+            .find(|row| row.headers.message_id.as_str() == "list-b@x")
+            .unwrap();
+        assert_eq!(echo.folders, ["INBOX", "Sent"]);
     }
 
     #[test]
@@ -9599,7 +11175,7 @@ mod tests {
     fn seed_split_messages(store: &Store, messages: &[Message]) {
         let tx = immediate_transaction(&store.conn).unwrap();
         for message in messages {
-            insert_new(&tx, message, &message_fingerprint(message)).unwrap();
+            insert_new(&tx, message, &message_fingerprint(message), None).unwrap();
             copies::record(&tx, message).unwrap();
         }
         store.rethread_written(&tx, &account().id).unwrap();

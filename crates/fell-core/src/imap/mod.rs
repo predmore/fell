@@ -25,15 +25,14 @@ pub(crate) use bodies::{BodyConnection, cancelled as body_fetch_cancelled, fetch
 pub(crate) use part_fetch::{
     CANCELLED as PART_FETCH_CANCELLED, fetch_part, fetch_provisional_part,
 };
+pub(crate) use rfc822::{
+    CidReferences, SNIPPET_BYTES, attachment_names, cap_snippet, has_attachment,
+    html_only_snippet_text, html_snippet_text, is_bidi_control, snippet as plain_snippet,
+};
 /// The parser sync stores fetched mail with, for tests that read back what
 /// Fell sends.
 #[cfg(test)]
-pub(crate) use rfc822::to_message;
-pub(crate) use rfc822::{
-    CidReferences, SNIPPET_BYTES, attachment_names, cap_snippet, has_attachment,
-    html_only_snippet_text, html_snippet_text, is_bidi_control, parts_from_raw,
-    parts_from_trusted_raw, snippet as plain_snippet,
-};
+pub(crate) use rfc822::{parts_from_raw, to_message};
 pub(crate) use stored_metadata::{fetch_internal_dates, fetch_reply_to};
 pub use structure::BodyStructure;
 
@@ -2052,10 +2051,14 @@ fn progress_delta(
     pairs.sort_by(|left, right| left.0.cmp(&right.0));
     let mut messages = Vec::with_capacity(fetched.len());
     let mut deferred_dates = HashMap::new();
+    let mut arrival_dates = HashSet::new();
     let mut body_structures = HashMap::new();
     for item in fetched {
         if let Some(date) = item.deferred_date {
             deferred_dates.insert(item.message.remote_id.clone(), date);
+        }
+        if item.date_from_arrival {
+            arrival_dates.insert(item.message.remote_id.clone());
         }
         if let Some(structure) = item.structure {
             body_structures.insert(item.message.remote_id.clone(), structure);
@@ -2065,6 +2068,7 @@ fn progress_delta(
     MailboxDelta {
         messages,
         deferred_dates,
+        arrival_dates,
         body_structures,
         flags,
         cursor: Some(encode_cursor(snapshot.account_id.as_str(), &pairs)),

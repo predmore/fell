@@ -65,10 +65,13 @@ pub fn merge_draft(base: &str, ours: &str, theirs: &str) -> MergeOutcome {
         }
         let overlapped = user_edits.iter().any(|user| ranges_overlap(user, &edit));
         if overlapped {
-            let preview: String = inserted.chars().take(80).collect();
-            skipped.push(format!(
-                "kept your text; an agent edit overlapped it ({preview})"
-            ));
+            let preview: String = inserted.trim().chars().take(80).collect();
+            let notice = "kept your text; an agent edit overlapped it";
+            skipped.push(if preview.is_empty() {
+                notice.into()
+            } else {
+                format!("{notice} ({preview})")
+            });
             continue;
         }
         let Some(start) = base_to_our.get(edit.base_start).copied().flatten() else {
@@ -351,5 +354,19 @@ mod tests {
         assert!(merged.text.contains("Hello USER"), "{}", merged.text);
         assert!(!merged.text.contains("Hello AGENT"));
         assert!(!merged.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_conflicting_deletion_has_no_empty_preview() {
+        let base =
+            "---\nsubject: \"a\"\nin_reply_to: \"\"\nattachments: []\n---\nFirst paragraph\n";
+        let ours = base.replace("First paragraph", "My paragraph");
+        let theirs = base.replace("First paragraph\n", "");
+        let merged = merge_draft(base, &ours, &theirs);
+        assert!(merged.text.contains("My paragraph"));
+        assert_eq!(
+            merged.skipped,
+            ["kept your text; an agent edit overlapped it"]
+        );
     }
 }

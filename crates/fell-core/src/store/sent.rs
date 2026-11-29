@@ -89,7 +89,7 @@ impl Store {
         let folder = roles.name(FolderRole::Sent);
         message.folders = vec![folder.to_string()];
         if !has_copy(&tx, account, id, folder)? {
-            insert_arrival(&tx, message, &mut MergeRoles::new(Some(&roles)))?;
+            insert_arrival(&tx, message, false, &mut MergeRoles::new(Some(&roles)))?;
             let canonical = canonical_id_on(&tx, account, id)?
                 .ok_or_else(|| Error::Action("sent message missing after insert".into()))?;
             tx.execute(

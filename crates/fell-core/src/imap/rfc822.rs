@@ -299,6 +299,7 @@ pub(crate) fn to_message(
 pub(super) struct FetchedMessage {
     pub message: Message,
     pub deferred_date: Option<crate::backend::DeferredMailDate>,
+    pub date_from_arrival: bool,
     pub structure: Option<super::BodyStructure>,
 }
 
@@ -338,6 +339,7 @@ pub(super) fn fetched_message(
         None
     };
     FetchedMessage {
+        date_from_arrival: message.headers.date_unix > 0 && message.headers.date_unix != header,
         message,
         deferred_date,
         structure: None,
@@ -533,21 +535,29 @@ const MAX_BULK_HEADERS: usize = 32;
 const MAX_BULK_HEADER_VALUE: usize = 2048;
 
 /// [`body_parts`] of raw RFC 822 bytes. Bytes that do not parse have none.
+#[cfg(test)]
 pub(crate) fn parts_from_raw(raw: &[u8]) -> MessageParts {
-    MessageParser::new()
-        .parse(raw)
-        .as_ref()
-        .map(body_parts)
-        .unwrap_or_default()
+    fetched_body_parts(raw, false).1
 }
 
+#[cfg(test)]
 pub(crate) fn parts_from_trusted_raw(raw: &[u8]) -> MessageParts {
+    fetched_body_parts(raw, true).1
+}
+
+pub(crate) fn fetched_body_parts(raw: &[u8], trusted: bool) -> (Option<MessageId>, MessageParts) {
     let Some(message) = MessageParser::new().parse(raw) else {
-        return MessageParts::default();
+        return (None, MessageParts::default());
     };
+    let id = message
+        .message_id()
+        .filter(|id| !id.is_empty())
+        .map(MessageId::new);
     let mut parts = body_parts(&message);
-    keep_sender_attestation(&message, &mut parts);
-    parts
+    if trusted {
+        keep_sender_attestation(&message, &mut parts);
+    }
+    (id, parts)
 }
 
 fn keep_sender_attestation(message: &mail_parser::Message<'_>, parts: &mut MessageParts) {

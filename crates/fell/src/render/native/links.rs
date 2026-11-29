@@ -477,7 +477,12 @@ fn fragment_outline(
         .left(span.start - rect.left())
         .w(span.end - span.start);
     if prev.is_none() && next.is_none() {
-        return edges.border_1().border_color(accent).rounded(px(2.));
+        return edges
+            .top(px(-1.))
+            .bottom(px(-1.))
+            .border_1()
+            .border_color(accent)
+            .rounded(px(2.));
     }
     let rule = |edge: Range<Pixels>| {
         // Meet the next vertical stroke at each inside corner.
@@ -570,6 +575,7 @@ mod tests {
                 height: 80.,
                 clipped: false,
                 document_height: 80.,
+                resume_heading: None,
                 last_row_color: None,
                 links: Arc::new([crate::render::webview::WebLink {
                     href: href.into(),
@@ -596,6 +602,7 @@ mod tests {
                         palette.surface,
                         palette.dimmed,
                         Some((id, palette.accent)),
+                        None,
                     )
                 };
                 div()

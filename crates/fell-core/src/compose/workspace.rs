@@ -370,6 +370,10 @@ pub fn write_draft_file(folder: &Path, text: &str) -> Result<(), String> {
             .unwrap_or(0)
     ));
     write_exclusive(&tmp, text.as_bytes())?;
+    if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
     if is_symlink(&dest) {
         let _ = fs::remove_file(&tmp);
         return Err("draft.md is a symlink; refused to replace it".into());
@@ -378,7 +382,6 @@ pub fn write_draft_file(folder: &Path, text: &str) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(err.to_string());
     }
-    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).map_err(|err| err.to_string())?;
     Ok(())
 }
 
