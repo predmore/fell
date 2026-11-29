@@ -23,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
 use fell_core::{AccountId, PartStamp, Store, store::STORE_PREPARE_BYTES};
-use fell_render::{FoldedDocument, MailHeaders, fold_history, prepare};
+use fell_render::{Block, FoldedDocument, MailHeaders, fold_history, prepare};
 use gpui::RenderImage;
 
 use crate::present::{ConvMessage, Rich};
@@ -46,6 +46,7 @@ pub struct HtmlBody {
     pub gallery: ImageGallery,
     pub remote_images: Vec<String>,
     pub has_unsized_remote_images: bool,
+    pub track_blocked_table_position: bool,
 }
 
 /// One message's stored HTML, read on the store thread, to prepare elsewhere.
@@ -151,6 +152,8 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
     let gallery = ImageGallery::from_document(&folded.document);
     let (remote_images, has_unsized_remote_images) =
         crate::render::remote_image_sources(&folded.document);
+    let track_blocked_table_position =
+        has_unsized_remote_images && has_table_columns(&folded.document.blocks);
     let texts: Vec<String> = folded
         .sections
         .iter()
@@ -184,7 +187,26 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
         gallery,
         remote_images,
         has_unsized_remote_images,
+        track_blocked_table_position,
     }
+}
+
+fn has_table_columns(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Table { header, rows, .. } => {
+            header.len() > 1
+                || rows.iter().any(|row| row.len() > 1)
+                || header
+                    .iter()
+                    .chain(rows.iter().flatten())
+                    .any(|cell| has_table_columns(cell))
+        }
+        Block::List { items, .. } => items.iter().any(|item| has_table_columns(&item.blocks)),
+        Block::Quote { blocks } | Block::Small { blocks } | Block::ReplyHeader { blocks } => {
+            has_table_columns(blocks)
+        }
+        _ => false,
+    })
 }
 
 /// How many prepared bodies stay cached. Enough for a long thread and the
