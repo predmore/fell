@@ -324,6 +324,57 @@ struct RecipientError {
     saved: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum LeaderGroup {
+    Root,
+    Compose,
+    Mail,
+    Agent,
+    Help,
+}
+
+impl LeaderGroup {
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "c" => Some(Self::Compose),
+            "m" => Some(Self::Mail),
+            "a" => Some(Self::Agent),
+            "?" => Some(Self::Help),
+            _ => None,
+        }
+    }
+
+    fn hint(self, keymap: &crate::keymap::Keymap) -> SharedString {
+        match self {
+            Self::Root => {
+                return crate::keymap::binding_key_label(crate::keymap::KeyId::Leader, keymap)
+                    .into();
+            }
+            Self::Compose => "compose · f From",
+            Self::Mail => "mail · d discard · s send · p preview · r raw · q quote · t theme",
+            Self::Agent => "agent · k keep · x reject",
+            Self::Help => "help · l diagnostic log",
+        }
+        .into()
+    }
+
+    fn action(self, key: &str) -> Option<&'static str> {
+        match (self, key) {
+            (Self::Compose, "f") => Some("from"),
+            (Self::Mail, "s") => Some("send"),
+            (Self::Mail, "d") => Some("discard"),
+            (Self::Mail, "p") => Some("preview"),
+            (Self::Mail, "r") => Some("raw"),
+            (Self::Mail, "q") => Some("quote"),
+            (Self::Mail, "t") => Some("theme"),
+            (Self::Agent, "k") => Some("keep"),
+            (Self::Agent, "x") => Some("reject"),
+            (Self::Help, "l") => Some("diagnostic log"),
+            _ => None,
+        }
+    }
+}
+
 pub struct ComposeView {
     keymap: crate::keymap::Keymap,
     hub: Arc<DraftHub>,
@@ -354,7 +405,7 @@ pub struct ComposeView {
     quote_scroll: gpui::ScrollHandle,
     quote_glide: Option<Glide>,
     focus: FocusHandle,
-    leader: bool,
+    leader: Option<LeaderGroup>,
     leader_at: Option<std::time::Instant>,
     which_visible: bool,
     palette: Option<String>,
@@ -489,7 +540,7 @@ impl ComposeView {
             quote_scroll: gpui::ScrollHandle::new(),
             quote_glide: None,
             focus: cx.focus_handle(),
-            leader: false,
+            leader: None,
             keymap: crate::keymap::Keymap::default(),
             leader_at: None,
             which_visible: false,
@@ -1089,7 +1140,7 @@ impl ComposeView {
         self.palette = None;
         self.from_picker = None;
         self.identity_display = identity::Display::default();
-        self.leader = false;
+        self.leader = None;
         self.which_visible = false;
         self.quote_open = false;
         self.quote_glide = None;
@@ -1548,7 +1599,7 @@ impl ComposeView {
         if self.field != Field::Body
             || self.preview
             || self.palette.is_some()
-            || self.leader
+            || self.leader.is_some()
             || !self.pull_if_stale()
             || self.editor.lines.get(row).map(String::as_str) != Some(line)
         {
@@ -1616,7 +1667,7 @@ impl ComposeView {
                 self.palette_key(key, typed, cx);
             } else if key == ":" || palette_shortcut {
                 self.palette = Some(String::new());
-            } else if self.leader {
+            } else if self.leader.is_some() {
                 self.leader_key(key, cx);
             } else if leader && lock == SendLock::MaybeSent {
                 self.begin_leader();
@@ -1631,7 +1682,7 @@ impl ComposeView {
             self.palette_key(key, typed, cx);
             return;
         }
-        if self.leader {
+        if self.leader.is_some() {
             self.leader_key(key, cx);
             return;
         }
@@ -1866,76 +1917,21 @@ impl ComposeView {
     }
 
     fn leader_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        match key {
-            "c" => {
-                self.status = "compose · f From".into();
-                return;
-            }
-            "m" => {
-                self.status =
-                    "mail · d discard · s send · p preview · r raw · q quote · t theme".into();
-                return;
-            }
-            "a" => {
-                self.status = "agent · k keep · x reject".into();
-                return;
-            }
-            "?" => {
-                self.status = "help · l diagnostic log".into();
-                return;
-            }
-            "d" | "s" | "p" | "r" | "q" | "t" | "k" | "x" | "l" | "f" => {}
-            "escape" => {
-                self.leader = false;
-                self.which_visible = false;
-                return;
-            }
-            _ => {
-                self.leader = false;
-                self.which_visible = false;
-                return;
-            }
+        if let Some(group) = LeaderGroup::from_key(key) {
+            self.leader = Some(group);
+            return;
         }
-        let status = self.status.to_string();
-        let action = if status.starts_with("mail") {
-            match key {
-                "s" => "send",
-                "d" => "discard",
-                "p" => "preview",
-                "r" => "raw",
-                "q" => "quote",
-                "t" => "theme",
-                _ => "",
-            }
-        } else if status.starts_with("compose ·") && key == "f" {
-            "from"
-        } else if status.starts_with("agent") {
-            match key {
-                "k" => "keep",
-                "x" => "reject",
-                _ => "",
-            }
-        } else if status.starts_with("help ·") && key == "l" {
-            "diagnostic log"
-        } else {
-            ""
-        };
-        self.leader = false;
+        let action = self.leader.take().and_then(|group| group.action(key));
         self.which_visible = false;
-        if status.starts_with("compose ·") {
-            self.status = "".into();
-        }
-        if !action.is_empty() {
+        if let Some(action) = action {
             self.run_action(action, cx);
         }
     }
 
     fn begin_leader(&mut self) {
-        self.leader = true;
+        self.leader = Some(LeaderGroup::Root);
         self.leader_at = Some(std::time::Instant::now());
         self.which_visible = false;
-        self.status =
-            crate::keymap::binding_key_label(crate::keymap::KeyId::Leader, &self.keymap).into();
     }
 
     fn header_matches(&self, snap: &Snapshot) -> bool {
@@ -2281,7 +2277,7 @@ impl Render for ComposeView {
         if self.send_check.is_none() {
             self.refresh_send_availability(cx);
         }
-        if self.leader && !self.which_visible {
+        if self.leader.is_some() && !self.which_visible {
             let ready = self
                 .leader_at
                 .is_some_and(|at| at.elapsed() >= Duration::from_millis(300));
@@ -2295,7 +2291,7 @@ impl Render for ComposeView {
                         .await;
                     this.update(cx, |this, cx| {
                         this.watching = false;
-                        if this.leader {
+                        if this.leader.is_some() {
                             this.which_visible = true;
                         }
                         cx.notify();
@@ -2433,7 +2429,9 @@ impl Render for ComposeView {
             Mode::Visual => "visual",
         };
         // The mode word says it all; how to change mode is not news.
-        let mut hint: SharedString = if idle_status(&self.status) {
+        let mut hint: SharedString = if let Some(group) = self.leader {
+            group.hint(&self.keymap)
+        } else if idle_status(&self.status) {
             self.recipient_errors
                 .iter()
                 .flatten()
@@ -2582,6 +2580,7 @@ impl Render for ComposeView {
                         deferred(which_key(
                             colors,
                             window.viewport_size().width,
+                            self.preview,
                             &crate::keymap::binding_key_label(
                                 crate::keymap::KeyId::Leader,
                                 &self.keymap,
@@ -5189,7 +5188,7 @@ fn source_pieces(
             .flatten();
         if folds(span.kind, show_markers, urls) {
             if span.start == 0 && span.kind == StyleKind::Marker {
-                pieces.drawn(folded_marker(line, colors));
+                pieces.drawn(folded_marker(line, slice, colors));
             }
             if let Some(note) = note {
                 pieces.note(note, quiet);
@@ -5479,7 +5478,7 @@ impl Source<'_> {
     }
 }
 
-fn folded_marker(line: &str, colors: Palette) -> gpui::Div {
+fn folded_marker(line: &str, source: &str, colors: Palette) -> gpui::Div {
     let trimmed = line.trim_start();
     let indent = " ".repeat(line.len() - trimmed.len());
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
@@ -5499,13 +5498,21 @@ fn folded_marker(line: &str, colors: Palette) -> gpui::Div {
         );
     }
     if trimmed.starts_with('>') {
-        return styled_span(
-            "│ ",
-            colors.dim,
-            FontWeight(400.),
-            StyleKind::Plain,
-            colors.code,
-        );
+        // Reserve the raw prefix's width in the current font so showing
+        // the Markdown marker leaves the quote text in place.
+        return div()
+            .relative()
+            .whitespace_nowrap()
+            .font_weight(FontWeight::NORMAL)
+            .child(div().opacity(0.).child(source.to_owned()))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .text_color(rgb(colors.dim))
+                    .child("│"),
+            );
     }
     div()
 }
@@ -6809,7 +6816,7 @@ fn fit_words(text: &str, max_px: f32, measure: &dyn Fn(&str) -> f32) -> String {
     fit_px(text, max_px, measure)
 }
 
-fn which_key(colors: Palette, width: Pixels, leader: &str) -> gpui::Div {
+fn which_key(colors: Palette, width: Pixels, preview: bool, leader: &str) -> gpui::Div {
     let group = |name: &str, keys: &[&'static str]| {
         div().child(format!("{leader} {name}")).child(
             div()
@@ -6820,11 +6827,19 @@ fn which_key(colors: Palette, width: Pixels, leader: &str) -> gpui::Div {
                 .children(keys.iter().map(|key| div().whitespace_nowrap().child(*key))),
         )
     };
+    // Align to the edit's edges in the editor and sit inside the frame
+    // when the HTML preview is open.
+    let (left, right, bottom) = if preview {
+        let inset = 2. * PREVIEW_INSET;
+        (inset, inset, inset)
+    } else {
+        (10., 20., 12.)
+    };
     div()
         .absolute()
-        .bottom_3()
-        .left_5()
-        .max_w((width - px(40.)).max(px(0.)))
+        .bottom(px(bottom))
+        .left(px(left))
+        .max_w((width - px(left + right)).max(px(0.)))
         .flex()
         .flex_col()
         .gap_1()
@@ -6939,7 +6954,7 @@ fn preview_panel(snap: &Snapshot, colors: Palette, text_px: f32) -> impl IntoEle
             .absolute()
             .inset_0()
             .bg(rgb(colors.bg))
-            .p(px(12.))
+            .p(px(PREVIEW_INSET))
             .child(
                 div()
                     .id("html-preview")
@@ -6965,6 +6980,8 @@ fn preview_panel(snap: &Snapshot, colors: Palette, text_px: f32) -> impl IntoEle
             ),
     )
 }
+
+const PREVIEW_INSET: f32 = 12.;
 
 /// How much of the page colour the scrim behind an overlay lays down.
 const SCRIM_ALPHA: u32 = 0x99;
@@ -8967,6 +8984,34 @@ mod tests {
             assert!(super::idle_status(status), "{status}");
         }
         assert!(!super::idle_status("Sending…"));
+    }
+
+    #[test]
+    fn canceled_leader_groups_leave_the_current_notice_and_actions_update_it() {
+        let (_root, folder, hub) = compose_review_fixture("Review notes\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub, "draft", folder, cx));
+        view.update(cx, |view, cx| {
+            view.status = "kept the edit".into();
+            for key in ["c", "m", "a", "?"] {
+                for cancel in ["escape", "z"] {
+                    view.begin_leader();
+                    view.leader_key(key, cx);
+                    assert!(view.leader.is_some());
+                    view.which_visible = true;
+                    view.leader_key(cancel, cx);
+                    assert!(view.leader.is_none());
+                    assert!(!view.which_visible);
+                    assert_eq!(view.status.as_ref(), "kept the edit");
+                }
+            }
+            view.begin_leader();
+            view.leader_key("m", cx);
+            view.leader_key("r", cx);
+            assert!(view.leader.is_none());
+            assert_eq!(view.status.as_ref(), "raw markdown");
+        });
     }
 
     #[test]
