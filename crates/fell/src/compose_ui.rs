@@ -6464,6 +6464,7 @@ fn status_bar(
     let saved =
         draft_save.filter(|(status, _)| idle && (hidden_fresh == 0 || status.warning().is_some()));
     let warning = saved.is_some_and(|(status, _)| status.warning().is_some());
+    let missing_attachment = snap.attachments.iter().any(|file| file.missing);
     let size = ui_px - if wide { 1. } else { 2. };
     let right = if invalid_recipients || warning {
         Vec::new()
@@ -6517,6 +6518,9 @@ fn status_bar(
             };
             (label, colors.dim, alpha)
         }
+        Some((DraftSaveStatus::ServerFailed, alpha)) if missing_attachment => {
+            (crate::present::DRAFT_SAVE_PREFIX, colors.error, alpha)
+        }
         Some((status, alpha)) => (
             status.warning().unwrap_or_default(),
             if status == DraftSaveStatus::ServerFailed {
@@ -6530,9 +6534,9 @@ fn status_bar(
         None => notice_opacity.map_or((note, colors.fg, 1.), |alpha| (note, colors.dim, alpha)),
     };
     let message = std::borrow::Cow::Borrowed(message);
-    let log_key = saved
-        .is_some_and(|(status, _)| status == DraftSaveStatus::ServerFailed)
-        .then(|| crate::keymap::binding_text(keymap, crate::keymap::Action::OpenDiagnosticLog));
+    let log_key = (!missing_attachment
+        && saved.is_some_and(|(status, _)| status == DraftSaveStatus::ServerFailed))
+    .then(|| crate::keymap::binding_text(keymap, crate::keymap::Action::OpenDiagnosticLog));
     let log_tail = log_key.as_ref().map(|key| format!(" · {key} for log"));
     let message = log_tail
         .as_ref()
