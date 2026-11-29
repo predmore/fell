@@ -69,20 +69,24 @@ EOF
 # Hold $STATE/.lock across the port scan and the info write. mkdir is atomic.
 # The pid inside is this process; a dead holder is removed so a killed clone
 # cannot block the next one.
-# Remove a dead lock by renaming it aside. Two waiters can both see the same
-# dead pid; only the rename winner may delete, so it cannot remove a lock
-# created after that read. A live pid is put back.
+# Remove a dead lock without taking the directory away first. Moving the
+# directory opens a gap where another clone can mkdir it and scan. The pid
+# file is claimed instead; the directory stays until that pid is still dead.
 clone_reclaim_lock() {
-  local lock=$1 pid=$2 stale=$STATE/.reclaim.$$.$RANDOM now
-  if ! mv "$lock" "$stale" 2>/dev/null; then return 1; fi
-  now=$(cat "$stale/pid" 2>/dev/null || true)
-  if [[ $now == "$pid" ]] && { [[ -z $now ]] || ! kill -0 "$now" 2>/dev/null; }; then
-    rm -rf "$stale"
+  local lock=$1 pid=$2 claim=$STATE/.reclaim.$$.$RANDOM now
+  if [[ -z $pid ]]; then
+    [[ -f $lock/pid ]] && return 1
+    rmdir "$lock" 2>/dev/null || return 1
     return 0
   fi
-  if [[ ! -e $lock ]] || { [[ ! -f $lock/pid ]] && rmdir "$lock" 2>/dev/null; }; then
-    mv "$stale" "$lock" 2>/dev/null || true
+  if ! mv "$lock/pid" "$claim" 2>/dev/null; then return 1; fi
+  now=$(cat "$claim" 2>/dev/null || true)
+  if [[ $now == "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$claim"
+    rmdir "$lock" 2>/dev/null || true
+    return 0
   fi
+  mv "$claim" "$lock/pid" 2>/dev/null || true
   return 1
 }
 
@@ -280,7 +284,7 @@ mac_main() {
         printf '%-28s %-8s %-6s %s\n' "$m" "$s" "$p" "$c"
       done ;;
     gc)
-      local f m c machines pid current
+      local f m c machines pid current snapshot now
       # A failed listing must not read as "every clone is missing".
       machines=$(orb list -q) || die "could not list OrbStack machines; nothing deleted"
       for f in "$STATE"/*/info; do
@@ -294,10 +298,22 @@ mac_main() {
         if checkout_gone "$c"; then
           destroy "$m"
         elif ! grep -qx -- "$m" <<<"$machines"; then
-          # The snapshot may predate the VM. destroy would delete a machine
-          # it finds now, so only drop the record when a new list agrees.
-          current=$(orb list -q) || continue
-          if ! grep -qx -- "$m" <<<"$current"; then rm -rf "${STATE:?}/$m"; fi
+          # Drop this record only while the lock is held and the file is
+          # still the one we read. A new clone cannot publish under the same
+          # path until we release, and a second gc cannot delete that file.
+          snapshot=$(cat "$f" 2>/dev/null || true)
+          if clone_lock; then
+            now=$(cat "$STATE/$m/info" 2>/dev/null || true)
+            current=$(orb list -q) || current="?"
+            pid=$(sed -n 's/^pid=//p' "$STATE/$m/info")
+            if [[ $now == "$snapshot" && -n $snapshot && $current != "?" ]] \
+                && ! grep -qx -- "$m" <<<"$current" \
+                && ! { [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; }; then
+              rm -f "$STATE/$m/info"
+              rmdir "$STATE/$m" 2>/dev/null || true
+            fi
+            rm -rf "${STATE:?}/.lock"
+          fi
         fi
       done
       forward "$BASE" prune ;;
