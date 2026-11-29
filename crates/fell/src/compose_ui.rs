@@ -4485,7 +4485,7 @@ fn raw_source_block(
             let marker = list_bullet(&label, paint.text_px, colors);
             let measure = |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
             let label_width = measure(&label, paint.text_px * 1.125);
-            let (prefix, content) = line.split_at(marker_end);
+            let prefix = &line[..marker_end];
             let cols = prefix.chars().count();
             let (marker, marker_width) = if let Some(col) = cursor {
                 let caret_in_marker = (col < cols).then_some(col);
@@ -4531,14 +4531,7 @@ fn raw_source_block(
                 list_prefix: (prefix, marker_width + 8.),
                 ..*paint
             };
-            let content = raw_line(
-                content,
-                cursor.and_then(|col| col.checked_sub(cols)),
-                urls,
-                editor.mode,
-                tinted,
-                &paint,
-            );
+            let content = raw_line(line, cursor, urls, editor.mode, tinted, &paint);
             #[cfg(test)]
             let content = content.debug_selector(move || format!("compose-list-source-{row}"));
             list_row(marker, content).line_height(paint.line_height())
@@ -4708,15 +4701,20 @@ fn raw_line(
     tinted: bool,
     paint: &SourcePaint,
 ) -> gpui::Div {
-    if !paint.list_prefix.0.is_empty()
-        || (urls != Urls::Verbatim && cursor.is_some() && line.contains("]("))
-    {
-        let styles = line_styles(line);
-        let source_link = urls == Urls::Source && has_source_link(line, &styles);
-        if !paint.list_prefix.0.is_empty() || source_link {
+    let prefix = paint.list_prefix.0;
+    if !prefix.is_empty() || (urls != Urls::Verbatim && cursor.is_some() && line.contains("](")) {
+        let styles = if prefix.is_empty() {
+            line_styles(line)
+        } else {
+            list_item_styles(line, prefix.len())
+        };
+        let content = &line[prefix.len()..];
+        let source_link = urls == Urls::Source && has_source_link(content, &styles);
+        if !prefix.is_empty() || source_link {
+            let cursor = cursor.and_then(|col| col.checked_sub(prefix.chars().count()));
             let source = Source {
-                line,
-                cursor: source_cursor_byte(line, cursor, mode),
+                line: content,
+                cursor: source_cursor_byte(content, cursor, mode),
                 mode,
             };
             return clickable_source_line(source, &styles, urls, tinted, paint, source_link);
@@ -4740,6 +4738,21 @@ fn raw_line(
         colors,
     )
     .into_row(row, colors)
+}
+
+fn list_item_styles(line: &str, marker_end: usize) -> Vec<StyleSpan> {
+    // Recognize the list marker at the start of the source line. A quote,
+    // heading or number at the start of the item itself is literal text.
+    let mut styles = line_styles(line);
+    styles.retain_mut(|span| {
+        if span.start < marker_end {
+            return false;
+        }
+        span.start -= marker_end;
+        span.end -= marker_end;
+        true
+    });
+    styles
 }
 
 fn has_source_link(line: &str, styles: &[StyleSpan]) -> bool {
@@ -9015,6 +9028,34 @@ mod tests {
             view.update(cx, |view, _| {
                 assert_eq!((view.editor.row, view.editor.col), (row, col));
             });
+        }
+    }
+
+    #[test]
+    fn compose_review_regressions_list_items_keep_literal_block_prefixes() {
+        use super::{Mode, Source, ThemeKind, Urls, clickable_source_text, list_item_styles};
+
+        let font = gpui::font("Liberation Sans");
+        let colors = super::palette(ThemeKind::Dark);
+        for (text, expected) in [
+            ("2024. **notes**", "2024. notes"),
+            (">5 replies", ">5 replies"),
+            ("# of seats", "# of seats"),
+            ("* literal asterisk", "* literal asterisk"),
+            ("**first word**", "first word"),
+        ] {
+            let item = format!("{text}  ");
+            let line = format!("- {item}");
+            let styles = list_item_styles(&line, 2);
+            for (urls, tinted) in [(Urls::Bare, true), (Urls::Fold(super::Links::Label), false)] {
+                let source = Source {
+                    line: &item,
+                    cursor: None,
+                    mode: Mode::Normal,
+                };
+                let rendered = clickable_source_text(source, &styles, urls, tinted, &font, colors);
+                assert_eq!(rendered.text, format!("{expected}  "));
+            }
         }
     }
 
