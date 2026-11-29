@@ -8893,6 +8893,17 @@ fn thread_list(
                                 }
                             })
                             .when(index == last_visible, |slot| {
+                                // Use only ghost ink that survived every row's
+                                // handoff, then paint live sliders over its fill.
+                                let slot = slot.children(
+                                    batch_layers
+                                        .iter()
+                                        .flat_map(BatchLayers::departure_bands)
+                                        .map(|(top, opacity)| {
+                                            slot_layer(top - anchor, opacity)
+                                                .bg(rgb(theme_for_rows.selection))
+                                        }),
+                                );
                                 let ink = batch_layers.iter_mut().flat_map(|layers| {
                                     let slides = &layers.slides;
                                     layers.ink.drain(..).map(move |(ghost, top, alpha)| {
@@ -9030,12 +9041,18 @@ impl BatchLayers<ThreadGhost> {
                 .then(|| (ghost.row.clone(), top, alpha))
             })
             .collect();
-        let bands = ink
+        Self {
+            slides,
+            bands: Vec::new(),
+            ink,
+        }
+    }
+
+    fn departure_bands(&self) -> impl Iterator<Item = (f32, f32)> {
+        self.ink
             .iter()
             .filter(|(ghost, _, _)| ghost.selected)
             .map(|(_, top, alpha)| (*top, *alpha))
-            .collect();
-        Self { slides, bands, ink }
     }
 }
 
@@ -16113,7 +16130,7 @@ mod tests {
             vec![(ghost("passed"), 13.0 * h), (ghost("ahead"), 9.0 * h)],
             vec![],
             viewport,
-            ListChange::BatchLeave { row_height: h },
+            ListChange::Shift,
             start,
         )
         .unwrap()
@@ -16164,6 +16181,12 @@ mod tests {
             )
             .unwrap();
             shift.begin_frame(start);
+            let mut layers =
+                BatchLayers::for_frame(&threads, 0..1, &shift, (0.0, 320.0), start, 1.0);
+            assert_eq!(layers.departure_bands().next(), Some((h, 1.0)));
+            layers.cover_ink(h);
+            assert!(layers.ink.is_empty());
+            assert!(layers.departure_bands().next().is_none());
             let mut last = 1.0;
             for ms in 0..40 {
                 let now = start + Duration::from_millis(ms);
@@ -16171,7 +16194,10 @@ mod tests {
                 let painted = motion::snap(shift.offset_of("slider", 0.0, now), 1.0);
                 let opacity = layers.ink.first().map_or(0.0, |(_, _, alpha)| *alpha);
                 assert_eq!(
-                    layers.bands.first().map_or(0.0, |(_, alpha)| *alpha),
+                    layers
+                        .departure_bands()
+                        .next()
+                        .map_or(0.0, |(_, alpha)| alpha),
                     opacity,
                     "the old selection follows its text at {ms} ms"
                 );

@@ -42,6 +42,8 @@ pub const PANE: Duration = Duration::from_millis(160);
 pub const FADE: Duration = Duration::from_millis(120);
 /// A batch leaves a short trace of the old ink under the incoming rows.
 const BATCH_GHOST_INK: Duration = Duration::from_millis(40);
+/// Let the ink dim before a multi-row slide can reach a departing slot.
+const BATCH_INK_LEAD: Duration = Duration::from_millis(24);
 /// Departures start dimming as soon as Move is confirmed.
 const PICKER_HELD_INK: f32 = 0.62;
 
@@ -650,7 +652,12 @@ impl<R> Ghost<R> {
 
     /// Undo can reuse the painted position until the slot starts closing.
     pub fn can_restore(&self, now: Instant) -> bool {
-        self.opacity_from == 1.0 && self.transition.linear(now) == 0.0
+        let lead = if self.short_ink {
+            BATCH_INK_LEAD
+        } else {
+            Duration::ZERO
+        };
+        self.opacity_from == 1.0 && now <= self.transition.started + lead
     }
 }
 
@@ -932,11 +939,20 @@ impl<R: Clone> ListShift<R> {
 
     fn slide_progress(&self, now: Instant) -> f32 {
         if self.first_frame.is_some() || self.opening_top {
-            0.0
-        } else if self.gentle {
-            ease_out_quad(self.transition.linear(now))
+            return 0.0;
+        }
+        let transition = if self.batch_leave && self.ghosts.len() > self.first_new_ghost {
+            Transition::new(
+                self.transition.started + BATCH_INK_LEAD,
+                self.transition.duration - BATCH_INK_LEAD,
+            )
         } else {
-            self.transition.progress(now)
+            self.transition
+        };
+        if self.gentle {
+            ease_out_quad(transition.linear(now))
+        } else {
+            transition.progress(now)
         }
     }
 
@@ -1388,6 +1404,32 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_dims_departures_before_long_survivors_reach_them() {
+        let start = Instant::now();
+        let h = 68.0;
+        let mut shift = ListShift::start(
+            &Motion::new(true),
+            vec![("survivor".into(), 3.0 * h)],
+            vec![((), 2.0 * h)],
+            vec![],
+            640.0,
+            ListChange::BatchLeave { row_height: h },
+            start,
+        )
+        .unwrap();
+        shift.begin_frame(start);
+        let pre_slide = start + Duration::from_millis(16);
+        assert_eq!(shift.offset_of("survivor", 0.0, pre_slide), 3.0 * h);
+        assert!(shift.ghosts()[0].ink_opacity(pre_slide) < 0.5);
+        assert!(shift.ghosts()[0].can_restore(pre_slide));
+        let in_slide = start + Duration::from_millis(32);
+        assert!(shift.offset_of("survivor", 0.0, in_slide) < 3.0 * h);
+        assert!(shift.ghosts()[0].ink_opacity(in_slide) < 0.1);
+        assert!(!shift.ghosts()[0].can_restore(in_slide));
+        assert_eq!(shift.offset_of("survivor", 0.0, start + SLIDE), 0.0);
+    }
+
+    #[test]
     fn a_picker_hold_keeps_long_survivors_and_hands_off_the_selection() {
         let start = Instant::now();
         let exit = start + QUICK;
@@ -1604,7 +1646,10 @@ mod tests {
             assert_eq!(ghost.ink_opacity(start), 1.0);
             assert_eq!(ghost.ink_opacity(at(start, 20)), 0.25);
             assert_eq!(ghost.ink_opacity(at(start, 40)), 0.0);
-            assert!(ghost.opacity(mid) > 0.0, "the selection still fades");
+            assert!(
+                ghost.running(mid),
+                "the departure stays tracked during the slide"
+            );
         }
         let end = start + FADE;
         assert_eq!(shift.row("far", 0.0, h, None, end), RowMotion::STILL);
@@ -1640,10 +1685,13 @@ mod tests {
             assert_eq!(shift.ghosts()[0].ink_opacity(first_paint), 1.0);
             for ms in 0..=160 {
                 let now = at(first_paint, ms);
+                let elapsed = Duration::from_millis(ms).saturating_sub(BATCH_INK_LEAD);
+                let progress =
+                    ease_out_quad(elapsed.as_secs_f32() / (PANE - BATCH_INK_LEAD).as_secs_f32());
                 let mut previous = f32::NEG_INFINITY;
                 for (id, slot, dy) in rows {
                     let row = shift.batch_row(id, slot, false, now);
-                    let expected = dy * (1.0 - ease_out_quad(ms as f32 / 160.0));
+                    let expected = dy * (1.0 - progress);
                     assert!((row.dy - expected).abs() < 0.001, "{id} at {ms} ms");
                     assert_eq!(row.dy, shift.offset_of(id, slot, now));
                     assert_eq!(row.opacity, 1.0);

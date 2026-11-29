@@ -2420,7 +2420,7 @@ mod tests {
             assert_eq!(shift.offset_of("next", 0.0, first), row_height);
             assert_eq!(motion.arrival(first), motion::ARRIVE_FROM);
             assert!(motion.arrival(later(first, 16)) > motion::ARRIVE_FROM);
-            assert!(shift.offset_of("next", 0.0, later(first, 16)) < row_height);
+            assert!(shift.offset_of("next", 0.0, later(first, 32)) < row_height);
         }
     }
 
