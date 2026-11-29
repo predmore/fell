@@ -66,6 +66,197 @@ Evidence
 EOF
 }
 
+# ---------------------------------------------------------------- ports ---
+# Concurrent macOS clones used to pick a VNC port by scanning $STATE/*/info
+# and write that file only after `orb clone` returned, so two clones could
+# publish the same port. The reservation is the directory $STATE/ports/<port>/
+# (mkdir is atomic). It is removed by destroy (release and gc) and reclaimed
+# when the recorded machine is gone. A live reserver keeps the directory:
+# the machine does not exist until the clone finishes.
+
+VNC_PORT_SPAN=500
+VNC_PORT_QUIET_SECS=5
+
+vnc_machine_list() { orb list -q; }
+
+vnc_port_published() {
+  local port=$1
+  [[ -d ${STATE:-} ]] || return 1
+  grep -Fqsx "port=$port" "$STATE"/*/info
+}
+
+# 0 when this reservation has had no fresh files for a few seconds.
+# A clone creates the directory and writes its owner immediately; an older
+# empty directory was left by a process that died in that gap.
+vnc_mtime() {
+  if [[ $(uname -s) == Darwin ]]; then stat -f %m "$1" 2>/dev/null
+  else stat -c %Y "$1" 2>/dev/null; fi
+}
+
+vnc_reservation_quiet() {
+  local dir=$1 f now newest mtime
+  now=$(date +%s)
+  newest=$(vnc_mtime "$dir") || return 1
+  for f in "$dir"/* "$dir"/.[!.]*; do
+    [[ -e "$f" ]] || continue
+    mtime=$(vnc_mtime "$f") || return 1
+    if [[ $mtime -gt $newest ]]; then newest=$mtime; fi
+  done
+  [[ $((now - newest)) -ge $VNC_PORT_QUIET_SECS ]]
+}
+
+vnc_pid_alive() {
+  local pid=$1
+  [[ -n $pid ]] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+# This process may drop its own reservation (the clone failed). A different
+# live process may have reused the machine name and must keep the port.
+vnc_pid_releasable() {
+  local pid=$1
+  [[ -z $pid || $pid == "$$" ]] && return 0
+  if vnc_pid_alive "$pid"; then return 1; fi
+  return 0
+}
+
+# 0 when the owner file (already moved out of the reservation) names no
+# live clone. $2 is the newline-separated `orb list` output.
+vnc_owner_file_stale() {
+  local file=$1 machines=$2 holder pid
+  holder=$(sed -n 's/^machine=//p' "$file" 2>/dev/null || true)
+  pid=$(sed -n 's/^pid=//p' "$file" 2>/dev/null || true)
+  if vnc_pid_alive "$pid"; then return 1; fi
+  [[ -n $holder ]] || return 0
+  grep -Fqx -- "$holder" <<<"$machines" && return 1
+  return 0
+}
+
+# Remove a stale reservation directory. 0 when it is gone. rmdir, not rm -rf:
+# a file that appears after the check (a new owner) must keep the directory.
+vnc_take_stale_port() {
+  local dir=$1 machines=$2 port placeholder claim f base
+  [[ -d $dir ]] || return 0
+  port=$(basename "$dir")
+  [[ $port =~ ^[0-9]+$ && $dir == "${STATE:?}/ports/$port" ]] || return 1
+  if [[ ! -f $dir/owner ]]; then
+    vnc_reservation_quiet "$dir" || return 1
+    for f in "$dir"/.busy.*; do
+      [[ -f $f ]] || continue
+      base=$(basename "$f")
+      [[ $base =~ ^\.busy\.[0-9]+$ ]] || continue
+      rm -f "$f"
+    done
+    [[ -f $dir/owner ]] && return 1
+    rmdir "$dir" 2>/dev/null || return 1
+    return 0
+  fi
+  placeholder=$dir/.busy.$$
+  : > "$placeholder" || return 1
+  mkdir -p "$STATE/ports/.scratch" || return 1
+  claim=$STATE/ports/.scratch/$$.$port.$RANDOM
+  if ! mv "$dir/owner" "$claim" 2>/dev/null; then
+    rm -f "$placeholder"
+    return 1
+  fi
+  if vnc_owner_file_stale "$claim" "$machines"; then
+    rm -f "$claim" "$placeholder"
+    rmdir "$dir" 2>/dev/null || return 1
+    return 0
+  fi
+  mv "$claim" "$dir/owner" 2>/dev/null || mv "$claim" "$dir/owner" 2>/dev/null || true
+  rm -f "$placeholder"
+  return 1
+}
+
+# Drop reservations recorded for $1. A live pid other than ours is left alone.
+vnc_release_owner() {
+  local owner=$1 dir port holder pid placeholder claim
+  [[ -n $owner && -d ${STATE:-}/ports ]] || return 0
+  for dir in "$STATE/ports"/*; do
+    [[ -d $dir ]] || continue
+    port=$(basename "$dir")
+    [[ $port =~ ^[0-9]+$ ]] || continue
+    [[ -f $dir/owner ]] || continue
+    placeholder=$dir/.busy.$$
+    : > "$placeholder" || continue
+    mkdir -p "$STATE/ports/.scratch" || continue
+    claim=$STATE/ports/.scratch/rel.$$.$port.$RANDOM
+    if ! mv "$dir/owner" "$claim" 2>/dev/null; then
+      rm -f "$placeholder"
+      continue
+    fi
+    holder=$(sed -n 's/^machine=//p' "$claim" 2>/dev/null || true)
+    pid=$(sed -n 's/^pid=//p' "$claim" 2>/dev/null || true)
+    if [[ $holder == "$owner" ]] && vnc_pid_releasable "$pid"; then
+      rm -f "$claim" "$placeholder"
+      rmdir "$dir" 2>/dev/null || true
+    else
+      mv "$claim" "$dir/owner" 2>/dev/null || mv "$claim" "$dir/owner" 2>/dev/null || true
+      rm -f "$placeholder"
+    fi
+  done
+  return 0
+}
+
+vnc_reclaim_stale_ports() {
+  local machines=$1 dir
+  [[ -d ${STATE:-}/ports ]] || return 0
+  for dir in "$STATE/ports"/*; do
+    [[ -d $dir ]] || continue
+    vnc_take_stale_port "$dir" "$machines" || true
+  done
+  return 0
+}
+
+# Print a free port above $2 reserved for machine $1.
+vnc_reserve_port() {
+  local owner=$1 base=$2 port dir machines listed=0
+  [[ $owner =~ ^[A-Za-z0-9-]+$ && $base =~ ^[0-9]+$ ]] || return 1
+  mkdir -p "${STATE:?}/ports" || return 1
+  port=$((base + 1))
+  while [[ $port -le $((base + VNC_PORT_SPAN)) ]]; do
+    dir=$STATE/ports/$port
+    if vnc_port_published "$port"; then
+      port=$((port + 1))
+      continue
+    fi
+    if [[ -d $dir ]]; then
+      if [[ $listed -eq 0 ]]; then
+        if machines=$(vnc_machine_list); then listed=1; else listed=2; fi
+      fi
+      if [[ $listed -ne 1 ]] || ! vnc_take_stale_port "$dir" "$machines"; then
+        port=$((port + 1))
+        continue
+      fi
+    fi
+    if mkdir "$dir" 2>/dev/null; then
+      if vnc_port_published "$port"; then
+        rmdir "$dir" 2>/dev/null || true
+        port=$((port + 1))
+        continue
+      fi
+      # pid first, so a reader never sees a machine without a live pid.
+      # noclobber: if this directory was reclaimed and reused while we were
+      # between mkdir and the write, do not overwrite the new owner.
+      if ! (set -o noclobber; printf 'pid=%s\nmachine=%s\n' "$$" "$owner" > "$dir/owner"); then
+        rmdir "$dir" 2>/dev/null || true
+        port=$((port + 1))
+        continue
+      fi
+      if vnc_port_published "$port"; then
+        vnc_release_owner "$owner"
+        port=$((port + 1))
+        continue
+      fi
+      printf '%s\n' "$port"
+      return 0
+    fi
+    port=$((port + 1))
+  done
+  return 1
+}
+
 # ---------------------------------------------------------------- macOS ---
 
 mac_usage() {
@@ -129,6 +320,7 @@ mac_main() {
     if grep -qx -- "$m" <<<"$machines"; then orb delete -f "$m" >/dev/null; fi
     checkout=$(sed -n 's/^checkout=//p' "$STATE/$m/info" 2>/dev/null || true)
     rm -rf "${STATE:?}/$m"
+    vnc_release_owner "$m"
     if [[ -n $checkout && -d $checkout ]]; then
       gd=$(git -C "$checkout" rev-parse --absolute-git-dir 2>/dev/null || true)
       if [[ -n $gd && $(cat "$gd/fell-dev-machine" 2>/dev/null) == "$m" ]]; then
@@ -151,17 +343,25 @@ mac_main() {
       exists "$BASE" || die "no base machine '$BASE' (run scripts/fell-dev/setup-macos.sh)"
       exists "$m" && die "machine $m exists"
       base_port=$(vnc_port "$BASE"); base_port=${base_port:-5911}
-      port=$((base_port + 1))
-      while grep -qsx "port=$port" "$STATE"/*/info; do port=$((port + 1)); done
+      # Reserve before cloning. The info file lands only after the machine exists.
+      port=$(vnc_reserve_port "$m" "$base_port") \
+        || die "no free VNC port above $base_port"
       echo "cloning $BASE -> $m (copy-on-write)..."
-      orb clone "$BASE" "$m"
-      orb start "$m" >/dev/null
+      if ! orb clone "$BASE" "$m"; then
+        vnc_release_owner "$m"
+        die "could not clone $m"
+      fi
+      if ! orb start "$m" >/dev/null; then
+        orb delete -f "$m" >/dev/null 2>&1 || true
+        vnc_release_owner "$m"
+        die "could not start $m"
+      fi
       # The clone's user manager (linger) comes up a moment after it starts.
       orb -m "$m" bash -lc "
         sed -i 's/^port=.*/port=$port/' ~/.config/fell-dev/wayvnc.conf 2>/dev/null || true
         for _ in \$(seq 100); do systemctl --user is-system-running >/dev/null 2>&1 && break; sleep 0.1; done
         systemctl --user stop fell-dev-session 2>/dev/null || true" \
-        || { orb delete -f "$m"; die "could not prepare $m"; }
+        || { orb delete -f "$m" >/dev/null 2>&1 || true; vnc_release_owner "$m"; die "could not prepare $m"; }
       mkdir -p "$STATE/$m"
       printf 'machine=%s\ncheckout=%s\nport=%s\n' "$m" "$root" "$port" > "$STATE/$m/info"
       echo "$m" > "$gd/fell-dev-machine"
@@ -198,6 +398,9 @@ mac_main() {
         clone_name "$m" || { echo "skipping $f: not a clone name: $m" >&2; continue; }
         if checkout_gone "$c" || ! grep -qx -- "$m" <<<"$machines"; then destroy "$m"; fi
       done
+      # Reservations whose clone never wrote an info file (the process died
+      # first). A live pid is kept: that clone has not registered yet.
+      vnc_reclaim_stale_ports "$machines"
       forward "$BASE" prune ;;
     view)
       local m port
@@ -639,6 +842,13 @@ linux_main() {
     *) usage >&2; exit 2 ;;
   esac
 }
+
+# Tests source this file with FELL_DEV_LIB_ONLY=1 and call the port helpers.
+# `return` is for that sourced case; executing the file exits instead.
+if [[ ${FELL_DEV_LIB_ONLY:-} == 1 ]]; then
+  # shellcheck disable=SC2317
+  return 0 2>/dev/null || exit 0
+fi
 
 case $(uname -s) in
   Darwin) mac_main "$@" ;;
