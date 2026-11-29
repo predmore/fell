@@ -285,8 +285,11 @@ enum HelpRow {
     Keys(&'static str, &'static str),
 }
 
+/// How far a mode's keys sit in from the action that enters the mode.
+const SUB_ROW_INSET: f32 = 12.;
+
 /// The keys inside reader visual mode, which have no actions of their own.
-const VISUAL_MODE_KEYS: &str = "hjkl w b e 0 $ {} G · o V y";
+const VISUAL_MODE_KEYS: &str = "hjkl w b e 0 $ {} gg G  o V y";
 
 fn help_rows(
     keymap: &Keymap,
@@ -476,6 +479,8 @@ fn help_row(theme: &Theme, row: &HelpRow, layout: &Layout) -> Div {
         HelpRow::Action(action, keys) => (action.label(), keys.as_str()),
         HelpRow::Keys(label, keys) => (*label, *keys),
     };
+    // Keys inside a mode read as part of the action above them.
+    let sub = matches!(row, HelpRow::Keys(..));
     div()
         .h(px(layout.row))
         .line_height(px(layout.line))
@@ -490,6 +495,9 @@ fn help_row(theme: &Theme, row: &HelpRow, layout: &Layout) -> Div {
                     label.w(px(layout.text_width)).h(px(layout.line))
                 })
                 .when(!layout.stacked, |label| label.flex_1())
+                .when(sub, |label| {
+                    label.pl(px(SUB_ROW_INSET)).text_color(rgb(theme.dimmed))
+                })
                 .truncate()
                 .child(label),
         )

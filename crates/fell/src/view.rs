@@ -7325,6 +7325,7 @@ impl Render for Inbox {
             crate::render::VisualKind::Line => "visual line",
         });
         status_labels.visual_count = self.visual_count;
+        status_labels.visual_g = self.visual_g;
         status_labels.pan_focused = self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.web_mail.pan_focused();
@@ -15244,6 +15245,8 @@ struct StatusLabelsFrame {
     reader_visual: Option<&'static str>,
     /// A count typed in visual mode.
     visual_count: usize,
+    /// The first `g` of `gg`, typed in visual mode.
+    visual_g: bool,
     image_failure: Option<web_mail::ImageFailurePaint>,
     current: StatusLabel,
     outgoing: Option<(StatusLabel, f32)>,
@@ -15283,6 +15286,7 @@ impl StatusLabels {
             pan_focused: false,
             reader_visual: None,
             visual_count: 0,
+            visual_g: false,
             image_failure: None,
             current: next,
             count_fade: self
@@ -15373,8 +15377,13 @@ fn status_bar(
     } else {
         session.prefix_text()
     };
-    let count = if labels.reader_visual.is_some() && labels.visual_count > 0 {
-        format!("{} ", labels.visual_count)
+    let count = if labels.reader_visual.is_some() && (labels.visual_count > 0 || labels.visual_g) {
+        let digits = if labels.visual_count > 0 {
+            labels.visual_count.to_string()
+        } else {
+            String::new()
+        };
+        format!("{digits}{} ", if labels.visual_g { "g" } else { "" })
     } else if session.count.is_empty() {
         String::new()
     } else {
@@ -19527,6 +19536,21 @@ mod tests {
                 .as_deref(),
             Some(email.as_str())
         );
+    }
+
+    #[test]
+    fn the_senders_address_waits_for_the_selected_thread_to_open() {
+        let (mut app, inbox) = pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.pane = super::Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                // Another row is selected; its thread has not opened yet.
+                inbox.session.cursor_id = Some("another thread".into());
+                inbox.copy_sender_address(cx);
+            })
+            .unwrap();
+        assert!(app.read_from_clipboard().is_none());
     }
 
     #[test]

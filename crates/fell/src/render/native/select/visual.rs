@@ -187,6 +187,27 @@ impl ReaderSelection {
         state.head_line()
     }
 
+    /// `Ctrl-d` and `Ctrl-u`: move the head about `distance` down (or up,
+    /// if negative) on screen. Returns its line before and after.
+    pub(crate) fn visual_page(
+        &self,
+        distance: Pixels,
+        window: &Window,
+    ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        let mut state = self.0.borrow_mut();
+        state.visual?;
+        if state.press.is_some() {
+            return None;
+        }
+        let before = state.head_line()?;
+        let (at, offset) = state.page(distance, window)?;
+        let head = state.point(at, offset);
+        if let Some(current) = state.current.as_mut() {
+            current.head = head;
+        }
+        Some((before, state.head_line()?))
+    }
+
     /// Where the head's line is on screen, to keep it in view.
     pub(crate) fn head_line(&self) -> Option<Bounds<Pixels>> {
         self.0.borrow().head_line()
@@ -504,9 +525,37 @@ impl State {
         down: bool,
         window: &Window,
     ) -> Option<(usize, usize)> {
+        let (line, _) = self.leaves[at].line_of(offset);
+        let count = self.leaves[at].line_count();
+        let goal = self.goal_x(at, offset, window);
+        let (target, target_line) = if down && line + 1 < count {
+            (at, line + 1)
+        } else if !down && line > 0 {
+            (at, line - 1)
+        } else {
+            self.line_beside(at, line, down, goal)?
+        };
+        Some(self.on_line(target, target_line, goal, window))
+    }
+
+    /// The head's place on line `line` of leaf `at`: at the goal column, or
+    /// at the line's end after `$`.
+    fn on_line(&self, at: usize, line: usize, goal: Pixels, window: &Window) -> (usize, usize) {
+        let leaf = &self.leaves[at];
+        if self.visual.is_some_and(|visual| visual.line_end) {
+            let range = leaf.line_range(line);
+            return (at, prev_grapheme(&leaf.text, range.end).max(range.start));
+        }
+        let y = leaf.bounds.top() + leaf.line_height * (line as f32 + 0.5);
+        (at, leaf.hit(point(goal, y), window).under)
+    }
+
+    /// The column `j`, `k` and paging keep: set by the first of a run of
+    /// them from the head's glyph.
+    fn goal_x(&mut self, at: usize, offset: usize, window: &Window) -> Pixels {
         let (line, range) = self.leaves[at].line_of(offset);
         let count = self.leaves[at].line_count();
-        let goal = match self.visual.and_then(|visual| visual.goal_x) {
+        match self.visual.and_then(|visual| visual.goal_x) {
             Some(goal) => goal,
             None => {
                 let leaf = &self.leaves[at];
@@ -525,24 +574,59 @@ impl State {
                 }
                 x
             }
-        };
-        let (target, target_line) = if down && line + 1 < count {
-            (at, line + 1)
-        } else if !down && line > 0 {
-            (at, line - 1)
-        } else {
-            self.line_beside(at, line, down, goal)?
-        };
-        let leaf = &self.leaves[target];
-        if self.visual.is_some_and(|visual| visual.line_end) {
-            let range = leaf.line_range(target_line);
-            return Some((
-                target,
-                prev_grapheme(&leaf.text, range.end).max(range.start),
-            ));
         }
-        let y = leaf.bounds.top() + leaf.line_height * (target_line as f32 + 0.5);
-        Some((target, leaf.hit(point(goal, y), window).under))
+    }
+
+    /// Paging: the line about `distance` below (or above, if negative) the
+    /// head's line on screen, by position rather than line by line, so a
+    /// tall image between paragraphs counts as its height.
+    fn page(&mut self, distance: Pixels, window: &Window) -> Option<(usize, usize)> {
+        let (at, offset) = self
+            .current
+            .as_ref()
+            .and_then(|current| self.resolve(&current.head))?;
+        let goal = self.goal_x(at, offset, window);
+        let (line, _) = self.leaves[at].line_of(offset);
+        let from = &self.leaves[at];
+        let top = from.bounds.top() + from.line_height * line as f32;
+        let target = top + distance;
+        let down = distance > px(0.);
+        let mut best: Option<(usize, usize, Pixels)> = None;
+        let mut edge: Option<(usize, usize, Pixels)> = None;
+        for other in self.siblings(at) {
+            let leaf = &self.leaves[other];
+            for index in 0..leaf.line_count() {
+                let line_top = leaf.bounds.top() + leaf.line_height * index as f32;
+                // The farthest line in this direction, if none is far enough.
+                let farther = |known: Pixels| {
+                    if down {
+                        line_top > known
+                    } else {
+                        line_top < known
+                    }
+                };
+                if edge.is_none_or(|(_, _, known)| farther(known)) {
+                    edge = Some((other, index, line_top));
+                }
+                let reached = if down {
+                    line_top >= target
+                } else {
+                    line_top <= target
+                };
+                let nearer = |known: Pixels| {
+                    if down {
+                        line_top < known
+                    } else {
+                        line_top > known
+                    }
+                };
+                if reached && best.is_none_or(|(_, _, known)| nearer(known)) {
+                    best = Some((other, index, line_top));
+                }
+            }
+        }
+        let (leaf, index, _) = best.or(edge)?;
+        Some(self.on_line(leaf, index, goal, window))
     }
 
     /// The nearest line below (or above) line `line` of leaf `at` in
@@ -559,12 +643,26 @@ impl State {
         let from = &self.leaves[at];
         let top = from.bounds.top() + from.line_height * line as f32;
         let bottom = top + from.line_height;
-        let slack = px(1.);
-        let mut found: Option<(usize, usize, Pixels, Pixels)> = None;
-        // In a table, the cells of this column come first: a taller cell
-        // beside it must not pull the head across the row.
-        let column = |other: usize| {
-            from.ctx.cell.zip(self.leaves[other].ctx.cell).is_some_and(
+        let cell = from.ctx.cell;
+        let siblings = self.siblings(at);
+        // A table laid out as a grid: another cell of this row sits beside
+        // this one. Stacked on a narrow screen, its cells read top to
+        // bottom like paragraphs.
+        let grid = cell.is_some_and(|(table, row, column)| {
+            siblings.iter().any(|&other| {
+                let leaf = &self.leaves[other];
+                leaf.ctx
+                    .cell
+                    .is_some_and(|(t, r, c)| t == table && r == row && c != column)
+                    && leaf.bounds.bottom() > from.bounds.top()
+                    && leaf.bounds.top() < from.bounds.bottom()
+            })
+        });
+        let same_cell = |other: usize| cell.is_some() && self.leaves[other].ctx.cell == cell;
+        // Down the column in a grid: a taller cell beside this one must not
+        // pull the head across the row.
+        let same_column = |other: usize| {
+            grid && cell.zip(self.leaves[other].ctx.cell).is_some_and(
                 |((table, row, column), (other_table, other_row, other_column))| {
                     table == other_table
                         && column == other_column
@@ -576,15 +674,31 @@ impl State {
                 },
             )
         };
-        let siblings = self.siblings(at);
-        let in_column = siblings.iter().any(|&other| column(other));
-        for other in siblings {
+        // The rest of this cell first, then this column, then whatever is
+        // nearest on screen.
+        let tiers: [&dyn Fn(usize) -> bool; 3] = [&same_cell, &same_column, &|_| true];
+        tiers
+            .iter()
+            .find_map(|keep| self.nearest_line(&siblings, at, (top, bottom), down, goal, keep))
+    }
+
+    /// The nearest line below (or above) the line from `top` to `bottom` of
+    /// leaf `at`, among `candidates` that `keep` allows.
+    fn nearest_line(
+        &self,
+        candidates: &[usize],
+        at: usize,
+        (top, bottom): (Pixels, Pixels),
+        down: bool,
+        goal: Pixels,
+        keep: &dyn Fn(usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        let slack = px(1.);
+        let mut found: Option<(usize, usize, Pixels, Pixels)> = None;
+        for &other in candidates {
             let leaf = &self.leaves[other];
             let count = leaf.line_count();
-            if other == at || count == 0 || leaf.line_height <= px(0.) {
-                continue;
-            }
-            if in_column && !column(other) {
+            if other == at || count == 0 || leaf.line_height <= px(0.) || !keep(other) {
                 continue;
             }
             let height = f32::from(leaf.line_height);

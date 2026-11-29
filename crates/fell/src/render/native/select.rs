@@ -593,6 +593,27 @@ impl Leaf {
         }
     }
 
+    /// Whether `position` is over this leaf's glyphs, not the blank space
+    /// past the end of a short line. Web view text answers from its own
+    /// measured runs.
+    fn over_glyphs(&self, position: Point<Pixels>, window: &Window) -> bool {
+        if !self.keyed() {
+            return true;
+        }
+        let count = self.line_count();
+        if count == 0 || position.y < self.bounds.top() || position.y >= self.bounds.bottom() {
+            return false;
+        }
+        let line = (f32::from(position.y - self.bounds.top()) / f32::from(self.line_height))
+            .floor()
+            .clamp(0., (count - 1) as f32) as usize;
+        if self.line_range(line).is_empty() {
+            return false;
+        }
+        let (shaped, origin) = self.shape(line, window);
+        position.x >= origin.x && position.x <= origin.x + shaped.layout().width
+    }
+
     /// The caret and the character under `position`. Above the leaf is its
     /// start and below it its end.
     fn hit(&self, position: Point<Pixels>, window: &Window) -> LineHit {
@@ -1329,6 +1350,9 @@ impl State {
         let Some(at) = self.leaf_at(position, window) else {
             return;
         };
+        if !self.leaves[at].over_glyphs(position, window) {
+            return;
+        }
         let hit = self.leaves[at].hit(position, window);
         // The leaf's own word: web view text has its own word map.
         let range = self.leaves[at].word_at(hit.under);

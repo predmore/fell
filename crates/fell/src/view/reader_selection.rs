@@ -14,6 +14,9 @@ use crate::render::{SelectionMove as Move, VisualKind};
 /// Space kept between the visual head's line and the reader's edges.
 const REVEAL_MARGIN_PX: f32 = 48.;
 
+/// The most half pages a count moves at once.
+const MAX_VISUAL_PAGES: usize = 50;
+
 /// Pixels the menu rises through as it fades in.
 const MENU_RISE_PX: f32 = 3.;
 
@@ -73,9 +76,13 @@ impl Inbox {
     /// Copy the address of the message being read (or the thread's
     /// latest, from the list): the header's address is not selectable.
     pub(super) fn copy_sender_address(&mut self, cx: &mut Context<Self>) {
+        // The conversation on screen must be the selected row's, as for a
+        // reply: right after a move it can still be the last one's.
+        let loaded = self.open_thread.is_some() && self.open_thread == self.session.cursor_id;
         let Some(email) = self
             .session
             .reply_target()
+            .filter(|_| loaded)
             .map(|message| message.email.trim().to_owned())
             .filter(|email| !email.is_empty())
         else {
@@ -267,6 +274,7 @@ impl Inbox {
     /// `v`: select text in the focused message from the keyboard.
     pub(super) fn start_reader_visual(&mut self, cx: &mut Context<Self>) {
         self.visual_count = 0;
+        self.visual_g = false;
         self.pending_visual = None;
         // From the list the reader is still opening: start once it shows
         // this thread's message.
@@ -375,14 +383,14 @@ impl Inbox {
         let Some(key) = key_from(&event.keystroke) else {
             return true;
         };
+        // `gg`: the first `g` waits for the second; any other key drops it.
+        let g_pending = std::mem::take(&mut self.visual_g);
         // The leader opens which-key as usual, whatever key it is.
         if key == self.session.keymap.leader {
             self.visual_count = 0;
             return false;
         }
         let count = self.visual_count.max(1);
-        // `gg`: the first `g` waits for the second.
-        let g_pending = std::mem::take(&mut self.visual_g);
         if key == KeyId::Char('g') {
             if g_pending {
                 self.visual_count = 0;
@@ -395,25 +403,19 @@ impl Inbox {
                 cx.notify();
             } else {
                 self.visual_g = true;
+                cx.notify();
             }
             return true;
         }
-        // Half a page, as the reader pages, with the head moving with it.
+        // Half a page, as the reader pages: the head moves that far on
+        // screen and the reader scrolls with it, so the head keeps its row.
         if let KeyId::Ctrl(half @ ('d' | 'u')) = key {
             self.visual_count = 0;
-            let line = self
-                .reader_selection
-                .head_line()
-                .map_or(20., |line| f32::from(line.size.height).max(1.));
-            let lines = (f32::from(self.conv_scroll.bounds().size.height) / 2. / line)
-                .floor()
-                .max(1.) as usize;
-            let motion = if half == 'd' { Move::Down } else { Move::Up };
-            if let Some(line) = self
-                .reader_selection
-                .visual_move(motion, count * lines, window)
-            {
-                self.reveal_reader_line(line);
+            let pages = count.min(MAX_VISUAL_PAGES) as f32;
+            let half_page = self.conv_scroll.bounds().size.height / 2. * pages;
+            let distance = if half == 'd' { half_page } else { -half_page };
+            if let Some((before, after)) = self.reader_selection.visual_page(distance, window) {
+                self.scroll_reader_with_head(after.top() - before.top(), after);
             }
             cx.notify();
             return true;
@@ -479,6 +481,34 @@ impl Inbox {
         }
         cx.notify();
         true
+    }
+
+    /// Scroll the conversation by `moved`, as far as the head moved, then
+    /// enough more to keep its line, `line` before the scroll, in view.
+    fn scroll_reader_with_head(&mut self, moved: gpui::Pixels, line: gpui::Bounds<gpui::Pixels>) {
+        let view = self.conv_scroll.bounds();
+        let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
+        let offset = f32::from(self.conv_scroll.offset().y);
+        let max = f32::from(self.conv_scroll.max_offset().height);
+        let mut target = (offset - f32::from(moved)).clamp(-max, 0.);
+        let shift = target - offset;
+        let (top, bottom) = (
+            f32::from(line.top()) + shift,
+            f32::from(line.bottom()) + shift,
+        );
+        let (low, high) = (
+            f32::from(view.top() + margin),
+            f32::from(view.bottom() - margin),
+        );
+        if bottom > high {
+            target -= bottom - high;
+        } else if top < low {
+            target += low - top;
+        }
+        let target = target.clamp(-max, 0.);
+        if target != offset {
+            self.glide_conversation(offset, target);
+        }
     }
 
     /// Glide the conversation so the visual head's line stays in view.

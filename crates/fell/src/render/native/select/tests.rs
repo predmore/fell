@@ -1714,3 +1714,83 @@ fn a_right_click_with_nothing_selected_selects_the_word_and_opens_the_menu() {
     assert_eq!(state.text().as_deref(), Some("Monday"));
     assert!(state.menu_open());
 }
+
+#[test]
+fn j_reads_the_rest_of_a_table_cell_before_moving_down_the_column() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td><p>One</p><p>Two</p></td><td>Side</td></tr>\
+         <tr><td>Below</td><td>x</td></tr></table>",
+    );
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("O"));
+    moved(&mut window, &state, Move::Down, 1);
+    assert!(state.text().unwrap().ends_with('T'), "{:?}", state.text());
+}
+
+#[test]
+fn a_shift_drag_across_a_visual_anchor_keeps_its_character() {
+    let (_app, mut window, state) = reader("<p>ABCDE</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // Anchor on "C", head on "A".
+    moved(&mut window, &state, Move::Right, 2);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::Left, 2);
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let before_b = point(x_of(&mut window, &state, 0, 1), y);
+    let after_d = point(x_of(&mut window, &state, 0, 4), y);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: before_b,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_mouse_move(after_d, Some(MouseButton::Left), Modifiers::shift());
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: after_d,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+    });
+    assert_eq!(state.text().as_deref(), Some("CD"));
+}
+
+#[test]
+fn a_right_click_past_the_end_of_a_line_selects_nothing() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
+    let leaf = leaf_bounds(&state)[0];
+    let past_the_end = point(leaf.right() - px(4.), leaf.top() + px(4.));
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: past_the_end,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text(), None);
+    assert!(!state.menu_open());
+}
+
+#[test]
+fn paging_moves_the_head_by_distance_on_screen() {
+    let (_app, mut window, state) =
+        reader("<p>One.</p><p>Two.</p><p>Three.</p><p>Four.</p><p>Five.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    let leaves = leaf_bounds(&state);
+    // As far as the third paragraph is below the first.
+    let distance = leaves[2].top() - leaves[0].top();
+    let moved = window.update(|window, _| state.visual_page(distance, window));
+    let (before, after) = moved.unwrap();
+    assert_eq!(before.top(), leaves[0].top());
+    assert_eq!(after.top(), leaves[2].top());
+    // Past the end: the last line, not nothing.
+    let moved = window.update(|window, _| state.visual_page(px(10_000.), window));
+    assert_eq!(moved.map(|(_, after)| after.top()), Some(leaves[4].top()));
+    let moved = window.update(|window, _| state.visual_page(px(-10_000.), window));
+    assert_eq!(moved.map(|(_, after)| after.top()), Some(leaves[0].top()));
+}
