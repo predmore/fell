@@ -143,6 +143,8 @@ impl Kept {
 pub struct RowWidths {
     motion: Motion,
     rows: HashMap<String, Kept>,
+    /// List width and widest date seen in that All Inboxes layout.
+    date_slot: Option<(f32, f32)>,
 }
 
 impl Default for RowWidths {
@@ -156,12 +158,25 @@ impl RowWidths {
         Self {
             motion,
             rows: HashMap::new(),
+            date_slot: None,
         }
     }
 
     /// A new folder, list, or font: every row lays out anew.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.date_slot = None;
+    }
+
+    /// Hold the account column steady through removal and undo. A change
+    /// to the list width gives the new layout a fresh date column.
+    pub fn keep_date_slot(&mut self, list_width: f32, measured: f32) -> f32 {
+        let width = self
+            .date_slot
+            .filter(|&(previous_list_width, _)| previous_list_width == list_width)
+            .map_or(measured, |(_, previous)| previous.max(measured));
+        self.date_slot = Some((list_width, width));
+        width
     }
 
     /// The list drew `range`; a row it left out scrolled off and is
@@ -344,6 +359,18 @@ mod tests {
 
     fn natural(unread: bool) -> f32 {
         if unread { BOLD } else { REGULAR }
+    }
+
+    #[test]
+    fn the_date_slot_only_shrinks_for_a_new_layout() {
+        let mut widths = RowWidths::default();
+        assert_eq!(widths.keep_date_slot(380.0, 63.0), 63.0);
+        assert_eq!(widths.keep_date_slot(380.0, 24.0), 63.0);
+        assert_eq!(widths.keep_date_slot(380.0, 72.0), 72.0);
+        assert_eq!(widths.keep_date_slot(490.0, 24.0), 24.0);
+        assert_eq!(widths.keep_date_slot(490.0, 72.0), 72.0);
+        widths.clear();
+        assert_eq!(widths.keep_date_slot(490.0, 24.0), 24.0);
     }
 
     #[test]
