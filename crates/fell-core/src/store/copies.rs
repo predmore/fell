@@ -63,14 +63,29 @@ CREATE TABLE IF NOT EXISTS copy_orphans (
     account_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
     folder TEXT NOT NULL,
+    -- Only a removal with complete source IDs can settle on a partial pass.
+    sources_known INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, message_id, folder)
 );
+
+CREATE TABLE IF NOT EXISTS copy_orphan_sources (
+    account_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    source_message_id TEXT NOT NULL,
+    PRIMARY KEY (account_id, message_id, folder, source_message_id),
+    FOREIGN KEY (account_id, message_id, folder) REFERENCES copy_orphans(account_id, message_id, folder)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
 ";
 
 /// Create the tables. The first time, record the one copy each row and alias
 /// already names, so mail synced before this table existed can still go.
 pub(super) fn ensure_copies(conn: &Connection) -> Result<()> {
-    if has_flag_column(conn, "keywords")? && has_flag_column(conn, "source_message_id")? {
+    if has_flag_column(conn, "keywords")?
+        && has_flag_column(conn, "source_message_id")?
+        && super::bodies::has_column(conn, "copy_orphans", "sources_known")?
+    {
         return conn.execute_batch(COPIES_SCHEMA).map_err(Into::into);
     }
     // One transaction: a large mailbox is not one commit per row, and a
@@ -78,6 +93,11 @@ pub(super) fn ensure_copies(conn: &Connection) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let existed = table_exists(&tx, "message_copies")?;
     tx.execute_batch(COPIES_SCHEMA)?;
+    if !super::bodies::has_column(&tx, "copy_orphans", "sources_known")? {
+        tx.execute_batch(
+            "ALTER TABLE copy_orphans ADD COLUMN sources_known INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     for (name, ty) in [
         ("modseq", "BLOB"),
         ("seen", "INTEGER"),
@@ -624,23 +644,32 @@ pub(super) fn link_arrival(
     }
     if !super::views::has_view(conn, account, &copy.mailbox)?
         && let Some((stored, _)) = find_stored(conn, account, id)?
+        && add_physical_folder(conn, account, &stored, &copy.folder)?
     {
-        let mut folders = split_field(&stored.folders);
-        if !folders
-            .iter()
-            .any(|folder| folder.eq_ignore_ascii_case(&copy.folder))
-            && !crate::actions::tombstoned_folders(conn, account, &stored.canonical_id)?
-                .iter()
-                .any(|folder| folder.eq_ignore_ascii_case(&copy.folder))
-        {
-            let gained_inbox = roles.is(FolderRole::Inbox, &copy.folder)
-                && !super::inbox_arrivals::has_inbox(roles, &stored.folders);
-            folders.push(copy.folder.clone());
-            write_folders(conn, account, &stored, &folders)?;
-            return Ok(Some(gained_inbox));
-        }
+        return Ok(Some(
+            roles.is(FolderRole::Inbox, &copy.folder)
+                && !super::inbox_arrivals::has_inbox(roles, &stored.folders),
+        ));
     }
     Ok(Some(false))
+}
+
+pub(super) fn add_physical_folder(
+    conn: &Connection,
+    account: &AccountId,
+    stored: &Arrival,
+    folder: &str,
+) -> Result<bool> {
+    let mut folders = split_field(&stored.folders);
+    if folders.iter().any(|have| have.eq_ignore_ascii_case(folder))
+        || crate::actions::tombstoned_folders(conn, account, &stored.canonical_id)?
+            .iter()
+            .any(|have| have.eq_ignore_ascii_case(folder))
+    {
+        return Ok(false);
+    }
+    folders.push(folder.to_owned());
+    write_folders(conn, account, stored, &folders)
 }
 
 /// The imported copy is shown by its local compose row. Settle this UID
@@ -683,12 +712,36 @@ pub(super) fn drop_copy(
     low: u32,
     high: u32,
 ) -> Result<bool> {
-    conn.execute(
-        "INSERT OR IGNORE INTO copy_orphans (account_id, message_id, folder)
-         SELECT account_id, message_id, folder FROM message_copies
-         WHERE account_id = ?1 AND mailbox = ?2 AND uidvalidity = ?3 AND uid BETWEEN ?4 AND ?5",
-        params![account_id.as_str(), mailbox, uidvalidity, low, high],
-    )?;
+    let range = params![account_id.as_str(), mailbox, uidvalidity, low, high];
+    if super::list_echoes::has_pending(conn, account_id)? {
+        conn.prepare_cached(
+            "INSERT INTO copy_orphans (account_id, message_id, folder, sources_known)
+             SELECT c.account_id, c.message_id, c.folder,
+                    MIN(c.source_message_id IS NOT NULL AND c.source_message_id != '') AND EXISTS (
+                        SELECT 1 FROM pending_list_echoes p
+                        WHERE p.account_id = c.account_id AND p.keeper_id = c.message_id
+                    )
+             FROM message_copies c WHERE c.account_id = ?1 AND c.mailbox = ?2 AND c.uidvalidity = ?3
+               AND c.uid BETWEEN ?4 AND ?5 GROUP BY c.account_id, c.message_id, c.folder
+             ON CONFLICT (account_id, message_id, folder) DO UPDATE SET
+                sources_known = copy_orphans.sources_known AND excluded.sources_known",
+        )?
+        .execute(range)?;
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO copy_orphan_sources (account_id, message_id, folder, source_message_id)
+             SELECT c.account_id, c.message_id, c.folder, c.source_message_id FROM message_copies c
+             CROSS JOIN copy_orphans q ON q.account_id = c.account_id AND q.message_id = c.message_id
+                 AND q.folder = c.folder AND q.sources_known
+             WHERE c.account_id = ?1 AND c.mailbox = ?2 AND c.uidvalidity = ?3 AND c.uid BETWEEN ?4 AND ?5",
+        )?.execute(range)?;
+    } else {
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO copy_orphans (account_id, message_id, folder)
+             SELECT account_id, message_id, folder FROM message_copies
+             WHERE account_id = ?1 AND mailbox = ?2 AND uidvalidity = ?3 AND uid BETWEEN ?4 AND ?5",
+        )?
+        .execute(range)?;
+    }
     let virtual_mailbox = super::views::has_view(conn, account_id, mailbox)?;
     if virtual_mailbox {
         conn.prepare_cached(
@@ -857,14 +910,28 @@ pub(super) fn settle(conn: &Connection, account_id: &AccountId, settle: Settle) 
             Outcome::Done => {
                 // An incomplete pass can drop the joined row's stale folder
                 // while the missing source UID is still undiscovered elsewhere.
-                // Retain its orphan so the echo cannot split before a full pass.
+                // Keep its orphan until a full pass or until each missing
+                // original is independently accounted for in this folder.
                 conn.execute(
                     "DELETE FROM copy_orphans
                      WHERE account_id = ?1 AND message_id = ?2 AND folder = ?3
                        AND (?4 OR NOT EXISTS (
                            SELECT 1 FROM pending_list_echoes
                            WHERE account_id = ?1 AND keeper_id = ?2
-                       ))",
+                       ) OR (sources_known AND EXISTS (
+                           SELECT 1 FROM copy_orphan_sources s
+                           WHERE s.account_id = ?1 AND s.message_id = ?2 AND s.folder = ?3
+                       ) AND NOT EXISTS (
+                           SELECT 1 FROM copy_orphan_sources s
+                           WHERE s.account_id = ?1 AND s.message_id = ?2 AND s.folder = ?3
+                             AND NOT EXISTS (
+                               SELECT 1 FROM message_copies c LEFT JOIN mailbox_views v
+                                 ON v.account_id = c.account_id AND v.mailbox = c.mailbox
+                               WHERE c.account_id = s.account_id AND c.message_id = s.message_id
+                                 AND c.folder = s.folder AND c.source_message_id = s.source_message_id
+                                 AND v.mailbox IS NULL
+                             )
+                       )))",
                     params![
                         account_id.as_str(),
                         message_id,
@@ -1018,7 +1085,7 @@ fn restore_move_membership(
     entry: &crate::outbox::OutboxEntry,
     verified: Option<(&str, u32, u32)>,
 ) -> Result<bool> {
-    let id = MessageId(entry.message_id.clone());
+    let id = MessageId(crate::outbox::move_message_id(conn, account, entry)?);
     let Some((stored, _)) = find_stored(conn, account, &id)? else {
         return Ok(false);
     };
@@ -1098,6 +1165,10 @@ fn restore_move_membership(
         }
     }
     write_folders(conn, account, &stored, &folders)?;
+    conn.prepare_cached(
+        "UPDATE server_outbox SET source_restored = 1 WHERE account_id = ?1 AND id = ?2",
+    )?
+    .execute(params![account.as_str(), entry.id])?;
     Ok(true)
 }
 

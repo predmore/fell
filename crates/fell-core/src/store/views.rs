@@ -241,6 +241,12 @@ pub(super) fn replace(
             "INSERT INTO mailbox_views (account_id, mailbox, folder, kind) VALUES (?1, ?2, ?3, ?4)",
         )?
         .execute(params![account, mailbox, folder, kind])?;
+        if !before.iter().any(|(name, _, _)| name.as_str() == *mailbox) {
+            // Removed views already invalidate placement when their UIDs
+            // are dropped. Adding one can change ownership with no UID edit.
+            super::list_echoes::mailbox_became_view(conn, account_id, mailbox)?;
+            super::legacy_list_echoes::wake_mailbox(conn, account_id, mailbox)?;
+        }
     }
     let gone = "r.account_id = ?1 AND NOT EXISTS (
         SELECT 1 FROM mailbox_views v

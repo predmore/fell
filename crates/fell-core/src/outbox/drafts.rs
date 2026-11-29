@@ -336,9 +336,8 @@ pub(crate) fn undo_discard(
         && enabled(conn, account)?
         && let Some(mut restored) = store.load_compose(draft)?
     {
-        let inline = crate::compose::inline_image_paths(&restored.body);
-        for file in &mut restored.files {
-            file.inline = inline.contains(&file.path);
+        if let Some(digest) = store.restored_attachment_failure(&mut restored)? {
+            return record_local_failure(conn, draft, Some(digest));
         }
         let (digest, outgoing) = crate::compose::server_draft_payload(&restored, &restored.files);
         insert_append(

@@ -267,6 +267,7 @@ pub struct InboxMotion {
     last_which: bool,
     overlay: Option<Transition>,
     overlay_out: Option<(Layer, Transition)>,
+    accepted_move_exit: bool,
     last_overlay: Overlay,
     /// The overlay or which-key as last drawn, for its fade-out.
     last_layer: Option<Layer>,
@@ -305,7 +306,7 @@ pub struct InboxMotion {
     uncover_started: Option<Instant>,
     /// Where a glide a key interrupted was drawn, so the next glide starts
     /// there instead of snapping to the old target first.
-    list_from: Option<f32>,
+    list_from: Option<(f32, Glide)>,
     conv_from: Option<f32>,
     /// The palette or folder picker's height: it fits its items, and eases
     /// to the new fit when typing changes how many there are.
@@ -419,6 +420,7 @@ impl InboxMotion {
             last_which: false,
             overlay: None,
             overlay_out: None,
+            accepted_move_exit: false,
             last_overlay: Overlay::None,
             last_layer: None,
             pane: None,
@@ -581,6 +583,7 @@ impl InboxMotion {
     }
 
     fn fade_overlay_out(&mut self, now: Instant, duration: Duration) {
+        self.accepted_move_exit = false;
         self.overlay_out = self
             .last_layer
             .take()
@@ -599,14 +602,21 @@ impl InboxMotion {
     pub fn accept_move_picker(&mut self, now: Instant) {
         if self.last_layer.as_ref().is_some_and(Layer::is_move_picker) {
             self.fade_overlay_out(now, motion::QUICK);
+            self.accepted_move_exit = self.overlay_out.is_some();
             self.finish_overlay_close(now);
             self.last_overlay = Overlay::None;
         }
     }
 
     pub fn move_picker_exit_end(&self) -> Option<Instant> {
-        let (layer, exit) = self.overlay_out.as_ref()?;
-        layer.is_move_picker().then(|| exit.end())
+        self.overlay_out
+            .as_ref()
+            .filter(|_| self.accepted_move_exit)
+            .map(|(_, exit)| exit.end())
+    }
+
+    pub fn finish_move_picker_hold(&mut self) {
+        self.accepted_move_exit = false;
     }
 
     /// The window owns the outgoing account picker or Settings card once
@@ -754,7 +764,7 @@ impl InboxMotion {
     pub fn settle(&mut self, now: Instant) -> Settled {
         let list = self.list_glide.take();
         let conversation = self.conv_glide.take();
-        self.list_from = list.map(|glide| glide.value(now));
+        self.list_from = list.map(|glide| (glide.value(now), glide));
         self.conv_from = conversation.map(|glide| glide.value(now));
         let sync_leaving =
             self.narrow_status && self.last_toast.is_some() && self.sync_opacity(now) > 0.0;
@@ -795,14 +805,18 @@ impl InboxMotion {
 
     /// Where a list glide should start: where the one a key interrupted
     /// was drawn, else `offset`.
-    pub fn glide_from_list(&mut self, offset: f32) -> f32 {
-        self.list_from.take().unwrap_or(offset)
+    pub fn glide_from_list(&mut self, offset: f32) -> (f32, Option<Glide>) {
+        self.list_from
+            .take()
+            .map_or((offset, self.list_glide), |(from, previous)| {
+                (from, Some(previous))
+            })
     }
 
     /// The list's offset as the last frame painted it, when a key settled
     /// a glide and moved the offset to its target before the next paint.
     pub fn painted_list_offset(&self) -> Option<f32> {
-        self.list_from
+        self.list_from.map(|(offset, _)| offset)
     }
 
     pub fn glide_from_conversation(&mut self, offset: f32) -> f32 {
@@ -907,11 +921,11 @@ impl InboxMotion {
         if self
             .list
             .as_ref()
-            .is_some_and(|shift| !shift.running(now) || shift.is_still())
+            .is_some_and(|shift| !shift.is_paused() && (!shift.running(now) || shift.is_still()))
         {
             self.list = None;
         }
-        running |= self.list.is_some();
+        running |= self.list.as_ref().is_some_and(|shift| !shift.is_paused());
         // Glides end in the view, which sets their last offset.
         running |= self.list_glide.is_some() || self.conv_glide.is_some();
         running
@@ -937,7 +951,11 @@ impl InboxMotion {
     pub fn row_offset(&self, id: &str, top: f32, now: Instant) -> f32 {
         self.list
             .as_ref()
-            .map_or(0.0, |shift| shift.offset_of(id, top, now))
+            .map_or(0.0, |shift| shift.offset_of(id, top, shift.paint_time(now)))
+    }
+
+    pub fn resume_list(&mut self, now: Instant) -> bool {
+        self.list.as_mut().is_some_and(|shift| shift.resume(now))
     }
 
     /// Keep the tail of a shrinking list sliding even beyond the old
@@ -1307,12 +1325,16 @@ impl InboxMotion {
         match self.pane {
             Some((transition, entering)) if entering == pane => {
                 let p = transition.progress(now);
-                let side = if pane == Pane::List { -1.0 } else { 1.0 };
+                let distance = if pane == Pane::List {
+                    -motion::LIST_ENTRY_PX
+                } else {
+                    motion::PANE_SLIDE_PX
+                };
                 PaneEntry {
                     // From ARRIVE_FROM, like any content that replaces other
                     // content: never from empty.
                     opacity: motion::lerp(motion::ARRIVE_FROM, 1.0, p),
-                    dx: side * motion::PANE_SLIDE_PX * (1.0 - p),
+                    dx: distance * (1.0 - p),
                 }
             }
             _ => PaneEntry {
@@ -1357,13 +1379,11 @@ impl InboxMotion {
         })
     }
 
-    /// How much of the selection highlight row `id` still shows, when the
-    /// selection just left it.
-    pub fn selection_left(&self, id: &str, now: Instant) -> Option<f32> {
+    /// The row that just lost the selection and its remaining highlight fill.
+    pub fn leaving_selection(&self, now: Instant) -> Option<(&str, f32)> {
         self.selection_out
             .as_ref()
-            .filter(|(old, _)| old == id)
-            .map(|(_, fade)| SELECTION_FROM * (1.0 - fade.progress(now)))
+            .map(|(old, fade)| (old.as_str(), SELECTION_FROM * (1.0 - fade.progress(now))))
     }
 
     /// A list change put the selection directly on its new row.
@@ -2341,8 +2361,8 @@ mod tests {
         // A list change the same key makes starts from the painted rows.
         assert_eq!(motion.painted_list_offset(), Some(0.0));
         // A glide the same key starts begins where the old one was drawn.
-        assert_eq!(motion.glide_from_list(-680.0), 0.0);
-        assert_eq!(motion.glide_from_list(-680.0), -680.0);
+        assert_eq!(motion.glide_from_list(-680.0).0, 0.0);
+        assert_eq!(motion.glide_from_list(-680.0).0, -680.0);
         motion.end_key();
         assert_eq!(motion.painted_list_offset(), None);
     }
@@ -2375,14 +2395,18 @@ mod tests {
                 now,
             )
             .unwrap()
-            .after_overlay(exit);
+            .after_overlay(exit, true);
             let before_exit = exit - Duration::from_millis(1);
+            motion.show_thread(&mut session, Vec::new(), motion::QUICK);
+            motion.hold_thread_arrival();
             motion.observe(&session, (true, false), before_exit);
             assert!(motion.tick(before_exit));
             assert!(motion.closing_overlay(before_exit).unwrap().1 > 0.0);
+            assert_eq!(motion.arrival(before_exit), motion::ARRIVE_FROM);
             shift.begin_frame(before_exit);
             assert_eq!(shift.offset_of("next", 0.0, before_exit), row_height);
-            assert_eq!(shift.ghosts()[0].ink_opacity(before_exit), 1.0);
+            assert!(shift.ghosts()[0].ink_opacity(before_exit) < 1.0);
+            assert!(shift.ghosts()[0].can_restore(before_exit));
             assert_eq!(
                 shift
                     .row("arrival", row_height, row_height, None, before_exit)
@@ -2392,11 +2416,28 @@ mod tests {
 
             let first = exit + Duration::from_millis(10);
             shift.begin_frame(first);
+            motion.release_thread_arrival(first);
             motion.tick(first);
             assert!(motion.closing_overlay(first).is_none());
             assert_eq!(shift.offset_of("next", 0.0, first), row_height);
-            assert!(shift.offset_of("next", 0.0, later(first, 16)) < row_height);
+            assert_eq!(motion.arrival(first), motion::ARRIVE_FROM);
+            assert!(motion.arrival(later(first, 16)) > motion::ARRIVE_FROM);
+            assert!(shift.offset_of("next", 0.0, later(first, 32)) < row_height);
         }
+    }
+
+    #[test]
+    fn dismissing_move_picker_never_holds_the_next_list_change() {
+        let mut motion = InboxMotion::new(Motion::new(true));
+        let mut session = session();
+        let now = Instant::now();
+        session.overlay = Overlay::Folders;
+        session.folder_intent = FolderIntent::Move;
+        motion.observe(&session, (true, true), now);
+        session.overlay = Overlay::None;
+        motion.observe(&session, (true, true), later(now, 16));
+        assert!(motion.closing_overlay(later(now, 16)).is_some());
+        assert_eq!(motion.move_picker_exit_end(), None);
     }
 
     #[test]
@@ -2506,13 +2547,13 @@ mod tests {
             )
             .unwrap();
             shift.begin_frame(now);
-            for elapsed in [0, 16, 60, 120] {
+            for elapsed in [0, 16, 32, 60, 120] {
                 let at = later(now, elapsed);
                 let c = shift.row("c", first_slot, 68.0, None, at);
                 let d = shift.row("d", first_slot + 68.0, 68.0, None, at);
                 assert_eq!(c, d);
                 assert_eq!(c.opacity, 1.0);
-                if elapsed == 0 {
+                if elapsed <= 16 {
                     assert_eq!(c.dy, dy);
                 } else if elapsed == 120 {
                     assert_eq!(c.dy, 0.0);
@@ -2547,7 +2588,7 @@ mod tests {
             .unwrap();
             shift.begin_frame(now);
             assert!(68.0 + dy + 68.0 <= tracked_top.min(0.0));
-            for elapsed in [0, 16, 60, 120] {
+            for elapsed in [0, 16, 32, 60, 120] {
                 let at = later(now, elapsed);
                 let a = shift.row("a", 0.0, 68.0, None, at);
                 let b = shift.row("b", 68.0, 68.0, None, at);
@@ -2555,7 +2596,7 @@ mod tests {
                 assert_eq!(a, b);
                 assert_eq!(a.opacity, 1.0);
                 assert!(b.dy <= c.dy, "the incoming rows stay above the tracked row");
-                if elapsed == 0 {
+                if elapsed <= 16 {
                     assert_eq!(a.dy, dy);
                 } else if elapsed == 120 {
                     assert_eq!(a.dy, 0.0);
@@ -2594,10 +2635,9 @@ mod tests {
         motion.observe(&session, (true, true), now);
         session.cursor_id = Some("b".into());
         motion.observe(&session, (true, true), now);
-        assert_eq!(motion.selection_left("a", now), Some(SELECTION_FROM));
-        assert_eq!(motion.selection_left("b", now), None);
+        assert_eq!(motion.leaving_selection(now), Some(("a", SELECTION_FROM)));
         assert!(!motion.tick(later(now, 100)));
-        assert_eq!(motion.selection_left("a", later(now, 100)), None);
+        assert_eq!(motion.leaving_selection(later(now, 100)), None);
     }
 
     #[test]
@@ -2751,6 +2791,7 @@ mod tests {
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,
+            unavailable_attachments: Vec::new(),
             saved_text_digest: None,
             reply_context: None,
             forwarded: None,
@@ -2819,7 +2860,7 @@ mod tests {
             .expect("swapping back");
         assert_eq!(swap.leaving, Pane::Conversation);
         let (left, cover) = swap.cover(width);
-        assert_eq!(left, -motion::PANE_SLIDE_PX);
+        assert_eq!(left, -motion::LIST_ENTRY_PX);
         assert!(left + cover < width, "a strip shows on the right");
         assert!(motion.pane_swap((true, false), later(back, 200)).is_none());
     }

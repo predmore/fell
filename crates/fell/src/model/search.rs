@@ -130,6 +130,7 @@ impl SearchReply {
                         server_draft: None,
                         not_on_server: false,
                         server_save_failed: false,
+                        draft_attachment_notice: None,
                     });
                     hits.insert(
                         thread_id.0,
