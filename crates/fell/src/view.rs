@@ -13574,11 +13574,12 @@ fn status_bar(
                     // throughout the fade, including the first and last frame.
                     let notice_room = bar_px(window, reader_links::OPEN_FAILED, size, ui).ceil();
                     let link_room = width - used - notice_room - gap - 2.;
+                    let mismatch_label = "Link mismatch";
                     let title_width = bar_px(window, &preview.destination, size, ui)
                         + dot_width
                         + 8.
                         + if preview.mismatch {
-                            bar_px(window, "Opens", size, ui) + 4.
+                            bar_px(window, mismatch_label, size, ui) + 4.
                         } else {
                             0.
                         };
@@ -13604,7 +13605,7 @@ fn status_bar(
                                 .gap(px(4.))
                                 .text_color(rgb(theme.dimmed))
                                 .when(preview.mismatch, |line| {
-                                    line.child(div().flex_none().child("Opens"))
+                                    line.child(div().flex_none().child(mismatch_label))
                                 })
                                 .child(
                                     div()

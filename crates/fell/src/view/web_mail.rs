@@ -35,7 +35,7 @@ const RETRY_MINIMUM: Duration = Duration::from_millis(300);
 const MEASURED_HEIGHTS: usize = 4 * CACHE_SIZE;
 const PROMPT_HEIGHT: f32 = 30.;
 const PROMPT_GAP: f32 = 8.;
-const COMPACT_PROMPT_WIDTH: f32 = 560.;
+const COMPACT_PROMPT_WIDTH: f32 = 420.;
 const COMPACT_FAILURE_WIDTH: f32 = 480.;
 const CONTINUATION_BATCH: usize = 12;
 const MAX_PREFETCH_BLOCKS: usize = 512;
@@ -1927,10 +1927,12 @@ fn prompt_layer(
             .filter(|_| action != Action::BlockSenderImages)
             .and_then(|keys| reading_binding(keys, action));
         let label = match (action, width, key.is_some()) {
-            (Action::AllowMessageImages, width, _) if width < 420. && label == "Load images" => {
+            (Action::AllowMessageImages, width, _)
+                if width < COMPACT_PROMPT_WIDTH && label == "Load images" =>
+            {
                 "Load"
             }
-            (Action::AllowSenderImages, width, true) if width < 420. => "",
+            (Action::AllowSenderImages, width, true) if width < COMPACT_PROMPT_WIDTH => "",
             _ => label,
         };
         div()
