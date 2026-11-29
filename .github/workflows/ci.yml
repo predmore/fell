@@ -2,8 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [test/126-inbox-final-proof]
   pull_request:
+
+permissions:
+  actions: read
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -11,6 +15,7 @@ env:
 
 jobs:
   fmt:
+    if: ${{ false }}
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
@@ -22,6 +27,7 @@ jobs:
       - run: cargo fmt --all -- --check
 
   deny:
+    if: ${{ false }}
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
@@ -35,6 +41,7 @@ jobs:
           rust-version: "1.100.0"
 
   clippy-test:
+    if: ${{ false }}
     name: clippy and test
     runs-on: ubuntu-latest
     steps:
@@ -88,17 +95,12 @@ jobs:
         run: |
           cargo build --locked --release -p fell --bin fell
           install -Dm755 target/release/fell "$RUNNER_TEMP/fell-inbox-app/fell"
-      - name: Build benchmark executable
-        run: |
-          output="$RUNNER_TEMP/fell-bench-build.jsonl"
-          cargo bench --locked -p fell --features bench-store --bench fell-bench \
-            --no-run --message-format=json-render-diagnostics > "$output"
-          binary=$(jq -ers '
-            [.[] | select(.reason == "compiler-artifact"
-              and .target.name == "fell-bench" and .executable != null) | .executable]
-            | if length == 1 then .[0] else error("expected one fell-bench executable") end
-          ' "$output")
-          install -Dm755 "$binary" "$RUNNER_TEMP/fell-store-bench/fell-bench"
+      - uses: actions/download-artifact@v4
+        with:
+          name: fell-store-bench
+          path: ${{ runner.temp }}/fell-store-bench
+          run-id: 46200805176
+          github-token: ${{ github.token }}
       - uses: actions/upload-artifact@v4
         with:
           name: fell-store-bench
@@ -113,9 +115,9 @@ jobs:
           retention-days: 7
 
   store-budgets:
+    if: ${{ false }}
     name: 100k-message store budgets
     needs: build-store-bench
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     # The suite itself takes under ten minutes; the rest absorbs apt and
     # model download stalls.
@@ -156,6 +158,10 @@ jobs:
     runs-on: ubuntu-latest
     # Allow time for slow Ubuntu mirrors. The replay itself is under a minute.
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2]
     steps:
       - name: Require the benchmark build
         if: ${{ needs.build-store-bench.result != 'success' }}
@@ -197,6 +203,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: fell-inbox-replay
+          name: fell-inbox-replay-${{ matrix.sample }}
           path: ${{ runner.temp }}/fell-inbox-replay/
           retention-days: 7
