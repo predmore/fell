@@ -11786,10 +11786,14 @@ fn conversation(
                     note.into_iter().chain(messages),
                     scroll,
                     hold,
-                    frame
-                        .web
-                        .values()
-                        .find_map(|web| web.continuation.clone().map(BodyLanding::Continuation))
+                    leaving
+                        .is_none()
+                        .then(|| {
+                            frame.web.values().find_map(|web| {
+                                web.continuation.clone().map(BodyLanding::Continuation)
+                            })
+                        })
+                        .flatten()
                         .or_else(|| chip_probe.map(BodyLanding::Attachment)),
                     padding.map(|padding| padding.viewport),
                     arrival,
@@ -12646,8 +12650,7 @@ fn expanded_message(
         )
         .children(
             frame
-                .web
-                .get(&message.id)
+                .web_frame(&message.id)
                 .and_then(|frame| frame.prompt.as_ref())
                 .map(|prompt| {
                     columns.card.place(web_mail::prompt(
@@ -12695,8 +12698,7 @@ fn expanded_message(
                         index,
                         live: live.0,
                         image_consent: frame
-                            .web
-                            .get(&message.id)
+                            .web_frame(&message.id)
                             .is_some_and(|frame| frame.image_consent),
                     },
                     frame,
