@@ -28,12 +28,32 @@ pub(crate) struct Snapshot {
     pub image: Arc<RenderImage>,
     pub width: f32,
     pub height: f32,
+    pub css_width: f32,
+    pub wide: bool,
     pub clipped: bool,
     pub document_height: f32,
     pub resume_heading: Option<Arc<str>>,
     pub last_row_color: Option<u32>,
     pub links: Arc<[WebLink]>,
     pub fallback_links: Arc<[fell_render::Block]>,
+}
+
+pub(crate) fn wide_display_scale(card: f32, document: f32) -> f32 {
+    (card / document).clamp(0.5, 1.)
+}
+
+impl Snapshot {
+    pub fn display_width(&self, card: f32) -> f32 {
+        if self.wide {
+            self.css_width * wide_display_scale(card, self.css_width)
+        } else {
+            card
+        }
+    }
+
+    pub fn display_height(&self, card: f32) -> f32 {
+        self.height * self.display_width(card) / self.width
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -48,6 +68,7 @@ struct Document {
     height: i32,
     scroll_width: u32,
     viewport_width: u32,
+    pixel_ratio: f32,
     gutters: [u32; 2],
     paper: [Option<u32>; 2],
     links: Vec<WebLink>,
@@ -58,7 +79,7 @@ pub(crate) struct WebRequest {
     pub html: String,
     pub width: i32,
     pub background: Option<u32>,
-    pub fit_wide: bool,
+    pub wide_device_scale: Option<f32>,
 }
 
 impl WebRequest {
@@ -118,17 +139,24 @@ struct Load {
     cancel: gtk::gio::Cancellable,
     settling: bool,
     background: Option<u32>,
-    fit_wide: bool,
+    width: i32,
+    wide_device_scale: Option<f32>,
 }
 
 impl Load {
-    fn new(reply: Reply, background: Option<u32>, fit_wide: bool) -> Self {
+    fn new(
+        reply: Reply,
+        background: Option<u32>,
+        width: i32,
+        wide_device_scale: Option<f32>,
+    ) -> Self {
         Self {
             reply,
             cancel: gtk::gio::Cancellable::new(),
             settling: false,
             background,
-            fit_wide,
+            width,
+            wide_device_scale,
         }
     }
 }
@@ -236,8 +264,9 @@ fn run(rx: glib::Receiver<()>, queue: Arc<JobQueue>) -> Result<(), Box<dyn std::
             html,
             width,
             background,
-            fit_wide,
+            wide_device_scale,
         } = job.request;
+        widget.set_zoom_level(1.);
         widget.set_size_request(width, 1);
         window.resize(width, UNLAID_HEIGHT);
         styles.remove_all_style_sheets();
@@ -265,7 +294,7 @@ fn run(rx: glib::Receiver<()>, queue: Arc<JobQueue>) -> Result<(), Box<dyn std::
             channel(0),
             f64::from(u8::from(background.is_some())),
         ));
-        let load = Load::new(job.reply, background, fit_wide);
+        let load = Load::new(job.reply, background, width, wide_device_scale);
         let cancellable = load.cancel.clone();
         *active.borrow_mut() = Some(load);
         widget.load_html(&html, None);
@@ -310,7 +339,8 @@ impl TestWorker {
         *self.active.borrow_mut() = Some(Load::new(
             job.reply,
             job.request.background,
-            job.request.fit_wide,
+            job.request.width,
+            job.request.wide_device_scale,
         ));
     }
 
@@ -351,7 +381,7 @@ fn wait_for_images(
     // visible paint. Wait for resource completion and force rasterization
     // with a canvas read before giving the document a chance to paint.
     const READY: &str = r#"
-        ((requestedWidth, requestedHeight, collectLinks, readableWidth) => {
+        ((requestedWidth, requestedHeight, collectLinks, readableWidth, wide) => {
             // WebKit may see the previous GTK allocation until the resize
             // reaches its process. Wait for this job's CSS viewport.
             const root = document.documentElement;
@@ -412,17 +442,18 @@ fn wait_for_images(
             // inspect or downsample it. Reject widths outside our raster budget.
             const body = document.body;
             const width = Math.max(root.scrollWidth, body.scrollWidth);
-            if (width > __WIDTH_LIMIT__) return -1;
+            const widthLimit = wide ? 2 * __WIDTH_LIMIT__ : __WIDTH_LIMIT__;
+            if (width > widthLimit) return -1;
             const height = Math.max(1, root.scrollHeight, body.scrollHeight);
-            const clipped = height > __HEIGHT_LIMIT__;
+            const clipped = !wide && height > __HEIGHT_LIMIT__;
             let leftGutter = 0;
             let rightGutter = 0;
             let paper = [null, null];
             if (width > viewportWidth && !clipped) {
                 const style = getComputedStyle(body);
                 const left = body.getBoundingClientRect().left + (parseFloat(style.paddingLeft) || 0);
-                leftGutter = Math.min(14, Math.max(0, 14 - Math.round(left)), __WIDTH_LIMIT__ - width);
-                rightGutter = Math.min(14, __WIDTH_LIMIT__ - width - leftGutter);
+                leftGutter = Math.min(14, Math.max(0, 14 - Math.round(left)), widthLimit - width);
+                rightGutter = Math.min(14, widthLimit - width - leftGutter);
                 const canvas = document.createElement('canvas');
                 canvas.width = canvas.height = 1;
                 const context = canvas.getContext('2d');
@@ -527,7 +558,8 @@ fn wait_for_images(
                 }
             }
             return {height, scroll_width: width, viewport_width: viewportWidth,
-                gutters: [leftGutter, rightGutter], paper, links, resume_heading: resumeHeading};
+                pixel_ratio: window.devicePixelRatio, gutters: [leftGutter, rightGutter],
+                paper, links, resume_heading: resumeHeading};
         })
     "#;
     if token.is_cancelled() {
@@ -544,16 +576,22 @@ fn wait_for_images(
             .replace("__CLIP_FADE__", &super::CLIP_FADE_HEIGHT.to_string())
     });
     let view = widget.clone();
-    let fit_wide = active.borrow().as_ref().is_some_and(|load| load.fit_wide);
+    let Some((width, wide_device_scale)) = active
+        .borrow()
+        .as_ref()
+        .map(|load| (load.width, load.wide_device_scale))
+    else {
+        return;
+    };
     let collect_links = capture_height.is_some();
     let height = capture_height.unwrap_or(UNLAID_HEIGHT);
-    let width = view.width_request();
-    let readable = if fit_wide {
-        fell_render::WEB_SNAPSHOT_WIDTH_LIMIT as f32
+    let readable = if wide_device_scale.is_some() {
+        (2 * fell_render::WEB_SNAPSHOT_WIDTH_LIMIT) as f32
     } else {
         fell_render::web_snapshot_readable_width(width as f32)
     };
-    let ready = format!("{ready}({width}, {height}, {collect_links}, {readable})");
+    let wide = wide_device_scale.is_some();
+    let ready = format!("{ready}({width}, {height}, {collect_links}, {readable}, {wide})");
     widget.run_javascript_in_world(
         &ready,
         "fell-snapshot",
@@ -583,7 +621,35 @@ fn wait_for_images(
                 stop_load(&active, Ok(None));
                 return;
             };
-            let limit = SNAPSHOT_HEIGHT_LIMIT;
+            let mut zoom = view.zoom_level();
+            if let Some(device_scale) = wide_device_scale {
+                let css_width = document.scroll_width + document.gutters.iter().sum::<u32>();
+                let density = if capture_height.is_none() {
+                    // At unit zoom WebKit reports the backing scale it uses.
+                    // GTK's offscreen widget can report 1 on a 2× Wayland backing.
+                    let backing_scale = document.pixel_ratio;
+                    let scale = wide_display_scale(width as f32, css_width as f32) * device_scale;
+                    // Preserve the CSS viewport when GTK rounds its allocation.
+                    let allocation = (width as f32 * scale / backing_scale).round().max(1.);
+                    zoom = f64::from(allocation) / f64::from(width);
+                    zoom as f32 * backing_scale
+                } else {
+                    // WebKit's ratio now includes page zoom.
+                    document.pixel_ratio
+                };
+                if !super::native::raster_allowed(
+                    (css_width as f32 * density).ceil() as u32,
+                    (document.height as f32 * density).ceil() as u32,
+                ) {
+                    stop_load(&active, Err(RenderError::TooWide));
+                    return;
+                }
+            }
+            let limit = if wide {
+                i32::MAX
+            } else {
+                SNAPSHOT_HEIGHT_LIMIT
+            };
             let clipped = document.height > limit;
             let needs_viewport =
                 capture_height.is_none() || clipped && capture_height != Some(limit);
@@ -591,8 +657,12 @@ fn wait_for_images(
                 // Hit testing requires a laid-out viewport. For tall mail
                 // its height also caps the surface Cairo has to allocate.
                 let height = document.height.clamp(UNLAID_HEIGHT, limit);
-                view.set_size_request(view.width_request(), height);
-                window.resize(view.width_request(), height);
+                view.set_zoom_level(zoom);
+                let raster_viewport = |size: i32| (f64::from(size) * zoom).round().max(1.) as i32;
+                let (raster_width, raster_height) =
+                    (raster_viewport(width), raster_viewport(height));
+                view.set_size_request(raster_width, raster_height);
+                window.resize(raster_width, raster_height);
                 glib::timeout_add_local_once(PAINT_SETTLE, move || {
                     wait_for_images(&view, active, token, Some(height));
                 });
@@ -622,7 +692,9 @@ fn capture(
         return;
     }
     let view = widget.clone();
-    let background = active.borrow().as_ref().and_then(|load| load.background);
+    let (background, wide) = active.borrow().as_ref().map_or((None, false), |load| {
+        (load.background, load.wide_device_scale.is_some())
+    });
     let options = if background.is_some() {
         webkit2gtk::SnapshotOptions::NONE
     } else {
@@ -635,7 +707,7 @@ fn capture(
         let clipped = region == webkit2gtk::SnapshotRegion::Visible;
         let image = result
             .ok()
-            .and_then(|surface| surface_image(surface, background, clipped, &document));
+            .and_then(|surface| surface_image(surface, background, clipped, wide, &document));
         match image {
             Some(image) => {
                 if let Some(load) = active.borrow_mut().take() {
@@ -778,6 +850,7 @@ fn surface_image(
     surface: gtk::cairo::Surface,
     background: Option<u32>,
     clipped: bool,
+    wide: bool,
     document: &Document,
 ) -> Option<Snapshot> {
     let mut image = gtk::cairo::ImageSurface::try_from(surface).ok()?;
@@ -802,6 +875,9 @@ fn surface_image(
     let [left, right] = document
         .gutters
         .map(|gutter| (gutter as f32 * pixel_scale).round() as u32);
+    if wide && !super::native::raster_allowed(width + left + right, height) {
+        return None;
+    }
     let (dst_w, dst_h) = super::native::fit_snapshot(width + left + right, height);
     let source_width = (width + left + right) as usize;
     let left = left as usize;
@@ -881,6 +957,8 @@ fn surface_image(
         )])),
         width: dst_w as f32,
         height: dst_h as f32,
+        css_width: (css_width + document.gutters.iter().sum::<u32>()) as f32,
+        wide,
         clipped,
         document_height: document.height as f32,
         resume_heading: document.resume_heading.as_deref().map(Arc::from),
@@ -967,17 +1045,24 @@ mod tests {
             .any(|&[blue, green, red, alpha]| alpha == 255 && [red, green, blue] == rgb)
     }
 
+    // Link rectangles are stored in raster pixels, including WebKit's
+    // backing scale and any downsampling. Compare their CSS geometry.
+    fn css_rect(picture: &Snapshot, rect: [f32; 4]) -> [f32; 4] {
+        let css_per_pixel = picture.css_width / picture.width;
+        rect.map(|value| value * css_per_pixel)
+    }
+
     fn estimate_covers_snapshot(label: &str, mail: &fell_render::WebMail, width: i32) -> Snapshot {
         let picture = futures::executor::block_on(render(WebRequest {
             html: mail.page("light", |_| None),
             width,
             background: Some(0xffffff),
-            fit_wide: false,
+            wide_device_scale: None,
         }))
         .unwrap()
         .unwrap_or_else(|| panic!("WebKit painted {label}"));
         let estimate = mail.estimated_height(width as f32);
-        let height = picture.height * width as f32 / picture.width;
+        let height = picture.display_height(width as f32);
         eprintln!("{label} ({width}px): {height}px snapshot, {estimate}px estimate");
         assert!(estimate >= height, "{label}: {estimate} < {height}");
         picture
@@ -991,7 +1076,7 @@ mod tests {
                 html: html.into(),
                 width: 440,
                 background: Some(0xffffff),
-                fit_wide: false,
+                wide_device_scale: None,
             })
         });
         for reply in [first, second] {
@@ -1068,14 +1153,22 @@ mod tests {
                 .args(["-a", "--"])
                 .arg(&executable)
                 .env("GDK_BACKEND", "x11")
-                .env("LIBGL_ALWAYS_SOFTWARE", "1")
-                // Xvfb has no DRI device for the backing store's EGL probe.
-                .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS");
             command
         } else {
             std::process::Command::new(executable)
         };
+        // Match fell-dev's software fallback when DRM has no render node.
+        let has_render_node = std::fs::read_dir("/dev/dri").is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().as_encoded_bytes().starts_with(b"renderD"))
+        });
+        if no_display || !has_render_node {
+            command
+                .env("LIBGL_ALWAYS_SOFTWARE", "1")
+                .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
         let output = command
             .args(["--exact", test, "--nocapture"])
             .env(CHILD, "1")
@@ -1088,6 +1181,58 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
         );
         eprint!("{stderr}");
+    }
+
+    #[test]
+    fn wide_webkit_raster_matches_output_scale() {
+        run_webkit_test(
+            "render::webview::tests::wide_webkit_raster_matches_output_scale",
+            || {
+                let beyond_raster_limit = fell_render::WebMail::prepare(
+                    "<div style='width:calc(9000px + 1%)'>Too wide to rasterize</div>",
+                );
+                assert!(matches!(
+                    futures::executor::block_on(render(WebRequest {
+                        html: beyond_raster_limit.page("light", |_| None),
+                        width: 432,
+                        background: None,
+                        wide_device_scale: Some(2.),
+                    })),
+                    Err(RenderError::TooWide)
+                ));
+
+                let mail = fell_render::WebMail::prepare(concat!(
+                    "<style>@media (width:530px) { .flag { background:#30784f } }</style>",
+                    "<table width='2400' bgcolor='white' cellspacing='0'><tr>",
+                    "<td class='flag' width='1800'>Harbor news</td>",
+                    "<td><a href='https://dispatch.test/notice'>Read the notice</a></td>",
+                    "</tr></table>",
+                ));
+                for device in [1., 1.25, 2.] {
+                    let photo = futures::executor::block_on(render(WebRequest {
+                        html: mail.page("light", |_| None),
+                        width: 530,
+                        background: Some(0xffffff),
+                        wide_device_scale: Some(device),
+                    }))
+                    .unwrap()
+                    .expect("wide snapshot");
+                    assert!(contains_display_color(&photo, [0x30, 0x78, 0x4f]));
+                    let expected = photo.display_width(530.) * device;
+                    // The integer GTK viewport can introduce one physical pixel of
+                    // rounding across the viewport, plus rounding at the raster edges.
+                    let rounding = photo.css_width / 530. + 2.;
+                    assert!(
+                        (expected - photo.width).abs() <= rounding,
+                        "device {device}: {} raster px, expected {expected}",
+                        photo.width
+                    );
+                    let link = &photo.links[0];
+                    assert_eq!(link.href, "https://dispatch.test/notice");
+                    assert!(link.rects[0][0] > 530. * device);
+                }
+            },
+        );
     }
 
     fn check_webkit_corpus() {
@@ -1184,7 +1329,7 @@ mod tests {
             html,
             width: 440,
             background: Some(0xffffff),
-            fit_wide: false,
+            wide_device_scale: None,
         }))
         .unwrap()
         .expect("WebKit drew the hostile document");
@@ -1216,7 +1361,7 @@ mod tests {
                         html: too_wide.page("light", |_| None),
                         width: 440,
                         background: Some(0xffffff),
-                        fit_wide: false,
+                        wide_device_scale: None,
                     })),
                     Err(RenderError::TooWide)
                 ),
@@ -1246,7 +1391,7 @@ mod tests {
                     html: mail.page("light", |_| None),
                     width,
                     background: Some(0xffffff),
-                    fit_wide: false,
+                    wide_device_scale: None,
                 }));
                 if accepted {
                     assert!(
@@ -1258,31 +1403,20 @@ mod tests {
                         matches!(result, Err(RenderError::TooWide)),
                         "{newsletter}px in a {width}px card"
                     );
-                    let fitted = futures::executor::block_on(render(WebRequest {
+                    let wide = futures::executor::block_on(render(WebRequest {
                         html: mail.page("light", |_| None),
                         width,
                         background: Some(0xffffff),
-                        fit_wide: true,
+                        wide_device_scale: Some(1.),
                     }))
                     .unwrap()
-                    .expect("explicit fit paints below the readability floor");
-                    assert!(width as f32 / fitted.width < 0.6);
+                    .expect("wide view paints at a readable scale");
+                    assert!(wide.wide);
+                    assert!((wide.display_width(width as f32) - wide.width).abs() <= 2.);
+                    assert!(wide.display_width(width as f32) / wide.css_width >= 0.5);
                 }
             }
         }
-
-        let beyond_raster_limit = fell_render::WebMail::prepare(
-            "<div style='width:calc(9000px + 1%)'>Too wide to rasterize</div>",
-        );
-        assert!(matches!(
-            futures::executor::block_on(render(WebRequest {
-                html: beyond_raster_limit.page("light", |_| None),
-                width: 432,
-                background: None,
-                fit_wide: true,
-            })),
-            Err(RenderError::TooWide)
-        ));
 
         let blocked = fell_render::WebMail::prepare(
             r#"<style>@media (width:360px) { p { background:#7a163f; } }</style><p>Preview</p>
@@ -1294,11 +1428,8 @@ mod tests {
             contains_display_color(&picture, [0x7a, 0x16, 0x3f]),
             "the reused snapshot uses a 360px CSS viewport",
         );
-        assert!(
-            picture.height >= 190.,
-            "placeholder height: {}",
-            picture.height
-        );
+        let height = picture.display_height(360.);
+        assert!(height >= 190., "placeholder height: {height}");
         let without_alt = fell_render::WebMail::prepare(
             r#"<style>@media (width:360px) { p { background:#7a163f; } }</style><p>Preview</p>
             <img src="https://cdn.example.test/width-only" width="300" alt="" style="display:block">"#,
@@ -1313,12 +1444,11 @@ mod tests {
             width="600" height="200000" style="display:block;min-height:200000px !important">"#,
         );
         let picture = estimate_covers_snapshot("oversized image with author minimum", &huge, 440);
+        let height = picture.display_height(440.);
+        let estimate = huge.estimated_height(440.);
         assert!(
-            (680. ..740.).contains(&picture.height)
-                && (0. ..=32.).contains(&(huge.estimated_height(440.) - picture.height)),
-            "snapshot: {}, estimate: {}",
-            picture.height,
-            huge.estimated_height(440.),
+            (680. ..740.).contains(&height) && (0. ..=32.).contains(&(estimate - height)),
+            "snapshot: {height}, estimate: {estimate}",
         );
 
         let calibration = [
@@ -1383,6 +1513,7 @@ mod tests {
             )),
             ("retail", 600, include_str!("../../../fell-render/fixtures/corpus/esp-marketing.html").into()),
             ("ordinary newsletter", 680, include_str!("../../../fell-render/fixtures/web-newsletter.html").into()),
+            ("newsletter with grouped breakpoints", 499, include_str!("../../../fell-render/fixtures/web-responsive-newsletter.html").into()),
             ("white article", 440, include_str!("../../../fell-render/fixtures/web-white-article.html").into()),
             ("long article", 440, format!(
                 r#"<article><h1 style="margin:0 0 12px">A walk along the lake</h1>{}</article>"#,
@@ -1435,6 +1566,7 @@ mod tests {
                 "mobile reveal" => &[432, 490, 680],
                 "mobile reveal with padded columns" => &[490, 680],
                 "retail" => &[530, 680, 960],
+                "newsletter with grouped breakpoints" => &[500],
                 "fixed-width article" | "SendGrid" => &[435, 472, 530, 960],
                 "nested fixed cells"
                 | "oversubscribed fixed cells"
@@ -1444,6 +1576,7 @@ mod tests {
             for (scheme, background) in [("light", 0xffffff), ("dark", 0x24283b)] {
                 let (_, background) = mail.appearance(scheme, background);
                 for width in std::iter::once(width).chain(extra_widths.iter().copied()) {
+                    mail.prepare_width(width);
                     let picture = futures::executor::block_on(render(WebRequest {
                         html: if system_fonts {
                             mail.page(scheme, |_| None)
@@ -1452,17 +1585,25 @@ mod tests {
                         },
                         width,
                         background: Some(background),
-                        fit_wide: false,
+                        wide_device_scale: None,
                     }))
                     .unwrap()
                     .unwrap_or_else(|| panic!("WebKit painted {label}"));
                     let estimate = mail.estimated_height(width as f32);
-                    let painted = picture.height * width as f32 / picture.width;
+                    let painted = picture.display_height(width as f32);
                     if label.starts_with("oversized") {
-                        assert_eq!(picture.width, width as f32, "{label}");
+                        assert_eq!(picture.css_width, width as f32, "{label}");
+                        assert!(picture.width >= picture.css_width, "{label}");
+                    }
+                    if label == "newsletter with grouped breakpoints" {
+                        assert_eq!(
+                            contains_display_color(&picture, [0x47, 0x87, 0x7f]),
+                            width == 500
+                        );
                     }
                     if matches!(label, "nested fixed cells" | "oversubscribed fixed cells") {
-                        assert_eq!(picture.width, width.max(668) as f32, "{label}");
+                        assert_eq!(picture.css_width, width.max(668) as f32, "{label}");
+                        assert!(picture.width >= picture.css_width, "{label}");
                     }
                     let delta = estimate - painted;
                     eprintln!(
@@ -1508,12 +1649,12 @@ mod tests {
                 ),
                 width: 440,
                 background: mail.has_author_colors().then_some(background),
-                fit_wide: false,
+                wide_device_scale: None,
             }))
             .unwrap()
             .expect("WebKit painted mail in dark mode");
             let estimate = mail.estimated_height(440.);
-            let height = picture.height * 440. / picture.width;
+            let height = picture.display_height(440.);
             assert!(estimate >= height, "{estimate}px < {height}px for {html}");
             picture
         };
@@ -1547,19 +1688,27 @@ mod tests {
         assert_eq!(personal.links.len(), 1);
         assert_eq!(personal.links[0].label, "Booked.");
         assert_eq!(personal.links[0].href, "https://example.test/");
-        let [[x, y, w, h]] = personal.links[0].rects.as_slice() else {
+        let [rect] = personal.links[0].rects.as_slice() else {
             panic!("expected one rectangle");
         };
-        assert_eq!(*x, 14.);
-        assert!(*y >= 12. && *w > 0. && *h > 0.);
+        let [x, y, w, h] = css_rect(&personal, *rect);
+        assert_eq!(x, 14.);
+        assert!(y >= 12. && w > 0. && h > 0.);
         let pixels = personal.image.as_bytes(0).unwrap().as_chunks::<4>().0;
         let width = personal.width as usize;
+        let scale = personal.width / personal.css_width;
+        let top_inset = (12. * scale).floor() as usize;
+        let left_inset = (14. * scale).floor() as usize;
         let surface = [0, 0, 0, 0];
-        assert!(pixels[..12 * width].iter().all(|pixel| *pixel == surface));
+        assert!(
+            pixels[..top_inset * width]
+                .iter()
+                .all(|pixel| *pixel == surface)
+        );
         assert!(
             pixels
                 .chunks_exact(width)
-                .all(|row| row[..14].iter().all(|pixel| *pixel == surface))
+                .all(|row| row[..left_inset].iter().all(|pixel| *pixel == surface))
         );
 
         check_colorless_rules();
@@ -1571,7 +1720,7 @@ mod tests {
             r#"<div style="height:1000px;background:#7a163f">A tall hero</div>"#,
         );
         let picture = estimate_covers_snapshot("solid hero", &hero, 440);
-        assert_eq!(picture.height, 1024.);
+        assert_eq!(picture.display_height(440.), 1024.);
         assert!(!picture.clipped);
 
         let tall = fell_render::WebMail::prepare(
@@ -1582,7 +1731,7 @@ mod tests {
         assert!(picture.clipped);
         assert!(picture.document_height >= 200_000.);
         assert_eq!(picture.last_row_color, Some(0xffffff));
-        assert_eq!(picture.height, SNAPSHOT_HEIGHT_LIMIT as f32);
+        assert_eq!(picture.display_height(440.), SNAPSHOT_HEIGHT_LIMIT as f32);
         assert!(contains_display_color(&picture, [0x7a, 0x16, 0x3f]));
         assert!(!contains_display_color(&picture, [0x3f, 0x16, 0x7a]));
 
@@ -1610,7 +1759,7 @@ mod tests {
             let mail = fell_render::WebMail::prepare(&format!(
                 r#"<body style="padding-bottom:{padding}px"><div style="height:96px">Padding probe</div></body>"#,
             ));
-            estimate_covers_snapshot("body padding", &mail, 360).height
+            estimate_covers_snapshot("body padding", &mail, 360).display_height(360.)
         };
         let default = padded(0);
         assert_eq!(padded(24) - default, 24.);
@@ -1620,7 +1769,7 @@ mod tests {
             html: "<!doctype html><style>body { height: 240px; }</style>".into(),
             width: 360,
             background: Some(0xffffff),
-            fit_wide: false,
+            wide_device_scale: None,
         }));
         assert!(
             blank.unwrap().is_none(),
@@ -1633,7 +1782,7 @@ mod tests {
             html,
             width,
             background: None,
-            fit_wide: false,
+            wide_device_scale: None,
         }))
         .unwrap()
         .expect("the colourless page produced a snapshot")
@@ -1696,10 +1845,11 @@ mod tests {
             targets,
             ["https://example.test/shown", "https://example.test/map"]
         );
-        let [[_, _, w, h]] = picture.links[1].rects.as_slice() else {
+        let [rect] = picture.links[1].rects.as_slice() else {
             panic!("image rectangle")
         };
-        assert_eq!((*w, *h), (80., 40.));
+        let [_, _, width, height] = css_rect(&picture, *rect);
+        assert_eq!((width, height), (80., 40.));
         assert_eq!(picture.links[1].label, "Map");
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
@@ -1743,13 +1893,14 @@ mod tests {
         assert!(picture.clipped);
         assert_eq!(picture.resume_heading.as_deref(), Some("Continue here"));
         assert_eq!(picture.links.len(), 2);
-        let fixed = picture.links[0].rects[0];
+        let height = picture.display_height(440.);
+        let fixed = css_rect(&picture, picture.links[0].rects[0]);
         assert!(
-            (fixed[1] + fixed[3] - (picture.height - 28.)).abs() <= 2.,
+            (fixed[1] + fixed[3] - (height - 28.)).abs() <= 2.,
             "{fixed:?}"
         );
-        let vh = picture.links[1].rects[0];
-        assert!((vh[1] - picture.height * 0.5).abs() <= 2., "{vh:?}");
+        let vh = css_rect(&picture, picture.links[1].rects[0]);
+        assert!((vh[1] - height * 0.5).abs() <= 2., "{vh:?}");
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
             "Below the capture"
@@ -1768,8 +1919,12 @@ mod tests {
             .into(),
             440,
         );
-        let [x, _, w, _] = gutter.links[0].rects[0];
-        assert_eq!(x + w, 416., "the scrollbar takes 24px of client width");
+        let [x, _, w, _] = css_rect(&gutter, gutter.links[0].rects[0]);
+        assert!(
+            (x + w - 416.).abs() <= 0.5,
+            "the scrollbar takes 24px of client width, link ends at {}",
+            x + w
+        );
     }
 
     fn check_author_colored_links() {
@@ -1787,14 +1942,16 @@ mod tests {
             html: mail.page("light", |_| None),
             width: 500,
             background: Some(0xffffff),
-            fit_wide: false,
+            wide_device_scale: None,
         }))
         .unwrap()
         .expect("author-coloured mail produced a snapshot");
-        assert_eq!(picture.width, 748.);
+        assert_eq!(picture.css_width, 748.);
+        assert!(picture.width >= picture.css_width);
         let bytes = picture.image.as_bytes(0).unwrap();
+        let stride = picture.width as usize * 4;
         assert_eq!(&bytes[..4], &[0xe2, 0xec, 0xf0, 0xff]);
-        assert_eq!(&bytes[747 * 4..748 * 4], &[255; 4]);
+        assert_eq!(&bytes[stride - 4..stride], &[255; 4]);
         let anchors: Vec<_> = picture
             .links
             .iter()
@@ -1804,8 +1961,8 @@ mod tests {
             anchors,
             ["https://example.test/left", "https://example.test/right"]
         );
-        assert_eq!(picture.links[0].rects[0][0], 14.);
-        assert_eq!(picture.links[1].rects[0][0], 564.);
+        assert_eq!(css_rect(&picture, picture.links[0].rects[0])[0], 14.);
+        assert_eq!(css_rect(&picture, picture.links[1].rects[0])[0], 564.);
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
             "Preferences"
@@ -1869,7 +2026,7 @@ mod tests {
                 );
                 assert!(closed.links.is_empty() && closed.fallback_links.is_empty());
                 let [(simple_fold_y, simple_height), (web_fold_y, web_height)] =
-                    crate::view::gmail_reply_geometry(&body, &closed);
+                    crate::view::gmail_reply_geometry(&body, &closed, width as f32);
                 let estimate = body
                     .web
                     .estimated_height_with_style(width as f32, Some(&style));
@@ -1905,10 +2062,11 @@ mod tests {
         );
         assert_eq!(closed.links.len(), 1);
         assert_eq!(closed.links[0].href, "https://harbor.test/map");
-        let [[_, _, width, height]] = closed.links[0].rects.as_slice() else {
+        let [rect] = closed.links[0].rects.as_slice() else {
             panic!("expected the CID image's link rectangle");
         };
-        assert_eq!((*width, *height), (80., 40.));
+        let [_, _, width, height] = css_rect(&closed, *rect);
+        assert_eq!((width, height), (80., 40.));
         assert!(closed.fallback_links.is_empty());
     }
 
@@ -1985,7 +2143,7 @@ mod tests {
                 body.web.page_with_style("light", Some(&style), |_| None),
                 432,
             );
-            let [native, web] = crate::view::gmail_reply_geometry(&body, &shot);
+            let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, 432.);
             assert_eq!(native, web);
             shot.height
         };

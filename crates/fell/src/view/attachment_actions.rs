@@ -95,8 +95,10 @@ impl Inbox {
                 self.session.ask_attachment_confirmation(target);
             }
             Outcome::Confirm(target) if visible => {
-                self.session
-                    .show_toast(format!("Open “{}” again to confirm", target.name()), false);
+                self.session.show_toast(
+                    format!("Executable “{}” · open again to confirm", target.name()),
+                    false,
+                );
                 self.expire_action_notice(cx);
             }
             Outcome::Saved(line) if visible => self.attachment_succeeded(line, cx),
@@ -628,7 +630,10 @@ mod tests {
             inbox.finish_attachment_action(account, Outcome::Confirm(target), progress, cx);
 
             let notice = inbox.session.status_notice().unwrap();
-            assert_eq!(notice.text, "Open “route.txt” again to confirm");
+            assert_eq!(
+                notice.text,
+                "Executable “route.txt” · open again to confirm"
+            );
             assert!(!notice.alert);
             let step = inbox.session.on_key(keymap::KeyId::Char('y'), 10);
             assert!(step.confirmed_attachment.is_none());

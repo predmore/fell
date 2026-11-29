@@ -21,6 +21,7 @@ mod web_mail;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -2971,6 +2972,7 @@ impl Inbox {
 
     /// A key goes straight to the destination while outgoing paint fades.
     fn settle_motion(&mut self) {
+        self.web_mail.settle_pans();
         self.reveal.cancel_pending();
         self.setup_exit = None;
         let now = self.motion.clock.now();
@@ -3098,6 +3100,7 @@ impl Inbox {
         let cached = self.bodies.stamps();
         let sender_preferences = self.web_mail.preferences.clone();
         let web_view_for_bulk = self.web_mail.reading.web_view_for_bulk;
+        let web_width = self.web_mail.viewport_width;
         let wait_for_body = self.first_preview.waits_for_body();
         let expanded: HashSet<_> = self
             .session
@@ -3181,7 +3184,7 @@ impl Inbox {
                 let mut reads = std::mem::take(&mut read.reads);
                 read.reads = cx
                     .background_spawn(async move {
-                        reads.prepare_jobs();
+                        reads.prepare_jobs(web_width);
                         reads
                     })
                     .await;
@@ -3420,7 +3423,14 @@ impl Inbox {
     /// Prepare one body on the background executor. It lands in the cache
     /// and, if its thread is still open, fades in under its header.
     fn prepare_body(&mut self, job: BodyJob, load: BodyLoad, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async move { job.prepare() });
+        let web_width = self.web_mail.viewport_width;
+        let task = cx.background_executor().spawn(async move {
+            let prepared = job.prepare();
+            if let Some(width) = web_width {
+                prepared.body.web.prepare_width(width);
+            }
+            prepared
+        });
         cx.spawn(async move |this, cx| {
             let prepared = task.await;
             let _ = this.update(cx, |inbox, cx| {
@@ -4100,7 +4110,7 @@ impl Inbox {
                 }
                 let late = inbox.session.visible_overlay() == Overlay::Folders;
                 let before = inbox.before_step();
-                let step = inbox.session.load_label_targets(result);
+                let step = inbox.session.load_label_targets(result, &[]);
                 if late && inbox.session.label_picker_active() {
                     let now = inbox.motion.clock.now();
                     inbox.motion.fade_label_marks(now);
@@ -5091,6 +5101,26 @@ impl Inbox {
         if self.legacy_account_focus.take().is_some() {
             cx.notify();
         }
+        let mut pan_action = None;
+        if self.session.pane == Pane::Conversation
+            && self.session.overlay == Overlay::None
+            && self.session.chord.is_empty()
+            && let Some(key) = key_from(stroke)
+        {
+            if key == KeyId::Escape && self.web_mail.pan_focused() {
+                self.web_mail.pan_focus = None;
+                self.web_mail.settle_pans();
+                window.focus(&self.focus);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if key == self.session.keymap.leader {
+                self.web_mail.pan_focus = None;
+            } else {
+                pan_action = self.web_mail.pan_key(key);
+            }
+        }
         if self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.session.chord.is_empty()
@@ -5100,6 +5130,7 @@ impl Inbox {
         {
             match stroke.key.as_str() {
                 "tab" => {
+                    self.web_mail.settle_pans();
                     self.focus_message_links(stroke.modifiers.shift, window, cx);
                     cx.stop_propagation();
                     return;
@@ -5115,9 +5146,15 @@ impl Inbox {
                 _ => {}
             }
         }
-        let Some(key) = key_from(&event.keystroke) else {
+        let Some(mut key) = key_from(&event.keystroke) else {
             return;
         };
+        if self.session.pane == Pane::Conversation
+            && self.session.overlay == Overlay::None
+            && self.session.chord.is_empty()
+        {
+            key = self.web_mail.pan_scroll_key(key);
+        }
         self.reader_links.pending = None;
         self.reader_links.clear_hover();
         // A held key that started before a prompt appeared cannot confirm it.
@@ -5181,7 +5218,15 @@ impl Inbox {
         // belong to the message the reader can see.
         self.session.agent_notes.shortcuts_hidden = !self.note_in_view();
         self.refresh_settings_availability();
-        let step = self.session.on_key(key, page);
+        let step = if let Some(action) = pan_action {
+            self.session.count.clear();
+            Step {
+                action: Some(action),
+                ..Step::default()
+            }
+        } else {
+            self.session.on_key(key, page)
+        };
         self.session
             .dismiss_key_notice(previous_notice, step.undo || self.undos_in_flight > 0);
         if let Some(trace) = trace {
@@ -5283,6 +5328,9 @@ impl Inbox {
         if pane_before != Pane::Conversation && self.session.pane == Pane::Conversation {
             self.reader_entered_conversation();
         }
+        if self.session.pane != Pane::Conversation {
+            self.web_mail.pan_focus = None;
+        }
         if step.action == Some(Action::FocusLinks)
             && self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
@@ -5291,6 +5339,16 @@ impl Inbox {
         }
         if step.toggle_frame_times {
             self.toggle_frame_times(cx);
+        }
+        if let Some(action @ (Action::PanWebLeft | Action::PanWebRight)) = step.action {
+            self.pan_web(
+                if action == Action::PanWebLeft {
+                    -1.
+                } else {
+                    1.
+                },
+                cx,
+            );
         }
         if let Some(
             action @ (Action::ToggleWebView
@@ -5596,6 +5654,15 @@ impl Inbox {
     }
 
     fn focus_message(&mut self, index: usize) {
+        if self.web_mail.pan_focus.as_deref()
+            != self
+                .session
+                .messages
+                .get(index)
+                .map(|message| message.id.as_str())
+        {
+            self.web_mail.pan_focus = None;
+        }
         self.reader_took_over(true);
         self.session.leave_attachments();
         if self.session.pane != Pane::Conversation {
@@ -6086,6 +6153,7 @@ impl Inbox {
 
 impl Render for Inbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.web_mail.device_scale = window.scale_factor();
         self.track_inbox_visibility(window);
         if !self.session.loading
             && let Some(start) = self.cid_repair.take()
@@ -6184,6 +6252,8 @@ impl Render for Inbox {
             message_cursor: self.session.message_cursor,
         };
         self.painted_reader = panes.1.then_some(reader);
+        self.web_mail.viewport_width =
+            Some(reader.columns.header.width.round().clamp(1., 1600.) as i32);
         let reveal_attachment = if reflow.is_some() && reveal_attachment {
             self.reveal_attachment = true;
             false
@@ -6531,7 +6601,10 @@ impl Render for Inbox {
             } else {
                 StatusLabel::new(&self.theme, &self.session, reply_check, width)
             };
-        let status_labels = self.status_labels.update(status, self.motion.motion, now);
+        let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
+        status_labels.pan_focused = self.session.pane == Pane::Conversation
+            && self.session.overlay == Overlay::None
+            && self.web_mail.pan_focused();
         let frame_readout = self.frame_readout.frame(self.motion.motion, now);
         self.update_link_focus(refreshing_body && self.body_refresh.is_empty(), window, cx);
         let (link_preview, link_fading) = self.reader_links.frame(
@@ -9728,80 +9801,185 @@ fn shape_ui_line(
     weight: FontWeight,
     color: Option<u32>,
 ) -> Option<gpui::ShapedLine> {
+    let style = LineStyle::new(window, style, weight, color);
+    shape_cached_line(window, &style, style.fingerprint(), text).map(|line| line.line.clone())
+}
+
+fn shape_cached_line(
+    window: &Window,
+    style: &LineStyle,
+    style_hash: u64,
+    text: &str,
+) -> Option<Rc<MeasuredLine>> {
     if text.is_empty() {
         return None;
     }
-    let mut style = style.clone();
-    style.font_weight = weight;
-    if let Some(color) = color {
-        style.color = rgb(color).into();
-    }
-    let font_px = style.font_size.to_pixels(window.rem_size());
-    let key = LineKey {
-        text: text.to_string(),
-        font: style.font(),
-        px: f32::from(font_px).to_bits(),
-        color: style.color,
-    };
-    if let Some(line) = SHAPED.with(|lines| lines.borrow_mut().get(&key)) {
+    let key = LineQuery::new(text, style, style_hash, None);
+    if let Some(line) = SHAPED.with(|lines| lines.borrow_mut().get(key)) {
         return Some(line);
     }
-    let run = style.to_run(text.len());
-    let line = window.text_system().shape_line(
-        SharedString::from(text.to_string()),
-        font_px,
-        &[run],
-        None,
-    );
-    SHAPED.with(|lines| lines.borrow_mut().insert(key, line.clone()));
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: style.font.clone(),
+        color: style.color,
+        background_color: style.background,
+        underline: style.underline,
+        strikethrough: style.strikethrough,
+    };
+    let line = Rc::new(MeasuredLine {
+        line: window.text_system().shape_line(
+            SharedString::new(text),
+            px(f32::from_bits(style.size)),
+            &[run],
+            None,
+        ),
+        cuts: OnceCell::new(),
+    });
+    SHAPED.with(|lines| {
+        lines
+            .borrow_mut()
+            .insert(key, line.line.text.clone(), line.clone())
+    });
     Some(line)
 }
 
-/// What a line was shaped from: its text, font, size and colour.
+/// Everything that affects the shape or paint of a single run.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct LineKey {
-    text: String,
+struct LineStyle {
     font: gpui::Font,
-    px: u32,
+    size: u32,
     color: gpui::Hsla,
+    background: Option<gpui::Hsla>,
+    underline: Option<gpui::UnderlineStyle>,
+    strikethrough: Option<gpui::StrikethroughStyle>,
 }
 
-/// Lines the rows and the status bar shaped, kept across frames. GPUI keeps
-/// a line's shaping only while every frame draws it, so a folder the reader
-/// comes back to (`gs` then `gi`) or rows that scroll back into view would
-/// be shaped again on the frame they appear: 10–20 ms, more than a frame.
-/// Two generations: when the newer one fills up it becomes the older, and
-/// lines still drawn move back into the newer one as they are used.
-#[derive(Default)]
-struct ShapedLines {
-    recent: std::collections::HashMap<LineKey, gpui::ShapedLine>,
-    older: std::collections::HashMap<LineKey, gpui::ShapedLine>,
-}
-
-impl ShapedLines {
-    /// Lines kept in each generation.
-    const KEEP: usize = 4096;
-
-    fn get(&mut self, key: &LineKey) -> Option<gpui::ShapedLine> {
-        if let Some(line) = self.recent.get(key) {
-            return Some(line.clone());
+impl LineStyle {
+    fn new(window: &Window, style: &TextStyle, weight: FontWeight, color: Option<u32>) -> Self {
+        let mut font = style.font();
+        font.weight = weight;
+        Self {
+            font,
+            size: f32::from(style.font_size.to_pixels(window.rem_size())).to_bits(),
+            color: color.map_or(style.color, |color| rgb(color).into()),
+            background: style.background_color,
+            underline: style.underline,
+            strikethrough: style.strikethrough,
         }
-        let line = self.older.remove(key)?;
-        self.insert(key.clone(), line.clone());
+    }
+
+    fn fingerprint(&self) -> u64 {
+        LINE_HASHER.with(|hasher| hasher.hash_one(self))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct FitLimit {
+    width: u32,
+    has_suffix: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LineQuery<'a> {
+    text: &'a str,
+    style: &'a LineStyle,
+    limit: Option<FitLimit>,
+    fingerprint: u64,
+}
+
+impl<'a> LineQuery<'a> {
+    fn new(text: &'a str, style: &'a LineStyle, style_hash: u64, limit: Option<FitLimit>) -> Self {
+        let fingerprint = LINE_HASHER.with(|hasher| hasher.hash_one((text, style_hash, limit)));
+        Self {
+            text,
+            style,
+            limit,
+            fingerprint,
+        }
+    }
+
+    fn matches(self, cached: &CachedLine) -> bool {
+        self.text == cached.text.as_ref()
+            && self.style == &cached.style
+            && self.limit == cached.limit
+    }
+}
+
+struct CachedLine {
+    text: SharedString,
+    style: LineStyle,
+    limit: Option<FitLimit>,
+    line: Rc<MeasuredLine>,
+}
+
+/// Keep measured cuts with the shaping they came from. New widths can
+/// reuse those cuts. The fitted cache shares the resulting shaping.
+struct MeasuredLine {
+    line: gpui::ShapedLine,
+    cuts: OnceCell<text_cut::LineCuts>,
+}
+
+/// Keep the newer and previous generations of shaped lines across frames.
+/// Lookups use borrowed text and one fingerprint, with an exact match before
+/// reuse. A collision can evict a line, and the next lookup shapes it again.
+#[derive(Default)]
+struct ShapedLines<const KEEP: usize> {
+    recent: HashMap<u64, CachedLine>,
+    older: HashMap<u64, CachedLine>,
+}
+
+impl<const KEEP: usize> ShapedLines<KEEP> {
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.recent.clear();
+        self.older.clear();
+    }
+
+    fn get(&mut self, key: LineQuery<'_>) -> Option<Rc<MeasuredLine>> {
+        let hash = key.fingerprint;
+        if let Some(cached) = self.recent.get(&hash).filter(|cached| key.matches(cached)) {
+            return Some(cached.line.clone());
+        }
+        if !self
+            .older
+            .get(&hash)
+            .is_some_and(|cached| key.matches(cached))
+        {
+            return None;
+        }
+        let cached = self.older.remove(&hash)?;
+        let line = cached.line.clone();
+        self.remember(hash, cached);
         Some(line)
     }
 
-    fn insert(&mut self, key: LineKey, line: gpui::ShapedLine) {
-        if self.recent.len() >= Self::KEEP {
-            self.older = std::mem::take(&mut self.recent);
+    fn insert(&mut self, key: LineQuery<'_>, text: SharedString, line: Rc<MeasuredLine>) {
+        self.remember(
+            key.fingerprint,
+            CachedLine {
+                text,
+                style: key.style.clone(),
+                limit: key.limit,
+                line,
+            },
+        );
+    }
+
+    fn remember(&mut self, hash: u64, cached: CachedLine) {
+        if self.recent.len() >= KEEP {
+            std::mem::swap(&mut self.recent, &mut self.older);
+            self.recent.clear();
         }
-        self.recent.insert(key, line);
+        self.recent.insert(hash, cached);
     }
 }
 
 thread_local! {
-    /// The UI thread's [`ShapedLines`]; only the UI thread draws.
-    static SHAPED: std::cell::RefCell<ShapedLines> = std::cell::RefCell::default();
+    static LINE_HASHER: RandomState = RandomState::new();
+    /// Full and intermediate shapes outlive the frames that draw them.
+    static SHAPED: std::cell::RefCell<ShapedLines<4096>> = std::cell::RefCell::default();
+    /// A run of new widths does not evict reusable measurements.
+    static FITTED: std::cell::RefCell<ShapedLines<1024>> = std::cell::RefCell::default();
 }
 
 /// Shorten one line to `max_px`, ending on an ellipsis that reaches that width.
@@ -9819,7 +9997,7 @@ fn clip_line(
 /// [`clip_line`], shaped and ready to paint ([`shaped_text`]), so the row
 /// does not shape the same text again to draw it.
 ///
-/// The text is shaped once, whole (only as much of a long snippet as could
+/// On a cache miss the text is shaped whole (only as much of a long snippet as could
 /// ever fit), and cut from that shaping at a cluster the shaper made, so an
 /// emoji sequence or a flag is never split, and by logical index, so a
 /// right-to-left subject keeps its first words ([`text_cut::LineCuts`]).
@@ -9833,10 +10011,45 @@ fn clip_shaped(
     weight: FontWeight,
     color: Option<u32>,
 ) -> Option<gpui::ShapedLine> {
-    let font_px = f32::from(style.font_size.to_pixels(window.rem_size()));
-    fit_shaped_line(text, max_px, font_px, |text| {
-        shape_ui_line(window, style, text, weight, color)
-    })
+    if text.is_empty() {
+        return None;
+    }
+    let style = LineStyle::new(window, style, weight, color);
+    let font_px = f32::from_bits(style.size);
+    let style_hash = style.fingerprint();
+    let probe = line_probe(text, max_px, font_px);
+    // The probe's shaped string is already owned by SHAPED. The truncation
+    // bit separates that prefix from identical text with no suffix.
+    let key = (text.len() <= 2048).then(|| {
+        LineQuery::new(
+            probe,
+            &style,
+            style_hash,
+            Some(FitLimit {
+                width: max_px.to_bits(),
+                has_suffix: probe.len() < text.len(),
+            }),
+        )
+    });
+    if let Some(line) = key.and_then(|key| FITTED.with(|lines| lines.borrow_mut().get(key))) {
+        return Some(line.line.clone());
+    }
+    let (line, source) = fit_shaped_probe(text, probe, max_px, key.is_some(), |text| {
+        shape_cached_line(window, &style, style_hash, text)
+    })?;
+    if let Some((key, source)) = key.zip(source) {
+        FITTED.with(|lines| lines.borrow_mut().insert(key, source, line.clone()));
+    }
+    Some(line.line.clone())
+}
+
+fn line_probe(text: &str, max_px: f32, font_px: f32) -> &str {
+    // More characters than this rarely fit. Measure the full line if the
+    // probe fits, in case the font supplies unusually narrow glyphs.
+    let most = (max_px / (font_px * 0.2).max(1.0)).ceil() as usize + 2;
+    text.char_indices()
+        .nth(most)
+        .map_or(text, |(cut, _)| &text[..cut])
 }
 
 pub(crate) fn fit_shaped_line(
@@ -9845,49 +10058,97 @@ pub(crate) fn fit_shaped_line(
     font_px: f32,
     shape: impl Fn(&str) -> Option<gpui::ShapedLine>,
 ) -> Option<gpui::ShapedLine> {
-    // No glyph of a UI font is narrower than a fifth of an em, so more
-    // characters than this can never fit.
-    let most = (max_px / (font_px * 0.2).max(1.0)).ceil() as usize + 2;
-    let probe = match text.char_indices().nth(most) {
-        Some((cut, _)) => &text[..cut],
-        None => text,
-    };
-    let mut line = shape(probe)?;
-    if f32::from(line.width) <= max_px {
-        if probe.len() == text.len() {
-            return Some(line);
-        }
-        // Narrower glyphs than any font has: measure the whole line.
-        line = shape(text)?;
-        if f32::from(line.width) <= max_px {
-            return Some(line);
-        }
+    fit_shaped_probe(
+        text,
+        line_probe(text, max_px, font_px),
+        max_px,
+        false,
+        shape,
+    )
+    .map(|(line, _)| line)
+}
+
+// Direct callers measure cuts on the stack. The inbox shares both layout
+// and cuts, and only copies a ShapedLine when it is ready to paint.
+trait FitShape {
+    fn line(&self) -> &gpui::ShapedLine;
+    fn with_cuts<R>(&self, visit: impl FnOnce(&text_cut::LineCuts) -> R) -> R;
+}
+
+impl FitShape for gpui::ShapedLine {
+    fn line(&self) -> &gpui::ShapedLine {
+        self
     }
-    let shaped = line.text.clone();
-    let cuts = text_cut::LineCuts::new(
+
+    fn with_cuts<R>(&self, visit: impl FnOnce(&text_cut::LineCuts) -> R) -> R {
+        visit(&line_cuts(self))
+    }
+}
+
+impl FitShape for Rc<MeasuredLine> {
+    fn line(&self) -> &gpui::ShapedLine {
+        &self.line
+    }
+
+    fn with_cuts<R>(&self, visit: impl FnOnce(&text_cut::LineCuts) -> R) -> R {
+        // Bound additional retained measurements for unusually long text.
+        if self.line.text.len() > 2048 {
+            return visit(&line_cuts(&self.line));
+        }
+        visit(self.cuts.get_or_init(|| line_cuts(&self.line)))
+    }
+}
+
+fn line_cuts(line: &gpui::ShapedLine) -> text_cut::LineCuts {
+    text_cut::LineCuts::new(
         line.runs.iter().flat_map(|run| {
             run.glyphs
                 .iter()
                 .map(|glyph| (glyph.index, f32::from(glyph.position.x)))
         }),
         f32::from(line.width),
-        shaped.len(),
-    );
-    let mut room = max_px - f32::from(shape("…")?.width);
-    // The whole line does not fit: the cut is before its end.
-    let mut before = shaped.len();
-    loop {
-        let kept = text_cut::kept(&shaped[..cuts.fit(room, before)]);
-        // No space or punctuation before the ellipsis: "Friday…".
-        let cut = shape(&present::ellipsis(kept))?;
-        if kept.is_empty() || f32::from(cut.width) <= max_px {
-            return Some(cut);
-        }
-        // Kerning made the cut line wider than its prefix was inside the
-        // whole line: take that much more off, and cut shorter than this.
-        room -= f32::from(cut.width) - max_px;
-        before = kept.len();
+        line.text.len(),
+    )
+}
+
+fn fit_shaped_probe<S: FitShape>(
+    text: &str,
+    probe: &str,
+    max_px: f32,
+    keep_probe: bool,
+    shape: impl Fn(&str) -> Option<S>,
+) -> Option<(S, Option<SharedString>)> {
+    let mut line = shape(probe)?;
+    let fallback = f32::from(line.line().width) <= max_px && probe.len() < text.len();
+    if fallback {
+        // This result depends on the full text beyond the cached probe.
+        line = shape(text)?;
     }
+    let keep_probe = keep_probe && !fallback;
+    if f32::from(line.line().width) <= max_px {
+        let source = keep_probe.then(|| line.line().text.clone());
+        return Some((line, source));
+    }
+
+    let shaped = &line.line().text;
+    let ellipsis_width = f32::from(shape("…")?.line().width);
+    line.with_cuts(|cuts| {
+        let mut room = max_px - ellipsis_width;
+        let mut before = shaped.len();
+        loop {
+            let kept = text_cut::kept(&shaped[..cuts.fit(room, before)]);
+            // No space or punctuation before the ellipsis: "Friday…".
+            let cut = shape(&present::ellipsis(kept))?;
+            let width = f32::from(cut.line().width);
+            if kept.is_empty() || width <= max_px {
+                return Some((cut, keep_probe.then(|| shaped.clone())));
+            }
+            // Kerning made the cut line wider than its prefix was inside the
+            // whole line: take that much more off, and cut shorter than this.
+            room -= width - max_px;
+            before = kept.len();
+        }
+    })
 }
 
 /// A line [`clip_shaped`] already shaped, drawn as it is.
@@ -11691,13 +11952,23 @@ fn reader_status_text(
         }))
 }
 
+struct WebHeaderAction {
+    label: &'static str,
+    inbox: gpui::WeakEntity<Inbox>,
+}
+
 fn expanded_message_header(
     theme: &Theme,
     message: &ConvMessage,
     columns: ReaderColumns,
     status: Option<ReaderStatusSlot<'_>>,
     marker: GroupingMarker<'_>,
-    (web_alpha, fill, metadata_below): (Option<f32>, u32, bool),
+    (web_alpha, fill, metadata_below, web_action): (
+        Option<f32>,
+        u32,
+        bool,
+        Option<WebHeaderAction>,
+    ),
     window: &Window,
 ) -> gpui::Div {
     let style = conversation_line_style(window, theme, px(theme.ui_px - 1.));
@@ -11708,13 +11979,18 @@ fn expanded_message_header(
     let now = now_unix();
     let date = present::relative_date(now, message.date_unix);
     let date_width = line_px_with_style(window, &sender_style, &date, FontWeight::NORMAL).ceil();
+    let web_alpha = web_action.as_ref().map(|_| 1.).or(web_alpha);
     let web = web_alpha.and_then(|_| {
         shape_ui_line(
             window,
             &style,
-            "web",
+            web_action.as_ref().map_or("web", |action| action.label),
             FontWeight::NORMAL,
-            Some(crate::theme::note_text(theme.dimmed, fill)),
+            Some(if web_action.is_some() {
+                crate::theme::ensure_all(theme.accent, &[fill], crate::theme::LINK_TEXT_CONTRAST)
+            } else {
+                crate::theme::note_text(theme.dimmed, fill)
+            }),
         )
     });
     let web_width = web.as_ref().map_or(0., |line| {
@@ -11855,6 +12131,30 @@ fn expanded_message_header(
     );
     // Only the leading clip changes width. The date sits at the padded
     // card edge throughout the slide, independently of either header measure.
+    let web = web.zip(web_alpha).map(|(tag, alpha)| {
+        let tag = div()
+            .opacity(alpha)
+            .child(paint_shaped_text(tag, line_height, false));
+        if let Some(WebHeaderAction { inbox, .. }) = web_action {
+            let id = message.id.clone();
+            tag.id(ElementId::from((
+                ElementId::from("web-view-action"),
+                id.clone(),
+            )))
+            .cursor(gpui::CursorStyle::PointingHand)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                let _ = inbox.update(cx, |inbox, cx| {
+                    window.focus(&inbox.focus);
+                    inbox.click_html_action(&id, Action::ToggleWebView, cx);
+                });
+                cx.stop_propagation();
+            })
+            .into_any_element()
+        } else {
+            tag.into_any_element()
+        }
+    });
     message_date_row(
         div()
             .w(px(columns.card_right()))
@@ -11872,11 +12172,7 @@ fn expanded_message_header(
                 .overflow_hidden()
                 .children(status.map(|slot| reader_status_text(theme, slot, status_width)))
                 .children(marker.map(|(label, _)| label))
-                .children(web.zip(web_alpha).map(|(tag, alpha)| {
-                    div()
-                        .opacity(alpha)
-                        .child(paint_shaped_text(tag, line_height, false))
-                }))
+                .children(web)
                 .child(paint_shaped_text(line, line_height, false))
         }),
     )
@@ -11950,6 +12246,15 @@ fn expanded_message(
                 frame.web.get(&message.id).and_then(|frame| frame.web_tag),
                 fill,
                 metadata_below,
+                frame
+                    .web
+                    .get(&message.id)
+                    .filter(|_| live.0)
+                    .and_then(|frame| frame.view_action(columns.card.width))
+                    .map(|label| WebHeaderAction {
+                        label,
+                        inbox: cx.entity().downgrade(),
+                    }),
             ),
             window,
         ))
@@ -12351,9 +12656,6 @@ fn web_message_body(
             }
         }
         Body::Web(picture) => {
-            let accent = picture.last_row_color.map_or(theme.accent, |paper| {
-                crate::theme::ensure_all(theme.accent, &[paper], crate::theme::MARK_CONTRAST)
-            });
             let continuation = picture.clipped.then(|| {
                 let id = message.id.clone();
                 crate::render::web_continuation_row(
@@ -12393,12 +12695,33 @@ fn web_message_body(
                     folds.columns.card.width,
                     folds.fill,
                     theme.dimmed,
-                    live.then_some((&message.id, accent)),
+                    live.then_some(message.id.as_str()),
                     continuation,
+                    (
+                        web.pan_left,
+                        (live && web.pan_focused).then_some(theme.accent),
+                    ),
                 ))
+                .when(picture.wide && live, |snapshot| {
+                    let wheel = message.id.clone();
+                    let focus = message.id.clone();
+                    snapshot
+                        .on_scroll_wheel(cx.listener(move |inbox, event, _, cx| {
+                            inbox.scroll_wide_web(&wheel, event, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |inbox, _, window, cx| {
+                                if inbox.focus_wide_web(&focus, cx) {
+                                    window.focus(&inbox.focus);
+                                    cx.stop_propagation();
+                                }
+                            }),
+                        )
+                })
                 .when(picture.clipped && live, |snapshot| {
                     let geometry = web.snapshot_geometry.clone();
-                    let height = picture.height * folds.columns.card.width / picture.width;
+                    let height = picture.display_height(folds.columns.card.width);
                     snapshot.child(
                         gpui::canvas(
                             move |bounds, window, _| {
@@ -12802,13 +13125,14 @@ fn html_sections(
 pub(crate) fn gmail_reply_geometry(
     body: &HtmlBody,
     snapshot: &crate::render::webview::Snapshot,
+    card: f32,
 ) -> [(f32, f32); 2] {
     use gpui::{VisualTestContext, point, size};
 
     let (mut app, inbox) = tests::pending_inbox();
     let entity = inbox.root(&mut app).unwrap();
     let mut app = VisualTestContext::from_window(*inbox, &app);
-    let width = snapshot.width + CONVERSATION_RULE_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
+    let width = card + CONVERSATION_RULE_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
     let columns = ReaderColumns::split(width, 15.);
     [false, true].map(|web| {
         let measured = Rc::new(Cell::new(None));
@@ -12841,6 +13165,7 @@ pub(crate) fn gmail_reply_geometry(
                                 theme.dimmed,
                                 None,
                                 None,
+                                (0., None),
                             )))
                         })
                         .children(html_sections(
@@ -13519,6 +13844,7 @@ struct StatusLabels {
 }
 
 struct StatusLabelsFrame {
+    pan_focused: bool,
     current: StatusLabel,
     outgoing: Option<(StatusLabel, f32)>,
     count_fade: Option<(String, f32)>,
@@ -13554,6 +13880,7 @@ impl StatusLabels {
             }
         }
         StatusLabelsFrame {
+            pan_focused: false,
             current: next,
             count_fade: self
                 .count_fade
@@ -13655,7 +13982,12 @@ fn status_bar(
     let (padding, gap) = if width < 420. { (8., 6.) } else { (14., 12.) };
     let readout_room = frame_readout.as_ref().map_or(0., |(width, _)| width + gap);
     let width = width - readout_room;
-    let mode_width = bar_px(window, session.mode_label(), size, mono);
+    let mode = if labels.pan_focused {
+        "wide"
+    } else {
+        session.mode_label()
+    };
+    let mode_width = bar_px(window, mode, size, mono);
     let dot_width = bar_px(window, "·", size, ui);
     let outage = session.worker_outage();
     let details_opacity = labels.details_opacity();
@@ -13863,7 +14195,7 @@ fn status_bar(
                 } else {
                     theme.dimmed
                 }))
-                .child(session.mode_label().to_string()),
+                .child(mode),
         )
         .when(!narrow, |bar| {
             bar.child(div().flex_none().text_color(rgb(theme.dimmed)).child("·"))
@@ -14036,6 +14368,11 @@ fn overlay_live_draft(
     draft.cc = cc;
     draft.bcc = bcc;
     draft.subject = snap.subject;
+    draft.unavailable_attachments = snap
+        .attachments
+        .into_iter()
+        .filter_map(|file| file.missing.then_some(file.path))
+        .collect();
     draft.body = snap.body;
     draft.from = snap.from;
     draft.reply_context = snap.reply_context;
@@ -15236,6 +15573,83 @@ mod tests {
     use unicode_segmentation::UnicodeSegmentation;
 
     #[test]
+    fn fitted_lines_follow_the_width_text_font_and_color() {
+        use super::{FITTED, FitLimit, LineQuery, LineStyle, clip_shaped};
+        use gpui::{Context, FontWeight, Render, TestAppContext, TextStyle, Window, px};
+
+        struct Empty;
+        impl Render for Empty {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let mut app = TestAppContext::single();
+        app.add_window(|window, _| {
+            FITTED.with_borrow_mut(|cache| cache.clear());
+            let style = TextStyle {
+                font_size: px(10.).into(),
+                ..TextStyle::default()
+            };
+            let large = TextStyle {
+                font_size: px(18.).into(),
+                ..style.clone()
+            };
+            let fit = |style, text, width, weight, color| {
+                clip_shaped(window, style, text, width, weight, Some(color)).unwrap()
+            };
+            let text = "a longer subject";
+            let normal = FontWeight::NORMAL;
+            let wide = fit(&style, text, 110., normal, 0xffffff);
+            let narrow = fit(&style, text, 54., normal, 0xffffff);
+            assert_eq!(wide.text, text);
+            assert!(narrow.text.ends_with('…'));
+            assert!(narrow.width <= px(54.));
+            assert_eq!(fit(&style, text, 110., normal, 0xffffff).text, text);
+            assert!(
+                fit(&large, text, 110., normal, 0xffffff)
+                    .text
+                    .ends_with('…')
+            );
+            assert_eq!(fit(&style, "edited", 110., normal, 0xffffff).text, "edited");
+            fit(&style, text, 110., normal, 0xaaaaaa);
+            fit(&style, text, 110., FontWeight::BOLD, 0xffffff);
+            // The test shaper measures both weights alike. Verify both
+            // variants, and both colors, still get their own fitted line.
+            FITTED.with_borrow_mut(|cache| {
+                assert_eq!(
+                    cache
+                        .recent
+                        .values()
+                        .filter(|cached| cached.text == text)
+                        .count(),
+                    5
+                );
+                let style = LineStyle::new(window, &style, normal, Some(0xffffff));
+                let query = LineQuery::new(
+                    text,
+                    &style,
+                    style.fingerprint(),
+                    Some(FitLimit {
+                        width: 110_f32.to_bits(),
+                        has_suffix: false,
+                    }),
+                );
+                assert!(cache.get(query).is_some());
+                assert!(
+                    cache
+                        .get(LineQuery {
+                            text: "unrelated",
+                            ..query
+                        })
+                        .is_none()
+                );
+            });
+            Empty
+        });
+    }
+
+    #[test]
     fn later_batch_arrivals_paint_below_crossing_survivors() {
         use super::{ListChange, ListShift, ROW_PX, batch_slider_slot};
 
@@ -16187,6 +16601,7 @@ mod tests {
             server_draft: None,
             not_on_server: false,
             server_save_failed: false,
+            draft_attachment_notice: None,
         }
     }
 
@@ -16352,6 +16767,7 @@ mod tests {
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,
+            unavailable_attachments: Vec::new(),
             saved_text_digest: None,
             reply_context: None,
             forwarded: None,
@@ -17835,6 +18251,8 @@ mod tests {
         });
     }
 
+    mod fit_benchmark;
+
     fn require_nested_wayland() {
         use std::os::unix::fs::FileTypeExt;
         use std::path::PathBuf;
@@ -18157,7 +18575,7 @@ mod tests {
                             ReaderColumns::split(600., theme.ui_px),
                             None,
                             super::GroupingMarker::default(),
-                            (None, theme.surface, message.recipients.is_some()),
+                            (None, theme.surface, message.recipients.is_some(), None),
                             window,
                         )
                     });

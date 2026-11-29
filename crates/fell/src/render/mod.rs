@@ -144,7 +144,7 @@ impl Reader {
                 html,
                 width,
                 background,
-                fit_wide: false,
+                wide_device_scale: None,
             })
             .await;
             let _ = this.update(cx, |reader, cx| {
@@ -431,8 +431,9 @@ fn message_body(
                 f32::from(window.viewport_size().width),
                 palette.background,
                 palette.foreground,
-                Some(("fixture", palette.accent)),
+                Some("fixture"),
                 None,
+                (0., None),
             ))
         } else if reader.web_failed {
             body.child(
@@ -485,17 +486,21 @@ pub(crate) fn web_snapshot(
     width: f32,
     fill: u32,
     text: u32,
-    links: Option<(&str, u32)>,
+    links: Option<&str>,
     continuation: Option<gpui::AnyElement>,
+    (pan_left, pan_accent): (f32, Option<u32>),
 ) -> gpui::Div {
-    let height = snapshot.height * width / snapshot.width;
+    let drawn_width = snapshot.display_width(width);
+    let height = snapshot.display_height(width);
+    let offset =
+        (pan_left * drawn_width / snapshot.css_width).clamp(0., (drawn_width - width).max(0.));
     let image = div()
         .relative()
         .rounded_md()
         .overflow_hidden()
         .child(
             gpui::img(snapshot.image.clone())
-                .w(px(width))
+                .w(px(drawn_width))
                 .h(px(height))
                 .rounded_md()
                 .object_fit(gpui::ObjectFit::Fill),
@@ -514,17 +519,92 @@ pub(crate) fn web_snapshot(
                     )),
             )
         });
-    let image = if let Some((id, accent)) = links.filter(|_| !snapshot.links.is_empty()) {
-        image.child(native::SnapshotLinks {
+    let links = links
+        .filter(|_| !snapshot.links.is_empty())
+        .map(|id| native::SnapshotLinks {
             id: gpui::ElementId::from((gpui::ElementId::from("snapshot-links"), id.to_owned())),
             links: snapshot.links.clone(),
             width: snapshot.width,
             height,
-            drawn_width: width,
-            accent,
-        })
+            drawn_width,
+            wide_document: snapshot.wide.then(|| (Arc::from(id), snapshot.css_width)),
+        });
+    let image = if drawn_width > width + 0.5 {
+        let paper = snapshot.last_row_color.unwrap_or(fill);
+        let edge = |left: bool| {
+            let paper = gpui::Hsla {
+                a: 0.5,
+                ..gpui::Hsla::from(paint(paper))
+            };
+            let gradient = gpui::linear_gradient(
+                if left { 90. } else { 270. },
+                gpui::linear_color_stop(paper, 0.),
+                gpui::linear_color_stop(gpui::Hsla { a: 0., ..paper }, 1.),
+            );
+            let edge = div().absolute().top_0().bottom_0().w(px(18.)).bg(gradient);
+            if left { edge.left_0() } else { edge.right_0() }
+        };
+        let rail = (width - 12.).max(1.);
+        let thumb = (rail * width / drawn_width).clamp(rail.min(18.), rail);
+        let thumb_left = (rail - thumb) * offset / (drawn_width - width);
+        let ink =
+            if crate::theme::contrast(0x15161e, paper) >= crate::theme::contrast(0xffffff, paper) {
+                0x15161e
+            } else {
+                0xffffff
+            };
+        let track = crate::motion::mix(paper, ink, 0.18);
+        let neutral = crate::motion::mix(paper, ink, 0.68);
+        let thumb_color =
+            crate::theme::ensure_all(pan_accent.unwrap_or(neutral), &[track, paper], 3.);
+        div()
+            .relative()
+            .w(px(width))
+            .h(px(height))
+            .rounded_md()
+            .overflow_hidden()
+            .child(
+                image
+                    .absolute()
+                    .left(px(-offset))
+                    .top_0()
+                    .w(px(drawn_width))
+                    .h(px(height)),
+            )
+            .when(offset > 0.5, |card| card.child(edge(true)))
+            .when(offset < drawn_width - width - 0.5, |card| {
+                card.child(edge(false))
+            })
+            .children(links.map(|links| {
+                div()
+                    .absolute()
+                    .left(px(-offset))
+                    .top_0()
+                    .w(px(drawn_width))
+                    .h(px(height))
+                    .child(links)
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(6.))
+                    .bottom(px(5.))
+                    .w(px(rail))
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(paint(track))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(thumb_left))
+                            .w(px(thumb))
+                            .h_full()
+                            .rounded_full()
+                            .bg(paint(thumb_color)),
+                    ),
+            )
     } else {
-        image
+        image.children(links)
     };
     div().child(image).when(snapshot.clipped, |body| {
         body.child(continuation.unwrap_or_else(|| {

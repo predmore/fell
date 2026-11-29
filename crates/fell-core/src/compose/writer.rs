@@ -119,8 +119,8 @@ fn persist_mailbox_with_server(
     }
     if let Some(wake) = server {
         let receipt = super::server::queue(&store, folder, &draft, wake);
-        let failure = (receipt == SaveReceipt::ServerFailed)
-            .then(|| super::digest::sha256(mailbox.review.text.as_bytes()));
+        let failure =
+            (receipt == SaveReceipt::ServerFailed).then(|| draft.saved_edit_digest(review));
         // A queued server save clears any earlier failure in its transaction.
         if !matches!(receipt, SaveReceipt::Server(_))
             && let Err(err) =
@@ -433,12 +433,14 @@ mod tests {
 
     #[test]
     fn a_superseded_inode_cannot_supply_an_outside_edit() {
-        let folder = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("draft");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("draft.md");
         let disk = DraftDisk {
-            folder: folder.path().into(),
+            folder,
             published: Arc::new(Mutex::new("".into())),
         };
-        let path = folder.path().join("draft.md");
         disk.publish("original publication".into()).unwrap();
 
         let read = disk.read_outside_edit_after_open(|| {
