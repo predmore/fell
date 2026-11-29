@@ -9595,6 +9595,80 @@ mod tests {
     }
 
     #[test]
+    fn undo_restores_both_sources_after_a_shared_folder_echo_split() {
+        for destination_already_on_sent in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.configure_account(&account, true).unwrap();
+            let (mut sent, echo) = sent_and_rewritten_echo();
+            sent.folders.push("INBOX".into());
+            if destination_already_on_sent {
+                sent.folders.push("Archive".into());
+            }
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            let mut inbox_copy = sent.clone();
+            inbox_copy.folders = vec!["INBOX".into()];
+            inbox_copy.remote_id = RemoteId("imap:1:11:INBOX".into());
+            echo_delta(&store, vec![root, inbox_copy, sent.clone(), echo.clone()]);
+            let thread = store
+                .thread_for_message(&account.id, &echo.headers.message_id)
+                .unwrap()
+                .unwrap();
+            let action = store
+                .move_thread(&account.id, &thread, "INBOX", "Archive")
+                .unwrap();
+
+            echo_delta(&store, vec![other]);
+            let folders = |source: &Message| {
+                store
+                    .message(&account.id, &source.headers.message_id)
+                    .unwrap()
+                    .unwrap()
+                    .folders
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            };
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            assert_eq!(
+                folders(&sent),
+                HashSet::from(["Sent".into(), "Archive".into()])
+            );
+            assert_eq!(folders(&echo), HashSet::from(["Archive".into()]));
+            for source in [&sent, &echo] {
+                assert_eq!(
+                    crate::actions::tombstoned_folders(
+                        &store.conn,
+                        &account.id,
+                        source.headers.message_id.as_str()
+                    )
+                    .unwrap(),
+                    ["INBOX"]
+                );
+            }
+
+            let moves = || {
+                let mut stmt = store.conn.prepare(
+                    "SELECT message_id, uid FROM server_outbox WHERE action_id = ?1 ORDER BY uid",
+                ).unwrap();
+                stmt.query_map([action.id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            };
+            assert_eq!(moves(), [("echo@x".into(), 3), ("sent@x".into(), 11)]);
+
+            let (_, restored) = store.undo_with_threads(&account.id).unwrap();
+            assert_eq!(restored.len(), 2);
+            assert!(moves().is_empty());
+            assert_eq!(folders(&sent), sent.folders.iter().cloned().collect());
+            assert_eq!(folders(&echo), echo.folders.iter().cloned().collect());
+        }
+    }
+
+    #[test]
     fn a_later_parent_does_not_restore_an_expunged_sent_echo_copy() {
         for lost_folder in ["INBOX", "Sent"] {
             let store = Store::open_in_memory().unwrap();

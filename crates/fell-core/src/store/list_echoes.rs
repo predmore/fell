@@ -799,9 +799,6 @@ fn split_echo(
         return Ok(false);
     }
     split_copies(conn, &account, &keeper_id, &alias_id)?;
-    for action in actions {
-        action.repoint(conn, &account, &keeper_id, &alias_id)?;
-    }
     let (unread, starred): (Option<bool>, Option<bool>) = conn
         .prepare_cached(
             "SELECT unread, starred FROM local_flag_intents
@@ -867,6 +864,9 @@ fn split_echo(
         "DELETE FROM message_aliases WHERE account_id = ?1 AND message_id = ?2",
         params![account.as_str(), alias_id],
     )?;
+    for action in actions {
+        action.repoint(conn, &account, &keeper_id, &alias_id)?;
+    }
     for id in &gone {
         super::delete_stored(conn, &account, id)?;
     }
@@ -1081,74 +1081,100 @@ fn route_folder_actions(
     if !super::copies::table_exists(conn, "local_action_messages")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT a.id, s.folders, s.after_folders
+    // Stores may have folder actions recorded before the destination was
+    // kept explicitly. Their visible before/after fields still describe adds.
+    let target = if crate::actions::filing_has_target(conn)? {
+        "s.target_folder"
+    } else {
+        "NULL"
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT DISTINCT a.id, s.folders, s.after_folders, {target}
          FROM local_folder_tombstones t JOIN local_actions a ON a.id = t.action_id
          JOIN local_action_messages s ON s.action_id = a.id AND s.message_id = t.message_id
          WHERE t.account_id = ?1 AND t.message_id = ?2 AND t.action_id > ?3
            AND a.undone = 0 AND s.removed = 0
          ORDER BY a.id",
-    )?;
+    ))?;
     let mut routed = Vec::new();
     for row in stmt.query_map(params![account.as_str(), keeper, floor], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
         ))
     })? {
-        let (id, before, after) = row?;
+        let (id, before, after, target) = row?;
         let before = split_field(&before);
         let after = split_field(&after);
-        let removed = |folder: &String| !after.contains(folder);
-        let owns_source = |owned: &HashSet<String>| {
-            before
-                .iter()
-                .filter(|folder| removed(folder))
-                .any(|folder| owned.contains(folder))
-        };
-        let keeper_moved = owns_source(&folders.keeper);
-        let alias_moved = owns_source(&folders.alias);
         let assign = |owned: &mut HashSet<String>| {
             let prior: Vec<_> = before
                 .iter()
                 .filter(|folder| owned.contains(*folder))
                 .cloned()
                 .collect();
+            let removed: Vec<_> = prior
+                .iter()
+                .filter(|folder| !folder_in(&after, folder))
+                .cloned()
+                .collect();
+            if removed.is_empty() {
+                return None;
+            }
+            owned.retain(|folder| !folder_in(&removed, folder));
             owned.extend(
                 after
                     .iter()
-                    .filter(|folder| !before.contains(folder))
+                    .filter(|folder| {
+                        !folder_in(&before, folder)
+                            || target
+                                .as_deref()
+                                .is_some_and(|target| target.eq_ignore_ascii_case(folder))
+                    })
                     .cloned(),
             );
-            let after: Vec<_> = after
+            let next: Vec<_> = after
                 .iter()
                 .filter(|folder| owned.contains(*folder))
                 .cloned()
                 .collect();
-            RoutedAction {
-                id,
+            Some(FilingUndo {
                 before: join_tokens(&prior),
-                after: join_tokens(&after),
-            }
+                after: join_tokens(&next),
+                removed,
+            })
         };
-        if keeper_moved {
-            assign(&mut folders.keeper);
-        }
-        if alias_moved {
-            let action = assign(&mut folders.alias);
-            if !keeper_moved {
-                routed.push(action);
-            }
+        let keeper = assign(&mut folders.keeper);
+        if let Some(alias) = assign(&mut folders.alias) {
+            routed.push(RoutedAction {
+                id,
+                keeper,
+                alias,
+                target,
+            });
         }
     }
     Ok(routed)
 }
 
-struct RoutedAction {
-    id: i64,
+fn folder_in(folders: &[String], name: &str) -> bool {
+    folders
+        .iter()
+        .any(|folder| folder.eq_ignore_ascii_case(name))
+}
+
+struct FilingUndo {
     before: String,
     after: String,
+    removed: Vec<String>,
+}
+
+struct RoutedAction {
+    id: i64,
+    keeper: Option<FilingUndo>,
+    alias: FilingUndo,
+    target: Option<String>,
 }
 
 impl RoutedAction {
@@ -1160,15 +1186,62 @@ impl RoutedAction {
         alias: &str,
     ) -> Result<()> {
         conn.prepare_cached(
-            "UPDATE local_action_messages SET message_id = ?3, folders = ?4, after_folders = ?5
+            "DELETE FROM local_action_aliases
+             WHERE action_id = ?1 AND canonical_message_id = ?2 AND message_id = ?3",
+        )?
+        .execute(params![self.id, keeper, alias])?;
+        let Some(own) = self.keeper else {
+            conn.prepare_cached(
+                "UPDATE local_action_messages SET message_id = ?3, folders = ?4, after_folders = ?5
+                 WHERE action_id = ?1 AND message_id = ?2",
+            )?
+            .execute(params![
+                self.id,
+                keeper,
+                alias,
+                self.alias.before,
+                self.alias.after
+            ])?;
+            conn.prepare_cached(
+                "UPDATE OR IGNORE local_folder_tombstones SET message_id = ?4
+                 WHERE account_id = ?1 AND action_id = ?2 AND message_id = ?3",
+            )?
+            .execute(params![account.as_str(), self.id, keeper, alias])?;
+            return Ok(());
+        };
+
+        conn.prepare_cached(
+            "UPDATE local_action_messages SET folders = ?3, after_folders = ?4
              WHERE action_id = ?1 AND message_id = ?2",
         )?
-        .execute(params![self.id, keeper, alias, self.before, self.after])?;
-        conn.prepare_cached(
-            "UPDATE OR IGNORE local_folder_tombstones SET message_id = ?4
-             WHERE account_id = ?1 AND action_id = ?2 AND message_id = ?3",
-        )?
-        .execute(params![account.as_str(), self.id, keeper, alias])?;
+        .execute(params![self.id, keeper, own.before, own.after])?;
+        // Ensure the optional destination column exists for older actions
+        // before the recovered snapshot writes through the normal action code.
+        if !crate::actions::filing_has_target(conn)? {
+            crate::actions::ensure_action_schema(conn)?;
+        }
+        crate::actions::save_recovered_filing(
+            conn,
+            account,
+            self.id,
+            alias,
+            self.alias.before,
+            self.alias.after,
+            self.target.as_deref(),
+        )?;
+        for folder in self.alias.removed {
+            conn.prepare_cached(
+                "INSERT OR IGNORE INTO local_folder_tombstones (account_id, action_id, message_id, folder)
+                 SELECT account_id, action_id, ?4, folder FROM local_folder_tombstones
+                 WHERE account_id = ?1 AND action_id = ?2 AND message_id = ?3 AND folder = ?5 COLLATE NOCASE",
+            )?.execute(params![account.as_str(), self.id, keeper, alias, folder])?;
+            if !folder_in(&own.removed, &folder) {
+                conn.prepare_cached(
+                    "DELETE FROM local_folder_tombstones
+                     WHERE account_id = ?1 AND action_id = ?2 AND message_id = ?3 AND folder = ?4 COLLATE NOCASE",
+                )?.execute(params![account.as_str(), self.id, keeper, folder])?;
+            }
+        }
         Ok(())
     }
 }
