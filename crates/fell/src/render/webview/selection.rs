@@ -34,6 +34,9 @@ struct ListMarker {
 impl ListMarker {
     fn resolve(self, depth: u8) -> Marker {
         let style = match self.style.as_str() {
+            "disc" => return Marker::Bullet(0),
+            "circle" => return Marker::Bullet(1),
+            "square" => return Marker::Bullet(2),
             "lower-alpha" | "lower-latin" => ListLabelStyle::LowerAlpha,
             "upper-alpha" | "upper-latin" => ListLabelStyle::UpperAlpha,
             "lower-roman" => ListLabelStyle::LowerRoman,
@@ -54,6 +57,14 @@ struct Run {
     text: String,
     rects: Vec<[f32; 4]>,
     rtl: bool,
+    carets: Option<Carets>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Carets {
+    pub rtl: bool,
+    /// Interior grapheme boundaries, as fractions of the run in reading order.
+    pub advances: Vec<f32>,
 }
 
 pub(crate) struct TextBlock {
@@ -65,6 +76,7 @@ pub(crate) struct Fragment {
     pub range: Range<usize>,
     pub rect: [f32; 4],
     pub rtl: bool,
+    pub carets: Option<Carets>,
 }
 
 /// The bitmap's text has UTF-8 offsets and raster-pixel rectangles. Drawing
@@ -116,10 +128,17 @@ impl SnapshotText {
                 let from = text.len();
                 text.push_str(&run.text);
                 let range = from..text.len();
+                let mut carets = run.carets.filter(|carets| {
+                    rects.len() == 1
+                        && carets.advances.first().is_some_and(|first| *first > 0.)
+                        && carets.advances.last().is_some_and(|last| *last < 1.)
+                        && carets.advances.windows(2).all(|pair| pair[0] < pair[1])
+                });
                 fragments.extend(rects.into_iter().map(|rect| Fragment {
                     rect,
                     range: range.clone(),
                     rtl: run.rtl,
+                    carets: carets.take(),
                 }));
             }
             if start < text.len() {
