@@ -790,12 +790,8 @@ impl<R: Clone> ListShift<R> {
             && offsets
                 .map(f32::abs)
                 .any(|dy| dy > 3.0 * row_height && dy <= reach);
-        self.reach = if self.gentle {
-            reach
-        } else {
-            self.reach.min(reach)
-        };
         if self.gentle {
+            self.reach = reach;
             self.transition.duration = PANE;
             self.first_frame.get_or_insert(self.ghosts.len());
         }
@@ -1644,6 +1640,33 @@ mod tests {
         let end = start + FADE;
         assert_eq!(shift.row("far", 0.0, h, None, end), RowMotion::STILL);
         assert!(!shift.running(end));
+    }
+
+    #[test]
+    fn a_short_viewport_keeps_the_default_batch_slide_reach() {
+        let now = Instant::now();
+        let height = 68.0;
+        let travel = 3.0 * height;
+        let viewport = 150.0;
+        let mut shift = ListShift::<()>::start(
+            &Motion::new(true),
+            vec![("survivor".into(), travel)],
+            vec![],
+            vec![],
+            viewport,
+            ListChange::BatchLeave { row_height: height },
+            now,
+        )
+        .unwrap()
+        .with_slide_offsets(height, Some(viewport), [travel].into_iter());
+        shift.begin_frame(now);
+        assert_eq!(
+            shift.batch_row("survivor", 0.0, false, now),
+            RowMotion {
+                dy: travel,
+                ..RowMotion::STILL
+            }
+        );
     }
 
     #[test]

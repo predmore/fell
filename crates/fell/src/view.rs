@@ -2520,7 +2520,7 @@ impl Inbox {
                     &self.motion,
                     now,
                     None,
-                    ReaderColumns::split(conv_width),
+                    ReaderColumns::split(conv_width, theme.ui_px),
                     Live(false),
                     &frame,
                     window,
@@ -18121,7 +18121,7 @@ mod tests {
                 inbox.conv_layout_current = true;
                 inbox.conv_scroll = gpui::ScrollHandle::new();
                 inbox.painted_reader = Some(ReaderLayout {
-                    columns: ReaderColumns::split(590.0),
+                    columns: ReaderColumns::split(590.0, inbox.theme.ui_px),
                     left: 410.0,
                     focus: 0.0,
                     message_cursor: inbox.session.messages.len() - 1,
