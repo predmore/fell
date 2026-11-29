@@ -1045,6 +1045,13 @@ mod tests {
             .any(|&[blue, green, red, alpha]| alpha == 255 && [red, green, blue] == rgb)
     }
 
+    // Link rectangles are stored in raster pixels, including WebKit's
+    // backing scale and any downsampling. Compare their CSS geometry.
+    fn css_rect(picture: &Snapshot, rect: [f32; 4]) -> [f32; 4] {
+        let css_per_pixel = picture.css_width / picture.width;
+        rect.map(|value| value * css_per_pixel)
+    }
+
     fn estimate_covers_snapshot(label: &str, mail: &fell_render::WebMail, width: i32) -> Snapshot {
         let picture = futures::executor::block_on(render(WebRequest {
             html: mail.page("light", |_| None),
@@ -1055,7 +1062,7 @@ mod tests {
         .unwrap()
         .unwrap_or_else(|| panic!("WebKit painted {label}"));
         let estimate = mail.estimated_height(width as f32);
-        let height = picture.height * width as f32 / picture.width;
+        let height = picture.display_height(width as f32);
         eprintln!("{label} ({width}px): {height}px snapshot, {estimate}px estimate");
         assert!(estimate >= height, "{label}: {estimate} < {height}");
         picture
@@ -1146,14 +1153,22 @@ mod tests {
                 .args(["-a", "--"])
                 .arg(&executable)
                 .env("GDK_BACKEND", "x11")
-                .env("LIBGL_ALWAYS_SOFTWARE", "1")
-                // Xvfb has no DRI device for the backing store's EGL probe.
-                .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS");
             command
         } else {
             std::process::Command::new(executable)
         };
+        // Match fell-dev's software fallback when DRM has no render node.
+        let has_render_node = std::fs::read_dir("/dev/dri").is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().as_encoded_bytes().starts_with(b"renderD"))
+        });
+        if no_display || !has_render_node {
+            command
+                .env("LIBGL_ALWAYS_SOFTWARE", "1")
+                .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
         let output = command
             .args(["--exact", test, "--nocapture"])
             .env(CHILD, "1")
@@ -1413,11 +1428,8 @@ mod tests {
             contains_display_color(&picture, [0x7a, 0x16, 0x3f]),
             "the reused snapshot uses a 360px CSS viewport",
         );
-        assert!(
-            picture.height >= 190.,
-            "placeholder height: {}",
-            picture.height
-        );
+        let height = picture.display_height(360.);
+        assert!(height >= 190., "placeholder height: {height}");
         let without_alt = fell_render::WebMail::prepare(
             r#"<style>@media (width:360px) { p { background:#7a163f; } }</style><p>Preview</p>
             <img src="https://cdn.example.test/width-only" width="300" alt="" style="display:block">"#,
@@ -1432,12 +1444,11 @@ mod tests {
             width="600" height="200000" style="display:block;min-height:200000px !important">"#,
         );
         let picture = estimate_covers_snapshot("oversized image with author minimum", &huge, 440);
+        let height = picture.display_height(440.);
+        let estimate = huge.estimated_height(440.);
         assert!(
-            (680. ..740.).contains(&picture.height)
-                && (0. ..=32.).contains(&(huge.estimated_height(440.) - picture.height)),
-            "snapshot: {}, estimate: {}",
-            picture.height,
-            huge.estimated_height(440.),
+            (680. ..740.).contains(&height) && (0. ..=32.).contains(&(estimate - height)),
+            "snapshot: {height}, estimate: {estimate}",
         );
 
         let calibration = [
@@ -1579,9 +1590,10 @@ mod tests {
                     .unwrap()
                     .unwrap_or_else(|| panic!("WebKit painted {label}"));
                     let estimate = mail.estimated_height(width as f32);
-                    let painted = picture.height * width as f32 / picture.width;
+                    let painted = picture.display_height(width as f32);
                     if label.starts_with("oversized") {
-                        assert_eq!(picture.width, width as f32, "{label}");
+                        assert_eq!(picture.css_width, width as f32, "{label}");
+                        assert!(picture.width >= picture.css_width, "{label}");
                     }
                     if label == "newsletter with grouped breakpoints" {
                         assert_eq!(
@@ -1590,7 +1602,8 @@ mod tests {
                         );
                     }
                     if matches!(label, "nested fixed cells" | "oversubscribed fixed cells") {
-                        assert_eq!(picture.width, width.max(668) as f32, "{label}");
+                        assert_eq!(picture.css_width, width.max(668) as f32, "{label}");
+                        assert!(picture.width >= picture.css_width, "{label}");
                     }
                     let delta = estimate - painted;
                     eprintln!(
@@ -1641,7 +1654,7 @@ mod tests {
             .unwrap()
             .expect("WebKit painted mail in dark mode");
             let estimate = mail.estimated_height(440.);
-            let height = picture.height * 440. / picture.width;
+            let height = picture.display_height(440.);
             assert!(estimate >= height, "{estimate}px < {height}px for {html}");
             picture
         };
@@ -1675,19 +1688,27 @@ mod tests {
         assert_eq!(personal.links.len(), 1);
         assert_eq!(personal.links[0].label, "Booked.");
         assert_eq!(personal.links[0].href, "https://example.test/");
-        let [[x, y, w, h]] = personal.links[0].rects.as_slice() else {
+        let [rect] = personal.links[0].rects.as_slice() else {
             panic!("expected one rectangle");
         };
-        assert_eq!(*x, 14.);
-        assert!(*y >= 12. && *w > 0. && *h > 0.);
+        let [x, y, w, h] = css_rect(&personal, *rect);
+        assert_eq!(x, 14.);
+        assert!(y >= 12. && w > 0. && h > 0.);
         let pixels = personal.image.as_bytes(0).unwrap().as_chunks::<4>().0;
         let width = personal.width as usize;
+        let scale = personal.width / personal.css_width;
+        let top_inset = (12. * scale).floor() as usize;
+        let left_inset = (14. * scale).floor() as usize;
         let surface = [0, 0, 0, 0];
-        assert!(pixels[..12 * width].iter().all(|pixel| *pixel == surface));
+        assert!(
+            pixels[..top_inset * width]
+                .iter()
+                .all(|pixel| *pixel == surface)
+        );
         assert!(
             pixels
                 .chunks_exact(width)
-                .all(|row| row[..14].iter().all(|pixel| *pixel == surface))
+                .all(|row| row[..left_inset].iter().all(|pixel| *pixel == surface))
         );
 
         check_colorless_rules();
@@ -1699,7 +1720,7 @@ mod tests {
             r#"<div style="height:1000px;background:#7a163f">A tall hero</div>"#,
         );
         let picture = estimate_covers_snapshot("solid hero", &hero, 440);
-        assert_eq!(picture.height, 1024.);
+        assert_eq!(picture.display_height(440.), 1024.);
         assert!(!picture.clipped);
 
         let tall = fell_render::WebMail::prepare(
@@ -1710,7 +1731,7 @@ mod tests {
         assert!(picture.clipped);
         assert!(picture.document_height >= 200_000.);
         assert_eq!(picture.last_row_color, Some(0xffffff));
-        assert_eq!(picture.height, SNAPSHOT_HEIGHT_LIMIT as f32);
+        assert_eq!(picture.display_height(440.), SNAPSHOT_HEIGHT_LIMIT as f32);
         assert!(contains_display_color(&picture, [0x7a, 0x16, 0x3f]));
         assert!(!contains_display_color(&picture, [0x3f, 0x16, 0x7a]));
 
@@ -1738,7 +1759,7 @@ mod tests {
             let mail = fell_render::WebMail::prepare(&format!(
                 r#"<body style="padding-bottom:{padding}px"><div style="height:96px">Padding probe</div></body>"#,
             ));
-            estimate_covers_snapshot("body padding", &mail, 360).height
+            estimate_covers_snapshot("body padding", &mail, 360).display_height(360.)
         };
         let default = padded(0);
         assert_eq!(padded(24) - default, 24.);
@@ -1824,10 +1845,11 @@ mod tests {
             targets,
             ["https://example.test/shown", "https://example.test/map"]
         );
-        let [[_, _, w, h]] = picture.links[1].rects.as_slice() else {
+        let [rect] = picture.links[1].rects.as_slice() else {
             panic!("image rectangle")
         };
-        assert_eq!((*w, *h), (80., 40.));
+        let [_, _, width, height] = css_rect(&picture, *rect);
+        assert_eq!((width, height), (80., 40.));
         assert_eq!(picture.links[1].label, "Map");
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
@@ -1871,13 +1893,14 @@ mod tests {
         assert!(picture.clipped);
         assert_eq!(picture.resume_heading.as_deref(), Some("Continue here"));
         assert_eq!(picture.links.len(), 2);
-        let fixed = picture.links[0].rects[0];
+        let height = picture.display_height(440.);
+        let fixed = css_rect(&picture, picture.links[0].rects[0]);
         assert!(
-            (fixed[1] + fixed[3] - (picture.height - 28.)).abs() <= 2.,
+            (fixed[1] + fixed[3] - (height - 28.)).abs() <= 2.,
             "{fixed:?}"
         );
-        let vh = picture.links[1].rects[0];
-        assert!((vh[1] - picture.height * 0.5).abs() <= 2., "{vh:?}");
+        let vh = css_rect(&picture, picture.links[1].rects[0]);
+        assert!((vh[1] - height * 0.5).abs() <= 2., "{vh:?}");
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
             "Below the capture"
@@ -1896,8 +1919,12 @@ mod tests {
             .into(),
             440,
         );
-        let [x, _, w, _] = gutter.links[0].rects[0];
-        assert_eq!(x + w, 416., "the scrollbar takes 24px of client width");
+        let [x, _, w, _] = css_rect(&gutter, gutter.links[0].rects[0]);
+        assert!(
+            (x + w - 416.).abs() <= 0.5,
+            "the scrollbar takes 24px of client width, link ends at {}",
+            x + w
+        );
     }
 
     fn check_author_colored_links() {
@@ -1919,10 +1946,12 @@ mod tests {
         }))
         .unwrap()
         .expect("author-coloured mail produced a snapshot");
-        assert_eq!(picture.width, 748.);
+        assert_eq!(picture.css_width, 748.);
+        assert!(picture.width >= picture.css_width);
         let bytes = picture.image.as_bytes(0).unwrap();
+        let stride = picture.width as usize * 4;
         assert_eq!(&bytes[..4], &[0xe2, 0xec, 0xf0, 0xff]);
-        assert_eq!(&bytes[747 * 4..748 * 4], &[255; 4]);
+        assert_eq!(&bytes[stride - 4..stride], &[255; 4]);
         let anchors: Vec<_> = picture
             .links
             .iter()
@@ -1932,8 +1961,8 @@ mod tests {
             anchors,
             ["https://example.test/left", "https://example.test/right"]
         );
-        assert_eq!(picture.links[0].rects[0][0], 14.);
-        assert_eq!(picture.links[1].rects[0][0], 564.);
+        assert_eq!(css_rect(&picture, picture.links[0].rects[0])[0], 14.);
+        assert_eq!(css_rect(&picture, picture.links[1].rects[0])[0], 564.);
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
             "Preferences"
@@ -1997,7 +2026,7 @@ mod tests {
                 );
                 assert!(closed.links.is_empty() && closed.fallback_links.is_empty());
                 let [(simple_fold_y, simple_height), (web_fold_y, web_height)] =
-                    crate::view::gmail_reply_geometry(&body, &closed);
+                    crate::view::gmail_reply_geometry(&body, &closed, width as f32);
                 let estimate = body
                     .web
                     .estimated_height_with_style(width as f32, Some(&style));
@@ -2033,10 +2062,11 @@ mod tests {
         );
         assert_eq!(closed.links.len(), 1);
         assert_eq!(closed.links[0].href, "https://harbor.test/map");
-        let [[_, _, width, height]] = closed.links[0].rects.as_slice() else {
+        let [rect] = closed.links[0].rects.as_slice() else {
             panic!("expected the CID image's link rectangle");
         };
-        assert_eq!((*width, *height), (80., 40.));
+        let [_, _, width, height] = css_rect(&closed, *rect);
+        assert_eq!((width, height), (80., 40.));
         assert!(closed.fallback_links.is_empty());
     }
 
@@ -2113,7 +2143,7 @@ mod tests {
                 body.web.page_with_style("light", Some(&style), |_| None),
                 432,
             );
-            let [native, web] = crate::view::gmail_reply_geometry(&body, &shot);
+            let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, 432.);
             assert_eq!(native, web);
             shot.height
         };
