@@ -192,7 +192,10 @@ def parent_alive():
         return False
     return want > 1 and os.getppid() == want
 
-lock = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+try:
+    lock = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+except OSError:
+    sys.exit(1)
 while True:
     if not parent_alive():
         sys.exit(0)
@@ -231,16 +234,26 @@ while parent_alive():
 sys.exit(0)
 ' "$STATE/ports/.lock" "$go" "$stop" "$mypid" &
   VNC_LOCK_PY=$!
-  # read can fail with EINTR when another clone is started. Retry while the
-  # helper is alive; a dead helper must not leave us blocked on the fifo.
-  while ! read -r _ < "$go"; do
+  # Opening a fifo for read blocks until a writer exists. Read-write opens
+  # immediately, so a helper that exits first cannot leave us stuck here.
+  exec 7<>"$go" || {
+    kill "$VNC_LOCK_PY" 2>/dev/null || true
+    wait "$VNC_LOCK_PY" 2>/dev/null || true
+    VNC_LOCK_PY=
+    rm -f "$go" "$stop"
+    return 1
+  }
+  while true; do
+    if read -t 1 -r _ <&7; then break; fi
     if ! kill -0 "$VNC_LOCK_PY" 2>/dev/null; then
+      exec 7>&-
       wait "$VNC_LOCK_PY" 2>/dev/null || true
       VNC_LOCK_PY=
       rm -f "$go" "$stop"
       return 1
     fi
   done
+  exec 7>&-
   exec 8>"$stop"
   rm -f "$go" "$stop"
 }
@@ -421,7 +434,9 @@ vnc_destroy_machine() {
   [[ $m =~ ^[A-Za-z0-9-]+$ && $m != ports ]] || return 1
   if vnc_owner_pid_alive "$m"; then return 1; fi
   now=$(cat "$STATE/$m/info" 2>/dev/null || true)
-  if [[ -n $snapshot && $now != "$snapshot" ]]; then return 1; fi
+  # An empty snapshot is a real observation: destroy started before any
+  # record existed. A record written since then belongs to a new clone.
+  if [[ $now != "$snapshot" ]]; then return 1; fi
   machines=$(vnc_machine_list) || return 1
   if grep -Fqx -- "$m" <<<"$machines"; then
     if ! orb delete -f "$m" >/dev/null; then return 1; fi
@@ -429,7 +444,7 @@ vnc_destroy_machine() {
     if grep -Fqx -- "$m" <<<"$machines"; then return 1; fi
   fi
   now=$(cat "$STATE/$m/info" 2>/dev/null || true)
-  if [[ -n $snapshot && $now != "$snapshot" ]]; then return 1; fi
+  if [[ $now != "$snapshot" ]]; then return 1; fi
   if vnc_owner_pid_alive "$m"; then return 1; fi
   checkout=$(sed -n 's/^checkout=//p' "$STATE/$m/info" 2>/dev/null || true)
   rm -rf "${STATE:?}/$m"
