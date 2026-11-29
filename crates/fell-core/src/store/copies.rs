@@ -1018,7 +1018,12 @@ fn restore_move_membership(
     entry: &crate::outbox::OutboxEntry,
     verified: Option<(&str, u32, u32)>,
 ) -> Result<bool> {
-    let id = MessageId(entry.message_id.clone());
+    let id = MessageId(
+        entry
+            .source_message_id
+            .clone()
+            .unwrap_or_else(|| entry.message_id.clone()),
+    );
     let Some((stored, _)) = find_stored(conn, account, &id)? else {
         return Ok(false);
     };
@@ -1098,6 +1103,10 @@ fn restore_move_membership(
         }
     }
     write_folders(conn, account, &stored, &folders)?;
+    conn.prepare_cached(
+        "UPDATE server_outbox SET source_restored = 1 WHERE account_id = ?1 AND id = ?2",
+    )?
+    .execute(params![account.as_str(), entry.id])?;
     Ok(true)
 }
 

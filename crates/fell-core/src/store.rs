@@ -9889,6 +9889,265 @@ mod tests {
     }
 
     #[test]
+    fn sent_echo_move_keeps_its_original_after_the_source_uid_disappears() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.configure_account(&account, true).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo.clone()]);
+        let thread = store
+            .thread_for_message(&account.id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        store
+            .move_thread(&account.id, &thread, "INBOX", "Archive")
+            .unwrap();
+        let entry = crate::outbox::unfinished(&store, &account.id, true, None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(entry.source_message_id.as_deref(), Some("echo@x"));
+        // An older queue may only capture the original when replay binds the UID.
+        store
+            .conn
+            .execute(
+                "UPDATE server_outbox SET source_message_id = NULL WHERE id = ?1",
+                [entry.id],
+            )
+            .unwrap();
+        assert_eq!(
+            crate::outbox::mark_moves_sent(
+                &store,
+                &account.id,
+                &[(entry.id, 3)],
+                ("INBOX", 1),
+                "Archive",
+                (1, 103)
+            )
+            .unwrap(),
+            [entry.id]
+        );
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    messages: vec![other],
+                    removals: vec![crate::backend::FolderRemoval {
+                        mailbox: "INBOX".into(),
+                        folder: "INBOX".into(),
+                        kind: crate::backend::RemovalKind::Vanished {
+                            uidvalidity: 1,
+                            ranges: vec![(3, 3)],
+                        },
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        let owner = store
+            .conn
+            .query_row(
+                "SELECT message_id FROM server_outbox WHERE id = ?1",
+                [entry.id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(owner, "echo@x");
+        crate::outbox::settle(
+            &store,
+            &account.id,
+            &entry,
+            Some(("INBOX", 1, 3)),
+            Some("Archive"),
+            crate::outbox::Outcome::Done {
+                placed: (1, 103),
+                uidplus: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            copies::fetched_source(
+                &store.conn,
+                &account.id,
+                &RemoteId("imap:1:103:Archive".into())
+            )
+            .unwrap(),
+            Some(("echo@x".into(), "echo@x".into()))
+        );
+        store.undo(&account.id).unwrap();
+        let reverse = crate::outbox::unfinished(&store, &account.id, true, None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            (reverse.message_id.as_str(), reverse.uid),
+            ("echo@x", Some(103))
+        );
+    }
+
+    #[test]
+    fn sent_echo_legacy_reverse_needs_unique_move_history_before_it_can_replay() {
+        for history in [0, 1, 2] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.configure_account(&account, true).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent, echo]);
+            crate::actions::ensure_action_schema(&store.conn).unwrap();
+            let now = crate::outbox::now_unix();
+            for action_id in 1..=history {
+                store.conn.execute(
+                    "INSERT INTO local_actions (id, account_id, kind, summary, undone, created_unix)
+                     VALUES (?1, 'a1', 'move', 'Move', 1, ?2)",
+                    params![action_id, now],
+                ).unwrap();
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO server_outbox (account_id, kind, state, action_id, message_id,
+                        source_message_id, source_folder, target_folder, created_unix)
+                     VALUES ('a1', 'move', 'done', ?1, 'sent@x', 'echo@x', 'Archive', 'INBOX', ?2)",
+                        params![action_id, now],
+                    )
+                    .unwrap();
+            }
+            store
+                .conn
+                .execute(
+                    "INSERT INTO server_outbox (account_id, kind, state, message_id,
+                    source_folder, target_folder, created_unix)
+                 VALUES ('a1', 'move', 'pending', 'sent@x', 'INBOX', 'Archive', ?1)",
+                    [now],
+                )
+                .unwrap();
+            echo_delta(&store, vec![other]);
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            let reverse = crate::outbox::unfinished(&store, &account.id, true, None)
+                .unwrap()
+                .remove(0);
+            if history == 1 {
+                assert_eq!(reverse.message_id, "echo@x");
+                assert_eq!(reverse.source_message_id.as_deref(), Some("echo@x"));
+                assert!(reverse.error.is_empty());
+            } else {
+                assert_eq!(reverse.error, crate::outbox::UNIDENTIFIED_SPLIT_MOVE);
+            }
+        }
+    }
+
+    #[test]
+    fn sent_echo_undo_restores_the_successful_copy_after_a_partial_move_failure() {
+        use crate::outbox::{DropReason, MoveSource, Outcome};
+
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.configure_account(&account, true).unwrap();
+        let (mut sent, echo) = sent_and_rewritten_echo();
+        sent.folders.extend(["INBOX".into(), "Archive".into()]);
+        let mut inbox = sent.clone();
+        inbox.folders = vec!["INBOX".into()];
+        inbox.remote_id = RemoteId("imap:1:11:INBOX".into());
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, inbox, sent.clone(), echo.clone()]);
+        let thread = store
+            .thread_for_message(&account.id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        store
+            .move_thread(&account.id, &thread, "INBOX", "Archive")
+            .unwrap();
+        let entries = crate::outbox::unfinished(&store, &account.id, true, None).unwrap();
+        assert_eq!(entries.len(), 2);
+        let moved = entries.iter().find(|entry| entry.uid == Some(3)).unwrap();
+        let failed = entries.iter().find(|entry| entry.uid == Some(11)).unwrap();
+        crate::outbox::mark_moves_sent(
+            &store,
+            &account.id,
+            &[(moved.id, 3), (failed.id, 11)],
+            ("INBOX", 1),
+            "Archive",
+            (1, 103),
+        )
+        .unwrap();
+        crate::outbox::settle(
+            &store,
+            &account.id,
+            moved,
+            Some(("INBOX", 1, 3)),
+            Some("Archive"),
+            Outcome::Done {
+                placed: (1, 103),
+                uidplus: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            crate::outbox::give_up_move(
+                &store,
+                &account.id,
+                failed,
+                MoveSource::Present,
+                Some(("INBOX", (1, 11)))
+            )
+            .unwrap(),
+            Some(DropReason::MoveRestored)
+        );
+        assert!(
+            crate::actions::tombstoned_folders(&store.conn, &account.id, "sent@x")
+                .unwrap()
+                .is_empty()
+        );
+
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    messages: vec![other],
+                    settle: crate::backend::Settle::All,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        let folders = |id| {
+            store
+                .message(&account.id, id)
+                .unwrap()
+                .unwrap()
+                .folders
+                .into_iter()
+                .collect::<HashSet<_>>()
+        };
+        let sent_folders: HashSet<_> = sent.folders.into_iter().collect();
+        assert_eq!(folders(&sent.headers.message_id), sent_folders);
+        assert_eq!(
+            folders(&echo.headers.message_id),
+            HashSet::from(["Archive".into()])
+        );
+        assert_eq!(
+            crate::actions::tombstoned_folders(&store.conn, &account.id, "echo@x").unwrap(),
+            ["INBOX"]
+        );
+
+        store.undo(&account.id).unwrap();
+        assert_eq!(folders(&sent.headers.message_id), sent_folders);
+        assert_eq!(
+            folders(&echo.headers.message_id),
+            HashSet::from(["INBOX".into()])
+        );
+        let reverses = crate::outbox::unfinished(&store, &account.id, true, None).unwrap();
+        assert_eq!(reverses.len(), 1);
+        assert_eq!(
+            (reverses[0].message_id.as_str(), reverses[0].uid),
+            ("echo@x", Some(103))
+        );
+    }
+
+    #[test]
     fn a_placed_echo_keeps_its_folder_after_the_joined_tombstone_disappears() {
         let store = Store::open_in_memory().unwrap();
         let account = account();

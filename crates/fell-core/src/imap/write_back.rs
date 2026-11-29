@@ -1272,6 +1272,14 @@ impl Pass<'_> {
         let entry = &entries[index];
         // Undo's reverse of a row that had not settled: the copy to move
         // back is the one that row placed.
+        if entry.error == outbox::UNIDENTIFIED_SPLIT_MOVE {
+            let reason = if entry.action_id.is_none() {
+                DropReason::UnconfirmedReverse
+            } else {
+                DropReason::NotFound
+            };
+            return self.drop_row(index, reason, &entry.error);
+        }
         let recorded_copy = entry.uidvalidity.zip(entry.uid);
         let reversal = entry
             .reverses
