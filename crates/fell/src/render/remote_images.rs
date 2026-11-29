@@ -802,7 +802,7 @@ mod tests {
             r#"<img src="https://example.test/good"><img src="https://example.test/skipped">"#,
             r#"<img src="https://example.test/good"><img src="https://example.test/also-skipped">"#,
         ));
-        let data = "data:image/png;base64,AAAA";
+        let data = "data:image/jpeg;base64,AAAA";
         let (page, result) = inline_page_with(
             &mail,
             "light",
