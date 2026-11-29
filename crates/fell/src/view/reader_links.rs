@@ -25,6 +25,12 @@ pub(crate) struct Placement {
     pub visible: Cell<bool>,
     pub target: Arc<str>,
     pub preview: Option<LinkPreview>,
+    pub wide: RefCell<Option<WidePlacement>>,
+}
+
+pub(crate) struct WidePlacement {
+    pub message: Arc<str>,
+    pub span: (f32, f32),
 }
 
 #[derive(Default)]
@@ -228,6 +234,9 @@ impl Inbox {
             window.focus(&focus);
         }
         let (top, bottom) = place.line.get();
+        if let Some(wide) = place.wide.borrow().as_ref() {
+            self.reveal_wide_link(&wide.message, wide.span);
+        }
         let view = self.conv_scroll.bounds();
         let offset = f32::from(self.conv_scroll.offset().y);
         let max = f32::from(self.conv_scroll.max_offset().height);

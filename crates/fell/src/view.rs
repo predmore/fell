@@ -2972,6 +2972,7 @@ impl Inbox {
 
     /// A key goes straight to the destination while outgoing paint fades.
     fn settle_motion(&mut self) {
+        self.web_mail.settle_pans();
         self.reveal.cancel_pending();
         self.setup_exit = None;
         let now = self.motion.clock.now();
@@ -5092,6 +5093,26 @@ impl Inbox {
         if self.legacy_account_focus.take().is_some() {
             cx.notify();
         }
+        let mut pan_action = None;
+        if self.session.pane == Pane::Conversation
+            && self.session.overlay == Overlay::None
+            && self.session.chord.is_empty()
+            && let Some(key) = key_from(stroke)
+        {
+            if key == KeyId::Escape && self.web_mail.pan_focused() {
+                self.web_mail.pan_focus = None;
+                self.web_mail.settle_pans();
+                window.focus(&self.focus);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if key == self.session.keymap.leader {
+                self.web_mail.pan_focus = None;
+            } else {
+                pan_action = self.web_mail.pan_key(key);
+            }
+        }
         if self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.session.chord.is_empty()
@@ -5101,6 +5122,7 @@ impl Inbox {
         {
             match stroke.key.as_str() {
                 "tab" => {
+                    self.web_mail.settle_pans();
                     self.focus_message_links(stroke.modifiers.shift, window, cx);
                     cx.stop_propagation();
                     return;
@@ -5116,9 +5138,15 @@ impl Inbox {
                 _ => {}
             }
         }
-        let Some(key) = key_from(&event.keystroke) else {
+        let Some(mut key) = key_from(&event.keystroke) else {
             return;
         };
+        if self.session.pane == Pane::Conversation
+            && self.session.overlay == Overlay::None
+            && self.session.chord.is_empty()
+        {
+            key = self.web_mail.pan_scroll_key(key);
+        }
         self.reader_links.pending = None;
         self.reader_links.clear_hover();
         // A held key that started before a prompt appeared cannot confirm it.
@@ -5182,7 +5210,15 @@ impl Inbox {
         // belong to the message the reader can see.
         self.session.agent_notes.shortcuts_hidden = !self.note_in_view();
         self.refresh_settings_availability();
-        let step = self.session.on_key(key, page);
+        let step = if let Some(action) = pan_action {
+            self.session.count.clear();
+            Step {
+                action: Some(action),
+                ..Step::default()
+            }
+        } else {
+            self.session.on_key(key, page)
+        };
         self.session
             .dismiss_key_notice(previous_notice, step.undo || self.undos_in_flight > 0);
         if let Some(trace) = trace {
@@ -5284,6 +5320,9 @@ impl Inbox {
         if pane_before != Pane::Conversation && self.session.pane == Pane::Conversation {
             self.reader_entered_conversation();
         }
+        if self.session.pane != Pane::Conversation {
+            self.web_mail.pan_focus = None;
+        }
         if step.action == Some(Action::FocusLinks)
             && self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
@@ -5292,6 +5331,16 @@ impl Inbox {
         }
         if step.toggle_frame_times {
             self.toggle_frame_times(cx);
+        }
+        if let Some(action @ (Action::PanWebLeft | Action::PanWebRight)) = step.action {
+            self.pan_web(
+                if action == Action::PanWebLeft {
+                    -1.
+                } else {
+                    1.
+                },
+                cx,
+            );
         }
         if let Some(
             action @ (Action::ToggleWebView
@@ -5597,6 +5646,15 @@ impl Inbox {
     }
 
     fn focus_message(&mut self, index: usize) {
+        if self.web_mail.pan_focus.as_deref()
+            != self
+                .session
+                .messages
+                .get(index)
+                .map(|message| message.id.as_str())
+        {
+            self.web_mail.pan_focus = None;
+        }
         self.reader_took_over(true);
         self.session.leave_attachments();
         if self.session.pane != Pane::Conversation {
@@ -6087,6 +6145,7 @@ impl Inbox {
 
 impl Render for Inbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.web_mail.device_scale = window.scale_factor();
         self.track_inbox_visibility(window);
         if !self.session.loading
             && let Some(start) = self.cid_repair.take()
@@ -6532,7 +6591,10 @@ impl Render for Inbox {
             } else {
                 StatusLabel::new(&self.theme, &self.session, reply_check, width)
             };
-        let status_labels = self.status_labels.update(status, self.motion.motion, now);
+        let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
+        status_labels.pan_focused = self.session.pane == Pane::Conversation
+            && self.session.overlay == Overlay::None
+            && self.web_mail.pan_focused();
         let frame_readout = self.frame_readout.frame(self.motion.motion, now);
         self.update_link_focus(refreshing_body && self.body_refresh.is_empty(), window, cx);
         let (link_preview, link_fading) = self.reader_links.frame(
@@ -11880,13 +11942,23 @@ fn reader_status_text(
         }))
 }
 
+struct WebHeaderAction {
+    label: &'static str,
+    inbox: gpui::WeakEntity<Inbox>,
+}
+
 fn expanded_message_header(
     theme: &Theme,
     message: &ConvMessage,
     columns: ReaderColumns,
     status: Option<ReaderStatusSlot<'_>>,
     marker: GroupingMarker<'_>,
-    (web_alpha, fill, metadata_below): (Option<f32>, u32, bool),
+    (web_alpha, fill, metadata_below, web_action): (
+        Option<f32>,
+        u32,
+        bool,
+        Option<WebHeaderAction>,
+    ),
     window: &Window,
 ) -> gpui::Div {
     let style = conversation_line_style(window, theme, px(theme.ui_px - 1.));
@@ -11897,13 +11969,18 @@ fn expanded_message_header(
     let now = now_unix();
     let date = present::relative_date(now, message.date_unix);
     let date_width = line_px_with_style(window, &sender_style, &date, FontWeight::NORMAL).ceil();
+    let web_alpha = web_action.as_ref().map(|_| 1.).or(web_alpha);
     let web = web_alpha.and_then(|_| {
         shape_ui_line(
             window,
             &style,
-            "web",
+            web_action.as_ref().map_or("web", |action| action.label),
             FontWeight::NORMAL,
-            Some(crate::theme::note_text(theme.dimmed, fill)),
+            Some(if web_action.is_some() {
+                crate::theme::ensure_all(theme.accent, &[fill], crate::theme::LINK_TEXT_CONTRAST)
+            } else {
+                crate::theme::note_text(theme.dimmed, fill)
+            }),
         )
     });
     let web_width = web.as_ref().map_or(0., |line| {
@@ -12044,6 +12121,30 @@ fn expanded_message_header(
     );
     // Only the leading clip changes width. The date sits at the padded
     // card edge throughout the slide, independently of either header measure.
+    let web = web.zip(web_alpha).map(|(tag, alpha)| {
+        let tag = div()
+            .opacity(alpha)
+            .child(paint_shaped_text(tag, line_height, false));
+        if let Some(WebHeaderAction { inbox, .. }) = web_action {
+            let id = message.id.clone();
+            tag.id(ElementId::from((
+                ElementId::from("web-view-action"),
+                id.clone(),
+            )))
+            .cursor(gpui::CursorStyle::PointingHand)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                let _ = inbox.update(cx, |inbox, cx| {
+                    window.focus(&inbox.focus);
+                    inbox.click_html_action(&id, Action::ToggleWebView, cx);
+                });
+                cx.stop_propagation();
+            })
+            .into_any_element()
+        } else {
+            tag.into_any_element()
+        }
+    });
     message_date_row(
         div()
             .w(px(columns.card_right()))
@@ -12061,11 +12162,7 @@ fn expanded_message_header(
                 .overflow_hidden()
                 .children(status.map(|slot| reader_status_text(theme, slot, status_width)))
                 .children(marker.map(|(label, _)| label))
-                .children(web.zip(web_alpha).map(|(tag, alpha)| {
-                    div()
-                        .opacity(alpha)
-                        .child(paint_shaped_text(tag, line_height, false))
-                }))
+                .children(web)
                 .child(paint_shaped_text(line, line_height, false))
         }),
     )
@@ -12139,6 +12236,15 @@ fn expanded_message(
                 frame.web.get(&message.id).and_then(|frame| frame.web_tag),
                 fill,
                 metadata_below,
+                frame
+                    .web
+                    .get(&message.id)
+                    .filter(|_| live.0)
+                    .and_then(|frame| frame.view_action(columns.card.width))
+                    .map(|label| WebHeaderAction {
+                        label,
+                        inbox: cx.entity().downgrade(),
+                    }),
             ),
             window,
         ))
@@ -12540,9 +12646,6 @@ fn web_message_body(
             }
         }
         Body::Web(picture) => {
-            let accent = picture.last_row_color.map_or(theme.accent, |paper| {
-                crate::theme::ensure_all(theme.accent, &[paper], crate::theme::MARK_CONTRAST)
-            });
             let continuation = picture.clipped.then(|| {
                 let id = message.id.clone();
                 crate::render::web_continuation_row(
@@ -12582,12 +12685,33 @@ fn web_message_body(
                     folds.columns.card.width,
                     folds.fill,
                     theme.dimmed,
-                    live.then_some((&message.id, accent)),
+                    live.then_some(message.id.as_str()),
                     continuation,
+                    (
+                        web.pan_left,
+                        (live && web.pan_focused).then_some(theme.accent),
+                    ),
                 ))
+                .when(picture.wide && live, |snapshot| {
+                    let wheel = message.id.clone();
+                    let focus = message.id.clone();
+                    snapshot
+                        .on_scroll_wheel(cx.listener(move |inbox, event, _, cx| {
+                            inbox.scroll_wide_web(&wheel, event, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |inbox, _, window, cx| {
+                                if inbox.focus_wide_web(&focus, cx) {
+                                    window.focus(&inbox.focus);
+                                    cx.stop_propagation();
+                                }
+                            }),
+                        )
+                })
                 .when(picture.clipped && live, |snapshot| {
                     let geometry = web.snapshot_geometry.clone();
-                    let height = picture.height * folds.columns.card.width / picture.width;
+                    let height = picture.display_height(folds.columns.card.width);
                     snapshot.child(
                         gpui::canvas(
                             move |bounds, window, _| {
@@ -13030,6 +13154,7 @@ pub(crate) fn gmail_reply_geometry(
                                 theme.dimmed,
                                 None,
                                 None,
+                                (0., None),
                             )))
                         })
                         .children(html_sections(
@@ -13708,6 +13833,7 @@ struct StatusLabels {
 }
 
 struct StatusLabelsFrame {
+    pan_focused: bool,
     current: StatusLabel,
     outgoing: Option<(StatusLabel, f32)>,
     count_fade: Option<(String, f32)>,
@@ -13743,6 +13869,7 @@ impl StatusLabels {
             }
         }
         StatusLabelsFrame {
+            pan_focused: false,
             current: next,
             count_fade: self
                 .count_fade
@@ -13844,7 +13971,12 @@ fn status_bar(
     let (padding, gap) = if width < 420. { (8., 6.) } else { (14., 12.) };
     let readout_room = frame_readout.as_ref().map_or(0., |(width, _)| width + gap);
     let width = width - readout_room;
-    let mode_width = bar_px(window, session.mode_label(), size, mono);
+    let mode = if labels.pan_focused {
+        "wide"
+    } else {
+        session.mode_label()
+    };
+    let mode_width = bar_px(window, mode, size, mono);
     let dot_width = bar_px(window, "·", size, ui);
     let outage = session.worker_outage();
     let details_opacity = labels.details_opacity();
@@ -14063,7 +14195,7 @@ fn status_bar(
                 } else {
                     theme.dimmed
                 }))
-                .child(session.mode_label().to_string()),
+                .child(mode),
         )
         .when(!narrow, |bar| {
             bar.child(div().flex_none().text_color(rgb(theme.dimmed)).child("·"))
@@ -18438,7 +18570,7 @@ mod tests {
                             ReaderColumns::split(600., theme.ui_px),
                             None,
                             super::GroupingMarker::default(),
-                            (None, theme.surface, message.recipients.is_some()),
+                            (None, theme.surface, message.recipients.is_some(), None),
                             window,
                         )
                     });

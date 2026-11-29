@@ -3499,6 +3499,8 @@ impl Session {
                 }
             }
             Action::ToggleWebView
+            | Action::PanWebLeft
+            | Action::PanWebRight
             | Action::AllowMessageImages
             | Action::AllowSenderImages
             | Action::BlockSenderImages => {
