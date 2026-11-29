@@ -899,7 +899,13 @@ impl Frame {
                 .and_then(|images| images.pictures.as_ref())
                 .map(Arc::as_ptr)
         };
+        let same_outgoing = match (&self.outgoing, &other.outgoing) {
+            (Some(body), Some(other)) => body.same_as(other),
+            (None, None) => true,
+            _ => false,
+        };
         self.body.same_as(&other.body)
+            && same_outgoing
             && self.pan_left == other.pan_left
             && self.offer_wide == other.offer_wide
             && self.selected_wide == other.selected_wide
@@ -910,11 +916,11 @@ impl Frame {
             && self
                 .prompt
                 .as_ref()
-                .map(|prompt| (&prompt.incoming, prompt.raster_limited))
+                .map(|prompt| (&prompt.incoming, prompt.raster_limited, prompt.height))
                 == other
                     .prompt
                     .as_ref()
-                    .map(|prompt| (&prompt.incoming, prompt.raster_limited))
+                    .map(|prompt| (&prompt.incoming, prompt.raster_limited, prompt.height))
     }
 
     pub(super) fn has_continuation_row(&self) -> bool {
@@ -3500,6 +3506,63 @@ mod tests {
             fallback_links: Arc::default(),
             scroll_anchors: Arc::default(),
         }
+    }
+
+    #[test]
+    fn cached_search_preview_refreshes_when_the_web_placeholder_leaves() {
+        super::super::tests::with_pending_inbox(|inbox, _| {
+            split_view(inbox);
+            inbox.session.search.insert(Default::default()).editing = true;
+            let now = Instant::now();
+            let mut shown = Shown::new(Weak::new(), None, true, false, None);
+            shown.update(Body::Web(snapshot()), None, true, Motion::new(true), now);
+            let opening = shown.frame(now);
+            assert!(opening.opening_web());
+            // Exercise cache identity independently of the animation gate.
+            let mut web = HashMap::from([("newer".into(), opening)]);
+            let (opening_revision, _) = inbox
+                .search_preview_for((true, true), false, "Subject", &web)
+                .unwrap();
+
+            shown.finish_body_fade();
+            web.insert("newer".into(), shown.frame(now));
+            let (settled_revision, _) = inbox
+                .search_preview_for((true, true), false, "Subject", &web)
+                .unwrap();
+            assert_ne!(opening_revision, settled_revision);
+        });
+    }
+
+    #[test]
+    fn cached_search_preview_refreshes_when_the_image_prompt_height_changes() {
+        super::super::tests::with_pending_inbox(|inbox, _| {
+            split_view(inbox);
+            inbox.session.search.insert(Default::default()).editing = true;
+            let now = Instant::now();
+            let picture = snapshot();
+            let mut shown = Shown::new(Weak::new(), Some(picture.clone()), false, false, None);
+            shown.update(
+                Body::Web(picture),
+                Some(Prompt::Blocked { verified: true }),
+                true,
+                Motion::new(true),
+                now,
+            );
+            let opening = shown.frame(now + motion::FADE / 2);
+            let settled = shown.frame(now + motion::FADE);
+            assert!(opening.prompt.as_ref().unwrap().height < 1.);
+            assert_eq!(settled.prompt.as_ref().unwrap().height, 1.);
+            let mut web = HashMap::from([("newer".into(), opening)]);
+            let (opening_revision, _) = inbox
+                .search_preview_for((true, true), false, "Subject", &web)
+                .unwrap();
+
+            web.insert("newer".into(), settled);
+            let (settled_revision, _) = inbox
+                .search_preview_for((true, true), false, "Subject", &web)
+                .unwrap();
+            assert_ne!(opening_revision, settled_revision);
+        });
     }
 
     #[test]
