@@ -27,7 +27,7 @@ pub(super) struct ScrollAnchor {
 #[derive(Default)]
 pub(super) struct ReaderLanding {
     id: Option<String>,
-    position: Option<Pixels>,
+    position: Option<Rc<Cell<Pixels>>>,
 }
 
 impl ReaderLanding {
@@ -38,17 +38,15 @@ impl ReaderLanding {
 
     pub fn hold_position(&mut self, id: &str, y: Pixels) {
         self.id = Some(id.to_owned());
-        self.position = Some(y);
+        self.position = Some(Rc::new(Cell::new(y)));
     }
 
     pub fn preserves_position(&self) -> bool {
         self.position.is_some()
     }
 
-    pub fn shift_position(&mut self, delta: Pixels) {
-        if let Some(position) = &mut self.position {
-            *position += delta;
-        }
+    pub fn position(&self) -> Option<Rc<Cell<Pixels>>> {
+        self.position.clone()
     }
 
     pub fn anchor(
@@ -60,8 +58,8 @@ impl ReaderLanding {
         if self.id.as_deref() != id {
             self.hold(None);
         }
-        if let Some(y) = self.position {
-            anchor.y = y;
+        if let Some(y) = &self.position {
+            anchor.y = y.get();
             anchor.snap_headers = false;
         }
         (!gliding && self.id.is_some()).then_some(anchor)
@@ -478,7 +476,8 @@ impl NativeBodyProbes {
 #[derive(Clone)]
 pub(super) struct NativeScrollHold {
     pub bodies: Vec<NativeBodyProbes>,
-    pub adjustment: Rc<Cell<Option<Pixels>>>,
+    pub glide_adjustment: Option<Rc<Cell<Option<Pixels>>>>,
+    pub held_header: Option<Rc<Cell<Pixels>>>,
     pub keep_position: bool,
 }
 
@@ -712,7 +711,17 @@ impl gpui::Element for LandingHold {
         if native_adjustment.is_some()
             && let Some(native) = &self.native
         {
-            native.adjustment.set(Some(self.scroll.offset().y - offset));
+            let applied = self.scroll.offset().y;
+            if let Some(adjustment) = &native.glide_adjustment {
+                adjustment.set(Some(applied - offset));
+            }
+            if let Some(position) = &native.held_header
+                && let Some(header) = self.probe.get()
+            {
+                // Growth above the held header may have moved its layout
+                // by the same amount as the scroll offset.
+                position.set(window.layout_bounds(header).top() - bounds.top() + applied);
+            }
         }
         // What the scroll area drew at, once clamped, if it moved.
         let after = f32::from(self.scroll.offset().y);
@@ -1076,6 +1085,8 @@ mod tests {
             adjustment: Rc<Cell<Option<Pixels>>>,
             progress: f32,
             layered: bool,
+            later_header: bool,
+            landing: ReaderLanding,
         }
 
         impl gpui::Render for Reader {
@@ -1087,7 +1098,7 @@ mod tests {
                             (self.progress > 0.).then(|| Arc::downgrade(&self.pictures)),
                             self.progress,
                         ),
-                        self.progress < 1.,
+                        true,
                     )
                     .unwrap();
                 let native = div()
@@ -1119,22 +1130,53 @@ mod tests {
                 let body = LayoutProbe {
                     inner: div().child(native).into_any_element(),
                     slot: probes.body.clone(),
-                };
+                }
+                .into_any_element();
+                let selected = if self.later_header { 2 } else { 0 };
+                let header = self.landing.anchor(
+                    Some("reader"),
+                    ScrollAnchor {
+                        index: selected,
+                        y: px(0.),
+                        snap_headers: false,
+                        body_scroll: None,
+                    },
+                    false,
+                );
+                let held = header.map(|anchor| MessageProbes::new(anchor, 3, None));
                 let content = div()
                     .id("native-image-scroll")
                     .w(px(300.))
                     .h(px(200.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .child(div().h(px(80.)))
-                    .child(body)
-                    .child(div().h(px(300.)))
+                    .children(
+                        [
+                            div().h(px(80.)).into_any_element(),
+                            body,
+                            div().h(px(300.)).into_any_element(),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, child)| match &held {
+                            Some(hold) => hold.wrap(index, child),
+                            None => child,
+                        }),
+                    )
                     .into_any_element();
-                let mut hold =
-                    LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
+                let mut hold = match held {
+                    Some(hold) => hold.hold(content, self.scroll.clone(), px(0.), None),
+                    None => LandingHold::reveal(
+                        content,
+                        self.scroll.clone(),
+                        LayoutSlot::default(),
+                        None,
+                    ),
+                };
                 hold.native = Some(NativeScrollHold {
                     bodies: vec![probes],
-                    adjustment: self.adjustment.clone(),
+                    glide_adjustment: Some(self.adjustment.clone()),
+                    held_header: self.landing.position(),
                     keep_position: true,
                 });
                 hold
@@ -1156,41 +1198,30 @@ mod tests {
                 adjustment: adjustment.clone(),
                 progress: 0.,
                 layered,
+                later_header: y < -500.,
+                landing: ReaderLanding::default(),
             });
             cx.run_until_parked();
             scroll.set_offset(point(px(0.), px(y)));
-            let mut header = ReaderLanding::default();
-            header.hold_position("reader", px(y));
             let mut last = 0.;
             for &progress in frames {
-                // A wheel event changes where the old layout would be read.
-                let before = scroll.offset().y - px(8.);
-                scroll.set_offset(point(px(0.), before));
                 reader.update(cx, |reader, cx| {
+                    if last == 0. {
+                        let header = if reader.later_header { 500. } else { 0. };
+                        reader.landing.hold_position("reader", px(header + y));
+                    }
                     reader.progress = progress;
                     cx.notify();
                 });
                 cx.run_until_parked();
-                let change = px((progress - last) * 160.);
-                assert_eq!(scroll.offset().y, before - change);
-                let applied = adjustment.take().unwrap();
-                assert_eq!(applied, -change);
-                header.shift_position(applied);
-                let hold = header
-                    .anchor(
-                        Some("reader"),
-                        ScrollAnchor {
-                            index: 0,
-                            y: px(0.),
-                            snap_headers: false,
-                            body_scroll: None,
-                        },
-                        false,
-                    )
-                    .unwrap();
-                assert_eq!(hold.y, px(y - 160. * progress));
+                assert_eq!(scroll.offset().y, px(y - 160. * progress));
+                assert_eq!(adjustment.take(), Some(px((last - progress) * 160.)));
                 last = progress;
             }
+            reader.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            // The prompt can repaint after the last image adjustment.
+            assert_eq!(scroll.offset().y, px(y - 160.));
         }
     }
 }

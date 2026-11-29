@@ -3068,7 +3068,6 @@ impl Inbox {
         let Some(adjustment) = self.native_scroll_adjustment.take() else {
             return;
         };
-        self.landing.shift_position(adjustment);
         let adjustment = f32::from(adjustment);
         if let Some(glide) = &mut self.motion.conv_glide {
             glide.from += adjustment;
@@ -6290,6 +6289,7 @@ impl Inbox {
     }
 
     fn glide_conversation_for(&mut self, offset: f32, to: f32, duration: Duration, reach: f32) {
+        self.apply_native_scroll_adjustment();
         let from = self.motion.glide_from_conversation(offset);
         let x = self.conv_scroll.offset().x;
         self.conv_scroll.set_offset(point(x, px(to)));
@@ -6733,6 +6733,7 @@ impl Render for Inbox {
             newest_height: self.preview_card_height.clone(),
         });
         let first_preview_layout = self.first_preview_layout(panes.1);
+        let mut held_header = None;
         let anchor = if viewing_note {
             // Keep the note's top while message bodies finish loading.
             if self.motion.conv_glide.is_none() {
@@ -6743,7 +6744,11 @@ impl Render for Inbox {
         } else {
             self.growing_body_landing(now)
                 .or(arrival_anchor)
-                .or_else(|| self.hold_landing())
+                .or_else(|| {
+                    let anchor = self.hold_landing()?;
+                    held_header = self.landing.position();
+                    Some(anchor)
+                })
                 .or(first_preview_layout)
                 .or_else(|| {
                     anchor.or(note_anchor).map(|mut anchor| {
@@ -6904,7 +6909,12 @@ impl Render for Inbox {
             .collect();
         let native_scroll = (!native_bodies.is_empty()).then(|| NativeScrollHold {
             bodies: native_bodies,
-            adjustment: self.native_scroll_adjustment.clone(),
+            glide_adjustment: self
+                .motion
+                .conv_glide
+                .as_ref()
+                .map(|_| self.native_scroll_adjustment.clone()),
+            held_header,
             keep_position: reader_current
                 && preview_current
                 && self.conv_layout_current
