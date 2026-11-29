@@ -17,8 +17,10 @@ rust-version = "1.100"
 version = "0.1.0"
 
 # gpui 0.2.2 → zed-async-tar → xattr 0.2.3 fails on current libc (no ENOATTR on Linux).
+# gpui 0.2.2 sends a stale serial with a mouse-made Wayland selection (#483).
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+gpui = { path = "vendor/gpui" }
 
 [workspace.dependencies]
 fell-core = { path = "crates/fell-core", version = "0.1.0" }
