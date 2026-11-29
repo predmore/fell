@@ -1250,8 +1250,9 @@ fn check_snapshot_selection(wide: bool) {
     window.update(|_, cx| assert_eq!(cx.global::<OpenedLinks>().0[0].as_ref(), TARGET));
 }
 
-#[test]
-fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
+/// One message holding native paragraphs and a web view snapshot with
+/// "Web words", as a mixed body could.
+fn mixed_reader() -> (TestAppContext, VisualTestContext, ReaderSelection) {
     use crate::render::{
         web_snapshot,
         webview::{Snapshot, SnapshotText},
@@ -1324,6 +1325,12 @@ fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
     });
     let mut window = VisualTestContext::from_window(handle.into(), &app);
     window.update(|window, cx| window.draw(cx).clear());
+    (app, window, state)
+}
+
+#[test]
+fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
+    let (_app, mut window, state) = mixed_reader();
     assert!(state.start_visual("message", whole()));
     window.update(|window, cx| window.draw(cx).clear());
     state.set_visual_kind(VisualKind::Line);
@@ -1622,4 +1629,352 @@ fn a_reply_keeps_the_depth_of_one_quoted_web_view_paragraph() {
     );
     assert_eq!(state.text().as_deref(), Some("Arrives Monday"));
     assert_eq!(state.reply_text().as_deref(), Some("> Arrives Monday"));
+}
+
+#[test]
+fn j_stays_in_its_table_column_beside_a_taller_cell() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td>North</td><td>First<br>Second<br>Third</td></tr>\
+         <tr><td>South</td><td>End</td></tr></table>",
+    );
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("N"));
+    moved(&mut window, &state, Move::Down, 1);
+    // Down the column to "South", not into the taller cell beside it.
+    assert!(state.text().unwrap().ends_with("\nS"), "{:?}", state.text());
+}
+
+#[test]
+fn the_nearest_line_off_screen_is_nearest_on_screen_not_in_reading_order() {
+    let (_app, mut window, state) =
+        reader("<table><tr><td>Top<br>Middle<br>Bottom</td><td>Right</td></tr></table>");
+    let leaves = leaf_bounds(&state);
+    let lowest = leaves
+        .iter()
+        .map(|leaf| leaf.bottom())
+        .fold(px(0.), |a, b| a.max(b));
+    let below = Bounds {
+        origin: point(px(0.), lowest + px(200.)),
+        size: gpui::size(px(4000.), px(300.)),
+    };
+    assert!(state.start_visual("message", below));
+    window.update(|window, cx| window.draw(cx).clear());
+    // The left cell reaches lowest: its last line, "Bottom".
+    assert_eq!(state.text().as_deref(), Some("B"));
+}
+
+#[test]
+fn gg_and_capital_g_go_to_the_ends_of_the_message() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    assert_eq!(state.text().as_deref(), Some("First one.\n\nSecond one."));
+    moved(&mut window, &state, Move::MessageStart, 1);
+    assert_eq!(state.text().as_deref(), Some("F"));
+}
+
+#[test]
+fn a_right_click_with_nothing_selected_selects_the_word_and_opens_the_menu() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
+    let leaf = leaf_bounds(&state)[0];
+    let on_monday = point(x_of(&mut window, &state, 0, 11), leaf.top() + px(4.));
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: on_monday,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("Monday"));
+    assert!(state.menu_open());
+}
+
+#[test]
+fn j_reads_the_rest_of_a_table_cell_before_moving_down_the_column() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td><p>One</p><p>Two</p></td><td>Side</td></tr>\
+         <tr><td>Below</td><td>x</td></tr></table>",
+    );
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("O"));
+    moved(&mut window, &state, Move::Down, 1);
+    assert!(state.text().unwrap().ends_with('T'), "{:?}", state.text());
+}
+
+#[test]
+fn a_shift_drag_across_a_visual_anchor_keeps_its_character() {
+    let (_app, mut window, state) = reader("<p>ABCDE</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // Anchor on "C", head on "A".
+    moved(&mut window, &state, Move::Right, 2);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::Left, 2);
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let before_b = point(x_of(&mut window, &state, 0, 1), y);
+    let after_d = point(x_of(&mut window, &state, 0, 4), y);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: before_b,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_mouse_move(after_d, Some(MouseButton::Left), Modifiers::shift());
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: after_d,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+    });
+    assert_eq!(state.text().as_deref(), Some("CD"));
+}
+
+#[test]
+fn a_right_click_past_the_end_of_a_line_selects_nothing() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
+    let leaf = leaf_bounds(&state)[0];
+    let past_the_end = point(leaf.right() - px(4.), leaf.top() + px(4.));
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: past_the_end,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text(), None);
+    assert!(!state.menu_open());
+}
+
+#[test]
+fn paging_moves_the_head_by_distance_on_screen() {
+    let (_app, mut window, state) =
+        reader("<p>One.</p><p>Two.</p><p>Three.</p><p>Four.</p><p>Five.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    let leaves = leaf_bounds(&state);
+    // As far as the third paragraph is below the first.
+    let distance = leaves[2].top() - leaves[0].top();
+    let moved = window.update(|window, _| state.visual_page(distance, window));
+    let (before, after) = moved.unwrap();
+    assert_eq!(before.top(), leaves[0].top());
+    assert_eq!(after.top(), leaves[2].top());
+    // Past the end: the last line, not nothing.
+    let moved = window.update(|window, _| state.visual_page(px(10_000.), window));
+    assert_eq!(moved.map(|(_, after)| after.top()), Some(leaves[4].top()));
+    let moved = window.update(|window, _| state.visual_page(px(-10_000.), window));
+    assert_eq!(moved.map(|(_, after)| after.top()), Some(leaves[0].top()));
+}
+
+#[test]
+fn a_drag_from_the_gap_between_paragraphs_starts_at_the_edge_it_moves_toward() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
+    let leaves = leaf_bounds(&state);
+    assert!(
+        leaves[1].top() - leaves[0].bottom() > px(4.),
+        "a gap to press in"
+    );
+    // Down from the gap: it starts at the next paragraph, with no blank
+    // lines from the gap itself.
+    let in_gap = point(leaves[0].left() + px(4.), leaves[0].bottom() + px(2.));
+    let to = point(x_of(&mut window, &state, 1, 6), leaves[1].top() + px(4.));
+    drag(&mut window, in_gap, to);
+    assert_eq!(state.text().as_deref(), Some("Second"));
+    // Up from the gap: it ends at the paragraph above.
+    let to = point(x_of(&mut window, &state, 0, 6), leaves[0].top() + px(4.));
+    drag(&mut window, in_gap, to);
+    assert_eq!(state.text().as_deref(), Some("one."));
+}
+
+#[test]
+fn a_double_click_in_the_gap_between_paragraphs_selects_nothing() {
+    let (_app, mut window, state) = reader("<p>First line</p><p>Second line</p>");
+    let leaves = leaf_bounds(&state);
+    let in_gap = point(leaves[1].left() + px(4.), leaves[1].top() - px(2.));
+    click(&mut window, in_gap, 1);
+    click(&mut window, in_gap, 2);
+    assert_eq!(state.text(), None);
+}
+
+#[test]
+fn a_press_beside_text_outside_a_gap_starts_nothing() {
+    let (_app, mut window, state) = reader("<p>Only paragraph.</p>");
+    let leaf = leaf_bounds(&state)[0];
+    // Below the last paragraph there is no second one: not a gap.
+    let below = point(leaf.left() + px(4.), leaf.bottom() + px(4.));
+    drag(
+        &mut window,
+        below,
+        point(leaf.left() + px(40.), leaf.bottom() + px(8.)),
+    );
+    assert_eq!(state.text(), None);
+}
+
+#[test]
+fn paging_down_a_grid_table_keeps_to_the_column() {
+    let rows: String = (0..6)
+        .map(|row| format!("<tr><td>Left {row}</td><td>Right {row}</td></tr>"))
+        .collect();
+    let (_app, mut window, state) = reader(&format!("<table>{rows}</table>"));
+    let right = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .position(|leaf| leaf.text.as_ref() == "Right 0")
+            .unwrap()
+    };
+    let leaves = leaf_bounds(&state);
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // From "Left 0" over to "Right 0".
+    moved(&mut window, &state, Move::WordNext, 2);
+    assert_eq!(state.text().as_deref(), Some("Left 0\tR"));
+    let row = leaves[right + 2].top() - leaves[right].top();
+    let moved = window.update(|window, _| state.visual_page(row * 2., window));
+    assert!(moved.is_some());
+    // Two rows down, still in the right column.
+    let text = state.text().unwrap();
+    assert!(text.ends_with("Left 2\tR"), "{text:?}");
+}
+
+#[test]
+fn j_keeps_to_a_grid_column_from_a_cells_second_paragraph() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td>A</td><td><p>One</p><p>Two</p></td></tr>\
+         <tr><td>B</td><td></td></tr>\
+         <tr><td>C</td><td>Three</td></tr></table>",
+    );
+    let two = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .position(|leaf| leaf.text.as_ref() == "Two")
+            .unwrap()
+    };
+    let viewport = leaf_bounds(&state)[two];
+    assert!(state.start_visual("message", viewport));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("T"));
+    moved(&mut window, &state, Move::Down, 1);
+    // Down the right column to "Three", not across into "B".
+    assert!(state.text().unwrap().ends_with("\tT"), "{:?}", state.text());
+}
+
+#[test]
+fn a_drag_along_a_paragraph_gap_selects_nothing() {
+    let (_app, mut window, state) = reader("<p>First line</p><p>Second line</p>");
+    let leaves = leaf_bounds(&state);
+    let y = leaves[1].top() - px(2.);
+    drag(
+        &mut window,
+        point(leaves[1].left() + px(4.), y),
+        point(leaves[1].left() + px(40.), y),
+    );
+    assert_eq!(state.text(), None);
+}
+
+/// The middle of "words" in `mixed_reader`'s snapshot, on screen.
+fn web_words(state: &ReaderSelection) -> Point<Pixels> {
+    let web = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .find(|leaf| !leaf.keyed())
+            .map(|leaf| leaf.bounds)
+            .expect("the snapshot registers its text")
+    };
+    let scale = web.size.width / px(800.);
+    point(web.left() + px(512.) * scale, web.top() + px(32.) * scale)
+}
+
+#[test]
+fn v_leaves_a_selection_in_web_view_text_alone() {
+    let (_app, mut window, state) = mixed_reader();
+    click(&mut window, web_words(&state), 2);
+    assert_eq!(state.text().as_deref(), Some("words"));
+    // Visual mode can't walk web view text: `v` neither starts nor replaces
+    // the selection with one native character.
+    assert!(!state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.visual(), None);
+    assert_eq!(state.text().as_deref(), Some("words"));
+}
+
+#[test]
+fn shift_click_from_visual_lines_into_web_text_keeps_the_whole_anchor_line() {
+    let (_app, mut window, state) = mixed_reader();
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // The anchor mid-line, on "first"; the head at the line's start.
+    moved(&mut window, &state, Move::WordNext, 1);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::LineStart, 1);
+    state.set_visual_kind(VisualKind::Line);
+    assert_eq!(state.text().as_deref(), Some("Native first line."));
+    let on_web = web_words(&state);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: on_web,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: on_web,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+    });
+    let text = state.text().unwrap();
+    // The whole anchor line stays, not just from "first" on.
+    assert!(text.starts_with("Native first line."), "{text:?}");
+    assert!(text.contains("Web"), "{text:?}");
+}
+
+#[test]
+fn a_right_click_in_empty_web_view_space_selects_nothing() {
+    let (_app, mut window, state) = mixed_reader();
+    let web = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .find(|leaf| !leaf.keyed())
+            .map(|leaf| leaf.bounds)
+            .unwrap()
+    };
+    let scale = web.size.width / px(800.);
+    // Just under "words" (page y 20–44), in the snapshot's blank paper.
+    let blank = point(web.left() + px(512.) * scale, web.top() + px(50.) * scale);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: blank,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text(), None);
+    assert!(!state.menu_open());
+    // Beside "words" on its row, past the text's end.
+    let beside = point(web.left() + px(700.) * scale, web.top() + px(32.) * scale);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: beside,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text(), None);
+    assert!(!state.menu_open());
 }

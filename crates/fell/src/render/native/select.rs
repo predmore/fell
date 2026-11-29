@@ -593,6 +593,27 @@ impl Leaf {
         }
     }
 
+    /// Whether `position` is over this leaf's glyphs, not the blank space
+    /// past the end of a short line. Web view text answers from its
+    /// measured runs, as its I-beam does.
+    fn over_glyphs(&self, position: Point<Pixels>, window: &Window) -> bool {
+        if let Lines::Snapshot(layout) = &self.lines {
+            return layout.hit(position, true).is_some();
+        }
+        let count = self.line_count();
+        if count == 0 || position.y < self.bounds.top() || position.y >= self.bounds.bottom() {
+            return false;
+        }
+        let line = (f32::from(position.y - self.bounds.top()) / f32::from(self.line_height))
+            .floor()
+            .clamp(0., (count - 1) as f32) as usize;
+        if self.line_range(line).is_empty() {
+            return false;
+        }
+        let (shaped, origin) = self.shape(line, window);
+        position.x >= origin.x && position.x <= origin.x + shaped.layout().width
+    }
+
     /// The caret and the character under `position`. Above the leaf is its
     /// start and below it its end.
     fn hit(&self, position: Point<Pixels>, window: &Window) -> LineHit {
@@ -745,6 +766,10 @@ struct Press {
     /// Where in the text it was pressed: only a press on text can start a
     /// drag, and it starts there even if the text scrolls first.
     anchor: Option<TextPoint>,
+    /// A press in the gap between two paragraphs: the end of the one above
+    /// and the start of the one below. A drag starts at the edge it moves
+    /// toward, so the empty gap is never selected.
+    gap: Option<(TextPoint, TextPoint)>,
 }
 
 /// The right-click menu: where it opened, and its fade once drawn.
@@ -796,6 +821,23 @@ struct State {
     color: u32,
     /// Visual mode's mark on the head.
     head_color: u32,
+}
+
+/// How far a text element's I-beam reaches into the space around it:
+/// a little over half a paragraph gap, so the bands of neighbouring
+/// paragraphs meet and the pointer stays an I-beam across a
+/// sweep from one paragraph to the next.
+const CURSOR_BAND_PX: f32 = 14.;
+
+/// Where a text element at `bounds` shows the I-beam.
+pub(super) fn cursor_band(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds {
+        origin: point(bounds.left(), bounds.top() - px(CURSOR_BAND_PX)),
+        size: size(
+            bounds.size.width,
+            bounds.size.height + px(2. * CURSOR_BAND_PX),
+        ),
+    }
 }
 
 /// The width of visual mode's mark on the head.
@@ -1239,10 +1281,22 @@ impl State {
                         let after = visual::next_grapheme(&self.leaves[leaf].text, offset);
                         (self.point(leaf, offset), self.point(leaf, after))
                     });
+                // Whole lines into web view text become characters: the
+                // stationary end keeps its whole line, not just one point.
+                let anchor_line = self
+                    .current
+                    .as_ref()
+                    .filter(|current| !keyed && current.unit == Unit::Line)
+                    .and_then(|current| self.resolve(&current.anchor.0))
+                    .map(|(leaf, offset)| {
+                        let line = self.leaves[leaf].line_of(offset).1;
+                        (self.point(leaf, line.start), self.point(leaf, line.end))
+                    });
                 if let Some(current) = self.current.as_mut() {
                     current.head = head;
-                    if !keyed && current.unit == Unit::Line {
+                    if let Some(line) = anchor_line {
                         current.unit = Unit::Char;
+                        current.anchor = line;
                     }
                     if current.unit == Unit::Char {
                         current.inclusive = false;
@@ -1258,18 +1312,37 @@ impl State {
                     dragging: true,
                     group,
                     anchor: None,
+                    gap: None,
                 });
                 return;
             }
         }
         // Controls among the text (folds, files, buttons) are not text: a
         // gesture starts only on a text element.
-        let Some(at) = self.leaf_at(event.position, window) else {
+        // In the gap between two paragraphs, where the pointer is already an
+        // I-beam, a press is a drag waiting to start: a click or a double
+        // click there selects nothing.
+        let on_text = self.leaf_at(event.position, window);
+        if on_text.is_none()
+            && let Some((above, below)) = self.gap_at(event.position)
+        {
+            let end = self.leaves[above].text.len();
+            self.press = Some(Press {
+                origin: event.position,
+                dragging: false,
+                group: self.leaves[above].group.clone(),
+                anchor: Some(self.point(above, end)),
+                gap: Some((self.point(above, end), self.point(below, 0))),
+            });
+            return;
+        }
+        let Some(at) = on_text else {
             self.press = Some(Press {
                 origin: event.position,
                 dragging: false,
                 group: None,
                 anchor: None,
+                gap: None,
             });
             return;
         };
@@ -1286,6 +1359,7 @@ impl State {
                 dragging: false,
                 group,
                 anchor: Some(self.point(at, hit.caret)),
+                gap: None,
             });
             return;
         }
@@ -1302,11 +1376,81 @@ impl State {
             dragging: true,
             group,
             anchor: None,
+            gap: None,
         });
     }
 
     /// A new selection replaces the old one in place: the old highlight
     /// fades out under the new one.
+    /// The two text elements of one message that `position` lies between,
+    /// above and below, when the I-beam reaches across the gap: a gap
+    /// between paragraphs, not the space beside an image or a control.
+    fn gap_at(&self, position: Point<Pixels>) -> Option<(usize, usize)> {
+        // The two bands of I-beam either side of a gap meet across it.
+        let reach = px(2. * CURSOR_BAND_PX);
+        let within_x =
+            |bounds: Bounds<Pixels>| position.x >= bounds.left() && position.x <= bounds.right();
+        let nearest = |above: bool| {
+            (0..self.leaves.len())
+                .filter(|&at| {
+                    let leaf = &self.leaves[at];
+                    let gap = if above {
+                        position.y - leaf.bounds.bottom()
+                    } else {
+                        leaf.bounds.top() - position.y
+                    };
+                    leaf.keyed() && within_x(leaf.bounds) && gap >= px(0.) && gap <= reach
+                })
+                .min_by(|&a, &b| {
+                    let gap = |at: usize| {
+                        let bounds = self.leaves[at].bounds;
+                        f32::from(if above {
+                            position.y - bounds.bottom()
+                        } else {
+                            bounds.top() - position.y
+                        })
+                    };
+                    gap(a).total_cmp(&gap(b))
+                })
+        };
+        let (above, below) = (nearest(true)?, nearest(false)?);
+        let (upper, lower) = (self.leaves[above].bounds, self.leaves[below].bounds);
+        if self.leaves[above].group != self.leaves[below].group
+            || lower.top() - upper.bottom() > reach
+        {
+            return None;
+        }
+        Some((above, below))
+    }
+
+    /// Select the word under `position`, if it is over text.
+    fn select_word_at(&mut self, position: Point<Pixels>, window: &Window) {
+        let Some(at) = self.leaf_at(position, window) else {
+            return;
+        };
+        if !self.leaves[at].over_glyphs(position, window) {
+            return;
+        }
+        let hit = self.leaves[at].hit(position, window);
+        // The leaf's own word: web view text has its own word map.
+        let range = self.leaves[at].word_at(hit.under);
+        // A word, not a space or the full stop past a line's end.
+        if !self.leaves[at].text[range.clone()]
+            .chars()
+            .any(char::is_alphanumeric)
+        {
+            return;
+        }
+        let anchor = (self.point(at, range.start), self.point(at, range.end));
+        self.clear_for_replacement();
+        self.select(Selection {
+            head: anchor.1.clone(),
+            anchor,
+            unit: Unit::Word,
+            inclusive: false,
+        });
+    }
+
     fn clear_for_replacement(&mut self) {
         self.clear();
         self.arrive = true;
@@ -1317,6 +1461,7 @@ impl State {
         let Some(press) = self.press.as_mut() else {
             return false;
         };
+        let started = !press.dragging;
         if !press.dragging {
             const DRAG_THRESHOLD: f32 = 3.;
             let Some(start) = press.anchor.clone() else {
@@ -1325,6 +1470,11 @@ impl State {
             if (position - press.origin).magnitude() as f32 <= DRAG_THRESHOLD {
                 return false;
             }
+            let start = match &press.gap {
+                Some((_, below)) if position.y > press.origin.y => below.clone(),
+                Some((above, _)) => above.clone(),
+                None => start,
+            };
             press.dragging = true;
             DRAGGED.set(true);
             self.clear_for_replacement();
@@ -1335,7 +1485,10 @@ impl State {
                 inclusive: false,
             });
         }
+        // A drag that just started redraws even before its head moves, so
+        // a start at the reader's edge begins scrolling.
         self.follow_pointer(window)
+            || (started && self.press.as_ref().is_some_and(|press| press.dragging))
     }
 
     /// Move the head of a dragged selection to the pointer, which may have
@@ -1350,7 +1503,20 @@ impl State {
         let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) else {
             return false;
         };
-        let head = self.point(at, hit.caret);
+        let mut head = self.point(at, hit.caret);
+        // Still in the gap it started in: nothing is selected yet, so a
+        // drag along the gap does not take its paragraph break.
+        if let Some(gap) = &press.gap
+            && self.gap_at(position).is_some_and(|(above, below)| {
+                (
+                    self.point(above, self.leaves[above].text.len()),
+                    self.point(below, 0),
+                ) == *gap
+            })
+            && let Some(current) = self.current.as_ref()
+        {
+            head = current.anchor.0.clone();
+        }
         match self.current.as_mut() {
             Some(current) if current.head != head => {
                 current.head = head;
@@ -1788,7 +1954,15 @@ impl Highlight {
         let rects = match layout {
             Some(layout) if !on_break => {
                 let source = &text[line.clone()];
-                let start = head.start - line.start;
+                // A glyph after a soft hyphen the line left out is shaped
+                // from the hyphen's byte.
+                let start = head.start
+                    - if text[..head.start].ends_with(SOFT_HYPHEN) && head.start > line.start {
+                        SOFT_HYPHEN.len_utf8()
+                    } else {
+                        0
+                    };
+                let start = start - line.start;
                 let end = head.end.saturating_sub(line.start).min(source.len());
                 line_rects(layout, source, origin, line_height, (start, end.max(start)))
             }
@@ -2044,6 +2218,11 @@ impl Element for Scope {
                 }
                 MouseButton::Right => {
                     let mut state = state.0.borrow_mut();
+                    // Nothing selected: the word under the pointer is, as
+                    // in other text views, and the menu acts on it.
+                    if !state.has_text() && state.press.is_none() {
+                        state.select_word_at(event.position, window);
+                    }
                     if state.has_text() && state.press.is_none() {
                         state.menu = Some(Menu {
                             at: event.position,

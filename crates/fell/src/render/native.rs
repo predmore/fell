@@ -2681,6 +2681,8 @@ struct MailPrepaint {
     links: LinkControls,
     leaf: Option<usize>,
     hitbox: Option<gpui::Hitbox>,
+    /// The I-beam's reach, into the gaps around the text.
+    band: Option<gpui::Hitbox>,
 }
 
 impl IntoElement for MailText {
@@ -2800,6 +2802,9 @@ impl Element for MailText {
         let Some(id) = id else {
             return MailPrepaint::default();
         };
+        let band = select::active().then(|| {
+            window.insert_hitbox(select::cursor_band(bounds), gpui::HitboxBehavior::Normal)
+        });
         let hitbox =
             select::active().then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal));
         let leaf = select::register(id, || select::LeafParts {
@@ -2830,6 +2835,7 @@ impl Element for MailText {
             links,
             leaf,
             hitbox,
+            band,
         }
     }
 
@@ -2843,8 +2849,10 @@ impl Element for MailText {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(hitbox) = &prepainted.hitbox {
-            window.set_cursor_style(gpui::CursorStyle::IBeam, hitbox);
+        if prepainted.hitbox.is_some()
+            && let Some(band) = &prepainted.band
+        {
+            window.set_cursor_style(gpui::CursorStyle::IBeam, band);
         }
         let controls = &mut prepainted.links;
         for control in &mut controls.elements {
@@ -3418,7 +3426,8 @@ impl IntoElement for PreText {
 
 impl Element for PreText {
     type RequestLayoutState = ();
-    type PrepaintState = Option<usize>;
+    /// The leaf, and the I-beam's reach.
+    type PrepaintState = (Option<usize>, Option<gpui::Hitbox>);
 
     fn id(&self) -> Option<ElementId> {
         self.id.clone()
@@ -3499,13 +3508,16 @@ impl Element for PreText {
         window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
-        let (id, Some((font, font_size, line_height, _))) = (id?, self.style.clone()) else {
-            return None;
+        let (Some(id), Some((font, font_size, line_height, _))) = (id, self.style.clone()) else {
+            return (None, None);
         };
         let (text, rows) = self.rows.borrow().clone();
+        let band = select::active().then(|| {
+            window.insert_hitbox(select::cursor_band(bounds), gpui::HitboxBehavior::Normal)
+        });
         let hitbox =
             select::active().then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal));
-        select::register(id, || select::LeafParts {
+        let leaf = select::register(id, || select::LeafParts {
             skip: tab_padding(&text),
             text,
             ctx: self.select,
@@ -3517,7 +3529,8 @@ impl Element for PreText {
                 font,
                 font_size,
             },
-        })
+        });
+        (leaf, band.filter(|_| leaf.is_some()))
     }
 
     fn paint(
@@ -3526,10 +3539,13 @@ impl Element for PreText {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        leaf: &mut Self::PrepaintState,
+        (leaf, band): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(band) = band {
+            window.set_cursor_style(gpui::CursorStyle::IBeam, band);
+        }
         let Some((font, font_size, line_height, color)) = self.style.clone() else {
             return;
         };

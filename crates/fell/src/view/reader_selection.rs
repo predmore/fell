@@ -14,6 +14,9 @@ use crate::render::{SelectionMove as Move, VisualKind};
 /// Space kept between the visual head's line and the reader's edges.
 const REVEAL_MARGIN_PX: f32 = 48.;
 
+/// The most half pages a count moves at once.
+const MAX_VISUAL_PAGES: usize = 50;
+
 /// Pixels the menu rises through as it fades in.
 const MENU_RISE_PX: f32 = 3.;
 
@@ -32,6 +35,7 @@ impl Inbox {
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
         if stroke.key == "c" && modifiers.control && !modifiers.alt && !modifiers.platform {
+            self.visual_g = false;
             return self.copy_reader_selection(cx);
         }
         if self.reader_selection.visual().is_some() && self.session.pane == Pane::Conversation {
@@ -68,6 +72,32 @@ impl Inbox {
         self.expire_action_notice(cx);
         cx.notify();
         true
+    }
+
+    /// Copy the address of the message being read (or the thread's
+    /// latest, from the list): the header's address is not selectable.
+    pub(super) fn copy_sender_address(&mut self, cx: &mut Context<Self>) {
+        // The conversation on screen must be the selected row's, as for a
+        // reply: right after a move it can still be the last one's.
+        let loaded = self.open_thread.is_some() && self.open_thread == self.session.cursor_id;
+        let Some(email) = self
+            .session
+            .reply_target()
+            .filter(|_| loaded)
+            .map(|message| message.email.trim().to_owned())
+            .filter(|email| !email.is_empty())
+        else {
+            self.session
+                .show_toast("No message to copy an address from", false);
+            self.expire_action_notice(cx);
+            cx.notify();
+            return;
+        };
+        cx.write_to_primary(ClipboardItem::new_string(email.clone()));
+        cx.write_to_clipboard(ClipboardItem::new_string(email.clone()));
+        self.session.show_toast(format!("Copied {email}"), false);
+        self.expire_action_notice(cx);
+        cx.notify();
     }
 
     /// The right-click menu over a selection.
@@ -245,6 +275,7 @@ impl Inbox {
     /// `v`: select text in the focused message from the keyboard.
     pub(super) fn start_reader_visual(&mut self, cx: &mut Context<Self>) {
         self.visual_count = 0;
+        self.visual_g = false;
         self.pending_visual = None;
         // From the list the reader is still opening: start once it shows
         // this thread's message.
@@ -312,6 +343,14 @@ impl Inbox {
     /// Why `v` found nothing to select: a message in the web view selects
     /// in the native view (`w`); otherwise it has no text.
     fn visual_miss_toast(&self) -> crate::model::Toast {
+        // A selection is there but runs into web view text, which visual
+        // mode can't walk: it stays, and the notice says why.
+        if self.reader_selection.is_active() {
+            return crate::model::Toast::plain(
+                "Visual mode can't extend a selection in Web view text",
+                false,
+            );
+        }
         let web = self
             .session
             .messages
@@ -350,6 +389,8 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // `gg`: the first `g` waits for the second; any other key drops it.
+        let g_pending = std::mem::take(&mut self.visual_g);
         let Some(key) = key_from(&event.keystroke) else {
             return true;
         };
@@ -359,6 +400,35 @@ impl Inbox {
             return false;
         }
         let count = self.visual_count.max(1);
+        if key == KeyId::Char('g') {
+            if g_pending {
+                self.visual_count = 0;
+                if let Some(line) = self
+                    .reader_selection
+                    .visual_move(Move::MessageStart, 1, window)
+                {
+                    self.reveal_reader_line(line);
+                }
+                cx.notify();
+            } else {
+                self.visual_g = true;
+                cx.notify();
+            }
+            return true;
+        }
+        // Half a page, as the reader pages: the head moves that far on
+        // screen and the reader scrolls with it, so the head keeps its row.
+        if let KeyId::Ctrl(half @ ('d' | 'u')) = key {
+            self.visual_count = 0;
+            let pages = count.min(MAX_VISUAL_PAGES) as f32;
+            let half_page = self.conv_scroll.bounds().size.height / 2. * pages;
+            let distance = if half == 'd' { half_page } else { -half_page };
+            if let Some((before, after)) = self.reader_selection.visual_page(distance, window) {
+                self.scroll_reader_with_head(after.top() - before.top(), after);
+            }
+            cx.notify();
+            return true;
+        }
         let motion = match key {
             KeyId::Char(digit @ '1'..='9') => {
                 self.visual_count = self
@@ -385,6 +455,7 @@ impl Inbox {
             KeyId::Char('}') => Some(Move::ParagraphNext),
             KeyId::Char('{') => Some(Move::ParagraphBack),
             KeyId::Char('o') => Some(Move::SwapEnds),
+            KeyId::Char('G') => Some(Move::MessageEnd),
             _ => None,
         };
         self.visual_count = 0;
@@ -421,8 +492,40 @@ impl Inbox {
         true
     }
 
+    /// Scroll the conversation by `moved`, as far as the head moved, then
+    /// enough more to keep its line, `line` before the scroll, in view.
+    fn scroll_reader_with_head(&mut self, moved: gpui::Pixels, line: gpui::Bounds<gpui::Pixels>) {
+        // The keys move the reader now: a held message landing lets go, as
+        // it does when the reader pages.
+        self.release_landing();
+        let view = self.conv_scroll.bounds();
+        let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
+        let offset = f32::from(self.conv_scroll.offset().y);
+        let max = f32::from(self.conv_scroll.max_offset().height);
+        let mut target = (offset - f32::from(moved)).clamp(-max, 0.);
+        let shift = target - offset;
+        let (top, bottom) = (
+            f32::from(line.top()) + shift,
+            f32::from(line.bottom()) + shift,
+        );
+        let (low, high) = (
+            f32::from(view.top() + margin),
+            f32::from(view.bottom() - margin),
+        );
+        if bottom > high {
+            target -= bottom - high;
+        } else if top < low {
+            target += low - top;
+        }
+        let target = target.clamp(-max, 0.);
+        if target != offset {
+            self.glide_conversation(offset, target);
+        }
+    }
+
     /// Glide the conversation so the visual head's line stays in view.
     fn reveal_reader_line(&mut self, line: gpui::Bounds<gpui::Pixels>) {
+        self.release_landing();
         let view = self.conv_scroll.bounds();
         let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
         let delta = if line.bottom() > view.bottom() - margin {

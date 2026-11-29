@@ -889,6 +889,8 @@ struct Inbox {
     visual_count: usize,
     /// The thread a `v` from the list waits on, until its reader shows.
     pending_visual: Option<String>,
+    /// A `g` typed in visual mode, waiting for the second of `gg`.
+    visual_g: bool,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1192,6 +1194,7 @@ impl Inbox {
             reader_selection: crate::render::ReaderSelection::default(),
             visual_count: 0,
             pending_visual: None,
+            visual_g: false,
             preview_padding: false,
             preview_laid_out: false,
             renderer_tail: None,
@@ -5827,6 +5830,9 @@ impl Inbox {
         {
             self.start_reader_visual(cx);
         }
+        if step.action == Some(Action::CopySenderAddress) {
+            self.copy_sender_address(cx);
+        }
         if step.action == Some(Action::CopySelection) {
             self.copy_reader_selection(cx);
         }
@@ -7319,6 +7325,7 @@ impl Render for Inbox {
             crate::render::VisualKind::Line => "visual line",
         });
         status_labels.visual_count = self.visual_count;
+        status_labels.visual_g = self.visual_g;
         status_labels.pan_focused = self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.web_mail.pan_focused();
@@ -15238,6 +15245,8 @@ struct StatusLabelsFrame {
     reader_visual: Option<&'static str>,
     /// A count typed in visual mode.
     visual_count: usize,
+    /// The first `g` of `gg`, typed in visual mode.
+    visual_g: bool,
     image_failure: Option<web_mail::ImageFailurePaint>,
     current: StatusLabel,
     outgoing: Option<(StatusLabel, f32)>,
@@ -15277,6 +15286,7 @@ impl StatusLabels {
             pan_focused: false,
             reader_visual: None,
             visual_count: 0,
+            visual_g: false,
             image_failure: None,
             current: next,
             count_fade: self
@@ -15367,8 +15377,13 @@ fn status_bar(
     } else {
         session.prefix_text()
     };
-    let count = if labels.reader_visual.is_some() && labels.visual_count > 0 {
-        format!("{} ", labels.visual_count)
+    let count = if labels.reader_visual.is_some() && (labels.visual_count > 0 || labels.visual_g) {
+        let digits = if labels.visual_count > 0 {
+            labels.visual_count.to_string()
+        } else {
+            String::new()
+        };
+        format!("{digits}{} ", if labels.visual_g { "g" } else { "" })
     } else if session.count.is_empty() {
         String::new()
     } else {
@@ -19500,6 +19515,42 @@ mod tests {
             })
             .unwrap();
         (app, inbox)
+    }
+
+    #[test]
+    fn the_senders_address_copies_from_the_message_being_read() {
+        let (mut app, inbox) = pending_inbox();
+        let email = inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.pane = super::Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                let email = inbox.session.messages.last().unwrap().email.clone();
+                inbox.copy_sender_address(cx);
+                email
+            })
+            .unwrap();
+        assert!(!email.is_empty());
+        assert_eq!(
+            app.read_from_clipboard()
+                .and_then(|clipboard| clipboard.text())
+                .as_deref(),
+            Some(email.as_str())
+        );
+    }
+
+    #[test]
+    fn the_senders_address_waits_for_the_selected_thread_to_open() {
+        let (mut app, inbox) = pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.pane = super::Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                // Another row is selected; its thread has not opened yet.
+                inbox.session.cursor_id = Some("another thread".into());
+                inbox.copy_sender_address(cx);
+            })
+            .unwrap();
+        assert!(app.read_from_clipboard().is_none());
     }
 
     #[test]

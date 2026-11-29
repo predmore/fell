@@ -281,7 +281,15 @@ impl Layout {
 enum HelpRow {
     Section(&'static str),
     Action(Action, String),
+    /// Keys that only work in a mode, listed under the action entering it.
+    Keys(&'static str, &'static str),
 }
+
+/// How far a mode's keys sit in from the action that enters the mode.
+const SUB_ROW_INSET: f32 = 12.;
+
+/// The keys inside reader visual mode, which have no actions of their own.
+const VISUAL_MODE_KEYS: &str = "hjkl w b e 0 $ {} gg G  o V y";
 
 fn help_rows(
     keymap: &Keymap,
@@ -294,6 +302,11 @@ fn help_rows(
             .filter_map(move |&action| {
                 let keys = binding_text(keymap, action);
                 (!keys.is_empty()).then_some(HelpRow::Action(action, keys))
+            })
+            .flat_map(|row| {
+                let mode = matches!(row, HelpRow::Action(Action::ReaderVisual, _))
+                    .then_some(HelpRow::Keys("In visual mode", VISUAL_MODE_KEYS));
+                std::iter::once(row).chain(mode)
             })
             .peekable();
         let header = rows.peek().map(|_| HelpRow::Section(section));
@@ -451,7 +464,7 @@ fn card(
 }
 
 fn help_row(theme: &Theme, row: &HelpRow, layout: &Layout) -> Div {
-    let (action, keys) = match row {
+    let (label, keys) = match row {
         HelpRow::Section(label) => {
             return div()
                 .h(px(layout.row))
@@ -463,8 +476,11 @@ fn help_row(theme: &Theme, row: &HelpRow, layout: &Layout) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(*label);
         }
-        HelpRow::Action(action, keys) => (action, keys),
+        HelpRow::Action(action, keys) => (action.label(), keys.as_str()),
+        HelpRow::Keys(label, keys) => (*label, *keys),
     };
+    // Keys inside a mode read as part of the action above them.
+    let sub = matches!(row, HelpRow::Keys(..));
     div()
         .h(px(layout.row))
         .line_height(px(layout.line))
@@ -479,8 +495,11 @@ fn help_row(theme: &Theme, row: &HelpRow, layout: &Layout) -> Div {
                     label.w(px(layout.text_width)).h(px(layout.line))
                 })
                 .when(!layout.stacked, |label| label.flex_1())
+                .when(sub, |label| {
+                    label.pl(px(SUB_ROW_INSET)).text_color(rgb(theme.dimmed))
+                })
                 .truncate()
-                .child(action.label()),
+                .child(label),
         )
         .child(
             div()
@@ -492,7 +511,7 @@ fn help_row(theme: &Theme, row: &HelpRow, layout: &Layout) -> Div {
                 .font_family_opt(theme.mono_family.clone())
                 .text_color(rgb(theme.dimmed))
                 .truncate()
-                .child(keys.clone()),
+                .child(keys.to_owned()),
         )
 }
 
@@ -558,7 +577,7 @@ mod tests {
             .iter()
             .filter_map(|row| match row {
                 HelpRow::Section(label) => Some(*label),
-                HelpRow::Action(..) => None,
+                HelpRow::Action(..) | HelpRow::Keys(..) => None,
             })
             .collect();
         assert_eq!(
@@ -577,7 +596,7 @@ mod tests {
         let actions: Vec<_> = rows
             .into_iter()
             .filter_map(|row| match row {
-                HelpRow::Section(_) => None,
+                HelpRow::Section(_) | HelpRow::Keys(..) => None,
                 HelpRow::Action(action, keys) => Some((action, keys)),
             })
             .collect();
