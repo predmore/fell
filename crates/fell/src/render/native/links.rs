@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use super::{MailText, Mark, SOFT_HYPHEN, paint};
-use crate::view::reader_links::{self, LinkPreview, Placement};
+use crate::view::reader_links::{self, LinkPreview, Placement, WidePlacement};
 
 pub(super) fn checked_target(href: &str) -> Option<Arc<str>> {
     type Targets = HashMap<String, Option<Arc<str>>>;
@@ -100,8 +100,8 @@ fn link_preview(label: &str, target: &str) -> Option<LinkPreview> {
     })
 }
 
-fn outline_span(rect: &Bounds<Pixels>) -> Range<Pixels> {
-    rect.left() - px(2.)..rect.right() + px(2.)
+fn outline_span(rect: &Bounds<Pixels>, pad: f32) -> Range<Pixels> {
+    rect.left() - px(pad)..rect.right() + px(pad)
 }
 
 /// Horizontal edges stop where two successive fragments touch.
@@ -213,7 +213,7 @@ pub(super) fn link_controls(
             state,
             &rects,
             bounds,
-            mail.palette.accent,
+            Some(mail.palette.accent),
             window,
         );
         control.layout_as_root(
@@ -244,6 +244,7 @@ fn link_state<'a>(
             visible: Cell::default(),
             target: target.clone(),
             preview: link_preview(label, target),
+            wide: RefCell::default(),
         });
         reader_links::register(window, cx, &handle, &place);
         LinkState {
@@ -259,7 +260,7 @@ fn positioned_link(
     state: &LinkState,
     rects: &[Bounds<Pixels>],
     bounds: Bounds<Pixels>,
-    accent: u32,
+    accent: Option<u32>,
     window: &Window,
 ) -> AnyElement {
     let mask = window.content_mask().bounds;
@@ -307,12 +308,32 @@ fn positioned_link(
                         .id(ElementId::from((id.clone(), format!("link-fragment-{at}"))))
                         .cursor(CursorStyle::PointingHand)
                         .when(focused, |hit| {
-                            hit.child(fragment_outline(
-                                rects,
-                                at,
-                                mask.left()..mask.right(),
-                                paint(accent),
-                            ))
+                            let clip = mask.left()..mask.right();
+                            if let Some(accent) = accent {
+                                hit.child(fragment_outline(
+                                    rects,
+                                    at,
+                                    clip,
+                                    paint(accent),
+                                    (2., 0., 1.),
+                                ))
+                            } else {
+                                // Either stroke remains distinct over authored paper.
+                                hit.child(fragment_outline(
+                                    rects,
+                                    at,
+                                    clip.clone(),
+                                    paint(0xffffff),
+                                    (4., 3., 1.),
+                                ))
+                                .child(fragment_outline(
+                                    rects,
+                                    at,
+                                    clip,
+                                    paint(0x15161e),
+                                    (3., 2., 2.),
+                                ))
+                            }
                         })
                         .on_hover(move |hovered, window, cx| {
                             reader_links::hover(window, cx, &hover, *hovered)
@@ -336,7 +357,7 @@ pub(crate) struct SnapshotLinks {
     pub width: f32,
     pub height: f32,
     pub drawn_width: f32,
-    pub accent: u32,
+    pub wide_document: Option<(Arc<str>, f32)>,
 }
 
 impl IntoElement for SnapshotLinks {
@@ -413,14 +434,25 @@ impl gpui::Element for SnapshotLinks {
                         .place
                         .line
                         .set((first.top().into(), first.bottom().into()));
-                    let mut control = positioned_link(
-                        (&self.id, index),
-                        state,
-                        &rects,
-                        bounds,
-                        self.accent,
-                        window,
-                    );
+                    *state.place.wide.borrow_mut() =
+                        self.wide_document.as_ref().map(|(id, width)| {
+                            let scale = width / self.drawn_width;
+                            let (left, right) = rects.iter().fold(
+                                (first.left(), first.right()),
+                                |(left, right), rect| {
+                                    (left.min(rect.left()), right.max(rect.right()))
+                                },
+                            );
+                            WidePlacement {
+                                message: id.clone(),
+                                span: (
+                                    f32::from(left - bounds.left()) * scale,
+                                    f32::from(right - bounds.left()) * scale,
+                                ),
+                            }
+                        });
+                    let mut control =
+                        positioned_link((&self.id, index), state, &rects, bounds, None, window);
                     control.layout_as_root(
                         size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
                         window,
@@ -455,10 +487,11 @@ fn fragment_outline(
     at: usize,
     mask: Range<Pixels>,
     accent: gpui::Rgba,
+    (inline, block, stroke): (f32, f32, f32),
 ) -> gpui::Div {
     let rect = &rects[at];
     let visible_span = |rect| {
-        let span = outline_span(rect);
+        let span = outline_span(rect, inline);
         span.start.max(mask.start)..span.end.min(mask.end)
     };
     let span = visible_span(rect);
@@ -470,29 +503,29 @@ fn fragment_outline(
         .and_then(|at| rects.get(at))
         .filter(|prev| successive(prev, rect));
     let next = rects.get(at + 1).filter(|next| successive(rect, next));
+    let single_line = prev.is_none() && next.is_none();
+    let block_padding = if single_line { block.max(1.) } else { block };
     let edges = div()
         .absolute()
-        .top_0()
-        .bottom_0()
+        .top(px(-block_padding))
+        .bottom(px(-block_padding))
         .left(span.start - rect.left())
         .w(span.end - span.start);
-    if prev.is_none() && next.is_none() {
+    if single_line {
         return edges
-            .top(px(-1.))
-            .bottom(px(-1.))
-            .border_1()
+            .border(px(stroke))
             .border_color(accent)
-            .rounded(px(2.));
+            .rounded(px(2. + block));
     }
     let rule = |edge: Range<Pixels>| {
         // Meet the next vertical stroke at each inside corner.
         let start = if edge.start > span.start {
-            edge.start - px(1.)
+            edge.start - px(stroke)
         } else {
             edge.start
         };
         let end = if edge.end < span.end {
-            edge.end + px(1.)
+            edge.end + px(stroke)
         } else {
             edge.end
         };
@@ -500,20 +533,34 @@ fn fragment_outline(
             .absolute()
             .left(start - span.start)
             .w(end - start)
-            .h(px(1.))
+            .h(px(stroke))
             .bg(accent)
     };
-    let side = || div().absolute().top_0().bottom_0().w(px(1.)).bg(accent);
+    let prev = prev.map(visible_span);
+    let next = next.map(visible_span);
+    let side = |x| {
+        let inset = |adjacent: &Option<Range<Pixels>>| {
+            if adjacent
+                .as_ref()
+                .is_some_and(|edge| edge.start <= x && x <= edge.end)
+            {
+                px(block)
+            } else {
+                px(0.)
+            }
+        };
+        div()
+            .absolute()
+            .top(inset(&prev))
+            .bottom(inset(&next))
+            .w(px(stroke))
+            .bg(accent)
+    };
     edges
-        .child(side().left_0())
-        .child(side().right_0())
-        .children(
-            outline_segments(span.clone(), prev.map(visible_span)).map(|edge| rule(edge).top_0()),
-        )
-        .children(
-            outline_segments(span.clone(), next.map(visible_span))
-                .map(|edge| rule(edge).bottom_0()),
-        )
+        .child(side(span.start).left_0())
+        .child(side(span.end).right_0())
+        .children(outline_segments(span.clone(), prev.clone()).map(|edge| rule(edge).top_0()))
+        .children(outline_segments(span.clone(), next.clone()).map(|edge| rule(edge).bottom_0()))
 }
 
 fn open_command(target: &str) -> Command {
@@ -573,6 +620,8 @@ mod tests {
                 ])),
                 width: 240.,
                 height: 80.,
+                css_width: 240.,
+                wide: false,
                 clipped: false,
                 document_height: 80.,
                 resume_heading: None,
@@ -601,8 +650,9 @@ mod tests {
                         240.,
                         palette.surface,
                         palette.dimmed,
-                        Some((id, palette.accent)),
+                        Some(id),
                         None,
+                        (0., None),
                     )
                 };
                 div()
@@ -789,7 +839,11 @@ mod tests {
             size: size(px(width), px(20.)),
         };
         let segments = |rect: &Bounds<Pixels>, neighbor: Option<&Bounds<Pixels>>| {
-            outline_segments(outline_span(rect), neighbor.map(outline_span)).collect::<Vec<_>>()
+            outline_segments(
+                outline_span(rect, 2.),
+                neighbor.map(|rect| outline_span(rect, 2.)),
+            )
+            .collect::<Vec<_>>()
         };
         let long = fragment(0., 100.);
         let short = fragment(0., 60.);
