@@ -11689,9 +11689,12 @@ fn conversation(
         .filter(|_| leaving.is_none() && scroll.is_some() && chip_probe.is_none())
         .map(|anchor| MessageProbes::new(anchor, shown.len(), frame.return_glide));
     let collapsed_rows = OnceCell::new();
-    let opening = frame
-        .opening_card
-        .filter(|opening| opening.pending || arrival < 1.);
+    let opening = frame.opening_card.filter(|opening| {
+        opening.pending
+            || (arrival < 1.
+                && matches!(shown, [message] if message.expanded)
+                && frame.agent_note.is_none())
+    });
     let retained = !frame.preview_current
         && !opening.is_some_and(|opening| opening.pending)
         && session.search.is_some()
@@ -12071,10 +12074,10 @@ fn opening_reader_card(
                 div()
                     .absolute()
                     .top(px(14. + fell_render::reader_line_height(theme.ui_px)))
-                    .left(px(MESSAGE_PAD_PX))
+                    .right(px(MESSAGE_PAD_PX))
                     .text_color(rgb(theme.dimmed))
                     .text_size(px(theme.ui_px - 1.))
-                    .opacity(opening.notice * if opening.pending { 1. } else { 1. - arrival })
+                    .opacity(opening.notice)
                     .child("Loading message…"),
             )
         })
@@ -18546,7 +18549,29 @@ mod tests {
                     cx.notify();
                 })
                 .unwrap();
-            let parked_view = if reopen {
+            let receive = |inbox: &mut super::Inbox,
+                           mut ready: Vec<super::ConvMessage>,
+                           cx: &mut gpui::Context<super::Inbox>| {
+                ready.retain(|message| message.expanded);
+                for message in &mut ready {
+                    message.id = "cold-newsletter-body".into();
+                }
+                inbox.receive_conversation(
+                    "cold-newsletter".into(),
+                    inbox.conv_gen.load(Ordering::SeqCst),
+                    std::time::Instant::now(),
+                    Ok(Some(super::ConversationRead {
+                        notes: None,
+                        latest_note: None,
+                        note_generation: inbox.note_generation,
+                        view: ready,
+                        reads: Default::default(),
+                        matches: None,
+                    })),
+                    cx,
+                );
+            };
+            if reopen {
                 window
                     .update(&mut app, |inbox, _, cx| {
                         let messages = inbox.session.messages.clone();
@@ -18556,46 +18581,25 @@ mod tests {
                             inbox.apply_step(step, before, cx);
                         }
                         assert_eq!(inbox.session.pane, Pane::List);
-                        messages
+                        receive(inbox, messages, cx);
                     })
-                    .unwrap()
-            } else {
-                Vec::new()
-            };
+                    .unwrap();
+            }
             READER_TITLES.with_borrow_mut(Vec::clear);
             window
                 .update(&mut app, |inbox, _, cx| {
                     let before = inbox.before_step();
                     let step = inbox.session.on_key(KeyId::Enter, 10);
-                    let mut ready = if reopen {
-                        assert!(inbox.active_opening_reader().unwrap().first_frame);
-                        parked_view
-                    } else {
-                        inbox.session.messages.clone()
-                    };
+                    if reopen {
+                        assert!(inbox.active_opening_reader().unwrap().reply.is_some());
+                    }
+                    let ready = inbox.session.messages.clone();
                     inbox.apply_step(step, before, cx);
                     if let Some(search) = &mut inbox.session.search {
                         search.pending = true;
                     }
-                    if reply_is_ready {
-                        ready.retain(|message| message.expanded);
-                        for message in &mut ready {
-                            message.id = "cold-newsletter-body".into();
-                        }
-                        inbox.receive_conversation(
-                            "cold-newsletter".into(),
-                            inbox.conv_gen.load(Ordering::SeqCst),
-                            std::time::Instant::now(),
-                            Ok(Some(super::ConversationRead {
-                                notes: None,
-                                latest_note: None,
-                                note_generation: inbox.note_generation,
-                                view: ready,
-                                reads: Default::default(),
-                                matches: None,
-                            })),
-                            cx,
-                        );
+                    if reply_is_ready && !reopen {
+                        receive(inbox, ready, cx);
                     }
                     assert!(inbox.session.messages.is_empty());
                 })
@@ -18604,6 +18608,16 @@ mod tests {
                 assert_eq!(drawn.first().map(String::as_str), Some(TITLE));
                 assert!(drawn.iter().all(|title| title == TITLE));
             });
+            window
+                .update(&mut app, |inbox, _, _| {
+                    let opening = inbox.active_opening_reader().expect("pending conversation");
+                    assert!(!opening.first_frame);
+                    assert!(
+                        opening.reply.is_none(),
+                        "the next frame owns the ready reply"
+                    );
+                })
+                .unwrap();
         }
     }
 
