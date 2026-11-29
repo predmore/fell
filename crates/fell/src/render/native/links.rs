@@ -360,7 +360,12 @@ fn positioned_link(
                             reader_links::hover(window, cx, &hover, *hovered)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
+                        .on_click(move |event, window, cx| {
+                            // A drag that started on the link selected text.
+                            if super::select::swallows_click(event.click_count()) {
+                                cx.stop_propagation();
+                                return;
+                            }
                             reader_links::clicked(window, cx);
                             window.focus(&handle);
                             open(target.clone(), window, cx);
@@ -618,13 +623,13 @@ fn open(target: Arc<str>, window: &Window, cx: &mut App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::text_render::PlainText;
     use fell_render::{Block, Inline, html_to_document};
 
     #[derive(Default)]
-    pub(super) struct OpenedLinks(pub Vec<Arc<str>>);
+    pub(in crate::render::native) struct OpenedLinks(pub Vec<Arc<str>>);
 
     impl gpui::Global for OpenedLinks {}
 
@@ -695,7 +700,7 @@ mod tests {
                                         crate::render::plain_text(
                                             &PlainText::from(NATIVE),
                                             palette,
-                                            0,
+                                            (0, crate::render::TextCtx::default()),
                                             true,
                                         ),
                                     ),
