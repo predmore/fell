@@ -264,8 +264,9 @@ enum LockMode {
 /// directory's identity. Every flock on the directory is taken under this
 /// lock in the same mode, so threads in this process never contend on the
 /// flock itself, and a busy flock always means another process.
-static IN_PROCESS_LOCKS: LazyLock<(Mutex<HashMap<(u64, u64), Holders>>, Condvar)> =
-    LazyLock::new(Default::default);
+static IN_PROCESS_LOCKS: LazyLock<(Mutex<HolderTable>, Condvar)> = LazyLock::new(Default::default);
+
+type HolderTable = HashMap<(u64, u64), Holders>;
 
 #[derive(Default)]
 struct Holders {
@@ -273,7 +274,7 @@ struct Holders {
     exclusive: bool,
 }
 
-fn in_process_holders() -> MutexGuard<'static, HashMap<(u64, u64), Holders>> {
+fn in_process_holders() -> MutexGuard<'static, HolderTable> {
     // The table is only touched by the short updates below, so a panic
     // elsewhere cannot leave it half-written.
     IN_PROCESS_LOCKS
@@ -354,8 +355,8 @@ impl Drop for InProcessLock {
 
 #[derive(Debug)]
 pub struct RegistryLock {
-    // Fields drop in order: close the flock before releasing the in-process
-    // lock, so the next in-process holder finds the flock free.
+    // Drop unlocks the flock, then fields drop in order, so the in-process
+    // lock is released last and the next in-process holder finds the flock free.
     file: File,
     _in_process: InProcessLock,
     identity: (u64, u64),
@@ -382,7 +383,8 @@ impl RegistryLock {
             let _ = paused.send(());
             let _ = resume.recv();
         }
-        // Past this point only another process can hold the flock.
+        // Past this point only another process, or a raw flock taken outside
+        // `RegistryLock`, can hold the flock.
         let deadline = Instant::now() + flock_wait();
         loop {
             let result = match mode {
@@ -422,6 +424,9 @@ impl Deref for RegistryLock {
 
 impl Drop for RegistryLock {
     fn drop(&mut self) {
+        // Closing the file is not enough: a child forked before it execs
+        // shares this open file description and its flock.
+        let _ = self.file.unlock();
         let _ = REGISTRY_LOCKS.try_with(|held| {
             let mut held = held.borrow_mut();
             if let Some(index) = held.iter().rposition(|id| *id == self.identity) {
@@ -1604,6 +1609,22 @@ mod tests {
         z_release.send(()).unwrap();
         assert!(z.join().unwrap());
         assert_eq!(x.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn dropping_a_registry_lock_releases_a_flock_a_child_shares() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::at(root.path().to_owned(), root.path().join("mail.db"));
+        let held = registry.lock_shared().unwrap();
+        // A forked child that has not exec'd yet shares the descriptor.
+        let inherited = held.try_clone().unwrap();
+        drop(held);
+        let waiter = registry.clone();
+        let worker = on_thread(Some(Duration::ZERO), None, None, None, move || {
+            waiter.lock().map(drop).map_err(|err| err.to_string())
+        });
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        drop(inherited);
     }
 
     #[test]
