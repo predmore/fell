@@ -434,7 +434,7 @@ fn message_body(
                 f32::from(window.viewport_size().width),
                 palette.background,
                 palette.foreground,
-                Some("fixture"),
+                Some(("fixture", palette.accent)),
                 None,
                 (0., None),
             ))
@@ -489,7 +489,7 @@ pub(crate) fn web_snapshot(
     width: f32,
     fill: u32,
     text: u32,
-    links: Option<&str>,
+    interactive: Option<(&str, u32)>,
     continuation: Option<gpui::AnyElement>,
     (pan_left, pan_accent): (f32, Option<u32>),
 ) -> gpui::Div {
@@ -522,11 +522,13 @@ pub(crate) fn web_snapshot(
                     )),
             )
         });
-    let links = links
-        .filter(|_| !snapshot.links.is_empty())
-        .map(|id| native::SnapshotLinks {
+    let overlay = interactive
+        .filter(|_| !snapshot.links.is_empty() || snapshot.text.is_some())
+        .map(|(id, accent)| native::SnapshotOverlay {
             id: gpui::ElementId::from((gpui::ElementId::from("snapshot-links"), id.to_owned())),
             links: snapshot.links.clone(),
+            text: snapshot.text.clone(),
+            accent,
             width: snapshot.width,
             height,
             drawn_width,
@@ -578,14 +580,14 @@ pub(crate) fn web_snapshot(
             .when(offset < drawn_width - width - 0.5, |card| {
                 card.child(edge(false))
             })
-            .children(links.map(|links| {
+            .children(overlay.map(|overlay| {
                 div()
                     .absolute()
                     .left(px(-offset))
                     .top_0()
                     .w(px(drawn_width))
                     .h(px(height))
-                    .child(links)
+                    .child(overlay)
             }))
             .child(
                 div()
@@ -607,7 +609,7 @@ pub(crate) fn web_snapshot(
                     ),
             )
     } else {
-        image.children(links)
+        image.children(overlay)
     };
     div().child(image).when(snapshot.clipped, |body| {
         body.child(continuation.unwrap_or_else(|| {

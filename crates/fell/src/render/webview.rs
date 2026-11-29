@@ -17,6 +17,9 @@ use webkit2gtk::{
 };
 use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
 
+mod selection;
+pub(crate) use selection::{Fragment as TextFragment, SnapshotText};
+
 const UNLAID_HEIGHT: i32 = 1;
 pub(crate) const SNAPSHOT_HEIGHT_LIMIT: i32 = super::native::MAX_IMAGE_EDGE as i32;
 const PAINT_SETTLE: Duration = Duration::from_millis(80);
@@ -36,6 +39,7 @@ pub(crate) struct Snapshot {
     pub resume_heading: Option<Arc<str>>,
     pub last_row_color: Option<u32>,
     pub links: Arc<[WebLink]>,
+    pub text: Option<Arc<SnapshotText>>,
     pub fallback_links: Arc<[fell_render::Block]>,
     pub scroll_anchors: Arc<[WebAnchor]>,
 }
@@ -82,6 +86,8 @@ struct Document {
     links: Vec<WebLink>,
     scroll_anchors: Vec<WebAnchor>,
     resume_heading: Option<String>,
+    #[serde(skip)]
+    text: Vec<selection::Block>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -389,7 +395,7 @@ fn schedule_capture(widget: &webkit2gtk::WebView, active: &Active) {
         load.settling = true;
         load.cancel.clone()
     };
-    wait_for_images(widget, active.clone(), token, None);
+    wait_for_images(widget, active.clone(), token, None, false);
 }
 
 #[allow(deprecated)] // run_javascript_in_world is available on WebKitGTK 2.38.
@@ -398,6 +404,7 @@ fn wait_for_images(
     active: Active,
     token: gtk::gio::Cancellable,
     capture_height: Option<i32>,
+    collect_geometry: bool,
 ) {
     // Offscreen documents can leave img.decode() promises pending until a
     // visible paint. Wait for resource completion and force rasterization
@@ -458,6 +465,20 @@ fn wait_for_images(
                     if (image.naturalWidth === 0) continue;
                     context.drawImage(image, 0, 0);
                     context.getImageData(0, 0, 1, 1);
+                }
+            }
+            if (collectLinks) {
+                // Freeze CSS motion at the same instant for text hit testing,
+                // link controls and the bitmap the reader will display.
+                for (const animation of document.getAnimations?.() ?? []) {
+                    try {
+                        const time = animation.currentTime;
+                        animation.pause();
+                        if (time !== null) animation.currentTime = time;
+                    } catch {
+                        // A detached target or unresolved timeline can
+                        // reject pause. That should not prevent capture.
+                    }
                 }
             }
             // A full-document capture allocates its surface before Rust can
@@ -656,7 +677,6 @@ fn wait_for_images(
     else {
         return;
     };
-    let collect_links = capture_height.is_some();
     let height = capture_height.unwrap_or(UNLAID_HEIGHT);
     let readable = if output.wide {
         (2 * fell_render::WEB_SNAPSHOT_WIDTH_LIMIT) as f32
@@ -664,7 +684,7 @@ fn wait_for_images(
         fell_render::web_snapshot_readable_width(width as f32)
     };
     let wide = output.wide;
-    let ready = format!("{ready}({width}, {height}, {collect_links}, {readable}, {wide})");
+    let ready = format!("{ready}({width}, {height}, {collect_geometry}, {readable}, {wide})");
     widget.run_javascript_in_world(
         &ready,
         "fell-snapshot",
@@ -681,7 +701,7 @@ fn wait_for_images(
                 match value.to_int32() {
                     0 => {
                         glib::timeout_add_local_once(PAINT_SETTLE, move || {
-                            wait_for_images(&view, active, token, capture_height);
+                            wait_for_images(&view, active, token, capture_height, collect_geometry);
                         });
                     }
                     -2 => stop_load(&active, Err(RenderError::TooLarge)),
@@ -747,7 +767,15 @@ fn wait_for_images(
                 view.set_size_request(raster_width, raster_height);
                 window.resize(raster_width, raster_height);
                 glib::timeout_add_local_once(PAINT_SETTLE, move || {
-                    wait_for_images(&view, active, token, Some(height));
+                    wait_for_images(&view, active, token, Some(height), false);
+                });
+                return;
+            }
+            if !collect_geometry {
+                // Give viewport-triggered entrance effects the same time to
+                // settle as the bitmap had before the geometry probe.
+                glib::timeout_add_local_once(PAINT_SETTLE, move || {
+                    wait_for_images(&view, active, token, capture_height, true);
                 });
                 return;
             }
@@ -756,9 +784,40 @@ fn wait_for_images(
             } else {
                 webkit2gtk::SnapshotRegion::FullDocument
             };
-            glib::timeout_add_local_once(PAINT_SETTLE, move || {
-                capture(&view, active, token, document, region, true);
-            });
+            map_selection(&view, active, token, document, region);
+        },
+    );
+}
+
+fn map_selection(
+    widget: &webkit2gtk::WebView,
+    active: Active,
+    token: gtk::gio::Cancellable,
+    mut document: Document,
+    region: webkit2gtk::SnapshotRegion,
+) {
+    let height = if region == webkit2gtk::SnapshotRegion::Visible {
+        SNAPSHOT_HEIGHT_LIMIT
+    } else {
+        document.height
+    };
+    let script = format!("{}({}, {height})", selection::PROBE, document.capture_width);
+    let view = widget.clone();
+    widget.run_javascript_in_world(
+        &script,
+        "fell-snapshot",
+        Some(&token.clone()),
+        move |result| {
+            if token.is_cancelled() {
+                return;
+            }
+            document.text = result
+                .ok()
+                .and_then(|result| result.js_value())
+                .and_then(|value| value.to_json(0))
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default();
+            capture(&view, active, token, document, region, true);
         },
     );
 }
@@ -781,7 +840,7 @@ fn capture(
     widget: &webkit2gtk::WebView,
     active: Active,
     token: gtk::gio::Cancellable,
-    document: Document,
+    mut document: Document,
     region: webkit2gtk::SnapshotRegion,
     retry: bool,
 ) {
@@ -805,7 +864,7 @@ fn capture(
         let clipped = region == webkit2gtk::SnapshotRegion::Visible;
         let image = result
             .ok()
-            .and_then(|surface| surface_image(surface, background, clipped, wide, &document));
+            .and_then(|surface| surface_image(surface, background, clipped, wide, &mut document));
         match image {
             Some(image) => {
                 if let Some(load) = active.borrow_mut().take() {
@@ -949,7 +1008,7 @@ fn surface_image(
     background: Option<u32>,
     clipped: bool,
     wide: bool,
-    document: &Document,
+    document: &mut Document,
 ) -> Option<Snapshot> {
     let mut image = gtk::cairo::ImageSurface::try_from(surface).ok()?;
     image.flush();
@@ -1044,8 +1103,15 @@ fn surface_image(
     let pixels = image::RgbaImage::from_raw(dst_w, dst_h, bgra)?;
     let scale = pixel_scale * dst_w as f32 / source_width as f32;
     let inset = left as f32 * dst_w as f32 / source_width as f32;
-    let (links, fallback_links) = snapshot_links(&document.links, scale, inset, dst_w, dst_h);
-    let y_scale = pixel_scale * dst_h as f32 / height as f32;
+    let scale_y = pixel_scale * dst_h as f32 / height as f32;
+    let map_rect = |[x, y, w, h]: [f32; 4]| {
+        let (x, y) = (inset + x * scale, y * scale_y);
+        let w = (w * scale).min(dst_w as f32 - x);
+        let h = (h * scale_y).min(dst_h as f32 - y);
+        (w > 0. && h > 0.).then_some([x, y, w, h])
+    };
+    let (links, fallback_links) = snapshot_links(&document.links, map_rect);
+    let text = SnapshotText::new(std::mem::take(&mut document.text), map_rect).map(Arc::new);
     let scroll_anchors: Vec<_> = document
         .scroll_anchors
         .iter()
@@ -1054,7 +1120,7 @@ fn surface_image(
             lines: anchor
                 .lines
                 .iter()
-                .map(|line| line.map(|y| y * y_scale))
+                .map(|line| line.map(|y| y * scale_y))
                 .collect(),
         })
         .collect();
@@ -1071,6 +1137,7 @@ fn surface_image(
         resume_heading: document.resume_heading.as_deref().map(Arc::from),
         last_row_color,
         links: links.into(),
+        text,
         fallback_links: fallback_links.into(),
         scroll_anchors: scroll_anchors.into(),
     })
@@ -1078,10 +1145,7 @@ fn surface_image(
 
 fn snapshot_links(
     measured: &[WebLink],
-    scale: f32,
-    inset: f32,
-    width: u32,
-    height: u32,
+    rect: impl Fn([f32; 4]) -> Option<[f32; 4]>,
 ) -> (Vec<WebLink>, Vec<fell_render::Block>) {
     use fell_render::{Block, Inline};
 
@@ -1094,12 +1158,7 @@ fn snapshot_links(
         let rects = link
             .rects
             .iter()
-            .filter_map(|&[x, y, w, h]| {
-                let (x, y) = (inset + x * scale, y * scale);
-                let w = (w * scale).min(width as f32 - x);
-                let h = (h * scale).min(height as f32 - y);
-                (w > 0. && h > 0.).then_some([x, y, w, h])
-            })
+            .filter_map(|&part| rect(part))
             .collect::<Vec<_>>();
         let link = WebLink {
             href,
@@ -1262,6 +1321,263 @@ mod tests {
                 check_authored_paragraph_end_height();
                 check_standalone_image_rhythm();
                 check_gmail_list_rhythm();
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_separates_adjacent_inline_boxes() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_separates_adjacent_inline_boxes",
+            || {
+                let copied = ["inline-block", "inline-flex", "inline-grid", "inline-table"]
+                    .map(|display| {
+                        let html = format!(
+                            r#"<p><span style="display:{display}">Name</span><span style="display:{display}">Ada</span></p>
+                                <p><span style="display:{display}">Date</span> <span style="display:{display}">Today</span></p>
+                                <p>Hello <span style="display:{display}">Ada</span> today.</p>
+                                <p>Read <a href="https://example.test" style="display:{display}">this</a>.</p>
+                                <ol><li>Keep <span style="display:{display}">this</span> item.</li></ol>
+                                <p>Work<b>bench</b></p>"#,
+                        );
+                        futures::executor::block_on(render(WebRequest {
+                            html,
+                            width: 440,
+                            background: Some(0xffffff),
+                            output: WebOutput::FITTED,
+                        }))
+                        .unwrap()
+                        .unwrap()
+                        .text
+                        .as_ref()
+                        .expect("inline box text")
+                        .text
+                        .to_string()
+                    });
+                assert_eq!(
+                    copied,
+                    ["Name Ada\n\nDate Today\n\nHello Ada today.\n\nRead this.\n\nKeep this item.\n\nWorkbench";
+                        4],
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_keeps_bulleted_newsletters() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_keeps_bulleted_newsletters",
+            || {
+                let html = r#"<body style="color:#132131">
+                    <h1>Today at the harbour</h1>
+                    <ul style="list-style:disc"><li>Ferry updates</li><li>Weather</li></ul>
+                    <ol style="list-style:square"><li>Book ahead</li><li>Bring ID</li></ol>
+                    <p>See you on the pier.</p>
+                    </body>"#;
+                for output in [
+                    WebOutput::FITTED,
+                    WebOutput {
+                        wide: true,
+                        scale: 1.25,
+                    },
+                ] {
+                    let picture = futures::executor::block_on(render(WebRequest {
+                        html: html.into(),
+                        width: 440,
+                        background: Some(0xffffff),
+                        output,
+                    }))
+                    .unwrap()
+                    .unwrap();
+                    let map = picture.text.as_ref().expect("bulleted newsletter text");
+                    assert_eq!(
+                        map.text.as_ref(),
+                        "Today at the harbour\n\nFerry updates\n\nWeather\n\nBook ahead\n\nBring ID\n\nSee you on the pier.",
+                    );
+                    for block in &map.blocks[1..5] {
+                        assert_eq!(
+                            block.ctx.marker,
+                            Some(super::super::native::Marker::Bullet(0))
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_keeps_large_list_ordinals() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_keeps_large_list_ordinals",
+            || {
+                let html = r#"<p>Harbour timetable</p>
+                    <ol start="2147483647"><li>Next crossing</li><li>Return crossing</li></ol>
+                    <ol start="-2147483648" reversed><li>Monday</li><li>Sunday</li></ol>"#;
+                let picture = futures::executor::block_on(render(WebRequest {
+                    html: html.into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                let map = picture
+                    .text
+                    .as_ref()
+                    .expect("mail with large list ordinals");
+                assert_eq!(
+                    map.text.as_ref(),
+                    "Harbour timetable\n\nNext crossing\n\nReturn crossing\n\nMonday\n\nSunday",
+                );
+                assert_eq!(
+                    map.blocks[2].ctx.marker,
+                    Some(super::super::native::Marker::Ordinal(
+                        fell_render::ListLabelStyle::Decimal,
+                        2147483648,
+                    )),
+                );
+                assert_eq!(
+                    map.blocks[4].ctx.marker,
+                    Some(super::super::native::Marker::SignedDecimal(-2147483649)),
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_maps_visible_text_in_document_order() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_maps_visible_text_in_document_order",
+            || {
+                let html = r#"<html><body style="margin:0;color:#132131">
+                    <div style="display:none">Hidden</div>
+                    <div style="height:0;overflow:hidden">Preview</div>
+                    <div style="height:1px;overflow:hidden">Barely visible preview</div>
+                    <div style="opacity:0"><span>Invisible</span></div>
+                    <p style="clip:rect(0px, 0px, 0px, 0px)"><span style="overflow:hidden">Ships</span> <b>to</b>day<br>Bring   ID</p>
+                    <blockquote><p>Café and 余白</p></blockquote>
+                    <ol type="A" start="4"><li>First</li><li>Second</li></ol>
+                    <table role="presentation" style="width:1400px"><tr><td>One</td><td>Two</td></tr>
+                    <tr><td>Three</td><td>Four</td></tr></table>
+                    <table role="presentation"><tr><td>Layout</td><td>only</td></tr></table>
+                    <p style="clip-path:inset(50%)">Clipped out</p>
+                    <p style="clip-path:circle(0px)">Also clipped out</p>
+                    <p style="font:16px monospace;width:4ch;overflow:hidden;white-space:nowrap">ABCDHIDDEN</p>
+                    <p style="width:80px;overflow-wrap:anywhere">ABCDEFGHIJKLMNOPQRSTUVWXYZ</p>
+                    <ol start="-1"><li>Negative</li></ol>
+                    <ol style="list-style-type:disc"><li>Bullet</li></ol>
+                    </body></html>"#;
+                for scale in [1., 1.25, 2.] {
+                    let picture = futures::executor::block_on(render(WebRequest {
+                        html: html.into(),
+                        width: 440,
+                        background: Some(0xffffff),
+                        output: WebOutput { wide: true, scale },
+                    }))
+                    .unwrap()
+                    .unwrap();
+                    let map = picture.text.as_ref().expect("WebKit text");
+                    assert_eq!(
+                        map.text.as_ref(),
+                        concat!(
+                            "Ships today\nBring ID\n\nCafé and 余白\n\nFirst\n\nSecond",
+                            "\n\nOne\n\nTwo\n\nThree\n\nFour\n\nLayout\n\nonly\n\nABCD",
+                            "\n\nABCDEFGHIJKLMNOPQRSTUVWXYZ\n\nNegative\n\nBullet",
+                        ),
+                        "at {scale}×"
+                    );
+                    assert_eq!(map.blocks[1].ctx.quote, 1);
+                    assert_eq!(
+                        map.blocks[2].ctx.marker,
+                        Some(super::super::native::Marker::Ordinal(
+                            fell_render::ListLabelStyle::UpperAlpha,
+                            4
+                        )),
+                    );
+                    assert_eq!(map.blocks[4].ctx.cell, Some((1, 0, 0)));
+                    assert_eq!(map.blocks[7].ctx.cell, Some((1, 1, 1)));
+                    assert_eq!(map.blocks[8].ctx.cell, None, "layout table");
+                    let letters = &map.blocks[11].range;
+                    assert!(
+                        map.between(0., picture.height)
+                            .iter()
+                            .filter(|part| { letters.contains(&part.range.start) })
+                            .all(|part| part.range.len() == 1),
+                        "a wrapped token maps to individual graphemes"
+                    );
+                    assert_eq!(
+                        map.blocks[12].ctx.marker,
+                        Some(super::super::native::Marker::SignedDecimal(-1))
+                    );
+                    assert_eq!(
+                        map.blocks[13].ctx.marker,
+                        Some(super::super::native::Marker::Bullet(0))
+                    );
+                    let fragment = map
+                        .between(0., picture.height)
+                        .iter()
+                        .find(|part| &map.text[part.range.clone()] == "Four")
+                        .unwrap();
+                    let [x, y, w, h] = css_rect(&picture, fragment.rect);
+                    assert!(x > 440. && x + w < picture.css_width);
+                    assert!(y + h < picture.height * picture.css_width / picture.width);
+                }
+                let clipped = futures::executor::block_on(render(WebRequest {
+                    html: "<p>Visible text</p><p style='margin-top:9000px'>Off the snapshot</p>"
+                        .into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                assert!(clipped.clipped);
+                assert_eq!(clipped.text.unwrap().text.as_ref(), "Visible text");
+
+                let animated = futures::executor::block_on(render(WebRequest {
+                    html: r#"<style>
+                        @keyframes across { from {left:0} to {left:240px} }
+                        #moving {position:absolute;top:40px;animation:across 800ms linear infinite;
+                            color:red;font:24px sans-serif}
+                    </style><p id="moving">Moving</p>"#
+                        .into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                let map = animated.text.as_ref().unwrap();
+                let [left, _, width, _] = map.between(0., animated.height)[0].rect;
+                let mut red = animated
+                    .image
+                    .as_bytes(0)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, [b, g, r, _])| *r > 220 && *b < 40 && *g < 40)
+                    .map(|(i, _)| (i % animated.width as usize) as f32)
+                    .peekable();
+                assert!(red.peek().is_some(), "WebKit painted the moving text");
+                assert!(red.all(|x| x >= left - 2. && x <= left + width + 2.));
+
+                let revealed = futures::executor::block_on(render(WebRequest {
+                    html: r#"<style>
+                        @keyframes reveal { from {opacity:0} to {opacity:1} }
+                        @media (min-height:150px) {
+                            p {animation:reveal 120ms step-end both}
+                        }
+                    </style><main style="height:240px"><p>Revealed</p></main>"#
+                        .into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                assert_eq!(revealed.text.unwrap().text.as_ref(), "Revealed");
             },
         );
     }

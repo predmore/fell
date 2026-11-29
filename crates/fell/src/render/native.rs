@@ -21,8 +21,9 @@ use super::theme::{Palette, ink, paint};
 mod image_description;
 mod links;
 mod select;
-pub(crate) use links::SnapshotLinks;
+pub(crate) use links::SnapshotOverlay;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
+pub(super) use select::Marker;
 pub(crate) use select::{
     Lead, ReaderSelection, Scope as SelectionScope, TextCtx, group as selection_group,
     release as selection_release,
