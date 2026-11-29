@@ -178,7 +178,7 @@ impl Action {
             }
             Self::Notifications(NotificationMode::Off) => "Notifications: Off",
             Self::CycleDensity => "Change list density",
-            Self::ToggleSelect => "Toggle select",
+            Self::ToggleSelect => "Select conversation",
             Self::Visual => "Select a range of conversations",
             Self::FullWidth => "Full-width conversation",
             Self::ToggleWebView => "Toggle web view",

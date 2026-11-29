@@ -454,7 +454,17 @@ impl Inbox {
                     .reader_selection
                     .visual_move(Move::MessageStart, 1, window)
                 {
-                    self.reveal_reader_line(line);
+                    let card_top = self.reader_selection.group().and_then(|group| {
+                        let index = self
+                            .session
+                            .messages
+                            .iter()
+                            .position(|message| message.id == group.as_ref())?;
+                        self.conv_scroll
+                            .bounds_for_item(index + usize::from(self.conv_note_slot))
+                            .map(|card| card.top() + super::clamped_offset(&self.conv_scroll))
+                    });
+                    self.reveal_reader_line_with_top(line, card_top);
                 }
                 cx.notify();
             } else {
@@ -572,16 +582,29 @@ impl Inbox {
 
     /// Glide the conversation so the visual head's line stays in view.
     fn reveal_reader_line(&mut self, line: gpui::Bounds<gpui::Pixels>) {
+        self.reveal_reader_line_with_top(line, None);
+    }
+
+    fn reveal_reader_line_with_top(
+        &mut self,
+        line: gpui::Bounds<gpui::Pixels>,
+        card_top: Option<gpui::Pixels>,
+    ) {
         self.release_landing();
         let view = self.conv_scroll.bounds();
         let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
-        let delta = if line.bottom() > view.bottom() - margin {
+        let mut delta = if line.bottom() > view.bottom() - margin {
             line.bottom() - (view.bottom() - margin)
         } else if line.top() < view.top() + margin {
             line.top() - (view.top() + margin)
         } else {
-            return;
+            px(0.)
         };
+        if let Some(top) = card_top
+            && line.bottom() - top <= view.size.height
+        {
+            delta = delta.clamp(line.bottom() - view.bottom(), top - view.top());
+        }
         let offset = f32::from(self.conv_scroll.offset().y);
         let max = f32::from(self.conv_scroll.max_offset().height);
         let target = (offset - f32::from(delta)).clamp(-max, 0.);
