@@ -1000,10 +1000,14 @@ impl ReaderSelection {
         }
     }
 
-    /// The message the selection is in, by id.
+    /// The message the selection is in, by id, as of the last frame's
+    /// leaves: it holds while the next frame renders, as the menu does.
     pub(crate) fn group(&self) -> Option<SharedString> {
         let state = self.0.borrow();
-        let ((first, _), _) = state.span_now()?;
+        let ((first, _), _) = state
+            .current
+            .as_ref()
+            .and_then(|current| state.span_of(current))?;
         state.leaves[first].group.clone()
     }
 

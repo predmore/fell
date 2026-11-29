@@ -1444,3 +1444,13 @@ fn a_reply_keeps_the_quote_depth_of_a_selection_inside_quoted_history() {
     moved(&mut window, &state, Move::Up, 1);
     assert_eq!(state.reply_text(), state.text());
 }
+
+#[test]
+fn the_selection_knows_its_message_while_the_next_frame_renders() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // The menu is built during render, after the frame has started.
+    state.frame_started();
+    assert_eq!(state.group().as_ref().map(|group| group.as_ref()), Some("message"));
+}
