@@ -5240,6 +5240,7 @@ impl Inbox {
             .search
             .as_ref()
             .map(|search| search.query.clone());
+        self.retain_picker_reader();
         let previous = std::mem::take(&mut self.session.messages);
         self.clear_open_message();
         if !previous.is_empty() {
