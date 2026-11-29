@@ -408,6 +408,14 @@ impl Keymap {
             .find_map(|&(binding, action)| (binding == key).then_some(action))
     }
 
+    pub fn first_chord_key(&self, key: KeyId) -> KeyId {
+        if key == self.leader {
+            KeyId::Leader
+        } else {
+            key
+        }
+    }
+
     pub fn bindings_for(&self, action: Action) -> Vec<&Binding> {
         self.bindings
             .iter()

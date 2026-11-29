@@ -14,6 +14,7 @@ use std::{
     cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::Instant,
 };
 
@@ -774,23 +775,31 @@ struct Press {
 
 /// The right-click menu: where it opened, and its fade once drawn.
 struct Menu {
-    at: Point<Pixels>,
+    target: MenuTarget,
     fade: Option<Transition>,
     drawn: bool,
     /// The row under the pointer.
     hovered: Option<usize>,
 }
 
+#[derive(Clone)]
+pub(crate) struct MenuTarget {
+    pub at: Point<Pixels>,
+    pub has_text: bool,
+    pub link: Option<Arc<str>>,
+}
+
 /// What the inbox draws of the menu this frame.
 pub(crate) struct MenuFrame {
-    pub open: Option<(Point<Pixels>, f32)>,
-    pub leaving: Option<(Point<Pixels>, f32)>,
+    pub open: Option<(MenuTarget, f32)>,
+    pub leaving: Option<(MenuTarget, f32)>,
     pub animating: bool,
 }
 
 #[derive(Default)]
 struct State {
     leaves: Vec<Leaf>,
+    link_hitboxes: Vec<(Hitbox, Arc<str>)>,
     index: std::collections::HashMap<LeafId, usize>,
     /// The last frame drew the reader: its leaves are what is on screen.
     scoped: bool,
@@ -806,7 +815,7 @@ struct State {
     press: Option<Press>,
     pointer: Option<Point<Pixels>>,
     menu: Option<Menu>,
-    menu_leaving: Option<(Point<Pixels>, f32, Option<Transition>)>,
+    menu_leaving: Option<(MenuTarget, f32, Option<Transition>)>,
     /// Keyboard visual mode, while on.
     visual: Option<visual::Visual>,
     /// `v` before the reader drew: start in this message once it is drawn,
@@ -984,15 +993,19 @@ impl ReaderSelection {
         {
             state.menu_leaving = None;
         }
-        let open = state
-            .menu
-            .as_ref()
-            .map(|menu| (menu.at, motion::progress(menu.fade.as_ref(), now)));
+        let open = state.menu.as_ref().map(|menu| {
+            (
+                menu.target.clone(),
+                motion::progress(menu.fade.as_ref(), now),
+            )
+        });
         let leaving = state
             .menu_leaving
             .as_ref()
-            .and_then(|(at, shown, fade)| Some((*at, shown * fade.as_ref()?.remaining(now))));
-        let animating = open.is_some_and(|(_, alpha)| alpha < 1.) || leaving.is_some();
+            .and_then(|(target, shown, fade)| {
+                Some((target.clone(), shown * fade.as_ref()?.remaining(now)))
+            });
+        let animating = open.as_ref().is_some_and(|(_, alpha)| *alpha < 1.) || leaving.is_some();
         MenuFrame {
             open,
             leaving,
@@ -1096,7 +1109,7 @@ impl State {
             let shown = self
                 .now
                 .map_or(1., |now| motion::progress(menu.fade.as_ref(), now));
-            self.menu_leaving = Some((menu.at, shown, None));
+            self.menu_leaving = Some((menu.target, shown, None));
         }
     }
 
@@ -1547,6 +1560,7 @@ impl State {
 
     fn begin_frame(&mut self, now: Instant, motion: Motion, (color, head_color): (u32, u32)) {
         self.leaves.clear();
+        self.link_hitboxes.clear();
         self.index.clear();
         self.scoped = true;
         self.now = Some(now);
@@ -1584,7 +1598,9 @@ impl State {
         // The reader shows text, but not this selection's: its message
         // collapsed, its text changed, or another thread opened. A frame
         // drawing no text at all (a card still opening) keeps it.
-        if self.current_span.is_none() && self.menu.is_some() {
+        if self.current_span.is_none()
+            && self.menu.as_ref().is_some_and(|menu| menu.target.has_text)
+        {
             self.close_menu();
             window.request_animation_frame();
         }
@@ -2013,6 +2029,32 @@ fn with_active<R>(
     result
 }
 
+/// Share the drawn link fragments with the reader's context menu.
+pub(super) fn register_link(
+    target: &Arc<str>,
+    rects: &[Bounds<Pixels>],
+    clip: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let Some(selection) =
+        ACTIVE.with_borrow(|active| active.as_ref().map(|(state, _)| state.clone()))
+    else {
+        return;
+    };
+    selection.0.borrow_mut().link_hitboxes.extend(
+        rects
+            .iter()
+            .map(|rect| rect.intersect(&clip))
+            .filter(|rect| !rect.is_empty())
+            .map(|rect| {
+                (
+                    window.insert_hitbox(rect, HitboxBehavior::Normal),
+                    target.clone(),
+                )
+            }),
+    );
+}
+
 /// The leaves drawn inside `child` belong to one message.
 pub(crate) struct Group {
     id: SharedString,
@@ -2218,14 +2260,28 @@ impl Element for Scope {
                 }
                 MouseButton::Right => {
                     let mut state = state.0.borrow_mut();
+                    if state.press.is_some() {
+                        return;
+                    }
                     // Nothing selected: the word under the pointer is, as
                     // in other text views, and the menu acts on it.
-                    if !state.has_text() && state.press.is_none() {
+                    if !state.has_text() {
                         state.select_word_at(event.position, window);
                     }
-                    if state.has_text() && state.press.is_none() {
+                    let has_text = state.has_text();
+                    let link = state
+                        .link_hitboxes
+                        .iter()
+                        .rev()
+                        .find(|(hitbox, _)| hitbox.is_hovered(window))
+                        .map(|(_, target)| target.clone());
+                    if has_text || link.is_some() {
                         state.menu = Some(Menu {
-                            at: event.position,
+                            target: MenuTarget {
+                                at: event.position,
+                                has_text,
+                                link,
+                            },
                             fade: None,
                             drawn: false,
                             hovered: None,

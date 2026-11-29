@@ -62,6 +62,19 @@ impl ReplyParts {
         (self.quote_text, self.quote_html) = quote_body(&reply_intro(parent, offset), excerpt);
         self.quote_excerpt = true;
     }
+
+    /// Logical lines shown in the excerpt, including nested quoted text.
+    pub(super) fn excerpt_lines(&self) -> Option<usize> {
+        self.quote_excerpt
+            .then(|| {
+                self.quote_text
+                    .lines()
+                    .skip(1)
+                    .filter(|line| !quote_level(line).1.trim().is_empty())
+                    .count()
+            })
+            .filter(|&count| count != 0)
+    }
 }
 
 /// A reply or forward, ready to start as a draft.
@@ -1103,6 +1116,8 @@ mod tests {
         );
         assert!(start.parts.quote_excerpt);
         assert!(!whole.parts.quote_excerpt);
+        assert_eq!(start.parts.excerpt_lines(), Some(3));
+        assert_eq!(whole.parts.excerpt_lines(), None);
         // Everything else is the reply's as before.
         assert_eq!(start.fields, whole.fields);
         assert_eq!(start.parts.references, whole.parts.references);

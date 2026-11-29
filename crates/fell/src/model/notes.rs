@@ -24,7 +24,6 @@ pub struct AgentNotes {
     notes: Vec<ThreadNote>,
     selected: usize,
     pub collapsed: bool,
-    pub shortcuts_hidden: bool,
     dismissed: Option<(i64, bool)>,
 }
 
@@ -105,14 +104,17 @@ impl Session {
 
     /// Whether `key` would accept a suggestion of the agent note in view
     /// rather than do its usual action.
-    pub fn note_takes_key(&self, key: KeyId) -> bool {
-        self.pane == Pane::Conversation && self.accept_note_key(key).is_some()
+    pub fn note_takes_key(&self, key: KeyId, visible: bool) -> bool {
+        self.accept_note_key(key, visible).is_some()
     }
 
-    pub(super) fn accept_note_key(&self, key: KeyId) -> Option<NoteRequest> {
-        if !self.can_act_on_note()
+    pub(super) fn accept_note_key(&self, key: KeyId, visible: bool) -> Option<NoteRequest> {
+        if !visible
+            || !self.chord.is_empty()
+            || self.focused_attachment().is_some()
+            || key == self.keymap.leader
+            || !self.can_act_on_note()
             || self.agent_notes.collapsed
-            || self.agent_notes.shortcuts_hidden
             || !self.count.is_empty()
         {
             return None;
