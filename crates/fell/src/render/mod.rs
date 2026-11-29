@@ -19,6 +19,7 @@ pub(crate) use native::{
     BlockColumn, BlockColumns, blocks_column_spaced, blocks_column_with_headings, plain_text,
     reading_measure,
 };
+pub(crate) use native::{RemoteImageFrame, RemotePictures, remote_image_sources};
 pub use theme::{Palette, ThemeKind};
 
 use std::sync::Arc;
@@ -451,7 +452,7 @@ fn message_body(
     } else {
         let mut style = window.text_style();
         style.font_family = "Inter".into();
-        let markers = ListMarkerFont::new(window, style);
+        let markers = ListMarkerFont::new(window, style, None);
         body.child(document_column(
             reader.model.document(),
             palette,

@@ -2318,12 +2318,13 @@ impl Session {
         match keymap::match_seq(&self.keymap, &seq) {
             SeqMatch::Action(action) => {
                 self.clear_chord();
+                let action_step = self.run(action, page_rows);
                 // Everything the action asked for, so a new Step field cannot
                 // be dropped here (sync_now was, so `space s` did nothing).
                 step = Step {
                     action: Some(action),
                     arm_which: true,
-                    ..self.run(action, page_rows)
+                    ..action_step
                 };
             }
             SeqMatch::Prefix => {
@@ -3009,6 +3010,7 @@ impl Session {
         }
         let mut step = Step::default();
         if !self.search_results_current()
+            && !(action == Action::Open && self.pane == Pane::List && self.can_open_selection())
             && !matches!(
                 action,
                 Action::Search
@@ -3727,11 +3729,11 @@ impl Session {
         if !row.unread || row.draft.is_some() {
             return;
         }
-        let Some(folder) = self.search_source(&row.id) else {
+        let Some(folder) = self.open_search_source(&row.id) else {
             return;
         };
         let id = row.id.clone();
-        if self.read_dwell_ms == 0 {
+        if self.read_dwell_ms == 0 && self.search_results_current() {
             step.flags = self.mark_rows(vec![id], FlagChange::Read);
         } else {
             // The open it belongs to is filled in by `on_key`.

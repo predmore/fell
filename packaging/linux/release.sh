@@ -6,6 +6,25 @@ number='(0|[1-9][0-9]*)'
 base="$number\.$number\.$number"
 version_pattern="($base)(-rc(\.$number)?)?"
 
+check_version() {
+  if [[ ! $1 =~ ^$version_pattern$ ]]; then
+    echo "invalid release version: $1" >&2
+    exit 1
+  fi
+}
+
+# pacman versions cannot contain '-'. 0.1.0-rc.1 becomes 0.1.0rc1, which
+# vercmp orders before 0.1.0, as SemVer does.
+pkgver() {
+  local version=${1/-rc./rc}
+  printf '%s\n' "${version/-rc/rc}"
+}
+
+# The Arch package file for VERSION and ARCH. pkgrel matches the PKGBUILD.
+pkgfile() {
+  printf 'fell-%s-1-%s.pkg.tar.zst\n' "$(pkgver "$1")" "$2"
+}
+
 case "${1:-}" in
   plan)
     tag=$2
@@ -30,26 +49,33 @@ PY
     if [[ $tag == *-rc* ]]; then prerelease=true; fi
     printf 'version=%s\nprerelease=%s\n' "${tag#v}" "$prerelease"
     ;;
+  pkgver)
+    check_version "$2"
+    pkgver "$2"
+    ;;
+  pkgfile)
+    check_version "$2"
+    pkgfile "$2" "$3"
+    ;;
   assemble)
     version=$2
-    if [[ ! $version =~ ^$version_pattern$ ]]; then
-      echo "invalid release version: $version" >&2
-      exit 1
-    fi
+    check_version "$version"
     cd "$3"
     assets=(
       "fell-$version-aarch64.AppImage"
       "fell-$version-aarch64-linux.tar.gz"
+      "$(pkgfile "$version" aarch64)"
       "fell-$version-x86_64.AppImage"
       "fell-$version-x86_64-linux.tar.gz"
+      "$(pkgfile "$version" x86_64)"
     )
-    # Write the manifest only after all four checksums have been calculated.
+    # Write the manifest only after every checksum has been calculated.
     sums=$(sha256sum "${assets[@]}")
     printf '%s\n' "$sums" > SHA256SUMS
     sha256sum -c SHA256SUMS
     ;;
   *)
-    echo "usage: $0 plan TAG|--candidate | assemble VERSION ASSET_DIR" >&2
+    echo "usage: $0 plan TAG|--candidate | pkgver VERSION | pkgfile VERSION ARCH | assemble VERSION ASSET_DIR" >&2
     exit 2
     ;;
 esac

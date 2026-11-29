@@ -3173,7 +3173,16 @@ fn oversized_move_searches_disconnect_and_exhaust_the_budget_without_stalling_ot
             );
         }
         if check == 1 {
-            // Bravo is now backing off. Alpha can move on a fresh session.
+            // Keep Bravo in backoff until make_due. A slow replay can use up
+            // its real retry window before Alpha gets a separate session.
+            assert!(rows[0].retry_unix > 0);
+            fx.store
+                .connection()
+                .execute(
+                    "UPDATE server_outbox SET retry_unix = ?1 WHERE id = ?2",
+                    rusqlite::params![i64::MAX, rows[0].id],
+                )
+                .unwrap();
             let report = fx.replay_as_window();
             assert_eq!((report.sent, report.waiting), (1, 1), "{report:?}");
             assert_eq!(fx.on_server("Work"), vec![(1, "Alpha".to_string())]);
