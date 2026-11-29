@@ -522,11 +522,12 @@ pub(crate) fn web_snapshot(
                     )),
             )
         });
-    let links = links
-        .filter(|_| !snapshot.links.is_empty())
-        .map(|id| native::SnapshotLinks {
+    let overlay = links
+        .filter(|_| !snapshot.links.is_empty() || snapshot.text.is_some())
+        .map(|id| native::SnapshotOverlay {
             id: gpui::ElementId::from((gpui::ElementId::from("snapshot-links"), id.to_owned())),
             links: snapshot.links.clone(),
+            text: snapshot.text.clone(),
             width: snapshot.width,
             height,
             drawn_width,
@@ -578,14 +579,14 @@ pub(crate) fn web_snapshot(
             .when(offset < drawn_width - width - 0.5, |card| {
                 card.child(edge(false))
             })
-            .children(links.map(|links| {
+            .children(overlay.map(|overlay| {
                 div()
                     .absolute()
                     .left(px(-offset))
                     .top_0()
                     .w(px(drawn_width))
                     .h(px(height))
-                    .child(links)
+                    .child(overlay)
             }))
             .child(
                 div()
@@ -607,7 +608,7 @@ pub(crate) fn web_snapshot(
                     ),
             )
     } else {
-        image.children(links)
+        image.children(overlay)
     };
     div().child(image).when(snapshot.clipped, |body| {
         body.child(continuation.unwrap_or_else(|| {

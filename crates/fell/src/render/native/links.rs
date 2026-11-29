@@ -376,17 +376,23 @@ fn positioned_link(
         .into_any_element()
 }
 
-/// Focusable links placed over the text WebKit already painted.
-pub(crate) struct SnapshotLinks {
+/// Focusable links and selectable text over the raster WebKit painted.
+pub(crate) struct SnapshotOverlay {
     pub id: ElementId,
     pub links: Arc<[crate::render::webview::WebLink]>,
+    pub text: Option<Arc<crate::render::webview::SnapshotText>>,
     pub width: f32,
     pub height: f32,
     pub drawn_width: f32,
     pub wide_document: Option<(Arc<str>, f32)>,
 }
 
-impl IntoElement for SnapshotLinks {
+pub(crate) struct SnapshotControls {
+    links: Vec<AnyElement>,
+    leaf: Option<usize>,
+}
+
+impl IntoElement for SnapshotOverlay {
     type Element = Self;
 
     fn into_element(self) -> Self::Element {
@@ -394,9 +400,9 @@ impl IntoElement for SnapshotLinks {
     }
 }
 
-impl gpui::Element for SnapshotLinks {
+impl gpui::Element for SnapshotOverlay {
     type RequestLayoutState = ();
-    type PrepaintState = Vec<AnyElement>;
+    type PrepaintState = SnapshotControls;
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -430,9 +436,13 @@ impl gpui::Element for SnapshotLinks {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<AnyElement> {
+    ) -> SnapshotControls {
         let scale = f32::from(bounds.size.width) / self.width;
-        window.with_element_state(id.expect("snapshot links have an ID"), |state, window| {
+        let id = id.expect("the snapshot overlay has an ID");
+        let leaf = self.text.as_ref().and_then(|text| {
+            super::select::register_snapshot(id, text.clone(), bounds, scale, window)
+        });
+        let links = window.with_element_state(id, |state, window| {
             let mut states: Vec<Option<LinkState>> = state.unwrap_or_default();
             states.resize_with(self.links.len(), || None);
             let controls = self
@@ -489,20 +499,31 @@ impl gpui::Element for SnapshotLinks {
                 })
                 .collect();
             (controls, states)
-        })
+        });
+        SnapshotControls { links, leaf }
     }
 
     fn paint(
         &mut self,
         _: Option<&gpui::GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
-        controls: &mut Vec<AnyElement>,
+        controls: &mut SnapshotControls,
         window: &mut Window,
         cx: &mut App,
     ) {
-        for control in controls {
+        if let Some(highlight) = super::select::Highlight::for_leaf(controls.leaf, px(0.))
+            && let Some(map) = &self.text
+        {
+            super::select::SnapshotLayout {
+                map: map.clone(),
+                bounds,
+                scale: f32::from(bounds.size.width) / self.width,
+            }
+            .paint(&highlight, window);
+        }
+        for control in &mut controls.links {
             control.paint(window, cx);
         }
     }
@@ -657,6 +678,7 @@ pub(super) mod tests {
                     label: "Harbour office".into(),
                     rects: vec![[0., 0., 130., 22.]],
                 }]),
+                text: None,
                 fallback_links: Arc::new([]),
             }
         }

@@ -17,6 +17,9 @@ use webkit2gtk::{
 };
 use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
 
+mod selection;
+pub(crate) use selection::SnapshotText;
+
 const UNLAID_HEIGHT: i32 = 1;
 pub(crate) const SNAPSHOT_HEIGHT_LIMIT: i32 = super::native::MAX_IMAGE_EDGE as i32;
 const PAINT_SETTLE: Duration = Duration::from_millis(80);
@@ -36,6 +39,7 @@ pub(crate) struct Snapshot {
     pub resume_heading: Option<Arc<str>>,
     pub last_row_color: Option<u32>,
     pub links: Arc<[WebLink]>,
+    pub text: Option<Arc<SnapshotText>>,
     pub fallback_links: Arc<[fell_render::Block]>,
 }
 
@@ -74,6 +78,8 @@ struct Document {
     paper: [Option<u32>; 2],
     links: Vec<WebLink>,
     resume_heading: Option<String>,
+    #[serde(skip)]
+    text: Vec<selection::Block>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -704,6 +710,39 @@ fn wait_for_images(
             } else {
                 webkit2gtk::SnapshotRegion::FullDocument
             };
+            map_selection(&view, active, token, document, region);
+        },
+    );
+}
+
+fn map_selection(
+    widget: &webkit2gtk::WebView,
+    active: Active,
+    token: gtk::gio::Cancellable,
+    mut document: Document,
+    region: webkit2gtk::SnapshotRegion,
+) {
+    let height = if region == webkit2gtk::SnapshotRegion::Visible {
+        SNAPSHOT_HEIGHT_LIMIT
+    } else {
+        document.height
+    };
+    let script = format!("{}({}, {height})", selection::PROBE, document.capture_width,);
+    let view = widget.clone();
+    widget.run_javascript_in_world(
+        &script,
+        "fell-snapshot",
+        Some(&token.clone()),
+        move |result| {
+            if token.is_cancelled() {
+                return;
+            }
+            document.text = result
+                .ok()
+                .and_then(|result| result.js_value())
+                .and_then(|value| value.to_json(0))
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default();
             glib::timeout_add_local_once(PAINT_SETTLE, move || {
                 capture(&view, active, token, document, region, true);
             });
@@ -729,7 +768,7 @@ fn capture(
     widget: &webkit2gtk::WebView,
     active: Active,
     token: gtk::gio::Cancellable,
-    document: Document,
+    mut document: Document,
     region: webkit2gtk::SnapshotRegion,
     retry: bool,
 ) {
@@ -753,7 +792,7 @@ fn capture(
         let clipped = region == webkit2gtk::SnapshotRegion::Visible;
         let image = result
             .ok()
-            .and_then(|surface| surface_image(surface, background, clipped, wide, &document));
+            .and_then(|surface| surface_image(surface, background, clipped, wide, &mut document));
         match image {
             Some(image) => {
                 if let Some(load) = active.borrow_mut().take() {
@@ -897,7 +936,7 @@ fn surface_image(
     background: Option<u32>,
     clipped: bool,
     wide: bool,
-    document: &Document,
+    document: &mut Document,
 ) -> Option<Snapshot> {
     let mut image = gtk::cairo::ImageSurface::try_from(surface).ok()?;
     image.flush();
@@ -992,7 +1031,15 @@ fn surface_image(
     let pixels = image::RgbaImage::from_raw(dst_w, dst_h, bgra)?;
     let scale = pixel_scale * dst_w as f32 / source_width as f32;
     let inset = left as f32 * dst_w as f32 / source_width as f32;
-    let (links, fallback_links) = snapshot_links(&document.links, scale, inset, dst_w, dst_h);
+    let scale_y = pixel_scale * dst_h as f32 / height as f32;
+    let map_rect = |[x, y, w, h]: [f32; 4]| {
+        let (x, y) = (inset + x * scale, y * scale_y);
+        let w = (w * scale).min(dst_w as f32 - x);
+        let h = (h * scale_y).min(dst_h as f32 - y);
+        (w > 0. && h > 0.).then_some([x, y, w, h])
+    };
+    let (links, fallback_links) = snapshot_links(&document.links, map_rect);
+    let text = SnapshotText::new(std::mem::take(&mut document.text), map_rect).map(Arc::new);
     Some(Snapshot {
         image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
             pixels
@@ -1006,16 +1053,14 @@ fn surface_image(
         resume_heading: document.resume_heading.as_deref().map(Arc::from),
         last_row_color,
         links: links.into(),
+        text,
         fallback_links: fallback_links.into(),
     })
 }
 
 fn snapshot_links(
     measured: &[WebLink],
-    scale: f32,
-    inset: f32,
-    width: u32,
-    height: u32,
+    rect: impl Fn([f32; 4]) -> Option<[f32; 4]>,
 ) -> (Vec<WebLink>, Vec<fell_render::Block>) {
     use fell_render::{Block, Inline};
 
@@ -1028,12 +1073,7 @@ fn snapshot_links(
         let rects = link
             .rects
             .iter()
-            .filter_map(|&[x, y, w, h]| {
-                let (x, y) = (inset + x * scale, y * scale);
-                let w = (w * scale).min(width as f32 - x);
-                let h = (h * scale).min(height as f32 - y);
-                (w > 0. && h > 0.).then_some([x, y, w, h])
-            })
+            .filter_map(|&part| rect(part))
             .collect::<Vec<_>>();
         let link = WebLink {
             href,
@@ -1151,6 +1191,70 @@ mod tests {
                 check_authored_paragraph_end_height();
                 check_standalone_image_rhythm();
                 check_gmail_list_rhythm();
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_maps_visible_text_in_document_order() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_maps_visible_text_in_document_order",
+            || {
+                let html = r#"<html><body style="margin:0;color:#132131">
+                    <div style="display:none">Hidden</div>
+                    <div style="height:0;overflow:hidden">Preview</div>
+                    <div style="opacity:0"><span>Invisible</span></div>
+                    <p>Ships <b>to</b>day<br>Bring   ID</p>
+                    <blockquote><p>Café and 余白</p></blockquote>
+                    <ol type="A" start="4"><li>First</li><li>Second</li></ol>
+                    <table style="width:1400px"><tr><td>One</td><td>Two</td></tr>
+                    <tr><td>Three</td><td>Four</td></tr></table>
+                    </body></html>"#;
+                for scale in [1., 1.25, 2.] {
+                    let picture = futures::executor::block_on(render(WebRequest {
+                        html: html.into(),
+                        width: 440,
+                        background: Some(0xffffff),
+                        output: WebOutput { wide: true, scale },
+                    }))
+                    .unwrap()
+                    .unwrap();
+                    let map = picture.text.as_ref().expect("WebKit text");
+                    assert_eq!(
+                        map.text.as_ref(),
+                        "Ships today\nBring ID\n\nCafé and 余白\n\nFirst\n\nSecond\n\nOne\n\nTwo\n\nThree\n\nFour",
+                        "at {scale}×"
+                    );
+                    assert_eq!(map.blocks[1].ctx.quote, 1);
+                    assert_eq!(
+                        map.blocks[2].ctx.marker,
+                        Some(super::super::native::Marker::Ordinal(
+                            fell_render::ListLabelStyle::UpperAlpha,
+                            4
+                        )),
+                    );
+                    assert_eq!(map.blocks[4].ctx.cell, Some((1, 0, 0)));
+                    assert_eq!(map.blocks[7].ctx.cell, Some((1, 1, 1)));
+                    let fragment = map
+                        .between(0., picture.height)
+                        .iter()
+                        .find(|part| &map.text[part.range.clone()] == "Four")
+                        .unwrap();
+                    let [x, y, w, h] = css_rect(&picture, fragment.rect);
+                    assert!(x > 440. && x + w < picture.css_width);
+                    assert!(y + h < picture.height * picture.css_width / picture.width);
+                }
+                let clipped = futures::executor::block_on(render(WebRequest {
+                    html: "<p>Visible text</p><p style='margin-top:9000px'>Off the snapshot</p>"
+                        .into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                assert!(clipped.clipped);
+                assert_eq!(clipped.text.unwrap().text.as_ref(), "Visible text");
             },
         );
     }

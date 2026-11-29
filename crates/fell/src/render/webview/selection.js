@@ -1,0 +1,177 @@
+// Runs once in the isolated world, after the snapshot's viewport has settled.
+((width, height) => {
+    const body = document.body;
+    const blocks = [];
+    const contexts = new WeakMap();
+    const ordinals = new WeakMap();
+    const markedItems = new WeakSet();
+    const segmenter = new Intl.Segmenter(undefined, {granularity: 'word'});
+    const range = document.createRange();
+    const transparent = color => color === 'transparent' ||
+        /^rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\s*\)$/.test(color) ||
+        /\/\s*0(?:\.0+)?%?\s*\)$/.test(color);
+    const cssSpace = /^[\t\n\f\r ]+$/;
+    const deadline = performance.now() + 100;
+    let remaining = 20000;
+    let nodes = 0;
+    let previous = null;
+    let block = null;
+    let pending = '';
+    let trailingSpace = false;
+    let tableId = 0;
+
+    const context = element => {
+        if (contexts.has(element)) return contexts.get(element);
+        const parent = element === body ? root : contexts.get(element.parentElement);
+        const style = getComputedStyle(element);
+        const tag = element.tagName;
+        const hidden = parent.hidden || style.display === 'none' ||
+            style.contentVisibility === 'hidden' || Number(style.opacity) === 0;
+        const current = {
+            box: parent.box, hidden, visible: style.visibility === 'visible' &&
+                !transparent(style.color) && !transparent(style.webkitTextFillColor),
+            preserve: /^(pre|pre-wrap|break-spaces)$/.test(style.whiteSpace),
+            keepNewlines: style.whiteSpace === 'pre-line', rtl: style.direction === 'rtl',
+            block: parent.block, quote: parent.quote, list: parent.list, item: parent.item,
+            table: parent.table, cell: parent.cell
+        };
+        if (tag === 'BLOCKQUOTE') current.quote = Math.min(parent.quote + 1, 20);
+        if (tag === 'UL' || tag === 'OL') current.list = Math.min(parent.list + 1, 20);
+        if (tag === 'LI') current.item = element;
+        if (tag === 'TABLE') {
+            current.table = ++tableId;
+            current.cell = null;
+        }
+        if ((tag === 'TD' || tag === 'TH') && current.table !== null) {
+            current.cell = [current.table, element.parentElement.rowIndex, element.cellIndex];
+        }
+        if (!style.display.startsWith('inline') &&
+            !['contents', 'ruby', 'ruby-text', 'ruby-base'].includes(style.display)) {
+            current.block = element;
+        }
+        // Limit the text to the part the bitmap can actually show, including
+        // common overflow-hidden wrappers used for newsletter preheaders.
+        const cropX = /^(hidden|clip|scroll|auto)$/.test(style.overflowX);
+        const cropY = /^(hidden|clip|scroll|auto)$/.test(style.overflowY);
+        if (!hidden && (cropX || cropY || style.clip !== 'auto')) {
+            const box = element.getBoundingClientRect();
+            const [left, top, right, bottom] = parent.box;
+            const x = box.left + element.clientLeft;
+            const y = box.top + element.clientTop;
+            const clip = /^rect\(([^,]+), ([^,]+), ([^,]+), ([^)]+)\)$/.exec(style.clip);
+            const edge = (at, fallback) => clip && clip[at] !== 'auto' ? parseFloat(clip[at]) : fallback;
+            current.box = [
+                Math.max(left, cropX ? x : left, box.left + edge(4, -Infinity)),
+                Math.max(top, cropY ? y : top, box.top + edge(1, -Infinity)),
+                Math.min(right, cropX ? x + element.clientWidth : right, box.left + edge(2, Infinity)),
+                Math.min(bottom, cropY ? y + element.clientHeight : bottom, box.top + edge(3, Infinity))
+            ];
+        }
+        contexts.set(element, current);
+        return current;
+    };
+    const root = {
+        box: [0, 0, width, height], hidden: false, block: body,
+        quote: 0, list: 0, item: null, table: null, cell: null
+    };
+    if (context(body).hidden) return blocks;
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            if (++nodes > 30000 || performance.now() > deadline) return NodeFilter.FILTER_ACCEPT;
+            if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+            return context(node).hidden ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+        }
+    });
+    const marker = item => {
+        const style = getComputedStyle(item).listStyleType;
+        if (style === 'none') return null;
+        const list = item.parentElement;
+        if (list.tagName !== 'OL') return {style};
+        if (!ordinals.has(list)) {
+            const items = Array.from(list.children).filter(child => child.tagName === 'LI');
+            let value = list.hasAttribute('start') ? list.start : list.reversed ? items.length : 1;
+            for (const child of items) {
+                if (child.hasAttribute('value')) value = child.value;
+                ordinals.set(child, value);
+                value += list.reversed ? -1 : 1;
+            }
+            ordinals.set(list, true);
+        }
+        return {style, ordinal: ordinals.get(item)};
+    };
+    const newBlock = ctx => {
+        const item = ctx.item;
+        const firstItem = item && !markedItems.has(item);
+        block = {quote: ctx.quote, list: ctx.list, line: !!item, cell: ctx.cell,
+            marker: firstItem ? marker(item) : null, runs: []};
+        blocks.push(block);
+        previous = ctx.block;
+        if (item) markedItems.add(item);
+        pending = '';
+        trailingSpace = false;
+    };
+    while (walker.nextNode() && nodes <= 30000 && remaining > 0 && performance.now() < deadline) {
+        const node = walker.currentNode;
+        if (node.nodeType !== Node.TEXT_NODE) {
+            if (node.tagName === 'BR' && context(node).visible &&
+                previous === contexts.get(node.parentElement).block) {
+                // The break belongs to this paragraph, not to its next block.
+                pending += '\n';
+                trailingSpace = false;
+            }
+            continue;
+        }
+        const ctx = contexts.get(node.parentElement);
+        const [left, top, right, bottom] = ctx.box;
+        if (!ctx.visible || left >= right || top >= bottom) continue;
+        const text = node.data;
+        if (!text || (cssSpace.test(text) && previous !== ctx.block && !ctx.preserve)) continue;
+        range.selectNodeContents(node);
+        const box = range.getBoundingClientRect();
+        if (box.right <= left || box.left >= right || box.bottom <= top || box.top >= bottom) {
+            if (cssSpace.test(text) && previous === ctx.block && !trailingSpace && !pending) pending = ' ';
+            continue;
+        }
+        // Iterate Unicode word boundaries (including scripts without spaces).
+        // A limit on the input as well as on the output bounds pathological nodes.
+        const bounded = text.slice(0, 65536).replace(/[\uD800-\uDBFF]$/, '');
+        for (const match of bounded.matchAll(ctx.preserve || ctx.keepNewlines
+            ? /\r\n|[\r\n]|[^\r\n]+/g : /[\s\S]+/g)) {
+            if (remaining <= 0 || performance.now() > deadline) break;
+            if (/^[\r\n]/.test(match[0]) && (ctx.preserve || ctx.keepNewlines)) {
+                if (ctx.block === previous) pending += '\n';
+                trailingSpace = false;
+                continue;
+            }
+            for (const {segment, index} of segmenter.segment(match[0])) {
+                if (--remaining < 0 || performance.now() > deadline) break;
+                const isSpace = cssSpace.test(segment);
+                if (isSpace && !ctx.preserve &&
+                    (ctx.block !== previous || trailingSpace || pending)) continue;
+                const start = match.index + index;
+                range.setStart(node, start);
+                range.setEnd(node, start + segment.length);
+                const rects = [];
+                for (const rect of range.getClientRects()) {
+                    const x = Math.max(left, rect.left);
+                    const y = Math.max(top, rect.top);
+                    const end = Math.min(right, rect.right);
+                    const endY = Math.min(bottom, rect.bottom);
+                    if (end > x && endY > y) rects.push([x, y, end - x, endY - y]);
+                    if (rects.length === 32) break;
+                }
+                if (!rects.length) {
+                    // Collapsed spaces at a soft wrap still separate words.
+                    if (isSpace && previous === ctx.block && !trailingSpace && !pending) pending = ' ';
+                    continue;
+                }
+                if (previous !== ctx.block) newBlock(ctx);
+                const value = isSpace && !ctx.preserve ? ' ' : segment;
+                block.runs.push({before: pending, text: value, rects, rtl: ctx.rtl});
+                pending = '';
+                trailingSpace = isSpace && !ctx.preserve;
+            }
+        }
+    }
+    return blocks;
+})
