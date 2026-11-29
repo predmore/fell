@@ -1,4 +1,7 @@
 #![doc = include_str!("../README.md")]
+// FELL-PATCH: upstream code, built as a path dependency, so cargo no longer
+// caps its lints; Fell's `-D warnings` must not apply to it.
+#![allow(warnings)]
 #![deny(missing_docs)]
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
 #![allow(clippy::collapsible_else_if)] // False positives in platform specific code

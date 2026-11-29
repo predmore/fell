@@ -9,5 +9,10 @@ ignores the selection, so a Copy made with the mouse never reached other
 apps. A `LastInput` serial, updated on every key and pointer-button event,
 is sent instead (`src/platform/linux/wayland/serial.rs`, `client.rs`).
 
+Also (build only): `src/gpui.rs` gains `#![allow(warnings)]`. As a path
+dependency, gpui no longer gets cargo's `--cap-lints` for registry crates,
+so Fell's `clippy -D warnings` would otherwise fail on upstream warnings
+(for example `float_literal_f32_fallback` in `src/taffy.rs`).
+
 Drop this patch once a gpui release sends a valid serial for
 pointer-initiated selections.
