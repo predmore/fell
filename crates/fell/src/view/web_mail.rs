@@ -1397,8 +1397,13 @@ impl Reader {
                 .shown
                 .entry(message.id.clone())
                 .or_insert_with(&initial);
-            if !Weak::ptr_eq(&shown.mail, &mail) || shown.sender != key.sender {
+            if !Weak::ptr_eq(&shown.mail, &mail)
+                || (shown.sender.is_some() && shown.sender != key.sender)
+            {
                 *shown = initial();
+            } else if shown.sender.is_none() {
+                // Learn the sender without dropping an existing raster.
+                shown.sender.clone_from(&key.sender);
             }
             if self
                 .continue_at
