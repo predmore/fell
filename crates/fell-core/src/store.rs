@@ -3506,7 +3506,7 @@ fn insert_arrival(
                 gained_inbox,
             });
         }
-        list_echoes::refresh_source(conn, message)?;
+        list_echoes::refresh_source(conn, message, date_from_arrival)?;
         let gained_inbox = write_kept(
             conn,
             message,
@@ -3825,21 +3825,11 @@ fn write_kept(
         incoming_list,
         !like_alias,
     );
-    let incoming_date = message.headers.date_unix;
-    let keep_list_date = alias || incoming_list;
-    let keep_date = if date_from_arrival == Some(true) && !keep_list_date && stored.date_unix > 0 {
-        // Only a known arrival date can be compared to another arrival.
-        // A legacy row can already hold a usable Date header.
-        stored.date_from_arrival != Some(true) || stored.date_unix <= incoming_date
-    } else {
-        // An echo or a copy without a date can fill a gap.
-        stored.date_unix != 0 && (keep_list_date || incoming_date == 0)
-    };
-    let (date_unix, date_from_arrival) = if keep_date {
-        (stored.date_unix, stored.date_from_arrival)
-    } else {
-        (incoming_date, date_from_arrival)
-    };
+    let (date_unix, date_from_arrival) = dates::preferred_copy_date(
+        (stored.date_unix, stored.date_from_arrival),
+        (message.headers.date_unix, date_from_arrival),
+        alias || incoming_list,
+    );
     // The message row keeps the first copy's server id. The other copy's id
     // and folder live on the alias, so neither is discarded. A kept row with
     // no server id still records that alias, so a later sync or reply finds
@@ -4301,7 +4291,7 @@ fn absorb_duplicate(
     if let Some(pending) = &hit.pending {
         list_echoes::save_keeper(conn, message, keeper, pending)?;
         list_echoes::save_source(conn, &message.account_id, &doomed.canonical_id)?;
-        list_echoes::refresh_source(conn, message)?;
+        list_echoes::refresh_source(conn, message, date_from_arrival)?;
     }
     let extra_folders = split_field(&doomed.folders);
     let labels = keywords::merge(conn, &message.account_id, doomed, keeper, &message.labels)?;
@@ -9729,6 +9719,78 @@ mod tests {
             assert_eq!(alias_target(&store, "echo@x"), None);
             assert!(!message_row_present(&store, "echo@x"));
             assert!(message_row_present(&store, "sent@x"));
+        }
+    }
+
+    #[test]
+    fn sent_echo_restores_dates_with_their_original_provenance() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        sent.headers.date_unix = 100;
+        echo.headers.date_unix = 120;
+        let original_date = sent.headers.date_unix;
+        echo_delta(&store, vec![root, sent.clone()]);
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET date_from_arrival = NULL WHERE message_id = 'sent@x'",
+                [],
+            )
+            .unwrap();
+        let echo_arrival = echo.remote_id.clone();
+        let echo_date = echo.headers.date_unix - 10;
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    messages: vec![echo],
+                    arrival_dates: HashSet::from([echo_arrival]),
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        sent.headers.date_unix -= 20;
+        let earlier = sent.remote_id.clone();
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    messages: vec![sent, other],
+                    arrival_dates: HashSet::from([earlier]),
+                    links: vec![crate::backend::CopyLink {
+                        message_id: MessageId::new("echo@x"),
+                        flags: crate::backend::FlagUpdate {
+                            remote_id: RemoteId("imap:1:33:INBOX".into()),
+                            unread: None,
+                            flagged: None,
+                            keywords: None,
+                            delivery_keywords: None,
+                            modseq: None,
+                        },
+                        internal_date: Some(echo_date),
+                    }],
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        for (id, expected) in [
+            ("sent@x", (original_date, None)),
+            ("echo@x", (echo_date, Some(true))),
+        ] {
+            let stored = store
+                .conn
+                .query_row(
+                    "SELECT date_unix, date_from_arrival FROM messages WHERE message_id = ?1",
+                    [id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<bool>>(1)?)),
+                )
+                .unwrap();
+            assert_eq!(stored, expected);
         }
     }
 

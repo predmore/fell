@@ -90,10 +90,11 @@ const BODY_COLS: &str = "account_id, message_id, codec, html, plain, bulk_header
 
 pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     let part_cols = bodies::PART_COLUMNS;
+    let source_cols = format!("{SELECT_MESSAGE_COLS}, date_from_arrival");
     conn.execute_batch(&format!(
         "{SCHEMA}
          CREATE TABLE IF NOT EXISTS list_echo_sources AS
-             SELECT {SELECT_MESSAGE_COLS} FROM messages WHERE 0;
+             SELECT {source_cols} FROM messages WHERE 0;
          CREATE TABLE IF NOT EXISTS list_echo_bodies AS
              SELECT {BODY_COLS} FROM message_bodies WHERE 0;
          CREATE TABLE IF NOT EXISTS list_echo_parts AS
@@ -115,7 +116,7 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
          END;"
     ))?;
     for (backup, source, columns) in [
-        ("list_echo_sources", "messages", SELECT_MESSAGE_COLS),
+        ("list_echo_sources", "messages", source_cols.as_str()),
         ("list_echo_bodies", "message_bodies", BODY_COLS),
         ("list_echo_parts", "message_parts", part_cols),
     ] {
@@ -360,8 +361,9 @@ pub(super) fn save_keeper(
 }
 
 pub(super) fn save_source(conn: &Connection, account: &AccountId, id: &str) -> Result<()> {
+    let source_cols = format!("{SELECT_MESSAGE_COLS}, date_from_arrival");
     for (target, source, columns) in [
-        ("list_echo_sources", "messages", SELECT_MESSAGE_COLS),
+        ("list_echo_sources", "messages", source_cols.as_str()),
         ("list_echo_bodies", "message_bodies", BODY_COLS),
         (
             "list_echo_parts",
@@ -406,13 +408,23 @@ pub(super) fn set_attachments(
 }
 
 /// Update the source of a same-id arrival independently of the joined row.
-pub(super) fn refresh_source(conn: &Connection, message: &Message) -> Result<()> {
+pub(super) fn refresh_source(
+    conn: &Connection,
+    message: &Message,
+    date_from_arrival: Option<bool>,
+) -> Result<()> {
     let ids = &message.headers;
     let account = &message.account_id;
     let id = ids.message_id.as_str();
     let Some(before) = source(conn, account, id)? else {
         return Ok(());
     };
+    let (date, date_from_arrival) = super::dates::preferred_copy_date(
+        (before.message.headers.date_unix, before.date_from_arrival),
+        (ids.date_unix, date_from_arrival),
+        clean_list_id(&message.list_id).is_some(),
+    );
+    let before = before.message;
     let parent = ids
         .in_reply_to
         .as_ref()
@@ -450,7 +462,8 @@ pub(super) fn refresh_source(conn: &Connection, message: &Message) -> Result<()>
              from_name = coalesce(:name, from_name),
              from_email = coalesce(nullif(:email, ''), from_email),
              subject = coalesce(nullif(:subject, ''), subject),
-             date_unix = coalesce(nullif(:date, 0), date_unix),
+             date_unix = :date,
+             date_from_arrival = :date_from_arrival,
              snippet = CASE WHEN :body IS NOT NULL OR snippet = ''
                             THEN coalesce(nullif(:snippet, ''), snippet) ELSE snippet END,
              body_text = coalesce(:body, body_text),
@@ -478,7 +491,8 @@ pub(super) fn refresh_source(conn: &Connection, message: &Message) -> Result<()>
         ":name": ids.from.name,
         ":email": ids.from.email,
         ":subject": ids.subject,
-        ":date": ids.date_unix,
+        ":date": date,
+        ":date_from_arrival": date_from_arrival,
         ":snippet": message.snippet,
         ":body": new_body,
         ":unread": message.unread,
@@ -525,13 +539,23 @@ fn record_dependencies(
     Ok(())
 }
 
-fn source(conn: &Connection, account: &AccountId, id: &str) -> Result<Option<Message>> {
+struct Source {
+    message: Message,
+    date_from_arrival: Option<bool>,
+}
+
+fn source(conn: &Connection, account: &AccountId, id: &str) -> Result<Option<Source>> {
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT {SELECT_MESSAGE_COLS} FROM list_echo_sources
+            "SELECT {SELECT_MESSAGE_COLS}, date_from_arrival FROM list_echo_sources
              WHERE account_id = ?1 AND message_id = ?2"
         ))?
-        .query_row(params![account.as_str(), id], row_to_message)
+        .query_row(params![account.as_str(), id], |row| {
+            Ok(Source {
+                message: row_to_message(row)?,
+                date_from_arrival: row.get("date_from_arrival")?,
+            })
+        })
         .optional()?)
 }
 
@@ -665,12 +689,15 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
 /// Rebuild the individual copies without changing the keeper's rowid.
 fn split_echo(
     conn: &Connection,
-    mut keeper: Message,
-    mut alias: Message,
+    keeper: Source,
+    alias: Source,
     sent_id: &str,
     action_floor: i64,
     moved: &mut Vec<(MessageId, crate::ThreadId)>,
 ) -> Result<bool> {
+    let alias_date_from_arrival = alias.date_from_arrival;
+    let mut keeper = keeper.message;
+    let mut alias = alias.message;
     let account = keeper.account_id.clone();
     let keeper_id = keeper.headers.message_id.0.clone();
     let alias_id = alias.headers.message_id.0.clone();
@@ -770,7 +797,12 @@ fn split_echo(
         copy.starred = starred.or(flagged).unwrap_or(copy.starred);
     }
     restore_keeper(conn, &keeper, &current)?;
-    insert_new(conn, &alias, &message_fingerprint(&alias))?;
+    insert_new(
+        conn,
+        &alias,
+        &message_fingerprint(&alias),
+        alias_date_from_arrival,
+    )?;
     preserve_untracked_body(conn, &account, &keeper_id, &alias_id)?;
     restore_parts(conn, &account, &keeper_id)?;
     restore_parts(conn, &account, &alias_id)?;
@@ -835,7 +867,7 @@ fn restore_keeper(conn: &Connection, source: &Message, current: &Arrival) -> Res
     // Messages and source rows have the same immutable header and body
     // columns. Folders, labels and local triage are reconciled separately.
     let columns = "remote_id, proton_conversation_id, in_reply_to, references_header,
-        from_name, from_email, subject, date_unix, snippet, body_text, arrived_via,
+        from_name, from_email, subject, date_unix, date_from_arrival, snippet, body_text, arrived_via,
         to_line, cc_line, bcc_line, has_attachment, list_id, reply_to_line,
         attachment_names";
     conn.prepare_cached(&format!(
