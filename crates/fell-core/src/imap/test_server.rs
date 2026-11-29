@@ -700,7 +700,7 @@ fn handle(
                         };
                         let _ = write.write_all(
                             format!(
-                                "* {seq} FETCH (UID {} FLAGS ({}){revision} BODY[HEADER.FIELDS ({field})] {literal}",
+                                "* {seq} FETCH (UID {} FLAGS ({}){revision}{internal_date} BODY[HEADER.FIELDS ({field})] {literal}",
                                 message.uid, message.flags.join(" ")
                             )
                             .as_bytes(),

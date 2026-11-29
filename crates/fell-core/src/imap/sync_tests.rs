@@ -3199,6 +3199,67 @@ fn inbox_dates_sort_by_header_or_arrival_from_the_first_rows() {
 }
 
 #[test]
+fn usable_dates_for_headerless_copies_keep_the_earliest_arrival() {
+    let early = "09-Feb-2024 20:00:00 +0000";
+    let late = "09-Feb-2024 22:00:00 +0000";
+    let header = "Date: Fri, 9 Feb 2024 21:00:00 +0000\r\n";
+    let broken = "Date: Fri, 31 Feb 2024 21:00:00 +0000\r\n";
+    let list = "List-Id: <survey.example.test>\r\n";
+    let message = |date, arrival| {
+        literal(
+            1,
+            &[],
+            1,
+            format!(
+                "From: Rowan Park <rowan@example.test>\r\nSubject: Survey\r\n\
+                 Message-ID: <survey@x>\r\n{date}X-Test-Internal-Date: {arrival}\r\n\r\nReport."
+            )
+            .into_bytes(),
+        )
+    };
+    for (first, second, expected) in [
+        ((broken, early), ("", late), 1_707_508_800),
+        (("", late), (broken, early), 1_707_508_800),
+        ((header, late), ("", early), 1_707_512_400),
+        (("", early), (header, late), 1_707_512_400),
+        (("", late), (list, early), 1_707_516_000),
+    ] {
+        let server = TestServer::spawn(TestState {
+            mailboxes: vec![
+                FixtureMailbox {
+                    messages: vec![message(first.0, first.1)],
+                    ..empty_mailbox("INBOX", 20)
+                },
+                empty_mailbox("Archive", 21),
+            ],
+            ..sample_state()
+        });
+        let acct = account("copy-dates", BackendKind::Imap);
+        let backend = ImapBackend {
+            account_id: acct.id.clone(),
+            config: config(server.addr.port()),
+            smtp: unused_smtp(),
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mail.db");
+        {
+            let store = Store::open(&path).unwrap();
+            sync_once(&acct, &backend, &store).unwrap();
+        }
+        mailbox(&mut server.state.lock().unwrap(), "Archive")
+            .messages
+            .push(message(second.0, second.1));
+
+        let store = Store::open(&path).unwrap();
+        sync_once(&acct, &backend, &store).unwrap();
+        let kept = stored(&store, &acct, "survey@x").unwrap();
+        assert_eq!(kept.headers.date_unix, expected, "{first:?}, {second:?}");
+        assert_eq!(kept.folders.len(), 2, "{first:?}, {second:?}");
+        assert!(store.missing_internal_dates(&acct.id).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn live_sync_repairs_skewed_dates_without_refetching_when_the_clock_catches_up() {
     let server = TestServer::spawn(TestState {
         mailboxes: vec![empty_mailbox("INBOX", 20)],

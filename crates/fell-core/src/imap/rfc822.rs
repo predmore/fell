@@ -299,6 +299,7 @@ pub(crate) fn to_message(
 pub(super) struct FetchedMessage {
     pub message: Message,
     pub deferred_date: Option<crate::backend::DeferredMailDate>,
+    pub date_from_arrival: bool,
     pub structure: Option<super::BodyStructure>,
 }
 
@@ -338,6 +339,7 @@ pub(super) fn fetched_message(
         None
     };
     FetchedMessage {
+        date_from_arrival: message.headers.date_unix > 0 && message.headers.date_unix != header,
         message,
         deferred_date,
         structure: None,

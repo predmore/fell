@@ -2052,10 +2052,14 @@ fn progress_delta(
     pairs.sort_by(|left, right| left.0.cmp(&right.0));
     let mut messages = Vec::with_capacity(fetched.len());
     let mut deferred_dates = HashMap::new();
+    let mut arrival_dates = HashSet::new();
     let mut body_structures = HashMap::new();
     for item in fetched {
         if let Some(date) = item.deferred_date {
             deferred_dates.insert(item.message.remote_id.clone(), date);
+        }
+        if item.date_from_arrival {
+            arrival_dates.insert(item.message.remote_id.clone());
         }
         if let Some(structure) = item.structure {
             body_structures.insert(item.message.remote_id.clone(), structure);
@@ -2065,6 +2069,7 @@ fn progress_delta(
     MailboxDelta {
         messages,
         deferred_dates,
+        arrival_dates,
         body_structures,
         flags,
         cursor: Some(encode_cursor(snapshot.account_id.as_str(), &pairs)),

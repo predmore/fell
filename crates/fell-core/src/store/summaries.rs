@@ -2386,6 +2386,7 @@ mod tests {
                 if matches!(delivery, Link(_)) {
                     delta.links.push(CopyLink {
                         message_id: reply_id.clone(),
+                        internal_date: None,
                         flags: FlagUpdate {
                             remote_id: reply.remote_id,
                             unread: Some(unread),
