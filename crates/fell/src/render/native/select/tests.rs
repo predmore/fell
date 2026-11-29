@@ -199,9 +199,9 @@ fn reader(html: &str) -> (TestAppContext, VisualTestContext, ReaderSelection) {
     let shared = state.clone();
     let doc = html_to_document(html);
     let window = app.add_window(move |_, _| Reader {
+        gallery: ImageGallery::from_document(&doc),
         doc,
         state: shared,
-        gallery: ImageGallery::default(),
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
     window.update(|window, cx| window.draw(cx).clear());
@@ -671,6 +671,38 @@ fn visual_mode_starts_on_a_character_and_moves_by_words() {
     state.end_visual();
     assert_eq!(state.visual(), None);
     assert_eq!(state.text(), None);
+}
+
+#[test]
+fn a_large_word_count_walks_each_element_and_preserves_unicode_stops() {
+    let words = "café ".repeat(5_000);
+    let (_app, mut window, state) = reader(&format!("<p>{words}</p><p>{words}港口</p>"));
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    let head = || {
+        let state = state.0.borrow();
+        state
+            .resolve(&state.current.as_ref().unwrap().head)
+            .unwrap()
+    };
+    moved(&mut window, &state, Move::WordNext, 9_999);
+    assert_eq!(head(), (1, 4_999 * "café ".len()));
+    moved(&mut window, &state, Move::WordEnd, 2);
+    assert_eq!(head(), (1, words.len()));
+    moved(&mut window, &state, Move::WordBack, 10_000);
+    assert_eq!(head(), (0, 0));
+}
+
+#[test]
+fn a_line_count_keeps_the_column_across_elements() {
+    let (_app, mut window, state) =
+        reader("<pre>one\nsecond\nthird</pre><pre>fourth\nfifth\nsixth</pre>");
+    assert!(state.start_visual("message", whole()));
+    moved(&mut window, &state, Move::Right, 2);
+    moved(&mut window, &state, Move::Down, 4);
+    assert!(state.text().unwrap().ends_with("fif"));
+    moved(&mut window, &state, Move::Up, 4);
+    assert_eq!(state.text().as_deref(), Some("one"));
 }
 
 #[test]
@@ -1793,6 +1825,87 @@ fn a_drag_from_the_gap_between_paragraphs_starts_at_the_edge_it_moves_toward() {
 }
 
 #[test]
+fn a_drag_can_reverse_inside_a_gap_before_selecting_either_paragraph() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
+    let leaves = leaf_bounds(&state);
+    let y = (leaves[0].bottom() + leaves[1].top()) / 2.;
+    let x = leaves[0].left() + px(4.);
+    let from = point(x, y);
+    let left = Some(MouseButton::Left);
+    let modifiers = Modifiers::default();
+    let above = point(x_of(&mut window, &state, 0, 6), leaves[0].top() + px(4.));
+    let below = point(x_of(&mut window, &state, 1, 6), leaves[1].top() + px(4.));
+    for (jitter, to, text) in [(1., above, "one."), (-1., below, "Second")] {
+        window.simulate_mouse_down(from, MouseButton::Left, modifiers);
+        // Pass the drag threshold horizontally with a small vertical jitter.
+        window.simulate_mouse_move(point(x + px(4.), y + px(jitter)), left, modifiers);
+        window.simulate_mouse_move(point(x + px(6.), y - px(jitter)), left, modifiers);
+        assert_eq!(state.text(), None);
+        window.simulate_mouse_move(to, left, modifiers);
+        window.simulate_mouse_up(to, MouseButton::Left, modifiers);
+        assert_eq!(state.text().as_deref(), Some(text));
+    }
+}
+
+#[test]
+fn returning_to_the_starting_gap_selects_nothing() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
+    let leaves = leaf_bounds(&state);
+    let x = leaves[0].left() + px(4.);
+    let gap = point(x, (leaves[0].bottom() + leaves[1].top()) / 2.);
+    let back_in_gap = point(x, leaves[1].top() - px(1.));
+    let modifiers = Modifiers::default();
+    window.simulate_mouse_down(gap, MouseButton::Left, modifiers);
+    window.simulate_mouse_move(leaves[0].center(), Some(MouseButton::Left), modifiers);
+    window.simulate_mouse_move(back_in_gap, Some(MouseButton::Left), modifiers);
+    window.simulate_mouse_up(back_in_gap, MouseButton::Left, modifiers);
+    assert_eq!(state.text(), None);
+}
+
+#[test]
+fn an_adjacent_table_cells_text_is_not_part_of_the_starting_gap() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td><p>One</p><p>Two</p></td><td>First<br>Second<br>Third</td></tr></table>",
+    );
+    let leaves = leaf_bounds(&state);
+    let y = (leaves[0].bottom() + leaves[1].top()) / 2.;
+    let start = point(leaves[0].left() + px(4.), y);
+    let right = point(leaves[2].right() - px(4.), y);
+    assert!(leaves[2].contains(&right));
+    let modifiers = Modifiers::default();
+    window.simulate_mouse_down(start, MouseButton::Left, modifiers);
+    window.simulate_mouse_move(leaves[0].center(), Some(MouseButton::Left), modifiers);
+    window.simulate_mouse_move(right, Some(MouseButton::Left), modifiers);
+    window.simulate_mouse_up(right, MouseButton::Left, modifiers);
+    assert!(state.text().unwrap().contains("Second"));
+}
+
+#[test]
+fn a_drag_beside_a_short_inline_image_does_not_start_selecting() {
+    // A 12 × 4 PNG leaves the total gap shorter than 28 px.
+    let (_app, mut window, state) = reader(concat!(
+        "<p>Before<img alt='Logo' src='data:image/png;base64,",
+        "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAECAIAAAA1REndAAAAEUlEQVR4nGMQ9C8liBjoqwgAedkn8QNAG4QAAAAASUVORK5CYII=",
+        "'>After</p>",
+    ));
+    let leaves = leaf_bounds(&state);
+    let obstacle = state.0.borrow().non_text[0].bounds;
+    assert!(leaves[1].top() - leaves[0].bottom() <= px(2. * CURSOR_BAND_PX));
+    assert!(obstacle.right() < leaves[1].right());
+    let beside = point(obstacle.right() + px(4.), obstacle.center().y);
+    assert!(
+        state
+            .0
+            .borrow()
+            .covered_gap_bands()
+            .any(|band| band.contains(&beside))
+    );
+    let to = point(x_of(&mut window, &state, 1, 4), leaves[1].center().y);
+    drag(&mut window, beside, to);
+    assert_eq!(state.text(), None);
+}
+
+#[test]
 fn a_double_click_in_the_gap_between_paragraphs_selects_nothing() {
     let (_app, mut window, state) = reader("<p>First line</p><p>Second line</p>");
     let leaves = leaf_bounds(&state);
@@ -1842,6 +1955,31 @@ fn paging_down_a_grid_table_keeps_to_the_column() {
     // Two rows down, still in the right column.
     let text = state.text().unwrap();
     assert!(text.ends_with("Left 2\tR"), "{text:?}");
+}
+
+#[test]
+fn paging_to_a_staggered_table_row_checks_columns_on_both_sides_of_the_target() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td>One<br>Two<br>Three</td><td><p>Right one</p><p>Right two</p></td></tr></table>",
+    );
+    assert!(state.start_visual("message", whole()));
+    let (at, second, right) = {
+        let state = state.0.borrow();
+        let left = &state.leaves[0];
+        assert_eq!(left.line_count(), 3);
+        (
+            left.bounds.top(),
+            left.bounds.top() + left.line_height,
+            state.leaves[2].bounds.top(),
+        )
+    };
+    assert!(right > second, "left {second:?}, right {right:?}");
+    let distance = (right + second) / 2. - at;
+    let (_, after) = window
+        .update(|window, _| state.visual_page(distance, window))
+        .unwrap();
+    assert_eq!(after.top(), second);
+    assert_eq!(state.text().as_deref(), Some("One\nT"));
 }
 
 #[test]
