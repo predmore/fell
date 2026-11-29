@@ -3695,7 +3695,7 @@ impl Inbox {
         } else if self
             .session
             .status_notice()
-            .is_some_and(|notice| notice.text == fell_core::compose::SERVER_DRAFT_SAVE_RETRYING)
+            .is_some_and(|notice| present::is_pending_draft_save_warning(&notice.text))
         {
             self.session.show_toast("Draft saved", false);
             cx.notify();
@@ -8137,7 +8137,11 @@ fn thread_list(
                         let frame = inbox.row_widths.frame(
                             &row.id,
                             &row.subject,
-                            (row.unread, row.starred, row.not_on_server),
+                            (
+                                row.unread,
+                                row.starred,
+                                (row.not_on_server, row.server_save_failed),
+                            ),
                             |unread| line_px(window, &row.subject, row_weight(unread)),
                             now,
                             true,
@@ -8791,7 +8795,12 @@ fn ghost_row(
 /// or one shaped ahead of time.
 fn still_frame(row: &ThreadRow, window: &Window) -> RowFrame {
     let natural = line_px(window, &row.subject, row_weight(row.unread));
-    RowFrame::still(natural, row.unread, row.starred, row.not_on_server)
+    RowFrame::still(
+        natural,
+        row.unread,
+        row.starred,
+        (row.not_on_server, row.server_save_failed),
+    )
 }
 
 /// The cursors, folder and search state before a key ([`Inbox::before_step`]).
@@ -9122,11 +9131,11 @@ fn thread_line_one(
                         div()
                             .size(px(DRAFT_MARKER_SIZE))
                             .rounded_full()
-                            .bg(rgb(if row.server_save_failed {
-                                theme.error
-                            } else {
-                                theme.star
-                            }))
+                            .bg(rgb(motion::mix(
+                                theme.star,
+                                theme.error,
+                                frame.draft_error_mix,
+                            )))
                             .opacity(frame.draft_marker),
                     )
                 })
@@ -13348,8 +13357,9 @@ fn status_bar(
             } else {
                 0.
             };
-            let width =
-                bar_px(window, &format!("{text} · {key} for log"), size, ui) + details_width;
+            let width = bar_px(window, text, size, ui)
+                + status_hint_width(window, (&key, " for log"), size, ui, mono)
+                + details_width;
             let label = div()
                 .flex()
                 .items_baseline()
@@ -13404,7 +13414,6 @@ fn status_bar(
             .hint
             .as_ref()
             .map(|(key, suffix)| (key.as_str(), *suffix));
-        let tail = hint.map(|(key, suffix)| format!(" · {key}{suffix}"));
         // The wide status label owns the hint through its transition. In
         // the narrow shared cell, fit the notice with room for an active
         // or fading hint.
@@ -13418,9 +13427,8 @@ fn status_bar(
             0.0
         };
         let tail_width = |size| {
-            let hint_width = tail
-                .as_deref()
-                .map_or(0.0, |tail| bar_px(window, tail, size, ui));
+            let hint_width =
+                hint.map_or(0.0, |hint| status_hint_width(window, hint, size, ui, mono));
             hint_width
                 + if reserve_details {
                     bar_px(window, DETAILS_SUFFIX, size, ui)
@@ -13429,13 +13437,13 @@ fn status_bar(
                 }
         };
         let room = (width - used).max(0.0);
-        let text = present::draft_status_text(&toast.text, width);
+        let text = toast.text.as_str();
         let notice_size = if narrow
             && toast.alert
             && toast.label.is_none()
             && (hint.is_none() || !toast.text.contains('“'))
         {
-            let natural = bar_px(window, &text, size, ui) + tail_width(size);
+            let natural = bar_px(window, text, size, ui) + tail_width(size);
             if natural > room {
                 (size * (room - 2.).max(0.) / natural).max(11.)
             } else {
@@ -13447,7 +13455,7 @@ fn status_bar(
         let room = (room - tail_width(notice_size)).max(0.0);
         let measure = |text: &str| bar_px(window, text, notice_size, ui);
         let text = toast.label.as_ref().map_or_else(
-            || present::fit_notice(&text, room, measure),
+            || present::fit_notice(text, room, measure),
             |label| label.fit(room, measure),
         );
         #[cfg(test)]
@@ -13459,11 +13467,17 @@ fn status_bar(
             .whitespace_nowrap()
             .text_ellipsis()
             .text_size(px(notice_size))
-            .text_color(rgb(if toast.alert {
-                theme.error
-            } else {
-                theme.foreground
-            }))
+            .text_color(rgb(
+                if toast.text == present::DRAFT_SAVE_PREFIX
+                    || present::is_pending_draft_save_warning(&toast.text)
+                {
+                    theme.star
+                } else if toast.alert {
+                    theme.error
+                } else {
+                    theme.foreground
+                },
+            ))
             .when(opacity < 1.0, |text| text.opacity(opacity))
             .when(dy.abs() >= 0.01, |text| {
                 text.relative().top(px(motion::snap(dy, scale)))
@@ -13661,6 +13675,12 @@ fn overlay_live_draft(
 ) -> Option<DraftSummary> {
     use fell_core::compose::{AddressView, SaveReceipt, SendLock};
 
+    let raw = |items: Vec<AddressView>| -> Vec<String> {
+        items.into_iter().map(|item| item.raw).collect()
+    };
+    let to = raw(snap.to);
+    let cc = raw(snap.cc);
+    let bcc = raw(snap.bcc);
     match lock {
         Some(SendLock::Sent) => return None,
         Some(_) => {
@@ -13672,19 +13692,36 @@ fn overlay_live_draft(
             Some(SaveReceipt::ServerFailed) => {
                 draft.not_on_server = true;
                 draft.server_save_failed = true;
+                draft.local_server_save_failed = true;
             }
-            None | Some(SaveReceipt::Local | SaveReceipt::Pending) if snap.open => {
-                draft.not_on_server = true;
+            Some(SaveReceipt::Server(_)) if draft.local_server_save_failed => {
+                // This revision reached the outbox. A stale local failure
+                // cannot keep it red, even when the Markdown is unchanged.
+                draft.not_on_server = false;
                 draft.server_save_failed = false;
+            }
+            _ if draft.server_save_failed => {
+                // Editing a failed save starts a retry. An ordinary pending
+                // revision stays quiet until its own save runs late.
+                draft.server_save_failed =
+                    draft.matches_saved_text(&snap.text).unwrap_or_else(|| {
+                        draft.from == snap.from
+                            && draft.to == to
+                            && draft.cc == cc
+                            && draft.bcc == bcc
+                            && draft.subject == snap.subject
+                            && draft.body.trim_end_matches('\n') == snap.body.trim_end_matches('\n')
+                            && draft.in_reply_to == snap.in_reply_to
+                    });
             }
             _ => {}
         },
         None => {}
     }
-    let raw = |items: Vec<AddressView>| items.into_iter().map(|item| item.raw).collect();
-    draft.to = raw(snap.to);
-    draft.cc = raw(snap.cc);
-    draft.bcc = raw(snap.bcc);
+    draft.local_server_save_failed &= draft.server_save_failed;
+    draft.to = to;
+    draft.cc = cc;
+    draft.bcc = bcc;
     draft.subject = snap.subject;
     draft.body = snap.body;
     draft.from = snap.from;
@@ -13712,22 +13749,38 @@ fn draft_notice(keymap: &keymap::Keymap, text: String, alert: bool) -> Toast {
     }
 }
 
-fn status_text(mut text: String, hint: Option<(&str, &str)>, theme: &Theme) -> StyledText {
-    let highlight = hint.map(|(key, suffix)| {
-        text.push_str(" · ");
-        let start = text.len();
-        text.push_str(key);
-        let end = text.len();
-        text.push_str(suffix);
-        (
-            start..end,
-            HighlightStyle {
-                color: Some(rgb(theme.accent).into()),
-                ..HighlightStyle::default()
-            },
+fn status_hint_width(
+    window: &Window,
+    (key, suffix): (&str, &str),
+    size: f32,
+    ui: Option<&String>,
+    mono: Option<&String>,
+) -> f32 {
+    bar_px(window, " · ", size, ui)
+        + bar_px(window, key, size, mono)
+        + bar_px(window, suffix, size, ui)
+}
+
+fn status_text(text: String, hint: Option<(&str, &str)>, theme: &Theme) -> gpui::Div {
+    let Some((key, suffix)) = hint else {
+        return div().child(text);
+    };
+    div()
+        .flex()
+        .items_baseline()
+        .child(format!("{text} · "))
+        .child(
+            div()
+                .font_family(
+                    theme
+                        .mono_family
+                        .clone()
+                        .unwrap_or_else(|| "monospace".into()),
+                )
+                .text_color(rgb(theme.accent))
+                .child(key.to_owned()),
         )
-    });
-    StyledText::new(text).with_highlights(highlight)
+        .child(suffix.to_owned())
 }
 
 /// `(opacity, rise)`: the popup fades in as it rises the last few pixels.
@@ -15847,11 +15900,11 @@ mod tests {
                 SERVER_DRAFT_SAVE_FAILED.into(),
                 Some(("Space ? l".into(), " for log"))
             ),
-            "Not on server · edit to retry",
+            "Draft not on server · edit to retry",
         );
         assert_eq!(
             fit(&mut session, SERVER_DRAFT_SAVE_RETRYING.into(), None),
-            "Not on server · retrying",
+            "Draft not on server · retrying",
         );
         for error in [
             Error::DraftBodyUnavailable,
@@ -15877,7 +15930,7 @@ mod tests {
     }
 
     #[test]
-    fn newer_live_draft_text_marks_a_previously_confirmed_row() {
+    fn an_open_draft_keeps_its_saved_status_until_the_text_changes() {
         use fell_core::{
             AccountId,
             compose::{DraftFields, DraftSession, DraftSummary, SaveReceipt},
@@ -15897,6 +15950,8 @@ mod tests {
             maybe_sent: false,
             not_on_server: false,
             server_save_failed: false,
+            local_server_save_failed: false,
+            saved_text_digest: None,
             reply_context: None,
             forwarded: None,
             in_reply_to: None,
@@ -15907,6 +15962,7 @@ mod tests {
             &stored.id,
             AccountId("demo".into()),
             DraftFields {
+                from: stored.from.clone(),
                 subject: stored.subject.clone(),
                 ..Default::default()
             },
@@ -15914,9 +15970,13 @@ mod tests {
         )
         .unwrap();
         editor.open_for_edit();
-        let overlay = |editor: &DraftSession, receipt, write_back| {
+        let overlay = |editor: &DraftSession, failed: bool, receipt, write_back| {
             super::overlay_live_draft(
-                stored.clone(),
+                DraftSummary {
+                    not_on_server: failed,
+                    server_save_failed: failed,
+                    ..stored.clone()
+                },
                 editor.snapshot(),
                 editor.send_lock(),
                 receipt,
@@ -15924,13 +15984,52 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(!overlay(&editor, Some(SaveReceipt::Server([0; 32])), true).not_on_server);
+        assert!(!overlay(&editor, false, None, true).not_on_server);
+        assert!(overlay(&editor, true, None, true).server_save_failed);
+        {
+            use sha2::{Digest, Sha256};
+
+            let snapshot = editor.snapshot();
+            let local_failure = DraftSummary {
+                not_on_server: true,
+                server_save_failed: true,
+                local_server_save_failed: true,
+                saved_text_digest: Some(Sha256::digest(snapshot.text.as_bytes()).into()),
+                ..stored.clone()
+            };
+            let live = |summary, receipt| {
+                super::overlay_live_draft(
+                    summary,
+                    editor.snapshot(),
+                    editor.send_lock(),
+                    receipt,
+                    true,
+                )
+                .unwrap()
+            };
+            for receipt in [None, Some(SaveReceipt::Pending), Some(SaveReceipt::Local)] {
+                assert!(live(local_failure.clone(), receipt).server_save_failed);
+            }
+            let queued = Some(SaveReceipt::Server([0; 32]));
+            let network_failure = DraftSummary {
+                local_server_save_failed: false,
+                ..local_failure.clone()
+            };
+            assert!(live(network_failure, queued).server_save_failed);
+            let retried = live(local_failure, queued);
+            assert!(!retried.server_save_failed);
+            assert!(!retried.not_on_server);
+            assert!(!retried.local_server_save_failed);
+        }
         editor.set_body_from_user("New text".into());
-        let draft = overlay(&editor, editor.save_receipt(), true);
+        let draft = overlay(&editor, false, editor.save_receipt(), true);
         assert_eq!(draft.body, "New text");
-        assert!(draft.not_on_server);
+        assert!(!draft.not_on_server);
         assert!(!draft.server_save_failed);
-        assert!(!overlay(&editor, editor.save_receipt(), false).not_on_server);
+        let retried = overlay(&editor, true, editor.save_receipt(), true);
+        assert!(retried.not_on_server);
+        assert!(!retried.server_save_failed);
+        assert!(overlay(&editor, false, Some(SaveReceipt::ServerFailed), true).server_save_failed);
     }
 
     #[test]

@@ -5882,13 +5882,29 @@ fn server_draft_marker_tracks_the_latest_revision_after_close_and_restart() {
         (draft.not_on_server, draft.server_save_failed)
     };
     queue_draft_body(&hub, "First draft");
-    assert_eq!(marker(), (true, false));
+    assert_eq!(
+        marker(),
+        (false, false),
+        "an ordinary pending save stays quiet"
+    );
     assert!(fx.replay().draft_copy_placed);
     assert_eq!(marker(), (false, false));
 
     fx.server.writes.lock().unwrap().refuse_append = true;
     queue_draft_body(&hub, "Latest draft");
-    assert_eq!(marker(), (true, false), "the latest revision is pending");
+    assert_eq!(marker(), (false, false), "the latest revision is pending");
+    fx.store
+        .connection()
+        .execute(
+            "UPDATE server_outbox SET created_unix = created_unix - 60 WHERE state = 'pending'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        marker(),
+        (true, false),
+        "the first attempt is taking longer"
+    );
     fx.make_due();
     fx.replay();
     assert_eq!(marker(), (true, false), "the latest revision is retrying");
@@ -5902,8 +5918,17 @@ fn server_draft_marker_tracks_the_latest_revision_after_close_and_restart() {
         "exhausted retries turn the marker red"
     );
 
+    queue_draft_body(&hub, "First revision of the retry");
+    queue_draft_body(&hub, "Latest draft");
+    assert_eq!(
+        marker(),
+        (true, false),
+        "restoring the failed text retries it without hiding the marker"
+    );
+
     fx.server.writes.lock().unwrap().refuse_append = false;
     queue_draft_body(&hub, "Retried draft");
+    assert_eq!(marker(), (true, false), "a new edit retries a failed draft");
     fx.make_due();
     assert!(fx.replay().draft_copy_placed);
     assert_eq!(
@@ -5966,6 +5991,170 @@ fn a_large_html_only_server_draft_uses_its_stored_snippet() {
         previews[&thread].html_snippet.as_deref(),
         Some("Stored preview")
     );
+}
+
+#[test]
+fn a_large_html_alternative_keeps_the_editable_plain_preview() {
+    let fx = draft_fixture(Store::open_in_memory().unwrap());
+    let limit = crate::store::STORE_PREPARE_BYTES as usize;
+    let heading = "# Editable text";
+    let plain = format!("{heading} {}é", "x".repeat(limit - heading.len() - 2));
+    let html = format!("<p>{}</p>", "x".repeat(limit));
+    let mime = format!(
+        "From: Reader <c@x>\r\nSubject: Multipart draft\r\nMessage-ID: <multipart-draft@x>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{plain}\r\n--alt\r\nContent-Type: text/html\r\n\r\n{html}\r\n--alt--\r\n"
+    );
+    fx.deliver(SERVER_DRAFTS, 1, mime.into_bytes());
+    fx.sync();
+    let thread = fx.thread(SERVER_DRAFTS, "Multipart draft");
+    let previews = fx
+        .store
+        .synced_draft_previews(&fx.account.id, SERVER_DRAFTS, std::slice::from_ref(&thread))
+        .unwrap();
+    assert!(previews[&thread].body.starts_with(heading));
+    assert_eq!(previews[&thread].body.len(), limit - 1);
+    assert!(!previews[&thread].body.contains('é'));
+    assert_eq!(previews[&thread].html_snippet, None);
+    let draft = fx
+        .account_config()
+        .import_server_draft(&fx.store, &thread, "multipart-draft")
+        .unwrap();
+    let stored = fx.store.load_compose(&draft).unwrap().unwrap();
+    assert!(stored.body.trim_end().ends_with('é'));
+}
+
+#[test]
+fn a_large_uneditable_html_alternative_keeps_the_stored_preview() {
+    let fx = draft_fixture(Store::open_in_memory().unwrap());
+    let padding = "x".repeat(crate::store::STORE_PREPARE_BYTES as usize);
+    let mime = format!(
+        "From: Reader <c@x>\r\nSubject: Multipart table\r\nMessage-ID: <multipart-table@x>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\nPlain alternative.\r\n--alt\r\nContent-Type: text/html\r\n\r\n<p>{padding}</p><table><tr><td>West</td></tr></table>\r\n--alt--\r\n"
+    );
+    fx.deliver(SERVER_DRAFTS, 1, mime.into_bytes());
+    fx.sync();
+    fx.store
+        .connection()
+        .execute(
+            "UPDATE messages SET snippet = 'Stored preview' WHERE message_id = 'multipart-table@x'",
+            [],
+        )
+        .unwrap();
+    let thread = fx.thread(SERVER_DRAFTS, "Multipart table");
+    let previews = fx
+        .store
+        .synced_draft_previews(&fx.account.id, SERVER_DRAFTS, std::slice::from_ref(&thread))
+        .unwrap();
+    assert_eq!(
+        previews[&thread].html_snippet.as_deref(),
+        Some("Stored preview")
+    );
+    assert!(previews[&thread].body.is_empty());
+    assert!(matches!(
+        fx.account_config()
+            .import_server_draft(&fx.store, &thread, "multipart-table"),
+        Err(crate::Error::DraftFormattingUnavailable)
+    ));
+}
+
+#[test]
+fn clearing_a_failed_server_draft_which_never_uploaded_removes_the_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    fx.server.writes.lock().unwrap().refuse_append = true;
+    queue_draft_body(&hub, "First draft");
+    fx.store
+        .connection()
+        .execute(
+            "UPDATE server_outbox SET attempts = ?1 WHERE kind = 'append_draft'",
+            [super::write_back::MAX_ATTEMPTS - 1],
+        )
+        .unwrap();
+    fx.replay();
+    let draft = || {
+        fx.store
+            .unsent_compose_drafts(&fx.account.id)
+            .unwrap()
+            .remove(0)
+    };
+    assert!(draft().server_save_failed);
+
+    hub.with_session("draft-test", |session| {
+        session.set_subject_from_user(String::new());
+        session.set_addresses_from_user("to", "").unwrap();
+        session.set_addresses_from_user("bcc", "").unwrap();
+    });
+    queue_draft_body(&hub, "");
+    assert!(!draft().not_on_server);
+    assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+}
+
+#[test]
+fn a_server_draft_blocked_by_a_local_attachment_stays_marked_after_close() {
+    for had_copy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mail.db");
+        let fx = draft_fixture(Store::open(&db).unwrap());
+        let hub = draft_hub(&dir.path().join("drafts"), &fx);
+        if had_copy {
+            queue_draft_body(&hub, "Original");
+            assert!(fx.replay().draft_copy_placed);
+        }
+
+        queue_draft_body(&hub, "Hi ![chart](chart.png)");
+        let read = || {
+            Store::open_existing(&db)
+                .unwrap()
+                .unsent_compose_drafts(&fx.account.id)
+                .unwrap()
+                .remove(0)
+        };
+        let failed = read();
+        assert!(failed.server_save_failed && failed.not_on_server);
+        assert_eq!(failed.matches_saved_text("different text"), Some(false));
+
+        queue_draft_body(&hub, "Hi");
+        assert!(fx.replay().draft_copy_placed);
+        let confirmed = read();
+        assert!(!confirmed.not_on_server && !confirmed.server_save_failed);
+    }
+}
+
+#[test]
+fn undo_after_server_draft_expunge_replaces_the_local_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    let read = || {
+        fx.store
+            .unsent_compose_drafts(&fx.account.id)
+            .unwrap()
+            .remove(0)
+    };
+
+    queue_draft_body(&hub, "Original");
+    assert!(fx.replay().draft_copy_placed);
+    queue_draft_body(&hub, "Hi ![chart](chart.png)");
+    let failed = read();
+    assert!(failed.server_save_failed);
+
+    fx.store
+        .discard_compose_drafts(&fx.account.id, &["draft-test".into()])
+        .unwrap();
+    assert_eq!(fx.replay().sent, 1);
+    assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+    fx.store.undo(&fx.account.id).unwrap();
+    assert!(!read().not_on_server, "Undo queued the same revision");
+    assert!(fx.replay().draft_copy_placed);
+
+    // A local failure can arrive from the draft writer after Undo queued
+    // the restored text. Confirmation still describes the saved copy.
+    crate::outbox::drafts::record_local_failure(
+        fx.store.connection(),
+        "draft-test",
+        Some(failed.saved_text_digest.unwrap()),
+    )
+    .unwrap();
+    assert!(!read().not_on_server);
 }
 
 #[test]

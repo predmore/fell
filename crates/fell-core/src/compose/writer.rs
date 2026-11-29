@@ -118,7 +118,21 @@ fn persist_mailbox_with_server(
         cache.attachment_stamp = stamp;
     }
     if let Some(wake) = server {
-        return Ok(super::server::queue(&store, folder, &draft, wake));
+        let receipt = super::server::queue(&store, folder, &draft, wake);
+        let failure = (receipt == SaveReceipt::ServerFailed)
+            .then(|| super::digest::sha256(mailbox.review.text.as_bytes()));
+        // A queued server save clears any earlier failure in its transaction.
+        if !matches!(receipt, SaveReceipt::Server(_))
+            && let Err(err) =
+                crate::outbox::drafts::record_local_failure(store.connection(), &draft.id, failure)
+        {
+            crate::diagnostic!(
+                WARN,
+                "Could not record the local server draft save outcome",
+                error = &err as &dyn std::error::Error
+            );
+        }
+        return Ok(receipt);
     }
     Ok(
         if store

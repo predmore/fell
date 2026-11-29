@@ -2332,22 +2332,33 @@ impl Store {
                 let fallback: Option<String> = row.get(4)?;
                 let parts = bodies::read_body_text(&self.conn, account_id, &id)?;
                 let html = parts.as_ref().and_then(|parts| parts.html.as_deref());
-                let (body, html_snippet) =
-                    if html.is_some_and(|html| html.len() as u64 > STORE_PREPARE_BYTES) {
-                        (None, Some(row.get(7)?))
+                let (body, html_snippet) = if let Some(html) =
+                    html.filter(|html| html.len() as u64 > STORE_PREPARE_BYTES)
+                {
+                    // Keep list preparation bounded. A cheap formatting
+                    // check can fall back to the saved snippet. Import always
+                    // checks the full HTML before using the plain alternative.
+                    let plain = parts.as_ref().and_then(Self::plain_draft_part);
+                    if let Some(plain) = plain.filter(|_| !Self::large_draft_formatting_hint(html))
+                    {
+                        let end = plain.floor_char_boundary(STORE_PREPARE_BYTES as usize);
+                        (Some(plain[..end].to_owned()), None)
                     } else {
-                        let body = Self::editable_draft_text(parts.as_ref(), fallback.as_deref());
-                        let snippet = if body.is_none() {
-                            html.map(|html| {
-                                crate::imap::rfc822::html_snippet_text(html)
-                                    .map(|text| crate::imap::rfc822::cap_snippet(&text).to_owned())
-                                    .unwrap_or_default()
-                            })
-                        } else {
-                            None
-                        };
-                        (body, snippet)
+                        (None, Some(row.get(7)?))
+                    }
+                } else {
+                    let body = Self::editable_draft_text(parts.as_ref(), fallback.as_deref());
+                    let snippet = if body.is_none() {
+                        html.map(|html| {
+                            crate::imap::rfc822::html_snippet_text(html)
+                                .map(|text| crate::imap::rfc822::cap_snippet(&text).to_owned())
+                                .unwrap_or_default()
+                        })
+                    } else {
+                        None
                     };
+                    (body, snippet)
+                };
                 out.insert(
                     thread.clone(),
                     SyncedDraftPreview {
@@ -2391,11 +2402,8 @@ impl Store {
             return None;
         }
         Some(
-            parts
-                .plain
-                .as_ref()
-                .filter(|plain| !plain.trim().is_empty())
-                .cloned()
+            Self::plain_draft_part(parts)
+                .map(str::to_owned)
                 .or_else(|| {
                     parts
                         .html
@@ -2404,6 +2412,37 @@ impl Store {
                 })
                 .unwrap_or_else(|| fallback.unwrap_or_default().to_owned()),
         )
+    }
+
+    fn plain_draft_part(parts: &crate::MessageParts) -> Option<&str> {
+        parts
+            .plain
+            .as_deref()
+            .filter(|plain| !plain.trim().is_empty())
+    }
+
+    fn large_draft_formatting_hint(html: &str) -> bool {
+        html.match_indices(['<', 'd', 'D', 'l', 'L'])
+            .any(|(at, marker)| {
+                let rest = &html.as_bytes()[at..];
+                let begins = |prefix: &[u8]| {
+                    rest.get(..prefix.len())
+                        .is_some_and(|text| text.eq_ignore_ascii_case(prefix))
+                };
+                match marker {
+                    "<" => {
+                        begins(b"<table")
+                            || begins(b"<del")
+                            || begins(b"<strike")
+                            || (begins(b"<s")
+                                && rest.get(2).is_some_and(|byte| {
+                                    byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/')
+                                }))
+                    }
+                    "d" | "D" => begins(b"data:"),
+                    _ => begins(b"line-through"),
+                }
+            })
     }
 
     /// One window of the list [`Store::folder_threads`] returns, whether the

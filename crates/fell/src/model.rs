@@ -753,15 +753,24 @@ impl Session {
 
     pub fn status_notice(&self) -> Option<&Toast> {
         static DRAFT_NOT_ON_SERVER: std::sync::LazyLock<Toast> =
-            std::sync::LazyLock::new(|| Toast::plain("Draft not on server", false));
+            std::sync::LazyLock::new(|| Toast::plain(crate::present::DRAFT_SAVE_PREFIX, false));
+        static DRAFT_SAVE_FAILED: std::sync::LazyLock<Toast> = std::sync::LazyLock::new(|| {
+            Toast::plain(fell_core::compose::SERVER_DRAFT_SAVE_FAILED, true)
+        });
         self.attachment_retry_notice
             .as_ref()
             .or(self.toast.as_ref())
             .or_else(|| self.search.as_ref()?.error.as_ref())
             .or(self.startup_crash_notice.as_ref())
             .or_else(|| {
-                (self.in_drafts() && self.cursor_thread().is_some_and(|row| row.not_on_server))
-                    .then_some(&*DRAFT_NOT_ON_SERVER)
+                let row = self
+                    .cursor_thread()
+                    .filter(|row| self.in_drafts() && row.not_on_server)?;
+                Some(if row.server_save_failed {
+                    &*DRAFT_SAVE_FAILED
+                } else {
+                    &*DRAFT_NOT_ON_SERVER
+                })
             })
             .or(self.all_inboxes_read_notice.as_ref())
     }

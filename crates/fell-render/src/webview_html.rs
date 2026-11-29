@@ -744,9 +744,16 @@ fn reader_content(node: &ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
     use scraper::node::Node;
     match node.value() {
         Node::Text(text) => !text.chars().all(char::is_whitespace),
-        Node::Comment(_) => false,
-        _ => true,
+        Node::Element(element) => !stripped_element(element.name()) && element.name() != "style",
+        _ => false,
     }
+}
+
+fn stripped_element(name: &str) -> bool {
+    matches!(
+        name,
+        "script" | "embed" | "link" | "meta" | "base" | "input" | "button" | "textarea"
+    )
 }
 
 fn is_reader_spacer(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u32) -> bool {
@@ -850,38 +857,23 @@ fn serialize_node(
                 );
                 return;
             }
+            if stripped_element(name) {
+                return;
+            }
             if matches!(
                 name,
-                "script"
-                    | "object"
-                    | "embed"
-                    | "link"
-                    | "meta"
-                    | "base"
-                    | "input"
-                    | "button"
-                    | "textarea"
-                    | "form"
-                    | "noscript"
-                    | "head"
-                    | "html"
-                    | "body"
+                "html" | "body" | "head" | "form" | "noscript" | "object"
             ) {
-                if matches!(
-                    name,
-                    "html" | "body" | "head" | "form" | "noscript" | "object"
-                ) {
-                    for child in node.children() {
-                        serialize_node(
-                            child,
-                            out,
-                            allow_remote_images,
-                            allow_style,
-                            depth + 1,
-                            images.as_deref_mut(),
-                            history.as_deref_mut(),
-                        );
-                    }
+                for child in node.children() {
+                    serialize_node(
+                        child,
+                        out,
+                        allow_remote_images,
+                        allow_style,
+                        depth + 1,
+                        images.as_deref_mut(),
+                        history.as_deref_mut(),
+                    );
                 }
                 return;
             }
@@ -1926,6 +1918,15 @@ fn escape_attr(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stripped_siblings_do_not_keep_reader_spacers() {
+        let html = "<p>One</p><script></script><input><p id='spacer'>&nbsp;</p><p>Two</p>";
+        let page = html::parse_html(&WebMail::prepare(html).page("light", |_| None));
+        let selector = scraper::Selector::parse("#spacer").unwrap();
+        let spacer = page.select(&selector).next().unwrap();
+        assert_eq!(spacer.attr("data-fell-reader-spacer"), Some("hidden"));
+    }
 
     #[test]
     fn only_trailing_spacing_is_folded_beside_visible_empty_nodes() {

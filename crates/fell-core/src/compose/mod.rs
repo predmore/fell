@@ -50,8 +50,8 @@ pub use reply::{
 };
 pub(crate) use server::server_draft_payload;
 pub use server::{
-    DraftSaveStatus, SERVER_DRAFT_SAVE_FAILED, SERVER_DRAFT_SAVE_RETRYING, SaveReceipt,
-    server_draft_open_notice,
+    DraftSaveStatus, SERVER_DRAFT_SAVE_DELAYED, SERVER_DRAFT_SAVE_FAILED,
+    SERVER_DRAFT_SAVE_RETRYING, SaveReceipt, server_draft_open_notice,
 };
 pub(crate) use session::signature_range;
 pub use session::{
