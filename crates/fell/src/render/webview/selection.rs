@@ -74,6 +74,7 @@ pub(crate) struct SnapshotText {
     pub fingerprint: u64,
     pub blocks: Vec<TextBlock>,
     word_edges: Vec<usize>,
+    grapheme_edges: Vec<usize>,
     fragments: Vec<Fragment>,
     /// Prefix maximum of the bottom edge. Together with the sorted tops,
     /// this finds visible text without walking the entire message per frame.
@@ -97,6 +98,9 @@ impl SnapshotText {
         for block in blocks {
             let mut start = text.len();
             for run in block.runs {
+                if run.text.is_empty() {
+                    continue;
+                }
                 let rects: Vec<_> = run.rects.into_iter().filter_map(&rect).collect();
                 if rects.is_empty() {
                     continue;
@@ -142,6 +146,11 @@ impl SnapshotText {
             .map(|(start, _)| start)
             .chain([text.len()])
             .collect();
+        let grapheme_edges = text
+            .grapheme_indices(true)
+            .map(|(start, _)| start)
+            .chain([text.len()])
+            .collect();
         fragments.sort_by(|a, b| {
             a.rect[1]
                 .total_cmp(&b.rect[1])
@@ -160,6 +169,7 @@ impl SnapshotText {
             fingerprint: hash.finish(),
             blocks: paragraphs,
             word_edges,
+            grapheme_edges,
             fragments,
             bottoms,
         })
@@ -180,5 +190,17 @@ impl SnapshotText {
             .saturating_sub(1)
             .min(self.word_edges.len() - 2);
         self.word_edges[at]..self.word_edges[at + 1]
+    }
+
+    /// Include the enclosing boundaries if an inline element splits a grapheme.
+    pub(crate) fn grapheme_edges(&self, range: &Range<usize>) -> &[usize] {
+        let start = self
+            .grapheme_edges
+            .partition_point(|&edge| edge <= range.start)
+            - 1;
+        let end = self
+            .grapheme_edges
+            .partition_point(|&edge| edge < range.end);
+        &self.grapheme_edges[start..=end]
     }
 }

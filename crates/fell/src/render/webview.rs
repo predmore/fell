@@ -41,6 +41,7 @@ pub(crate) struct Snapshot {
     pub links: Arc<[WebLink]>,
     pub text: Option<Arc<SnapshotText>>,
     pub fallback_links: Arc<[fell_render::Block]>,
+    pub scroll_anchors: Arc<[WebAnchor]>,
 }
 
 pub(crate) fn wide_display_scale(card: f32, document: f32) -> f32 {
@@ -69,6 +70,12 @@ pub(crate) struct WebLink {
 }
 
 #[derive(serde::Deserialize)]
+pub(crate) struct WebAnchor {
+    pub text: bool,
+    pub lines: Vec<[f32; 2]>,
+}
+
+#[derive(serde::Deserialize)]
 struct Document {
     height: i32,
     scroll_width: u32,
@@ -77,6 +84,7 @@ struct Document {
     gutters: [u32; 2],
     paper: [Option<u32>; 2],
     links: Vec<WebLink>,
+    scroll_anchors: Vec<WebAnchor>,
     resume_heading: Option<String>,
     #[serde(skip)]
     text: Vec<selection::Block>,
@@ -506,29 +514,73 @@ fn wait_for_images(
                         const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
                         return a === 255 ? r * 65536 + g * 256 + b : null;
                     };
-                    paper = [color(style.backgroundColor), color(getComputedStyle(root).backgroundColor)];
+                    const bodyPaper = color(style.backgroundColor);
+                    paper = [bodyPaper, bodyPaper ?? color(getComputedStyle(root).backgroundColor)];
                 }
             }
             if (!clipped && width + leftGutter + rightGutter > readableWidth) return -1;
             const links = [];
+            const scrollAnchors = [];
             let resumeHeading = null;
             if (collectLinks && !losesColumns) {
-                const visible = element => {
-                    if (getComputedStyle(element).visibility !== 'visible') return false;
-                    for (; element; element = element.parentElement) {
-                        if (Number(getComputedStyle(element).opacity) <= 0) return false;
+                const styles = new WeakMap();
+                const styleOf = element => {
+                    let style = styles.get(element);
+                    if (!style) {
+                        style = getComputedStyle(element);
+                        styles.set(element, style);
                     }
-                    return true;
+                    return style;
+                };
+                const opacity = new WeakMap();
+                const hasOpacity = element => {
+                    if (!element) return true;
+                    if (opacity.has(element)) return opacity.get(element);
+                    const opaque = Number(styleOf(element).opacity) > 0 && hasOpacity(element.parentElement);
+                    opacity.set(element, opaque);
+                    return opaque;
+                };
+                const visible = element => {
+                    return styleOf(element).visibility === 'visible' && hasOpacity(element);
                 };
                 // Computed CSS colors serialize an alpha as rgba(...) or / alpha.
                 const transparent = color => color === 'transparent'
                     || /^rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\s*\)$/.test(color)
                     || /\/\s*0(?:\.0+)?%?\s*\)$/.test(color);
                 const hasTextInk = element => {
-                    const style = getComputedStyle(element);
+                    const style = styleOf(element);
                     // Shadows by themselves do not establish a text target.
                     return !transparent(style.color) && !transparent(style.webkitTextFillColor);
                 };
+                if (body.hasAttribute('data-fell-remote-images')) {
+                    const walker = document.createTreeWalker(body,
+                        NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+                    const range = document.createRange();
+                    let remaining = 8192;
+                    for (let visited = 0; visited < 32768 && remaining > 0 && walker.nextNode(); visited++) {
+                        const node = walker.currentNode;
+                        const text = node.nodeType === Node.TEXT_NODE;
+                        if (text ? !node.data.trim() || node.parentElement.matches('style, script')
+                                 : !node.matches('img, span[data-fell-image-tile]')) continue;
+                        const element = text ? node.parentElement : node;
+                        const lines = [];
+                        if (visible(element) && (!text || hasTextInk(element))) {
+                            if (text) range.selectNodeContents(node);
+                            const rects = (text ? range : element).getClientRects();
+                            for (const rect of rects) {
+                                if (rect.width <= 0 || rect.height <= 0 ||
+                                    rect.top >= viewportHeight || rect.bottom <= 0) continue;
+                                lines.push([Math.max(0, rect.top), Math.min(viewportHeight, rect.bottom)]);
+                                remaining--;
+                                if (remaining === 0) break;
+                            }
+                        }
+                        // Hidden and clipped nodes keep their ordinal in the
+                        // source. Replacing a tile with an img preserves it.
+                        scrollAnchors.push({text, lines});
+                        if (scrollAnchors.length === 4096) break;
+                    }
+                }
                 if (clipped) {
                     const fade = viewportHeight - __CLIP_FADE__;
                     for (const heading of body.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
@@ -601,7 +653,7 @@ fn wait_for_images(
             }
             return {height, scroll_width: width, capture_width: captureWidth,
                 pixel_ratio: window.devicePixelRatio, gutters: [leftGutter, rightGutter],
-                paper, links, resume_heading: resumeHeading};
+                paper, links, scroll_anchors: scrollAnchors, resume_heading: resumeHeading};
         })
     "#;
     if token.is_cancelled() {
@@ -1060,6 +1112,18 @@ fn surface_image(
     };
     let (links, fallback_links) = snapshot_links(&document.links, map_rect);
     let text = SnapshotText::new(std::mem::take(&mut document.text), map_rect).map(Arc::new);
+    let scroll_anchors: Vec<_> = document
+        .scroll_anchors
+        .iter()
+        .map(|anchor| WebAnchor {
+            text: anchor.text,
+            lines: anchor
+                .lines
+                .iter()
+                .map(|line| line.map(|y| y * scale_y))
+                .collect(),
+        })
+        .collect();
     Some(Snapshot {
         image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
             pixels
@@ -1075,6 +1139,7 @@ fn surface_image(
         links: links.into(),
         text,
         fallback_links: fallback_links.into(),
+        scroll_anchors: scroll_anchors.into(),
     })
 }
 
@@ -1201,6 +1266,51 @@ mod tests {
     }
 
     #[test]
+    fn web_scroll_anchors_follow_text_when_an_image_expands() {
+        run_webkit_test(
+            "render::webview::tests::web_scroll_anchors_follow_text_when_an_image_expands",
+            || {
+                let mail = fell_render::WebMail::prepare(concat!(
+                    "<p>Text above</p><p><img src='https://example.test/map.png' alt='Map'></p>",
+                    "<blockquote><p>Text below</p></blockquote>",
+                ));
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::RgbImage::from_pixel(300, 240, image::Rgb([0x25, 0x79, 0x9d]))
+                    .write_to(&mut png, image::ImageFormat::Png)
+                    .unwrap();
+                let src = format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(png.get_ref())
+                );
+                let render = |html| {
+                    futures::executor::block_on(render(WebRequest {
+                        html,
+                        width: 440,
+                        background: Some(0xffffff),
+                        output: WebOutput::FITTED,
+                    }))
+                    .unwrap()
+                    .expect("WebKit drew the mail")
+                };
+                let blocked = render(mail.page("light", |_| None));
+                let loaded =
+                    render(mail.page_with_remote_images("light", None, |_| Some(src.clone())));
+                let [above, tile, below] = blocked.scroll_anchors.as_ref() else {
+                    panic!("expected two text anchors and the image placeholder");
+                };
+                let [next_above, image, next_below] = loaded.scroll_anchors.as_ref() else {
+                    panic!("the image kept its document position");
+                };
+                assert!(above.text && below.text && !tile.text);
+                assert!(next_above.text && next_below.text && !image.text);
+                assert_eq!(above.lines, next_above.lines);
+                assert!(next_below.lines[0][0] - below.lines[0][0] > 120.);
+                assert!(contains_display_color(&loaded, [0x25, 0x79, 0x9d]));
+            },
+        );
+    }
+
+    #[test]
     fn colorless_webkit_geometry_matches_the_native_reader() {
         run_webkit_test(
             "render::webview::tests::colorless_webkit_geometry_matches_the_native_reader",
@@ -1211,6 +1321,35 @@ mod tests {
                 check_authored_paragraph_end_height();
                 check_standalone_image_rhythm();
                 check_gmail_list_rhythm();
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_separates_adjacent_inline_boxes() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_separates_adjacent_inline_boxes",
+            || {
+                let copied = ["inline-block", "inline-flex", "inline-grid", "inline-table"]
+                    .map(|display| {
+                        let html = format!(
+                            r#"<p><span style="display:{display}">Name</span><span style="display:{display}">Ada</span></p>"#,
+                        );
+                        futures::executor::block_on(render(WebRequest {
+                            html,
+                            width: 440,
+                            background: Some(0xffffff),
+                            output: WebOutput::FITTED,
+                        }))
+                        .unwrap()
+                        .unwrap()
+                        .text
+                        .as_ref()
+                        .expect("inline box text")
+                        .text
+                        .to_string()
+                    });
+                assert_eq!(copied, ["Name\n\nAda"; 4]);
             },
         );
     }
@@ -2366,8 +2505,10 @@ mod tests {
         assert!(picture.width >= picture.css_width);
         let bytes = picture.image.as_bytes(0).unwrap();
         let stride = picture.width as usize * 4;
-        assert_eq!(&bytes[..4], &[0xe2, 0xec, 0xf0, 0xff]);
-        assert_eq!(&bytes[stride - 4..stride], &[255; 4]);
+        // Both synthetic gutters continue the author's #f0ece2 paper.
+        let paper = [0xe2, 0xec, 0xf0, 0xff];
+        assert_eq!(&bytes[..4], &paper);
+        assert_eq!(&bytes[stride - 4..stride], &paper);
         let anchors: Vec<_> = picture
             .links
             .iter()

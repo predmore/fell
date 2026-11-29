@@ -697,6 +697,7 @@ pub(super) mod tests {
                 }]),
                 text: None,
                 fallback_links: Arc::new([]),
+                scroll_anchors: Arc::default(),
             }
         }
 

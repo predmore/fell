@@ -712,6 +712,7 @@ fn check_snapshot_selection(wide: bool) {
                 ]"#,
                 ))),
                 fallback_links: Arc::new([]),
+                scroll_anchors: Arc::default(),
             },
         }
     });
@@ -722,7 +723,35 @@ fn check_snapshot_selection(wide: bool) {
     let at = |x, y| body.origin + point(px(x) * scale, px(y) * scale);
     let start = at(405., 32.);
     let end = at(568., 77.);
-    drag(&mut window, at(470., 32.), end);
+    drag(&mut window, at(474., 32.), at(499., 32.));
+    let within = state.text();
+    drag(&mut window, at(443., 32.), at(487., 32.));
+    let across = state.text();
+    assert_eq!(
+        [within.as_deref(), across.as_deref()],
+        [Some("ra"), Some("é tr")],
+    );
+    drag(&mut window, at(487., 32.), at(443., 32.));
+    assert_eq!(state.text().as_deref(), Some("é tr"));
+    {
+        let state = state.0.borrow();
+        let Lines::Snapshot(layout) = &state.leaves[0].lines else {
+            panic!("snapshot selection leaf");
+        };
+        let part = layout
+            .map
+            .between(20., 44.)
+            .iter()
+            .find(|part| &layout.map.text[part.range.clone()] == "tracking")
+            .unwrap();
+        let selected = part.range.start + 1..part.range.start + 3;
+        assert_eq!(
+            layout.selection_rects(part, &[(selected, 1.)]).as_slice(),
+            &[([474.5, 20., 25., 24.], 1.)],
+        );
+    }
+
+    drag(&mut window, at(466., 32.), end);
     assert_eq!(
         state.text().as_deref(),
         Some("tracking\n\n> Arrives Monday")

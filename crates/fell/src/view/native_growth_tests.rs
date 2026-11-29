@@ -13,7 +13,7 @@ use crate::render::{
     blocks_column_with_headings,
 };
 use crate::scroll_anchor::{
-    LandingHold, LayoutProbe, LayoutSlot, NativeBodyPosition, NativeScrollHold,
+    BodyScrollHold, LandingHold, LayoutProbe, LayoutSlot, NativeBodyPosition,
 };
 
 const MAP: &str = "https://images.example.test/grouped-map.png";
@@ -110,8 +110,9 @@ impl Render for Reader {
             .into_any_element();
         let mut hold =
             LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
-        hold.native = Some(NativeScrollHold {
-            bodies: vec![probes],
+        hold.bodies = Some(BodyScrollHold {
+            native: vec![probes],
+            web: Vec::new(),
             glide_adjustment: None,
             held_header: None,
             keep_position: true,

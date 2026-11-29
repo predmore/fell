@@ -65,8 +65,7 @@
         if ((tag === 'TD' || tag === 'TH') && current.table !== null) {
             current.cell = [current.table, element.parentElement.rowIndex, element.cellIndex];
         }
-        if (!style.display.startsWith('inline') &&
-            !['contents', 'ruby', 'ruby-text', 'ruby-base'].includes(style.display)) {
+        if (!['inline', 'contents', 'ruby', 'ruby-text', 'ruby-base'].includes(style.display)) {
             current.block = element;
         }
         // Limit the text to the part the bitmap can actually show, including
