@@ -1,0 +1,250 @@
+use std::io::Cursor;
+use std::sync::Arc;
+
+use fell_render::{Align, Block, Fold, ImageSource, Inline, ListItem};
+use gpui::{
+    Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, TestAppContext, TextStyle, Window, div, point, px,
+};
+
+use super::history_section;
+use crate::render::{
+    BlockColumn, BlockColumns, ImageGallery, ListMarkerFont, RemoteImageFrame, RemotePictures,
+    blocks_column_with_headings,
+};
+use crate::scroll_anchor::{
+    LandingHold, LayoutProbe, LayoutSlot, NativeBodyPosition, NativeScrollHold,
+};
+
+const MAP: &str = "https://images.example.test/grouped-map.png";
+
+fn map_source() -> ImageSource {
+    ImageSource::Remote {
+        url: MAP.into(),
+        width: None,
+        height: None,
+    }
+}
+
+fn map() -> Block {
+    Block::Image {
+        source: map_source(),
+        alt: "Map".into(),
+    }
+}
+
+fn paragraphs() -> impl Iterator<Item = Block> {
+    (1..=24).map(|index| Block::Paragraph {
+        inlines: vec![Inline::Text(format!("Reader marker {index}"))],
+    })
+}
+
+struct Reader {
+    scroll: ScrollHandle,
+    position: NativeBodyPosition,
+    group: Block,
+    pictures: Arc<RemotePictures>,
+    progress: f32,
+    fold: Option<Fold>,
+}
+
+impl Render for Reader {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let pictures = (self.progress > 0.).then_some(&self.pictures);
+        let progress = pictures.map_or(1., |_| self.progress);
+        let probes = self
+            .position
+            .frame((pictures.map(Arc::downgrade), progress), true)
+            .unwrap();
+        let layout = BlockColumns::from(BlockColumn::full(300.)).with_remote_images(Some(
+            RemoteImageFrame {
+                pictures: pictures.map(Arc::as_ref),
+                prior: None,
+                progress,
+                loading: pictures.is_none(),
+            },
+        ));
+        let theme = crate::theme::load();
+        let markers =
+            ListMarkerFont::new(window, TextStyle::default(), theme.mono_family.as_deref());
+        let gallery = ImageGallery::default();
+        let section = probes.section(0);
+        let blocks = std::slice::from_ref(&self.group);
+        let content = if let Some(fold) = self.fold {
+            history_section(
+                blocks,
+                Some(fold),
+                &crate::mail_body::history_palette(&theme),
+                &gallery,
+                (&theme, false, layout, &markers, true),
+                Some(&section),
+            )
+        } else {
+            blocks_column_with_headings(
+                blocks,
+                &crate::mail_body::palette(&theme),
+                true,
+                &gallery,
+                layout,
+                (8., None, Some(&section)),
+                &markers,
+            )
+            .into_any_element()
+        };
+        let native = LayoutProbe {
+            inner: content,
+            slot: probes.root.clone(),
+        };
+        let body = LayoutProbe {
+            inner: native.into_any_element(),
+            slot: probes.body.clone(),
+        };
+        let content = div()
+            .id("grouped-native-reader")
+            .w(px(300.))
+            .h(px(200.))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .child(body)
+            .child(div().h(px(300.)))
+            .into_any_element();
+        let mut hold =
+            LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
+        hold.native = Some(NativeScrollHold {
+            bodies: vec![probes],
+            glide_adjustment: None,
+            held_header: None,
+            keep_position: true,
+        });
+        hold
+    }
+}
+
+fn stays_at_the_visible_text(group: Block, fold: Option<Fold>) {
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::new(240, 180))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let mut pictures = RemotePictures::default();
+    assert!(pictures.insert(MAP, png.get_ref()).is_ok());
+
+    let mut app = TestAppContext::single();
+    let scroll = ScrollHandle::new();
+    let (reader, cx) = app.add_window_view(|_, _| Reader {
+        scroll: scroll.clone(),
+        position: NativeBodyPosition::default(),
+        group,
+        pictures: Arc::new(pictures),
+        progress: 0.,
+        fold,
+    });
+    cx.run_until_parked();
+    let initial_height = scroll.bounds_for_item(0).unwrap().size.height;
+    // The entire body is the group under test. At 100 px the top lies
+    // below the 20 px loading slot but well inside the group's text.
+    let initial_offset = px(-100.);
+    assert!(initial_height > -initial_offset + scroll.bounds().size.height);
+    scroll.set_offset(point(px(0.), initial_offset));
+    let mut growth = px(0.);
+    for progress in [0.25, 0.5, 0.75, 1.] {
+        reader.update(cx, |reader, cx| {
+            reader.progress = progress;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        growth = scroll.bounds_for_item(0).unwrap().size.height - initial_height;
+        // Only the image grows. The lines below it move in document space
+        // by the group's height change, so this is their viewport delta.
+        let shift = scroll.offset().y + growth - initial_offset;
+        assert!(
+            shift.abs() <= px(1.),
+            "visible text moved by {shift:?} at {progress}"
+        );
+    }
+    assert!(growth > px(100.), "the unsized image grew by {growth:?}");
+}
+
+#[test]
+fn holds_text_inside_a_caption_below_an_inline_image() {
+    let caption = (1..=24)
+        .map(|index| format!("Map caption {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    stays_at_the_visible_text(
+        Block::Paragraph {
+            inlines: vec![
+                Inline::Image {
+                    source: map_source(),
+                    alt: "Map".into(),
+                },
+                Inline::Text(caption),
+            ],
+        },
+        None,
+    );
+}
+
+#[test]
+fn holds_text_in_a_table_row_below_an_image() {
+    stays_at_the_visible_text(
+        Block::Table {
+            header: Vec::new(),
+            rows: std::iter::once(vec![vec![map()]])
+                .chain((1..=24).map(|index| {
+                    vec![vec![Block::Paragraph {
+                        inlines: vec![Inline::Text(format!(
+                            "Reader marker {index} at the foot of the tall map"
+                        ))],
+                    }]]
+                }))
+                .collect(),
+            align: vec![Align::Start],
+        },
+        None,
+    );
+}
+
+#[test]
+fn holds_text_in_a_list_item_below_an_image() {
+    stays_at_the_visible_text(
+        Block::List {
+            ordered: false,
+            start: 1,
+            style: Default::default(),
+            items: std::iter::once(map())
+                .chain(paragraphs())
+                .map(|block| ListItem {
+                    blocks: vec![block],
+                })
+                .collect(),
+        },
+        None,
+    );
+}
+
+#[test]
+fn holds_text_inside_fine_print_in_history() {
+    stays_at_the_visible_text(
+        Block::Quote {
+            blocks: vec![Block::Small {
+                blocks: std::iter::once(map()).chain(paragraphs()).collect(),
+            }],
+        },
+        Some(Fold::Quote),
+    );
+}
+
+#[test]
+fn holds_text_inside_open_and_nested_quotes() {
+    let quote = Block::Quote {
+        blocks: std::iter::once(map()).chain(paragraphs()).collect(),
+    };
+    stays_at_the_visible_text(quote.clone(), Some(Fold::Quote));
+    stays_at_the_visible_text(quote.clone(), Some(Fold::SignatureAndQuote));
+    stays_at_the_visible_text(
+        Block::Quote {
+            blocks: vec![quote],
+        },
+        Some(Fold::Quote),
+    );
+}

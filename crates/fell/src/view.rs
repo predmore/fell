@@ -11,6 +11,8 @@ mod diagnostics;
 pub(crate) mod disclosure;
 mod frame_readout;
 mod help;
+#[cfg(test)]
+mod native_growth_tests;
 mod notification_actions;
 pub(crate) mod reader_links;
 mod search;
@@ -72,7 +74,7 @@ use crate::reply_check::{ReplyCheck, ReplyChecks};
 use crate::row_widths::{self, RowFrame, RowWidths};
 use crate::scroll_anchor::{
     Continuation, LandingGlide, LandingHold, LayoutProbe, LayoutSlot, MessageProbes,
-    NativeBlockProbes, NativeBodyProbes, NativeScrollHold, ReaderLanding, Reveal, RevealPhase,
+    NativeBodyProbes, NativeElementProbes, NativeScrollHold, ReaderLanding, Reveal, RevealPhase,
     ScrollAnchor, clamped_offset,
 };
 use crate::store_actor::StoreClient;
@@ -14214,7 +14216,7 @@ fn history_section(
         &crate::render::ListMarkerFont,
         bool,
     ),
-    probes: Option<&NativeBlockProbes<'_>>,
+    probes: Option<&NativeElementProbes<'_>>,
 ) -> gpui::AnyElement {
     let (rule, layout) = layout.quote(
         div(),
@@ -14266,7 +14268,7 @@ fn history_blocks(
         &crate::render::ListMarkerFont,
         bool,
     ),
-    probes: Option<&NativeBlockProbes<'_>>,
+    probes: Option<&NativeElementProbes<'_>>,
 ) -> gpui::AnyElement {
     use fell_render::{Block, Fold};
     let nested = matches!(
@@ -14274,7 +14276,7 @@ fn history_blocks(
         Some(Fold::SignatureAndQuote | Fold::QuoteAndSignature)
     );
     let line_height = px(theme.ui_px * 1.4);
-    let column = |run: &[Block], layout, probes: Option<&NativeBlockProbes<'_>>| {
+    let column = |run: &[Block], layout, probes: Option<&NativeElementProbes<'_>>| {
         crate::render::blocks_column_with_headings(
             run,
             history,
@@ -14308,11 +14310,8 @@ fn history_blocks(
                 }
             }
             other => {
-                let child = column(std::slice::from_ref(other), layout, None).into_any_element();
-                match probes {
-                    Some(probes) => probes.block(index, child),
-                    None => child,
-                }
+                let position = probes.map(|probes| probes.offset(index));
+                column(std::slice::from_ref(other), layout, position.as_ref()).into_any_element()
             }
         }))
         .into_any_element()
@@ -16615,146 +16614,6 @@ mod tests {
     use gpui::{IntoElement, Keystroke, Modifiers, div};
     use std::time::{Duration, Instant};
     use unicode_segmentation::UnicodeSegmentation;
-
-    #[test]
-    fn native_image_growth_holds_the_text_inside_a_quote() {
-        use super::{LandingHold, LayoutProbe, LayoutSlot, NativeScrollHold, history_section};
-        use crate::render::{
-            BlockColumn, ImageGallery, ListMarkerFont, RemoteImageFrame, RemotePictures,
-        };
-        use crate::scroll_anchor::NativeBodyPosition;
-        use fell_render::{Block, Fold, ImageSource, Inline};
-        use gpui::{
-            Context, InteractiveElement, ParentElement, Render, ScrollHandle,
-            StatefulInteractiveElement, Styled, TestAppContext, TextStyle, Window, point, px,
-        };
-        use std::io::Cursor;
-        use std::sync::Arc;
-
-        struct QuotedReader {
-            scroll: ScrollHandle,
-            position: NativeBodyPosition,
-            blocks: Vec<Block>,
-            pictures: Arc<RemotePictures>,
-            loaded: bool,
-            fold: Fold,
-        }
-
-        impl Render for QuotedReader {
-            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let pictures = self.loaded.then_some(&self.pictures);
-                let probes = self
-                    .position
-                    .frame((pictures.map(Arc::downgrade), 1.), true)
-                    .unwrap();
-                let layout = crate::render::BlockColumns::from(BlockColumn::full(300.))
-                    .with_remote_images(Some(RemoteImageFrame {
-                        pictures: pictures.map(Arc::as_ref),
-                        prior: None,
-                        progress: 1.,
-                        loading: !self.loaded,
-                    }));
-                let theme = crate::theme::load();
-                let markers =
-                    ListMarkerFont::new(window, TextStyle::default(), theme.mono_family.as_deref());
-                let quote = history_section(
-                    &self.blocks,
-                    Some(self.fold),
-                    &crate::mail_body::history_palette(&theme),
-                    &ImageGallery::default(),
-                    (&theme, false, layout, &markers, true),
-                    Some(&probes.section(0)),
-                );
-                let native = LayoutProbe {
-                    inner: quote,
-                    slot: probes.root.clone(),
-                };
-                let body = LayoutProbe {
-                    inner: native.into_any_element(),
-                    slot: probes.body.clone(),
-                };
-                let content = div()
-                    .id("quoted-reader")
-                    .w(px(300.))
-                    .h(px(200.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(body)
-                    .child(div().h(px(300.)))
-                    .into_any_element();
-                let mut hold =
-                    LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
-                hold.native = Some(NativeScrollHold {
-                    bodies: vec![probes],
-                    glide_adjustment: None,
-                    held_header: None,
-                    keep_position: true,
-                });
-                hold
-            }
-        }
-
-        const URL: &str = "https://images.example.test/quoted-map.png";
-        let mut png = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(image::RgbaImage::new(240, 180))
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        let mut pictures = RemotePictures::default();
-        assert!(pictures.insert(URL, png.get_ref()).is_ok());
-        let pictures = Arc::new(pictures);
-        let quote = Block::Quote {
-            blocks: std::iter::once(Block::Image {
-                source: ImageSource::Remote {
-                    url: URL.into(),
-                    width: None,
-                    height: None,
-                },
-                alt: "Map".into(),
-            })
-            .chain((0..20).map(|index| Block::Paragraph {
-                inlines: vec![Inline::Text(format!("Quoted paragraph {index}"))],
-            }))
-            .collect(),
-        };
-
-        for (fold, quote) in [
-            (Fold::Quote, quote.clone()),
-            (Fold::SignatureAndQuote, quote.clone()),
-            (
-                Fold::Quote,
-                Block::Quote {
-                    blocks: vec![quote],
-                },
-            ),
-        ] {
-            let mut app = TestAppContext::single();
-            let scroll = ScrollHandle::new();
-            let (reader, cx) = app.add_window_view(|_, _| QuotedReader {
-                scroll: scroll.clone(),
-                position: NativeBodyPosition::default(),
-                blocks: vec![quote.clone()],
-                pictures: pictures.clone(),
-                loaded: false,
-                fold,
-            });
-            cx.run_until_parked();
-            let initial_height = scroll.bounds_for_item(0).unwrap().size.height;
-            let initial_offset = px(-120.);
-            scroll.set_offset(point(px(0.), initial_offset));
-            reader.update(cx, |reader, cx| {
-                reader.loaded = true;
-                cx.notify();
-            });
-            cx.run_until_parked();
-            let growth = scroll.bounds_for_item(0).unwrap().size.height - initial_height;
-            assert!(growth > px(100.), "the unsized image grew by {growth:?}");
-            assert_eq!(
-                scroll.offset().y + growth,
-                initial_offset,
-                "quoted text moved after the image arrived ({fold:?})"
-            );
-        }
-    }
 
     #[test]
     fn fitted_lines_follow_the_width_text_font_and_color() {

@@ -369,20 +369,28 @@ pub(super) struct MessageProbes {
 pub(super) struct NativeBodyPosition(Rc<RefCell<Option<NativeBodyLayout>>>);
 
 type ImageLayout = (Option<Weak<crate::render::RemotePictures>>, f32);
-type NativeBlockKey = smallvec::SmallVec<[usize; 4]>;
+type NativeElementPath = smallvec::SmallVec<[usize; 4]>;
 
-/// Keep the document's block indices stable across folds and nested quotes.
-pub(super) struct NativeBlockProbes<'a> {
+/// A path to the native elements in this part of the document.
+pub(super) struct NativeElementProbes<'a> {
     body: &'a NativeBodyProbes,
-    parent: NativeBlockKey,
+    parent: NativeElementPath,
     first: usize,
 }
 
-impl NativeBlockProbes<'_> {
-    fn key(&self, index: usize) -> NativeBlockKey {
+impl NativeElementProbes<'_> {
+    fn key(&self, index: usize) -> NativeElementPath {
         let mut key = self.parent.clone();
         key.push(self.first + index);
         key
+    }
+
+    pub fn offset(&self, count: usize) -> Self {
+        Self {
+            body: self.body,
+            parent: self.parent.clone(),
+            first: self.first + count,
+        }
     }
 
     pub fn child(&self, index: usize) -> Self {
@@ -393,10 +401,10 @@ impl NativeBlockProbes<'_> {
         }
     }
 
-    pub fn block(&self, index: usize, inner: AnyElement) -> AnyElement {
+    pub fn element(&self, index: usize, inner: AnyElement) -> AnyElement {
         let slot = LayoutSlot::default();
         self.body
-            .blocks
+            .elements
             .borrow_mut()
             .push((self.key(index), slot.clone()));
         LayoutProbe { inner, slot }.into_any_element()
@@ -407,7 +415,7 @@ struct NativeBodyLayout {
     images: ImageLayout,
     width: Pixels,
     body: (Pixels, Pixels),
-    blocks: Vec<(NativeBlockKey, Pixels, Pixels)>,
+    elements: Vec<(NativeElementPath, Pixels, Pixels)>,
 }
 
 enum NativeShift {
@@ -420,7 +428,7 @@ pub(super) struct NativeBodyProbes {
     previous: NativeBodyPosition,
     pub body: LayoutSlot,
     pub root: LayoutSlot,
-    blocks: Rc<RefCell<Vec<(NativeBlockKey, LayoutSlot)>>>,
+    elements: Rc<RefCell<Vec<(NativeElementPath, LayoutSlot)>>>,
     images: ImageLayout,
     keep: bool,
 }
@@ -431,7 +439,7 @@ impl NativeBodyPosition {
             previous: self.clone(),
             body: LayoutSlot::default(),
             root: LayoutSlot::default(),
-            blocks: Rc::default(),
+            elements: Rc::default(),
             images,
             keep,
         })
@@ -443,10 +451,10 @@ impl NativeBodyPosition {
 }
 
 impl NativeBodyProbes {
-    pub fn section(&self, first: usize) -> NativeBlockProbes<'_> {
-        NativeBlockProbes {
+    pub fn section(&self, first: usize) -> NativeElementProbes<'_> {
+        NativeElementProbes {
             body: self,
-            parent: NativeBlockKey::new(),
+            parent: NativeElementPath::new(),
             first,
         }
     }
@@ -464,8 +472,8 @@ impl NativeBodyProbes {
         // An arriving native renderer is laid out as a separate root. Its
         // blocks are mounted at the body slot's origin when it paints.
         let origin = body.top() - root.top() - view.top();
-        let blocks: Vec<_> = self
-            .blocks
+        let elements: Vec<_> = self
+            .elements
             .borrow()
             .iter()
             .filter_map(|(index, slot)| {
@@ -491,8 +499,31 @@ impl NativeBodyProbes {
                     old.body.1 - old.body.0 - body.size.height,
                 ));
             }
-            let (index, y, _) = old.blocks.iter().find(|(_, _, bottom)| *bottom > top)?;
-            let (_, next, _) = blocks.iter().find(|(key, _, _)| key == index)?;
+            // Probes are recorded after their children. Keep containers
+            // as a fallback, and prefer the smallest laid-out leaf at
+            // the viewport top or the nearest one immediately below it.
+            let rank = |at: usize, (path, start, end): &(NativeElementPath, Pixels, Pixels)| {
+                let container = at > 0 && old.elements[at - 1].0.starts_with(path);
+                (
+                    container,
+                    f32::from((*start - top).max(px(0.))),
+                    f32::from(*end - *start),
+                )
+            };
+            let (_, (index, y, _)) = old
+                .elements
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, start, end))| end > start && *end > top)
+                .min_by(|(a, first), (b, second)| {
+                    let (container_a, distance_a, height_a) = rank(*a, first);
+                    let (container_b, distance_b, height_b) = rank(*b, second);
+                    container_a
+                        .cmp(&container_b)
+                        .then_with(|| distance_a.total_cmp(&distance_b))
+                        .then_with(|| height_a.total_cmp(&height_b))
+                })?;
+            let (_, next, _) = elements.iter().find(|(key, _, _)| key == index)?;
             Some(NativeShift::Within(*y - *next))
         });
         if self.keep {
@@ -500,7 +531,7 @@ impl NativeBodyProbes {
                 images: self.images.clone(),
                 width: view.size.width,
                 body: (body.top() - view.top(), body.bottom() - view.top()),
-                blocks,
+                elements,
             });
         }
         adjustment
@@ -1138,18 +1169,18 @@ mod tests {
                     )
                     .unwrap();
                 let blocks = probes.section(0);
-                let native = div()
-                    .flex()
-                    .flex_col()
-                    .child(blocks.block(
-                        0,
-                        div().h(px(20. + 160. * self.progress)).into_any_element(),
-                    ))
-                    .children(
-                        (1..5)
-                            .map(|index| blocks.block(index, div().h(px(100.)).into_any_element())),
-                    )
-                    .into_any_element();
+                let native =
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(blocks.element(
+                            0,
+                            div().h(px(20. + 160. * self.progress)).into_any_element(),
+                        ))
+                        .children((1..5).map(|index| {
+                            blocks.element(index, div().h(px(100.)).into_any_element())
+                        }))
+                        .into_any_element();
                 let native = LayoutProbe {
                     inner: native,
                     slot: probes.root.clone(),
