@@ -183,7 +183,7 @@ jobs:
     needs: [build-store-bench, build-inbox-baseline]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    # Allow time for slow Ubuntu mirrors. Both replays take about 90 seconds.
+    # Allow time for slow Ubuntu mirrors. Both replays take about 70 seconds.
     timeout-minutes: 30
     steps:
       - name: Require the benchmark build
