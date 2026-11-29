@@ -144,7 +144,7 @@ enum Slot {
 struct PageImages {
     resources: Vec<(usize, Slot)>,
     tags: Vec<(usize, Slot)>,
-    plain_lists: bool,
+    no_author_styles: bool,
     decimal_lists: u16,
     root_decimal_digits: u32,
 }
@@ -201,13 +201,13 @@ impl WebMail {
             styles: Vec::new(),
         });
         let mut content = String::new();
-        let plain_lists = !dom
+        let no_author_styles = !dom
             .root_element()
             .descendants()
             .filter_map(scraper::ElementRef::wrap)
             .any(|node| node.value().name() == "style" && style_applies(node.value()));
         let mut images = PageImages {
-            plain_lists,
+            no_author_styles,
             ..PageImages::default()
         };
         // Keep the body's presentation attributes while replacing its wrapper.
@@ -446,6 +446,23 @@ impl WebMail {
                      :where([data-fell-reader-compact-list]) {{ padding-inline-start: {READER_LIST_INDENT}px; }}
                      :where(img[data-fell-reader-image]) {{ vertical-align: top; }}
                      :where(span[data-fell-reader-image]) {{ --fell-reader-image-align: top; }}
+                     span[data-fell-image-tile][data-fell-reader-image-line] {{
+                         background: transparent;
+                         aspect-ratio: auto;
+                         width: fit-content;
+                         height: {line_height};
+                     }}
+                     /* Keep the base tile's one-line truncation. */
+                     span[data-fell-image-tile][data-fell-reader-image-line][data-fell-image-alt]::before {{
+                         content: attr(aria-label);
+                         position: static;
+                         display: block;
+                         padding: 0;
+                         filter: none;
+                         font: inherit;
+                         font-size: 0.875rem;
+                         line-height: {line_height};
+                     }}
                      li + li {{ margin-top: {READER_LIST_GAP}px; }}
                      li > :is(ul, ol) {{ margin-block: 8px 0; }}
                      [data-fell-reader-extra-break] {{ display: none; }}
@@ -1180,7 +1197,7 @@ fn serialize_node(
                 }
                 let bullets = compact_reader_list(node);
                 let digits = page
-                    .plain_lists
+                    .no_author_styles
                     .then(|| decimal_list_digits(node))
                     .flatten();
                 if bullets {
@@ -1197,6 +1214,14 @@ fn serialize_node(
             }
             if image_tag && reader_block_image(node) {
                 out.push_str(" data-fell-reader-image");
+                // reader_block_image excludes inline styles, including CSS dimensions.
+                if images.as_ref().is_some_and(|page| page.no_author_styles)
+                    && element.attr("width").is_none()
+                    && element.attr("height").is_none()
+                    && element.attr("src").and_then(remote_image_url).is_some()
+                {
+                    out.push_str(" data-fell-reader-image-line");
+                }
             }
             let mut wrote_style = false;
             for (name_attr, value) in &element.attrs {
@@ -1217,6 +1242,7 @@ fn serialize_node(
                         | "data-fell-reader-decimal"
                         | "data-fell-reader-root-list"
                         | "data-fell-reader-image"
+                        | "data-fell-reader-image-line"
                 ) || (image_tag
                     && matches!(attr, "src" | "srcset" | "alt" | "role" | "aria-label"))
                 {
