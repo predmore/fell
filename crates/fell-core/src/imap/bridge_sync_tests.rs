@@ -51,6 +51,37 @@ fn bridge_state() -> TestState {
 }
 
 #[test]
+fn bridge_keeps_an_earlier_arrival_from_a_linked_all_mail_copy() {
+    let copy = |uid, arrival| FixtureMessage {
+        raw: format!(
+            "From: Rowan Park <rowan@example.test>\r\nSubject: Survey\r\n\
+             Message-ID: <survey@x>\r\nX-Test-Internal-Date: {arrival}\r\n\r\nReport."
+        )
+        .into_bytes(),
+        ..message(uid, "survey@x", &[])
+    };
+    let server = TestServer::spawn(TestState {
+        mailboxes: vec![
+            mailbox("INBOX", 10, vec![copy(1, "09-Feb-2024 22:00:00 +0000")]),
+            mailbox("All Mail", 11, vec![copy(5, "09-Feb-2024 20:00:00 +0000")]),
+        ],
+        ..sample_state()
+    });
+    let acct = account("copy-dates", BackendKind::Bridge);
+    let backend = BridgeBackend {
+        account_id: acct.id.clone(),
+        imap: config(server.addr.port()),
+        ..BridgeBackend::default()
+    };
+    let store = Store::open_in_memory().unwrap();
+    sync_once(&acct, &backend, &store).unwrap();
+
+    let kept = stored(&store, &acct, "survey@x").unwrap();
+    assert_eq!(kept.headers.date_unix, 1_707_508_800);
+    assert_eq!(server.body_responses.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn bridge_projects_labels_and_stars_and_downloads_one_body_per_message() {
     let mut state = bridge_state();
     state

@@ -1762,6 +1762,7 @@ fn replace_message_row(
             reply_to_line = ?21,
             attachment_names = ?22,
             body_fingerprint = ?23,
+            date_from_arrival = CASE WHEN date_unix = ?9 THEN date_from_arrival END,
             part_cache_stamp = randomblob(16)
          WHERE account_id = ?24 AND message_id = ?25",
         params_from_iter(values),

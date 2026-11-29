@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS messages (
     from_email TEXT NOT NULL,
     subject TEXT NOT NULL,
     date_unix INTEGER NOT NULL,
+    date_from_arrival INTEGER,
     snippet TEXT NOT NULL,
     body_text TEXT,
     unread INTEGER NOT NULL DEFAULT 1,
@@ -1108,7 +1109,8 @@ impl Store {
                 message.labels.clear();
             }
             // A combined delta can carry the listing for these messages.
-            let write = insert_message(&tx, &message, &mut merge_roles)?;
+            let date_from_arrival = delta.arrival_dates.contains(&message.remote_id);
+            let write = insert_message(&tx, &message, date_from_arrival, &mut merge_roles)?;
             let can_wake = check_snoozes && write.can_wake();
             if matches!(write, ArrivalWrite::Inserted) {
                 new_messages += 1;
@@ -1141,6 +1143,7 @@ impl Store {
             }
         }
         let has_arrivals = !delta.messages.is_empty();
+        let mut rethread = has_arrivals;
         for message_id in &delta.too_large {
             if let Some(canonical) = canonical_id_on(&tx, account_id, message_id)? {
                 bodies::mark_withheld(&tx, account_id, &canonical)?;
@@ -1159,6 +1162,9 @@ impl Store {
                 )?
             {
                 linked = true;
+                if let Some(date) = link.internal_date {
+                    rethread |= dates::keep_earlier_linked_arrival(&tx, account_id, id, date)?;
+                }
                 apply_flag(&tx, account_id, &link.flags, bridge)?;
                 if check_snoozes && gained_inbox {
                     wake_candidates.push(id);
@@ -1184,7 +1190,7 @@ impl Store {
         let confirmed = crate::compose::confirm_synced_sends(&tx, account_id, delta)?;
         let split = copy_work && delta.flags.len() >= SPLIT_DELTA_AT && confirmed.is_empty();
         let woken = if split {
-            if has_arrivals {
+            if rethread {
                 self.rethread_written(&tx, account_id)?;
             }
             let woken =
@@ -1209,7 +1215,7 @@ impl Store {
         };
         let took_over = copies::apply_removals(&tx, account_id, &delta.removals)?;
         let settled = copies::settle(&tx, account_id, delta.settle)?;
-        if (has_arrivals && !split) || repaired || took_over || settled {
+        if (rethread && !split) || repaired || took_over || settled {
             self.rethread_written(&tx, account_id)?;
         }
         let woken = if split {
@@ -1317,7 +1323,7 @@ impl Store {
 
     pub fn upsert_message(&self, message: &Message) -> Result<ThreadId> {
         let tx = immediate_transaction(&self.conn)?;
-        let write = insert_message(&tx, message, &mut MergeRoles::new(None))?;
+        let write = insert_message(&tx, message, false, &mut MergeRoles::new(None))?;
         self.rethread_written(&tx, &message.account_id)?;
         if write.can_wake() && triage::has_snoozes(&tx, &message.account_id)? {
             triage::wake_arrivals(
@@ -3345,9 +3351,10 @@ pub(crate) struct DeltaWrites {
 fn insert_message(
     conn: &Connection,
     message: &Message,
+    date_from_arrival: bool,
     roles: &mut MergeRoles<'_>,
 ) -> Result<ArrivalWrite> {
-    let arrival = insert_arrival(conn, message, roles)?;
+    let arrival = insert_arrival(conn, message, date_from_arrival, roles)?;
     copies::record(conn, message)?;
     if let ArrivalWrite::Folded { keeper, .. } = &arrival {
         intents::finish_fold(conn, &message.account_id, keeper)?;
@@ -3373,8 +3380,10 @@ impl ArrivalWrite {
 fn insert_arrival(
     conn: &Connection,
     message: &Message,
+    date_from_arrival: bool,
     roles: &mut MergeRoles<'_>,
 ) -> Result<ArrivalWrite> {
+    let date_from_arrival = (message.headers.date_unix > 0).then_some(date_from_arrival);
     let fingerprint = message_fingerprint(message);
     if let Some((stored, via_alias)) =
         find_stored(conn, &message.account_id, &message.headers.message_id)?
@@ -3390,28 +3399,56 @@ fn insert_arrival(
                 roles,
             )?
         {
-            let gained_inbox = absorb_duplicate(conn, message, &stored, &other, roles)?;
+            let gained_inbox =
+                absorb_duplicate(conn, message, &stored, &other, date_from_arrival, roles)?;
             return Ok(ArrivalWrite::Folded {
                 keeper: other.canonical_id,
                 gained_inbox,
             });
         }
-        let gained_inbox = write_kept(conn, message, &stored, via_alias, &[], None, roles)?;
+        let gained_inbox = write_kept(
+            conn,
+            message,
+            &stored,
+            CopySource {
+                alias: via_alias,
+                date_from_arrival,
+            },
+            &[],
+            None,
+            roles,
+        )?;
         return Ok(ArrivalWrite::Updated { gained_inbox });
     }
     if let Some(stored) = find_list_collapse(conn, message, &fingerprint, None, false, roles)? {
         remember_alias(conn, message, &stored.canonical_id)?;
-        let gained_inbox = write_kept(conn, message, &stored, true, &[], None, roles)?;
+        let gained_inbox = write_kept(
+            conn,
+            message,
+            &stored,
+            CopySource {
+                alias: true,
+                date_from_arrival,
+            },
+            &[],
+            None,
+            roles,
+        )?;
         return Ok(ArrivalWrite::Folded {
             keeper: stored.canonical_id,
             gained_inbox,
         });
     }
-    insert_new(conn, message, &fingerprint)?;
+    insert_new(conn, message, &fingerprint, date_from_arrival)?;
     Ok(ArrivalWrite::Inserted)
 }
 
-fn insert_new(conn: &Connection, message: &Message, fingerprint: &str) -> Result<ThreadId> {
+fn insert_new(
+    conn: &Connection,
+    message: &Message,
+    fingerprint: &str,
+    date_from_arrival: Option<bool>,
+) -> Result<ThreadId> {
     let account_id = &message.account_id;
     let thread_id = threads::initial_thread(conn, account_id, &message.headers)?;
     let references = references_header(&message.headers);
@@ -3442,10 +3479,11 @@ fn insert_new(conn: &Connection, message: &Message, fingerprint: &str) -> Result
             in_reply_to, references_header, from_name, from_email, subject,
             date_unix, snippet, body_text, unread, folders, labels, arrived_via,
             to_line, cc_line, bcc_line, starred, has_attachment, archived, snooze_until,
-            body_fingerprint, list_id, reply_to_line, attachment_names, part_cache_stamp
+            body_fingerprint, list_id, reply_to_line, attachment_names, part_cache_stamp,
+            date_from_arrival
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, randomblob(16)
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, randomblob(16), ?29
          )",
         params![
             message.account_id.as_str(),
@@ -3476,6 +3514,7 @@ fn insert_new(conn: &Connection, message: &Message, fingerprint: &str) -> Result
             list_id,
             crate::message::encode_reply_to(message.reply_to.as_deref()),
             attachment_names,
+            date_from_arrival,
         ],
     )?;
     if let Some(parts) = &message.parts {
@@ -3508,6 +3547,11 @@ fn insert_new(conn: &Connection, message: &Message, fingerprint: &str) -> Result
     Ok(thread_id)
 }
 
+struct CopySource {
+    alias: bool,
+    date_from_arrival: Option<bool>,
+}
+
 /// Write `message` onto `stored`.
 ///
 /// `alias` is a list-echo collapse, or a later sync of an id that already
@@ -3522,11 +3566,15 @@ fn write_kept(
     conn: &Connection,
     message: &Message,
     stored: &Arrival,
-    alias: bool,
+    source: CopySource,
     extra_folders: &[String],
     merged_labels: Option<String>,
     roles: &mut MergeRoles<'_>,
 ) -> Result<bool> {
+    let CopySource {
+        alias,
+        date_from_arrival,
+    } = source;
     let stored_list = list_is_set(&stored.list_id);
     let incoming_list = clean_list_id(&message.list_id).is_some();
     // The list copy can be the canonical id. A later sync of that id must not
@@ -3662,13 +3710,21 @@ fn write_kept(
         incoming_list,
         !like_alias,
     );
-    // A later copy or body fetch can omit a date we already learned.
-    let date_unix =
-        if stored.date_unix != 0 && (alias || incoming_list || message.headers.date_unix == 0) {
-            stored.date_unix
-        } else {
-            message.headers.date_unix
-        };
+    let incoming_date = message.headers.date_unix;
+    let keep_list_date = alias || incoming_list;
+    let keep_date = if date_from_arrival == Some(true) && !keep_list_date && stored.date_unix > 0 {
+        // Only a known arrival date can be compared to another arrival.
+        // A legacy row can already hold a usable Date header.
+        stored.date_from_arrival != Some(true) || stored.date_unix <= incoming_date
+    } else {
+        // An echo or a copy without a date can fill a gap.
+        stored.date_unix != 0 && (keep_list_date || incoming_date == 0)
+    };
+    let (date_unix, date_from_arrival) = if keep_date {
+        (stored.date_unix, stored.date_from_arrival)
+    } else {
+        (incoming_date, date_from_arrival)
+    };
     // The message row keeps the first copy's server id. The other copy's id
     // and folder live on the alias, so neither is discarded. A kept row with
     // no server id still records that alias, so a later sync or reply finds
@@ -3721,8 +3777,9 @@ fn write_kept(
             body_fingerprint = ?23,
             list_id = ?24,
             reply_to_line = ?25,
-            attachment_names = ?26
-         WHERE account_id = ?27 AND message_id = ?28",
+            attachment_names = ?26,
+            date_from_arrival = ?27
+         WHERE account_id = ?28 AND message_id = ?29",
         params![
             remote_id,
             thread_id.as_str(),
@@ -3750,6 +3807,7 @@ fn write_kept(
             list_id,
             reply_to_line,
             attachment_names,
+            date_from_arrival,
             message.account_id.as_str(),
             stored.canonical_id,
         ],
@@ -3777,6 +3835,7 @@ struct Arrival {
     from_email: String,
     subject: String,
     date_unix: i64,
+    date_from_arrival: Option<bool>,
     snippet: String,
     body_text: Option<String>,
     body: String,
@@ -3815,7 +3874,7 @@ const ARRIVAL_COLS: &str = "m.message_id, m.remote_id, m.proton_conversation_id,
     m.references_header, m.from_name, m.from_email, m.subject, m.date_unix, m.snippet,
     m.body_text, m.folders, m.labels, m.arrived_via, m.to_line, m.cc_line, m.bcc_line,
     m.has_attachment, m.archived, m.starred, m.list_id, m.snooze_until, m.reply_to_line,
-    m.attachment_names";
+    m.attachment_names, m.date_from_arrival";
 
 fn map_arrival(row: &rusqlite::Row<'_>) -> rusqlite::Result<Arrival> {
     let snippet: String = row.get(9)?;
@@ -3834,6 +3893,7 @@ fn map_arrival(row: &rusqlite::Row<'_>) -> rusqlite::Result<Arrival> {
         from_email: row.get(6)?,
         subject: row.get(7)?,
         date_unix: row.get(8)?,
+        date_from_arrival: row.get(24)?,
         snippet,
         body_text,
         body,
@@ -3921,7 +3981,7 @@ fn find_stored(
     let hit = stmt
         .query_row(params![account_id.as_str(), message_id.as_str()], |row| {
             let stored = map_arrival(row)?;
-            let via_alias: i64 = row.get(24)?;
+            let via_alias: i64 = row.get(25)?;
             Ok((stored, via_alias != 0))
         })
         .optional()?;
@@ -4057,6 +4117,7 @@ fn absorb_duplicate(
     message: &Message,
     doomed: &Arrival,
     keeper: &Arrival,
+    date_from_arrival: Option<bool>,
     roles: &mut MergeRoles<'_>,
 ) -> Result<bool> {
     let extra_folders = split_field(&doomed.folders);
@@ -4078,7 +4139,10 @@ fn absorb_duplicate(
         conn,
         message,
         &keeper,
-        true,
+        CopySource {
+            alias: true,
+            date_from_arrival,
+        },
         &extra_folders,
         Some(labels),
         roles,
@@ -4190,7 +4254,14 @@ fn merge_backfilled_duplicates(conn: &Connection) -> Result<()> {
             else {
                 continue;
             };
-            absorb_duplicate(&tx, message, &stored, &other, &mut roles)?;
+            absorb_duplicate(
+                &tx,
+                message,
+                &stored,
+                &other,
+                stored.date_from_arrival,
+                &mut roles,
+            )?;
             intents::finish_fold(&tx, &message.account_id, &other.canonical_id)?;
         }
         tx.commit()?;
@@ -5111,6 +5182,10 @@ fn add_missing_message_columns(conn: &Connection) -> Result<()> {
             "ALTER TABLE messages ADD COLUMN body_fingerprint TEXT NOT NULL DEFAULT ''",
         ),
         ("list_id", "ALTER TABLE messages ADD COLUMN list_id TEXT"),
+        (
+            "date_from_arrival",
+            "ALTER TABLE messages ADD COLUMN date_from_arrival INTEGER",
+        ),
         (
             "reply_to_line",
             "ALTER TABLE messages ADD COLUMN reply_to_line TEXT NOT NULL DEFAULT ''",
@@ -9654,7 +9729,7 @@ mod tests {
     fn seed_split_messages(store: &Store, messages: &[Message]) {
         let tx = immediate_transaction(&store.conn).unwrap();
         for message in messages {
-            insert_new(&tx, message, &message_fingerprint(message)).unwrap();
+            insert_new(&tx, message, &message_fingerprint(message), None).unwrap();
             copies::record(&tx, message).unwrap();
         }
         store.rethread_written(&tx, &account().id).unwrap();

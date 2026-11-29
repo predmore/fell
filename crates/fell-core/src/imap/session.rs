@@ -405,7 +405,7 @@ impl Session {
             FetchItems::Headers => " RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER] BODYSTRUCTURE",
             FetchItems::HeadersOnly => " RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER]",
             FetchItems::MessageId { bridge } => {
-                identity = format!(" BODY.PEEK[{}]", identity_section(bridge));
+                identity = format!(" INTERNALDATE BODY.PEEK[{}]", identity_section(bridge));
                 &identity
             }
             FetchItems::ReplyTo => " BODY.PEEK[HEADER.FIELDS (REPLY-TO)]",
