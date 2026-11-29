@@ -100,13 +100,17 @@ impl Store {
         }
         let requested = copies_to_check(&self.conn, account, &jobs)?;
         let mut checked = Vec::new();
-        if !requested.is_empty() {
+        let fetch_complete = if requested.is_empty() {
+            true
+        } else {
             let copies: Vec<_> = requested.keys().cloned().collect();
-            // Finished mailboxes can contribute evidence before a later
-            // mailbox fails. No write transaction is held across the fetch.
-            let _ = backend.fetch_copy_dates(&copies, &mut |batch| checked.extend(batch));
-        }
-        self.finish_legacy_copy_dates(account, &jobs, &requested, checked, now)
+            // Keep verified responses from partial fetches. Only completed
+            // passes spend the budget for copies that returned no evidence.
+            backend
+                .fetch_copy_dates(&copies, &mut |batch| checked.extend(batch))
+                .is_ok()
+        };
+        self.finish_legacy_copy_dates(account, &jobs, &requested, checked, now, fetch_complete)
     }
 
     fn queue_legacy_copy_dates(&self, account: &AccountId) -> Result<()> {
@@ -158,6 +162,7 @@ impl Store {
         requested: &HashMap<RemoteId, &str>,
         checked: Vec<FetchedCopyDate>,
         now: i64,
+        fetch_complete: bool,
     ) -> Result<bool> {
         let tx = self.begin_sync_write()?;
         let attempted: HashSet<_> = requested.values().copied().collect();
@@ -195,6 +200,9 @@ impl Store {
                         from_arrival
                     ])?;
                 }
+                // A job outside the copy budget keeps its turn for the
+                // next pass while the jobs that were attempted back off.
+                Decision::Wait if !attempted.contains(message.as_str()) => continue,
                 Decision::Wait => {
                     let message = message.as_str();
                     let attempts: i64 = tx
@@ -211,7 +219,7 @@ impl Store {
                                 message,
                                 now.saturating_add(RETRY_SECONDS),
                                 progressed.contains(message),
-                                attempted.contains(message)
+                                fetch_complete
                             ],
                             |row| row.get(0),
                         )
@@ -356,6 +364,54 @@ fn verified_date(
             from_arrival: true,
         }
     } else {
-        Decision::Wait
+        Decision::Skip
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unattempted_legacy_date_jobs_keep_their_turn_after_partial_fetch() {
+        let store = Store::open_in_memory().unwrap();
+        let account = AccountId("test".into());
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO accounts (id, display_name, email, backend_kind)
+             VALUES ('test', 'Test', 'test@example.test', 'imap');
+             INSERT INTO messages (
+                 account_id, message_id, remote_id, thread_id, references_header,
+                 from_email, subject, date_unix, snippet
+             ) VALUES ('test', 'first', '', 'first', '', '', '', 200, ''),
+                      ('test', 'next', '', 'next', '', '', '', 200, '');
+             INSERT INTO message_copies (account_id, mailbox, uidvalidity, uid, message_id, folder)
+             VALUES ('test', 'INBOX', 1, 1, 'first', 'INBOX'),
+                    ('test', 'Archive', 1, 1, 'first', 'Archive'),
+                    ('test', 'INBOX', 1, 2, 'next', 'INBOX'),
+                    ('test', 'Archive', 1, 2, 'next', 'Archive');
+             INSERT INTO legacy_date_pending (account_id, message_id)
+             VALUES ('test', 'first'), ('test', 'next');",
+            )
+            .unwrap();
+        let now = 500;
+        let jobs = due_jobs(&store.conn, &account, now).unwrap();
+        let requested = HashMap::from([(RemoteId("imap:1:1:INBOX".into()), "first")]);
+        assert!(
+            !store
+                .finish_legacy_copy_dates(&account, &jobs, &requested, Vec::new(), now, false)
+                .unwrap()
+        );
+        assert_eq!(due_jobs(&store.conn, &account, now + 1).unwrap(), ["next"]);
+        let attempts: i64 = store
+            .conn
+            .query_row(
+                "SELECT unchecked_attempts FROM legacy_date_pending WHERE message_id = 'first'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts, 0);
+    }
 }
