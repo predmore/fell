@@ -1885,7 +1885,17 @@ impl Reader {
                 );
             let too_wide = overflow == Some(RenderError::TooWide);
             let failed = web_retry.is_none() && entry.is_some_and(|entry| entry.picture.is_none());
-            let image = (web && !failed && !grouped && web_retry.is_none())
+            // A cached blocked page would replace pictures the reader can
+            // already see. Keep the consented native body until Web is ready.
+            let hold_native_images = web
+                && key.images
+                && entry.is_none()
+                && self.native_images.has_pictures(&key)
+                && self.shown.get(&key.id).is_some_and(|shown| {
+                    matches!(shown.body, Body::Native)
+                        && Weak::ptr_eq(&shown.mail, &Arc::downgrade(&key.mail))
+                });
+            let image = (web && !hold_native_images && !failed && !grouped && web_retry.is_none())
                 .then(|| self.image(&key))
                 .flatten();
             let large = key.mail.source_bytes() > webview::LARGE_HTML_BYTES;
@@ -1956,6 +1966,8 @@ impl Reader {
                 })
             } else if retry_until.is_some() {
                 Some(Prompt::Retrying)
+            } else if hold_native_images {
+                Some(Prompt::Loading { verified, always })
             } else if web && failed && !width_fallback {
                 // Native images can still render in the fallback, and the
                 // failure notice keeps the action to retry the web view.
@@ -3053,6 +3065,94 @@ mod tests {
                 (Some(message.email.clone()), Arc::downgrade(&body.web)),
             );
             assert!(key(reader).images);
+        });
+    }
+
+    #[test]
+    fn a_loaded_native_image_stays_visible_until_the_allowed_web_raster_arrives() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.session.messages[0].expanded = false;
+            let message = &inbox.session.messages[1];
+            inbox
+                .web_mail
+                .preferences
+                .insert(message.email.clone(), (Some(false), true));
+            let Rich::Html(body) = &message.rich else {
+                panic!("HTML fixture");
+            };
+            let width = 530;
+            let key = inbox
+                .web_mail
+                .key(message, body, &inbox.theme, width, false);
+            assert!(key.images);
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(2, 2)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let mut pictures = crate::render::RemotePictures::default();
+            let url = body.remote_images[0].clone();
+            pictures.insert(&url, png.get_ref()).unwrap();
+            inbox
+                .web_mail
+                .native_images
+                .install_test_pictures(&key, pictures);
+            inbox.web_mail.cache.push_front(Cached {
+                key: Key {
+                    images: false,
+                    ..key.clone()
+                },
+                picture: Some(snapshot()),
+                overflow: None,
+                image_failure: None,
+            });
+            let now = Instant::now();
+            let render = |inbox: &mut Inbox, cx: &mut Context<Inbox>| {
+                inbox
+                    .web_mail
+                    .frames(
+                        &inbox.session.messages,
+                        (Some(1), &[false, true], &HashSet::new()),
+                        &inbox.theme,
+                        width as f32,
+                        (Motion::new(false), now, now),
+                        cx,
+                    )
+                    .remove("newer")
+                    .unwrap()
+            };
+            assert!(matches!(render(inbox, cx).body, Body::Native));
+
+            inbox.html_reading_action("newer", Action::ToggleWebView, cx);
+            let waiting = render(inbox, cx);
+            assert!(matches!(waiting.body, Body::Native));
+            assert!(
+                waiting
+                    .native_image_frame()
+                    .unwrap()
+                    .pictures
+                    .unwrap()
+                    .contains(&url)
+            );
+            assert!(matches!(
+                waiting.prompt.and_then(|prompt| prompt.incoming),
+                Some(Prompt::Loading { always: true, .. })
+            ));
+
+            let picture = snapshot();
+            let display = picture.image.id;
+            inbox.web_mail.cache.push_front(Cached {
+                key,
+                picture: Some(picture),
+                overflow: None,
+                image_failure: None,
+            });
+            let ready = render(inbox, cx);
+            assert!(matches!(ready.body, Body::Web(picture) if picture.image.id == display));
+            assert!(matches!(
+                ready.prompt.and_then(|prompt| prompt.incoming),
+                Some(Prompt::AllowedSender)
+            ));
         });
     }
 

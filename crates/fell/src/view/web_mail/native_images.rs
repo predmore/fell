@@ -81,6 +81,23 @@ impl Frame {
 }
 
 impl Downloads {
+    #[cfg(test)]
+    pub(super) fn install_test_pictures(
+        &mut self,
+        key: &Key,
+        pictures: crate::render::RemotePictures,
+    ) {
+        self.cached.push_back(Loaded {
+            message: Message::new(key),
+            pictures: Arc::new(pictures),
+            prior: None,
+            failure: None,
+            fade: None,
+            retry: false,
+            retried: false,
+        });
+    }
+
     fn get(&self, key: &Key) -> Option<&Loaded> {
         self.cached
             .iter()
@@ -128,6 +145,11 @@ impl Downloads {
 
     pub(super) fn has_download(&self, key: &Key) -> bool {
         self.get(key).is_some() || self.pending_for(key)
+    }
+
+    pub(super) fn has_pictures(&self, key: &Key) -> bool {
+        self.get(key)
+            .is_some_and(|loaded| loaded.pictures.images().next().is_some())
     }
 
     pub(super) fn awaiting(&self) -> bool {
