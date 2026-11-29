@@ -51,6 +51,7 @@ struct Palette {
     code: u32,
     selection: u32,
     error: u32,
+    warning: u32,
     panel: u32,
     rule: u32,
     hunk: u32,
@@ -78,6 +79,7 @@ fn palette(kind: ThemeKind) -> Palette {
             code: 0x3a3834,
             selection: 0x2a3344,
             error: 0xf7768e,
+            warning: 0xe0af68,
             panel: 0x242320,
             rule: 0x6e675f,
             hunk: 0x243044,
@@ -95,6 +97,7 @@ fn palette(kind: ThemeKind) -> Palette {
             code: 0xe4ddd4,
             selection: 0xd9e2f2,
             error: 0x9f1239,
+            warning: 0x79530f,
             panel: 0xfffdfb,
             rule: 0x8f877e,
             hunk: 0xe7eef8,
@@ -137,6 +140,7 @@ fn palette_from_theme(theme: &crate::theme::Theme) -> Palette {
         code,
         selection: theme.selection,
         error: ensure_all(theme.error, &[bg, panel], TEXT_CONTRAST),
+        warning: ensure_all(theme.star, &[bg, panel], TEXT_CONTRAST),
         panel,
         rule: theme.border,
         hunk,
@@ -378,8 +382,8 @@ pub struct ComposeView {
     bracket: Option<char>,
     /// The agent edit that the bar describes and keep, reject act on.
     focused_hunk: Option<u64>,
-    /// How many agent edits the window has already announced.
-    seen_edits: usize,
+    /// The arrival notice clears as soon as the person uses the keyboard.
+    agent_edit_notice: Option<SharedString>,
     /// The person moved between edits; arrivals then leave focus alone.
     focus_by_user: bool,
     /// The person pressed a key in this window; until then the cursor
@@ -507,7 +511,7 @@ impl ComposeView {
             close_on_send: false,
             bracket: None,
             focused_hunk: None,
-            seen_edits: 0,
+            agent_edit_notice: None,
             focus_by_user: false,
             touched: false,
             known_hunks: Vec::new(),
@@ -781,7 +785,7 @@ impl ComposeView {
         };
         let order = ordered_hunks(&snap);
         if order.is_empty() {
-            self.focused_hunk = None;
+            self.set_focused_hunk(None);
             self.status = "no agent edits".into();
             return;
         }
@@ -798,10 +802,10 @@ impl ComposeView {
 
     fn focus_hunk_at(&mut self, order: &[(u64, Option<usize>)], index: usize) {
         let Some((hunk, line)) = order.get(index) else {
-            self.focused_hunk = None;
+            self.set_focused_hunk(None);
             return;
         };
-        self.focused_hunk = Some(*hunk);
+        self.set_focused_hunk(Some(*hunk));
         if let Some(line) = line {
             self.editor.row = line - 1;
             // Past a list or quote marker, so the cursor sits on a letter.
@@ -815,6 +819,15 @@ impl ComposeView {
         }
         // The edit bar says which edit this is.
         self.status = "".into();
+    }
+
+    fn set_focused_hunk(&mut self, hunk: Option<u64>) {
+        if self.focused_hunk != hunk {
+            self.focused_hunk = hunk;
+            self.hub.with_session(self.draft_id.as_ref(), |session| {
+                session.set_review_focus(hunk);
+            });
+        }
     }
 
     /// An agent edit that arrives while the window is open gets the same
@@ -832,9 +845,8 @@ impl ComposeView {
             .filter(|hunk| !self.known_hunks.contains(hunk))
             .collect();
         self.known_hunks = order.iter().map(|(hunk, _)| *hunk).collect();
-        self.seen_edits = order.len();
         if order.is_empty() {
-            self.focused_hunk = None;
+            self.set_focused_hunk(None);
             return;
         }
         let still_there = self
@@ -851,7 +863,7 @@ impl ComposeView {
         // arrival; until they press a key, the cursor goes there too.
         if !still_there || !self.focus_by_user {
             if self.touched {
-                self.focused_hunk = order.get(at).map(|(hunk, _)| *hunk);
+                self.set_focused_hunk(order.get(at).map(|(hunk, _)| *hunk));
             } else {
                 self.focus_hunk_at(&order, at);
             }
@@ -876,7 +888,9 @@ impl ComposeView {
             (1, _) => "made an edit".to_string(),
             (count, _) => format!("made {count} edits"),
         };
-        self.status = format!("{who} {what}").into();
+        let notice: SharedString = format!("{who} {what}").into();
+        self.agent_edit_notice = Some(notice.clone());
+        self.status = notice;
     }
 
     /// Close the window after a send that went out.
@@ -916,17 +930,16 @@ impl ComposeView {
         }
     }
 
-    /// An agent asked for review: start on its first edit, if any.
-    pub(crate) fn start_on_first_edit(&mut self) {
+    /// Start editing, resuming agent review at its last focused edit.
+    pub(crate) fn start_editing(&mut self) {
         let id = self.draft_id.to_string();
-        let Some(snap) = self.hub.with_session(&id, |session| session.snapshot()) else {
+        let Some((snap, last)) = self
+            .hub
+            .with_session(&id, |session| (session.snapshot(), session.review_focus()))
+        else {
             return;
         };
-        let order = ordered_hunks(&snap);
-        self.seen_edits = order.len();
-        self.known_hunks = order.iter().map(|(hunk, _)| *hunk).collect();
-        if !order.is_empty() {
-            self.focus_hunk_at(&order, 0);
+        if self.resume_review(&snap, last) {
             return;
         }
         self.start_on_recipients_if_empty(&snap);
@@ -965,6 +978,15 @@ impl ComposeView {
             self.editor.col = content_column(&self.editor.lines[row]);
             self.editor.clamp();
         }
+    }
+
+    fn resume_review(&mut self, snap: &Snapshot, last: Option<u64>) -> bool {
+        let order = ordered_hunks(snap);
+        self.known_hunks = order.iter().map(|(hunk, _)| *hunk).collect();
+        let at = last.and_then(|last| order.iter().position(|(hunk, _)| *hunk == last));
+        self.focus_by_user = at.is_some();
+        self.focus_hunk_at(&order, at.unwrap_or(0));
+        !order.is_empty()
     }
 
     fn colors(&self) -> Palette {
@@ -1013,9 +1035,13 @@ impl ComposeView {
         // closes for editing, and the inbox says so, as when the window
         // closes.
         self.hub.note_hidden(self.draft_id.as_ref());
-        let Some((folder, snap)) = self.hub.with_session(&id, |session| {
+        let Some((folder, snap, last)) = self.hub.with_session(&id, |session| {
             session.open_for_edit();
-            (session.folder().to_path_buf(), session.snapshot())
+            (
+                session.folder().to_path_buf(),
+                session.snapshot(),
+                session.review_focus(),
+            )
         }) else {
             return;
         };
@@ -1050,7 +1076,12 @@ impl ComposeView {
         self.quote_open = false;
         self.quote_glide = None;
         self.status = "".into();
-        self.start_on_recipients_if_empty(&snap);
+        self.agent_edit_notice = None;
+        self.focused_hunk = None;
+        self.touched = false;
+        if !self.resume_review(&snap, last) {
+            self.start_on_recipients_if_empty(&snap);
+        }
     }
 
     /// Copies session text that is not on screen. Returns true when the
@@ -1469,7 +1500,7 @@ impl ComposeView {
             .unwrap_or_default();
         let done = if keep { "kept" } else { "rejected" };
         if after.is_empty() {
-            self.focused_hunk = None;
+            self.set_focused_hunk(None);
             self.status = format!("{done} {name} · u undo · all reviewed").into();
         } else {
             self.focus_hunk_at(&after, at.min(after.len() - 1));
@@ -1521,6 +1552,9 @@ impl ComposeView {
             return;
         }
         self.touched = true;
+        if self.agent_edit_notice.take().as_ref() == Some(&self.status) {
+            self.status = "".into();
+        }
         self.identity_display.settle();
         let key = compose_key(&event.keystroke);
         let key = key.as_str();
@@ -1718,12 +1752,7 @@ impl ComposeView {
             "discard" => self.discard(cx),
             "preview" => {
                 self.preview = !self.preview;
-                self.status = if self.preview {
-                    "html preview"
-                } else {
-                    "editor"
-                }
-                .into();
+                self.status = if self.preview { "preview" } else { "" }.into();
             }
             "raw" => {
                 self.raw = !self.raw;
@@ -1821,20 +1850,20 @@ impl ComposeView {
     fn leader_key(&mut self, key: &str, cx: &mut Context<Self>) {
         match key {
             "c" => {
-                self.status = "compose: f From".into();
+                self.status = "compose · f From".into();
                 return;
             }
             "m" => {
                 self.status =
-                    "mail: d discard · s send · p preview · r raw · q quote · t theme".into();
+                    "mail · d discard · s send · p preview · r raw · q quote · t theme".into();
                 return;
             }
             "a" => {
-                self.status = "agent: k keep · x reject".into();
+                self.status = "agent · k keep · x reject".into();
                 return;
             }
             "?" => {
-                self.status = "help: l diagnostic log".into();
+                self.status = "help · l diagnostic log".into();
                 return;
             }
             "d" | "s" | "p" | "r" | "q" | "t" | "k" | "x" | "l" | "f" => {}
@@ -1860,7 +1889,7 @@ impl ComposeView {
                 "t" => "theme",
                 _ => "",
             }
-        } else if status.starts_with("compose:") && key == "f" {
+        } else if status.starts_with("compose ·") && key == "f" {
             "from"
         } else if status.starts_with("agent") {
             match key {
@@ -1868,14 +1897,14 @@ impl ComposeView {
                 "x" => "reject",
                 _ => "",
             }
-        } else if status.starts_with("help:") && key == "l" {
+        } else if status.starts_with("help ·") && key == "l" {
             "diagnostic log"
         } else {
             ""
         };
         self.leader = false;
         self.which_visible = false;
-        if status.starts_with("compose:") {
+        if status.starts_with("compose ·") {
             self.status = "".into();
         }
         if !action.is_empty() {
@@ -2543,6 +2572,13 @@ impl Render for ComposeView {
                         notice_opacity,
                         draft_save,
                         invalid_recipients: self.recipient_errors.iter().any(Option::is_some),
+                        ui_px: self.ui_px,
+                        mono_font: mono.as_deref().unwrap_or("monospace"),
+                        hidden_fresh: self
+                            .recipient_heights
+                            .iter()
+                            .map(|row| row.hidden_fresh)
+                            .sum(),
                     },
                     &snap,
                     self.send_tried,
@@ -2785,10 +2821,7 @@ impl ComposeView {
                 // The row stays, so an edit arriving later does not push the
                 // message down under the reader.
                 Some(
-                    div()
-                        .px_1()
-                        .py_1()
-                        .border_l(px(2.))
+                    review_strip()
                         .border_color(rgb(colors.panel))
                         .text_color(rgb(colors.dim))
                         .child("no agent edits to review"),
@@ -2887,6 +2920,7 @@ impl ComposeView {
             view: cx.weak_entity(),
             row: self.editor.row,
             window,
+            list_prefix: ("", 0.),
             signature_swap: self.identity_display.footer(),
         };
         div()
@@ -2942,11 +2976,7 @@ impl ComposeView {
             let quote = render_doc(
                 &html_to_doc(html),
                 &self.folder,
-                Paint {
-                    links: Links::Target,
-                    text_px: self.ui_px,
-                    list_gap: 0.,
-                },
+                Paint::compose(Links::Target, self.ui_px),
                 colors,
             );
             block = block.child(if let Some(height) = narrow_height {
@@ -3737,16 +3767,13 @@ fn hunk_banner(
     measure: &dyn Fn(&str) -> f32,
 ) -> gpui::Div {
     let parts = hunk_banner_parts(snap, focused, room, measure);
-    let mut row = div()
+    let mut row = review_strip()
         .flex()
         .items_center()
         .gap_2()
         .overflow_hidden()
         .whitespace_nowrap()
-        .px_1()
-        .py_1()
-        .border_l(px(2.))
-        .border_color(rgb(colors.rule))
+        .border_color(rgb(colors.accent))
         .bg(rgb(colors.hunk))
         .text_color(rgb(colors.fg));
     for (index, part) in parts.into_iter().enumerate() {
@@ -3756,6 +3783,10 @@ fn hunk_banner(
         row = row.child(div().flex_shrink_0().child(part));
     }
     row
+}
+
+fn review_strip() -> gpui::Div {
+    div().ml(px(-6.)).pl(px(10.)).pr_1().py_1().border_l(px(2.))
 }
 
 /// The bar's parts, the longest set that fits `room` as `measure` lays
@@ -3824,6 +3855,7 @@ fn hunk_banner_parts(
     }
     if order.len() > 1 {
         candidates.push(with_keys(&[&count], keys));
+        candidates.push(with_keys(&[], keys));
         candidates.push(with_keys(&[&count], review));
     }
     candidates.push(with_keys(&[], review));
@@ -4137,11 +4169,7 @@ fn styled_body(
                     render_block(
                         block,
                         folder,
-                        Paint {
-                            links,
-                            text_px: paint.text_px,
-                            list_gap: 0.,
-                        },
+                        Paint::compose(links, paint.text_px),
                         paint.colors,
                     )
                 };
@@ -4379,11 +4407,7 @@ fn raw_source_block(
         return render_block(
             block,
             Path::new(""),
-            Paint {
-                links,
-                text_px: paint.text_px,
-                list_gap: 0.,
-            },
+            Paint::compose(links, paint.text_px),
             colors,
         );
     };
@@ -4423,7 +4447,86 @@ fn raw_source_block(
             (false, None, true) => Urls::Bare,
             (false, None, false) => Urls::Fold(links),
         };
-        let painted = raw_line(line, cursor, urls, editor.mode, tinted, paint);
+        let painted = if let BlockBody::List { ordered, items } = &block.body
+            && let Some(item) = items.get(offset)
+            && let Some(marker_end) = fell_core::compose::list_marker(line)
+        {
+            let label = list_label(*ordered, offset);
+            let marker = list_bullet(&label, paint.text_px, colors);
+            let (marker, content) = if let Some(col) = cursor {
+                let (prefix, content) = line.split_at(marker_end);
+                let cols = prefix.chars().count();
+                let caret_in_marker = (col < cols).then_some(col);
+                let marker_text = if caret_in_marker.is_some() {
+                    prefix
+                } else {
+                    prefix.trim_end()
+                };
+                let source = Source {
+                    line: marker_text,
+                    cursor: source_cursor_byte(marker_text, caret_in_marker, editor.mode),
+                    mode: editor.mode,
+                };
+                let mut pieces = Pieces::default();
+                source.paint(
+                    &mut pieces,
+                    (0, marker_text.len()),
+                    colors.marker,
+                    FontWeight::NORMAL,
+                    StyleKind::Plain,
+                );
+                let source_marker = pieces.into_row(div().flex().items_center(), colors);
+                let measure =
+                    |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
+                let label_width = measure(&label, paint.text_px * 1.125);
+                let source_width = measure(marker_text, paint.text_px);
+                let marker = if source_width > label_width {
+                    source_marker
+                } else {
+                    div().relative().child(marker.opacity(0.)).child(
+                        source_marker
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .whitespace_nowrap(),
+                    )
+                };
+                let paint = SourcePaint {
+                    font: paint.font.clone(),
+                    view: paint.view.clone(),
+                    list_prefix: (prefix, label_width.max(source_width) + 8.),
+                    ..*paint
+                };
+                (
+                    marker,
+                    raw_line(
+                        content,
+                        col.checked_sub(cols),
+                        urls,
+                        editor.mode,
+                        tinted,
+                        &paint,
+                    ),
+                )
+            } else if tinted {
+                (
+                    marker,
+                    raw_line(
+                        line[marker_end..].trim(),
+                        None,
+                        urls,
+                        editor.mode,
+                        true,
+                        paint,
+                    ),
+                )
+            } else {
+                (marker, render_inlines(item, links, colors))
+            };
+            list_row(marker, content).line_height(paint.line_height())
+        } else {
+            raw_line(line, cursor, urls, editor.mode, tinted, paint)
+        };
         if !tinted {
             if let Some((block, _)) = tint.take() {
                 column = column.child(block);
@@ -4494,7 +4597,8 @@ fn hunk_block(focused: bool, colors: Palette) -> gpui::Div {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .ml(px(-3.))
+        .ml(px(-10.))
+        .pl(px(7.))
         .bg(rgb(if focused {
             colors.hunk_focus
         } else {
@@ -4561,6 +4665,8 @@ struct SourcePaint<'a> {
     view: gpui::WeakEntity<ComposeView>,
     row: usize,
     window: &'a Window,
+    /// The text and width already drawn in a list marker's own column.
+    list_prefix: (&'a str, f32),
     signature_swap: Option<identity::FooterFade<'a>>,
 }
 
@@ -4569,7 +4675,7 @@ impl SourcePaint<'_> {
         if self.colors.signature {
             px((20. * self.text_px / 15.).round())
         } else {
-            px(24.)
+            body_line_height(self.text_px)
         }
     }
 }
@@ -4849,7 +4955,9 @@ fn focused_link_line(
         mut insert_caret,
     } = focused_link_text(line, styles, col, mode, tinted, &paint.font, paint.colors);
     // The compose body fills the window, less its two px_5 gutters.
-    let width = (paint.window.viewport_size().width - paint.window.rem_size() * 2.5).max(px(1.));
+    let (prefix, indent) = paint.list_prefix;
+    let width = (paint.window.viewport_size().width - paint.window.rem_size() * 2.5 - px(indent))
+        .max(px(1.));
     let breaks = paint
         .window
         .text_system()
@@ -4872,6 +4980,8 @@ fn focused_link_line(
     let view = paint.view.clone();
     let row = paint.row;
     let line = line.to_owned();
+    let expected = format!("{prefix}{line}");
+    let prefix_len = prefix.chars().count();
     let caret_color = paint.colors.caret;
     div()
         .relative()
@@ -4910,7 +5020,9 @@ fn focused_link_line(
             let byte = row_start + index.unwrap_or_else(|end| end);
             let byte = byte - newlines.partition_point(|newline| *newline < byte);
             let col = source_col(&line, &notes, byte);
-            let _ = view.update(cx, |this, cx| this.place_link_cursor(row, &line, col, cx));
+            let _ = view.update(cx, |this, cx| {
+                this.place_link_cursor(row, &expected, prefix_len + col, cx)
+            });
         })
         .child(text)
         .children(insert_caret.map(|at| {
@@ -5300,7 +5412,6 @@ fn folded_marker(line: &str, colors: Palette) -> gpui::Div {
     let indent = " ".repeat(line.len() - trimmed.len());
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
         return div()
-            .text_size(px(18.))
             .font_weight(FontWeight(700.))
             .text_color(rgb(colors.accent))
             .child(format!("{indent}• "));
@@ -5388,6 +5499,7 @@ pub(crate) fn render_draft_doc(
         links: if agent { Links::Host } else { Links::Label },
         text_px: theme.ui_px,
         list_gap: fell_render::READER_LIST_GAP,
+        list_line_height: None,
     };
     render_doc(
         &safe_doc(doc),
@@ -5514,6 +5626,19 @@ struct Paint {
     links: Links,
     text_px: f32,
     list_gap: f32,
+    /// The reader inherits its line height from the message card.
+    list_line_height: Option<gpui::Pixels>,
+}
+
+impl Paint {
+    fn compose(links: Links, text_px: f32) -> Self {
+        Self {
+            links,
+            text_px,
+            list_gap: 0.,
+            list_line_height: Some(body_line_height(text_px)),
+        }
+    }
 }
 
 fn render_block(
@@ -5540,26 +5665,18 @@ fn render_block(
             None => div().child(render_inlines(inlines, links, colors)),
         },
         BlockBody::List { ordered, items } => {
-            let mut list = div().flex().flex_col().gap(px(paint.list_gap));
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(paint.list_gap))
+                .when_some(paint.list_line_height, |list, height| {
+                    list.line_height(height)
+                });
             for (index, item) in items.iter().enumerate() {
-                let marker = if *ordered {
-                    format!("{}.", index + 1)
-                } else {
-                    "•".into()
-                };
-                list = list.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(paint.text_px * 1.125))
-                                .font_weight(FontWeight(700.))
-                                .text_color(rgb(colors.accent))
-                                .child(marker),
-                        )
-                        .child(render_inlines(item, links, colors)),
-                );
+                list = list.child(list_row(
+                    list_bullet(&list_label(*ordered, index), paint.text_px, colors),
+                    render_inlines(item, links, colors),
+                ));
             }
             list
         }
@@ -5586,6 +5703,35 @@ fn render_block(
             }),
         BlockBody::Image { alt, src } => image_block(alt, src, folder, colors),
     }
+}
+
+fn body_line_height(text_px: f32) -> gpui::Pixels {
+    px((text_px * 1.6).round())
+}
+
+fn list_label(ordered: bool, index: usize) -> String {
+    if ordered {
+        format!("{}.", index + 1)
+    } else {
+        "•".into()
+    }
+}
+
+fn list_bullet(label: &str, text_px: f32, colors: Palette) -> gpui::Div {
+    div()
+        .text_size(px(text_px * 1.125))
+        .font_weight(FontWeight(700.))
+        .text_color(rgb(colors.accent))
+        .child(label.to_owned())
+}
+
+fn list_row(marker: gpui::Div, content: gpui::Div) -> gpui::Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .child(marker.flex_shrink_0())
+        .child(content.flex_1().min_w(px(0.)))
 }
 
 /// A paragraph that is only text, split at its line breaks. `None` when it
@@ -6212,12 +6358,14 @@ struct ComposeStatus<'a> {
     notice_opacity: Option<f32>,
     draft_save: Option<(DraftSaveStatus, f32)>,
     invalid_recipients: bool,
+    ui_px: f32,
+    mono_font: &'a str,
+    hidden_fresh: usize,
 }
 
 /// One line, in the inbox's style: mode and hints on the left, send on
 /// the right, `key action` pairs separated by ` · `, in the mono face.
-/// `measure` gives a text's width at a size, in the bar's face, so a long
-/// message is cut at a word with `…` and keeps 16px clear of the right group.
+/// `measure` gives a text's width at a size, in the bar's face.
 type StatusMeasure<'a> = &'a dyn Fn(&str, f32) -> f32;
 
 fn status_bar(
@@ -6230,13 +6378,6 @@ fn status_bar(
     (warning_font, measure_warning): (&str, StatusMeasure<'_>),
 ) -> gpui::Div {
     let wide = width >= crate::present::DRAFT_STATUS_WIDE;
-    let fresh = snap
-        .to
-        .iter()
-        .chain(&snap.cc)
-        .chain(&snap.bcc)
-        .filter(|item| item.fresh)
-        .count();
     let ComposeStatus {
         keymap,
         mode,
@@ -6244,23 +6385,15 @@ fn status_bar(
         notice_opacity,
         draft_save,
         invalid_recipients,
+        ui_px,
+        mono_font,
+        hidden_fresh,
     } = status;
     let idle = idle_status(note);
-    let saved = draft_save.filter(|_| idle);
+    let saved =
+        draft_save.filter(|(status, _)| idle && (hidden_fresh == 0 || status.warning().is_some()));
     let warning = saved.is_some_and(|(status, _)| status.warning().is_some());
-    let size = if wide || warning { 14. } else { 13. };
-    // The header tags each first-time address; the count only fills an
-    // idle bar, so it never crowds out a message or reads as a count of
-    // edits. Narrow: short enough to sit beside the mode and send.
-    let fresh_label = match fresh {
-        _ if !idle || saved.is_some() || snap.send_block.as_deref() == Some(SEND_UNAVAILABLE) => {
-            None
-        }
-        0 => None,
-        count if !wide => Some(format!("first-time: {count}")),
-        1 => Some("1 first-time recipient".to_string()),
-        count => Some(format!("{count} first-time recipients")),
-    };
+    let size = ui_px - if wide || warning { 1. } else { 2. };
     let right = if invalid_recipients || warning {
         Vec::new()
     } else {
@@ -6288,32 +6421,69 @@ fn status_bar(
         0.
     };
     let room = width - 32. - right_room - mode_px - 4.;
+    let recipient_note = if idle && saved.is_none() && hidden_fresh > 0 {
+        let noun = if hidden_fresh == 1 {
+            "recipient"
+        } else {
+            "recipients"
+        };
+        let full = format!("{hidden_fresh} first-time {noun}");
+        let compact = format!("{hidden_fresh} first-time");
+        [full, compact]
+            .into_iter()
+            .find(|label| measure(label, size) <= room)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let (message, color, opacity) = match saved {
         Some((DraftSaveStatus::Local, alpha)) => ("saved", colors.dim, alpha),
-        Some((DraftSaveStatus::Server, alpha)) => ("saved to Drafts", colors.dim, alpha),
-        Some((status, alpha)) => (status.warning().unwrap_or_default(), colors.error, alpha),
-        None if idle => ("", colors.fg, 1.),
+        Some((DraftSaveStatus::Server, alpha)) => {
+            let label = if measure("saved to Drafts", size) <= room {
+                "saved to Drafts"
+            } else {
+                "saved"
+            };
+            (label, colors.dim, alpha)
+        }
+        Some((status, alpha)) => (
+            status.warning().unwrap_or_default(),
+            if status == DraftSaveStatus::ServerFailed {
+                colors.error
+            } else {
+                colors.warning
+            },
+            alpha,
+        ),
+        None if idle => (recipient_note.as_str(), colors.fg, 1.),
         None => notice_opacity.map_or((note, colors.fg, 1.), |alpha| (note, colors.dim, alpha)),
     };
     let message = crate::present::draft_status_text(message, width);
-    let message = if saved.is_some_and(|(status, _)| status == DraftSaveStatus::ServerFailed) {
-        format!(
-            "{message} · {} for log",
-            crate::keymap::binding_text(keymap, crate::keymap::Action::OpenDiagnosticLog)
-        )
-        .into()
-    } else {
-        message
-    };
+    let log_key = saved
+        .is_some_and(|(status, _)| status == DraftSaveStatus::ServerFailed)
+        .then(|| crate::keymap::binding_text(keymap, crate::keymap::Action::OpenDiagnosticLog));
+    let log_tail = log_key.as_ref().map(|key| format!(" · {key} for log"));
+    let message = log_tail
+        .as_ref()
+        .map_or(message.clone(), |tail| format!("{message}{tail}").into());
     let message_measure = if warning { measure_warning } else { measure };
     const INVALID_PREFIX: &str = "invalid address ";
     let invalid = message
         .strip_prefix("invalid address `")
         .and_then(|s| s.strip_suffix('`'));
     let plain = invalid.map(|fragment| format!("{INVALID_PREFIX}{fragment}"));
-    let message = fit_words(plain.as_deref().unwrap_or(&message), room, &|text| {
+    let with_key = |text: &str| {
+        if let Some(key) = &log_key
+            && let Some(base) = log_tail.as_deref().and_then(|tail| text.strip_suffix(tail))
+        {
+            return measure_warning(base, size)
+                + measure_warning(" · ", size)
+                + measure(key, size)
+                + measure_warning(" for log", size);
+        }
         message_measure(text, size)
-    });
+    };
+    let message = fit_status(plain.as_deref().unwrap_or(&message), room, &with_key);
     let dot = || div().text_color(rgb(colors.dim)).child("·");
     let mut left = div()
         .flex()
@@ -6332,15 +6502,34 @@ fn status_bar(
     if !message.is_empty() {
         let invalid_span = (invalid.is_some() && message.len() > INVALID_PREFIX.len())
             .then(|| INVALID_PREFIX.len()..message.len());
-        let text = gpui::StyledText::new(message).with_highlights(invalid_span.map(|span| {
-            (
-                span,
-                gpui::HighlightStyle {
-                    color: Some(rgb(colors.error).into()),
-                    ..Default::default()
-                },
+        let fitted = log_tail
+            .as_deref()
+            .and_then(|tail| message.strip_suffix(tail));
+        let text = if let (Some(base), Some(key)) = (fitted, log_key) {
+            div()
+                .flex()
+                .items_baseline()
+                .child(format!("{base} · "))
+                .child(
+                    div()
+                        .font_family(mono_font.to_owned())
+                        .text_color(rgb(colors.accent))
+                        .child(key),
+                )
+                .child(" for log")
+        } else {
+            div().child(
+                gpui::StyledText::new(message).with_highlights(invalid_span.map(|span| {
+                    (
+                        span,
+                        gpui::HighlightStyle {
+                            color: Some(rgb(colors.error).into()),
+                            ..Default::default()
+                        },
+                    )
+                })),
             )
-        }));
+        };
         if !mode.is_empty() {
             left = left.child(dot().opacity(opacity));
         }
@@ -6355,17 +6544,6 @@ fn status_bar(
                 })
                 .opacity(opacity)
                 .child(text),
-        );
-    }
-    if let Some(label) = fresh_label {
-        if !mode.is_empty() {
-            left = left.child(dot());
-        }
-        left = left.child(
-            div()
-                .flex_shrink_0()
-                .text_color(rgb(colors.fg))
-                .child(label),
         );
     }
     let mut right_group = div().flex().flex_shrink_0().gap_2();
@@ -6393,6 +6571,18 @@ fn status_bar(
         .text_size(px(size))
         .child(left)
         .when(has_right, |bar| bar.child(right_group))
+}
+
+/// Drop trailing status parts as units. Only the first part can be shortened.
+fn fit_status(text: &str, room: f32, measure: &dyn Fn(&str) -> f32) -> String {
+    let mut prefix = text;
+    while measure(prefix) > room {
+        let Some((rest, _)) = prefix.rsplit_once(" · ") else {
+            return fit_words(prefix, room, measure);
+        };
+        prefix = rest;
+    }
+    prefix.to_owned()
 }
 
 /// Which palette colour a status part takes.
@@ -6649,54 +6839,42 @@ fn preview_scrim(colors: Palette) -> gpui::Div {
 }
 
 /// The HTML preview before send. It covers the fields and the body, from
-/// under the header to the Attachments divider, 12px in from the sides and
-/// the bottom, so no cut-off words or half rows show around it. Deferred,
+/// under the header to the Attachments divider, inset 12px on every side.
+/// Deferred,
 /// so it paints over the scrim that dims the rest of the window.
 fn preview_panel(snap: &Snapshot, colors: Palette, text_px: f32) -> impl IntoElement {
     let doc = markdown_to_doc(&snap.body);
     deferred(
         div()
             .absolute()
-            .top(px(PREVIEW_INSET.top))
-            .bottom(px(PREVIEW_INSET.side))
-            .left(px(PREVIEW_INSET.side))
-            .right(px(PREVIEW_INSET.side))
+            .inset_0()
             .bg(rgb(colors.bg))
-            .border_1()
-            .border_color(rgb(colors.accent))
-            .id("html-preview")
-            .p_4()
-            .overflow_y_scroll()
-            // 4px over the line leading: an 8px gap to the first line.
+            .p(px(12.))
             .child(
                 div()
-                    .mb_1()
-                    .text_sm()
-                    .text_color(rgb(colors.dim))
-                    .child("HTML preview"),
-            )
-            .child(render_doc(
-                &doc,
-                Path::new(""),
-                Paint {
-                    links: Links::Target,
-                    text_px,
-                    list_gap: 0.,
-                },
-                colors,
-            )),
+                    .id("html-preview")
+                    .size_full()
+                    .border_1()
+                    .border_color(rgb(colors.accent))
+                    .p_4()
+                    .overflow_y_scroll()
+                    // 4px over the line leading: an 8px gap to the first line.
+                    .child(
+                        div()
+                            .mb_1()
+                            .text_sm()
+                            .text_color(rgb(colors.dim))
+                            .child("HTML preview"),
+                    )
+                    .child(render_doc(
+                        &doc,
+                        Path::new(""),
+                        Paint::compose(Links::Target, text_px),
+                        colors,
+                    )),
+            ),
     )
 }
-
-/// Where the preview panel sits inside the area it covers: just under the
-/// compose header, and 12px in from each side and from the Attachments
-/// divider.
-struct PreviewInset {
-    top: f32,
-    side: f32,
-}
-
-const PREVIEW_INSET: PreviewInset = PreviewInset { top: 2., side: 12. };
 
 /// How much of the page colour the scrim behind an overlay lays down.
 const SCRIM_ALPHA: u32 = 0x99;
@@ -7873,6 +8051,7 @@ mod tests {
                     view: gpui::WeakEntity::new_invalid(),
                     row: self.row,
                     window,
+                    list_prefix: ("", 0.),
                     signature_swap: None,
                 };
                 styled_body(
@@ -8670,6 +8849,77 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_status_drops_whole_parts_before_shortening_words() {
+        let measure = |text: &str| text.chars().count() as f32;
+        let status = "kept the edit · u undo · all reviewed";
+        assert_eq!(
+            super::fit_status(status, 25., &measure),
+            "kept the edit · u undo"
+        );
+        assert_eq!(super::fit_status(status, 19., &measure), "kept the edit");
+        assert_eq!(super::fit_status(status, 10., &measure), "kept the…");
+    }
+
+    #[test]
+    fn reopening_a_review_restores_the_last_focused_edit() {
+        use fell_core::compose::{DraftFields, DraftHub, DraftSession};
+
+        let root = tempfile::tempdir().unwrap();
+        let id = String::from("draft");
+        let folder = root.path().join(&id);
+        std::fs::create_dir(&folder).unwrap();
+        let session = DraftSession::testing_create_local(
+            folder.clone(),
+            id.clone(),
+            fell_core::AccountId("local".into()),
+            DraftFields::default(),
+            super::demo_body(),
+        )
+        .unwrap();
+        let hub = std::sync::Arc::new(DraftHub::new());
+        hub.insert(session);
+        hub.with_session(&id, |draft| {
+            draft
+                .edit(draft.revision(), "Revenue up", "Revenue doubled")
+                .unwrap();
+            draft
+                .edit(
+                    draft.revision(),
+                    "A quote from the last review",
+                    "A quote from Friday",
+                )
+                .unwrap();
+        });
+
+        let mut app = gpui::TestAppContext::single();
+        let last = {
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub.clone(), id.clone(), folder.clone(), cx);
+                view.start_editing();
+                view
+            });
+            view.update(cx, |view, _| {
+                let first = view.focused_hunk.unwrap();
+                view.goto_hunk(true);
+                let last = view.focused_hunk.unwrap();
+                assert_ne!(first, last);
+                (last, view.editor.row, view.editor.col)
+            })
+        };
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, id, folder, cx);
+            view.start_editing();
+            view
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                (view.focused_hunk.unwrap(), view.editor.row, view.editor.col),
+                last
+            );
+        });
+    }
+
+    #[test]
     fn a_draft_preview_loses_bidi_controls_but_keeps_its_lines() {
         let doc = fell_core::compose::markdown_to_doc(
             "Pay \u{202e}eciovni\u{202c} [here\u{200b}](https://example.com)\nnow\n",
@@ -8965,6 +9215,7 @@ mod tests {
             previous: String::new(),
         });
         let seen = sweep(&snap);
+        assert!(seen.iter().any(|parts| parts == keys));
         assert_eq!(
             seen.last().unwrap()[1..],
             ["1 of 2", keys[0], keys[1], keys[2]]

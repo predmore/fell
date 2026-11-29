@@ -780,7 +780,7 @@ fn open_compose_window(
                     let mut compose = ComposeView::new(hub, id, folder, cx);
                     compose.set_keymap(crate::mailbox::load_keymap().0);
                     compose.set_look(crate::theme::load());
-                    compose.start_on_first_edit();
+                    compose.start_editing();
                     compose.close_after_send();
                     compose.watch_live(window, cx);
                     compose

@@ -914,7 +914,8 @@ fn quote_marker_len(line: &str) -> Option<usize> {
     Some(1 + rest)
 }
 
-fn list_marker(line: &str) -> Option<usize> {
+/// Byte offset of the item text after a Markdown list marker.
+pub fn list_marker(line: &str) -> Option<usize> {
     let trimmed = line.trim_start();
     let indent = line.len() - trimmed.len();
     let bytes = trimmed.as_bytes();
