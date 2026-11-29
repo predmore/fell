@@ -7018,7 +7018,10 @@ impl Render for Inbox {
             .regroup_motion
             .take()
             .filter(|motion| motion.running(now));
-        let mut web = if reader_current && panes.1 && !preview_current {
+        // A narrow reader only prefetched its raster while the list was
+        // visible. Build its first frame even if search matches are refreshing.
+        let first_narrow_frame = width < present::NARROW_WIDTH && !self.web_mail.has_frames();
+        let mut web = if reader_current && panes.1 && !preview_current && !first_narrow_frame {
             // Search matches can refresh while the same thread stays open.
             // Keep its in-flight snapshot until the current preview returns.
             self.web_mail.previous_frames(now)
@@ -7036,7 +7039,7 @@ impl Render for Inbox {
             self.web_mail.frames(
                 &self.session.messages,
                 (
-                    (reader_current && preview_current).then_some(self.session.message_cursor),
+                    reader_current.then_some(self.session.message_cursor),
                     &visible,
                     &self.session.quotes_open,
                 ),
