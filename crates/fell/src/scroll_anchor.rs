@@ -369,12 +369,45 @@ pub(super) struct MessageProbes {
 pub(super) struct NativeBodyPosition(Rc<RefCell<Option<NativeBodyLayout>>>);
 
 type ImageLayout = (Option<Weak<crate::render::RemotePictures>>, f32);
+type NativeBlockKey = smallvec::SmallVec<[usize; 4]>;
+
+/// Keep the document's block indices stable across folds and nested quotes.
+pub(super) struct NativeBlockProbes<'a> {
+    body: &'a NativeBodyProbes,
+    parent: NativeBlockKey,
+    first: usize,
+}
+
+impl NativeBlockProbes<'_> {
+    fn key(&self, index: usize) -> NativeBlockKey {
+        let mut key = self.parent.clone();
+        key.push(self.first + index);
+        key
+    }
+
+    pub fn child(&self, index: usize) -> Self {
+        Self {
+            body: self.body,
+            parent: self.key(index),
+            first: 0,
+        }
+    }
+
+    pub fn block(&self, index: usize, inner: AnyElement) -> AnyElement {
+        let slot = LayoutSlot::default();
+        self.body
+            .blocks
+            .borrow_mut()
+            .push((self.key(index), slot.clone()));
+        LayoutProbe { inner, slot }.into_any_element()
+    }
+}
 
 struct NativeBodyLayout {
     images: ImageLayout,
     width: Pixels,
     body: (Pixels, Pixels),
-    blocks: Vec<(usize, Pixels, Pixels)>,
+    blocks: Vec<(NativeBlockKey, Pixels, Pixels)>,
 }
 
 enum NativeShift {
@@ -387,7 +420,7 @@ pub(super) struct NativeBodyProbes {
     previous: NativeBodyPosition,
     pub body: LayoutSlot,
     pub root: LayoutSlot,
-    blocks: Rc<RefCell<Vec<(usize, LayoutSlot)>>>,
+    blocks: Rc<RefCell<Vec<(NativeBlockKey, LayoutSlot)>>>,
     images: ImageLayout,
     keep: bool,
 }
@@ -410,10 +443,12 @@ impl NativeBodyPosition {
 }
 
 impl NativeBodyProbes {
-    pub fn block(&self, index: usize, inner: AnyElement) -> AnyElement {
-        let slot = LayoutSlot::default();
-        self.blocks.borrow_mut().push((index, slot.clone()));
-        LayoutProbe { inner, slot }.into_any_element()
+    pub fn section(&self, first: usize) -> NativeBlockProbes<'_> {
+        NativeBlockProbes {
+            body: self,
+            parent: NativeBlockKey::new(),
+            first,
+        }
     }
 
     fn update(
@@ -435,17 +470,16 @@ impl NativeBodyProbes {
             .iter()
             .filter_map(|(index, slot)| {
                 let block = window.layout_bounds(slot.get()?);
-                Some((*index, block.top() + origin, block.bottom() + origin))
+                Some((index.clone(), block.top() + origin, block.bottom() + origin))
             })
             .collect();
         let adjustment = old.and_then(|old| {
-            let image_changed = match (&old.images.0, &self.images.0) {
-                (Some(before), Some(after)) => {
-                    !Weak::ptr_eq(before, after) || old.images.1 != self.images.1
-                }
-                (None, None) => false,
-                _ => true,
-            };
+            let image_changed = old.images.1 != self.images.1
+                || match (&old.images.0, &self.images.0) {
+                    (Some(before), Some(after)) => !Weak::ptr_eq(before, after),
+                    (None, None) => false,
+                    _ => true,
+                };
             let top = -offset;
             if !image_changed || old.width != view.size.width || top <= old.body.0 {
                 return None;
@@ -1084,6 +1118,7 @@ mod tests {
             pictures: Arc<crate::render::RemotePictures>,
             adjustment: Rc<Cell<Option<Pixels>>>,
             progress: f32,
+            pictures_ready: bool,
             layered: bool,
             later_header: bool,
             landing: ReaderLanding,
@@ -1095,22 +1130,24 @@ mod tests {
                     .position
                     .frame(
                         (
-                            (self.progress > 0.).then(|| Arc::downgrade(&self.pictures)),
+                            (self.pictures_ready && self.progress > 0.)
+                                .then(|| Arc::downgrade(&self.pictures)),
                             self.progress,
                         ),
                         true,
                     )
                     .unwrap();
+                let blocks = probes.section(0);
                 let native = div()
                     .flex()
                     .flex_col()
-                    .child(probes.block(
+                    .child(blocks.block(
                         0,
                         div().h(px(20. + 160. * self.progress)).into_any_element(),
                     ))
                     .children(
                         (1..5)
-                            .map(|index| probes.block(index, div().h(px(100.)).into_any_element())),
+                            .map(|index| blocks.block(index, div().h(px(100.)).into_any_element())),
                     )
                     .into_any_element();
                 let native = LayoutProbe {
@@ -1183,10 +1220,13 @@ mod tests {
             }
         }
 
-        for (frames, layered, y) in [
-            (&[0.25, 0.5, 1.][..], false, -135.),
-            (&[1.][..], true, -135.),
-            (&[1.][..], false, -525.),
+        for (frames, layered, y, pictures_ready) in [
+            (&[0.25, 0.5, 1.][..], false, -135., true),
+            (&[1.][..], true, -135., true),
+            (&[1.][..], false, -525., true),
+            // The current loader has a fixed placeholder. Exercise a
+            // progress-driven resize even before a bitmap is available.
+            (&[0.25, 0.5, 1.][..], false, -135., false),
         ] {
             let mut app = gpui::TestAppContext::single();
             let scroll = ScrollHandle::new();
@@ -1197,6 +1237,7 @@ mod tests {
                 pictures: Arc::default(),
                 adjustment: adjustment.clone(),
                 progress: 0.,
+                pictures_ready,
                 layered,
                 later_header: y < -500.,
                 landing: ReaderLanding::default(),

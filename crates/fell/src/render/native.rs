@@ -781,7 +781,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
     (gap, continuation, probes): (
         f32,
         Option<&crate::scroll_anchor::Continuation>,
-        Option<(&crate::scroll_anchor::NativeBodyProbes, usize)>,
+        Option<&crate::scroll_anchor::NativeBlockProbes<'_>>,
     ),
     markers: &ListMarkerFont,
 ) -> gpui::Div {
@@ -798,6 +798,12 @@ pub(crate) fn blocks_column_with_headings<'a>(
     let mut previous: Option<&Block> = None;
     for (start, end) in column_runs(blocks, allow_remote, gallery) {
         let run = &blocks[start..end];
+        // Reflow paints two layouts of a block. Keep one outer probe until
+        // the column settles, when each quote child has one layout again.
+        let quote = match (layout, run, probes) {
+            (BlockColumns::Fixed(_), [Block::Quote { .. }], Some(probes)) => Some((probes, start)),
+            _ => None,
+        };
         let child = if let [
             Block::Table {
                 header,
@@ -812,7 +818,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
                 if end - start == 2 {
                     sketch_with_caption(&blocks[start], &blocks[start + 1], context, layout)
                 } else {
-                    render_block(&blocks[start], context, layout)
+                    render_block_with_probes(&blocks[start], context, layout, quote)
                 }
             })
         };
@@ -836,9 +842,9 @@ pub(crate) fn blocks_column_with_headings<'a>(
         } else {
             child
         };
-        let child = match probes {
-            Some((probes, first)) => probes.block(first + start, child),
-            None => child,
+        let child = match (quote, probes) {
+            (None, Some(probes)) => probes.block(start, child),
+            _ => child,
         };
         column = column.child(div().mt(px(gap)).child(child));
         previous = Some(&blocks[end - 1]);
@@ -946,13 +952,22 @@ fn paints_placeholder(source: &ImageSource, allow_remote: bool, gallery: &ImageG
 }
 
 fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyElement {
+    render_block_with_probes(block, context, layout, None)
+}
+
+fn render_block_with_probes(
+    block: &Block,
+    context: BlockPaint,
+    layout: BlockColumn,
+    probes: Option<(&crate::scroll_anchor::NativeBlockProbes<'_>, usize)>,
+) -> AnyElement {
     let BlockPaint {
         palette,
         allow_remote,
         gallery,
         markers,
     } = context;
-    match block {
+    let element = match block {
         Block::Heading { level, inlines } => {
             let mut heading = div().font_weight(FontWeight::BOLD);
             heading = match level {
@@ -1009,6 +1024,7 @@ fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyE
             )
             .into_any_element(),
         Block::Quote { blocks } => {
+            let children = probes.map(|(probes, index)| probes.child(index));
             let (quote, layout) =
                 layout.quote(div(), QUOTE_INSET_PX, QUOTE_RULE_PX, palette.quote, false);
             quote
@@ -1016,11 +1032,14 @@ fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyE
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(
-                    blocks
-                        .iter()
-                        .map(|child| render_block(child, context, layout)),
-                )
+                .children(blocks.iter().enumerate().map(|(index, child)| {
+                    render_block_with_probes(
+                        child,
+                        context,
+                        layout,
+                        children.as_ref().map(|probes| (probes, index)),
+                    )
+                }))
                 .into_any_element()
         }
         Block::List {
@@ -1095,6 +1114,13 @@ fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyE
         Block::ThematicBreak => layout
             .prose(div().h(px(1.)).w_full().bg(paint(palette.border)))
             .into_any_element(),
+    };
+    if let Some((probes, index)) = probes
+        && !matches!(block, Block::Quote { .. })
+    {
+        probes.block(index, element)
+    } else {
+        element
     }
 }
 
