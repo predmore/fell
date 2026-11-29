@@ -45,6 +45,10 @@ impl ReaderLanding {
         self.position.is_some()
     }
 
+    pub fn holds_header(&self) -> bool {
+        self.id.is_some()
+    }
+
     pub fn position(&self) -> Option<Rc<Cell<Pixels>>> {
         self.position.clone()
     }

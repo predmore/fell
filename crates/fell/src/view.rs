@@ -7020,6 +7020,14 @@ impl Render for Inbox {
             }
             HashMap::new()
         };
+        let selected_web = self
+            .session
+            .messages
+            .get(self.session.message_cursor)
+            .and_then(|message| web.get(&message.id));
+        let opening_web = selected_web.is_some_and(web_mail::Frame::opening_web);
+        let showing_web =
+            selected_web.is_some_and(|frame| matches!(frame.body, web_mail::Body::Web(_)));
         if reader_current
             && preview_current
             && self.conv_layout_current
@@ -7029,12 +7037,7 @@ impl Render for Inbox {
                     && anchor.y == px(0.)
                     && anchor.body_scroll.is_none()
             })
-            && self
-                .session
-                .messages
-                .get(self.session.message_cursor)
-                .and_then(|message| web.get(&message.id))
-                .is_some_and(web_mail::Frame::opening_web)
+            && opening_web
             && let Some(placeholder) = ScrollAnchor::capture_message(
                 &self.conv_scroll,
                 self.session.message_cursor,
@@ -7082,13 +7085,14 @@ impl Render for Inbox {
         } else if !picker_exiting {
             self.picker_web.clear();
         }
-        // A passive web refresh at the end follows the height drawn in this
-        // frame. An explicit renderer or image action keeps the reader's
-        // header in place while the height eases, within the scroll range.
+        // A passive Web refresh can follow the scroll end. A header landing
+        // owns the scroll while the body grows, including when it is clamped
+        // at the end of the previous frame's shorter layout.
         if reader_current
             && self.conv_layout_current
             && !scrolling_to_target
-            && !self.landing.preserves_position()
+            && self.body_landing.is_none()
+            && !self.landing.holds_header()
             && !web
                 .values()
                 .any(|frame| frame.leaving_clipped || frame.continuation.is_some())
@@ -7096,7 +7100,12 @@ impl Render for Inbox {
         {
             disclosure::follow_scroll_end(&self.conv_scroll);
         }
-        if self.landing.preserves_position()
+        // Once the selected Web body and its landing settle, a reader at
+        // the scroll end can follow later raster growth again.
+        let web_header_landed =
+            reader_current && preview_current && showing_web && self.body_landing.is_none();
+        if self.landing.holds_header()
+            && (self.landing.preserves_position() || web_header_landed)
             && !self.web_mail.awaiting_body_assets()
             && !web.values().any(web_mail::Frame::animating)
         {
