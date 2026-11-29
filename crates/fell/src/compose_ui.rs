@@ -324,7 +324,7 @@ struct RecipientError {
     saved: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LeaderGroup {
     Root,
     Compose,
@@ -334,44 +334,42 @@ enum LeaderGroup {
 }
 
 impl LeaderGroup {
-    fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "c" => Some(Self::Compose),
-            "m" => Some(Self::Mail),
-            "a" => Some(Self::Agent),
-            "?" => Some(Self::Help),
-            _ => None,
+    const GROUPS: &'static [(&'static str, &'static str, Self)] = &[
+        ("m", "mail", Self::Mail),
+        ("c", "compose", Self::Compose),
+        ("a", "agent edit", Self::Agent),
+        ("?", "help", Self::Help),
+    ];
+
+    fn actions(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Root => &[],
+            Self::Mail => &[
+                ("d", "discard"),
+                ("s", "send"),
+                ("p", "preview"),
+                ("r", "raw"),
+                ("q", "quote"),
+                ("t", "theme"),
+            ],
+            Self::Compose => &[("f", "from")],
+            Self::Agent => &[("k", "keep"), ("x", "reject")],
+            Self::Help => &[("l", "diagnostic log")],
         }
     }
 
-    fn hint(self, keymap: &crate::keymap::Keymap) -> SharedString {
-        match self {
-            Self::Root => {
-                return crate::keymap::binding_key_label(crate::keymap::KeyId::Leader, keymap)
-                    .into();
-            }
-            Self::Compose => "compose · f From",
-            Self::Mail => "mail · d discard · s send · p preview · r raw · q quote · t theme",
-            Self::Agent => "agent · k keep · x reject",
-            Self::Help => "help · l diagnostic log",
+    fn prefix(self, keymap: &crate::keymap::Keymap) -> String {
+        let leader = crate::keymap::binding_key_label(crate::keymap::KeyId::Leader, keymap);
+        match Self::GROUPS.iter().find(|entry| entry.2 == self) {
+            Some((key, _, _)) => format!("{leader} {key}"),
+            None => leader,
         }
-        .into()
     }
 
     fn action(self, key: &str) -> Option<&'static str> {
-        match (self, key) {
-            (Self::Compose, "f") => Some("from"),
-            (Self::Mail, "s") => Some("send"),
-            (Self::Mail, "d") => Some("discard"),
-            (Self::Mail, "p") => Some("preview"),
-            (Self::Mail, "r") => Some("raw"),
-            (Self::Mail, "q") => Some("quote"),
-            (Self::Mail, "t") => Some("theme"),
-            (Self::Agent, "k") => Some("keep"),
-            (Self::Agent, "x") => Some("reject"),
-            (Self::Help, "l") => Some("diagnostic log"),
-            _ => None,
-        }
+        self.actions()
+            .iter()
+            .find_map(|&(binding, action)| (key == binding).then_some(action))
     }
 }
 
@@ -406,8 +404,10 @@ pub struct ComposeView {
     quote_glide: Option<Glide>,
     focus: FocusHandle,
     leader: Option<LeaderGroup>,
-    leader_at: Option<std::time::Instant>,
+    which_timer: Option<gpui::Task<()>>,
     which_visible: bool,
+    which_arrival: Option<Transition>,
+    which_exit: Option<(LeaderGroup, Transition, f32)>,
     palette: Option<String>,
     from_picker: Option<identity::Picker>,
     identity_display: identity::Display,
@@ -416,7 +416,6 @@ pub struct ComposeView {
     /// The draft whose send is talking to the server. Another send of it
     /// waits. The window may have moved to another draft meanwhile.
     sending: Option<String>,
-    watching: bool,
     flush_pending: bool,
     flush_gen: u64,
     draft_save: Option<(u64, DraftSaveStatus, Option<Transition>)>,
@@ -542,15 +541,16 @@ impl ComposeView {
             focus: cx.focus_handle(),
             leader: None,
             keymap: crate::keymap::Keymap::default(),
-            leader_at: None,
+            which_timer: None,
             which_visible: false,
+            which_arrival: None,
+            which_exit: None,
             palette: None,
             from_picker: None,
             identity_display: identity::Display::default(),
             status: "".into(),
             sent: false,
             sending: None,
-            watching: false,
             flush_pending: false,
             flush_gen: 0,
             draft_save: None,
@@ -1141,7 +1141,10 @@ impl ComposeView {
         self.from_picker = None;
         self.identity_display = identity::Display::default();
         self.leader = None;
+        self.which_timer = None;
         self.which_visible = false;
+        self.which_arrival = None;
+        self.which_exit = None;
         self.quote_open = false;
         self.quote_glide = None;
         self.status = "".into();
@@ -1670,7 +1673,7 @@ impl ComposeView {
             } else if self.leader.is_some() {
                 self.leader_key(key, cx);
             } else if leader && lock == SendLock::MaybeSent {
-                self.begin_leader();
+                self.set_leader(Some(LeaderGroup::Root), cx);
             } else {
                 // Shown as the idle hint for this lock; the bar's right side
                 // already gives the reason.
@@ -1744,7 +1747,7 @@ impl ComposeView {
                 self.bracket = None;
                 self.page_quote(key == "d");
             }
-            Mode::Normal if leader => self.begin_leader(),
+            Mode::Normal if leader => self.set_leader(Some(LeaderGroup::Root), cx),
             Mode::Normal => self.normal_key(key, typed),
             Mode::Visual => self.visual_key(key),
         }
@@ -1917,21 +1920,87 @@ impl ComposeView {
     }
 
     fn leader_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        if let Some(group) = LeaderGroup::from_key(key) {
-            self.leader = Some(group);
+        let Some(group) = self.leader else {
             return;
-        }
-        let action = self.leader.take().and_then(|group| group.action(key));
-        self.which_visible = false;
-        if let Some(action) = action {
+        };
+        let next = match (group, key) {
+            (LeaderGroup::Root, "backspace") => None,
+            (_, "backspace") => Some(LeaderGroup::Root),
+            (LeaderGroup::Root, key) => LeaderGroup::GROUPS
+                .iter()
+                .find_map(|&(binding, _, group)| (key == binding).then_some(group)),
+            _ => None,
+        };
+        self.set_leader(next, cx);
+        if let Some(action) = group.action(key) {
             self.run_action(action, cx);
         }
     }
 
-    fn begin_leader(&mut self) {
-        self.leader = Some(LeaderGroup::Root);
-        self.leader_at = Some(std::time::Instant::now());
-        self.which_visible = false;
+    fn set_leader(&mut self, next: Option<LeaderGroup>, cx: &mut Context<Self>) {
+        self.which_timer = None;
+        let current = std::mem::replace(&mut self.leader, next);
+        if next.is_none() {
+            if self.which_visible {
+                let now = Instant::now();
+                let opacity = motion::progress(self.which_arrival.as_ref(), now);
+                self.which_exit = current
+                    .zip(self.motion.start(motion::FADE, now))
+                    .map(|(group, fade)| (group, fade, opacity));
+            }
+            self.which_visible = false;
+            self.which_arrival = None;
+            return;
+        }
+
+        self.which_exit = None;
+        let delay = self.keymap.which_key_ms;
+        if self.which_visible {
+            // The new prefix's help is already on screen. End its arrival
+            // fade so the next keys are fully readable on this frame.
+            self.which_arrival = None;
+            return;
+        }
+        if delay == 0 {
+            self.show_which();
+            return;
+        }
+        self.which_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.show_which();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn show_which(&mut self) {
+        self.which_visible = true;
+        self.which_arrival = self.motion.start(motion::FADE, Instant::now());
+    }
+
+    fn which_frame(&mut self, window: &Window) -> Option<(LeaderGroup, f32)> {
+        let now = Instant::now();
+        if self.which_visible {
+            let opacity = self
+                .which_arrival
+                .filter(|fade| fade.running(now))
+                .map_or(1., |fade| {
+                    window.request_animation_frame();
+                    fade.progress(now)
+                });
+            return self.leader.map(|group| (group, opacity));
+        }
+        if let Some((group, fade, opacity)) = self.which_exit
+            && fade.running(now)
+        {
+            window.request_animation_frame();
+            return Some((group, opacity * fade.remaining(now)));
+        }
+        self.which_exit = None;
+        None
     }
 
     fn header_matches(&self, snap: &Snapshot) -> bool {
@@ -2277,30 +2346,7 @@ impl Render for ComposeView {
         if self.send_check.is_none() {
             self.refresh_send_availability(cx);
         }
-        if self.leader.is_some() && !self.which_visible {
-            let ready = self
-                .leader_at
-                .is_some_and(|at| at.elapsed() >= Duration::from_millis(300));
-            if ready {
-                self.which_visible = true;
-            } else if !self.watching {
-                self.watching = true;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(300))
-                        .await;
-                    this.update(cx, |this, cx| {
-                        this.watching = false;
-                        if this.leader.is_some() {
-                            this.which_visible = true;
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
-            }
-        }
+        let which = self.which_frame(window);
         window.focus(&self.focus);
         let motion = self.motion;
         let display = &mut self.identity_display;
@@ -2430,7 +2476,7 @@ impl Render for ComposeView {
         };
         // The mode word says it all; how to change mode is not news.
         let mut hint: SharedString = if let Some(group) = self.leader {
-            group.hint(&self.keymap)
+            group.prefix(&self.keymap).into()
         } else if idle_status(&self.status) {
             self.recipient_errors
                 .iter()
@@ -2576,16 +2622,17 @@ impl Render for ComposeView {
                         self.preview
                             .then(|| preview_panel(&snap, colors, self.ui_px)),
                     )
-                    .children(self.which_visible.then(|| {
-                        deferred(which_key(
-                            colors,
-                            window.viewport_size().width,
-                            self.preview,
-                            &crate::keymap::binding_key_label(
-                                crate::keymap::KeyId::Leader,
+                    .children(which.map(|(group, opacity)| {
+                        deferred(
+                            which_key(
+                                colors,
+                                window.viewport_size().width,
+                                self.preview,
+                                group,
                                 &self.keymap,
-                            ),
-                        ))
+                            )
+                            .opacity(opacity),
+                        )
                         .with_priority(1)
                     })),
             )
@@ -6902,16 +6949,21 @@ fn fit_words(text: &str, max_px: f32, measure: &dyn Fn(&str) -> f32) -> String {
     fit_px(text, max_px, measure)
 }
 
-fn which_key(colors: Palette, width: Pixels, preview: bool, leader: &str) -> gpui::Div {
-    let group = |name: &str, keys: &[&'static str]| {
-        div().child(format!("{leader} {name}")).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_x_3()
-                .text_color(rgb(colors.dim))
-                .children(keys.iter().map(|key| div().whitespace_nowrap().child(*key))),
-        )
+fn which_key(
+    colors: Palette,
+    width: Pixels,
+    preview: bool,
+    group: LeaderGroup,
+    keymap: &crate::keymap::Keymap,
+) -> gpui::Div {
+    let is_root = group == LeaderGroup::Root;
+    let entries: Vec<_> = if is_root {
+        LeaderGroup::GROUPS
+            .iter()
+            .map(|&(key, label, _)| (key, label))
+            .collect()
+    } else {
+        group.actions().to_vec()
     };
     // Align to the edit's edges in the editor and sit inside the frame
     // when the HTML preview is open.
@@ -6925,29 +6977,39 @@ fn which_key(colors: Palette, width: Pixels, preview: bool, leader: &str) -> gpu
         .absolute()
         .bottom(px(bottom))
         .left(px(left))
-        .max_w((width - px(left + right)).max(px(0.)))
+        .w(px(232.).min((width - px(left + right)).max(px(0.))))
         .flex()
         .flex_col()
         .gap_1()
         .bg(rgb(colors.panel))
         .border_1()
         .border_color(rgb(colors.selection))
+        .rounded_md()
         .p_3()
         .text_sm()
-        .child(group(
-            "m  mail",
-            &[
-                "d discard",
-                "s send",
-                "p preview",
-                "r raw",
-                "q quote",
-                "t theme",
-            ],
-        ))
-        .child(group("c  compose", &["f from"]))
-        .child(group("a  agent edit", &["k keep", "x reject"]))
-        .child(group("?  help", &["l diagnostic log"]))
+        .child(
+            div()
+                .pb_1()
+                .text_color(rgb(colors.dim))
+                .font_family("monospace")
+                .child(group.prefix(keymap)),
+        )
+        .children(entries.into_iter().map(|(key, label)| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w_4()
+                        .flex_none()
+                        .font_family("monospace")
+                        .text_color(rgb(colors.accent))
+                        .child(key),
+                )
+                .child(div().flex_1().child(label))
+                .children(is_root.then(|| div().text_color(rgb(colors.dim)).child("›")))
+        }))
 }
 
 const DISCARD_DRAFT_LABEL: &str = "Discard draft";
@@ -9124,7 +9186,7 @@ mod tests {
             view.status = "kept the edit".into();
             for key in ["c", "m", "a", "?"] {
                 for cancel in ["escape", "z"] {
-                    view.begin_leader();
+                    view.set_leader(Some(super::LeaderGroup::Root), cx);
                     view.leader_key(key, cx);
                     assert!(view.leader.is_some());
                     view.which_visible = true;
@@ -9134,11 +9196,50 @@ mod tests {
                     assert_eq!(view.status.as_ref(), "kept the edit");
                 }
             }
-            view.begin_leader();
+            view.set_leader(Some(super::LeaderGroup::Root), cx);
             view.leader_key("m", cx);
             view.leader_key("r", cx);
             assert!(view.leader.is_none());
             assert_eq!(view.status.as_ref(), "raw markdown");
+        });
+    }
+
+    #[test]
+    fn compose_chords_show_the_current_continuations_and_back_up_one_level() {
+        use super::LeaderGroup;
+        let (_root, folder, hub) = compose_review_fixture("Review notes\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub, "draft", folder, cx));
+        view.update(cx, |view, cx| {
+            view.keymap.which_key_ms = 0;
+            view.motion = super::Motion::new(true);
+            view.set_leader(Some(LeaderGroup::Root), cx);
+            assert!(view.which_visible);
+            assert!(view.which_arrival.is_some());
+            view.leader_key("m", cx);
+            assert_eq!(view.leader, Some(LeaderGroup::Mail));
+            assert!(view.which_arrival.is_none());
+            assert_eq!(
+                view.leader
+                    .unwrap()
+                    .actions()
+                    .iter()
+                    .map(|entry| entry.0)
+                    .collect::<Vec<_>>(),
+                ["d", "s", "p", "r", "q", "t"],
+            );
+            view.leader_key("backspace", cx);
+            assert_eq!(view.leader, Some(LeaderGroup::Root));
+            assert!(view.which_visible);
+            view.leader_key("a", cx);
+            assert_eq!(view.leader, Some(LeaderGroup::Agent));
+            view.leader_key("m", cx);
+            assert_eq!(view.leader, None);
+            assert!(!view.which_visible);
+            view.set_leader(Some(LeaderGroup::Root), cx);
+            view.leader_key("backspace", cx);
+            assert_eq!(view.leader, None);
         });
     }
 
