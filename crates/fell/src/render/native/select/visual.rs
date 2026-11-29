@@ -662,20 +662,25 @@ impl State {
         // sit side by side. Stacked on a narrow screen, its cells read top
         // to bottom like paragraphs.
         let grid = cell.is_some_and(|(table, ..)| {
-            let in_table: Vec<(u32, u32, Bounds<Pixels>)> = siblings
-                .iter()
-                .filter_map(|&other| {
-                    let leaf = &self.leaves[other];
-                    let (t, row, column) = leaf.ctx.cell?;
-                    (t == table).then_some((row, column, leaf.bounds))
-                })
-                .collect();
-            in_table.iter().any(|&(row, column, bounds)| {
-                in_table.iter().any(|&(other_row, other_column, other)| {
-                    other_row == row
-                        && other_column != column
-                        && other.bottom() > bounds.top()
-                        && other.top() < bounds.bottom()
+            // Group the table's cells by row, then compare within each row
+            // only: a long table costs one pass, not every pair of cells.
+            let mut rows: std::collections::HashMap<u32, Vec<(u32, Bounds<Pixels>)>> =
+                std::collections::HashMap::new();
+            for &other in &siblings {
+                let leaf = &self.leaves[other];
+                if let Some((t, row, column)) = leaf.ctx.cell
+                    && t == table
+                {
+                    rows.entry(row).or_default().push((column, leaf.bounds));
+                }
+            }
+            rows.values().any(|cells| {
+                cells.iter().enumerate().any(|(index, &(column, bounds))| {
+                    cells[index + 1..].iter().any(|&(other_column, other)| {
+                        other_column != column
+                            && other.bottom() > bounds.top()
+                            && other.top() < bounds.bottom()
+                    })
                 })
             })
         });

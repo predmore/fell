@@ -1796,18 +1796,33 @@ fn paging_moves_the_head_by_distance_on_screen() {
 }
 
 #[test]
-fn a_drag_from_the_gap_between_paragraphs_selects_from_the_nearer_one() {
+fn a_drag_from_the_gap_between_paragraphs_starts_at_the_edge_it_moves_toward() {
     let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
     let leaves = leaf_bounds(&state);
     assert!(
         leaves[1].top() - leaves[0].bottom() > px(4.),
         "a gap to press in"
     );
-    // Just under the first paragraph: it starts at that paragraph's end.
+    // Down from the gap: it starts at the next paragraph, with no blank
+    // lines from the gap itself.
     let in_gap = point(leaves[0].left() + px(4.), leaves[0].bottom() + px(2.));
     let to = point(x_of(&mut window, &state, 1, 6), leaves[1].top() + px(4.));
     drag(&mut window, in_gap, to);
-    assert_eq!(state.text().as_deref(), Some("\n\nSecond"));
+    assert_eq!(state.text().as_deref(), Some("Second"));
+    // Up from the gap: it ends at the paragraph above.
+    let to = point(x_of(&mut window, &state, 0, 6), leaves[0].top() + px(4.));
+    drag(&mut window, in_gap, to);
+    assert_eq!(state.text().as_deref(), Some("one."));
+}
+
+#[test]
+fn a_double_click_in_the_gap_between_paragraphs_selects_nothing() {
+    let (_app, mut window, state) = reader("<p>First line</p><p>Second line</p>");
+    let leaves = leaf_bounds(&state);
+    let in_gap = point(leaves[1].left() + px(4.), leaves[1].top() - px(2.));
+    click(&mut window, in_gap, 1);
+    click(&mut window, in_gap, 2);
+    assert_eq!(state.text(), None);
 }
 
 #[test]

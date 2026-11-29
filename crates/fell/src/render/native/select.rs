@@ -766,6 +766,10 @@ struct Press {
     /// Where in the text it was pressed: only a press on text can start a
     /// drag, and it starts there even if the text scrolls first.
     anchor: Option<TextPoint>,
+    /// A press in the gap between two paragraphs: the end of the one above
+    /// and the start of the one below. A drag starts at the edge it moves
+    /// toward, so the empty gap is never selected.
+    gap: Option<(TextPoint, TextPoint)>,
 }
 
 /// The right-click menu: where it opened, and its fade once drawn.
@@ -1296,23 +1300,37 @@ impl State {
                     dragging: true,
                     group,
                     anchor: None,
+                    gap: None,
                 });
                 return;
             }
         }
         // Controls among the text (folds, files, buttons) are not text: a
         // gesture starts only on a text element.
-        // In the gap between two paragraphs, where the pointer is already
-        // an I-beam, a press starts at the nearer paragraph's edge.
-        let Some(at) = self
-            .leaf_at(event.position, window)
-            .or_else(|| self.leaf_in_gap(event.position))
-        else {
+        // In the gap between two paragraphs, where the pointer is already an
+        // I-beam, a press is a drag waiting to start: a click or a double
+        // click there selects nothing.
+        let on_text = self.leaf_at(event.position, window);
+        if on_text.is_none()
+            && let Some((above, below)) = self.gap_at(event.position)
+        {
+            let end = self.leaves[above].text.len();
+            self.press = Some(Press {
+                origin: event.position,
+                dragging: false,
+                group: self.leaves[above].group.clone(),
+                anchor: Some(self.point(above, end)),
+                gap: Some((self.point(above, end), self.point(below, 0))),
+            });
+            return;
+        }
+        let Some(at) = on_text else {
             self.press = Some(Press {
                 origin: event.position,
                 dragging: false,
                 group: None,
                 anchor: None,
+                gap: None,
             });
             return;
         };
@@ -1329,6 +1347,7 @@ impl State {
                 dragging: false,
                 group,
                 anchor: Some(self.point(at, hit.caret)),
+                gap: None,
             });
             return;
         }
@@ -1345,15 +1364,16 @@ impl State {
             dragging: true,
             group,
             anchor: None,
+            gap: None,
         });
     }
 
     /// A new selection replaces the old one in place: the old highlight
     /// fades out under the new one.
-    /// The nearer of two text elements of one message that `position`
-    /// lies between, within the I-beam's reach of both: a gap between
-    /// paragraphs, not the space beside an image or a control.
-    fn leaf_in_gap(&self, position: Point<Pixels>) -> Option<usize> {
+    /// The two text elements of one message that `position` lies between,
+    /// above and below, when the I-beam reaches across the gap: a gap
+    /// between paragraphs, not the space beside an image or a control.
+    fn gap_at(&self, position: Point<Pixels>) -> Option<(usize, usize)> {
         // The two bands of I-beam either side of a gap meet across it.
         let reach = px(2. * CURSOR_BAND_PX);
         let within_x =
@@ -1388,11 +1408,7 @@ impl State {
         {
             return None;
         }
-        Some(if position.y - upper.bottom() <= lower.top() - position.y {
-            above
-        } else {
-            below
-        })
+        Some((above, below))
     }
 
     /// Select the word under `position`, if it is over text.
@@ -1441,6 +1457,11 @@ impl State {
             if (position - press.origin).magnitude() as f32 <= DRAG_THRESHOLD {
                 return false;
             }
+            let start = match &press.gap {
+                Some((_, below)) if position.y > press.origin.y => below.clone(),
+                Some((above, _)) => above.clone(),
+                None => start,
+            };
             press.dragging = true;
             DRAGGED.set(true);
             self.clear_for_replacement();
