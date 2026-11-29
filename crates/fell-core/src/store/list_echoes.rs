@@ -619,7 +619,7 @@ pub(super) fn has_affected_pairs(conn: &Connection, account: &AccountId) -> Resu
 /// copies and folders. Keep affected pairs in the same transaction through
 /// settle so other writers cannot recheck halfway through the delta. Apply
 /// size-limit markers after recheck to the surviving row and any snapshot.
-/// Incomplete passes retain pending removals, which defer splitting.
+/// Incomplete passes retain removals while placement may still change.
 ///
 /// A resolved pair can in turn be a parent of another provisional pair.
 pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
@@ -723,22 +723,28 @@ fn split_echo(
     let account = keeper.account_id.clone();
     let keeper_id = keeper.headers.message_id.0.clone();
     let alias_id = alias.headers.message_id.0.clone();
-    if conn
-        .prepare_cached(
-            "SELECT 1 FROM copy_orphans WHERE account_id = ?1 AND message_id = ?2 LIMIT 1",
-        )?
-        .exists(params![account.as_str(), keeper_id])?
-    {
-        // A pending removal may still have a replacement UID to discover.
-        // Its folder is also still attributed to the joined row.
-        return Ok(false);
-    }
     let (current, _) = find_stored(conn, &account, &keeper.headers.message_id)?
         .expect("pending join has a live keeper");
+    let current_folders = split_field(&current.folders);
+    let unsettled_folders = conn
+        .prepare_cached(
+            "SELECT folder FROM copy_orphans WHERE account_id = ?1 AND message_id = ?2",
+        )?
+        .query_map(params![account.as_str(), keeper_id], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    // A removal still represented on the joined row could be assigned to
+    // the wrong source. A confirmed local move already took that folder off.
+    if current_folders
+        .iter()
+        .any(|folder| unsettled_folders.contains(folder))
+    {
+        return Ok(false);
+    }
     let joined_thread =
         super::thread_id_for_message_id(conn, &account, &keeper.headers.message_id)?
             .expect("pending join has a live thread");
-    let current_folders = split_field(&current.folders);
     let current_labels = split_field(&current.labels);
     let original_labels = split_field(&union_tokens(
         &join_tokens(&keeper.labels),
@@ -771,7 +777,10 @@ fn split_echo(
         if was_visible && copy.folders.is_empty() {
             // A hidden or locally filed copy may still be live. Keep its
             // existing representation when we can't place it independently.
-            if has_copy || crate::imap::parse_remote_id(&copy.remote_id.0).is_none() {
+            if has_copy
+                || !unsettled_folders.is_empty()
+                || crate::imap::parse_remote_id(&copy.remote_id.0).is_none()
+            {
                 return Ok(false);
             }
             gone.push(copy.headers.message_id.clone());
