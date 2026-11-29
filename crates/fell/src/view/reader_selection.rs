@@ -181,7 +181,13 @@ impl Inbox {
             return;
         };
         let viewport = self.conv_scroll.bounds();
-        if !self.reader_selection.start_visual(&message.id, viewport) {
+        let started = self.reader_selection.start_visual(&message.id, viewport);
+        // A line the viewport cuts into, or a message scrolled out of view:
+        // glide the start into view.
+        if started && let Some(line) = self.reader_selection.head_line() {
+            self.reveal_reader_line(line);
+        }
+        if !started {
             let toast = self.visual_miss_toast();
             self.session.set_toast(toast);
             self.expire_action_notice(cx);

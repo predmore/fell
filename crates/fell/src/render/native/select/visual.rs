@@ -174,11 +174,22 @@ impl ReaderSelection {
                 current.head = point;
             }
         }
-        let (at, offset) = state
+        state.head_line()
+    }
+
+    /// Where the head's line is on screen, to keep it in view.
+    pub(crate) fn head_line(&self) -> Option<Bounds<Pixels>> {
+        self.0.borrow().head_line()
+    }
+}
+
+impl State {
+    fn head_line(&self) -> Option<Bounds<Pixels>> {
+        let (at, offset) = self
             .current
             .as_ref()
-            .and_then(|current| state.resolve(&current.head))?;
-        let leaf = &state.leaves[at];
+            .and_then(|current| self.resolve(&current.head))?;
+        let leaf = &self.leaves[at];
         let line = leaf.line_of(offset).0;
         Some(Bounds {
             origin: point(
@@ -188,9 +199,7 @@ impl ReaderSelection {
             size: size(leaf.bounds.size.width, leaf.line_height),
         })
     }
-}
 
-impl State {
     pub(super) fn start_visual(&mut self, group: &str, viewport: Bounds<Pixels>) -> bool {
         if self.adopt_visual() {
             return true;
@@ -251,22 +260,38 @@ impl State {
     }
 
     fn start_visual_in(&mut self, group: &str, viewport: Bounds<Pixels>) -> bool {
-        let in_view = |leaf: &Leaf| {
-            leaf.group
-                .as_ref()
-                .is_some_and(|known| known.as_ref() == group)
-                && leaf.bounds.bottom() > viewport.top()
-                && leaf.bounds.top() < viewport.bottom()
-        };
-        let Some(at) = self.leaves.iter().position(in_view) else {
+        let ours: Vec<usize> = (0..self.leaves.len())
+            .filter(|&at| {
+                self.leaves[at]
+                    .group
+                    .as_ref()
+                    .is_some_and(|known| known.as_ref() == group)
+            })
+            .collect();
+        let (Some(&first), Some(&last)) = (ours.first(), ours.last()) else {
             return false;
         };
+        // The first of its lines the viewport shows any of, as the reader
+        // counts a line visible. Scrolled away from all of them, the
+        // nearest line, which the reader then glides into view.
+        let in_view = ours.iter().copied().find(|&at| {
+            let bounds = self.leaves[at].bounds;
+            bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom()
+        });
+        let (at, line) = match in_view {
+            Some(at) => {
+                let leaf = &self.leaves[at];
+                let line = (f32::from(viewport.top() - leaf.bounds.top())
+                    / f32::from(leaf.line_height).max(1.))
+                .floor()
+                .max(0.) as usize;
+                (at, line)
+            }
+            None if self.leaves[last].bounds.bottom() <= viewport.top() => (last, usize::MAX),
+            None => (first, 0),
+        };
         let leaf = &self.leaves[at];
-        let first_visible = (f32::from(viewport.top() - leaf.bounds.top())
-            / f32::from(leaf.line_height).max(1.))
-        .ceil()
-        .max(0.) as usize;
-        let line = first_visible.min(leaf.line_count().saturating_sub(1));
+        let line = line.min(leaf.line_count().saturating_sub(1));
         let offset = if leaf.line_count() == 0 {
             0
         } else {

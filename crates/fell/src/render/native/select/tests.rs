@@ -1001,3 +1001,48 @@ fn the_head_mark_sits_on_the_end_that_moves_and_o_swaps_it() {
     state.end_visual();
     assert_eq!(mark(&state), None);
 }
+
+#[test]
+fn v_starts_on_a_line_the_viewport_cuts_into() {
+    let (_app, mut window, state) = reader(&format!("<p>{}</p>", "word ".repeat(80)));
+    window.simulate_resize(gpui::size(px(240.), px(600.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    let leaf = leaf_bounds(&state)[0];
+    // The first line shows all but its top pixel.
+    let viewport = Bounds {
+        origin: point(leaf.left(), leaf.top() + px(1.)),
+        size: gpui::size(leaf.size.width, px(300.)),
+    };
+    assert!(state.start_visual("message", viewport));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("w"));
+    // On the first line, not the one below it.
+    assert_eq!(state.head_line().map(|line| line.top()), Some(leaf.top()));
+}
+
+#[test]
+fn v_on_a_message_scrolled_out_of_view_starts_on_its_nearest_line() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
+    let leaves = leaf_bounds(&state);
+    let below = Bounds {
+        origin: point(px(0.), leaves[1].bottom() + px(200.)),
+        size: gpui::size(px(4000.), px(300.)),
+    };
+    // Scrolled past it: the nearest line is its last.
+    assert!(state.start_visual("message", below));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("S"));
+    let line = state.head_line().unwrap();
+    assert_eq!(line.top(), leaves[1].top());
+    state.end_visual();
+    // Not yet reached: the nearest line is its first.
+    let above = Bounds {
+        origin: point(px(0.), leaves[0].top() - px(500.)),
+        size: gpui::size(px(4000.), px(300.)),
+    };
+    assert!(state.start_visual("message", above));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("F"));
+    assert!(!state.take_visual_missed());
+}
