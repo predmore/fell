@@ -9596,7 +9596,7 @@ mod tests {
 
     #[test]
     fn undo_restores_both_sources_after_a_shared_folder_echo_split() {
-        for destination_already_on_sent in [false, true] {
+        for (destination_already_on_sent, placed) in [(false, false), (true, false), (true, true)] {
             let store = Store::open_in_memory().unwrap();
             let account = account();
             store.configure_account(&account, true).unwrap();
@@ -9618,6 +9618,23 @@ mod tests {
             let action = store
                 .move_thread(&account.id, &thread, "INBOX", "Archive")
                 .unwrap();
+            if placed {
+                for entry in crate::outbox::unfinished(&store, &account.id, true, None).unwrap() {
+                    let uid = entry.uid.unwrap();
+                    crate::outbox::settle(
+                        &store,
+                        &account.id,
+                        &entry,
+                        Some(("INBOX", 1, uid)),
+                        Some("Archive"),
+                        crate::outbox::Outcome::Done {
+                            placed: (1, uid + 100),
+                            uidplus: true,
+                        },
+                    )
+                    .unwrap();
+                }
+            }
 
             echo_delta(&store, vec![other]);
             let folders = |source: &Message| {
@@ -9662,10 +9679,173 @@ mod tests {
 
             let (_, restored) = store.undo_with_threads(&account.id).unwrap();
             assert_eq!(restored.len(), 2);
-            assert!(moves().is_empty());
+            if placed {
+                let mut reversed = crate::outbox::unfinished(&store, &account.id, true, None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| (row.message_id, row.uid.unwrap()))
+                    .collect::<Vec<_>>();
+                reversed.sort_by_key(|(_, uid)| *uid);
+                assert_eq!(reversed, [("echo@x".into(), 103), ("sent@x".into(), 111)]);
+            } else {
+                assert!(moves().is_empty());
+            }
             assert_eq!(folders(&sent), sent.folders.iter().cloned().collect());
             assert_eq!(folders(&echo), echo.folders.iter().cloned().collect());
         }
+    }
+
+    #[test]
+    fn undo_does_not_copy_the_unchanged_sides_destination_to_the_moved_side() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.configure_account(&account, true).unwrap();
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        sent.folders.push("INBOX".into());
+        echo.folders = vec!["Lists".into()];
+        echo.remote_id = RemoteId("imap:1:3:Lists".into());
+        let mut inbox_copy = sent.clone();
+        inbox_copy.folders = vec!["INBOX".into()];
+        inbox_copy.remote_id = RemoteId("imap:1:11:INBOX".into());
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, inbox_copy, sent.clone(), echo.clone()]);
+        let thread = store
+            .thread_for_message(&account.id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        store
+            .move_thread(&account.id, &thread, "INBOX", "Lists")
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        store.undo(&account.id).unwrap();
+        for source in [sent, echo] {
+            let mut expected = source.folders;
+            expected.sort();
+            let mut actual = store
+                .message(&account.id, &source.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .folders;
+            actual.sort();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn undo_cancels_a_followup_move_queued_before_its_echo_copy_was_placed() {
+        for legacy in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.configure_account(&account, true).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let mut archive_copy = sent.clone();
+            archive_copy.folders = vec!["Archive".into()];
+            archive_copy.remote_id = RemoteId("imap:1:11:Archive".into());
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, archive_copy, sent, echo.clone()]);
+            let thread = store
+                .thread_for_message(&account.id, &echo.headers.message_id)
+                .unwrap()
+                .unwrap();
+            let first = store
+                .move_thread(&account.id, &thread, "INBOX", "Archive")
+                .unwrap();
+            let second = store
+                .move_thread(&account.id, &thread, "Archive", "Projects")
+                .unwrap();
+            if legacy {
+                store
+                    .conn
+                    .execute(
+                        "UPDATE server_outbox SET follows_move = NULL WHERE action_id = ?1",
+                        [second.id],
+                    )
+                    .unwrap();
+            }
+            echo_delta(&store, vec![other]);
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            let moves = |action| {
+                let mut stmt = store.conn.prepare(
+                "SELECT message_id, uid FROM server_outbox WHERE action_id = ?1 ORDER BY uid",
+            ).unwrap();
+                stmt.query_map([action], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<u32>>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            };
+            assert_eq!(moves(first.id), [("echo@x".into(), Some(3))]);
+            assert_eq!(
+                moves(second.id),
+                [("echo@x".into(), None), ("sent@x".into(), Some(11))]
+            );
+            let followup: i64 = store
+                .conn
+                .query_row(
+                    "SELECT id FROM server_outbox WHERE action_id = ?1 AND uid IS NULL",
+                    [second.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            // A replay pass might have resolved this UID before the split.
+            assert!(
+                crate::outbox::mark_moves_sent(
+                    &store,
+                    &account.id,
+                    &[(followup, 11)],
+                    ("Archive", 1),
+                    "Projects",
+                    (1, 100),
+                )
+                .unwrap()
+                .is_empty()
+            );
+            store.undo(&account.id).unwrap();
+            assert!(moves(second.id).is_empty());
+        }
+    }
+
+    #[test]
+    fn undo_reverse_for_an_unsettled_move_follows_the_split_echo() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.configure_account(&account, true).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo.clone()]);
+        let thread = store
+            .thread_for_message(&account.id, &echo.headers.message_id)
+            .unwrap()
+            .unwrap();
+        let action = store
+            .move_thread(&account.id, &thread, "INBOX", "Archive")
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE server_outbox SET sent = 1 WHERE action_id = ?1",
+                [action.id],
+            )
+            .unwrap();
+        store.undo(&account.id).unwrap();
+        echo_delta(&store, vec![other]);
+        assert_eq!(alias_target(&store, "echo@x"), None);
+        let (forward, reverse): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT f.message_id, r.message_id FROM server_outbox f
+             JOIN server_outbox r ON r.reverses = f.id WHERE f.action_id = ?1",
+                [action.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(forward, "echo@x");
+        assert_eq!(reverse, forward);
     }
 
     #[test]

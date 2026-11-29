@@ -751,7 +751,7 @@ fn split_echo(
         &alias.labels,
         false,
     ));
-    let mut folders = echo_folders(conn, &account, &keeper_id, &alias_id)?;
+    let mut folders = echo_folders(conn, &account, &keeper_id, &alias_id, action_floor)?;
     folders.keeper.extend(keeper.folders.iter().cloned());
     folders.alias.extend(alias.folders.iter().cloned());
     let actions = route_folder_actions(conn, &account, &keeper_id, action_floor, &mut folders)?;
@@ -867,6 +867,7 @@ fn split_echo(
     for action in actions {
         action.repoint(conn, &account, &keeper_id, &alias_id)?;
     }
+    crate::outbox::repoint_echo_followups(conn, &account, &keeper_id, &alias_id)?;
     for id in &gone {
         super::delete_stored(conn, &account, id)?;
     }
@@ -1040,9 +1041,12 @@ fn echo_folders(
     account: &AccountId,
     keeper: &str,
     alias: &str,
+    action_floor: i64,
 ) -> Result<SplitFolders> {
+    let placed = crate::outbox::placed_filing_copies(conn, account, keeper, action_floor)?;
     let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT c.folder, c.source_message_id IS ?3, v.mailbox IS NULL
+        "SELECT c.folder, c.source_message_id IS ?3, v.mailbox IS NULL,
+                c.mailbox, c.uidvalidity, c.uid
          FROM message_copies c
          LEFT JOIN mailbox_views v ON v.account_id = c.account_id AND v.mailbox = c.mailbox
          WHERE c.account_id = ?1 AND c.message_id = ?2",
@@ -1053,16 +1057,23 @@ fn echo_folders(
             row.get::<_, String>(0)?,
             row.get::<_, bool>(1)?,
             row.get::<_, bool>(2)?,
+            (
+                row.get::<_, String>(3)?,
+                row.get::<_, u32>(4)?,
+                row.get::<_, u32>(5)?,
+            ),
         ))
     })? {
-        let (folder, on_alias, physical) = row?;
+        let (folder, on_alias, physical, uid) = row?;
         let (owned, has_copy) = if on_alias {
             (&mut folders.alias, &mut folders.alias_has_copy)
         } else {
             (&mut folders.keeper, &mut folders.keeper_has_copy)
         };
         *has_copy = true;
-        if physical {
+        // A move placed after the join contributes its destination at that
+        // action, rather than giving the source the destination in advance.
+        if physical && !placed.contains(&uid) {
             owned.insert(folder);
         }
     }
@@ -1146,7 +1157,8 @@ fn route_folder_actions(
             })
         };
         let keeper = assign(&mut folders.keeper);
-        if let Some(alias) = assign(&mut folders.alias) {
+        let alias = assign(&mut folders.alias);
+        if keeper.is_some() || alias.is_some() {
             routed.push(RoutedAction {
                 id,
                 keeper,
@@ -1173,7 +1185,7 @@ struct FilingUndo {
 struct RoutedAction {
     id: i64,
     keeper: Option<FilingUndo>,
-    alias: FilingUndo,
+    alias: Option<FilingUndo>,
     target: Option<String>,
 }
 
@@ -1190,6 +1202,16 @@ impl RoutedAction {
              WHERE action_id = ?1 AND canonical_message_id = ?2 AND message_id = ?3",
         )?
         .execute(params![self.id, keeper, alias])?;
+        if let Some(own) = &self.keeper {
+            conn.prepare_cached(
+                "UPDATE local_action_messages SET folders = ?3, after_folders = ?4
+                 WHERE action_id = ?1 AND message_id = ?2",
+            )?
+            .execute(params![self.id, keeper, own.before, own.after])?;
+        }
+        let Some(alias_undo) = self.alias else {
+            return Ok(());
+        };
         let Some(own) = self.keeper else {
             conn.prepare_cached(
                 "UPDATE local_action_messages SET message_id = ?3, folders = ?4, after_folders = ?5
@@ -1199,8 +1221,8 @@ impl RoutedAction {
                 self.id,
                 keeper,
                 alias,
-                self.alias.before,
-                self.alias.after
+                alias_undo.before,
+                alias_undo.after
             ])?;
             conn.prepare_cached(
                 "UPDATE OR IGNORE local_folder_tombstones SET message_id = ?4
@@ -1210,11 +1232,6 @@ impl RoutedAction {
             return Ok(());
         };
 
-        conn.prepare_cached(
-            "UPDATE local_action_messages SET folders = ?3, after_folders = ?4
-             WHERE action_id = ?1 AND message_id = ?2",
-        )?
-        .execute(params![self.id, keeper, own.before, own.after])?;
         // Ensure the optional destination column exists for older actions
         // before the recovered snapshot writes through the normal action code.
         if !crate::actions::filing_has_target(conn)? {
@@ -1225,11 +1242,11 @@ impl RoutedAction {
             account,
             self.id,
             alias,
-            self.alias.before,
-            self.alias.after,
+            alias_undo.before,
+            alias_undo.after,
             self.target.as_deref(),
         )?;
-        for folder in self.alias.removed {
+        for folder in alias_undo.removed {
             conn.prepare_cached(
                 "INSERT OR IGNORE INTO local_folder_tombstones (account_id, action_id, message_id, folder)
                  SELECT account_id, action_id, ?4, folder FROM local_folder_tombstones

@@ -111,6 +111,8 @@ CREATE TABLE IF NOT EXISTS server_outbox (
     -- Undo's reverse of a row that was sent but not settled: that row's
     -- id. The reverse moves the copy that row places. 0 otherwise.
     reverses INTEGER NOT NULL DEFAULT 0,
+    -- A later move queued before the copy from this move was placed.
+    follows_move INTEGER,
     flag_value INTEGER,
     flag_modseq BLOB,
     -- Known value of the targeted flag at flag_modseq, or of \\Deleted
@@ -134,6 +136,7 @@ CREATE INDEX IF NOT EXISTS idx_server_outbox_message ON server_outbox(account_id
 
 /// Columns added after the tables first shipped on a branch build.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("server_outbox", "follows_move", "INTEGER"),
     ("server_outbox", "keyword_parent", "INTEGER"),
     ("server_outbox", "held_endpoint", "TEXT"),
     ("server_outbox", "held_server", "TEXT"),
@@ -586,7 +589,9 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_outbox_draft
-         ON server_outbox(account_id, draft_id, id) WHERE draft_id IS NOT NULL;",
+         ON server_outbox(account_id, draft_id, id) WHERE draft_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_outbox_followup
+         ON server_outbox(follows_move) WHERE follows_move IS NOT NULL;",
     )?;
     conn.execute_batch(
         // A canceled purged move from round 2 still names its original UID.
@@ -778,14 +783,14 @@ pub(crate) fn queue_moves(
             }
         }
         let follows = match inbound(conn, account_id, generation, message_id)? {
-            Some((folder, state, placed)) if folder.eq_ignore_ascii_case(from) => match state {
-                OutboxState::Pending => true,
+            Some((id, folder, state, placed)) if folder.eq_ignore_ascii_case(from) => match state {
+                OutboxState::Pending => Some(id),
                 // Sent, but the server did not say where the copy went: a
                 // sync pass records it.
-                OutboxState::Done => !placed && copies.is_empty(),
-                OutboxState::Dropped | OutboxState::Abandoned | OutboxState::Held => false,
+                OutboxState::Done if !placed && copies.is_empty() => Some(id),
+                _ => None,
             },
-            _ => false,
+            _ => None,
         };
         for (mailbox, uidvalidity, uid) in copies {
             insert(
@@ -801,11 +806,12 @@ pub(crate) fn queue_moves(
                     target_mailbox: target.as_deref(),
                     target_role,
                     reverses: None,
+                    follows_move: None,
                 },
                 now,
             )?;
         }
-        if follows {
+        if let Some(previous) = follows {
             insert(
                 conn,
                 account_id,
@@ -819,6 +825,7 @@ pub(crate) fn queue_moves(
                     target_mailbox: target.as_deref(),
                     target_role,
                     reverses: None,
+                    follows_move: Some(previous),
                 },
                 now,
             )?;
@@ -994,6 +1001,7 @@ fn queue_reverse_of_unsettled(
             target_mailbox: entry.source_mailbox.as_deref(),
             target_role: None,
             reverses: Some(entry.id),
+            follows_move: None,
         },
         now,
     )
@@ -1020,6 +1028,7 @@ pub(crate) fn queue_reverse(
             target_mailbox: entry.source_mailbox.as_deref(),
             target_role: None,
             reverses: None,
+            follows_move: copy.is_none().then_some(entry.id),
         },
         now,
     )
@@ -1035,6 +1044,7 @@ struct NewRow<'a> {
     target_mailbox: Option<&'a str>,
     target_role: Option<FolderRole>,
     reverses: Option<i64>,
+    follows_move: Option<i64>,
 }
 
 fn insert(conn: &Connection, account_id: &AccountId, row: &NewRow<'_>, now: i64) -> Result<()> {
@@ -1042,11 +1052,11 @@ fn insert(conn: &Connection, account_id: &AccountId, row: &NewRow<'_>, now: i64)
         "INSERT INTO server_outbox
             (account_id, kind, state, action_id, message_id, source_folder, source_mailbox,
              uidvalidity, uid, target_folder, target_mailbox, created_unix, generation,
-             reverses, target_role)
+             reverses, target_role, follows_move)
          VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                  (SELECT COALESCE(MAX(generation), 0) FROM write_back_accounts
                   WHERE account_id = ?1),
-                 ?12, ?13)",
+                 ?12, ?13, ?14)",
         params![
             account_id.as_str(),
             OutboxKind::Move.as_str(),
@@ -1061,6 +1071,7 @@ fn insert(conn: &Connection, account_id: &AccountId, row: &NewRow<'_>, now: i64)
             now,
             row.reverses.unwrap_or(0),
             row.target_role.map(FolderRole::key),
+            row.follows_move,
         ],
     )?;
     Ok(())
@@ -1142,20 +1153,101 @@ fn inbound(
     account_id: &AccountId,
     generation: i64,
     message_id: &str,
-) -> Result<Option<(String, OutboxState, bool)>> {
-    let found: Option<(String, String, bool)> = conn
+) -> Result<Option<(i64, String, OutboxState, bool)>> {
+    let found: Option<(i64, String, String, bool)> = conn
         .query_row(
-            "SELECT target_folder, state, placed_uid IS NOT NULL FROM server_outbox
+            "SELECT id, target_folder, state, placed_uid IS NOT NULL FROM server_outbox
              WHERE account_id = ?1 AND message_id = ?2 AND generation = ?3 AND kind = 'move'
                AND state IN ('pending', 'done')
              ORDER BY id DESC LIMIT 1",
             params![account_id.as_str(), message_id, generation],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
     found
-        .map(|(folder, state, placed)| Ok((folder, OutboxState::parse(&state)?, placed)))
+        .map(|(id, folder, state, placed)| Ok((id, folder, OutboxState::parse(&state)?, placed)))
         .transpose()
+}
+
+/// A folded row separated after concrete UIDs were repointed. Reassign a
+/// UID-less move to the same source as the earlier move it follows.
+pub(crate) fn repoint_echo_followups(
+    conn: &Connection,
+    account: &AccountId,
+    keeper: &str,
+    alias: &str,
+) -> Result<()> {
+    let mut followups = conn.prepare_cached(
+        "SELECT id, coalesce(nullif(reverses, 0), follows_move)
+         FROM server_outbox
+         WHERE account_id = ?1 AND message_id = ?2 AND kind = 'move' AND uid IS NULL
+           AND (reverses != 0 OR follows_move IS NOT NULL OR
+                (action_id IS NOT NULL AND state IN ('pending', 'held')))
+         ORDER BY id",
+    )?;
+    let mut repoint = conn.prepare_cached(
+        "UPDATE server_outbox SET message_id = ?3
+         WHERE id = ?2 AND EXISTS (
+             SELECT 1 FROM server_outbox WHERE id = ?1 AND account_id = ?4 AND message_id = ?3
+         )",
+    )?;
+    // Older queued moves did not store the earlier move's id. The last
+    // move before this action identifies it if that row is still live and
+    // its destination is now the source. Skip the action's own concrete UIDs.
+    let mut legacy_parent = conn.prepare_cached(
+        "SELECT prior.id FROM server_outbox child JOIN server_outbox prior
+           ON prior.id = (
+             SELECT max(p.id) FROM server_outbox p
+             WHERE p.account_id = child.account_id AND p.message_id IN (?2, ?3)
+               AND p.kind = 'move' AND p.id < child.id
+               AND p.action_id IS NOT child.action_id AND p.generation = child.generation
+           )
+         WHERE child.id = ?1 AND prior.state IN ('pending', 'done')
+           AND prior.target_folder = child.source_folder COLLATE NOCASE",
+    )?;
+    for row in followups
+        .query_map(params![account.as_str(), keeper], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    {
+        let (id, previous) = row;
+        let previous = match previous {
+            Some(previous) => Some(previous),
+            None => legacy_parent
+                .query_row(params![id, keeper, alias], |row| row.get::<_, i64>(0))
+                .optional()?,
+        };
+        if let Some(previous) = previous {
+            repoint.execute(params![previous, id, alias, account.as_str()])?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies placed by filing actions since the echo joined. They should not
+/// count as independent ownership in the destination before the move.
+pub(crate) fn placed_filing_copies(
+    conn: &Connection,
+    account: &AccountId,
+    message_id: &str,
+    action_floor: i64,
+) -> Result<std::collections::HashSet<(String, u32, u32)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT target_mailbox, placed_uidvalidity, placed_uid FROM server_outbox
+         WHERE account_id = ?1 AND message_id = ?2 AND kind = 'move'
+           AND action_id > ?3 AND target_mailbox IS NOT NULL
+           AND placed_uidvalidity IS NOT NULL AND placed_uid IS NOT NULL",
+    )?;
+    let copies = stmt.query_map(params![account.as_str(), message_id, action_floor], |row| {
+        let mailbox: String = row.get(0)?;
+        Ok((
+            crate::imap::escape_mailbox(&mailbox),
+            row.get(1)?,
+            row.get(2)?,
+        ))
+    })?;
+    Ok(copies.collect::<rusqlite::Result<_>>()?)
 }
 
 fn select_entries(
@@ -1284,6 +1376,8 @@ pub(crate) fn unfinished(
          WHERE account_id = ?1 AND state IN ('done', 'dropped') AND settled_unix < ?2
            AND NOT EXISTS (SELECT 1 FROM server_outbox pending
                            WHERE pending.reverses = settled.id AND pending.state IN ('pending', 'held'))
+           AND NOT EXISTS (SELECT 1 FROM server_outbox pending
+                           WHERE pending.follows_move = settled.id AND pending.state IN ('pending', 'held'))
            AND NOT (kind = 'append_draft' AND state = 'dropped' AND append_checks > 0 AND generation = ?3)",
         params![account_id.as_str(), now_unix() - KEEP_SETTLED_SECS, generation(&tx, account_id)?],
     )?;
@@ -1339,15 +1433,16 @@ pub(crate) fn any_due(
 pub(crate) fn find_copy(
     store: &Store,
     account_id: &AccountId,
-    message_id: &str,
+    move_id: i64,
     mailbox: &str,
     uidvalidity: u32,
 ) -> Result<Option<u32>> {
     store
         .connection()
         .query_row(
-            "SELECT MAX(c.uid) FROM message_copies c
-             WHERE c.account_id = ?1 AND c.message_id = ?2 AND c.mailbox = ?3
+            "SELECT MAX(c.uid) FROM server_outbox m JOIN message_copies c
+               ON c.account_id = m.account_id AND c.message_id = m.message_id
+             WHERE m.account_id = ?1 AND m.id = ?2 AND c.mailbox = ?3
                AND c.uidvalidity = ?4
                AND NOT EXISTS (
                    SELECT 1 FROM server_outbox o
@@ -1356,7 +1451,7 @@ pub(crate) fn find_copy(
                      AND o.uid = c.uid)",
             params![
                 account_id.as_str(),
-                message_id,
+                move_id,
                 crate::imap::escape_mailbox(mailbox),
                 uidvalidity,
                 mailbox,
@@ -1399,6 +1494,7 @@ pub(crate) fn mark_moves_sent(
     let tx = crate::store::immediate_transaction(store.connection())?;
     ensure_schema(&tx)?;
     let mut marked = Vec::new();
+    let mailbox = crate::imap::escape_mailbox(source);
     if enabled(&tx, account_id)? {
         let generation = generation(&tx, account_id)?;
         for &(id, uid) in moves {
@@ -1408,7 +1504,13 @@ pub(crate) fn mark_moves_sent(
                      target_mailbox = ?5, target_uidvalidity = ?6, target_uidnext = ?7,
                      move_recovery_end = ?7
                  WHERE id = ?1 AND account_id = ?8 AND state = 'pending'
-                   AND generation = ?9 AND sent = 0",
+                   AND generation = ?9 AND sent = 0
+                   AND (uid IS NOT NULL OR NOT EXISTS (
+                       SELECT 1 FROM message_copies c
+                       WHERE c.account_id = ?8 AND c.mailbox = ?10
+                         AND c.uidvalidity = ?3 AND c.uid = ?4
+                         AND c.message_id != server_outbox.message_id
+                   ))",
                 params![
                     id,
                     source,
@@ -1418,7 +1520,8 @@ pub(crate) fn mark_moves_sent(
                     bound.0,
                     bound.1,
                     account_id.as_str(),
-                    generation
+                    generation,
+                    mailbox,
                 ],
             )?;
             if changed != 0 {
