@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::cell::Cell;
 
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::account::AccountId;
@@ -318,8 +318,8 @@ pub(crate) fn previews(
     let Some(fts) = fts_match(&parsed).filter(|_| !messages.is_empty()) else {
         return Ok(HashMap::new());
     };
-    let mut sql = format!("SELECT m.message_id, {EXCERPT}");
-    let mut params = matching_rows(&mut sql, account, &parsed, Some(&fts));
+    let mut sql = format!("SELECT m.message_id, {}", excerpt_columns());
+    let mut params = matching_rows(&mut sql, account, &parsed, Some(&fts), true);
     sql.push_str(" AND m.message_id IN (");
     for (index, message) in messages.iter().enumerate() {
         sql.push_str(if index == 0 { "?" } else { ",?" });
@@ -329,11 +329,96 @@ pub(crate) fn previews(
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params), |row| {
         let marked: String = row.get(1)?;
-        Ok((MessageId(row.get(0)?), preview_from_marked(&marked)))
+        Ok((MessageId(row.get(0)?), preview_from_row(row, &marked)?))
     })?;
     let previews = rows.collect::<rusqlite::Result<_>>()?;
     snapshot.commit()?;
     Ok(previews)
+}
+
+fn excerpt_columns() -> String {
+    // Preserve FTS5's choice of field. Only repair an excerpt that came from
+    // the body of an HTML-only message.
+    format!(
+        "{EXCERPT},
+         CASE WHEN b.html IS NOT NULL
+                   AND {EXCERPT} = snippet(messages_fts, 3, char(1), char(2), '…', 18)
+              THEN b.html END,
+         b.codec"
+    )
+}
+
+fn preview_from_row(row: &rusqlite::Row<'_>, marked: &str) -> rusqlite::Result<SearchPreview> {
+    let mut preview = preview_from_marked(marked);
+    if let ValueRef::Blob(html) = row.get_ref(2)?
+        && let Some(native) = crate::store::html_excerpt_text(row.get(3)?, html)
+    {
+        restore_html_spacing(&mut preview, &native);
+    }
+    Ok(preview)
+}
+
+fn restore_html_spacing(preview: &mut SearchPreview, native: &str) {
+    // FTS can add a leading or trailing ellipsis. Leave it outside the
+    // alignment and only add spaces between text already in the excerpt.
+    let tail = preview.text.trim_start_matches('…');
+    let offset = preview.text.len() - tail.len();
+    let excerpt = tail.trim_end_matches('…');
+    if native.contains(excerpt) {
+        return;
+    }
+    let needle: String = excerpt.split_whitespace().collect();
+    let Some(first_char) = needle.chars().next() else {
+        return;
+    };
+    let compact: String = native.split_whitespace().collect();
+    let Some(start) = compact.find(&needle) else {
+        return;
+    };
+    // The HTML renderer may omit hidden preheaders or include image alt
+    // text. Only use it when the excerpt maps to a unique run of characters.
+    if compact[start + first_char.len_utf8()..].contains(&needle) {
+        return;
+    }
+    let mut position = 0;
+    let breaks: Vec<_> = native
+        .split_whitespace()
+        .map(|word| {
+            let before_word = position;
+            position += word.len();
+            before_word
+        })
+        .skip_while(|&before_word| before_word <= start)
+        .take_while(|&before_word| before_word < start + needle.len())
+        .map(|before_word| before_word - start)
+        .collect();
+
+    let mut seen = 0;
+    let mut previous_end = 0;
+    let mut insertions = Vec::new();
+    for (at, ch) in excerpt.char_indices().filter(|(_, ch)| !ch.is_whitespace()) {
+        if at == previous_end && breaks.binary_search(&seen).is_ok() {
+            insertions.push(offset + at);
+        }
+        seen += ch.len_utf8();
+        previous_end = at + ch.len_utf8();
+    }
+    if insertions.is_empty() {
+        return;
+    }
+    let mut repaired = String::with_capacity(preview.text.len() + insertions.len());
+    let mut from = 0;
+    for &at in &insertions {
+        repaired.push_str(&preview.text[from..at]);
+        repaired.push(' ');
+        from = at;
+    }
+    repaired.push_str(&preview.text[from..]);
+    preview.text = repaired;
+    for range in &mut preview.highlights {
+        range.start += insertions.partition_point(|&at| at <= range.start);
+        range.end += insertions.partition_point(|&at| at < range.end);
+    }
 }
 
 fn preview_from_marked(marked: &str) -> SearchPreview {
@@ -360,6 +445,15 @@ fn preview_from_marked(marked: &str) -> SearchPreview {
     SearchPreview { text, highlights }
 }
 
+#[cfg(test)]
+#[test]
+fn html_excerpt_spacing_moves_highlight_edges_past_inserted_spaces() {
+    let mut preview = preview_from_marked("…pré\u{1}fixTerm\u{2}end…");
+    restore_html_spacing(&mut preview, "before pré fixTerm end after");
+    assert_eq!(preview.text, "…pré fixTerm end…");
+    assert_eq!(&preview.text[preview.highlights[0].clone()], "fixTerm");
+}
+
 pub(crate) fn thread_matches(
     conn: &Connection,
     account: &AccountId,
@@ -372,11 +466,13 @@ pub(crate) fn thread_matches(
         return Ok(Vec::new());
     }
     let fts = fts_match(&parsed);
-    let mut sql = format!(
-        "SELECT m.message_id, {}",
-        if fts.is_some() { EXCERPT } else { "NULL" }
-    );
-    let mut params = matching_rows(&mut sql, account, &parsed, fts.as_deref());
+    let columns = if fts.is_some() {
+        excerpt_columns()
+    } else {
+        "NULL".into()
+    };
+    let mut sql = format!("SELECT m.message_id, {columns}");
+    let mut params = matching_rows(&mut sql, account, &parsed, fts.as_deref(), fts.is_some());
     sql.push_str(" AND m.thread_id = ?");
     params.push(Value::Text(thread.0.clone()));
     let mut stmt = conn.prepare(&sql)?;
@@ -386,7 +482,8 @@ pub(crate) fn thread_matches(
             preview: row
                 .get::<_, Option<String>>(1)?
                 .as_deref()
-                .map(preview_from_marked),
+                .map(|marked| preview_from_row(row, marked))
+                .transpose()?,
         })
     })?;
     let matches = rows.collect::<rusqlite::Result<_>>()?;
@@ -399,15 +496,22 @@ fn matching_rows(
     account: &AccountId,
     parsed: &ParsedQuery,
     fts: Option<&str>,
+    with_excerpt: bool,
 ) -> Vec<Value> {
     let mut params = vec![Value::Text(account.0.clone())];
     if let Some(fts) = fts {
         sql.push_str(
             " FROM messages_fts JOIN messages m
                       ON m.account_id = messages_fts.account_id
-                     AND m.message_id = messages_fts.message_id
-                     WHERE m.account_id = ? AND messages_fts MATCH ?",
+                     AND m.message_id = messages_fts.message_id",
         );
+        if with_excerpt {
+            sql.push_str(
+                " LEFT JOIN message_bodies b ON b.account_id = m.account_id
+                       AND b.message_id = m.message_id AND b.plain IS NULL",
+            );
+        }
+        sql.push_str(" WHERE m.account_id = ? AND messages_fts MATCH ?");
         params.push(Value::Text(fts.to_owned()));
     } else {
         sql.push_str(" FROM messages m WHERE m.account_id = ?");
@@ -837,7 +941,7 @@ fn run_fts(
                     m.date_unix AS date_unix,
                     bm25(messages_fts, 8.0, 4.0, 2.0, 1.0) AS score",
     );
-    let params = matching_rows(&mut sql, account_id, parsed, Some(match_query));
+    let params = matching_rows(&mut sql, account_id, parsed, Some(match_query), false);
     sql.push_str(")) WHERE rn = 1 ORDER BY score ASC, thread_id ASC");
     query_hits(conn, &sql, params)
 }
@@ -858,7 +962,7 @@ fn run_filtered(
                      ORDER BY m.date_unix DESC, m.message_id ASC
                  ) AS rn",
     );
-    let params = matching_rows(&mut sql, account_id, parsed, None);
+    let params = matching_rows(&mut sql, account_id, parsed, None, false);
     sql.push_str(
         ") ranked JOIN messages m ON m.rowid = ranked.rowid
          WHERE rn = 1 ORDER BY ranked.date_unix DESC, ranked.thread_id ASC",
