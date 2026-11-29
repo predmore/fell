@@ -1939,3 +1939,42 @@ fn shift_click_from_visual_lines_into_web_text_keeps_the_whole_anchor_line() {
     assert!(text.starts_with("Native first line."), "{text:?}");
     assert!(text.contains("Web"), "{text:?}");
 }
+
+#[test]
+fn a_right_click_in_empty_web_view_space_selects_nothing() {
+    let (_app, mut window, state) = mixed_reader();
+    let web = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .find(|leaf| !leaf.keyed())
+            .map(|leaf| leaf.bounds)
+            .unwrap()
+    };
+    let scale = web.size.width / px(800.);
+    // Just under "words" (page y 20–44), in the snapshot's blank paper.
+    let blank = point(web.left() + px(512.) * scale, web.top() + px(50.) * scale);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: blank,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text(), None);
+    assert!(!state.menu_open());
+    // Beside "words" on its row, past the text's end.
+    let beside = point(web.left() + px(700.) * scale, web.top() + px(32.) * scale);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: beside,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text(), None);
+    assert!(!state.menu_open());
+}

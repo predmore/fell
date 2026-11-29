@@ -594,11 +594,11 @@ impl Leaf {
     }
 
     /// Whether `position` is over this leaf's glyphs, not the blank space
-    /// past the end of a short line. Web view text answers from its own
-    /// measured runs.
+    /// past the end of a short line. Web view text answers from its
+    /// measured runs, as its I-beam does.
     fn over_glyphs(&self, position: Point<Pixels>, window: &Window) -> bool {
-        if !self.keyed() {
-            return true;
+        if let Lines::Snapshot(layout) = &self.lines {
+            return layout.hit(position, true).is_some();
         }
         let count = self.line_count();
         if count == 0 || position.y < self.bounds.top() || position.y >= self.bounds.bottom() {
