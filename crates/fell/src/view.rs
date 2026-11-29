@@ -6843,11 +6843,17 @@ impl Render for Inbox {
         } else {
             None
         };
+        let session_notice = self.session.status_notice();
         self.motion.observe_notice(
-            self.session.status_notice().or(image_notice.as_ref()),
+            session_notice.or(image_notice.as_ref().map(|notice| &notice.toast)),
             !self.session.chord.is_empty(),
             now,
         );
+        let image_failure = if session_notice.is_none() {
+            image_notice.and_then(|notice| notice.failure_paint)
+        } else {
+            None
+        };
         if !picker_holds_reader
             && (picker_exiting
                 || (visible_overlay == Overlay::Folders
@@ -7031,6 +7037,7 @@ impl Render for Inbox {
                 StatusLabel::new(&self.theme, &self.session, reply_check, width)
             };
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
+        status_labels.image_failure = image_failure;
         status_labels.pan_focused = self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.web_mail.pan_focused();
@@ -14673,6 +14680,7 @@ struct StatusLabels {
 
 struct StatusLabelsFrame {
     pan_focused: bool,
+    image_failure: Option<web_mail::ImageFailurePaint>,
     current: StatusLabel,
     outgoing: Option<(StatusLabel, f32)>,
     count_fade: Option<(String, f32)>,
@@ -14709,6 +14717,7 @@ impl StatusLabels {
         }
         StatusLabelsFrame {
             pan_focused: false,
+            image_failure: None,
             current: next,
             count_fade: self
                 .count_fade
@@ -15027,12 +15036,12 @@ fn status_bar(
     let text = status
         .leaving
         .filter(|(_, opacity)| *opacity > 0.0)
-        .map(|(toast, opacity)| (toast, opacity, leaving_dy))
+        .map(|(toast, opacity)| (toast, opacity, leaving_dy, None))
         .or_else(|| {
             status
                 .notice
                 .filter(|(_, opacity)| *opacity > 0.0)
-                .map(|(toast, opacity)| (toast, opacity, notice_dy))
+                .map(|(toast, opacity)| (toast, opacity, notice_dy, labels.image_failure))
         });
     div()
         .relative()
@@ -15096,8 +15105,13 @@ fn status_bar(
                             .child(narrow_sync.unwrap().min_w_0().truncate()),
                     )
                 })
-                .when_some(text, |cell, (toast, opacity, dy)| {
-                    cell.child(notice_text(&toast, opacity, dy))
+                .when_some(text, |cell, (toast, opacity, dy, image_failure)| {
+                    cell.child(
+                        notice_text(&toast, opacity, dy)
+                            .when_some(image_failure, |notice, failure| {
+                                notice.relative().child(failure.element())
+                            }),
+                    )
                 })
                 .children(link_layer.map(|(text, mismatch, _)| {
                     div()

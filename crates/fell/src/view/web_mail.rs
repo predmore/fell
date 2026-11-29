@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use fell_render::{RenderMode, WebHeightLimit, WebMail, WebTextStyle};
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Styled, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Styled, WeakEntity, Window, div, prelude::*, px, rgb,
 };
 
 use super::{ConvMessage, FontOpt, Inbox, Pane, Rich, Theme};
@@ -77,7 +77,47 @@ struct ImageFeedback {
     id: String,
     mail: Weak<WebMail>,
     banner_visible: Rc<Cell<Option<bool>>>,
-    failure_until: Option<Instant>,
+    failure_until: Rc<Cell<Option<Instant>>>,
+}
+
+pub(super) struct ImageNotice {
+    pub toast: Toast,
+    pub failure_paint: Option<ImageFailurePaint>,
+}
+
+/// Starts the display time only when the status text is actually painted.
+pub(super) struct ImageFailurePaint {
+    until: Rc<Cell<Option<Instant>>>,
+    inbox: WeakEntity<Inbox>,
+}
+
+impl ImageFailurePaint {
+    pub fn element(self) -> impl IntoElement {
+        gpui::canvas(
+            |bounds, window, _| !bounds.intersect(&window.content_mask().bounds).is_empty(),
+            move |_, visible, _, cx| {
+                if visible {
+                    self.painted(Instant::now(), cx);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn painted(&self, now: Instant, cx: &mut App) {
+        if self.until.get().is_some() {
+            return;
+        }
+        self.until.set(Some(now + IMAGE_FAILURE_NOTICE));
+        let inbox = self.inbox.clone();
+        let timer = cx.background_executor().timer(IMAGE_FAILURE_NOTICE);
+        cx.spawn(async move |cx| {
+            timer.await;
+            let _ = inbox.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
 }
 
 struct ContinueAt {
@@ -1380,7 +1420,7 @@ impl Reader {
             id: id.to_owned(),
             mail: Arc::downgrade(mail),
             banner_visible: Rc::default(),
-            failure_until: None,
+            failure_until: Rc::default(),
         });
     }
 
@@ -1390,8 +1430,8 @@ impl Reader {
         frames: &mut HashMap<String, Frame>,
         now: Instant,
         cx: &mut Context<Inbox>,
-    ) -> Option<Toast> {
-        let mut feedback = self.image_feedback.take()?;
+    ) -> Option<ImageNotice> {
+        let feedback = self.image_feedback.take()?;
         if !session.messages.iter().any(|message| {
             message.id == feedback.id
                 && message.expanded
@@ -1403,7 +1443,9 @@ impl Reader {
             .get_mut(&feedback.id)
             .filter(|frame| frame.image_consent)?;
         let prompt = frame.prompt.as_mut()?;
-        let notice = match prompt.incoming.as_ref()? {
+        let offscreen = feedback.banner_visible.get() == Some(false);
+        let mut failure_paint = None;
+        let toast = match prompt.incoming.as_ref()? {
             Prompt::Loading { .. } => Toast::plain("Loading images…", false),
             Prompt::Retrying => Toast::plain("Retrying images…", false),
             prompt => {
@@ -1417,17 +1459,15 @@ impl Reader {
                     } => (failure, false),
                     _ => return None,
                 };
-                if let Some(until) = feedback.failure_until {
-                    if until <= now {
-                        return None;
-                    }
-                } else {
-                    feedback.failure_until = Some(now + IMAGE_FAILURE_NOTICE);
-                    cx.spawn(async |this, cx| {
-                        cx.background_executor().timer(IMAGE_FAILURE_NOTICE).await;
-                        let _ = this.update(cx, |_, cx| cx.notify());
-                    })
-                    .detach();
+                let until = feedback.failure_until.get();
+                if until.is_some_and(|until| until <= now) {
+                    return None;
+                }
+                if offscreen && until.is_none() {
+                    failure_paint = Some(ImageFailurePaint {
+                        until: feedback.failure_until.clone(),
+                        inbox: cx.weak_entity(),
+                    });
                 }
                 let label = failure.native_label(true, retried);
                 let retry = (failure.retryable()
@@ -1441,9 +1481,11 @@ impl Reader {
             }
         };
         prompt.observe_visibility = Some(feedback.banner_visible.clone());
-        let offscreen = feedback.banner_visible.get() == Some(false);
         self.image_feedback = Some(feedback);
-        offscreen.then_some(notice)
+        offscreen.then_some(ImageNotice {
+            toast,
+            failure_paint,
+        })
     }
 
     pub(super) fn awaiting_snapshot(&self) -> bool {
@@ -2856,7 +2898,9 @@ mod tests {
             assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
             visible.set(Some(false));
             assert_eq!(
-                reader.image_notice(session, &mut frames, now, cx),
+                reader
+                    .image_notice(session, &mut frames, now, cx)
+                    .map(|notice| notice.toast),
                 Some(Toast::plain("Loading images…", false)),
             );
 
@@ -2871,7 +2915,9 @@ mod tests {
             });
             frames.insert("newer".into(), shown.frame(now));
             assert_eq!(
-                reader.image_notice(session, &mut frames, now, cx),
+                reader
+                    .image_notice(session, &mut frames, now, cx)
+                    .map(|notice| notice.toast),
                 Some(Toast::with_hint(
                     "Image unavailable",
                     "i".into(),
@@ -2883,6 +2929,98 @@ mod tests {
             frames.insert("newer".into(), shown.frame(now));
             assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
             assert!(reader.image_feedback.is_none());
+        });
+    }
+
+    #[test]
+    fn a_covered_image_failure_keeps_its_full_display_time() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            let now = Instant::now();
+            let reader = &mut inbox.web_mail;
+            reader
+                .image_feedback
+                .as_ref()
+                .unwrap()
+                .banner_visible
+                .set(Some(false));
+            let (_, failure) =
+                remote_images::native_page(&["not a URL".into()], Default::default(), || true);
+            let mut shown = Shown::new(
+                Weak::new(),
+                None,
+                false,
+                false,
+                Some(Prompt::NativeUnavailable {
+                    verified: true,
+                    always: false,
+                    failure: failure.expect("malformed image URL was rejected"),
+                    retried: false,
+                }),
+            );
+            shown.image_consent = true;
+            let mut frames = HashMap::from([("newer".into(), shown.frame(now))]);
+            let session = &mut inbox.session;
+            session.show_toast("A higher-priority notice", false);
+            let hidden = reader.image_notice(session, &mut frames, now, cx);
+            assert_eq!(
+                session
+                    .status_notice()
+                    .or(hidden.as_ref().map(|notice| &notice.toast))
+                    .unwrap()
+                    .text,
+                "A higher-priority notice"
+            );
+
+            let uncovered_at = now + 2 * IMAGE_FAILURE_NOTICE;
+            session.clear_toast();
+            let set_banner = |reader: &Reader, visible| {
+                reader
+                    .image_feedback
+                    .as_ref()
+                    .unwrap()
+                    .banner_visible
+                    .set(Some(visible));
+            };
+            set_banner(reader, true);
+            assert!(
+                reader
+                    .image_notice(session, &mut frames, uncovered_at, cx)
+                    .is_none()
+            );
+            let revealed_at = uncovered_at + IMAGE_FAILURE_NOTICE;
+            set_banner(reader, false);
+            let revealed = reader
+                .image_notice(session, &mut frames, revealed_at, cx)
+                .expect("the covered failure was still available");
+            let original = Toast::with_hint("Image unavailable", "i".into(), " to retry");
+            assert_eq!(revealed.toast, original);
+
+            // Serving the notice to the status slot may still leave it
+            // waiting for the outgoing text to finish fading.
+            let painted_at = revealed_at + motion::FADE;
+            let paint = revealed.failure_paint.unwrap();
+            assert_eq!(paint.until.get(), None);
+            paint.painted(painted_at, cx);
+            let expires_at = painted_at + IMAGE_FAILURE_NOTICE;
+            assert_eq!(paint.until.get(), Some(expires_at));
+            assert_eq!(
+                reader
+                    .image_notice(
+                        session,
+                        &mut frames,
+                        expires_at - Duration::from_millis(1),
+                        cx
+                    )
+                    .map(|notice| notice.toast),
+                Some(original)
+            );
+            assert!(
+                reader
+                    .image_notice(session, &mut frames, expires_at, cx)
+                    .is_none()
+            );
         });
     }
 
