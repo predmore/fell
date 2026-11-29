@@ -2645,6 +2645,7 @@ mod tests {
             maybe_sent: false,
             not_on_server: false,
             server_save_failed: false,
+            local_server_save_failed: false,
             saved_text_digest: None,
             reply_context: None,
             forwarded: None,

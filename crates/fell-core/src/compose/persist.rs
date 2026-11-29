@@ -56,6 +56,8 @@ pub struct DraftSummary {
     pub not_on_server: bool,
     /// The save for this content failed and no retry is queued.
     pub server_save_failed: bool,
+    /// The writer rejected the save before it reached the outbox.
+    pub local_server_save_failed: bool,
     /// The exact Markdown and frontmatter saved in the mailbox.
     pub saved_text_digest: Option<[u8; 32]>,
     /// What a reply answers, when the mailbox still holds the original.
@@ -870,6 +872,7 @@ impl Store {
                         maybe_sent: state.is_some_and(|state| state != SEND_CLEAR),
                         not_on_server: false,
                         server_save_failed: false,
+                        local_server_save_failed: false,
                         saved_text_digest: None,
                         reply_context: None,
                         forwarded: None,
@@ -911,6 +914,7 @@ impl Store {
                 let failed_locally = saved_text_digest
                     .is_some_and(|digest| local_failure.as_deref() == Some(digest.as_slice()));
                 draft.server_save_failed = server_failed || failed_locally;
+                draft.local_server_save_failed = failed_locally && !server_failed;
                 draft.not_on_server = draft.server_save_failed
                     || status.is_some_and(|status| status.warning().is_some());
                 if draft.server_save_failed {

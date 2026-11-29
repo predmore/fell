@@ -13677,6 +13677,13 @@ fn overlay_live_draft(
             Some(SaveReceipt::ServerFailed) => {
                 draft.not_on_server = true;
                 draft.server_save_failed = true;
+                draft.local_server_save_failed = true;
+            }
+            Some(SaveReceipt::Server(_)) if draft.local_server_save_failed => {
+                // This revision reached the outbox. A stale local failure
+                // cannot keep it red, even when the Markdown is unchanged.
+                draft.not_on_server = false;
+                draft.server_save_failed = false;
             }
             _ if draft.server_save_failed => {
                 // Editing a failed save starts a retry. An ordinary pending
@@ -13696,6 +13703,7 @@ fn overlay_live_draft(
         },
         None => {}
     }
+    draft.local_server_save_failed &= draft.server_save_failed;
     draft.to = to;
     draft.cc = cc;
     draft.bcc = bcc;
@@ -15927,6 +15935,7 @@ mod tests {
             maybe_sent: false,
             not_on_server: false,
             server_save_failed: false,
+            local_server_save_failed: false,
             saved_text_digest: None,
             reply_context: None,
             forwarded: None,
@@ -15962,6 +15971,41 @@ mod tests {
         };
         assert!(!overlay(&editor, false, None, true).not_on_server);
         assert!(overlay(&editor, true, None, true).server_save_failed);
+        {
+            use sha2::{Digest, Sha256};
+
+            let snapshot = editor.snapshot();
+            let local_failure = DraftSummary {
+                not_on_server: true,
+                server_save_failed: true,
+                local_server_save_failed: true,
+                saved_text_digest: Some(Sha256::digest(snapshot.text.as_bytes()).into()),
+                ..stored.clone()
+            };
+            let live = |summary, receipt| {
+                super::overlay_live_draft(
+                    summary,
+                    editor.snapshot(),
+                    editor.send_lock(),
+                    receipt,
+                    true,
+                )
+                .unwrap()
+            };
+            for receipt in [None, Some(SaveReceipt::Pending), Some(SaveReceipt::Local)] {
+                assert!(live(local_failure.clone(), receipt).server_save_failed);
+            }
+            let queued = Some(SaveReceipt::Server([0; 32]));
+            let network_failure = DraftSummary {
+                local_server_save_failed: false,
+                ..local_failure.clone()
+            };
+            assert!(live(network_failure, queued).server_save_failed);
+            let retried = live(local_failure, queued);
+            assert!(!retried.server_save_failed);
+            assert!(!retried.not_on_server);
+            assert!(!retried.local_server_save_failed);
+        }
         editor.set_body_from_user("New text".into());
         let draft = overlay(&editor, false, editor.save_receipt(), true);
         assert_eq!(draft.body, "New text");
