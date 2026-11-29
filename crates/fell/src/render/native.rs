@@ -3272,7 +3272,7 @@ fn remote_image_el(
     let Some((width, height)) = size else {
         return layout.prose(caption()).into_any_element();
     };
-    let wide = width > READING_MEASURE_PX;
+    let wide = layout.reader.is_some_and(|reader| width > reader.measure);
     let (limit, inset) = if wide {
         (layout.width, layout.wide_inset)
     } else {
