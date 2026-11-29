@@ -25,6 +25,8 @@ use crate::render::webview::{self, RenderError, Snapshot, WebRequest};
 use crate::scroll_anchor::ScrollAnchor;
 use crate::settings::ReadingDefaults;
 
+mod native_images;
+
 const CACHE_SIZE: usize = 12;
 const THREAD_HOLD: Duration = Duration::from_millis(150);
 const SNAPSHOT_BATCH: Duration = Duration::from_millis(550);
@@ -51,7 +53,8 @@ pub(super) struct Reader {
     pub trusted_delivery: bool,
     pub preferences: HashMap<String, (Option<bool>, bool)>,
     allowed_once: HashMap<String, (Option<String>, Weak<WebMail>)>,
-    show_images_for: HashMap<String, (Option<String>, Weak<WebMail>)>,
+    show_web_for: HashMap<String, Weak<WebMail>>,
+    native_images: native_images::Downloads,
     show_native_for: HashSet<String>,
     wide_for: HashMap<String, Weak<WebMail>>,
     pans: HashMap<String, pan::Pan>,
@@ -285,6 +288,7 @@ struct Shown {
     reserves_tag: bool,
     image_consent: bool,
     native_wrapping: Option<NativeWrapping>,
+    native_images: Option<native_images::Frame>,
 }
 
 struct NativeOverflow {
@@ -336,6 +340,7 @@ impl Shown {
             reserves_tag: false,
             image_consent: false,
             native_wrapping: None,
+            native_images: None,
         }
     }
 
@@ -583,6 +588,7 @@ impl Shown {
                     .placeholder_resize
                     .is_some_and(|(_, resize)| resize.running(now)),
             image_consent: self.image_consent,
+            native_images: self.native_images.clone(),
         }
     }
 
@@ -679,6 +685,7 @@ pub(super) struct Frame {
     pub placeholder_height: f32,
     placeholder_resizing: bool,
     pub image_consent: bool,
+    native_images: Option<native_images::Frame>,
 }
 
 impl Frame {
@@ -701,16 +708,33 @@ impl Frame {
             .any(|body| matches!(body, Body::Web(picture) if picture.clipped))
     }
 
+    pub(super) fn native_image_frame(&self) -> Option<crate::render::RemoteImageFrame<'_>> {
+        let images = self.native_images.as_ref()?;
+        Some(crate::render::RemoteImageFrame {
+            pictures: images.pictures.as_deref(),
+            prior: images.prior.as_deref(),
+            progress: images.progress,
+            loading: images.loading,
+        })
+    }
+
     pub(super) fn body_animating(&self) -> bool {
-        self.height_progress < 1.0 || self.placeholder_resizing
+        self.height_progress < 1.0 || self.placeholder_resizing || self.image_animating()
     }
 
     pub(super) fn owns_body(&self) -> bool {
         !matches!(self.body, Body::Native) || self.outgoing.is_some() || self.continuation.is_some()
     }
 
+    fn image_animating(&self) -> bool {
+        self.native_images
+            .as_ref()
+            .is_some_and(|images| images.progress < 1.)
+    }
+
     pub(super) fn animating(&self) -> bool {
         self.panning
+            || self.image_animating()
             || self.warming_native
             || self.fading
             || self.placeholder_resizing
@@ -866,7 +890,7 @@ impl Reader {
         folds_open: bool,
     ) -> Key {
         let sender = sender_address(&message.email);
-        let images = body.web.has_remote_images()
+        let images = (body.web.has_remote_images() || !body.remote_images.is_empty())
             && (self.once(message, body)
                 || self.verified(body, sender.as_deref())
                     && self.known_sender(sender.as_deref()).1);
@@ -911,9 +935,9 @@ impl Reader {
         !self.show_native_for.contains(id)
             && (self.showing_wide(id, body)
                 || self
-                    .show_images_for
+                    .show_web_for
                     .get(id)
-                    .is_some_and(|(_, mail)| Weak::ptr_eq(mail, &Arc::downgrade(&body.web)))
+                    .is_some_and(|mail| Weak::ptr_eq(mail, &Arc::downgrade(&body.web)))
                 || self
                     .known_sender(sender)
                     .0
@@ -927,6 +951,7 @@ impl Reader {
     }
 
     pub(super) fn close_thread(&mut self) {
+        self.native_images.cancel();
         self.show_native_for.clear();
         self.wide_for.clear();
         self.pans.clear();
@@ -1035,12 +1060,10 @@ impl Reader {
         self.continue_at.remove(id);
     }
 
-    fn show_web_for(&mut self, id: String, sender: Option<String>, body: &HtmlBody) {
+    fn show_web(&mut self, id: String, body: &HtmlBody) {
         self.clear_native_override(&id);
-        self.show_images_for
-            .retain(|_, (_, mail)| mail.strong_count() > 0);
-        self.show_images_for
-            .insert(id, (sender, Arc::downgrade(&body.web)));
+        self.show_web_for.retain(|_, mail| mail.strong_count() > 0);
+        self.show_web_for.insert(id, Arc::downgrade(&body.web));
     }
 
     pub(super) fn prefers_message_web(&self, message: &ConvMessage) -> bool {
@@ -1113,12 +1136,11 @@ impl Reader {
     fn revoke_sender_images(&mut self, sender: &str, cx: &mut Context<Inbox>) {
         self.allowed_once
             .retain(|_, (address, _)| address.as_deref() != Some(sender));
-        self.show_images_for
-            .retain(|_, (address, _)| address.as_deref() != Some(sender));
         self.evict_sender(sender, cx);
     }
 
     fn evict_sender(&mut self, sender: &str, cx: &mut Context<Inbox>) {
+        self.native_images.evict_sender(sender, cx);
         if self.pending.as_ref().is_some_and(|pending| {
             pending.key.images && pending.key.sender.as_deref() == Some(sender)
         }) {
@@ -1136,6 +1158,9 @@ impl Reader {
     }
 
     fn retry_images(&mut self, id: &str, images: bool) {
+        if images {
+            self.native_images.retry(id);
+        }
         self.cache.retain(|cached| {
             let retry = cached.key.id == id
                 && cached.key.images == images
@@ -1170,6 +1195,7 @@ impl Reader {
     }
 
     pub(super) fn stop(&mut self) {
+        self.native_images.cancel();
         self.pending = None;
         self.shown.clear();
         self.release_opening();
@@ -1177,6 +1203,10 @@ impl Reader {
 
     pub(super) fn awaiting_snapshot(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(super) fn awaiting_body_assets(&self) -> bool {
+        self.awaiting_snapshot() || self.native_images.awaiting()
     }
 
     pub(super) fn awaiting_snapshot_links(&self) -> bool {
@@ -1188,6 +1218,7 @@ impl Reader {
     }
 
     pub(super) fn release(&mut self, app: &mut gpui::App) {
+        self.native_images.release(app);
         self.pending.take();
         self.shown.clear();
         for cached in self.cache.drain(..) {
@@ -1328,6 +1359,7 @@ impl Reader {
                 ..key
             });
         let keys: Vec<_> = key.into_iter().collect();
+        self.native_images.cancel();
         self.request_snapshot(&keys, cx);
         self.prune_cache(&keys, |image| cx.drop_image(image, None));
     }
@@ -1358,6 +1390,7 @@ impl Reader {
         let Some(cursor) = cursor else {
             // The list selection has moved, but the store hasn't returned its
             // conversation yet. Keep the previous reader intact until then.
+            self.native_images.cancel();
             self.pending = None;
             return self
                 .shown
@@ -1457,6 +1490,7 @@ impl Reader {
             }
         }
         let mut frames = HashMap::new();
+        let mut native_requests = Vec::new();
         let idle = self
             .last_key
             .is_none_or(|key| real.saturating_duration_since(key) >= WRAP_INPUT_GRACE);
@@ -1477,15 +1511,13 @@ impl Reader {
                 .as_ref()
                 .is_some_and(|open| open.cards.contains(&key.id));
             let entry = web.then(|| self.entry(&key)).flatten();
-            let retry_until = web
+            let web_retry = web
                 .then(|| self.retry_until(&key))
                 .flatten()
                 .filter(|until| real < *until || entry.is_none());
             let mut too_wide = entry.is_some_and(|entry| entry.too_wide);
-            let failed =
-                retry_until.is_none() && entry.is_some_and(|entry| entry.picture.is_none());
-            let retrying = retry_until.is_some();
-            let image = (web && !failed && !grouped && !retrying)
+            let failed = web_retry.is_none() && entry.is_some_and(|entry| entry.picture.is_none());
+            let image = (web && !failed && !grouped && web_retry.is_none())
                 .then(|| self.image(&key))
                 .flatten();
             let large = key.mail.source_bytes() > webview::LARGE_HTML_BYTES;
@@ -1521,14 +1553,27 @@ impl Reader {
                 && (too_wide || check_native && self.too_wide(&key));
             let verified = self.verified(body, key.sender.as_deref());
             let always = verified && self.known_sender(key.sender.as_deref()).1;
+            let native = !web || too_wide;
+            let has_native_images = !body.remote_images.is_empty();
+            let native_consent = native && has_native_images && key.images;
+            let visible = visible.get(index).copied().unwrap_or(false);
+            if native_consent && (index == cursor || visible) {
+                native_requests.push((index != cursor, key.clone(), &body.remote_images));
+            }
+            let retry_until = if native_consent {
+                self.retry_until(&key)
+                    .filter(|until| real < *until || self.native_images.needs_download(&key))
+            } else {
+                web_retry
+            };
             let prompt = if too_wide && key.wide_device_scale.is_some() {
                 Some(Prompt::RasterTooWide { always })
-            } else if too_wide {
-                self.image_prompt(&key, false, verified, always)
-            } else if retrying {
+            } else if retry_until.is_some() {
                 Some(Prompt::Retrying)
+            } else if native_consent {
+                Some(self.native_images.prompt(&key, verified, always))
             } else {
-                self.image_prompt(&key, web, verified, always)
+                self.image_prompt(&key, web && !too_wide, verified, always)
             };
 
             let mail = Arc::downgrade(&key.mail);
@@ -1570,9 +1615,11 @@ impl Reader {
             {
                 self.continue_at.remove(&message.id);
             }
+            shown.native_images =
+                has_native_images.then(|| self.native_images.frame(&key, now, native_consent));
             let resume = self.continue_at.get_mut(&message.id);
             let prewarm = index == cursor
-                && visible.get(index).copied().unwrap_or(false)
+                && visible
                 && shown.outgoing.is_none()
                 && shown.snapshot_geometry.get().is_some()
                 && matches!(&shown.body, Body::Web(picture) if picture.clipped);
@@ -1696,6 +1743,17 @@ impl Reader {
         }
         self.shown.retain(|id, _| frames.contains_key(id));
         self.pans.retain(|id, _| self.wide_for.contains_key(id));
+        native_requests.sort_by_key(|(other, _, _)| *other);
+        if let Some((_, key, urls)) = native_requests
+            .iter()
+            .find(|(_, key, _)| self.native_images.needs_download(key))
+        {
+            self.native_images.request(key, urls, cx);
+        } else {
+            self.native_images.cancel();
+        }
+        let wanted: Vec<_> = native_requests.iter().map(|(_, key, _)| key).collect();
+        self.native_images.prune(&wanted, cx);
         // Keep a one-time snapshot eligible for reuse while its card is native.
         keys.extend(native_keys);
         self.prune_cache(&keys, |image| cx.drop_image(image, None));
@@ -1936,6 +1994,7 @@ impl Inbox {
         if action != Action::ToggleWebView
             && action != Action::BlockSenderImages
             && !body.web.has_remote_images()
+            && body.remote_images.is_empty()
         {
             return;
         }
@@ -1957,7 +2016,7 @@ impl Inbox {
             if self.web_mail.showing_wide(id, &body) {
                 self.web_mail.wide_for.remove(id);
                 self.web_mail.pan_focus = None;
-                self.web_mail.show_images_for.remove(id);
+                self.web_mail.show_web_for.remove(id);
                 self.web_mail.show_native_for.insert(id.to_owned());
                 cx.notify();
                 return;
@@ -1991,7 +2050,7 @@ impl Inbox {
                 return;
             }
             let next = !self.web_mail.prefers_web(id, sender.as_deref(), &body);
-            self.web_mail.show_images_for.remove(id);
+            self.web_mail.show_web_for.remove(id);
             self.web_mail.clear_native_override(id);
             if let Some(sender) = sender {
                 self.web_mail
@@ -2001,7 +2060,7 @@ impl Inbox {
                     .0 = Some(next);
                 self.persist_html_choice(sender, action, next, cx);
             } else if next {
-                self.web_mail.show_web_for(id.to_owned(), None, &body);
+                self.web_mail.show_web(id.to_owned(), &body);
             } else {
                 self.web_mail.show_native_for.insert(id.to_owned());
             }
@@ -2012,7 +2071,6 @@ impl Inbox {
             self.web_mail
                 .allowed_once
                 .insert(id.to_owned(), (sender.clone(), Arc::downgrade(&body.web)));
-            self.web_mail.show_web_for(id.to_owned(), sender, body);
             self.web_mail.retry_images(id, true);
             self.hold_html_reader_position();
         } else if let Some(sender) = sender {
@@ -2033,8 +2091,6 @@ impl Inbox {
                 .1 = allow;
             if allow {
                 self.web_mail.retry_images(id, true);
-                self.web_mail
-                    .show_web_for(id.to_owned(), Some(sender.clone()), body);
             } else {
                 self.web_mail.revoke_sender_images(&sender, cx);
             }
@@ -2435,30 +2491,71 @@ mod tests {
     }
 
     #[test]
-    fn one_time_web_views_survive_actions_on_another_message() {
+    fn image_consent_preserves_each_messages_renderer() {
         super::super::tests::with_pending_inbox(|inbox, cx| {
             split_view(inbox);
+            inbox.html_reading_action("newer", Action::ToggleWebView, cx);
             inbox.html_reading_action("older", Action::AllowMessageImages, cx);
             inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            inbox.html_reading_action("older", Action::AllowSenderImages, cx);
+            assert!(inbox.web_mail.allowed_once.contains_key("older"));
+            assert!(inbox.web_mail.allowed_once.contains_key("newer"));
             assert!(
-                inbox
-                    .session
-                    .messages
-                    .iter()
-                    .all(|message| inbox.web_mail.prefers_message_web(message))
-            );
-            inbox.html_reading_action("newer", Action::ToggleWebView, cx);
-            assert!(
-                inbox
+                !inbox
                     .web_mail
                     .prefers_message_web(&inbox.session.messages[0])
             );
+            assert!(
+                inbox
+                    .web_mail
+                    .prefers_message_web(&inbox.session.messages[1])
+            );
+
+            inbox.html_reading_action("newer", Action::ToggleWebView, cx);
             assert!(
                 !inbox
                     .web_mail
                     .prefers_message_web(&inbox.session.messages[1])
             );
-            assert!(inbox.web_mail.allowed_once.contains_key("older"));
+            assert!(inbox.web_mail.allowed_once.contains_key("newer"));
+        });
+    }
+
+    #[test]
+    fn revoking_images_cancels_the_native_download() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            let frames = |inbox: &mut Inbox, cx: &mut Context<Inbox>| {
+                let now = Instant::now();
+                inbox.web_mail.frames(
+                    &inbox.session.messages,
+                    (Some(0), &[true, true], &HashSet::new()),
+                    &inbox.theme,
+                    500.,
+                    (Motion::new(false), now, now),
+                    cx,
+                )
+            };
+            let blocked = frames(inbox, cx);
+            assert!(matches!(blocked["older"].body, Body::Native));
+            assert!(!inbox.web_mail.native_images.awaiting());
+
+            inbox.click_html_action("older", Action::AllowMessageImages, cx);
+            let loading = frames(inbox, cx);
+            assert!(matches!(loading["older"].body, Body::Native));
+            assert!(loading["older"].native_image_frame().unwrap().loading);
+            assert!(inbox.web_mail.native_images.awaiting());
+            assert!(inbox.web_mail.pending.is_none());
+
+            inbox.html_reading_action("older", Action::AllowSenderImages, cx);
+            assert!(inbox.web_mail.known_sender(Some("older@example.test")).1);
+            inbox.html_reading_action("older", Action::BlockSenderImages, cx);
+            assert!(!inbox.web_mail.native_images.awaiting());
+            assert!(!inbox.web_mail.allowed_once.contains_key("older"));
+            let blocked = frames(inbox, cx);
+            assert!(matches!(blocked["older"].body, Body::Native));
+            assert!(!blocked["older"].image_consent);
+            assert!(!blocked["older"].native_image_frame().unwrap().loading);
         });
     }
 
@@ -2635,6 +2732,10 @@ mod tests {
                     too_wide: false,
                     image_failure: None,
                 });
+                inbox
+                    .web_mail
+                    .preferences
+                    .insert("older@example.test".into(), (Some(true), false));
                 (original_y, height, snapshot_id)
             })
             .unwrap();
@@ -2744,6 +2845,12 @@ mod tests {
                     too_wide: false,
                     image_failure: None,
                 });
+                if loads_images {
+                    inbox
+                        .web_mail
+                        .preferences
+                        .insert(message.email.clone(), (Some(true), false));
+                }
                 (y, height, message.id.clone(), snapshot_id)
             })
             .unwrap();
@@ -3389,7 +3496,7 @@ mod tests {
             assert!(matches!(consent.body, Body::Native));
             assert!(matches!(
                 consent.prompt.unwrap().incoming,
-                Some(Prompt::Native { .. })
+                Some(Prompt::Loading)
             ));
 
             inbox.session.chord.push(inbox.session.keymap.leader);
@@ -3803,6 +3910,7 @@ mod tests {
         super::super::tests::with_pending_inbox(|inbox, cx| {
             split_view(inbox);
             inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            inbox.html_reading_action("newer", Action::ToggleWebView, cx);
             let message = &inbox.session.messages[1];
             let Rich::Html(body) = &message.rich else {
                 panic!("HTML fixture")

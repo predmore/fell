@@ -161,9 +161,16 @@ pub enum Inline {
 /// Where an image's bytes come from. Remote URLs are never fetched here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageSource {
-    Remote(String),
+    Remote {
+        url: String,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
     Cid(String),
-    Data { media_type: String, bytes: Vec<u8> },
+    Data {
+        media_type: String,
+        bytes: Vec<u8>,
+    },
 }
 
 /// Decoded `data:` images larger than this are not stored. The painter keeps

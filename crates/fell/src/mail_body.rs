@@ -4,8 +4,8 @@
 //! only text, structure, links and image references (no script, style or
 //! remote fetch survives into the document), then [`fell_render::fold_history`]
 //! marks quoted history and the signature. The view paints the result with
-//! [`crate::render::blocks_column`]. Remote images stay placeholders here: the
-//! native painter never fetches them.
+//! [`crate::render::blocks_column`]. Remote references are collected here;
+//! the reader applies image consent before scheduling downloads.
 //!
 //! None of this runs on the UI thread. The store thread reads the parts and
 //! prepares the bodies the reader could see above the message they land on,
@@ -44,6 +44,7 @@ pub struct HtmlBody {
     pub rtl: Vec<bool>,
     /// Decoded `data:` images, keyed by the document's own bytes.
     pub gallery: ImageGallery,
+    pub remote_images: Vec<String>,
 }
 
 /// One message's stored HTML, read on the store thread, to prepare elsewhere.
@@ -147,6 +148,7 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
     ));
     // Built after folding: the gallery keys images by their bytes' address.
     let gallery = ImageGallery::from_document(&folded.document);
+    let remote_images = crate::render::remote_image_sources(&folded.document);
     let texts: Vec<String> = folded
         .sections
         .iter()
@@ -178,6 +180,7 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
         fold_lines,
         rtl,
         gallery,
+        remote_images,
     }
 }
 

@@ -1,6 +1,6 @@
 //! The only HTTP client that reads remote content for the message renderer.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ const PAGE_BYTES: usize = 12 * 1024 * 1024;
 const MIN_DATA_URI_BYTES: usize = "data:image/png;base64,AAAA".len();
 const FETCH_TIME: Duration = Duration::from_secs(3);
 const PAGE_TIME: Duration = Duration::from_secs(12);
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
@@ -62,6 +63,17 @@ pub(crate) struct UnavailableImages {
 }
 
 impl UnavailableImages {
+    fn record(unavailable: &mut Option<Self>, error: Failure) {
+        let retryable = error.retryable();
+        let failure = unavailable.get_or_insert(Self {
+            first: error,
+            count: 0,
+            retryable: false,
+        });
+        failure.count += 1;
+        failure.retryable |= retryable;
+    }
+
     pub(crate) fn label(&self, compact: bool) -> String {
         let noun = if self.count == 1 { "image" } else { "images" };
         match (&self.first, self.count) {
@@ -92,7 +104,6 @@ pub(crate) fn inline_page(
     text: Option<&fell_render::WebTextStyle>,
     allowed: impl Fn() -> bool,
 ) -> (String, Result<(), UnavailableImages>) {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     let deadline = Instant::now() + PAGE_TIME;
     inline_page_with(
         mail,
@@ -130,14 +141,7 @@ fn inline_page_with(
         if error == Failure::PageLimit && std::mem::replace(&mut limited, true) {
             return None;
         }
-        let retryable = error.retryable();
-        let failure = unavailable.get_or_insert(UnavailableImages {
-            first: error,
-            count: 0,
-            retryable: false,
-        });
-        failure.count += 1;
-        failure.retryable |= retryable;
+        UnavailableImages::record(&mut unavailable, error);
         None
     };
     let html = mail.page_with_remote_images(scheme, text, |url| {
@@ -176,6 +180,46 @@ fn inline_page_with(
         }
     });
     (html, unavailable.map_or(Ok(()), Err))
+}
+
+/// Fetch the same validated rasters without building a WebKit page. URLs
+/// stay scoped to a single consented message, including duplicate sources.
+pub(crate) fn native_page(
+    urls: &[String],
+    mut pictures: super::native::RemotePictures,
+    allowed: impl Fn() -> bool,
+) -> (super::native::RemotePictures, Option<UnavailableImages>) {
+    let mut unavailable = None;
+    let mut seen = HashSet::new();
+    let mut remaining = PAGE_BYTES;
+    let deadline = Instant::now() + PAGE_TIME;
+    for url in urls {
+        if !allowed() {
+            break;
+        }
+        if pictures.contains(url) || !seen.insert(url) {
+            continue;
+        }
+        if remaining == 0 {
+            UnavailableImages::record(&mut unavailable, Failure::PageLimit);
+            break;
+        }
+        let mut bytes_read = 0;
+        let result = fetch_raster(
+            AGENT.get_or_init(agent),
+            url,
+            |_| remaining,
+            deadline,
+            &allowed,
+            &mut bytes_read,
+        )
+        .and_then(|(_, bytes)| pictures.insert(url, &bytes));
+        remaining -= bytes_read.min(remaining);
+        if let Err(error) = result {
+            UnavailableImages::record(&mut unavailable, error);
+        }
+    }
+    (pictures, unavailable)
 }
 
 fn agent() -> ureq::Agent {
@@ -242,7 +286,37 @@ fn fetch(
     allowed: &impl Fn() -> bool,
     bytes_read: &mut usize,
 ) -> Result<String, Failure> {
-    let mut url = Url::parse(source).map_err(|_| Failure::Address)?;
+    let (mime, bytes) = fetch_raster(
+        agent,
+        source,
+        |mime| {
+            // The data URI prefix is 13 bytes plus the MIME type. Base64
+            // takes four bytes for every three input bytes, with padding.
+            encoded_limit.saturating_sub(mime.len() + "data:;base64,".len()) / 4 * 3
+        },
+        deadline,
+        allowed,
+        bytes_read,
+    )?;
+    let mut data = format!("data:{mime};base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut data);
+    Ok(data)
+}
+
+fn fetch_raster(
+    agent: &ureq::Agent,
+    source: &str,
+    limit: impl FnOnce(&str) -> usize,
+    deadline: Instant,
+    allowed: &impl Fn() -> bool,
+    bytes_read: &mut usize,
+) -> Result<(&'static str, Vec<u8>), Failure> {
+    let mut url = if source.starts_with("//") {
+        Url::parse(&format!("https:{source}"))
+    } else {
+        Url::parse(source)
+    }
+    .map_err(|_| Failure::Address)?;
     let deadline = deadline.min(Instant::now() + FETCH_TIME);
     for _ in 0..=3 {
         url.set_fragment(None);
@@ -291,9 +365,7 @@ fn fetch(
             Some("image/gif") => ("image/gif", image::ImageFormat::Gif),
             _ => return Err(Failure::Format),
         };
-        let mut data = format!("data:{mime};base64,");
-        // Base64 takes four bytes per three input bytes, including padding.
-        let limit = (encoded_limit.saturating_sub(data.len()) / 4 * 3).min(IMAGE_BYTES);
+        let limit = limit(mime).min(IMAGE_BYTES);
         if limit == 0 {
             return Err(Failure::PageLimit);
         }
@@ -315,8 +387,7 @@ fn fetch(
             return Err(Failure::Limit);
         }
         check_raster(&bytes, format)?;
-        base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut data);
-        return Ok(data);
+        return Ok((mime, bytes));
     }
     Err(Failure::Response)
 }
