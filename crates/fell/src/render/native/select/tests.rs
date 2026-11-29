@@ -1848,6 +1848,21 @@ fn a_drag_can_reverse_inside_a_gap_before_selecting_either_paragraph() {
 }
 
 #[test]
+fn returning_to_the_starting_gap_selects_nothing() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
+    let leaves = leaf_bounds(&state);
+    let x = leaves[0].left() + px(4.);
+    let gap = point(x, (leaves[0].bottom() + leaves[1].top()) / 2.);
+    let back_in_gap = point(x, leaves[1].top() - px(1.));
+    let modifiers = Modifiers::default();
+    window.simulate_mouse_down(gap, MouseButton::Left, modifiers);
+    window.simulate_mouse_move(leaves[0].center(), Some(MouseButton::Left), modifiers);
+    window.simulate_mouse_move(back_in_gap, Some(MouseButton::Left), modifiers);
+    window.simulate_mouse_up(back_in_gap, MouseButton::Left, modifiers);
+    assert_eq!(state.text(), None);
+}
+
+#[test]
 fn a_drag_beside_a_short_inline_image_does_not_start_selecting() {
     // A 12 × 4 PNG leaves the total gap shorter than 28 px.
     let (_app, mut window, state) = reader(concat!(
@@ -1856,10 +1871,17 @@ fn a_drag_beside_a_short_inline_image_does_not_start_selecting() {
         "'>After</p>",
     ));
     let leaves = leaf_bounds(&state);
-    let obstacle = state.0.borrow().non_text[0];
+    let obstacle = state.0.borrow().non_text[0].bounds;
     assert!(leaves[1].top() - leaves[0].bottom() <= px(2. * CURSOR_BAND_PX));
     assert!(obstacle.right() < leaves[1].right());
     let beside = point(obstacle.right() + px(4.), obstacle.center().y);
+    assert!(
+        state
+            .0
+            .borrow()
+            .covered_gap_bands()
+            .any(|band| band.contains(&beside))
+    );
     let to = point(x_of(&mut window, &state, 1, 4), leaves[1].center().y);
     drag(&mut window, beside, to);
     assert_eq!(state.text(), None);

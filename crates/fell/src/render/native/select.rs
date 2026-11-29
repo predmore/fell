@@ -765,10 +765,20 @@ struct Press {
     /// Where in the text it was pressed: only a press on text can start a
     /// drag, and it starts there even if the text scrolls first.
     anchor: Option<TextPoint>,
-    /// A press in the gap between two paragraphs: the end of the one above
-    /// and the start of the one below. A drag starts at the edge it moves
-    /// toward, so the empty gap is never selected.
-    gap: Option<(TextPoint, TextPoint)>,
+    gap: Option<GapPress>,
+}
+
+/// The edges of the gap, with the anchor fixed after the first exit.
+struct GapPress {
+    above: TextPoint,
+    below: TextPoint,
+    anchored: bool,
+}
+
+struct NonText {
+    bounds: Bounds<Pixels>,
+    /// Index of the following text leaf in document order.
+    next_leaf: usize,
 }
 
 /// The right-click menu: where it opened, and its fade once drawn.
@@ -790,7 +800,7 @@ pub(crate) struct MenuFrame {
 #[derive(Default)]
 struct State {
     leaves: Vec<Leaf>,
-    non_text: Vec<Bounds<Pixels>>,
+    non_text: Vec<NonText>,
     index: std::collections::HashMap<LeafId, usize>,
     /// The last frame drew the reader: its leaves are what is on screen.
     scoped: bool,
@@ -1332,7 +1342,11 @@ impl State {
                 dragging: false,
                 group: self.leaves[above].group.clone(),
                 anchor: Some(self.point(above, end)),
-                gap: Some((self.point(above, end), self.point(below, 0))),
+                gap: Some(GapPress {
+                    above: self.point(above, end),
+                    below: self.point(below, 0),
+                    anchored: false,
+                }),
             });
             return;
         }
@@ -1412,19 +1426,61 @@ impl State {
                 })
         };
         let (above, below) = (nearest(true)?, nearest(false)?);
-        let (upper, lower) = (self.leaves[above].bounds, self.leaves[below].bounds);
-        if self.leaves[above].group != self.leaves[below].group
-            || lower.top() - upper.bottom() > reach
-            || self.non_text.iter().any(|bounds| {
-                bounds.top() < lower.top()
-                    && bounds.bottom() > upper.bottom()
-                    && bounds.left() < upper.right().min(lower.right())
-                    && bounds.right() > upper.left().max(lower.left())
-            })
+        let gap = self.gap_bounds(above, below)?;
+        if self
+            .non_text
+            .iter()
+            .any(|item| item.bounds.intersects(&gap))
         {
             return None;
         }
         Some((above, below))
+    }
+
+    fn gap_bounds(&self, above: usize, below: usize) -> Option<Bounds<Pixels>> {
+        let (upper, lower) = (self.leaves.get(above)?, self.leaves.get(below)?);
+        let left = upper.bounds.left().max(lower.bounds.left());
+        let right = upper.bounds.right().min(lower.bounds.right());
+        let top = upper.bounds.bottom();
+        let height = lower.bounds.top() - top;
+        (upper.keyed()
+            && lower.keyed()
+            && upper.group == lower.group
+            && right > left
+            && height > px(0.)
+            && height <= px(2. * CURSOR_BAND_PX))
+        .then_some(Bounds {
+            origin: point(left, top),
+            size: size(right - left, height),
+        })
+    }
+
+    /// Covered gaps should show the arrow in the space around the image.
+    /// Use the adjacent leaves already laid out, without hitting glyphs.
+    fn covered_gap_bands(&self) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
+        self.non_text
+            .iter()
+            .filter_map(|item| {
+                let gap = self.gap_bounds(item.next_leaf.checked_sub(1)?, item.next_leaf)?;
+                let covered = gap.intersect(&item.bounds);
+                (!covered.is_empty()).then_some((gap, covered))
+            })
+            .flat_map(|(gap, covered)| {
+                let (left, top, right, bottom) = (gap.left(), gap.top(), gap.right(), gap.bottom());
+                [
+                    (left, top, covered.left(), bottom),
+                    (covered.right(), top, right, bottom),
+                    (covered.left(), top, covered.right(), covered.top()),
+                    (covered.left(), covered.bottom(), covered.right(), bottom),
+                ]
+                .into_iter()
+                .filter_map(|(left, top, right, bottom)| {
+                    (right > left && bottom > top).then_some(Bounds {
+                        origin: point(left, top),
+                        size: size(right - left, bottom - top),
+                    })
+                })
+            })
     }
 
     /// Select the word under `position`, if it is over text.
@@ -1500,40 +1556,42 @@ impl State {
         if !press.dragging {
             return false;
         }
-        // Wait for the pointer to cross one of the original gap's edges.
-        // Movement within it can reverse without committing to either side.
-        let gap_anchor = if let Some((above, below)) = &press.gap {
-            let (Some((upper, _)), Some((lower, _))) = (self.resolve(above), self.resolve(below))
-            else {
-                return false;
-            };
-            if position.y <= self.leaves[upper].bounds.bottom() {
-                Some(above.clone())
-            } else if position.y >= self.leaves[lower].bounds.top() {
-                Some(below.clone())
-            } else {
-                return false;
-            }
-        } else {
-            None
-        };
-        let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) else {
+        let Some(selection) = self.current.as_ref() else {
             return false;
         };
-        let head = self.point(at, hit.caret);
-        if let Some(anchor) = gap_anchor
-            && let (Some(press), Some(current)) = (self.press.as_mut(), self.current.as_mut())
+        // The first edge crossed fixes the anchor. Returning to the gap
+        // empties the selection without letting the anchor switch sides.
+        let mut gap_anchor = None;
+        let mut in_gap = false;
+        if let Some(gap) = &press.gap
+            && let (Some((upper, _)), Some((lower, _))) =
+                (self.resolve(&gap.above), self.resolve(&gap.below))
         {
-            press.gap = None;
+            if position.y <= self.leaves[upper].bounds.bottom() {
+                gap_anchor = (!gap.anchored).then(|| gap.above.clone());
+            } else if position.y >= self.leaves[lower].bounds.top() {
+                gap_anchor = (!gap.anchored).then(|| gap.below.clone());
+            } else {
+                in_gap = true;
+            }
+        }
+        let head = if in_gap {
+            selection.anchor.0.clone()
+        } else if let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) {
+            self.point(at, hit.caret)
+        } else {
+            return false;
+        };
+        let current = self.current.as_mut().expect("dragging a selection");
+        let changed = current.head != head || gap_anchor.is_some();
+        current.head = head;
+        if let Some(anchor) = gap_anchor {
+            if let Some(gap) = self.press.as_mut().and_then(|press| press.gap.as_mut()) {
+                gap.anchored = true;
+            }
             current.anchor = (anchor.clone(), anchor);
         }
-        match self.current.as_mut() {
-            Some(current) if current.head != head => {
-                current.head = head;
-                true
-            }
-            _ => false,
-        }
+        changed
     }
 
     /// The press ended: returns the selection to put on the primary
@@ -2097,7 +2155,12 @@ impl Element for Region {
                 with_active(&state, Some(id.clone()), || child.prepaint(window, cx));
             }
             (RegionKind::NonText, Some(state)) => {
-                state.0.borrow_mut().non_text.push(bounds);
+                let bounds = bounds.intersect(&window.content_mask().bounds);
+                if !bounds.is_empty() {
+                    let mut state = state.0.borrow_mut();
+                    let next_leaf = state.leaves.len();
+                    state.non_text.push(NonText { bounds, next_leaf });
+                }
                 child.prepaint(window, cx);
             }
             (_, None) => {
@@ -2168,7 +2231,7 @@ impl IntoElement for Scope {
 
 impl Element for Scope {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = (Hitbox, Vec<Hitbox>);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -2196,7 +2259,7 @@ impl Element for Scope {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Hitbox {
+    ) -> Self::PrepaintState {
         self.state
             .0
             .borrow_mut()
@@ -2204,7 +2267,17 @@ impl Element for Scope {
         let child = &mut self.child;
         with_active(&self.state, None, || child.prepaint(window, cx));
         let visible = bounds.intersect(&window.content_mask().bounds);
-        window.insert_hitbox(visible, HitboxBehavior::Normal)
+        let arrows = self
+            .state
+            .0
+            .borrow()
+            .covered_gap_bands()
+            .map(|bounds| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+            .collect();
+        (
+            window.insert_hitbox(visible, HitboxBehavior::Normal),
+            arrows,
+        )
     }
 
     fn paint(
@@ -2213,7 +2286,7 @@ impl Element for Scope {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        hitbox: &mut Hitbox,
+        (hitbox, arrows): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -2228,6 +2301,10 @@ impl Element for Scope {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
             if let Some(scroll) = &self.scroll {
                 self.edge_scroll(scroll, hitbox.bounds, window);
+            }
+        } else {
+            for arrow in arrows {
+                window.set_cursor_style(CursorStyle::Arrow, arrow);
             }
         }
         if self.state.0.borrow().animating() {

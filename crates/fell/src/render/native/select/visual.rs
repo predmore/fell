@@ -3,6 +3,7 @@
 //! Motions cross from one text element to the next within the message.
 
 use super::*;
+use std::collections::VecDeque;
 
 /// Characters or whole visual lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,17 +66,22 @@ fn last_char(text: &str) -> usize {
     prev_grapheme(text, text.len())
 }
 
-/// Word stops, skipping spaces. Walk backward for `b` so reaching an early
-/// count does not visit any more words than it needs.
-fn word_stops(text: &str, motion: Move) -> impl DoubleEndedIterator<Item = usize> + '_ {
+/// Word starts or the starts of their last graphemes, skipping spaces.
+fn word_stops(text: &str, ends: bool) -> impl Iterator<Item = usize> + '_ {
+    let mut graphemes = text.grapheme_indices(true).peekable();
+    let mut last = 0;
     text.split_word_bound_indices()
         .filter(|(_, word)| !word.trim().is_empty())
         .map(move |(at, word)| {
-            if motion == Move::WordEnd {
-                prev_grapheme(text, at + word.len())
-            } else {
-                at
+            if !ends {
+                return at;
             }
+            // Advance the grapheme iterator alongside the word iterator.
+            // Repeated backward probes can rescan a run of flag characters.
+            while let Some((index, _)) = graphemes.next_if(|&(index, _)| index < at + word.len()) {
+                last = index;
+            }
+            last
         })
 }
 
@@ -444,28 +450,22 @@ impl State {
         motion: Move,
         mut count: usize,
     ) -> (usize, usize) {
-        let (mut at, offset) = head;
-        let mut from = Some(offset);
-        let back = motion == Move::WordBack;
+        if motion == Move::WordBack {
+            return self.move_words_back(head, count);
+        }
+        let mut at = head.0;
         loop {
-            let mut stops = word_stops(&self.leaves[at].text, motion);
-            let visit = |stop| {
-                if from.is_some_and(|from| if back { stop >= from } else { stop <= from }) {
-                    return false;
+            for stop in word_stops(&self.leaves[at].text, motion == Move::WordEnd) {
+                if head.0 == at && stop <= head.1 {
+                    continue;
                 }
                 head = (at, stop);
                 count -= 1;
-                count == 0
-            };
-            let done = if back {
-                stops.rev().any(visit)
-            } else {
-                stops.any(visit)
-            };
-            if done {
-                return head;
+                if count == 0 {
+                    return head;
+                }
             }
-            if from.is_none() && head.0 != at {
+            if head.0 != at {
                 // A whitespace-only element still has a first character.
                 head = (at, 0);
                 count -= 1;
@@ -473,18 +473,40 @@ impl State {
                     return head;
                 }
             }
-            let next = if back {
-                self.prev_leaf(at)
-            } else {
-                self.next_leaf(at)
-            };
-            let Some(next) = next else {
-                // A backward motion in the leading whitespace goes to the
-                // start if there is no earlier element or word.
-                return if back { (at, 0) } else { head };
+            let Some(next) = self.next_leaf(at) else {
+                return head;
             };
             at = next;
-            from = None;
+        }
+    }
+
+    fn move_words_back(&self, (start, offset): (usize, usize), mut count: usize) -> (usize, usize) {
+        let mut at = start;
+        let mut recent = VecDeque::new();
+        loop {
+            // Word boundaries are defined from the start of the text. Retain
+            // the last `count` before the head without rescanning for each.
+            recent.clear();
+            for stop in word_stops(&self.leaves[at].text, false)
+                .take_while(|&stop| at != start || stop < offset)
+            {
+                if recent.len() == count {
+                    recent.pop_front();
+                }
+                recent.push_back(stop);
+            }
+            if recent.len() == count {
+                return (at, recent[0]);
+            }
+            // Crossing into a whitespace-only element takes one step.
+            count -= recent.len().max(usize::from(at != start));
+            if count == 0 {
+                return (at, 0);
+            }
+            let Some(previous) = self.prev_leaf(at) else {
+                return (at, 0);
+            };
+            at = previous;
         }
     }
 
