@@ -2,7 +2,7 @@
 
 The delay fixture starts in Web view with Ada's unsized map blocked. The app pages below the banner and map before granting sender permission with `I`. A loopback server holds the response for 2.2 seconds. The app motion clock runs at one-fifth speed for these recordings.
 
-The baseline rerender moves the visible Milestone 5 by 240 px (y=201 to y=441). In the candidate, the text stays within 1 px in every recorded frame at dark and light 1280×900 and dark 490×900. The wide reader crops match before and after the raster replacement. In the narrow view the marker is 1 px higher in the settled screenshot. Every run returns to its original position after paging up and back.
+The baseline rerender moves the visible Milestone 5 by 240 px (y=201 to y=441). In the candidate, the text stays within 1 px in every recorded frame at dark and light 1280×900 and dark 490×900. The dark wide reader crop matches before and after the raster replacement. The light and narrow captures also settle within 1 px. Every run returns to its original position after paging up and back.
 
 - `load-frames.png` and `load.mp4` show the hold and raster replacement.
 - `status-frames.png` shows the loading notice while the banner is offscreen, followed by the idle status.
