@@ -449,7 +449,7 @@ impl Store {
         change: LabelChange,
     ) -> Result<LocalAction> {
         self.require_account(account_id)?;
-        let tx = crate::store::immediate_transaction(self.connection())?;
+        let tx = crate::store::local_action_transaction(self.connection())?;
         let action = self.label_threads_in(&tx, account_id, threads, change)?;
         tx.commit()?;
         Ok(action)
