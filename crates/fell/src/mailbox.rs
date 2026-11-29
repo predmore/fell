@@ -18,6 +18,8 @@ use crate::model::SyncKind;
 /// What the window reads before its first frame: small config files only.
 pub struct Startup {
     pub keymap: Keymap,
+    /// Legacy `split` from ui.toml, where dragging the divider used to save
+    /// it: the default for settings.toml's `pane_split`.
     pub split: f32,
     /// Legacy `read_dwell_ms` from ui.toml: how long a thread stays open before it
     /// is marked read. 0, the default, marks it as it opens.
@@ -922,30 +924,6 @@ fn load_read_dwell() -> u64 {
         .as_deref()
         .and_then(|text| ui_value(text, "read_dwell_ms")?.parse::<u64>().ok())
         .map_or(0, |ms| ms.min(10_000))
-}
-
-pub fn save_split(split: f32) {
-    let Some(dir) = config_dir() else {
-        return;
-    };
-    if private_config_dir(&dir).is_err() {
-        return;
-    }
-    let path = dir.join("ui.toml");
-    // Keep the other settings in the file.
-    let kept: String = fs::read_to_string(&path)
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| {
-            line.trim()
-                .split_once('=')
-                .is_none_or(|(name, _)| name.trim() != "split")
-        })
-        .map(|line| format!("{line}\n"))
-        .collect();
-    if fs::write(&path, format!("split = {split:.3}\n{kept}")).is_ok() {
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
 }
 
 #[cfg(test)]

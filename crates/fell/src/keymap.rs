@@ -82,6 +82,7 @@ pub enum Action {
     MergeThreads,
     SyncNow,
     Notifications(NotificationMode),
+    CycleDensity,
     ToggleSelect,
     Visual,
     FullWidth,
@@ -168,6 +169,7 @@ impl Action {
                 "Notifications: Hide sender and subject"
             }
             Self::Notifications(NotificationMode::Off) => "Notifications: Off",
+            Self::CycleDensity => "Change list density",
             Self::ToggleSelect => "Toggle select",
             Self::Visual => "Visual select",
             Self::FullWidth => "Full-width conversation",
@@ -240,6 +242,7 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::PageDown,
             Action::PageUp,
             Action::FullWidth,
+            Action::CycleDensity,
             Action::ToggleQuotes,
             Action::ToggleWebView,
             Action::AllowMessageImages,
@@ -316,6 +319,8 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::Notifications(NotificationMode::Off),
             Action::Setting(SettingsRow::Value(Preference::Theme)),
             Action::Setting(SettingsRow::Value(Preference::FontSize)),
+            Action::Setting(SettingsRow::Value(Preference::Density)),
+            Action::Setting(SettingsRow::Value(Preference::PaneSplit)),
             Action::Setting(SettingsRow::Value(Preference::ReduceMotion)),
             Action::Setting(SettingsRow::Value(Preference::ReadDwell)),
             Action::Setting(SettingsRow::Value(Preference::WebViewDefault)),
@@ -621,18 +626,23 @@ fn default_bindings() -> Vec<Binding> {
         bind(
             &[KeyId::Leader, KeyId::Char('t'), KeyId::Char(key)],
             action,
-            Some("Reading / notifications"),
+            Some("Toggles"),
         );
     }
     bind(
         &[KeyId::Leader, KeyId::Char('t'), KeyId::Char('z')],
         Action::FullWidth,
-        Some("Reading / notifications"),
+        Some("Toggles"),
     );
     bind(
         &[KeyId::Leader, KeyId::Char('t'), KeyId::Char('q')],
         Action::ToggleQuotes,
-        Some("Reading / notifications"),
+        Some("Toggles"),
+    );
+    bind(
+        &[KeyId::Leader, KeyId::Char('t'), KeyId::Char('d')],
+        Action::CycleDensity,
+        Some("Toggles"),
     );
     for (key, mode) in [
         ('o', NotificationMode::On),
@@ -1041,7 +1051,7 @@ mod tests {
                 .any(|item| item.key == "f" && item.label == "Folders" && item.is_group)
         );
         assert!(leader.iter().any(|item| item.key == "t"
-            && item.label == "Reading / notifications"
+            && item.label == "Toggles"
             && item.is_group));
         assert!(
             leader

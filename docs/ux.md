@@ -26,7 +26,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 - Right: the open conversation.
 - No folder sidebar. Switch folders with `gi` / `gs` / `gd` and a fuzzy folder picker (`gf`, also in the `:` palette).
 - A one-line header above the list shows the account, the current folder, and the unread count; a one-line status bar at the bottom shows mode, sync state and, after the leader, which-key hints. It shows no key hints at rest; a count or a chord's prefix shows while it is typed.
-- Pane split is resizable and remembered; `Enter`/`o` focuses the conversation, `Esc`/`h` returns to the list. A key toggles a full-width conversation for long mail.
+- Pane split is resizable and remembered. Drag the divider, or set Pane split in Settings › Appearance; each follows the other. `Enter`/`o` focuses the conversation, `Esc`/`h` returns to the list. A key toggles a full-width conversation for long mail.
 - Narrow windows (Hyprland tiles): below a width threshold show one pane at a time with the same keys, never a cramped split.
 
 ## Folders and threads
@@ -45,6 +45,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 - Unread threads use bold weight and an accent marker; read threads are regular weight.
 - Selection is a full-row highlight; visual-range selection highlights every selected row.
 - Stable height rows, no layout shift while syncing; new mail slides in without moving the selection.
+- Density (Settings › Appearance, `Space t d`) is Compact, Comfortable (the default) or Spacious. It changes only row height and the space around the two lines, never the text. Rows resize over a short slide while the selected row stays where it is on screen.
 
 ## Conversation view
 - Prose wraps at 40 em of the current Omarchy UI font size, about 75 characters per line. The message card and header use that measure with 8 px padding on each side. Code blocks, wide images and tables with fitting columns can use the wider reader space when they need it.

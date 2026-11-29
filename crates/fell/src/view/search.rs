@@ -67,6 +67,7 @@ struct RowsKey {
     theme: Theme,
     offset: f32,
     minute: i64,
+    rows: crate::density::Rows,
 }
 
 /// The results stay in place as the field and feedback change.
@@ -239,6 +240,7 @@ impl Inbox {
             theme: self.theme.clone(),
             offset: self.list_offset(),
             minute: now_unix() / 60,
+            rows: self.rows,
         };
         let current = search.results_current();
         // When results become current again, let the list schedule previews
@@ -897,7 +899,7 @@ impl Inbox {
                 });
                 if regroup || old_id == self.session.cursor_id {
                     if let Some((old, new)) = old_index.zip(self.session.selected_index()) {
-                        self.set_list_offset(offset + (old as f32 - new as f32) * ROW_PX);
+                        self.set_list_offset(offset + (old as f32 - new as f32) * self.rows.height);
                     }
                 } else if old_id.is_none() {
                     self.set_list_offset(0.0);
@@ -1966,13 +1968,13 @@ fn row(
     div()
         .id(gpui::ElementId::named_usize("search-row", index))
         .relative()
-        .h(px(ROW_PX))
+        .h(px(inbox.rows.height))
         .w_full()
         .px(px(ROW_PAD))
         .flex()
         .flex_col()
         .justify_center()
-        .gap(px(3.))
+        .gap(px(inbox.rows.gap))
         .bg(rgb(background))
         .text_color(rgb(foreground))
         .opacity(opacity)
@@ -1981,8 +1983,8 @@ fn row(
                 div()
                     .absolute()
                     .left_0()
-                    .top(px(12.))
-                    .bottom(px(12.))
+                    .top(px(inbox.rows.ink_inset()))
+                    .bottom(px(inbox.rows.ink_inset()))
                     .w(px(3.))
                     .rounded_r_sm()
                     .bg(rgb(theme.accent)),
