@@ -103,7 +103,7 @@ def replay_batches(args):
     return batches
 
 
-def report(events, expected_actions, *, require_presentation):
+def report(events, replay_keys, *, require_presentation):
     received = {e["key_id"]: e["action"] for e in events if e["event"] == "key_received"}
     painted = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_painted"}
     presented = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_presented"}
@@ -119,8 +119,9 @@ def report(events, expected_actions, *, require_presentation):
     discarded = sum(e["event"] == "presentation_commit_discarded" for e in events)
     if discarded:
         print(f"Discarded Wayland feedback requests: {discarded}")
-    if (painted.keys() != received.keys() or list(received.values()) != expected_actions):
-        actions = list(received.values())
+    expected_actions = [action for _, action in replay_keys]
+    actions = list(received.values())
+    if painted.keys() != received.keys() or actions != expected_actions:
         mismatch = next((f"; key {index + 1}: expected {expected!r}, got {actual!r}"
                          for index, (expected, actual) in enumerate(zip(expected_actions, actions))
                          if expected != actual), "")
@@ -135,23 +136,27 @@ def report(events, expected_actions, *, require_presentation):
     ):
         raise RuntimeError("presentation coverage is incomplete")
     by_action = {}
-    for key, latency in presented.items():
-        action = received.get(key)
-        if action:
-            by_action.setdefault(action, []).append(latency)
+    for key_id, (key, action) in zip(received, replay_keys):
+        if key_id not in presented:
+            continue
+        if action == "Edit search":
+            action = f"Edit search ({key})"
+        elif action == "Inbox input" and key == "Escape":
+            action = "End search"
+        by_action.setdefault(action, []).append(presented[key_id])
     return usable, frame_p50, frame_p95, by_action
 
 
-def enforce_budgets(args, events, expected_actions):
+def enforce_budgets(args, events, replay_keys):
     baseline_p50 = None
     if args.baseline_trace is not None:
         print("Baseline (same runner)")
         _, baseline_p50, _, baseline_actions = report(
-            read_events(args.baseline_trace), expected_actions, require_presentation=True,
+            read_events(args.baseline_trace), replay_keys, require_presentation=True,
         )
         print("Candidate")
     usable, frame_p50, frame_p95, candidate_actions = report(
-        events, expected_actions,
+        events, replay_keys,
         require_presentation=args.ci_factor is not None or args.baseline_trace is not None,
     )
     if args.ci_factor is not None:
@@ -172,6 +177,7 @@ def enforce_budgets(args, events, expected_actions):
         ]
         # The 200 navigation keys dominate the overall median. Measure each
         # repeated action separately so a slow open cannot hide among them.
+        action_limit = 18
         for action, samples in candidate_actions.items():
             if action in ("Next", "Inbox input"):
                 continue
@@ -179,8 +185,9 @@ def enforce_budgets(args, events, expected_actions):
             after = median(samples)
             change = after - before
             label = f"{action} median change"
-            print(f"{label}: {change:+.3f} ms ({before:.3f} → {after:.3f} ms, limit +18 ms)")
-            limits.append((label, change, 18))
+            print(f"{label}: {change:+.3f} ms "
+                  f"({before:.3f} → {after:.3f} ms, limit +{action_limit} ms)")
+            limits.append((label, change, action_limit))
         failures = [f"{name} {value:.3f} ms > {limit} ms"
                     for name, value, limit in limits if value > limit]
         if failures:
@@ -279,12 +286,12 @@ def replay(args):
                                     "--window", window, "8", "55", "click", "1"],
                                    env=env, check=True, timeout=10)
                     batches = replay_batches(args)
-                    expected_actions = [action for _, batch in batches for _, action in batch]
+                    replay_keys = [key for _, batch in batches for key in batch]
                     for delay, batch in batches:
                         keys = [key for key, _ in batch]
                         subprocess.run(["xdotool", "key", "--delay", str(delay), *keys],
                                        env=env, check=True, timeout=60)
-                    expected = len(expected_actions)
+                    expected = len(replay_keys)
                     wait_for(app, "final CPU paint", lambda: sum(
                         e["event"] == "key_painted" for e in read_events(path)
                     ) >= expected, timeout=4)
@@ -302,7 +309,7 @@ def replay(args):
                     except RuntimeError:
                         if app.poll() is not None:
                             raise
-                    enforce_budgets(args, read_events(path), expected_actions)
+                    enforce_budgets(args, read_events(path), replay_keys)
                 finally:
                     (args.output / "trace.jsonl").write_bytes(path.read_bytes())
 
