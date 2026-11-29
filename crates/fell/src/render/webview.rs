@@ -1374,6 +1374,9 @@ mod tests {
                         <div style="display:grid;grid-template-columns:repeat(2,1fr)"><b>Name</b><span>Ada</span><b>Time</b><span>Today</span></div>
                         <div style="display:flex;flex-direction:column"><b>North</b><span>South</span></div>
                         <div style="display:flex">Ferry<span>08:15</span></div>
+                        <div style="display:flex"><div>Total</div><div style="display:flex;justify-content:flex-end">$42.00</div></div>
+                        <div style="display:flex;flex-direction:column"><div style="display:flex"><b>A</b><b>B</b></div><div style="display:flex"><b>C</b></div></div>
+                        <div style="display:grid;grid-template-columns:1fr 1fr"><span><span style="display:inline-flex"><b>From</b></span></span><span>Harbour</span></div>
                         <p>Work<b>bench</b></p>"#
                         .into(),
                     width: 440,
@@ -1384,7 +1387,10 @@ mod tests {
                 .unwrap();
                 assert_eq!(
                     picture.text.unwrap().text.as_ref(),
-                    "THE LAKESIDE DISPATCH No. 42\n\nEast Pier\nTomorrow\n\nName Ada\nTime Today\n\nNorth\nSouth\n\nFerry 08:15\n\nWorkbench"
+                    concat!(
+                        "THE LAKESIDE DISPATCH No. 42\n\nEast Pier\nTomorrow\n\nName Ada\nTime Today",
+                        "\n\nNorth\nSouth\n\nFerry 08:15\n\nTotal $42.00\n\nA B\nC\n\nFrom Harbour\n\nWorkbench",
+                    )
                 );
             },
         );

@@ -26,6 +26,8 @@
     let trailingSpace = false;
     let tableId = 0;
 
+    const layoutItem = (owner, node, outer) => ({owner, node, outer, depth: (outer?.depth ?? 0) + 1});
+
     const readsAsData = table => {
         let dataRows = 0;
         for (const row of table.rows) {
@@ -79,7 +81,7 @@
         if (parent.layout && !hidden && style.display !== 'contents' &&
             !['BLOCKQUOTE', 'OL', 'UL', 'LI', 'TABLE', 'TD', 'TH'].includes(tag) &&
             !/^(absolute|fixed)$/.test(style.position)) {
-            current.layoutItem = {owner: parent.layout, node: element};
+            current.layoutItem = layoutItem(parent.layout, element, parent.layoutItem);
         } else if (inlineBoxes.has(style.display)) {
             current.inlineBox = element;
         } else if (!['inline', 'contents', 'ruby', 'ruby-text', 'ruby-base'].includes(style.display)) {
@@ -181,13 +183,20 @@
         const next = bounds(b.node);
         return first.top < next.bottom && next.top < first.bottom ? ' ' : '\n';
     };
+    const layoutSeparator = (a, b) => {
+        // Nested layouts can still be siblings in an outer flex or grid.
+        while (a && b && a !== b) {
+            if (a.owner === b.owner) return itemSeparator(a, b);
+            if (a.depth >= b.depth) a = a.outer;
+            else b = b.outer;
+        }
+        return '';
+    };
     const append = (ctx, text, rects, isSpace) => {
         if (previous !== ctx.block) newBlock(ctx);
         const item = ctx.layoutItem;
-        if (item && previousItem && item !== previousItem && item.owner === previousItem.owner) {
-            const separator = itemSeparator(previousItem, item);
-            if (separator === '\n' || (!pending && !trailingSpace)) pending = separator;
-        }
+        const separator = layoutSeparator(previousItem, item);
+        if (separator === '\n' || (separator && !pending && !trailingSpace)) pending = separator;
         previousItem = item;
         // Independent inline boxes can touch with no authored space between them.
         const box = ctx.inlineBox;
@@ -333,7 +342,7 @@
         if (!text || (whitespace && previous !== ctx.block && !ctx.preserve)) continue;
         if (ctx.layout && !whitespace) {
             // Direct text participates in flex and grid as an anonymous item.
-            ctx = {...ctx, layoutItem: {owner: ctx.layout, node}};
+            ctx = {...ctx, layoutItem: layoutItem(ctx.layout, node, ctx.layoutItem)};
         }
         range.selectNodeContents(node);
         const box = range.getBoundingClientRect();
