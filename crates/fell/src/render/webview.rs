@@ -1216,6 +1216,87 @@ mod tests {
     }
 
     #[test]
+    fn webkit_selection_keeps_bulleted_newsletters() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_keeps_bulleted_newsletters",
+            || {
+                let html = r#"<body style="color:#132131">
+                    <h1>Today at the harbour</h1>
+                    <ul style="list-style:disc"><li>Ferry updates</li><li>Weather</li></ul>
+                    <ol style="list-style:square"><li>Book ahead</li><li>Bring ID</li></ol>
+                    <p>See you on the pier.</p>
+                    </body>"#;
+                for output in [
+                    WebOutput::FITTED,
+                    WebOutput {
+                        wide: true,
+                        scale: 1.25,
+                    },
+                ] {
+                    let picture = futures::executor::block_on(render(WebRequest {
+                        html: html.into(),
+                        width: 440,
+                        background: Some(0xffffff),
+                        output,
+                    }))
+                    .unwrap()
+                    .unwrap();
+                    let map = picture.text.as_ref().expect("bulleted newsletter text");
+                    assert_eq!(
+                        map.text.as_ref(),
+                        "Today at the harbour\n\nFerry updates\n\nWeather\n\nBook ahead\n\nBring ID\n\nSee you on the pier.",
+                    );
+                    for block in &map.blocks[1..5] {
+                        assert_eq!(
+                            block.ctx.marker,
+                            Some(super::super::native::Marker::Bullet(0))
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn webkit_selection_keeps_large_list_ordinals() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_keeps_large_list_ordinals",
+            || {
+                let html = r#"<p>Harbour timetable</p>
+                    <ol start="2147483647"><li>Next crossing</li><li>Return crossing</li></ol>
+                    <ol start="-2147483648" reversed><li>Monday</li><li>Sunday</li></ol>"#;
+                let picture = futures::executor::block_on(render(WebRequest {
+                    html: html.into(),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                let map = picture
+                    .text
+                    .as_ref()
+                    .expect("mail with large list ordinals");
+                assert_eq!(
+                    map.text.as_ref(),
+                    "Harbour timetable\n\nNext crossing\n\nReturn crossing\n\nMonday\n\nSunday",
+                );
+                assert_eq!(
+                    map.blocks[2].ctx.marker,
+                    Some(super::super::native::Marker::Ordinal(
+                        fell_render::ListLabelStyle::Decimal,
+                        2147483648,
+                    )),
+                );
+                assert_eq!(
+                    map.blocks[4].ctx.marker,
+                    Some(super::super::native::Marker::SignedDecimal(-2147483649)),
+                );
+            },
+        );
+    }
+
+    #[test]
     fn webkit_selection_maps_visible_text_in_document_order() {
         run_webkit_test(
             "render::webview::tests::webkit_selection_maps_visible_text_in_document_order",

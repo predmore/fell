@@ -123,7 +123,7 @@
         const style = getComputedStyle(item).listStyleType;
         if (style === 'none') return null;
         const list = item.parentElement;
-        if (list.tagName !== 'OL' || /^(disc|circle|square)$/.test(style)) return {style};
+        if (list.tagName !== 'OL' || /^(disc|circle|square)$/.test(style)) return {style, ordinal: null};
         if (!ordinals.has(list)) {
             const items = Array.from(list.children).filter(child => child.tagName === 'LI');
             let value = list.hasAttribute('start') ? list.start : list.reversed ? items.length : 1;
@@ -134,7 +134,7 @@
             }
             ordinals.set(list, true);
         }
-        return {style, ordinal: ordinals.get(item)};
+        return {style, ordinal: ordinals.get(item) ?? null};
     };
     const newBlock = ctx => {
         const item = ctx.item;

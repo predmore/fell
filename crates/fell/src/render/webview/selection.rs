@@ -27,7 +27,8 @@ pub(super) struct Block {
 #[derive(Deserialize)]
 struct ListMarker {
     style: String,
-    ordinal: Option<i32>,
+    // The probe counts beyond the HTML start/value attribute's i32 range.
+    ordinal: Option<i64>,
 }
 
 impl ListMarker {

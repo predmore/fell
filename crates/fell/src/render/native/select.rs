@@ -47,7 +47,7 @@ pub(crate) enum Lead {
 pub(crate) enum Marker {
     Bullet(usize),
     Ordinal(ListLabelStyle, u64),
-    SignedDecimal(i32),
+    SignedDecimal(i64),
 }
 
 impl Marker {
@@ -1344,6 +1344,8 @@ pub(super) fn register_snapshot(
         ctx: TextCtx::default(),
         skip: Vec::new(),
         bounds: layout.bounds,
+        // Normal text-band and link hitboxes can hover alongside this one.
+        // A blocking overlay can still prevent selection beneath it.
         hitbox: Some(window.insert_hitbox(layout.bounds, gpui::HitboxBehavior::Normal)),
         line_height: px(0.),
         lines: Lines::Snapshot(layout),

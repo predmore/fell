@@ -633,7 +633,13 @@ fn a_nested_list_and_inline_code_copy_as_they_read() {
 }
 
 #[test]
-fn a_drag_from_a_panned_snapshot_link_copies_the_text_and_leaves_the_link_closed() {
+fn a_drag_from_snapshot_text_or_a_link_selects_without_opening_the_link() {
+    for wide in [false, true] {
+        check_snapshot_selection(wide);
+    }
+}
+
+fn check_snapshot_selection(wide: bool) {
     use crate::render::{
         native::links::tests::OpenedLinks,
         web_snapshot,
@@ -682,7 +688,7 @@ fn a_drag_from_a_panned_snapshot_link_copies_the_text_and_leaves_the_link_closed
                 width: 800.,
                 height: 220.,
                 css_width: 800.,
-                wide: true,
+                wide,
                 clipped: false,
                 document_height: 220.,
                 resume_heading: None,
@@ -712,9 +718,16 @@ fn a_drag_from_a_panned_snapshot_link_copies_the_text_and_leaves_the_link_closed
     let mut window = VisualTestContext::from_window(handle.into(), &app);
     window.update(|window, cx| window.draw(cx).clear());
     let body = leaf_bounds(&state)[0];
-    let at = |x, y| body.origin + point(px(x) * 0.5, px(y) * 0.5);
+    let scale = f32::from(body.size.width) / 800.;
+    let at = |x, y| body.origin + point(px(x) * scale, px(y) * scale);
     let start = at(405., 32.);
     let end = at(568., 77.);
+    drag(&mut window, at(470., 32.), end);
+    assert_eq!(
+        state.text().as_deref(),
+        Some("tracking\n\n> Arrives Monday")
+    );
+
     drag(&mut window, start, end);
     let expected = "Café tracking\n\n> Arrives Monday";
     assert_eq!(state.text().as_deref(), Some(expected));
@@ -727,13 +740,15 @@ fn a_drag_from_a_panned_snapshot_link_copies_the_text_and_leaves_the_link_closed
     );
     window.update(|_, cx| assert!(cx.global::<OpenedLinks>().0.is_empty()));
 
-    for y in [77., 221.] {
-        drag(&mut window, start, at(820., y));
-        assert_eq!(
-            state.text().as_deref(),
-            Some(expected),
-            "offscreen text is not a drag endpoint at y={y}"
-        );
+    if wide {
+        for y in [77., 221.] {
+            drag(&mut window, start, at(820., y));
+            assert_eq!(
+                state.text().as_deref(),
+                Some(expected),
+                "offscreen text is not a drag endpoint at y={y}"
+            );
+        }
     }
 
     click(&mut window, at(480., 32.), 2);
