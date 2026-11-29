@@ -500,18 +500,35 @@ impl NativeBodyProbes {
                     old.body.1 - old.body.0 - body.size.height,
                 ));
             }
-            // Hold the edge just before the viewport top. Growth above a
-            // gap moves that edge, while growth below the top leaves it in place.
-            let edge = old
+            // Prefer a leaf that spans the top. Its neighbor in a grid
+            // table can resize without moving the visible leaf.
+            let leaf = old
                 .elements
                 .iter()
-                .flat_map(|(path, start, end)| [(path, *start, false), (path, *end, true)])
-                .filter(|(_, y, _)| *y <= top)
-                .max_by(|(_, a, a_end), (_, b, b_end)| {
-                    f32::from(*a)
-                        .total_cmp(&f32::from(*b))
-                        .then_with(|| a_end.cmp(b_end))
-                });
+                .enumerate()
+                .filter(|(index, (path, start, end))| {
+                    // Each container's descendants are recorded before it.
+                    *start <= top
+                        && top < *end
+                        && (*index == 0 || !old.elements[*index - 1].0.starts_with(path))
+                })
+                .min_by(|(_, (_, a_start, a_end)), (_, (_, b_start, b_end))| {
+                    f32::from(*a_end - *a_start).total_cmp(&f32::from(*b_end - *b_start))
+                })
+                .map(|(_, (path, start, _))| (path, *start, false));
+            // In a gap, use the closest edge at or above the top so the
+            // gap follows growth above it and stays still for growth below.
+            let edge = leaf.or_else(|| {
+                old.elements
+                    .iter()
+                    .flat_map(|(path, start, end)| [(path, *start, false), (path, *end, true)])
+                    .filter(|(_, y, _)| *y <= top)
+                    .max_by(|(_, a, a_end), (_, b, b_end)| {
+                        f32::from(*a)
+                            .total_cmp(&f32::from(*b))
+                            .then_with(|| a_end.cmp(b_end))
+                    })
+            });
             let Some((path, y, at_end)) = edge else {
                 return Some(NativeShift::Within(old.body.0 - body_top));
             };

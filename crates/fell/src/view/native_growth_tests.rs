@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use fell_render::{Align, Block, Fold, ImageSource, Inline, ListItem};
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    Context, InteractiveElement, IntoElement, ParentElement, Pixels, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, TestAppContext, TextStyle, Window, div, point, px,
 };
 
@@ -120,7 +120,11 @@ impl Render for Reader {
     }
 }
 
-fn stays_at_the_visible_text(group: Block, fold: Option<Fold>) {
+fn check_scroll_during_image_growth(
+    group: Block,
+    fold: Option<Fold>,
+    expected_offset_change: impl Fn(Pixels) -> Pixels,
+) -> Pixels {
     let mut png = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image::RgbaImage::new(240, 180))
         .write_to(&mut png, image::ImageFormat::Png)
@@ -153,14 +157,17 @@ fn stays_at_the_visible_text(group: Block, fold: Option<Fold>) {
         });
         cx.run_until_parked();
         growth = scroll.bounds_for_item(0).unwrap().size.height - initial_height;
-        // Only the image grows. The lines below it move in document space
-        // by the group's height change, so this is their viewport delta.
-        let shift = scroll.offset().y + growth - initial_offset;
+        let shift = scroll.offset().y - initial_offset - expected_offset_change(growth);
         assert!(
             shift.abs() <= px(1.),
             "visible text moved by {shift:?} at {progress}"
         );
     }
+    growth
+}
+
+fn stays_at_the_visible_text(group: Block, fold: Option<Fold>) {
+    let growth = check_scroll_during_image_growth(group, fold, |growth| -growth);
     assert!(growth > px(100.), "the unsized image grew by {growth:?}");
 }
 
@@ -202,6 +209,30 @@ fn holds_text_in_a_table_row_below_an_image() {
         },
         None,
     );
+}
+
+#[test]
+fn holds_text_beside_a_growing_image_in_a_table_row() {
+    let text = (1..=24)
+        .map(|index| format!("Reader marker {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let growth = check_scroll_during_image_growth(
+        Block::Table {
+            header: Vec::new(),
+            rows: vec![vec![
+                vec![map()],
+                vec![Block::Paragraph {
+                    inlines: vec![Inline::Text(text)],
+                }],
+            ]],
+            align: vec![Align::Start; 2],
+        },
+        None,
+        |_| px(0.),
+    );
+    // The two cells fit side by side and the text determines the row height.
+    assert_eq!(growth, px(0.));
 }
 
 #[test]
