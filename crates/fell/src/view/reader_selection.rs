@@ -98,11 +98,20 @@ impl Inbox {
         // `r` does the same only when it answers the selection's message;
         // otherwise it answers another one and quotes all of it.
         let selection_message = self.reader_selection.group();
-        let r_quotes = self
+        // An agent note's suggestion can own the key too.
+        let note_takes_reply = self
             .session
-            .reply_target()
-            .zip(selection_message.as_ref())
-            .is_some_and(|(target, group)| target.id == group.as_ref());
+            .keymap
+            .bindings_for(crate::keymap::Action::Reply)
+            .iter()
+            .filter_map(|binding| binding.keys.first().copied())
+            .any(|key| self.session.note_takes_key(key));
+        let r_quotes = !note_takes_reply
+            && self
+                .session
+                .reply_target()
+                .zip(selection_message.as_ref())
+                .is_some_and(|(target, group)| target.id == group.as_ref());
         let reply_key = if r_quotes {
             crate::keymap::binding_text(&self.session.keymap, crate::keymap::Action::Reply)
         } else {

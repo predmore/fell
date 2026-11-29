@@ -864,7 +864,8 @@ impl ReaderSelection {
         let state = self.0.borrow();
         let ((first, _), (last, _)) = state.span_now()?;
         let depth = usize::from(state.leaves[first].ctx.quote);
-        if first != last || depth == 0 {
+        // Only spaces: nothing to quote, so the reply quotes all of it.
+        if first != last || depth == 0 || text.trim().is_empty() {
             return Some(text);
         }
         let prefix = "> ".repeat(depth);

@@ -1439,6 +1439,7 @@ fn a_reply_keeps_the_quote_depth_of_a_selection_inside_quoted_history() {
     // A copy is just the characters; a reply says whose words they were.
     assert_eq!(state.text().as_deref(), Some("Can"));
     assert_eq!(state.reply_text().as_deref(), Some("> Can"));
+
     // Across paragraphs the copy already carries the depth.
     moved(&mut window, &state, Move::SwapEnds, 1);
     moved(&mut window, &state, Move::Up, 1);
@@ -1452,5 +1453,24 @@ fn the_selection_knows_its_message_while_the_next_frame_renders() {
     window.update(|window, cx| window.draw(cx).clear());
     // The menu is built during render, after the frame has started.
     state.frame_started();
-    assert_eq!(state.group().as_ref().map(|group| group.as_ref()), Some("message"));
+    assert_eq!(
+        state.group().as_ref().map(|group| group.as_ref()),
+        Some("message")
+    );
+}
+
+#[test]
+fn a_blank_selection_inside_quoted_history_gets_no_quote_markers() {
+    let (_app, mut window, state) =
+        reader("<p>Yes.</p><blockquote><p>Can you send the rota?</p></blockquote>");
+    let quoted = leaf_bounds(&state)[1];
+    assert!(state.start_visual("message", quoted));
+    window.update(|window, cx| window.draw(cx).clear());
+    // Just the space after "Can".
+    moved(&mut window, &state, Move::Right, 3);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::Right, 3);
+    assert_eq!(state.text().as_deref(), Some(" "));
+    // Blank, so the reply quotes the whole message rather than markers.
+    assert_eq!(state.reply_text().as_deref(), Some(" "));
 }
