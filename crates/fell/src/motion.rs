@@ -565,9 +565,12 @@ impl Glide {
             .map_or(1.0, |fade| lerp(ARRIVE_FROM, 1.0, fade.progress(now)))
     }
 
-    /// Repeated scrolls in the same direction share the first landing fade.
-    pub fn continue_landing(mut self, previous: Glide) -> Self {
-        if (self.to - self.from).signum() == (previous.to - previous.from).signum() {
+    /// Nearby destinations in the same direction share the first landing
+    /// fade. A farther jump can skip content even while paging toward it.
+    pub fn continue_landing(mut self, previous: Glide, reach: f32) -> Self {
+        if (self.to - previous.to).abs() <= reach
+            && (self.to - self.from).signum() == (previous.to - previous.from).signum()
+        {
             self.landing = previous.landing;
         }
         self
@@ -1357,14 +1360,31 @@ mod tests {
         let next =
             Glide::start(&motion, page.value(repeat), -1280.0, 680.0, SLIDE, repeat).unwrap();
         assert_eq!(next.landing_opacity(repeat), ARRIVE_FROM);
-        assert_eq!(next.continue_landing(page).landing_opacity(repeat), 1.0);
+        assert_eq!(
+            next.continue_landing(page, 680.0).landing_opacity(repeat),
+            1.0
+        );
 
         let jump = Glide::start(&motion, -2600.0, 0.0, 680.0, SLIDE, start).unwrap();
         let next = Glide::start(&motion, jump.value(repeat), 0.0, 680.0, SLIDE, repeat)
             .unwrap()
-            .continue_landing(jump);
+            .continue_landing(jump, 680.0);
         assert_eq!(next.landing_opacity(repeat), jump.landing_opacity(repeat));
         assert_eq!(next.landing_opacity(start + QUICK), 1.0);
+    }
+
+    #[test]
+    fn a_far_jump_starts_its_own_landing_after_a_page() {
+        let start = Instant::now();
+        let motion = Motion::new(true);
+        let repeat = start + Duration::from_millis(33);
+        let reach = 680.0;
+        let page = Glide::start(&motion, 0.0, -640.0, reach, SLIDE, start).unwrap();
+        let jump = Glide::start(&motion, page.value(repeat), -2600.0, reach, SLIDE, repeat)
+            .unwrap()
+            .continue_landing(page, reach);
+        assert_eq!(jump.landing_opacity(repeat), ARRIVE_FROM);
+        assert_eq!(jump.landing_opacity(repeat + QUICK), 1.0);
     }
 
     #[test]

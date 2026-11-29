@@ -5082,11 +5082,12 @@ impl Inbox {
     }
 
     fn picker_reader_fade(&self, id: &str, duration: Duration) -> Duration {
-        if self
-            .picker_reader
-            .as_ref()
-            .is_some_and(|reader| reader.thread == id)
-        {
+        if self.picker_reader.as_ref().is_some_and(|reader| {
+            reader.thread == id
+                && reader.at_default_landing
+                && reader.quotes.is_empty()
+                && reader.recipients.is_empty()
+        }) {
             Duration::ZERO
         } else {
             duration
@@ -5100,11 +5101,28 @@ impl Inbox {
         let thread = self.open_thread.clone()?;
         let layout = self.painted_reader?;
         let disclosures = self.motion.disclosures(&self.session, self.frame_now);
+        let offset = f32::from(clamped_offset(&self.conv_scroll));
+        let max = f32::from(self.conv_scroll.max_offset().height);
+        let at_default_landing = layout.message_cursor
+            == self.session.messages.len().saturating_sub(1)
+            && (present::conversation_fits(max)
+                || self
+                    .conv_scroll
+                    .bounds_for_item(layout.message_cursor + usize::from(self.conv_note_slot))
+                    .is_some_and(|item| {
+                        let target = present::offset_to_message_top(
+                            item.top().into(),
+                            self.conv_scroll.bounds().top().into(),
+                            max,
+                        );
+                        (offset - target).abs() <= 0.5
+                    }));
         Some(LeavingReader {
             thread,
             subject: self.shown_subject(),
             messages: std::mem::take(&mut self.session.messages),
-            offset: f32::from(clamped_offset(&self.conv_scroll)),
+            offset,
+            at_default_landing,
             layout,
             quotes: self.session.quotes_open.clone(),
             recipients: self.session.recipients_open.clone(),
@@ -6224,18 +6242,14 @@ impl Inbox {
         let target = present::list_scroll_target(offset, index, moved, rows, ROW_PX, view);
         let (from, previous) = self.motion.glide_from_list(drawn);
         let now = self.motion.clock.now();
-        self.motion.list_glide = Glide::start(
-            &self.motion.motion,
-            from,
-            target,
-            view * motion::GLIDE_MAX_VIEWPORTS,
-            motion::SLIDE,
-            now,
-        )
-        .map(|glide| {
-            let glide = glide.gentle_beyond(LONG_GLIDE_PX);
-            previous.map_or(glide, |previous| glide.continue_landing(previous))
-        });
+        let reach = view * motion::GLIDE_MAX_VIEWPORTS;
+        self.motion.list_glide =
+            Glide::start(&self.motion.motion, from, target, reach, motion::SLIDE, now).map(
+                |glide| {
+                    let glide = glide.gentle_beyond(LONG_GLIDE_PX);
+                    previous.map_or(glide, |previous| glide.continue_landing(previous, reach))
+                },
+            );
         self.set_list_offset(self.motion.list_glide.map_or(target, |glide| glide.from));
     }
 
@@ -7239,6 +7253,7 @@ struct LeavingReader {
     subject: String,
     messages: Vec<ConvMessage>,
     offset: f32,
+    at_default_landing: bool,
     layout: ReaderLayout,
     quotes: HashSet<String>,
     recipients: HashSet<String>,
@@ -18071,6 +18086,16 @@ mod tests {
                     inbox.picker_reader_fade("different", motion::QUICK),
                     motion::QUICK
                 );
+                Rc::get_mut(inbox.picker_reader.as_mut().unwrap())
+                    .unwrap()
+                    .quotes
+                    .insert("quote".into());
+                assert_eq!(inbox.picker_reader_fade(&id, motion::QUICK), motion::QUICK);
+
+                let reader = Rc::get_mut(inbox.picker_reader.as_mut().unwrap()).unwrap();
+                reader.quotes.clear();
+                reader.at_default_landing = false;
+                assert_eq!(inbox.picker_reader_fade(&id, motion::QUICK), motion::QUICK);
             })
             .unwrap();
     }
