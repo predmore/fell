@@ -15,6 +15,7 @@ use selectors::matching::{
 
 use crate::html::{self, Declaration};
 
+use super::WebHeightLimit;
 #[cfg(test)]
 use super::WebMail;
 
@@ -221,7 +222,7 @@ impl Estimate {
         font_size: f32,
         body_inset: bool,
         native_line: bool,
-    ) -> Option<f32> {
+    ) -> Result<f32, WebHeightLimit> {
         let width = width.max(1.);
         let style = MeasureStyle {
             viewport: width,
@@ -257,7 +258,7 @@ impl Estimate {
             &layouts[index - 1].1
         };
         let Some(layout) = layout else {
-            return Some(HEIGHT_ALLOWANCE);
+            return Ok(HEIGHT_ALLOWANCE);
         };
         // Overflow ends at the last painted box, before trailing body
         // spacing. Match the extra paper WebKit's capture needs on each side.
@@ -265,9 +266,6 @@ impl Estimate {
         let outer_width = layout.overflow_width(width, style);
         let scroll_width = outer_width - trailing_inset;
         let limit = super::WEB_SNAPSHOT_WIDTH_LIMIT as f32;
-        if scroll_width.round() > limit {
-            return None;
-        }
         let footer = if style.native_line_height.is_some() && self.native_body_inset && !body_inset
         {
             READER_BOTTOM_PAD
@@ -275,20 +273,26 @@ impl Estimate {
             0.
         };
         let measured = layout.measure(width, style).outer_height() + footer;
-        let clipped = measured > MAX_ESTIMATED_HEIGHT;
-        let raster_width = if scroll_width.round() > width && !clipped {
+        // At the height cap WebKit captures the viewport. Reserve that
+        // height only when its width can show the whole document.
+        if measured > MAX_ESTIMATED_HEIGHT {
+            return if scroll_width.round() <= width {
+                Ok(MAX_ESTIMATED_HEIGHT)
+            } else {
+                Err(WebHeightLimit::ClippedWidth)
+            };
+        }
+        if scroll_width.round() > limit {
+            return Err(WebHeightLimit::Width);
+        }
+        let raster_width = if scroll_width.round() > width {
             let left = (BODY_PAD_X - leading_inset.round()).clamp(0., BODY_PAD_X);
             (scroll_width + left + BODY_PAD_X).min(limit)
         } else {
             width.max(scroll_width)
         };
         if raster_width.round() > super::web_snapshot_readable_width(width) {
-            return None;
-        }
-        // Above the capture-height limit WebKit paints the visible viewport
-        // at the reader width. There is no full-width raster to fit down.
-        if clipped {
-            return Some(MAX_ESTIMATED_HEIGHT);
+            return Err(WebHeightLimit::Width);
         }
         let height = measured * width / raster_width;
         let allowance = if collapsed {
@@ -303,7 +307,7 @@ impl Estimate {
                     0.
                 }
         };
-        Some((height + allowance).min(MAX_ESTIMATED_HEIGHT))
+        Ok((height + allowance).min(MAX_ESTIMATED_HEIGHT))
     }
 }
 
@@ -2943,11 +2947,6 @@ fn height_estimates_cap_image_hints_and_total_layout() {
     assert_eq!(
         WebMail::prepare(&"<p>Another line</p>".repeat(500)).estimated_height(440.),
         MAX_ESTIMATED_HEIGHT
-    );
-    assert_eq!(
-        WebMail::prepare("<div style='width:600px;height:9000px'>Story</div>")
-            .estimated_height_with_style(440., None),
-        Some(MAX_ESTIMATED_HEIGHT)
     );
 }
 
