@@ -924,6 +924,7 @@ struct Inbox {
     folder_leaving_rows: Option<Arc<[LeavingRow]>>,
     /// Paint-only reader when the last rows leave a label list.
     leaving_reader: Option<Arc<LeavingReader>>,
+    waiting_all_reader: Option<WaitingReader>,
     /// One folder read at a time is on the store thread.
     read_in_flight: bool,
     /// The read in flight was only a sync refresh, on the background lane.
@@ -1185,6 +1186,7 @@ impl Inbox {
             leaving_rows: None,
             folder_leaving_rows: None,
             leaving_reader: None,
+            waiting_all_reader: None,
             read_in_flight: false,
             refresh_in_flight: false,
             read_gen: 0,
@@ -2202,24 +2204,8 @@ impl Inbox {
             if !full_width && self.motion.motion.enabled() {
                 self.leaving_rows = Some(std::mem::take(&mut self.painted_list_rows).into());
             }
-            if self.motion.motion.enabled()
-                && self.conv_layout_current
-                && self.open_thread.is_some()
-                && let Some(layout) = self.painted_reader
-            {
-                let disclosures = self.motion.disclosures(&self.session, self.frame_now);
-                self.leaving_reader = Some(Arc::new(LeavingReader {
-                    subject: self.shown_subject(),
-                    messages: std::mem::take(&mut self.session.messages),
-                    offset: f32::from(clamped_offset(&self.conv_scroll)),
-                    layout,
-                    quotes: self.session.quotes_open.clone(),
-                    recipients: self.session.recipients_open.clone(),
-                    arrival: self.motion.arrival(self.frame_now),
-                    alphas: self.motion.body_alphas(self.frame_now),
-                    disclosures,
-                    feedback: self.reader_bodies.painted.clone(),
-                }));
+            if self.motion.motion.enabled() {
+                self.leaving_reader = self.take_painted_reader();
             }
             self.session.pane = Pane::List;
             self.session.full_width = false;
@@ -3016,6 +3002,7 @@ impl Inbox {
         let Some(id) = self.session.cursor_id.clone() else {
             self.conv_gen.fetch_add(1, Ordering::SeqCst);
             self.clear_open_message();
+            self.waiting_all_reader = None;
             self.settle_pending_bodies();
             return;
         };
@@ -3047,6 +3034,7 @@ impl Inbox {
             if !self.bind_all_reader(cx) || self.account_id != account {
                 self.conv_gen.fetch_add(1, Ordering::SeqCst);
                 self.clear_open_message();
+                self.waiting_all_reader = None;
                 self.settle_pending_bodies();
                 return;
             }
@@ -3253,6 +3241,7 @@ impl Inbox {
                 latest_note,
                 note_generation,
             })) => {
+                inbox.waiting_all_reader = None;
                 if let Some(notes) = notes {
                     inbox.update_agent_notes(note_generation, &id, notes);
                 }
@@ -3374,6 +3363,7 @@ impl Inbox {
                 if inbox.open_thread.as_deref() != Some(id.as_str()) {
                     inbox.clear_open_message();
                 }
+                inbox.waiting_all_reader = None;
                 inbox.settle_pending_bodies();
                 inbox.session.fail_query(QueryFault::Message, err);
             }
@@ -5020,6 +5010,28 @@ impl Inbox {
             .map_or_else(|| self.open_subject.clone(), |row| row.subject.clone())
     }
 
+    fn take_painted_reader(&mut self) -> Option<Arc<LeavingReader>> {
+        let layout = self.painted_reader?;
+        if self.open_thread.is_none()
+            || !self.conv_layout_current
+            || self.session.messages.is_empty()
+        {
+            return None;
+        }
+        Some(Arc::new(LeavingReader {
+            subject: self.shown_subject(),
+            messages: std::mem::take(&mut self.session.messages),
+            offset: f32::from(clamped_offset(&self.conv_scroll)),
+            layout,
+            quotes: self.session.quotes_open.clone(),
+            recipients: self.session.recipients_open.clone(),
+            arrival: self.motion.arrival(self.frame_now),
+            alphas: self.motion.body_alphas(self.frame_now),
+            disclosures: self.motion.disclosures(&self.session, self.frame_now),
+            feedback: self.reader_bodies.painted.clone(),
+        }))
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let started = Instant::now();
         self.web_mail.key_started(started);
@@ -5355,6 +5367,9 @@ impl Inbox {
         }
         if step.read_label_targets {
             self.read_label_targets(cx);
+        }
+        if step.expire_notice {
+            self.expire_action_notice(cx);
         }
         if let Some(edit) = step.triage {
             self.apply_triage(edit, cx);
@@ -6480,7 +6495,10 @@ impl Render for Inbox {
             preview_current,
             quiet_preview: self.quiet_search_preview(),
             match_line: self.search_match_frame(now, preview_current),
-            leaving: self.leaving_reader.clone().map(|reader| (reader, exit)),
+            leaving: self.waiting_all_reader.as_ref().map(|reader| {
+                let dim = motion::progress(reader.dim.as_ref(), now);
+                (reader.snapshot.clone(), motion::lerp(1., 0.65, dim))
+            }),
         };
         self.conv_layout_current = panes.1;
         let agents_animating = self.agents_motion.observe(
@@ -6527,6 +6545,11 @@ impl Render for Inbox {
         let animating = self.motion.tick(now)
             | frame_readout.as_ref().is_some_and(|frame| frame.animating)
             | self.account_arrival.is_some_and(|fade| fade.running(now))
+            | self
+                .waiting_all_reader
+                .as_ref()
+                .and_then(|reader| reader.dim)
+                .is_some_and(|fade| fade.running(now))
             | conv.account_opacity.is_some()
             | link_fading
             | holding_arrival
@@ -6748,6 +6771,12 @@ impl Render for Inbox {
         let leaving_banner = self.motion.leaving_banner(now);
         let recipient_popup = self.search_recipient_popup(window, cx);
         let account_opacity = self.account_opacity(now);
+        let account_blend = self
+            .session
+            .all_inboxes
+            .then(|| accounts::all_inboxes_blend(window, &cx.entity(), cx))
+            .flatten();
+        let reader_account = panes.1.then(|| self.all_reader_account(cx)).flatten();
         let root = shell(
             theme,
             &self.session,
@@ -6761,6 +6790,7 @@ impl Render for Inbox {
                 warm,
                 active_overlay,
                 conv,
+                departing_reader: self.leaving_reader.clone().map(|reader| (reader, exit)),
                 reader,
                 cached_preview,
                 list: ListContent {
@@ -6789,13 +6819,17 @@ impl Render for Inbox {
                 link_preview,
                 recipient_popup,
                 account_opacity,
-                account_header_fade: self.account_arrival.map(|fade| {
-                    let old = self
-                        .account_header_leaving
-                        .as_ref()
-                        .map(|(name, email)| (name.as_str(), email.as_str()));
-                    (old, fade.progress(now))
-                }),
+                account_blend,
+                account_header: AccountHeaderFrame {
+                    owner: reader_account,
+                    fade: self.account_arrival.map(|fade| {
+                        let old = self
+                            .account_header_leaving
+                            .as_ref()
+                            .map(|(name, email)| (name.as_str(), email.as_str()));
+                        (old, fade.progress(now))
+                    }),
+                },
             },
             width,
             (list_width, split_width),
@@ -6954,7 +6988,15 @@ struct Shown<'a> {
     link_preview: reader_links::PreviewFrame,
     recipient_popup: Option<gpui::Deferred>,
     account_opacity: f32,
-    account_header_fade: Option<(Option<(&'a str, &'a str)>, f32)>,
+    account_blend: Option<f32>,
+    account_header: AccountHeaderFrame<'a>,
+    departing_reader: Option<(Arc<LeavingReader>, f32)>,
+}
+
+#[derive(Default)]
+struct AccountHeaderFrame<'a> {
+    owner: Option<String>,
+    fade: Option<(Option<(&'a str, &'a str)>, f32)>,
 }
 
 struct LeavingReader {
@@ -6968,6 +7010,11 @@ struct LeavingReader {
     alphas: HashMap<String, f32>,
     disclosures: Disclosures,
     feedback: Arc<ReaderFeedback>,
+}
+
+struct WaitingReader {
+    snapshot: Arc<LeavingReader>,
+    dim: Option<Transition>,
 }
 
 #[derive(Clone, Copy)]
@@ -7101,29 +7148,37 @@ fn observe_wheel(scroll: ScrollHandle, showing: bool, cx: &mut Context<Inbox>) -
         |_, _, _| (),
         move |_, (), window, _| {
             let mut before = px(0.);
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| match phase {
-                DispatchPhase::Capture => before = clamped_offset(&scroll),
-                DispatchPhase::Bubble => {
-                    let over_reader = showing && scroll.bounds().contains(&event.position);
-                    let moved = clamped_offset(&scroll) != before;
-                    let _ = inbox.update(cx, |inbox, cx| {
-                        if inbox.reveal == Reveal::Preview && inbox.session.overlay == Overlay::None
+            window.on_mouse_event(
+                move |event: &ScrollWheelEvent, phase, window, cx| match phase {
+                    DispatchPhase::Capture => before = clamped_offset(&scroll),
+                    DispatchPhase::Bubble => {
+                        if accounts::active_inbox(window, cx)
+                            .is_some_and(|active| active.downgrade() != inbox)
                         {
-                            inbox.reader_took_over(false);
-                        } else if over_reader && inbox.session.overlay == Overlay::None {
-                            if !moved {
-                                return;
-                            }
-                            inbox.reader_links.clear_hover();
-                            inbox.reader_took_over(false);
-                        } else {
-                            inbox.reveal.cancel_pending();
+                            return;
                         }
-                        inbox.motion.cancel_glides();
-                        cx.notify();
-                    });
-                }
-            });
+                        let over_reader = showing && scroll.bounds().contains(&event.position);
+                        let moved = clamped_offset(&scroll) != before;
+                        let _ = inbox.update(cx, |inbox, cx| {
+                            if inbox.reveal == Reveal::Preview
+                                && inbox.session.overlay == Overlay::None
+                            {
+                                inbox.reader_took_over(false);
+                            } else if over_reader && inbox.session.overlay == Overlay::None {
+                                if !moved {
+                                    return;
+                                }
+                                inbox.reader_links.clear_hover();
+                                inbox.reader_took_over(false);
+                            } else {
+                                inbox.reveal.cancel_pending();
+                            }
+                            inbox.motion.cancel_glides();
+                            cx.notify();
+                        });
+                    }
+                },
+            );
         },
     )
     .absolute()
@@ -7166,16 +7221,19 @@ fn shell(
         link_preview,
         recipient_popup,
         account_opacity,
-        account_header_fade,
+        account_blend,
+        account_header,
+        departing_reader,
     } = shown;
     let frames = conv.frames.clone();
     let same_scope = session.search.is_none()
         && session.folder == folder
         && session.label_scope.as_deref() == label.as_deref();
     let empty_list_pane = motion.empty_list_pane(same_scope, now);
+    // The backdrop blends under the chrome and list. Only the current
+    // conversation paints inside the reader's opaque pane.
     let mut subject = Some(subject);
-    let mut conv = conv;
-    let departing = conv.leaving.take().map(|(reader, opacity)| {
+    let departing = departing_reader.map(|(reader, opacity)| {
         let layout = reader.layout;
         let frame = ConvFrame {
             leaving: Some((reader, opacity)),
@@ -7283,7 +7341,9 @@ fn shell(
         .size_full()
         .flex()
         .flex_col()
-        .bg(rgb(theme.background))
+        .when(account_blend.is_none(), |root| {
+            root.bg(rgb(theme.background))
+        })
         .text_color(rgb(theme.foreground))
         .text_size(px(theme.ui_px))
         .font_family_opt(theme.ui_family.clone())
@@ -7301,18 +7361,21 @@ fn shell(
                 .size_0(),
             )
         })
-        .child(match &session.search {
-            Some(search) => search::header(&theme, search, session, width, window, cx),
-            None => header(
-                &theme,
-                session,
-                (&folder, label.as_deref()),
-                motion,
-                now,
-                (width, window),
-                account_header_fade,
-            ),
-        })
+        .child(
+            match &session.search {
+                Some(search) => search::header(&theme, search, session, width, window, cx),
+                None => header(
+                    &theme,
+                    session,
+                    (&folder, label.as_deref()),
+                    motion,
+                    now,
+                    (width, window),
+                    account_header,
+                ),
+            }
+            .opacity(account_blend.unwrap_or(1.)),
+        )
         .children(recipient_popup)
         .child(
             div()
@@ -7341,6 +7404,9 @@ fn shell(
                                 .flex_none()
                                 .w(px(reader.left))
                                 .overflow_hidden()
+                                .when_some(account_blend, |list, blend| {
+                                    list.bg(rgb(theme.background)).opacity(blend)
+                                })
                                 .child(
                                     div()
                                         .absolute()
@@ -7368,7 +7434,12 @@ fn shell(
                         )
                     } else {
                         row.child(entering(
-                            list.opacity(empty_list_pane * account_opacity),
+                            list.opacity(
+                                empty_list_pane * account_opacity * account_blend.unwrap_or(1.),
+                            )
+                            .when(account_blend.is_some(), |list| {
+                                list.bg(rgb(theme.background))
+                            }),
                             list_entry,
                         ))
                     }
@@ -7411,7 +7482,10 @@ fn shell(
                                 &conv,
                                 window,
                                 cx,
-                            ),
+                            )
+                            .when(account_blend.is_some(), |reader| {
+                                reader.bg(rgb(theme.background))
+                            }),
                             conv_entry,
                         ))
                     },
@@ -7457,6 +7531,7 @@ fn shell(
                 width,
                 window,
             )
+            .opacity(account_blend.unwrap_or(1.))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|inbox, _, _, cx| {
@@ -7749,7 +7824,7 @@ fn header(
     motion: &mut InboxMotion,
     now: Instant,
     (width, window): (f32, &Window),
-    account_fade: Option<(Option<(&str, &str)>, f32)>,
+    account_frame: AccountHeaderFrame<'_>,
 ) -> gpui::Div {
     const PAD: f32 = 16.;
     const FOLDER_GAP: f32 = 24.;
@@ -7927,12 +8002,11 @@ fn header(
             },
         )
     };
-    let owner = (session.all_inboxes
-        && present::visible_panes(width, session.pane, session.full_width).1
-        && !session.messages.is_empty())
-    .then(|| reader_account(&session.account_name, &session.account_email));
     let account_text = if session.all_inboxes {
-        (all_inboxes::TITLE, owner.as_deref().unwrap_or_default())
+        (
+            all_inboxes::TITLE,
+            account_frame.owner.as_deref().unwrap_or_default(),
+        )
     } else {
         (
             session.account_name.as_str(),
@@ -7951,7 +8025,7 @@ fn header(
     } else {
         (account, [1.; 2])
     };
-    let (account_opacities, leaving_account) = match account_fade {
+    let (account_opacities, leaving_account) = match account_frame.fade {
         Some((Some(old), shown)) if old != account_text => (
             account_opacities.map(|value| value * shown),
             Some(fit_account(old, current_width).render(theme, COUNT_GAP, [1. - shown; 2])),
@@ -13647,14 +13721,14 @@ fn status_bar(
             .hint
             .as_ref()
             .map(|(key, suffix)| (key.as_str(), *suffix));
-        // The wide status label owns the hint through its transition. In
-        // the narrow shared cell, fit the notice with room for an active
-        // or fading hint.
+        // The wide status label owns the hint through its transition.
+        // A plain notice takes over the narrow cell on its own.
         let own_details = toast.details && (narrow || !status_has_details);
-        let reserve_details = own_details || (narrow && status_has_details);
+        let share_details = narrow && (toast.alert || toast.label.is_some() || hint.is_some());
+        let reserve_details = own_details || (share_details && status_has_details);
         let shown_details = if own_details {
             1.0
-        } else if narrow {
+        } else if share_details {
             details_opacity
         } else {
             0.0
@@ -14745,7 +14819,7 @@ fn folder_picker(
                     } else {
                         theme.dimmed
                     };
-                    let detail_color = if accounts {
+                    let detail_color = if accounts || choice.unavailable {
                         theme::account_detail_color(
                             detail_color,
                             if selected {
@@ -16469,6 +16543,35 @@ mod tests {
         assert_ne!(fitted, with_details);
     }
 
+    #[test]
+    fn a_narrow_move_notice_does_not_show_an_unrelated_sync_details_hint() {
+        use super::{StatusLabel, StatusLabels};
+        use crate::model::{Session, SyncFailure};
+
+        let theme = crate::theme::load();
+        let mut session = Session::new(
+            "Demo",
+            "demo@example.test",
+            SyncKind::Failed(SyncFailure {
+                kind: fell_core::SyncFailureKind::Unreachable,
+                bridge: false,
+                detail: "Connection refused".into(),
+                recovery: None,
+            }),
+            Default::default(),
+        );
+        let notice = "Clients is only in Studio · select mail from there";
+        session.show_toast(notice, false);
+
+        let status = StatusLabel::new(&theme, &session, None, 490.);
+        assert!(status.details);
+        let frame =
+            StatusLabels::default().update(status, motion::Motion::new(false), Instant::now());
+        let (text, suffixes) = draw_status_notice(&theme, &session, frame, 490.);
+        assert!(text == notice || text == "Clients is only in Studio");
+        assert_eq!(suffixes, 0);
+    }
+
     fn draw_status_notice(
         theme: &crate::theme::Theme,
         session: &crate::model::Session,
@@ -17665,7 +17768,7 @@ mod tests {
                                 &mut motion,
                                 at + Duration::from_millis(60),
                                 (width, window),
-                                None,
+                                super::AccountHeaderFrame::default(),
                             )
                         }),
                     )

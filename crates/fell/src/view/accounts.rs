@@ -9,14 +9,16 @@ use fell_core::compose::AccountDraftRemoval;
 use futures::{FutureExt as _, StreamExt as _, channel::oneshot, future::Shared};
 use gpui::{App, Context, Entity, IntoElement, Render, Window, div, prelude::*, rgb};
 
-use super::all_inboxes::{AllInboxes, TITLE, UndoEntry};
+use super::all_inboxes::{AllInboxes, TITLE, UndoEntry, row_id};
 use super::{Action, QueryFault, ReadIntent, present};
 use super::{
     DRAFT_MAILBOX_UNAVAILABLE, ExternalCompose, FontOpt, Inbox, InboxWindow, Onboarding, mailbox,
 };
 use crate::inbox_motion::Layer;
 use crate::model::settings::AccountRemovalKind;
-use crate::model::{ALL_INBOXES, Overlay, PickerChoice, SyncKind, TOGGLE_ALL_INBOXES};
+use crate::model::{
+    ALL_INBOXES, FolderIntent, Overlay, PickerChoice, SyncKind, TOGGLE_ALL_INBOXES,
+};
 use crate::motion::{self, Transition};
 
 pub(super) fn held_changes_label(count: usize) -> String {
@@ -41,6 +43,8 @@ pub(super) struct AccountWindow {
     pub(super) replacement: Option<Replacement>,
     picker_clock: motion::Clock,
     picker_exit: Option<PickerExit>,
+    account_exit: Option<(Entity<Inbox>, Transition)>,
+    temporary_account: Option<(ReturnToAll, gpui::Subscription)>,
     active_changed: (oneshot::Sender<()>, Shared<oneshot::Receiver<()>>),
     _compose_listener: Option<gpui::Task<()>>,
 }
@@ -57,6 +61,25 @@ struct PickerExit {
     height: Option<f32>,
     fade: Transition,
     settings: Option<super::settings::FrozenAccounts>,
+}
+
+enum TemporaryView {
+    Settings,
+    Search,
+    FolderPicker(FolderIntent),
+}
+
+struct ReturnToAll {
+    entry: String,
+    opened: TemporaryView,
+    folder: String,
+    label: Option<String>,
+}
+
+enum Activation {
+    Switch { confirmed_with_enter: bool },
+    Temporary(Option<super::all_inboxes::ListPosition>),
+    ReturnToAll,
 }
 
 #[derive(Clone)]
@@ -110,6 +133,8 @@ impl AccountWindow {
             replacement: None,
             picker_clock: motion::Clock::default(),
             picker_exit: None,
+            account_exit: None,
+            temporary_account: None,
             active_changed: Self::active_signal(),
             _compose_listener: Self::watch_compose(window, cx),
         };
@@ -345,6 +370,10 @@ impl AccountWindow {
             });
             if active && !self.all_inboxes_active() {
                 self.active = entity.clone();
+                // The reloaded view inherited the open overlay or search.
+                if let Some((return_to, _)) = self.temporary_account.take() {
+                    self.watch_temporary_account(return_to, window, cx);
+                }
                 self.signal_active_changed();
                 self.focus(window, cx);
             }
@@ -440,6 +469,7 @@ impl AccountWindow {
                 let startup =
                     mailbox::startup_for(None, false, None, Err("No account configured".into()));
                 self.active = cx.new(|cx| Inbox::with_startup(startup, false, Some(window), cx));
+                self.temporary_account = None;
                 self.signal_active_changed();
                 self.focus(window, cx);
                 switched = true;
@@ -992,14 +1022,15 @@ impl AccountWindow {
 
     fn all_inboxes_view(
         &mut self,
+        previous: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Inbox>> {
         if self.catalog.configs().count() < 2 {
             return None;
         }
-        let previous = self.active_id.clone()?;
         let members = self.all_inboxes_members();
+        let selected = self.all_inboxes_entry_row(cx);
         let view = self.all_inboxes.get_or_insert_with(|| {
             let source = self.active.read(cx);
             let startup = mailbox::Startup {
@@ -1028,6 +1059,7 @@ impl AccountWindow {
             let all = inbox.all_inboxes.as_mut().expect("merged inbox");
             all.previous = previous;
             all.members = members;
+            let first_entry = !all.entered;
             all.reset_reader();
             inbox.bind_all_reader(cx);
             let first_page =
@@ -1035,6 +1067,9 @@ impl AccountWindow {
             if first_page {
                 inbox.session.loading = true;
                 inbox.session.clear_query_fault(QueryFault::Folder);
+                if first_entry {
+                    inbox.session.cursor_id = selected;
+                }
             }
             inbox.request_threads(
                 ReadIntent {
@@ -1046,6 +1081,107 @@ impl AccountWindow {
             );
         });
         Some(view.clone())
+    }
+
+    fn all_inboxes_entry_row(&self, cx: &App) -> Option<String> {
+        let source = self.active.read(cx);
+        let id = source.session.cursor_id.as_ref()?;
+        Some(row_id(&source.account_id, &fell_core::ThreadId(id.clone())))
+    }
+
+    fn enter_all_inboxes(
+        &mut self,
+        confirmed_with_enter: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.all_inboxes_active() {
+            return;
+        }
+        let Some(previous) = self.active_id.clone() else {
+            return;
+        };
+        if let Some(next) = self.all_inboxes_view(previous, window, cx) {
+            self.pending_all_inboxes = Some(confirmed_with_enter);
+            self.finish_all_inboxes_entry(next, window, cx);
+        }
+    }
+
+    fn watch_temporary_account(
+        &mut self,
+        return_to: ReturnToAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subscription = cx.observe_in(&self.active, window, |view, account, window, cx| {
+            let Some((return_to, _)) = &view.temporary_account else {
+                return;
+            };
+            let session = &account.read(cx).session;
+            let still_open = match return_to.opened {
+                TemporaryView::Settings => session.overlay != Overlay::None,
+                TemporaryView::Search => session.search.is_some(),
+                TemporaryView::FolderPicker(intent) => {
+                    session.overlay == Overlay::Folders && session.folder_intent == intent
+                }
+            };
+            if still_open {
+                return;
+            }
+            let same_scope =
+                session.folder == return_to.folder && session.label_scope == return_to.label;
+            let previous = view
+                .views
+                .contains_key(&return_to.entry)
+                .then(|| return_to.entry.clone());
+            view.temporary_account = None;
+            // A committed folder or label is an explicit account navigation.
+            if same_scope {
+                view.resume_all_inboxes(previous, window, cx);
+            }
+        });
+        self.temporary_account = Some((return_to, subscription));
+    }
+
+    fn resume_all_inboxes(
+        &mut self,
+        previous: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog.configs().count() < 2 {
+            return;
+        }
+        let Some(merged) = self.all_inboxes.clone() else {
+            return;
+        };
+        let previous = previous.or_else(|| self.active_id.clone());
+        let members = self.all_inboxes_members();
+        merged.update(cx, |inbox, _| {
+            let all = inbox.all_inboxes.as_mut().expect("merged inbox");
+            if let Some(previous) = previous {
+                all.previous = previous;
+            }
+            all.members = members;
+        });
+        // Return input to the already drawn view while any new mail is read.
+        self.activate(
+            ALL_INBOXES,
+            merged.clone(),
+            Activation::ReturnToAll,
+            window,
+            cx,
+        );
+        merged.update(cx, |inbox, cx| {
+            inbox.bind_all_reader(cx);
+            inbox.request_threads(
+                ReadIntent {
+                    refresh_open: true,
+                    ..ReadIntent::default()
+                },
+                cx,
+            );
+        });
     }
 
     fn finish_all_inboxes_entry(
@@ -1070,6 +1206,21 @@ impl AccountWindow {
             self.notice(error, true, cx);
             return;
         }
+        if inbox.all_inboxes.as_ref().is_some_and(|all| !all.entered) {
+            let selected = self
+                .all_inboxes_entry_row(cx)
+                .filter(|id| inbox.session.threads.iter().any(|row| row.id == *id))
+                .or_else(|| inbox.session.threads.first().map(|row| row.id.clone()));
+            if let Some(id) = selected.filter(|id| inbox.session.cursor_id.as_ref() != Some(id)) {
+                merged.update(cx, |inbox, cx| {
+                    inbox.session.select_if_present(&id);
+                    inbox.scroll_list_to_cursor();
+                    inbox.request_messages(true, cx);
+                    cx.notify();
+                });
+                return;
+            }
+        }
         let width = f32::from(window.viewport_size().width);
         if present::visible_panes(width, inbox.session.pane, inbox.session.full_width).1
             && inbox.open_thread != inbox.session.cursor_id
@@ -1079,13 +1230,19 @@ impl AccountWindow {
         }
         self.pending_all_inboxes = None;
         merged.update(cx, |inbox, cx| {
-            inbox
-                .all_inboxes
-                .as_mut()
-                .expect("merged inbox")
-                .remember_positions(cx);
+            let all = inbox.all_inboxes.as_mut().expect("merged inbox");
+            all.entered = true;
+            all.remember_positions(cx);
         });
-        self.activate(ALL_INBOXES, merged, confirmed_with_enter, window, cx);
+        self.activate(
+            ALL_INBOXES,
+            merged,
+            Activation::Switch {
+                confirmed_with_enter,
+            },
+            window,
+            cx,
+        );
     }
 
     pub fn switch(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1110,21 +1267,21 @@ impl AccountWindow {
         } else {
             id
         });
-        let next = if id == ALL_INBOXES {
-            if self.all_inboxes_active() {
-                return;
-            }
-            let Some(next) = self.all_inboxes_view(window, cx) else {
-                return;
-            };
-            self.pending_all_inboxes = Some(confirmed_with_enter);
-            self.finish_all_inboxes_entry(next, window, cx);
+        if id == ALL_INBOXES {
+            self.enter_all_inboxes(confirmed_with_enter, window, cx);
             return;
-        } else {
-            self.views.get(id).cloned()
-        };
+        }
+        let next = self.views.get(id).cloned();
         if let Some(next) = next.filter(|next| *next != self.active) {
-            self.activate(id, next, confirmed_with_enter, window, cx);
+            self.activate(
+                id,
+                next,
+                Activation::Switch {
+                    confirmed_with_enter,
+                },
+                window,
+                cx,
+            );
         }
     }
 
@@ -1132,10 +1289,11 @@ impl AccountWindow {
         &mut self,
         id: &str,
         next: Entity<Inbox>,
-        confirmed_with_enter: bool,
+        activation: Activation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.temporary_account = None;
         let restore = self
             .active
             .read(cx)
@@ -1151,34 +1309,55 @@ impl AccountWindow {
             )
         });
         let outgoing = self.active.clone();
-        self.picker_clock.idle();
-        let fade_now = self.picker_clock.now();
-        self.picker_exit = outgoing.update(cx, |inbox, _| {
+        let outgoing_motion = outgoing.read(cx).motion.motion;
+        let crossfade = id == ALL_INBOXES && outgoing_motion.enabled();
+        let outgoing_reader = crossfade
+            .then(|| {
+                let inbox = outgoing.read(cx);
+                inbox
+                    .open_thread
+                    .as_ref()
+                    .map(|id| row_id(&inbox.account_id, &fell_core::ThreadId(id.clone())))
+            })
+            .flatten();
+        let (restore, confirmed_with_enter, returning_to_all) = match activation {
+            Activation::Switch {
+                confirmed_with_enter,
+            } => (restore, confirmed_with_enter, false),
+            Activation::Temporary(position) => (position.or(restore), false, false),
+            Activation::ReturnToAll => (restore, false, true),
+        };
+        let picker = outgoing.update(cx, |inbox, _| {
             let now = inbox.motion.clock.now();
-            let layer = inbox.motion.settle_account_switch(&inbox.session, now);
-            let settings = (inbox.session.overlay == Overlay::Settings)
+            let layer = inbox
+                .motion
+                .settle_account_switch(&inbox.session, now, returning_to_all);
+            let settings = layer
+                .as_ref()
+                .is_some_and(|(layer, _)| layer.is_settings())
                 .then(|| inbox.settings_view.freeze_accounts());
             inbox.session.cancel_read_delay();
             if inbox.session.overlay != Overlay::None {
                 inbox.session.dismiss_overlay();
             }
             inbox.window_active = false;
+            inbox.dragging = false;
+            if crossfade {
+                inbox.frames = None;
+            }
             if let Some(queue) = &inbox.notifications {
                 queue.set_viewing(false);
             }
-            let fade = inbox.motion.motion.start(motion::FADE, fade_now);
-            layer.zip(fade).map(|((layer, height), fade)| PickerExit {
-                outgoing: outgoing.clone(),
-                layer,
-                height,
-                fade,
-                settings,
-            })
+            layer.map(|(layer, height)| (layer, height, settings))
         });
         self.active = next;
-        if id != ALL_INBOXES {
-            self.active_id = Some(id.to_owned());
-        }
+        self.active_id = Some(
+            self.active
+                .read(cx)
+                .all_inboxes
+                .as_ref()
+                .map_or_else(|| id.to_owned(), |all| all.previous.clone()),
+        );
         self.signal_active_changed();
         self.active.update(cx, |inbox, cx| {
             inbox.frames = frames;
@@ -1191,14 +1370,43 @@ impl AccountWindow {
                 confirmed_with_enter.then(|| super::AccountSwitchEnterGuard::new(now));
             inbox.account_header_leaving = header_leaving;
             if inbox.session.all_inboxes {
-                // The account fade already brings in the rows read offscreen.
                 inbox.motion.list = None;
             }
-            inbox.start_account_arrival(now);
+            if crossfade {
+                // The window blends the full views on a single clock.
+                inbox.settle_motion();
+                inbox.motion.end_key();
+                inbox.account_arrival = None;
+                inbox.account_reader_arrival = (outgoing_reader != inbox.open_thread)
+                    .then(|| {
+                        inbox
+                            .motion
+                            .motion
+                            .start(motion::FADE, inbox.motion.clock.now())
+                            .map(super::AccountReaderArrival::Fading)
+                    })
+                    .flatten();
+            } else {
+                inbox.start_account_arrival(now);
+            }
             cx.notify();
         });
         self.focus(window, cx);
         self.update_choices(true, cx);
+        self.picker_clock.idle();
+        let fade = outgoing_motion.start(motion::FADE, self.picker_clock.now());
+        self.account_exit = fade
+            .filter(|_| crossfade)
+            .map(|fade| (outgoing.clone(), fade));
+        self.picker_exit = picker
+            .zip(fade)
+            .map(|((layer, height, settings), fade)| PickerExit {
+                outgoing,
+                layer,
+                height,
+                fade,
+                settings,
+            });
         cx.notify();
     }
 
@@ -1285,7 +1493,19 @@ impl AccountWindow {
 
 impl Render for AccountWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let picker_opacity = self.picker_opacity(Instant::now());
+        let real = Instant::now();
+        let picker_opacity = self.picker_opacity(real);
+        let now = self.picker_clock.at(real);
+        self.account_exit = self
+            .account_exit
+            .take()
+            .filter(|(_, fade)| fade.running(now));
+        if self.account_exit.is_some() || self.picker_exit.is_some() {
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = entity.update(cx, |_, cx| cx.notify());
+            });
+        }
         let theme = &self.active.read(cx).theme;
         let (background, foreground, ui_px, ui_family) = (
             theme.background,
@@ -1304,10 +1524,6 @@ impl Render for AccountWindow {
                 },
                 opacity,
             )| {
-                let entity = cx.entity().downgrade();
-                window.on_next_frame(move |_, cx| {
-                    let _ = entity.update(cx, |_, cx| cx.notify());
-                });
                 outgoing.update(cx, |inbox, cx| {
                     layer.swap(&mut inbox.session);
                     let height = height.map(|height| motion::snap(height, window.scale_factor()));
@@ -1367,7 +1583,23 @@ impl Render for AccountWindow {
             .text_color(rgb(foreground))
             .text_size(gpui::px(ui_px))
             .font_family_opt(ui_family)
-            .child(self.active.clone())
+            .capture_key_down(cx.listener(|root, _: &gpui::KeyDownEvent, _, cx| {
+                if root.account_exit.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .children(self.account_exit.as_ref().map(|(outgoing, _)| {
+                let cached =
+                    gpui::AnyView::from(outgoing.clone()).cached(div().size_full().style().clone());
+                div().absolute().inset_0().child(cached)
+            }))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .when(self.account_exit.is_some(), |active| active.occlude())
+                    .child(self.active.clone()),
+            )
             .children(picker)
     }
 }
@@ -1416,16 +1648,53 @@ pub(super) fn perform_in_account(action: Action, window: &mut Window, cx: &mut A
             let id = all
                 .account_for(current.session.cursor_id.as_deref())
                 .to_owned();
-            view.switch(&id, window, cx);
-            if view.all_inboxes_active() {
+            let Some(account) = view.views.get(&id).cloned() else {
                 return;
-            }
+            };
+            let position = current
+                .session
+                .cursor_id
+                .as_deref()
+                .and_then(super::all_inboxes::owner_and_thread)
+                .map(|(_, thread)| thread)
+                .filter(|thread| {
+                    account
+                        .read(cx)
+                        .session
+                        .threads
+                        .iter()
+                        .any(|row| row.id == thread.as_str())
+                })
+                .map(|thread| super::all_inboxes::ListPosition::new(thread.0));
+            let entry = all.previous.clone();
+            view.activate(&id, account, Activation::Temporary(position), window, cx);
             view.active.update(cx, |inbox, cx| {
                 let before = inbox.before_step();
                 let rows = inbox.page_rows();
                 let step = inbox.session.perform(action, rows);
                 inbox.apply_step(step, before, cx);
             });
+            let session = &view.active.read(cx).session;
+            let opened = match action {
+                Action::Settings | Action::Setting(_) if session.overlay == Overlay::Settings => {
+                    TemporaryView::Settings
+                }
+                Action::FolderPicker | Action::LabelList if session.overlay == Overlay::Folders => {
+                    TemporaryView::FolderPicker(session.folder_intent)
+                }
+                Action::Search if session.search.is_some() => TemporaryView::Search,
+                _ => return,
+            };
+            view.watch_temporary_account(
+                ReturnToAll {
+                    entry,
+                    opened,
+                    folder: session.folder.clone(),
+                    label: session.label_scope.clone(),
+                },
+                window,
+                cx,
+            );
         });
     }
 }
@@ -1446,6 +1715,16 @@ pub(super) fn active_inbox(window: &Window, cx: &App) -> Option<Entity<Inbox>> {
         .flatten()
         .map(|root| root.read(cx).active())
         .or_else(|| window.root::<Inbox>().flatten())
+}
+
+pub(super) fn all_inboxes_blend(window: &Window, inbox: &Entity<Inbox>, cx: &App) -> Option<f32> {
+    let root = window.root::<AccountWindow>().flatten()?;
+    let view = root.read(cx);
+    let (_, fade) = view
+        .account_exit
+        .as_ref()
+        .filter(|_| view.active == *inbox)?;
+    Some(1.0 - fade.remaining(view.picker_clock.at(Instant::now())))
 }
 
 pub(super) fn change_held_writes(id: &str, resend: bool, window: &Window, cx: &App) {
@@ -2399,6 +2678,171 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn all_inboxes_entry_and_temporary_views_keep_the_selection() {
+        use crate::keymap::KeyId;
+
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = TestAppContext::single();
+        let (_, window, stores) = all_inboxes_fixture(&mut app, &["mail", "work"]);
+        let selected = window
+            .update(&mut app, |view, window, cx| {
+                let id = view.active.update(cx, |inbox, _| {
+                    let id = inbox.session.threads[2].id.clone();
+                    assert!(inbox.session.select_if_present(&id));
+                    row_id(&inbox.account_id, &fell_core::ThreadId(id))
+                });
+                view.switch(ALL_INBOXES, window, cx);
+                id
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        let selected = window
+            .update(&mut app, |view, _, cx| {
+                assert!(view.all_inboxes_active());
+                view.active.update(cx, |inbox, cx| {
+                    assert_eq!(inbox.session.cursor_id.as_ref(), Some(&selected));
+                    assert_eq!(inbox.open_thread.as_ref(), Some(&selected));
+                    let subject = inbox.shown_subject();
+                    inbox.painted_reader = Some(super::super::ReaderLayout {
+                        columns: super::super::ReaderColumns::split(740.),
+                        left: 430.,
+                        focus: 0.,
+                        message_cursor: inbox.session.message_cursor,
+                    });
+                    inbox.conv_layout_current = true;
+                    let row = inbox
+                        .session
+                        .threads
+                        .iter()
+                        .filter(|row| row.account_label.as_deref() == Some("work"))
+                        .nth(1)
+                        .unwrap()
+                        .id
+                        .clone();
+                    assert!(inbox.session.select_if_present(&row));
+                    assert_eq!(
+                        inbox.all_reader_account(cx).as_deref(),
+                        Some("work · work@example.test")
+                    );
+                    inbox.request_messages(true, cx);
+                    let waiting = inbox.waiting_all_reader.as_ref().unwrap();
+                    assert_eq!(waiting.snapshot.subject, subject);
+                    assert!(!waiting.snapshot.messages.is_empty());
+                    assert!(inbox.session.messages.is_empty());
+                    row
+                })
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, _, cx| {
+                let inbox = view.active.read(cx);
+                assert_eq!(inbox.open_thread.as_ref(), Some(&selected));
+                assert!(inbox.waiting_all_reader.is_none());
+            })
+            .unwrap();
+
+        for action in [
+            Action::Settings,
+            Action::Search,
+            Action::FolderPicker,
+            Action::LabelList,
+        ] {
+            window
+                .update(&mut app, |view, _, cx| {
+                    view.active.update(cx, |inbox, cx| {
+                        let before = inbox.before_step();
+                        let step = inbox.session.perform(action, 10);
+                        inbox.apply_step(step, before, cx);
+                    });
+                })
+                .unwrap();
+            app.run_until_parked();
+            window
+                .update(&mut app, |view, _, cx| {
+                    let (_, thread) =
+                        super::super::all_inboxes::owner_and_thread(&selected).unwrap();
+                    if action != Action::Search {
+                        assert_eq!(
+                            view.active.read(cx).session.cursor_id.as_deref(),
+                            Some(thread.as_str())
+                        );
+                    }
+                })
+                .unwrap();
+            let held = if action == Action::Settings {
+                window
+                    .update(&mut app, |view, _, cx| {
+                        view.active.update(cx, |inbox, cx| {
+                            let before = inbox.before_step();
+                            let step = inbox.session.on_key(KeyId::Char(':'), 10);
+                            inbox.apply_step(step, before, cx);
+                        });
+                    })
+                    .unwrap();
+                app.run_until_parked();
+                let (entered, wait) = std::sync::mpsc::channel();
+                let (release, blocked) = std::sync::mpsc::channel();
+                let reply = stores["work"].call(move |_| {
+                    entered.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Some((release, reply))
+            } else {
+                None
+            };
+            window
+                .update(&mut app, |view, _, cx| {
+                    assert_eq!(view.active, view.views["work"]);
+                    view.active.update(cx, |inbox, cx| {
+                        if action == Action::Search {
+                            inbox
+                                .web_mail
+                                .preferences
+                                .insert("sender@example.test".into(), (None, false));
+                        }
+                        for _ in 0..2 {
+                            if inbox.session.overlay == Overlay::None
+                                && inbox.session.search.is_none()
+                            {
+                                break;
+                            }
+                            let before = inbox.before_step();
+                            let step = inbox.session.on_key(KeyId::Escape, 10);
+                            inbox.apply_step(step, before, cx);
+                        }
+                    });
+                })
+                .unwrap();
+            app.run_until_parked();
+            window
+                .update(&mut app, |view, _, cx| {
+                    assert!(view.all_inboxes_active(), "{action:?}");
+                    assert_eq!(view.active_id.as_deref(), Some("mail"));
+                    let inbox = view.active.read(cx);
+                    assert_eq!(inbox.session.cursor_id.as_ref(), Some(&selected));
+                    assert_eq!(inbox.open_thread.as_ref(), Some(&selected));
+                    assert!(inbox.waiting_all_reader.is_none());
+                    if action == Action::Search {
+                        assert_eq!(
+                            inbox.web_mail.preferences.get("sender@example.test"),
+                            Some(&(None, false))
+                        );
+                    }
+                })
+                .unwrap();
+            if let Some((release, reply)) = held {
+                release.send(()).unwrap();
+                futures::executor::block_on(reply).unwrap();
+            }
+            settle_inbox_reads(&mut app, &stores);
+        }
+    }
+
+    #[test]
     fn merged_entry_waits_for_account_edits_and_remembers_the_live_cursor() {
         use super::super::all_inboxes::row_id;
 
@@ -3060,6 +3504,138 @@ pub(super) mod tests {
             .unwrap();
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LabelLookup {
+        Labelled,
+        Unlabelled,
+        Missing,
+    }
+
+    #[test]
+    fn merged_label_picker_keeps_marks_and_targets_when_one_store_stops() {
+        check_merged_label_lookup(LabelLookup::Labelled);
+    }
+
+    #[test]
+    fn merged_label_picker_can_label_unlabelled_mail_when_one_store_stops() {
+        check_merged_label_lookup(LabelLookup::Unlabelled);
+    }
+
+    #[test]
+    fn merged_label_picker_distinguishes_an_empty_read_from_total_failure() {
+        check_merged_label_lookup(LabelLookup::Missing);
+    }
+
+    fn check_merged_label_lookup(lookup: LabelLookup) {
+        use super::super::{StoreClient, all_inboxes::owner_and_thread};
+        use fell_core::{AccountId, LabelChange, Store, ThreadId};
+
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = TestAppContext::single();
+        let (_, window, stores) = all_inboxes_fixture(&mut app, &["mail", "work"]);
+        let (send, _events) = futures::channel::mpsc::unbounded();
+        let (stopped, ready) = StoreClient::spawn(|| (Store::open_in_memory().unwrap(), ()), send);
+        futures::executor::block_on(ready).unwrap();
+        stopped.stop().unwrap().join().unwrap();
+
+        let mail = AccountId("mail".into());
+        let thread = window
+            .update(&mut app, |view, window, cx| {
+                let thread = view.views["mail"]
+                    .read(cx)
+                    .session
+                    .cursor_id
+                    .clone()
+                    .unwrap();
+                view.switch(ALL_INBOXES, window, cx);
+                ThreadId(thread)
+            })
+            .unwrap();
+        if lookup == LabelLookup::Labelled {
+            let account = mail.clone();
+            let thread = thread.clone();
+            futures::executor::block_on(stores["mail"].call(move |store| {
+                store
+                    .label_threads(&account, &[thread], LabelChange::Add("Follow up".into()))
+                    .unwrap();
+            }))
+            .unwrap();
+        }
+        let selected = row_id(&mail, &thread);
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, _, cx| {
+                view.views["work"].update(cx, |inbox, _| inbox.store = stopped);
+                view.active.update(cx, |inbox, cx| {
+                    inbox.session.set_labels(vec!["Follow up".into()]);
+                    let other = inbox
+                        .session
+                        .threads
+                        .iter()
+                        .find(|row| owner_and_thread(&row.id).unwrap().0.as_str() == "work")
+                        .unwrap();
+                    inbox
+                        .session
+                        .picked
+                        .insert(other.id.clone(), other.subject.clone());
+                    let target = if lookup == LabelLookup::Missing {
+                        // The marked thread went away after the list was read.
+                        row_id(&mail, &ThreadId("missing thread".into()))
+                    } else {
+                        selected.clone()
+                    };
+                    inbox.session.picked.insert(target, "Selected mail".into());
+                    let before = inbox.before_step();
+                    let step = inbox.session.perform(Action::Label, 10);
+                    inbox.apply_step(step, before, cx);
+                });
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, _, cx| {
+                view.active.update(cx, |inbox, cx| {
+                    assert_eq!(
+                        inbox.session.status_notice().unwrap().text,
+                        "Labels unavailable · work"
+                    );
+                    if lookup == LabelLookup::Missing {
+                        assert!(!inbox.session.label_picker_active());
+                        return;
+                    }
+                    assert!(inbox.session.label_picker_active());
+                    let choices = inbox.session.picker_choices();
+                    let choice = choices
+                        .iter()
+                        .find(|choice| choice.name == "Follow up")
+                        .unwrap();
+                    let labelled = lookup == LabelLookup::Labelled;
+                    assert_eq!(choice.mark, labelled.then_some("✓"));
+                    let before = inbox.before_step();
+                    let step = inbox.session.confirm_folder();
+                    let edit = step.labels.as_ref().unwrap();
+                    assert_eq!(edit.ids, [selected]);
+                    assert_eq!(edit.add, !labelled);
+                    inbox.apply_step(step, before, cx);
+                });
+            })
+            .unwrap();
+        if lookup != LabelLookup::Missing {
+            settle_inbox_reads(&mut app, &stores);
+            let has_label = futures::executor::block_on(stores["mail"].call(move |store| {
+                store
+                    .thread_labels(&mail, std::slice::from_ref(&thread.0))
+                    .unwrap()[&thread.0]
+                    .labels
+                    .contains("Follow up")
+            }))
+            .unwrap();
+            assert_eq!(has_label, lookup == LabelLookup::Unlabelled);
+        }
+    }
+
     #[test]
     fn all_inboxes_move_lists_unshared_folders_without_selecting_them() {
         use crate::keymap::KeyId;
@@ -3121,6 +3697,10 @@ pub(super) mod tests {
                     assert_eq!(choices[0].title, "Clients");
                     assert_eq!(choices[0].detail.as_deref(), Some("only in work"));
                     assert!(inbox.session.confirm_folder().move_edit.is_none());
+                    assert_eq!(
+                        inbox.session.status_notice().unwrap().text,
+                        "Clients is only in work · select mail from there"
+                    );
                     assert_eq!(inbox.session.overlay, Overlay::Folders);
                     assert_eq!(inbox.session.picked.len(), 2);
                 })
