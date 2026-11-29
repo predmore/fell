@@ -86,9 +86,10 @@ clone_reclaim_lock() {
     rmdir "$lock" 2>/dev/null || true
     return 0
   fi
-  # mv -n does not replace a pid that landed after this claim was taken.
+  # macOS mv -n checks the destination, then rename()s, so a pid created
+  # between those calls is replaced. noclobber is one exclusive create.
   if [[ -d $lock ]]; then
-    mv -n "$claim" "$lock/pid" 2>/dev/null || true
+    (set -o noclobber; cat "$claim" > "$lock/pid") 2>/dev/null || true
   fi
   rm -f "$claim"
   return 1
