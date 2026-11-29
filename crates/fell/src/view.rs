@@ -9550,7 +9550,7 @@ fn shape_ui_line(
     color: Option<u32>,
 ) -> Option<gpui::ShapedLine> {
     let style = LineStyle::new(window, style, weight, color);
-    shape_cached_line(window, &style, style.fingerprint(), text)
+    shape_cached_line(window, &style, style.fingerprint(), text).map(|line| line.line.clone())
 }
 
 fn shape_cached_line(
@@ -9558,7 +9558,7 @@ fn shape_cached_line(
     style: &LineStyle,
     style_hash: u64,
     text: &str,
-) -> Option<gpui::ShapedLine> {
+) -> Option<Rc<MeasuredLine>> {
     if text.is_empty() {
         return None;
     }
@@ -9574,16 +9574,19 @@ fn shape_cached_line(
         underline: style.underline,
         strikethrough: style.strikethrough,
     };
-    let line = window.text_system().shape_line(
-        SharedString::new(text),
-        px(f32::from_bits(style.size)),
-        &[run],
-        None,
-    );
+    let line = Rc::new(MeasuredLine {
+        line: window.text_system().shape_line(
+            SharedString::new(text),
+            px(f32::from_bits(style.size)),
+            &[run],
+            None,
+        ),
+        cuts: OnceCell::new(),
+    });
     SHAPED.with(|lines| {
         lines
             .borrow_mut()
-            .insert(key, line.text.clone(), line.clone())
+            .insert(key, line.line.text.clone(), line.clone())
     });
     Some(line)
 }
@@ -9654,7 +9657,14 @@ struct CachedLine {
     text: SharedString,
     style: LineStyle,
     limit: Option<FitLimit>,
+    line: Rc<MeasuredLine>,
+}
+
+/// Keep measured cuts with the shaping they came from. New widths can
+/// reuse those cuts. The fitted cache shares the resulting shaping.
+struct MeasuredLine {
     line: gpui::ShapedLine,
+    cuts: OnceCell<text_cut::LineCuts>,
 }
 
 /// Keep the newer and previous generations of shaped lines across frames.
@@ -9667,7 +9677,7 @@ struct ShapedLines<const KEEP: usize> {
 }
 
 impl<const KEEP: usize> ShapedLines<KEEP> {
-    fn get(&mut self, key: LineQuery<'_>) -> Option<gpui::ShapedLine> {
+    fn get(&mut self, key: LineQuery<'_>) -> Option<Rc<MeasuredLine>> {
         let hash = key.fingerprint;
         if let Some(cached) = self.recent.get(&hash).filter(|cached| key.matches(cached)) {
             return Some(cached.line.clone());
@@ -9685,7 +9695,7 @@ impl<const KEEP: usize> ShapedLines<KEEP> {
         Some(line)
     }
 
-    fn insert(&mut self, key: LineQuery<'_>, text: SharedString, line: gpui::ShapedLine) {
+    fn insert(&mut self, key: LineQuery<'_>, text: SharedString, line: Rc<MeasuredLine>) {
         self.remember(
             key.fingerprint,
             CachedLine {
@@ -9764,7 +9774,7 @@ fn clip_shaped(
         )
     });
     if let Some(line) = key.and_then(|key| FITTED.with(|lines| lines.borrow_mut().get(key))) {
-        return Some(line);
+        return Some(line.line.clone());
     }
     let (line, source) = fit_shaped_probe(text, probe, max_px, key.is_some(), |text| {
         shape_cached_line(window, &style, style_hash, text)
@@ -9772,7 +9782,7 @@ fn clip_shaped(
     if let Some((key, source)) = key.zip(source) {
         FITTED.with(|lines| lines.borrow_mut().insert(key, source, line.clone()));
     }
-    Some(line)
+    Some(line.line.clone())
 }
 
 fn line_probe(text: &str, max_px: f32, font_px: f32) -> &str {
@@ -9800,49 +9810,87 @@ pub(crate) fn fit_shaped_line(
     .map(|(line, _)| line)
 }
 
-fn fit_shaped_probe(
-    text: &str,
-    probe: &str,
-    max_px: f32,
-    keep_probe: bool,
-    shape: impl Fn(&str) -> Option<gpui::ShapedLine>,
-) -> Option<(gpui::ShapedLine, Option<SharedString>)> {
-    let mut line = shape(probe)?;
-    let fallback = f32::from(line.width) <= max_px && probe.len() < text.len();
-    if fallback {
-        // This result depends on the full text beyond the cached probe.
-        line = shape(text)?;
+// Direct callers measure cuts on the stack. The inbox shares both layout
+// and cuts, and only copies a ShapedLine when it is ready to paint.
+trait FitShape {
+    fn line(&self) -> &gpui::ShapedLine;
+    fn with_cuts<R>(&self, visit: impl FnOnce(&text_cut::LineCuts) -> R) -> R;
+}
+
+impl FitShape for gpui::ShapedLine {
+    fn line(&self) -> &gpui::ShapedLine {
+        self
     }
-    let keep_probe = keep_probe && !fallback;
-    if f32::from(line.width) <= max_px {
-        let source = keep_probe.then(|| line.text.clone());
-        return Some((line, source));
+
+    fn with_cuts<R>(&self, visit: impl FnOnce(&text_cut::LineCuts) -> R) -> R {
+        visit(&line_cuts(self))
     }
-    let shaped = line.text.clone();
-    let cuts = text_cut::LineCuts::new(
+}
+
+impl FitShape for Rc<MeasuredLine> {
+    fn line(&self) -> &gpui::ShapedLine {
+        &self.line
+    }
+
+    fn with_cuts<R>(&self, visit: impl FnOnce(&text_cut::LineCuts) -> R) -> R {
+        // Bound additional retained measurements for unusually long text.
+        if self.line.text.len() > 2048 {
+            return visit(&line_cuts(&self.line));
+        }
+        visit(self.cuts.get_or_init(|| line_cuts(&self.line)))
+    }
+}
+
+fn line_cuts(line: &gpui::ShapedLine) -> text_cut::LineCuts {
+    text_cut::LineCuts::new(
         line.runs.iter().flat_map(|run| {
             run.glyphs
                 .iter()
                 .map(|glyph| (glyph.index, f32::from(glyph.position.x)))
         }),
         f32::from(line.width),
-        shaped.len(),
-    );
-    let mut room = max_px - f32::from(shape("…")?.width);
-    // The whole line does not fit: the cut is before its end.
-    let mut before = shaped.len();
-    loop {
-        let kept = text_cut::kept(&shaped[..cuts.fit(room, before)]);
-        // No space or punctuation before the ellipsis: "Friday…".
-        let cut = shape(&present::ellipsis(kept))?;
-        if kept.is_empty() || f32::from(cut.width) <= max_px {
-            return Some((cut, keep_probe.then_some(shaped)));
-        }
-        // Kerning made the cut line wider than its prefix was inside the
-        // whole line: take that much more off, and cut shorter than this.
-        room -= f32::from(cut.width) - max_px;
-        before = kept.len();
+        line.text.len(),
+    )
+}
+
+fn fit_shaped_probe<S: FitShape>(
+    text: &str,
+    probe: &str,
+    max_px: f32,
+    keep_probe: bool,
+    shape: impl Fn(&str) -> Option<S>,
+) -> Option<(S, Option<SharedString>)> {
+    let mut line = shape(probe)?;
+    let fallback = f32::from(line.line().width) <= max_px && probe.len() < text.len();
+    if fallback {
+        // This result depends on the full text beyond the cached probe.
+        line = shape(text)?;
     }
+    let keep_probe = keep_probe && !fallback;
+    if f32::from(line.line().width) <= max_px {
+        let source = keep_probe.then(|| line.line().text.clone());
+        return Some((line, source));
+    }
+
+    let shaped = &line.line().text;
+    let ellipsis_width = f32::from(shape("…")?.line().width);
+    line.with_cuts(|cuts| {
+        let mut room = max_px - ellipsis_width;
+        let mut before = shaped.len();
+        loop {
+            let kept = text_cut::kept(&shaped[..cuts.fit(room, before)]);
+            // No space or punctuation before the ellipsis: "Friday…".
+            let cut = shape(&present::ellipsis(kept))?;
+            let width = f32::from(cut.line().width);
+            if kept.is_empty() || width <= max_px {
+                return Some((cut, keep_probe.then(|| shaped.clone())));
+            }
+            // Kerning made the cut line wider than its prefix was inside the
+            // whole line: take that much more off, and cut shorter than this.
+            room -= width - max_px;
+            before = kept.len();
+        }
+    })
 }
 
 /// A line [`clip_shaped`] already shaped, drawn as it is.
