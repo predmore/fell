@@ -19,7 +19,7 @@ use fell_core::compose::{
 };
 use fell_core::{AccountId, MailBackend};
 use gpui::{
-    Context, FocusHandle, FontWeight, KeyDownEvent, RenderImage, SharedString,
+    Context, FocusHandle, FontWeight, KeyDownEvent, Pixels, RenderImage, SharedString,
     StatefulInteractiveElement, Window, deferred, div, img, prelude::*, px, rgb, rgba,
 };
 use image::Frame;
@@ -2561,14 +2561,15 @@ impl Render for ComposeView {
                             .then(|| preview_panel(&snap, colors, self.ui_px)),
                     )
                     .children(self.which_visible.then(|| {
-                        which_key(
+                        deferred(which_key(
                             colors,
                             window.viewport_size().width,
                             &crate::keymap::binding_key_label(
                                 crate::keymap::KeyId::Leader,
                                 &self.keymap,
                             ),
-                        )
+                        ))
+                        .with_priority(1)
                     })),
             )
             .child(attachment_row(&snap, colors, wide).flex_shrink_0())
