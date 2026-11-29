@@ -245,7 +245,7 @@ pub(super) fn replace(
             // Removed views already invalidate placement when their UIDs
             // are dropped. Adding one can change ownership with no UID edit.
             super::list_echoes::mailbox_became_view(conn, account_id, mailbox)?;
-            super::legacy_list_echoes::mailbox_became_view(conn, account_id, mailbox)?;
+            super::legacy_list_echoes::wake_mailbox(conn, account_id, mailbox)?;
         }
     }
     let gone = "r.account_id = ?1 AND NOT EXISTS (

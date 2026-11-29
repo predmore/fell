@@ -147,11 +147,7 @@ fn ensure_deferred_triggers(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn mailbox_became_view(
-    conn: &Connection,
-    account: &AccountId,
-    mailbox: &str,
-) -> Result<()> {
+pub(super) fn wake_mailbox(conn: &Connection, account: &AccountId, mailbox: &str) -> Result<()> {
     conn.prepare_cached(
         "UPDATE legacy_list_echo_deferred SET ready = 1, revision = revision + 1, failures = 0
          WHERE account_id = ?1 AND alias_id IN (
@@ -162,6 +158,24 @@ pub(super) fn mailbox_became_view(
          )",
     )?
     .execute(params![account.as_str(), mailbox])?;
+    Ok(())
+}
+
+pub(super) fn sent_role_changed(
+    conn: &Connection,
+    account: &AccountId,
+    mailbox: Option<&str>,
+) -> Result<()> {
+    if let Some(mailbox) = mailbox {
+        return wake_mailbox(conn, account, &crate::imap::escape_mailbox(mailbox));
+    }
+    // If the explicit Sent role disappears, candidate uses the folder
+    // fallback. A previously skipped copy can now be the Sent source.
+    conn.prepare_cached(
+        "UPDATE legacy_list_echo_deferred SET ready = 1, revision = revision + 1, failures = 0
+         WHERE account_id = ?1",
+    )?
+    .execute([account.as_str()])?;
     Ok(())
 }
 
@@ -1177,6 +1191,64 @@ mod tests {
             assert_originals(&store, &account.id);
             assert_eq!(source.requests.get(), 1);
         }
+    }
+
+    #[test]
+    fn legacy_echoes_retry_when_listing_assigns_a_sent_role() {
+        use crate::folders::{RoleFolder, RoleSource};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("snapshot.sqlite");
+        let (account, mut source) = make_snapshot(&path, true);
+        let store = Store::open(&path).unwrap();
+        let raw = source
+            .copies
+            .remove(&RemoteId("imap:1:2:Sent".into()))
+            .unwrap();
+        let remote = RemoteId("imap:1:2:Gesendet".into());
+        source.copies.insert(remote.clone(), raw);
+        store.conn.execute_batch(
+            "UPDATE message_copies SET mailbox = 'Gesendet', folder = 'Gesendet' WHERE mailbox = 'Sent';
+             UPDATE messages SET folders = replace(folders, 'Sent', 'Gesendet') WHERE message_id = 'sent@x';",
+        ).unwrap();
+        for _ in 0..2 {
+            assert!(
+                !crate::sync::sync_once(&account, &source, &store)
+                    .unwrap()
+                    .changed
+            );
+        }
+        assert!(Cursor::read(&store.conn, &account.id).unwrap().complete);
+        assert_eq!(source.requests.get(), 0);
+        assert_eq!(alias(&store, &account.id).as_deref(), Some("sent@x"));
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    roles: Some(FolderRoles::new(vec![RoleFolder {
+                        role: FolderRole::Sent,
+                        name: "Gesendet".into(),
+                        raw: "Gesendet".into(),
+                        source: RoleSource::Server,
+                    }])),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            crate::sync::sync_once(&account, &source, &store)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(source.requests.get(), 1);
+        assert_eq!(alias(&store, &account.id), None);
+        let copy = crate::imap::parse_remote_id(&remote.0).unwrap();
+        assert_eq!(
+            super::super::copies::row_of(&store.conn, &account.id, &copy)
+                .unwrap()
+                .as_deref(),
+            Some("sent@x")
+        );
     }
 
     #[test]
