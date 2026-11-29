@@ -77,7 +77,7 @@ To check a runner against a calibrated tolerance, pass `--ci-factor FACTOR`. The
 
 ### Inbox replay in CI
 
-**100k-message inbox replay budgets** runs on PRs and pushes to `main`. It downloads the release app and fixture seeder built in the shared performance benchmark job, generates a fresh 100,000-message mailbox, and measures 211 scripted actions. The workflow selects Mesa's Lavapipe Vulkan driver. The `--software-ci` profile uses a 480 × 360 Weston viewport under Xvfb with Pixman, two software raster threads, immediate presentation, and reduced motion. It spaces navigation keys 125 ms apart. A separate demo process primes Mesa's shader cache before the measured process opens its own disposable 100,000-message store with a fresh profile.
+**100k-message inbox replay budgets** runs on PRs and pushes to `main`. It downloads the release app and fixture seeder built in the shared performance benchmark job, generates a fresh 100,000-message mailbox, and measures 211 scripted actions. The workflow selects Mesa's Lavapipe Vulkan driver. The `--software-ci` profile uses a 480 × 360 Weston viewport under Xvfb with Pixman, two Lavapipe raster threads, immediate presentation, and reduced motion. It spaces the 200 `j` keys 125 ms apart. A separate demo process primes Mesa's shader cache before the measured process opens its own disposable 100,000-message store with a fresh profile.
 
 The calibrated factor is **6**, giving limits of **48 ms** for key-to-presentation p95 and **1,800 ms** for startup. These paired calibration runs all returned presentation feedback for the 211 keys. Both builds used the same runner, with a separate software-rendered session for each. [Hosted calibration](https://github.com/predmore/fell/actions/runs/46204957762)
 
