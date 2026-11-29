@@ -169,7 +169,7 @@ impl LinkPreview {
 pub(crate) struct Placement {
     pub line: Cell<(f32, f32)>,
     pub visible: Cell<bool>,
-    pub target: Arc<str>,
+    pub target: Option<Arc<str>>,
     pub preview: Option<LinkPreview>,
     pub wide: RefCell<Option<WidePlacement>>,
 }
@@ -389,7 +389,7 @@ impl Inbox {
             loop {
                 let matches = preferred.map_or_else(
                     || next.1.visible.get(),
-                    |target| next.1.target.as_ref() == target,
+                    |target| next.1.target.as_deref() == Some(target),
                 );
                 if matches {
                     (focus, place) = next;
@@ -522,7 +522,7 @@ impl Inbox {
         // Retain the old handle until the new dispatch tree is available.
         let previous = if body_replaced && self.link_view_current() {
             window.focused(cx).and_then(|handle| {
-                let target = self.reader_links.placement(&handle)?.target.clone();
+                let target = self.reader_links.placement(&handle)?.target.clone()?;
                 Some((handle, target))
             })
         } else {
@@ -610,8 +610,8 @@ mod tests {
                         .placement(&focused)
                         .unwrap()
                         .target
-                        .as_ref(),
-                    "https://example.test/stored"
+                        .as_deref(),
+                    Some("https://example.test/stored")
                 );
                 let message = inbox.session.messages.last().unwrap();
                 inbox.body_refresh.rich.insert(
