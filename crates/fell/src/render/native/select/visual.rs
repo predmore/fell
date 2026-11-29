@@ -268,7 +268,7 @@ impl State {
                     .is_some_and(|known| known.as_ref() == group)
             })
             .collect();
-        let (Some(&first), Some(&last)) = (ours.first(), ours.last()) else {
+        let Some(&first) = ours.first() else {
             return false;
         };
         // The first of its lines the viewport shows any of, as the reader
@@ -287,8 +287,23 @@ impl State {
                 .max(0.) as usize;
                 (at, line)
             }
-            None if self.leaves[last].bounds.bottom() <= viewport.top() => (last, usize::MAX),
-            None => (first, 0),
+            // No text in view (the reader is parked on an image or a gap,
+            // or past the message): the line nearest the viewport, the
+            // first line of text below it or the last line above it.
+            None => {
+                let distance = |at: usize| {
+                    let bounds = self.leaves[at].bounds;
+                    if bounds.top() >= viewport.bottom() {
+                        (f32::from(bounds.top() - viewport.bottom()), 0)
+                    } else {
+                        (f32::from(viewport.top() - bounds.bottom()), usize::MAX)
+                    }
+                };
+                ours.iter()
+                    .map(|&at| (at, distance(at)))
+                    .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                    .map_or((first, 0), |(at, (_, line))| (at, line))
+            }
         };
         let leaf = &self.leaves[at];
         let line = line.min(leaf.line_count().saturating_sub(1));
@@ -410,9 +425,10 @@ impl State {
             }
             Move::ParagraphNext => match text[offset..].find("\n\n") {
                 Some(gap) => {
+                    // Past the gap, and any lines of only spaces or tabs
+                    // in it: a code block keeps those.
                     let after = offset + gap + 2;
-                    let start =
-                        after + text[after..].len() - text[after..].trim_start_matches('\n').len();
+                    let start = after + text[after..].len() - text[after..].trim_start().len();
                     if start < len {
                         (at, start)
                     } else {

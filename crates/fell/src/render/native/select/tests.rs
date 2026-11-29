@@ -1046,3 +1046,37 @@ fn v_on_a_message_scrolled_out_of_view_starts_on_its_nearest_line() {
     assert_eq!(state.text().as_deref(), Some("F"));
     assert!(!state.take_visual_missed());
 }
+
+#[test]
+fn paragraph_next_skips_lines_of_only_spaces() {
+    // A line of just a tab, as a code block keeps it.
+    let (_app, mut window, state) = reader("<pre>First\n\n\t\nSecond</pre>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with('S'), "{:?}", state.text());
+    // A code block that ends in blank lines moves on to the next element.
+    let (_app, mut window, state) = reader("<pre>First\n\n\n </pre><p>Second</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with('S'), "{:?}", state.text());
+}
+
+#[test]
+fn v_with_the_viewport_between_paragraphs_starts_on_the_nearer_line() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p><p>Third one.</p>");
+    let leaves = leaf_bounds(&state);
+    // A sliver just above the third paragraph, touching none of the text.
+    let between = Bounds {
+        origin: point(px(0.), leaves[2].top() - px(3.)),
+        size: gpui::size(px(4000.), px(2.)),
+    };
+    assert!(between.bottom() <= leaves[2].top() && between.top() >= leaves[1].bottom());
+    assert!(state.start_visual("message", between));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(
+        state.head_line().map(|line| line.top()),
+        Some(leaves[2].top())
+    );
+}
