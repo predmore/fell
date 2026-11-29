@@ -1631,6 +1631,7 @@ impl Inbox {
                     let deadline = Instant::now() + RETRY_MINIMUM;
                     shown.retry_until = Some(deadline);
                     self.web_mail.retry_images(id, images);
+                    self.hold_html_reader_position();
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
                             .timer(deadline.saturating_duration_since(Instant::now()))
@@ -1651,19 +1652,7 @@ impl Inbox {
         }
         if action == Action::ToggleWebView {
             let body = Arc::clone(body);
-            self.release_landing();
-            self.reveal.cancel_pending();
-            let selected = self.session.message_cursor;
-            if self.conv_layout_current
-                && let Some(anchor) = ScrollAnchor::capture_message(
-                    &self.conv_scroll,
-                    selected,
-                    usize::from(self.conv_note_slot),
-                )
-            {
-                self.landing
-                    .hold_position(&self.session.messages[selected].id, anchor.y);
-            }
+            self.hold_html_reader_position();
             if let Some(position) = self.web_mail.continuation_position(
                 id,
                 self.conv_scroll.bounds(),
@@ -1725,6 +1714,7 @@ impl Inbox {
                 .insert(id.to_owned(), (sender.clone(), Arc::downgrade(&body.web)));
             self.web_mail.show_web_for(id.to_owned(), sender, body);
             self.web_mail.retry_images(id, true);
+            self.hold_html_reader_position();
         } else if let Some(sender) = sender {
             let allow = action == Action::AllowSenderImages;
             if allow && !self.web_mail.verified(body, Some(&sender)) {
@@ -1754,10 +1744,27 @@ impl Inbox {
                     .retain(|_, (address, _)| address.as_deref() != Some(&sender));
                 self.web_mail.evict_sender(&sender, cx);
             }
+            self.hold_html_reader_position();
             self.persist_html_choice(sender, action, allow, cx);
         }
         self.session.messages[index].expanded = true;
         cx.notify();
+    }
+
+    fn hold_html_reader_position(&mut self) {
+        self.release_landing();
+        self.reveal.cancel_pending();
+        let selected = self.session.message_cursor;
+        if self.conv_layout_current
+            && let Some(anchor) = ScrollAnchor::capture_message(
+                &self.conv_scroll,
+                selected,
+                usize::from(self.conv_note_slot),
+            )
+        {
+            self.landing
+                .hold_position(&self.session.messages[selected].id, anchor.y);
+        }
     }
 
     fn persist_html_choice(
@@ -2189,15 +2196,21 @@ mod tests {
 
     #[test]
     fn toggling_to_a_taller_web_view_keeps_the_selected_header_in_place() {
-        check_taller_web_view_landing(1);
+        check_taller_web_view_landing(1, "w");
     }
 
     #[test]
     fn toggling_to_a_taller_web_view_keeps_the_first_card_in_place() {
-        check_taller_web_view_landing(0);
+        check_taller_web_view_landing(0, "w");
     }
 
-    fn check_taller_web_view_landing(selected: usize) {
+    #[test]
+    fn loading_images_keeps_the_selected_header_in_place() {
+        check_taller_web_view_landing(1, "i");
+    }
+
+    fn check_taller_web_view_landing(selected: usize, binding: &str) {
+        let loads_images = binding == "i";
         let (mut app, window) = super::super::tests::pending_inbox();
         // GPUI draws notified test windows synchronously. Keep the executor
         // parked so the inbox's startup reply cannot replace the fixture.
@@ -2216,6 +2229,14 @@ mod tests {
                         &"<p>The path leads down to the pier.</p>".repeat(24),
                         &[],
                     )));
+                if loads_images {
+                    inbox.session.messages[0].expanded = false;
+                    inbox.session.messages[selected].rich =
+                        Rich::Html(Arc::new(crate::mail_body::prepare_html(
+                            r#"<p>The path leads down to the pier.</p><img src="https://example.test/pier.png" alt="Pier">"#,
+                            &[],
+                        )));
+                }
                 inbox.land_on_reader();
                 window.focus(&inbox.focus);
                 cx.notify();
@@ -2251,11 +2272,16 @@ mod tests {
                     .width
                     .round()
                     .clamp(1., 1600.) as i32;
-                let key = inbox
+                let mut key = inbox
                     .web_mail
                     .key(message, body, &inbox.theme, width, false);
-                let picture =
-                    snapshot_with_size(width as u32, f32::from(height).ceil() as u32 + 160);
+                key.images = loads_images;
+                let picture_height = if loads_images {
+                    f32::from(inbox.conv_scroll.bounds().size.height).ceil() as u32 + 160
+                } else {
+                    f32::from(height).ceil() as u32 + 160
+                };
+                let picture = snapshot_with_size(width as u32, picture_height);
                 let snapshot_id = picture.image.id;
                 inbox.web_mail.cache.push_back(Cached {
                     key,
@@ -2266,7 +2292,7 @@ mod tests {
                 (y, height, message.id.clone(), snapshot_id)
             })
             .unwrap();
-        app.dispatch_keystroke(window.into(), gpui::Keystroke::parse("w").unwrap());
+        app.dispatch_keystroke(window.into(), gpui::Keystroke::parse(binding).unwrap());
         for elapsed in [RENDERER_CHANGE / 2, RENDERER_CHANGE] {
             window
                 .update(&mut app, |inbox, _, cx| {

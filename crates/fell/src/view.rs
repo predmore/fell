@@ -6380,8 +6380,8 @@ impl Render for Inbox {
             HashMap::new()
         };
         // A passive web refresh at the end follows the height drawn in this
-        // frame. An explicit renderer switch keeps the reader's header in
-        // place while the height eases, subject to the current scroll range.
+        // frame. An explicit renderer or image action keeps the reader's
+        // header in place while the height eases, within the scroll range.
         if reader_current
             && self.conv_layout_current
             && !scrolling_to_target
