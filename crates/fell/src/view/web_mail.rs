@@ -402,8 +402,12 @@ impl Shown {
     fn prompt_opacities(&self, progress: f32, now: Instant) -> [f32; 2] {
         if let Some(swap) = self.prompt_swap {
             return match swap.frame(now) {
-                Some(motion::SwapFrame::Leaving(alpha)) => [0., alpha],
-                Some(motion::SwapFrame::Arriving(alpha)) => [alpha, 0.],
+                Some(motion::SwapFrame::Leaving(alpha)) => {
+                    [0., motion::lerp(motion::ARRIVE_FROM, 1., alpha)]
+                }
+                Some(motion::SwapFrame::Arriving(alpha)) => {
+                    [motion::lerp(motion::ARRIVE_FROM, 1., alpha), 0.]
+                }
                 None => [1., 0.],
             };
         }
@@ -433,11 +437,10 @@ impl Shown {
 
     fn fade_through(&self) -> bool {
         self.outgoing.as_ref().is_some_and(|outgoing| {
-            outgoing.is_web() != self.body.is_web()
-                && !matches!(outgoing, Body::Placeholder)
-                && (!self.colorless_change()
-                    || (!self.image_consent
-                        && self
+            matches!(outgoing, Body::Placeholder)
+                || (outgoing.is_web() != self.body.is_web()
+                    && (!self.colorless_change()
+                        || self
                             .mail
                             .upgrade()
                             .is_some_and(|mail| mail.has_remote_images())))
@@ -458,10 +461,12 @@ impl Shown {
         let body_alpha = match &self.outgoing {
             Some(_) if self.fade_through() => {
                 let exit = RENDERER_EXIT.as_secs_f32() / RENDERER_CHANGE.as_secs_f32();
-                [
-                    motion::ease_out_quad(1. - linear / exit),
-                    motion::ease_out((linear - exit) / (1. - exit)),
-                ]
+                if linear < exit {
+                    [motion::lerp(1., motion::ARRIVE_FROM, linear / exit), 0.]
+                } else {
+                    let incoming = motion::ease_out((linear - exit) / (1. - exit));
+                    [0., motion::lerp(motion::ARRIVE_FROM, 1., incoming)]
+                }
             }
             Some(_) if self.colorless_change() => {
                 // The rasterizers place much of the same ink on the same
@@ -651,7 +656,9 @@ enum Prompt {
     },
     Loading,
     Retrying,
-    AllowedOnce,
+    AllowedOnce {
+        verified: bool,
+    },
     AllowedSender,
     Native {
         always: bool,
@@ -1504,7 +1511,7 @@ impl Reader {
             } else if entry.is_none() {
                 Prompt::Loading
             } else {
-                Prompt::AllowedOnce
+                Prompt::AllowedOnce { verified }
             }
         })
     }
@@ -1874,7 +1881,11 @@ fn prompt_layer(
         ),
         Prompt::Loading => ("Loading remote images…".into(), None, None),
         Prompt::Retrying => ("Retrying…".into(), None, None),
-        Prompt::AllowedOnce => ("Remote images allowed for this message".into(), None, None),
+        Prompt::AllowedOnce { verified } => (
+            "Remote images allowed for this message".into(),
+            None,
+            verified.then_some(("Always allow", Action::AllowSenderImages)),
+        ),
         Prompt::AllowedSender => (
             "Remote images allowed for this sender".into(),
             None,
@@ -1961,7 +1972,7 @@ fn prompt_layer(
         .px(px(7.))
         .text_size(px(theme.ui_px - 1.))
         .text_color(rgb(match prompt {
-            Prompt::AllowedOnce | Prompt::AllowedSender | Prompt::Native { .. } => {
+            Prompt::AllowedOnce { .. } | Prompt::AllowedSender | Prompt::Native { .. } => {
                 crate::theme::note_text(theme.recipient_text.1, theme.recipient_surface)
             }
             _ => theme.recipient_text.0,
@@ -2541,14 +2552,15 @@ mod tests {
             shown.start_painted_fade(motion, painted, painted);
             let at = |ms| shown.frame(painted + Duration::from_millis(ms));
             assert_eq!(at(0).body_alpha, [1., 0.]);
-            assert!((at(30).body_alpha[0] - 0.75).abs() < 0.001);
-            assert_eq!(at(60).body_alpha, [0., 0.]);
+            assert!((at(30).body_alpha[0] - 0.7).abs() < 0.001);
+            assert_eq!(at(60).body_alpha, [0., motion::ARRIVE_FROM]);
             assert!(at(60).body_animating());
             assert_eq!(at(140).body_alpha, [0., 1.]);
             assert!(!at(140).body_animating());
             for ms in 0..=140 {
                 let [outgoing, incoming] = at(ms).body_alpha;
                 assert_eq!(outgoing * incoming, 0., "{ms} ms");
+                assert!(outgoing.max(incoming) >= motion::ARRIVE_FROM, "{ms} ms");
             }
         }
         let mut shown = Shown::new(Weak::new(), Some(snapshot()), false, false, None);
@@ -2600,8 +2612,13 @@ mod tests {
         let mut picture = snapshot();
         picture.last_row_color = None;
         let mut shown = Shown::new(Arc::downgrade(&mail), None, false, false, None);
-        for (target, web) in [(Body::Web(picture), true), (Body::Native, false)] {
+        for (target, web, consent) in [
+            (Body::Web(picture.clone()), true, false),
+            (Body::Native, false, false),
+            (Body::Web(picture), true, true),
+        ] {
             shown.update(target, None, web, motion, now);
+            shown.image_consent = consent;
             shown.renderer_painted.as_ref().unwrap().set(Some(now));
             shown.start_painted_fade(motion, now, now);
             for ms in 0..=140 {
@@ -2966,7 +2983,7 @@ mod tests {
         let loading = shown.frame(finished).prompt.unwrap();
         shown.update(
             Body::Placeholder,
-            Some(Prompt::AllowedOnce),
+            Some(Prompt::AllowedOnce { verified: false }),
             true,
             motion,
             finished,

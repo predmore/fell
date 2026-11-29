@@ -10872,6 +10872,14 @@ fn conversation(
                 Some(probes) => probes.wrap(index, block),
                 None => block,
             };
+            let block = if index == 0 {
+                div()
+                    .pt(px(CONVERSATION_TOP_PX))
+                    .child(block)
+                    .into_any_element()
+            } else {
+                block
+            };
             messages.push(if let Some(closing) = closing {
                 div().child(closing).child(block).into_any_element()
             } else {
@@ -10968,7 +10976,6 @@ fn conversation(
                         .relative()
                         .top(px(reader.offset))
                         .px(px(CONVERSATION_PAD_PX))
-                        .pt(px(CONVERSATION_TOP_PX))
                         .opacity(arrival)
                         .children(messages),
                 )
@@ -11059,7 +11066,6 @@ fn conversation_body(
             None => body.overflow_hidden(),
         })
         .px(px(CONVERSATION_PAD_PX))
-        .pt(px(CONVERSATION_TOP_PX))
         .pb(bottom)
         .when(arrival < 1.0, |body| body.opacity(arrival))
         .children(children)

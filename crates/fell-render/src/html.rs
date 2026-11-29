@@ -190,16 +190,15 @@ pub fn html_has_uneditable_draft_formatting(html: &str) -> bool {
 
 pub fn html_to_document(html: &str) -> StyledDocument {
     let blocks = split_blank_lines(native_blocks(html, 0));
-    let mut blocks: Vec<Block> = quote_marked_lines(blocks)
-        .into_iter()
-        .filter(|block| !block_is_empty(block))
-        .collect();
+    let mut blocks = quote_marked_lines(blocks);
+    remove_nested_reply_boundaries(&mut blocks);
+    blocks.retain(|block| !block_is_empty(block));
     // A message set entirely in a small face is the sender's normal text,
     // not fine print.
     if !blocks.is_empty()
-        && blocks
-            .iter()
-            .all(|block| matches!(block, Block::Small { .. }))
+        && blocks.iter().all(|block| {
+            matches!(block, Block::Small { .. }) || crate::history::is_reply_boundary(block)
+        })
     {
         blocks = blocks
             .into_iter()
@@ -210,6 +209,34 @@ pub fn html_to_document(html: &str) -> StyledDocument {
             .collect();
     }
     StyledDocument { blocks }
+}
+
+/// A divider can mark where top-level history begins. Inside a quote, table
+/// or other container it has no layout or folding role.
+fn remove_nested_reply_boundaries(blocks: &mut [Block]) {
+    fn remove_from(blocks: &mut Vec<Block>) {
+        blocks.retain(|block| !crate::history::is_reply_boundary(block));
+        remove_nested_reply_boundaries(blocks);
+    }
+
+    for block in blocks {
+        match block {
+            Block::Quote { blocks } | Block::Small { blocks } | Block::ReplyHeader { blocks } => {
+                remove_from(blocks);
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    remove_from(&mut item.blocks);
+                }
+            }
+            Block::Table { header, rows, .. } => {
+                for cell in header.iter_mut().chain(rows.iter_mut().flatten()) {
+                    remove_from(cell);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Plain text stored in `body_text` becomes paragraphs. HTML is parsed.
@@ -2537,7 +2564,7 @@ fn inline_is_blank(inline: &Inline) -> bool {
     }
 }
 
-fn block_is_empty(block: &Block) -> bool {
+pub(crate) fn block_is_empty(block: &Block) -> bool {
     match block {
         // `<div><br></div>` is a spacer: the painter already spaces blocks.
         // So is a paragraph of only `&nbsp;` (Outlook's spacer).

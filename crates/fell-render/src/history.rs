@@ -51,7 +51,8 @@ pub struct FoldedDocument {
 
 impl FoldedDocument {
     /// The whole document as one unfolded section.
-    pub fn unfolded(document: StyledDocument) -> Self {
+    pub fn unfolded(mut document: StyledDocument) -> Self {
+        document.blocks.retain(|block| !is_reply_boundary(block));
         let len = document.blocks.len();
         let sections = if len == 0 {
             Vec::new()
@@ -82,6 +83,10 @@ pub(crate) enum Marker {
     ReplyHeader,
     /// Outlook's divider before the earlier mail, even without a header.
     ReplyBoundary,
+}
+
+pub(crate) fn is_reply_boundary(block: &Block) -> bool {
+    matches!(block, Block::ReplyHeader { blocks } if blocks.is_empty())
 }
 
 /// History containers that mail clients mark with a class or id.
@@ -510,7 +515,9 @@ fn flatten_reply_headers(blocks: Vec<Block>) -> (Vec<Block>, Vec<Option<usize>>)
             }
             Block::ReplyHeader { .. } => pending_boundary = true,
             other => {
-                let starts_history = pending_boundary && !is_blank(&other);
+                let starts_history = pending_boundary
+                    && !matches!(other, Block::ThematicBreak)
+                    && !crate::html::block_is_empty(&other);
                 ends.push(starts_history.then_some(out.len()));
                 pending_boundary &= !starts_history;
                 out.push(other);
@@ -812,7 +819,7 @@ mod tests {
     #[test]
     fn an_outlook_reply_chain_folds_at_appendonsend_without_a_header() {
         let doc = folded(
-            r#"<div>Booked.</div><div id="appendonsend"></div><hr><div>Earlier text</div><div>Even earlier</div>"#,
+            r#"<div>Booked.</div><div id="appendonsend"></div><hr><p><img src="cid:one"><img src="cid:two"></p><div>Earlier text</div><div>Even earlier</div>"#,
         );
         assert_eq!(
             texts(&doc),
@@ -825,6 +832,27 @@ mod tests {
             doc.blocks(&doc.sections[1]).first(),
             Some(Block::ThematicBreak)
         ));
+    }
+
+    #[test]
+    fn appendonsend_adds_no_block_when_history_is_unfolded() {
+        let with_marker = html_to_document(
+            r#"<p style="font-size:10px">One</p><div id="appendonsend"></div><p style="font-size:10px">Two</p>"#,
+        );
+        let without_marker = html_to_document(
+            r#"<p style="font-size:10px">One</p><p style="font-size:10px">Two</p>"#,
+        );
+        assert_eq!(
+            FoldedDocument::unfolded(with_marker).document,
+            without_marker
+        );
+        let quoted = html_to_document(
+            r#"<blockquote><p>One</p><div id="appendonsend"></div><p>Two</p></blockquote>"#,
+        );
+        assert_eq!(
+            quoted,
+            html_to_document("<blockquote><p>One</p><p>Two</p></blockquote>")
+        );
     }
 
     #[test]
