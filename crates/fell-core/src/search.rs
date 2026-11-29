@@ -425,7 +425,23 @@ fn preview_from_marked(marked: &str) -> SearchPreview {
     let mut text = String::with_capacity(marked.len());
     let mut highlights = Vec::new();
     let mut start = None;
-    for ch in marked.chars() {
+    let has_lines = marked.contains('\n');
+    let excerpt = marked.split_inclusive('\n').flat_map(|line| {
+        // Plain mail can represent list items with a line-leading star.
+        // Drop that decoration before assigning the highlight byte offsets.
+        let item = line.trim_start_matches([' ', '\t']);
+        let line = if has_lines {
+            match item {
+                "*\n" => "\n",
+                "*…" => "…",
+                _ => item.strip_prefix("* ").unwrap_or(line),
+            }
+        } else {
+            line
+        };
+        line.chars()
+    });
+    for ch in excerpt {
         match ch {
             '\u{1}' => start = Some(text.len()),
             '\u{2}' => {
@@ -443,6 +459,15 @@ fn preview_from_marked(marked: &str) -> SearchPreview {
         }
     }
     SearchPreview { text, highlights }
+}
+
+#[cfg(test)]
+#[test]
+fn excerpts_hide_plain_list_markers_and_keep_the_highlight() {
+    let preview = preview_from_marked("…go:\n\n* Bring a \u{1}headlamp\u{2}.\n*…");
+    assert_eq!(preview.text, "…go: Bring a headlamp. …");
+    assert_eq!(&preview.text[preview.highlights[0].clone()], "headlamp");
+    assert_eq!(preview_from_marked("Use 2 * 3").text, "Use 2 * 3");
 }
 
 #[cfg(test)]

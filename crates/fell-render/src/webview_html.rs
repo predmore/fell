@@ -496,6 +496,9 @@ impl WebMail {
             .unwrap();
         }
         let mut content = String::with_capacity(self.content.len());
+        if self.has_remote_images {
+            content.push_str(" data-fell-remote-images");
+        }
         let collapsed = self.mapped_history && !self.has_author_colors() && text.is_some();
         if collapsed {
             content.push_str(" data-fell-collapsed");

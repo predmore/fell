@@ -418,7 +418,7 @@ struct NativeBodyLayout {
     elements: Vec<(NativeElementPath, Pixels, Pixels)>,
 }
 
-enum NativeShift {
+enum BodyShift {
     Above(Pixels),
     Within(Pixels),
 }
@@ -464,7 +464,7 @@ impl NativeBodyProbes {
         view: Bounds<Pixels>,
         offset: Pixels,
         window: &mut Window,
-    ) -> Option<NativeShift> {
+    ) -> Option<BodyShift> {
         let mut previous = self.previous.0.borrow_mut();
         let old = previous.take();
         let body = window.layout_bounds(self.body.get()?);
@@ -496,9 +496,7 @@ impl NativeBodyProbes {
             if top >= old.body.1 {
                 // Only count this body's growth. Earlier changes may also
                 // have moved its top, and each body contributes once.
-                return Some(NativeShift::Above(
-                    old.body.1 - old.body.0 - body.size.height,
-                ));
+                return Some(BodyShift::Above(old.body.1 - old.body.0 - body.size.height));
             }
             // Prefer a leaf that spans the top. Its neighbor in a grid
             // table can resize without moving the visible leaf.
@@ -530,11 +528,11 @@ impl NativeBodyProbes {
                     })
             });
             let Some((path, y, at_end)) = edge else {
-                return Some(NativeShift::Within(old.body.0 - body_top));
+                return Some(BodyShift::Within(old.body.0 - body_top));
             };
             let (_, start, end) = elements.iter().find(|(key, _, _)| key == path)?;
             let next = if at_end { *end } else { *start };
-            Some(NativeShift::Within(y - next))
+            Some(BodyShift::Within(y - next))
         });
         if self.keep {
             *previous = Some(NativeBodyLayout {
@@ -548,9 +546,212 @@ impl NativeBodyProbes {
     }
 }
 
+/// Previous Web layout and the correction already applied during a raster fade.
+#[derive(Clone, Default)]
+pub(super) struct WebBodyPosition(Rc<RefCell<Option<WebBodyLayout>>>);
+
+struct WebBodyLayout {
+    width: Pixels,
+    bounds: (Pixels, Pixels),
+    raster: Rc<WebRasterGeometry>,
+    active: Option<WebBodyShift>,
+}
+
+struct WebRasterGeometry {
+    image: Weak<gpui::RenderImage>,
+    anchors: Arc<[crate::render::webview::WebAnchor]>,
+    scale: f32,
+    height: Pixels,
+}
+
+struct WebBodyShift {
+    from: Rc<WebRasterGeometry>,
+    top: Option<Pixels>,
+    distance: Pixels,
+    applied: Pixels,
+}
+
+impl WebBodyShift {
+    fn follow(&mut self, top: Option<Pixels>, raster: &WebRasterGeometry) {
+        let Some(top) = top else {
+            // The body can still be visible when the viewport starts
+            // outside it. Keep its layers aligned through the fade.
+            self.top = None;
+            return;
+        };
+        if self.top.is_none_or(|before| (before - top).abs() > px(1.)) {
+            self.top = Some(top);
+            self.distance = self.from.distance(raster, top);
+        }
+    }
+}
+
 #[derive(Clone)]
-pub(super) struct NativeScrollHold {
-    pub bodies: Vec<NativeBodyProbes>,
+pub(super) struct WebBodyProbes {
+    previous: WebBodyPosition,
+    pub body: LayoutSlot,
+    raster: Rc<WebRasterGeometry>,
+    replacement: bool,
+    progress: f32,
+    pub layer_offsets: Rc<Cell<[Pixels; 2]>>,
+}
+
+impl WebBodyPosition {
+    pub fn frame(
+        &self,
+        picture: &crate::render::webview::Snapshot,
+        card: f32,
+        replacement: bool,
+        progress: f32,
+    ) -> WebBodyProbes {
+        WebBodyProbes {
+            previous: self.clone(),
+            body: LayoutSlot::default(),
+            raster: Rc::new(WebRasterGeometry {
+                image: Arc::downgrade(&picture.image),
+                anchors: picture.scroll_anchors.clone(),
+                scale: picture.display_width(card) / picture.width,
+                height: px(picture.display_height(card)),
+            }),
+            replacement,
+            progress,
+            layer_offsets: Rc::default(),
+        }
+    }
+
+    pub fn clear(&self) {
+        self.0.borrow_mut().take();
+    }
+}
+
+impl WebBodyProbes {
+    fn update(
+        &self,
+        view: Bounds<Pixels>,
+        offset: Pixels,
+        keep: bool,
+        window: &mut Window,
+    ) -> Option<BodyShift> {
+        let mut previous = self.previous.0.borrow_mut();
+        let old = previous.take();
+        let body = window.layout_bounds(self.body.get()?);
+        let bounds = (body.top() - view.top(), body.bottom() - view.top());
+        let top = -offset;
+        let mut active = None;
+        let adjustment = old.and_then(|old| {
+            if old.width != view.size.width {
+                return None;
+            }
+            let mut shift = if Weak::ptr_eq(&old.raster.image, &self.raster.image) {
+                old.active?
+            } else if keep && self.replacement {
+                WebBodyShift {
+                    from: old.raster,
+                    top: None,
+                    distance: px(0.),
+                    applied: px(0.),
+                }
+            } else {
+                return None;
+            };
+            if keep {
+                // Track where the viewport is in the outgoing raster so a
+                // scroll during the fade can choose the newly visible text.
+                let local = (top > old.bounds.0 && top < old.bounds.1)
+                    .then(|| top - old.bounds.0 - shift.applied);
+                shift.follow(local, &self.raster);
+            }
+            let applied = shift.distance * self.progress;
+            // As the scroll moves, move each raster by its share of the
+            // same distance. The text stays aligned during the crossfade.
+            self.layer_offsets.set([applied, applied - shift.distance]);
+            let delta = old.bounds.0 - bounds.0 + shift.applied - applied;
+            if self.progress < 1. {
+                active = Some(WebBodyShift { applied, ..shift });
+            }
+            if !keep || top <= old.bounds.0 {
+                return None;
+            }
+            if top >= old.bounds.1 {
+                let delta = old.bounds.1 - old.bounds.0 - body.size.height;
+                return (delta != px(0.)).then_some(BodyShift::Above(delta));
+            }
+            (delta != px(0.)).then_some(BodyShift::Within(delta))
+        });
+        *previous = Some(WebBodyLayout {
+            width: view.size.width,
+            bounds,
+            raster: self.raster.clone(),
+            active,
+        });
+        adjustment
+    }
+}
+
+impl WebRasterGeometry {
+    fn distance(&self, next: &Self, top: Pixels) -> Pixels {
+        if top >= self.height {
+            // Continuation controls and fallback links sit after the raster.
+            // Their position follows the raster's size, including clipping.
+            return next.height - self.height;
+        }
+        let top = f32::from(top);
+        let mut crossing = None;
+        let mut edge = None;
+        for (before, after) in self.anchors.iter().zip(next.anchors.iter()) {
+            if before.text != after.text {
+                continue;
+            }
+            for (line, &[start, end]) in before.lines.iter().enumerate() {
+                // A line ordinal identifies the same line at this measure.
+                // If the image changes wrapping, hold the source node's start.
+                let same_lines = before.lines.len() == after.lines.len();
+                let Some(&[next_start, next_end]) =
+                    after.lines.get(if same_lines { line } else { 0 })
+                else {
+                    continue;
+                };
+                let [start, end] = [start, end].map(|y| y * self.scale);
+                let [next_start, next_end] = [next_start, next_end].map(|y| y * next.scale);
+                let start_delta = if same_lines {
+                    next_start - start
+                } else {
+                    next_start - before.lines[0][0] * self.scale
+                };
+                if start <= top && top < end {
+                    let rank = (!before.text, end - start);
+                    if crossing.is_none_or(|(best, _)| rank < best) {
+                        crossing = Some((rank, start_delta));
+                    }
+                }
+                for (y, delta) in [
+                    (start, start_delta),
+                    (
+                        end,
+                        if same_lines {
+                            next_end - end
+                        } else {
+                            start_delta
+                        },
+                    ),
+                ] {
+                    if y <= top && edge.is_none_or(|(best, _)| y >= best) {
+                        edge = Some((y, delta));
+                    }
+                }
+            }
+        }
+        px(crossing
+            .map(|(_, delta)| delta)
+            .or_else(|| edge.map(|(_, delta)| delta))
+            .unwrap_or_default())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct BodyScrollHold {
+    pub native: Vec<NativeBodyProbes>,
+    pub web: Vec<WebBodyProbes>,
     pub glide_adjustment: Option<Rc<Cell<Option<Pixels>>>>,
     pub held_header: Option<Rc<Cell<Pixels>>>,
     pub keep_position: bool,
@@ -604,7 +805,7 @@ impl MessageProbes {
             glide: self.glide,
             body_scroll: self.anchor.body_scroll,
             continuation: None,
-            native: None,
+            bodies: None,
             frames,
         }
     }
@@ -626,7 +827,7 @@ pub(super) struct LandingHold {
     pub glide: Option<LandingGlide>,
     body_scroll: Option<(Pixels, f32)>,
     continuation: Option<Continuation>,
-    pub native: Option<NativeScrollHold>,
+    pub bodies: Option<BodyScrollHold>,
     /// `FELL_FRAME_LOG`: each offset set here is a `landing` note.
     pub frames: Option<SharedFrameLog>,
 }
@@ -666,7 +867,7 @@ impl LandingHold {
             glide: None,
             body_scroll: None,
             continuation: None,
-            native: None,
+            bodies: None,
             frames,
         }
     }
@@ -715,24 +916,29 @@ impl gpui::Element for LandingHold {
         let offset = clamped_offset(&self.scroll);
         let mut above = None;
         let mut within = None;
-        if let Some(native) = &self.native {
-            for body in &native.bodies {
-                let adjustment = body.update(bounds, offset, window);
-                if native.keep_position && self.continuation.is_none() {
-                    match adjustment {
-                        Some(NativeShift::Within(delta)) => within = Some(delta),
-                        Some(NativeShift::Above(delta)) => {
-                            above = Some(above.unwrap_or(px(0.)) + delta);
-                        }
-                        None => {}
-                    }
+        if let Some(bodies) = &self.bodies {
+            let keep = bodies.keep_position && self.continuation.is_none();
+            let mut add = |adjustment| match adjustment {
+                Some(BodyShift::Within(delta)) => within = Some(delta),
+                Some(BodyShift::Above(delta)) => {
+                    above = Some(above.unwrap_or(px(0.)) + delta);
                 }
+                None => {}
+            };
+            for body in &bodies.native {
+                let adjustment = body.update(bounds, offset, window);
+                if keep {
+                    add(adjustment);
+                }
+            }
+            for body in &bodies.web {
+                add(body.update(bounds, offset, keep, window));
             }
         }
         // A block inside the viewport already accounts for everything
         // that moved above it.
-        let native_adjustment = within.or(above);
-        if let Some(adjustment) = native_adjustment {
+        let body_adjustment = within.or(above);
+        if let Some(adjustment) = body_adjustment {
             self.scroll
                 .set_offset(gpui::point(before.x, offset + adjustment));
         } else if let Some(item) = self.probe.get() {
@@ -783,14 +989,14 @@ impl gpui::Element for LandingHold {
             self.scroll.set_offset(offset);
         }
         self.inner.prepaint(window, cx);
-        if native_adjustment.is_some()
-            && let Some(native) = &self.native
+        if body_adjustment.is_some()
+            && let Some(bodies) = &self.bodies
         {
             let applied = self.scroll.offset().y;
-            if let Some(adjustment) = &native.glide_adjustment {
+            if let Some(adjustment) = &bodies.glide_adjustment {
                 adjustment.set(Some(applied - offset));
             }
-            if let Some(position) = &native.held_header
+            if let Some(position) = &bodies.held_header
                 && let Some(header) = self.probe.get()
             {
                 // Growth above the held header may have moved its layout
@@ -890,6 +1096,52 @@ mod tests {
     use super::*;
     use gpui::{point, size};
 
+    #[test]
+    fn content_after_a_clipped_raster_follows_its_height() {
+        let raster = |height, line| WebRasterGeometry {
+            image: Weak::new(),
+            anchors: Arc::new([crate::render::webview::WebAnchor {
+                text: true,
+                lines: vec![[line, line + 20.]],
+            }]),
+            scale: 1.,
+            height: px(height),
+        };
+        let before = raster(600., 310.);
+        let after = raster(600., 550.);
+        assert_eq!(before.distance(&after, px(320.)), px(240.));
+        assert_eq!(before.distance(&after, px(610.)), px(0.));
+    }
+
+    #[test]
+    fn a_scroll_during_a_web_fade_uses_the_new_line() {
+        let raster = |height, line| WebRasterGeometry {
+            image: Weak::new(),
+            anchors: Arc::new([crate::render::webview::WebAnchor {
+                text: true,
+                lines: vec![[20., 40.], [line, line + 20.]],
+            }]),
+            scale: 1.,
+            height: px(height),
+        };
+        let mut shift = WebBodyShift {
+            from: Rc::new(raster(600., 310.)),
+            top: None,
+            distance: px(0.),
+            applied: px(0.),
+        };
+        let fresh = raster(840., 550.);
+        for (top, distance) in [
+            (Some(px(315.)), px(240.)),
+            (None, px(240.)),
+            (Some(px(25.)), px(0.)),
+            (None, px(0.)),
+            (Some(px(315.)), px(240.)),
+        ] {
+            shift.follow(top, &fresh);
+            assert_eq!(shift.distance, distance);
+        }
+    }
     fn vertical_bounds(y: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(y)), size(px(100.), px(height)))
     }
@@ -1210,8 +1462,9 @@ mod tests {
                     .into_any_element();
                 let mut hold =
                     LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
-                hold.native = Some(NativeScrollHold {
-                    bodies: vec![probes],
+                hold.bodies = Some(BodyScrollHold {
+                    native: vec![probes],
+                    web: Vec::new(),
                     glide_adjustment: None,
                     held_header: None,
                     keep_position: true,
@@ -1349,8 +1602,9 @@ mod tests {
                         None,
                     ),
                 };
-                hold.native = Some(NativeScrollHold {
-                    bodies: vec![probes],
+                hold.bodies = Some(BodyScrollHold {
+                    native: vec![probes],
+                    web: Vec::new(),
                     glide_adjustment: Some(self.adjustment.clone()),
                     held_header: self.landing.position(),
                     keep_position: true,
