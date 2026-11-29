@@ -17,6 +17,7 @@ use std::{
     time::Instant,
 };
 
+use fell_core::compose::QuoteLine;
 use fell_render::ListLabelStyle;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Element, ElementId,
@@ -107,6 +108,19 @@ pub(crate) struct Piece<'a> {
 pub(crate) fn plain_text(pieces: &[Piece]) -> String {
     if let [piece] = pieces {
         return clean(piece.text, piece.range.clone(), piece.skip);
+    }
+    quote_lines_text(&selection_lines(pieces))
+}
+
+fn selection_lines(pieces: &[Piece]) -> Vec<QuoteLine> {
+    if let [piece] = pieces {
+        return clean(piece.text, piece.range.clone(), piece.skip)
+            .split('\n')
+            .map(|text| QuoteLine {
+                depth: piece.ctx.quote,
+                text: text.to_owned(),
+            })
+            .collect();
     }
     struct Line {
         quote: u8,
@@ -202,20 +216,36 @@ pub(crate) fn plain_text(pieces: &[Piece]) -> String {
                 .push_str(part);
         }
     }
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut text = String::new();
+            if !line.text.is_empty() {
+                text.extend(std::iter::repeat_n(' ', line.indent));
+                text.push_str(&line.text);
+            }
+            QuoteLine {
+                depth: line.quote,
+                text,
+            }
+        })
+        .collect()
+}
+
+fn quote_lines_text(lines: &[QuoteLine]) -> String {
     let mut out = String::new();
     for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             out.push('\n');
         }
         let start = out.len();
-        for _ in 0..line.quote {
+        for _ in 0..line.depth {
             out.push_str("> ");
         }
         if line.text.is_empty() {
             out.truncate(start + out[start..].trim_end().len());
             continue;
         }
-        out.extend(std::iter::repeat_n(' ', line.indent));
         out.push_str(&line.text);
     }
     out
@@ -909,39 +939,20 @@ impl ReaderSelection {
         Some(f(&pieces))
     }
 
-    /// The selection as text to quote in a reply: as [`Self::text`] copies
-    /// it, but a selection inside one quoted paragraph keeps its `> `
-    /// depth, so the reply shows whose words they were.
-    pub(crate) fn reply_text(&self) -> Option<String> {
-        let text = self.text()?;
-        // Only spaces and the quote markers the copy adds between quoted
-        // paragraphs: nothing to quote, so the reply quotes all of it.
-        if text.chars().all(|ch| ch.is_whitespace() || ch == '>') {
-            return Some(String::new());
-        }
-        // One piece copies bare. Its own depth, not its element's: a web
-        // view's text keeps its quote depth per block.
-        let depth = self
-            .with_pieces(|pieces| match pieces {
-                [piece] => usize::from(piece.ctx.quote),
-                _ => 0,
-            })
-            .unwrap_or(0);
-        if depth == 0 {
-            return Some(text);
-        }
-        let prefix = "> ".repeat(depth);
-        let lines: Vec<String> = text
-            .split('\n')
-            .map(|line| {
-                if line.is_empty() {
-                    prefix.trim_end().to_owned()
-                } else {
-                    format!("{prefix}{line}")
-                }
-            })
-            .collect();
-        Some(lines.join("\n"))
+    /// The selection to quote, with its original depth per line.
+    pub(crate) fn reply_lines(&self) -> Option<Vec<QuoteLine>> {
+        self.with_pieces(selection_lines)
+    }
+
+    #[cfg(test)]
+    fn reply_text(&self) -> Option<String> {
+        self.reply_lines().map(|lines| {
+            if lines.iter().all(|line| line.text.trim().is_empty()) {
+                String::new()
+            } else {
+                quote_lines_text(&lines)
+            }
+        })
     }
 
     /// A selection is showing in the reader: not an empty drag.

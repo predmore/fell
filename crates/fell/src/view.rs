@@ -19731,7 +19731,14 @@ mod tests {
         draw(&mut app);
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.reply_excerpt(&id).as_deref(), Some("Ships"));
+                let excerpt = inbox.reply_excerpt(&id).unwrap();
+                assert_eq!(
+                    excerpt,
+                    [fell_core::compose::QuoteLine {
+                        depth: 0,
+                        text: "Ships".into()
+                    }]
+                );
                 // A reply to another message quotes all of it.
                 assert_eq!(inbox.reply_excerpt("another message"), None);
             })

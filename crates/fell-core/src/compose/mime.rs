@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::send::Draft;
 
+use super::draft_quote;
 use super::frontmatter::{DraftFields, mailbox_parts};
 use super::markdown::{doc_to_html, markdown_to_doc};
 use super::reply::{ReplyParts, build_references};
@@ -87,11 +88,13 @@ fn build_message(
         literal = true;
     }
     let mut plain = markdown;
+    let mut quote_start = None;
     // The quoted original goes after what the person wrote, in both parts.
     if !reply.quote_text.trim().is_empty() {
         if !plain.is_empty() {
             plain.push('\n');
         }
+        quote_start = Some(plain.len());
         plain.push_str(&reply.quote_text);
         if !plain.ends_with('\n') {
             plain.push('\n');
@@ -105,11 +108,19 @@ fn build_message(
             None => html.push_str(&reply.quote_html),
         }
     }
+    let draft_quote = quote_start
+        .filter(|_| draft && !reply.quote_html.trim().is_empty())
+        .map(|at| draft_quote::encode(&plain[at..], &reply.quote_html, reply.quote_excerpt));
+    let draft_headers = draft.then(|| {
+        draft_quote
+            .as_deref()
+            .map_or_else(String::new, |value| header_line(draft_quote::HEADER, value))
+    });
     let digest = attachment_digest(files);
     let message_id = fresh_message_id();
     // The last CRLF of a MIME part belongs to its boundary. Give a
     // literal body with a final newline its own CRLF as well.
-    let wire_plain = if literal && plain.ends_with('\n') {
+    let wire_plain = if (literal || draft_quote.is_some()) && plain.ends_with('\n') {
         Cow::Owned(format!("{plain}\n"))
     } else {
         Cow::Borrowed(plain.as_str())
@@ -121,7 +132,7 @@ fn build_message(
         &html,
         files,
         &reply.references,
-        draft,
+        draft_headers.as_deref(),
     );
     let in_reply_to = fields
         .in_reply_to
@@ -154,7 +165,7 @@ fn render_mime(
     html: &str,
     files: &[ResolvedFile],
     references: &[String],
-    draft: bool,
+    draft_headers: Option<&str>,
 ) -> Vec<u8> {
     let blobs = content_blobs(plain, html, files);
     let mixed = fresh_boundary("mix", &blobs);
@@ -168,8 +179,11 @@ fn render_mime(
     if !fields.cc.is_empty() {
         headers.push_str(&header_line("Cc", &encode_addresses(&fields.cc)));
     }
-    if draft && !fields.bcc.is_empty() {
-        headers.push_str(&header_line("Bcc", &encode_addresses(&fields.bcc)));
+    if let Some(draft_headers) = draft_headers {
+        if !fields.bcc.is_empty() {
+            headers.push_str(&header_line("Bcc", &encode_addresses(&fields.bcc)));
+        }
+        headers.push_str(draft_headers);
     }
     headers.push_str(&header_line(
         "Subject",
@@ -967,6 +981,7 @@ mod tests {
         );
         assert_smtp_lines(&outgoing.mime);
         let message = parse(&outgoing.mime);
+        assert!(message.headers().get(draft_quote::HEADER).is_none());
         let references: Vec<String> = message
             .references()
             .unwrap()

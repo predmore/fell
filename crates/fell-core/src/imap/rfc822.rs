@@ -121,7 +121,7 @@ pub(crate) fn parse_draft(
     id: &str,
     raw: &[u8],
 ) -> crate::Result<crate::compose::StoredCompose> {
-    use crate::compose::{DraftFields, ReplyParts, ResolvedFile, StoredCompose};
+    use crate::compose::{DraftFields, ResolvedFile, StoredCompose, draft_quote};
 
     let parsed = MessageParser::new()
         .parse(raw)
@@ -131,7 +131,9 @@ pub(crate) fn parse_draft(
         .filter(|part| matches!(part.kind(), PartKind::Html))
         .peekable();
     let html = if html_parts.peek().is_some() {
-        let html = joined(html_parts, |_| true).unwrap_or_default();
+        let html = joined(html_parts, |_| true)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
         if fell_render::html_has_uneditable_draft_formatting(&html) {
             return Err(crate::Error::DraftFormattingUnavailable);
         }
@@ -171,11 +173,27 @@ pub(crate) fn parse_draft(
             .map(str::to_string),
         ..DraftFields::default()
     };
-    let plain = joined(parsed.text_body(), |kind| matches!(kind, PartKind::Text));
-    let mut body = if let Some(plain) = plain.filter(|text| !text.trim().is_empty()) {
-        plain.replace("\r\n", "\n")
-    } else if let Some(html) = html {
-        let text = html_draft_body(&html);
+    let plain = joined(parsed.text_body(), |kind| matches!(kind, PartKind::Text))
+        .map(|plain| plain.replace("\r\n", "\n"));
+    let quote = plain
+        .as_deref()
+        .zip(html.as_deref())
+        .and_then(|(plain, html)| {
+            let header = parsed
+                .headers()
+                .get(draft_quote::HEADER)?
+                .value()
+                .as_text()?;
+            draft_quote::split(header, plain, html)
+        });
+    let (body, mut reply) = quote
+        .map_or((plain.as_deref(), Default::default()), |(body, reply)| {
+            (Some(body), reply)
+        });
+    let mut body = if let Some(body) = body {
+        body.to_owned()
+    } else if let Some(html) = &html {
+        let text = html_draft_body(html);
         if text.trim().is_empty() {
             return Err(crate::Error::DraftBodyUnavailable);
         }
@@ -196,7 +214,7 @@ pub(crate) fn parse_draft(
             .is_some()
             .then_some(signature)
     };
-    let references = parsed
+    reply.references = parsed
         .references()
         .map(|ids| ids.iter().map(str::to_string).collect())
         .unwrap_or_default();
@@ -246,10 +264,7 @@ pub(crate) fn parse_draft(
             .collect(),
         managed_signature,
         owner: String::new(),
-        reply: ReplyParts {
-            references,
-            ..ReplyParts::default()
-        },
+        reply,
     })
 }
 

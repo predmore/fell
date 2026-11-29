@@ -3356,7 +3356,7 @@ fn wrap_pre_rows(text: &str, columns: usize, indent: usize) -> (String, Vec<(Ran
 /// the line above.
 type PreRows = Rc<[(Range<usize>, bool)]>;
 
-struct PreText {
+pub(crate) struct PreText {
     id: Option<ElementId>,
     text: SharedString,
     mono_family: Option<SharedString>,
@@ -3369,7 +3369,7 @@ struct PreText {
 }
 
 impl PreText {
-    fn new(text: &str, mono_family: Option<SharedString>) -> Self {
+    pub(crate) fn new(text: &str, mono_family: Option<SharedString>) -> Self {
         Self {
             id: None,
             text: SharedString::from(text.to_string()),

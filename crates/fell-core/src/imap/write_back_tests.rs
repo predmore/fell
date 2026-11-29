@@ -5372,6 +5372,72 @@ fn server_draft_debounce_close_and_sync_deduplicate() {
 }
 
 #[test]
+fn a_reply_draft_keeps_its_quote_when_imported_into_a_fresh_mailbox() {
+    use crate::compose::{DraftHub, DraftSession, ReplyKind, start_reply};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mail.db");
+    let fx = draft_fixture(Store::open(&db).unwrap());
+    let account = &fx.account.id;
+    let parent = fx
+        .store
+        .message(account, &crate::MessageId::new("alpha@x"))
+        .unwrap()
+        .unwrap();
+    let mut start = start_reply(
+        ReplyKind::Reply,
+        &parent,
+        &fx.account.email,
+        &[],
+        &crate::FolderRoles::default(),
+    );
+    start.parts.quote_excerpt(
+        &parent,
+        0,
+        &[crate::compose::QuoteLine {
+            depth: 0,
+            text: "Plans for café & lunch".into(),
+        }],
+    );
+    let folder = DraftSession::start_reply_in(
+        &dir.path().join("drafts"),
+        "draft-test",
+        account.clone(),
+        start.fields,
+        "",
+        &start.parts,
+        &db,
+    )
+    .unwrap();
+    let mut session = DraftSession::open_with_store(&folder, account.clone(), &fx.store).unwrap();
+    session.bind_store(&db);
+    let hub = DraftHub::new();
+    hub.on_server_draft_queued(account.clone(), || {});
+    hub.insert(session);
+    assert!(hub.show("draft-test"));
+    hub.note_shown("draft-test");
+    set_draft_body(&hub, "Ça marche.\n".into());
+    hub.note_hidden("draft-test");
+    wait_for_draft(&hub);
+    assert_eq!(fx.replay().sent, 1);
+
+    let config = fx.account_config();
+    let fresh = Store::open_in_memory().unwrap();
+    fresh.configure_connection(&config).unwrap();
+    sync_once(&fx.account, &fx.backend, &fresh).unwrap();
+    let threads = fresh.threads_in_folder(account, SERVER_DRAFTS).unwrap();
+    let [thread] = threads.as_slice() else {
+        panic!("expected one draft thread, got {threads:?}");
+    };
+    let id = config
+        .import_server_draft(&fresh, &thread.thread_id, "imported-reply")
+        .unwrap();
+    let imported = fresh.load_compose(&id).unwrap().unwrap();
+    assert_eq!(imported.body, "Ça marche.\n");
+    assert_eq!(imported.reply, start.parts);
+}
+
+#[test]
 fn server_draft_import_round_trips_and_confirmed_send_cleans_up() {
     let dir = tempfile::tempdir().unwrap();
     let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());

@@ -1506,6 +1506,40 @@ fn a_reply_keeps_quote_depth_across_two_quoted_paragraphs() {
 }
 
 #[test]
+fn a_reply_keeps_literal_quote_markers_as_text() {
+    let (_app, mut window, state) =
+        reader("<pre>&gt; threshold\n    next</pre><blockquote><p>Said.</p></blockquote>");
+    let leaves = leaf_bounds(&state);
+    drag(
+        &mut window,
+        point(leaves[0].left(), leaves[0].top() + px(1.)),
+        point(leaves[1].right(), leaves[1].bottom() - px(2.)),
+    );
+    let lines = state.reply_lines().unwrap();
+    assert_eq!(
+        lines[0],
+        QuoteLine {
+            depth: 0,
+            text: "> threshold".into()
+        }
+    );
+    assert_eq!(
+        lines[1],
+        QuoteLine {
+            depth: 0,
+            text: "    next".into()
+        }
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        &QuoteLine {
+            depth: 1,
+            text: "Said.".into()
+        }
+    );
+}
+
+#[test]
 fn a_reply_keeps_quote_depth_from_a_quote_into_plain_text() {
     let text = reply_of_all("<blockquote><p>Can you send it?</p></blockquote><p>Yes, today.</p>");
     assert_eq!(text.as_deref(), Some("> Can you send it?\n\nYes, today."));
