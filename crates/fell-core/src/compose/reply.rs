@@ -559,7 +559,7 @@ fn quoted_paragraphs<'a>(lines: impl Iterator<Item = (usize, &'a str)>, out: &mu
     let mut preformatted = false;
     for (level, text) in lines {
         let blank = text.trim().is_empty();
-        if preformatted && blank {
+        if preformatted && blank && level == depth {
             // Keep blank lines between indented lines at this depth.
             blank_lines.push(text);
             continue;
@@ -1405,6 +1405,17 @@ mod tests {
         assert!(html.contains(&format!(
             "<{QUOTE_PRE}>    first()\n\n \t \n\tsecond()</pre><p>Afterward.</p>"
         )));
+    }
+
+    #[test]
+    fn indented_code_preserves_quote_boundaries_at_blank_lines() {
+        for blank in ["", " \t "] {
+            let body = format!(">     alpha\n{blank}\n>     beta");
+            let (_, html) = quote_body("On a day, Ada wrote:", &body);
+            assert!(html.contains(&format!(
+                "<{QUOTE_PRE}>    alpha</pre></blockquote><blockquote><{QUOTE_PRE}>    beta</pre>"
+            )));
+        }
     }
 
     #[test]
