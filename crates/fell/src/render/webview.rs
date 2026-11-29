@@ -20,6 +20,7 @@ use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
 const UNLAID_HEIGHT: i32 = 1;
 pub(crate) const SNAPSHOT_HEIGHT_LIMIT: i32 = super::native::MAX_IMAGE_EDGE as i32;
 const PAINT_SETTLE: Duration = Duration::from_millis(80);
+const MIN_WIDE_SCALE: f32 = 0.5;
 pub(crate) const LARGE_HTML_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_FALLBACK_LINKS: usize = 64;
 
@@ -39,7 +40,7 @@ pub(crate) struct Snapshot {
 }
 
 pub(crate) fn wide_display_scale(card: f32, document: f32) -> f32 {
-    (card / document).clamp(0.5, 1.)
+    (card / document).clamp(MIN_WIDE_SCALE, 1.)
 }
 
 impl Snapshot {
@@ -67,7 +68,7 @@ pub(crate) struct WebLink {
 struct Document {
     height: i32,
     scroll_width: u32,
-    viewport_width: u32,
+    capture_width: u32,
     pixel_ratio: f32,
     gutters: [u32; 2],
     paper: [Option<u32>; 2],
@@ -75,11 +76,28 @@ struct Document {
     resume_heading: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WebOutput {
+    pub wide: bool,
+    pub scale: f32,
+}
+
+impl WebOutput {
+    pub(crate) const FITTED: Self = Self {
+        wide: false,
+        scale: 1.,
+    };
+
+    pub(crate) fn same_raster(self, other: Self) -> bool {
+        self.wide == other.wide && (!self.wide || self.scale == other.scale)
+    }
+}
+
 pub(crate) struct WebRequest {
     pub html: String,
     pub width: i32,
     pub background: Option<u32>,
-    pub wide_device_scale: Option<f32>,
+    pub output: WebOutput,
 }
 
 impl WebRequest {
@@ -97,10 +115,11 @@ struct Job {
     reply: Reply,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RenderError {
     Superseded,
     TooWide,
+    TooLarge,
 }
 
 pub(crate) type RenderResult = Result<Option<Snapshot>, RenderError>;
@@ -140,23 +159,18 @@ struct Load {
     settling: bool,
     background: Option<u32>,
     width: i32,
-    wide_device_scale: Option<f32>,
+    output: WebOutput,
 }
 
 impl Load {
-    fn new(
-        reply: Reply,
-        background: Option<u32>,
-        width: i32,
-        wide_device_scale: Option<f32>,
-    ) -> Self {
+    fn new(reply: Reply, background: Option<u32>, width: i32, output: WebOutput) -> Self {
         Self {
             reply,
             cancel: gtk::gio::Cancellable::new(),
             settling: false,
             background,
             width,
-            wide_device_scale,
+            output,
         }
     }
 }
@@ -264,7 +278,7 @@ fn run(rx: glib::Receiver<()>, queue: Arc<JobQueue>) -> Result<(), Box<dyn std::
             html,
             width,
             background,
-            wide_device_scale,
+            output,
         } = job.request;
         widget.set_zoom_level(1.);
         widget.set_size_request(width, 1);
@@ -294,7 +308,7 @@ fn run(rx: glib::Receiver<()>, queue: Arc<JobQueue>) -> Result<(), Box<dyn std::
             channel(0),
             f64::from(u8::from(background.is_some())),
         ));
-        let load = Load::new(job.reply, background, width, wide_device_scale);
+        let load = Load::new(job.reply, background, width, output);
         let cancellable = load.cancel.clone();
         *active.borrow_mut() = Some(load);
         widget.load_html(&html, None);
@@ -340,7 +354,7 @@ impl TestWorker {
             job.reply,
             job.request.background,
             job.request.width,
-            job.request.wide_device_scale,
+            job.request.output,
         ));
     }
 
@@ -443,33 +457,41 @@ fn wait_for_images(
             const body = document.body;
             const width = Math.max(root.scrollWidth, body.scrollWidth);
             const widthLimit = wide ? 2 * __WIDTH_LIMIT__ : __WIDTH_LIMIT__;
-            if (width > widthLimit) return -1;
             const height = Math.max(1, root.scrollHeight, body.scrollHeight);
             const clipped = !wide && height > __HEIGHT_LIMIT__;
+            if (!clipped && width > widthLimit) return -1;
+            const captureWidth = clipped ? root.clientWidth : width;
+            const losesColumns = clipped && width > captureWidth;
             let leftGutter = 0;
             let rightGutter = 0;
             let paper = [null, null];
-            if (width > viewportWidth && !clipped) {
+            if ((!clipped && width > viewportWidth) || (losesColumns && requestedHeight === __HEIGHT_LIMIT__)) {
+                // For a clipped page that would lose columns, these gutters
+                // describe the prospective Wide view raster only.
+                const limit = clipped ? 2 * __WIDTH_LIMIT__ : widthLimit;
+                if (width > limit) return -2;
                 const style = getComputedStyle(body);
                 const left = body.getBoundingClientRect().left + (parseFloat(style.paddingLeft) || 0);
-                leftGutter = Math.min(14, Math.max(0, 14 - Math.round(left)), widthLimit - width);
-                rightGutter = Math.min(14, widthLimit - width - leftGutter);
-                const canvas = document.createElement('canvas');
-                canvas.width = canvas.height = 1;
-                const context = canvas.getContext('2d');
-                const color = background => {
-                    context.clearRect(0, 0, 1, 1);
-                    context.fillStyle = background;
-                    context.fillRect(0, 0, 1, 1);
-                    const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
-                    return a === 255 ? r * 65536 + g * 256 + b : null;
-                };
-                paper = [color(style.backgroundColor), color(getComputedStyle(root).backgroundColor)];
+                leftGutter = Math.min(14, Math.max(0, 14 - Math.round(left)), limit - width);
+                rightGutter = Math.min(14, limit - width - leftGutter);
+                if (!clipped) {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = canvas.height = 1;
+                    const context = canvas.getContext('2d');
+                    const color = background => {
+                        context.clearRect(0, 0, 1, 1);
+                        context.fillStyle = background;
+                        context.fillRect(0, 0, 1, 1);
+                        const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
+                        return a === 255 ? r * 65536 + g * 256 + b : null;
+                    };
+                    paper = [color(style.backgroundColor), color(getComputedStyle(root).backgroundColor)];
+                }
             }
-            if (width + leftGutter + rightGutter > readableWidth) return -1;
+            if (!clipped && width + leftGutter + rightGutter > readableWidth) return -1;
             const links = [];
             let resumeHeading = null;
-            if (collectLinks) {
+            if (collectLinks && !losesColumns) {
                 const visible = element => {
                     if (getComputedStyle(element).visibility !== 'visible') return false;
                     for (; element; element = element.parentElement) {
@@ -522,8 +544,7 @@ fn wait_for_images(
                         for (const rect of candidate.getClientRects()) {
                             const left = Math.max(0, rect.left + window.scrollX);
                             const top = Math.max(0, rect.top);
-                            const right = Math.min(clipped ? viewportWidth : width,
-                                rect.right + window.scrollX);
+                            const right = Math.min(captureWidth, rect.right + window.scrollX);
                             const bottom = Math.min(viewportHeight, rect.bottom);
                             if (left >= right || top >= bottom) continue;
                             const center = (left + right) / 2;
@@ -557,7 +578,7 @@ fn wait_for_images(
                     links.push({href, label: label.slice(0, 1024), rects});
                 }
             }
-            return {height, scroll_width: width, viewport_width: viewportWidth,
+            return {height, scroll_width: width, capture_width: captureWidth,
                 pixel_ratio: window.devicePixelRatio, gutters: [leftGutter, rightGutter],
                 paper, links, resume_heading: resumeHeading};
         })
@@ -576,21 +597,21 @@ fn wait_for_images(
             .replace("__CLIP_FADE__", &super::CLIP_FADE_HEIGHT.to_string())
     });
     let view = widget.clone();
-    let Some((width, wide_device_scale)) = active
+    let Some((width, output)) = active
         .borrow()
         .as_ref()
-        .map(|load| (load.width, load.wide_device_scale))
+        .map(|load| (load.width, load.output))
     else {
         return;
     };
     let collect_links = capture_height.is_some();
     let height = capture_height.unwrap_or(UNLAID_HEIGHT);
-    let readable = if wide_device_scale.is_some() {
+    let readable = if output.wide {
         (2 * fell_render::WEB_SNAPSHOT_WIDTH_LIMIT) as f32
     } else {
         fell_render::web_snapshot_readable_width(width as f32)
     };
-    let wide = wide_device_scale.is_some();
+    let wide = output.wide;
     let ready = format!("{ready}({width}, {height}, {collect_links}, {readable}, {wide})");
     widget.run_javascript_in_world(
         &ready,
@@ -605,12 +626,14 @@ fn wait_for_images(
                 return;
             };
             if value.is_number() {
-                if value.to_int32() == 0 {
-                    glib::timeout_add_local_once(PAINT_SETTLE, move || {
-                        wait_for_images(&view, active, token, capture_height);
-                    });
-                } else {
-                    stop_load(&active, Err(RenderError::TooWide));
+                match value.to_int32() {
+                    0 => {
+                        glib::timeout_add_local_once(PAINT_SETTLE, move || {
+                            wait_for_images(&view, active, token, capture_height);
+                        });
+                    }
+                    -2 => stop_load(&active, Err(RenderError::TooLarge)),
+                    _ => stop_load(&active, Err(RenderError::TooWide)),
                 }
                 return;
             }
@@ -621,36 +644,44 @@ fn wait_for_images(
                 stop_load(&active, Ok(None));
                 return;
             };
-            let mut zoom = view.zoom_level();
-            if let Some(device_scale) = wide_device_scale {
-                let css_width = document.scroll_width + document.gutters.iter().sum::<u32>();
-                let density = if capture_height.is_none() {
-                    // At unit zoom WebKit reports the backing scale it uses.
-                    // GTK's offscreen widget can report 1 on a 2× Wayland backing.
-                    let backing_scale = document.pixel_ratio;
-                    let scale = wide_display_scale(width as f32, css_width as f32) * device_scale;
-                    // Preserve the CSS viewport when GTK rounds its allocation.
-                    let allocation = (width as f32 * scale / backing_scale).round().max(1.);
-                    zoom = f64::from(allocation) / f64::from(width);
-                    zoom as f32 * backing_scale
-                } else {
-                    // WebKit's ratio now includes page zoom.
-                    document.pixel_ratio
-                };
-                if !super::native::raster_allowed(
-                    (css_width as f32 * density).ceil() as u32,
-                    (document.height as f32 * density).ceil() as u32,
-                ) {
-                    stop_load(&active, Err(RenderError::TooWide));
-                    return;
-                }
-            }
             let limit = if wide {
                 i32::MAX
             } else {
                 SNAPSHOT_HEIGHT_LIMIT
             };
             let clipped = document.height > limit;
+            let css_width = document.scroll_width + document.gutters.iter().sum::<u32>();
+            if clipped
+                && capture_height == Some(limit)
+                && document.scroll_width > document.capture_width
+            {
+                let zoom = wide_zoom(width, css_width, output.scale, document.pixel_ratio);
+                let density = zoom as f32 * document.pixel_ratio;
+                let error = if wide_raster_allowed(css_width, document.height, density) {
+                    RenderError::TooWide
+                } else {
+                    RenderError::TooLarge
+                };
+                stop_load(&active, Err(error));
+                return;
+            }
+            let mut zoom = view.zoom_level();
+            if wide {
+                let density = if capture_height.is_none() {
+                    // At unit zoom WebKit reports the backing scale it uses.
+                    // GTK's offscreen widget can report 1 on a 2× Wayland backing.
+                    let backing_scale = document.pixel_ratio;
+                    zoom = wide_zoom(width, css_width, output.scale, backing_scale);
+                    zoom as f32 * backing_scale
+                } else {
+                    // WebKit's ratio now includes page zoom.
+                    document.pixel_ratio
+                };
+                if !wide_raster_allowed(css_width, document.height, density) {
+                    stop_load(&active, Err(RenderError::TooWide));
+                    return;
+                }
+            }
             let needs_viewport =
                 capture_height.is_none() || clipped && capture_height != Some(limit);
             if needs_viewport && let Some(window) = view.toplevel().and_downcast::<gtk::Window>() {
@@ -680,6 +711,20 @@ fn wait_for_images(
     );
 }
 
+fn wide_zoom(width: i32, css_width: u32, output_scale: f32, backing_scale: f32) -> f64 {
+    let scale = wide_display_scale(width as f32, css_width as f32) * output_scale;
+    // Preserve the CSS viewport when GTK rounds its allocation.
+    let allocation = (width as f32 * scale / backing_scale).round().max(1.);
+    f64::from(allocation) / f64::from(width)
+}
+
+fn wide_raster_allowed(css_width: u32, css_height: i32, density: f32) -> bool {
+    super::native::raster_allowed(
+        (css_width as f32 * density).ceil() as u32,
+        (css_height as f32 * density).ceil() as u32,
+    )
+}
+
 fn capture(
     widget: &webkit2gtk::WebView,
     active: Active,
@@ -692,9 +737,10 @@ fn capture(
         return;
     }
     let view = widget.clone();
-    let (background, wide) = active.borrow().as_ref().map_or((None, false), |load| {
-        (load.background, load.wide_device_scale.is_some())
-    });
+    let (background, wide) = active
+        .borrow()
+        .as_ref()
+        .map_or((None, false), |load| (load.background, load.output.wide));
     let options = if background.is_some() {
         webkit2gtk::SnapshotOptions::NONE
     } else {
@@ -866,11 +912,7 @@ fn surface_image(
     let Ok(height) = u32::try_from(height) else {
         return None;
     };
-    let css_width = if clipped {
-        document.viewport_width
-    } else {
-        document.scroll_width
-    };
+    let css_width = document.capture_width;
     let pixel_scale = width as f32 / css_width.max(1) as f32;
     let [left, right] = document
         .gutters
@@ -1057,7 +1099,7 @@ mod tests {
             html: mail.page("light", |_| None),
             width,
             background: Some(0xffffff),
-            wide_device_scale: None,
+            output: WebOutput::FITTED,
         }))
         .unwrap()
         .unwrap_or_else(|| panic!("WebKit painted {label}"));
@@ -1076,7 +1118,7 @@ mod tests {
                 html: html.into(),
                 width: 440,
                 background: Some(0xffffff),
-                wide_device_scale: None,
+                output: WebOutput::FITTED,
             })
         });
         for reply in [first, second] {
@@ -1196,7 +1238,10 @@ mod tests {
                         html: beyond_raster_limit.page("light", |_| None),
                         width: 432,
                         background: None,
-                        wide_device_scale: Some(2.),
+                        output: WebOutput {
+                            wide: true,
+                            scale: 2.
+                        },
                     })),
                     Err(RenderError::TooWide)
                 ));
@@ -1213,7 +1258,10 @@ mod tests {
                         html: mail.page("light", |_| None),
                         width: 530,
                         background: Some(0xffffff),
-                        wide_device_scale: Some(device),
+                        output: WebOutput {
+                            wide: true,
+                            scale: device,
+                        },
                     }))
                     .unwrap()
                     .expect("wide snapshot");
@@ -1231,6 +1279,89 @@ mod tests {
                     assert_eq!(link.href, "https://dispatch.test/notice");
                     assert!(link.rects[0][0] > 530. * device);
                 }
+            },
+        );
+    }
+
+    #[test]
+    fn a_tall_snapshot_preserves_the_right_column() {
+        run_webkit_test(
+            "render::webview::tests::a_tall_snapshot_preserves_the_right_column",
+            || {
+                let newsletter = |width, height| {
+                    fell_render::WebMail::prepare(&format!(
+                        r#"<div style="width:{width}px">
+                        <p style="margin:0 0 0 auto;width:120px;text-align:right;background:#30784f">
+                        <a href="https://dispatch.test/notice">Read the notice</a></p>
+                        <div style="height:{height}px">Newsletter archive</div></div>"#,
+                    ))
+                };
+                let snapshot = |mail: &fell_render::WebMail, width, output| {
+                    futures::executor::block_on(render(WebRequest {
+                        html: mail.page("light", |_| None),
+                        width,
+                        background: Some(0xffffff),
+                        output,
+                    }))
+                };
+                for width in [600, 900] {
+                    let huge = newsletter(width, 8 * SNAPSHOT_HEIGHT_LIMIT);
+                    assert!(matches!(
+                        snapshot(&huge, 432, WebOutput::FITTED),
+                        Err(RenderError::TooLarge)
+                    ));
+                }
+                let mail = newsletter(600, SNAPSHOT_HEIGHT_LIMIT + 160);
+                assert!(matches!(
+                    snapshot(&mail, 432, WebOutput::FITTED),
+                    Err(RenderError::TooWide)
+                ));
+
+                for (width, output) in [
+                    (680, WebOutput::FITTED),
+                    (
+                        432,
+                        WebOutput {
+                            wide: true,
+                            scale: 1.,
+                        },
+                    ),
+                ] {
+                    let picture = snapshot(&mail, width, output)
+                        .unwrap()
+                        .expect("the right column fits this snapshot");
+                    assert!(picture.document_height > SNAPSHOT_HEIGHT_LIMIT as f32);
+                    assert_eq!(picture.clipped, !output.wide);
+                    assert!(super::super::native::raster_allowed(
+                        picture.width as u32,
+                        picture.height as u32,
+                    ));
+                    assert!(contains_display_color(&picture, [0x30, 0x78, 0x4f]));
+                    assert!(picture.fallback_links.is_empty());
+                    let [link] = picture.links.as_ref() else {
+                        panic!("expected one link in the right column");
+                    };
+                    assert_eq!(link.href, "https://dispatch.test/notice");
+                    let [x, _, width, _] = link.rects[0];
+                    assert!(x * picture.css_width / picture.width > 432.);
+                    assert!(x + width <= picture.width);
+                }
+                assert!(matches!(
+                    snapshot(
+                        &mail,
+                        432,
+                        WebOutput {
+                            wide: false,
+                            scale: 2.
+                        }
+                    ),
+                    Err(RenderError::TooLarge)
+                ));
+                let dense = newsletter(600, 13_000);
+                assert!(matches!(
+                    snapshot(&dense, 432, WebOutput::FITTED),
+                    Err(RenderError::TooLarge)
+                ));
             },
         );
     }
@@ -1329,7 +1460,7 @@ mod tests {
             html,
             width: 440,
             background: Some(0xffffff),
-            wide_device_scale: None,
+            output: WebOutput::FITTED,
         }))
         .unwrap()
         .expect("WebKit drew the hostile document");
@@ -1361,7 +1492,7 @@ mod tests {
                         html: too_wide.page("light", |_| None),
                         width: 440,
                         background: Some(0xffffff),
-                        wide_device_scale: None,
+                        output: WebOutput::FITTED,
                     })),
                     Err(RenderError::TooWide)
                 ),
@@ -1391,7 +1522,7 @@ mod tests {
                     html: mail.page("light", |_| None),
                     width,
                     background: Some(0xffffff),
-                    wide_device_scale: None,
+                    output: WebOutput::FITTED,
                 }));
                 if accepted {
                     assert!(
@@ -1407,7 +1538,10 @@ mod tests {
                         html: mail.page("light", |_| None),
                         width,
                         background: Some(0xffffff),
-                        wide_device_scale: Some(1.),
+                        output: WebOutput {
+                            wide: true,
+                            scale: 1.,
+                        },
                     }))
                     .unwrap()
                     .expect("wide view paints at a readable scale");
@@ -1585,7 +1719,7 @@ mod tests {
                         },
                         width,
                         background: Some(background),
-                        wide_device_scale: None,
+                        output: WebOutput::FITTED,
                     }))
                     .unwrap()
                     .unwrap_or_else(|| panic!("WebKit painted {label}"));
@@ -1649,7 +1783,7 @@ mod tests {
                 ),
                 width: 440,
                 background: mail.has_author_colors().then_some(background),
-                wide_device_scale: None,
+                output: WebOutput::FITTED,
             }))
             .unwrap()
             .expect("WebKit painted mail in dark mode");
@@ -1769,7 +1903,7 @@ mod tests {
             html: "<!doctype html><style>body { height: 240px; }</style>".into(),
             width: 360,
             background: Some(0xffffff),
-            wide_device_scale: None,
+            output: WebOutput::FITTED,
         }));
         assert!(
             blank.unwrap().is_none(),
@@ -1782,7 +1916,7 @@ mod tests {
             html,
             width,
             background: None,
-            wide_device_scale: None,
+            output: WebOutput::FITTED,
         }))
         .unwrap()
         .expect("the colourless page produced a snapshot")
@@ -1942,7 +2076,7 @@ mod tests {
             html: mail.page("light", |_| None),
             width: 500,
             background: Some(0xffffff),
-            wide_device_scale: None,
+            output: WebOutput::FITTED,
         }))
         .unwrap()
         .expect("author-coloured mail produced a snapshot");
