@@ -123,7 +123,14 @@ fn ensure_deferred_triggers(conn: &Connection) -> Result<()> {
         ))?;
     }
     conn.execute_batch(
-        "CREATE TRIGGER IF NOT EXISTS legacy_echo_deferred_keeper_changed
+        "CREATE TRIGGER IF NOT EXISTS legacy_echo_deferred_alias_inserted
+         AFTER INSERT ON message_aliases
+         WHEN new.header_chain_checked = 0 BEGIN
+             INSERT INTO legacy_list_echo_deferred (account_id, alias_id, keeper_id)
+             VALUES (new.account_id, new.message_id, new.canonical_message_id)
+             ON CONFLICT(account_id, alias_id) DO NOTHING;
+         END;
+         CREATE TRIGGER IF NOT EXISTS legacy_echo_deferred_keeper_changed
          AFTER UPDATE OF canonical_message_id ON message_aliases
          WHEN old.canonical_message_id IS NOT new.canonical_message_id BEGIN
              UPDATE legacy_list_echo_deferred SET keeper_id = new.canonical_message_id,
@@ -155,6 +162,11 @@ pub(super) fn wake_mailbox(conn: &Connection, account: &AccountId, mailbox: &str
              CROSS JOIN legacy_list_echo_deferred d INDEXED BY idx_legacy_echo_deferred_keeper
                ON d.account_id = c.account_id AND d.keeper_id = c.message_id
              WHERE c.account_id = ?1 AND c.mailbox = ?2
+             UNION
+             SELECT d.alias_id FROM message_copies c
+             CROSS JOIN legacy_list_echo_deferred d
+               ON d.account_id = c.account_id AND d.alias_id = c.message_id
+             WHERE c.account_id = ?1 AND c.mailbox = ?2
          )",
     )?
     .execute(params![account.as_str(), mailbox])?;
@@ -167,6 +179,8 @@ pub(super) fn sent_role_changed(
     mailbox: Option<&str>,
 ) -> Result<()> {
     if let Some(mailbox) = mailbox {
+        // LIST roles carry raw mailbox names. Copy keys and view keys both
+        // store the escaped part of the IMAP remote ID.
         return wake_mailbox(conn, account, &crate::imap::escape_mailbox(mailbox));
     }
     // If the explicit Sent role disappears, candidate uses the folder
@@ -308,7 +322,13 @@ impl Store {
             };
             next.complete = false;
             let originals = match fetch_pair(&pair, backend, stop) {
-                Ok(Some(raw)) => verify(account, &pair, raw, backend),
+                Ok(Some(raw)) => {
+                    let originals = verify(account, &pair, raw, backend);
+                    if originals.is_none() {
+                        blocked.push((next.after.clone(), false));
+                    }
+                    originals
+                }
                 Ok(None) | Err(_) => {
                     // A refused UID must not keep the rest of the account
                     // behind it forever. A stopped pass spends no attempt.
@@ -343,7 +363,11 @@ impl Store {
                 // A copy or local edit changed while the fetch was open.
                 return Ok(false);
             }
-            self.apply_verified_echo(&tx, account, pair, originals.as_ref())?
+            if let Some(originals) = originals {
+                self.apply_verified_echo(&tx, account, pair, originals)?
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -352,7 +376,8 @@ impl Store {
                 "INSERT INTO legacy_list_echo_deferred (account_id, alias_id, keeper_id, ready)
                  SELECT account_id, message_id, canonical_message_id, ?3 FROM message_aliases
                  WHERE account_id = ?1 AND message_id = ?2 AND header_chain_checked = 0
-                 ON CONFLICT(account_id, alias_id) DO NOTHING",
+                 ON CONFLICT(account_id, alias_id) DO UPDATE SET
+                     ready = excluded.ready, failures = 0",
             )?
             .execute(params![account.as_str(), alias, ready])?;
         }
@@ -424,19 +449,17 @@ impl Store {
             )?.exists(params![account.as_str(), alias, revision, failures])?
             && matches!(candidate(&tx, account, &alias)?, Candidate::Ready(current) if current == pair)
         {
-            if refused {
-                let failures = failures + 1;
+            if let Some(originals) = originals {
+                changed = self.apply_verified_echo(&tx, account, &pair, &originals)?;
+            } else {
+                // A rejected pair can become verifiable when a physical
+                // copy is replaced. Wait for that evidence to wake it.
+                let failures = if refused { failures + 1 } else { 0 };
                 tx.prepare_cached(
                     "UPDATE legacy_list_echo_deferred SET ready = ?3, failures = ?4
                      WHERE account_id = ?1 AND alias_id = ?2",
                 )?
-                .execute(params![account.as_str(), alias, failures < FETCH_ATTEMPTS, failures])?;
-            } else {
-                tx.prepare_cached(
-                    "DELETE FROM legacy_list_echo_deferred WHERE account_id = ?1 AND alias_id = ?2",
-                )?
-                .execute(params![account.as_str(), alias])?;
-                changed = self.apply_verified_echo(&tx, account, &pair, originals.as_ref())?;
+                .execute(params![account.as_str(), alias, refused && failures < FETCH_ATTEMPTS, failures])?;
             }
         }
         tx.commit()?;
@@ -448,12 +471,13 @@ impl Store {
         tx: &Connection,
         account: &AccountId,
         pair: &Pair,
-        originals: Option<&Originals>,
+        originals: &Originals,
     ) -> Result<bool> {
-        if let Some(originals) = originals
-            && stage_pair(tx, account, pair, originals)?
-            && list_echoes::recheck(tx, account)?
-        {
+        tx.prepare_cached(
+            "DELETE FROM legacy_list_echo_deferred WHERE account_id = ?1 AND alias_id = ?2",
+        )?
+        .execute(params![account.as_str(), pair.alias])?;
+        if stage_pair(tx, account, pair, originals)? && list_echoes::recheck(tx, account)? {
             self.rethread_written(tx, account)?;
             return Ok(true);
         }
@@ -526,7 +550,7 @@ fn candidate(conn: &Connection, account: &AccountId, alias: &str) -> Result<Cand
     else {
         return Ok(Candidate::Skipped);
     };
-    let mut copies = original_copies(conn, account, &keeper)?;
+    let mut copies = original_copies(conn, account, &keeper, alias)?;
     if copies.len() > COPIES_PER_PAIR as usize {
         return Ok(Candidate::Skipped);
     }
@@ -575,17 +599,18 @@ fn original_copies(
     conn: &Connection,
     account: &AccountId,
     keeper: &str,
+    alias: &str,
 ) -> Result<Vec<ServerCopy>> {
     let mut stmt = conn.prepare_cached(
         "SELECT c.mailbox, c.uidvalidity, c.uid, c.folder, c.source_message_id, c.seen, c.flagged,
                 v.mailbox IS NOT NULL
-         FROM message_copies c LEFT JOIN mailbox_views v
+         FROM message_copies c INDEXED BY idx_message_copies_row LEFT JOIN mailbox_views v
            ON v.account_id = c.account_id AND v.mailbox = c.mailbox
-         WHERE c.account_id = ?1 AND c.message_id = ?2 LIMIT ?3",
+         WHERE c.account_id = ?1 AND c.message_id IN (?2, ?3) LIMIT ?4",
     )?;
     Ok(stmt
         .query_map(
-            params![account.as_str(), keeper, COPIES_PER_PAIR + 1],
+            params![account.as_str(), keeper, alias, COPIES_PER_PAIR + 1],
             |row| {
                 let (mailbox, validity, uid) = (
                     row.get::<_, String>(0)?,
@@ -835,8 +860,10 @@ fn stage_pair(
         let Some(copy) = crate::imap::parse_remote_id(&server_copy.remote.0) else {
             return Err(crate::Error::Backend("invalid historical echo copy".into()));
         };
+        // Both verified sources enter the provisional join under the keeper.
+        // This also lets the split reassign an older alias-keyed UID.
         conn.prepare_cached(
-            "UPDATE message_copies SET source_message_id = ?5
+            "UPDATE message_copies SET source_message_id = ?5, message_id = ?6
              WHERE account_id = ?1 AND mailbox = ?2 AND uidvalidity = ?3 AND uid = ?4",
         )?
         .execute(params![
@@ -844,7 +871,8 @@ fn stage_pair(
             copy.mailbox,
             copy.uidvalidity,
             copy.uid,
-            original
+            original,
+            pair.keeper
         ])?;
     }
     conn.prepare_cached(
@@ -998,7 +1026,8 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "ALTER TABLE message_aliases DROP COLUMN header_chain_checked;
+                "DROP TRIGGER legacy_echo_deferred_alias_inserted;
+             ALTER TABLE message_aliases DROP COLUMN header_chain_checked;
              DROP TABLE legacy_list_echo_scan;",
             )
             .unwrap();
@@ -1194,22 +1223,15 @@ mod tests {
     }
 
     #[test]
-    fn legacy_echoes_retry_when_listing_assigns_a_sent_role() {
-        use crate::folders::{RoleFolder, RoleSource};
-
+    fn legacy_echoes_recheck_an_unchecked_alias_reinserted_by_undo() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("snapshot.sqlite");
-        let (account, mut source) = make_snapshot(&path, true);
+        let (account, source) = make_snapshot(&path, true);
         let store = Store::open(&path).unwrap();
-        let raw = source
-            .copies
-            .remove(&RemoteId("imap:1:2:Sent".into()))
-            .unwrap();
-        let remote = RemoteId("imap:1:2:Gesendet".into());
-        source.copies.insert(remote.clone(), raw);
-        store.conn.execute_batch(
-            "UPDATE message_copies SET mailbox = 'Gesendet', folder = 'Gesendet' WHERE mailbox = 'Sent';
-             UPDATE messages SET folders = replace(folders, 'Sent', 'Gesendet') WHERE message_id = 'sent@x';",
+        let account_id = &account.id;
+        store.conn.execute(
+            "UPDATE messages SET folders = 'Trash' WHERE account_id = ?1 AND message_id = 'sent@x'",
+            [account_id.as_str()],
         ).unwrap();
         for _ in 0..2 {
             assert!(
@@ -1218,37 +1240,177 @@ mod tests {
                     .changed
             );
         }
-        assert!(Cursor::read(&store.conn, &account.id).unwrap().complete);
+        let cursor = Cursor::read(&store.conn, account_id).unwrap();
+        assert!(cursor.complete);
+        assert_eq!(cursor.after, "echo@x");
         assert_eq!(source.requests.get(), 0);
-        assert_eq!(alias(&store, &account.id).as_deref(), Some("sent@x"));
-        store
-            .apply_delta(
-                &account.id,
-                &MailboxDelta {
-                    roles: Some(FolderRoles::new(vec![RoleFolder {
-                        role: FolderRole::Sent,
-                        name: "Gesendet".into(),
-                        raw: "Gesendet".into(),
-                        source: RoleSource::Server,
-                    }])),
-                    ..Default::default()
-                },
-            )
+        let thread = store
+            .thread_for_message(account_id, &MessageId::new("sent@x"))
+            .unwrap()
             .unwrap();
+        store.delete_thread(account_id, &thread, "Trash").unwrap();
+        assert_eq!(alias(&store, account_id), None);
+        store.undo(account_id).unwrap();
+        assert_eq!(alias(&store, account_id).as_deref(), Some("sent@x"));
+
+        // The next listing restores the two physical copies after local undo.
+        store.conn.execute_batch(
+            "UPDATE messages SET folders = 'Sent' || char(30) || 'INBOX' WHERE message_id = 'sent@x';
+             DELETE FROM message_copies WHERE message_id = 'sent@x';
+             INSERT INTO message_copies (account_id, mailbox, uidvalidity, uid, message_id, folder)
+             VALUES ('legacy', 'Sent', 1, 2, 'sent@x', 'Sent'), ('legacy', 'INBOX', 1, 3, 'sent@x', 'INBOX');",
+        ).unwrap();
         assert!(
             crate::sync::sync_once(&account, &source, &store)
                 .unwrap()
                 .changed
         );
-        assert_eq!(source.requests.get(), 1);
-        assert_eq!(alias(&store, &account.id), None);
-        let copy = crate::imap::parse_remote_id(&remote.0).unwrap();
-        assert_eq!(
-            super::super::copies::row_of(&store.conn, &account.id, &copy)
-                .unwrap()
-                .as_deref(),
-            Some("sent@x")
-        );
+        assert_originals(&store, account_id);
+    }
+
+    #[test]
+    fn legacy_echoes_retry_a_rejected_pair_when_the_real_delivery_replaces_a_copy() {
+        for deferred in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("snapshot.sqlite");
+            let (account, mut source) = make_snapshot(&path, true);
+            let store = Store::open(&path).unwrap();
+            let current = RemoteId("imap:1:3:INBOX".into());
+            let replacement = RemoteId("imap:1:33:INBOX".into());
+            let sent = source.copies[&RemoteId("imap:1:2:Sent".into())].clone();
+            let echo = source.copies.insert(current, sent).unwrap();
+            if deferred {
+                store.conn.execute(
+                    "UPDATE messages SET archived = 1 WHERE account_id = ?1 AND message_id = 'sent@x'",
+                    [account.id.as_str()],
+                ).unwrap();
+                for _ in 0..2 {
+                    assert!(
+                        !crate::sync::sync_once(&account, &source, &store)
+                            .unwrap()
+                            .changed
+                    );
+                }
+                store.conn.execute(
+                    "UPDATE messages SET archived = 0 WHERE account_id = ?1 AND message_id = 'sent@x'",
+                    [account.id.as_str()],
+                ).unwrap();
+            }
+            for _ in 0..3 {
+                assert!(
+                    !crate::sync::sync_once(&account, &source, &store)
+                        .unwrap()
+                        .changed
+                );
+            }
+            assert!(Cursor::read(&store.conn, &account.id).unwrap().complete);
+            assert_eq!(source.requests.get(), 1);
+            assert_eq!(alias(&store, &account.id).as_deref(), Some("sent@x"));
+            source.copies.insert(replacement.clone(), echo);
+            store.conn.execute(
+                "UPDATE message_copies SET uid = 33 WHERE account_id = ?1 AND mailbox = 'INBOX' AND uid = 3",
+                [account.id.as_str()],
+            ).unwrap();
+            assert!(
+                crate::sync::sync_once(&account, &source, &store)
+                    .unwrap()
+                    .changed
+            );
+            assert_eq!(source.requests.get(), 2);
+            assert_eq!(alias(&store, &account.id), None);
+            assert_eq!(
+                super::super::copies::fetched_source(&store.conn, &account.id, &replacement)
+                    .unwrap(),
+                Some(("echo@x".into(), "echo@x".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_echoes_retry_when_listing_assigns_a_sent_role() {
+        use crate::folders::{RoleFolder, RoleSource};
+
+        // Derive the stored key through the ordinary IMAP message parser.
+        // Try each name on the keeper before testing alias-keyed copies.
+        for owner in ["sent@x", "echo@x"] {
+            for mailbox in ["[Gmail]/Sent Mail", r#"Envoy&AOk-s \ "Copies""#] {
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("snapshot.sqlite");
+                let (account, mut source) = make_snapshot(&path, true);
+                let store = Store::open(&path).unwrap();
+                let role = |raw: &str| {
+                    FolderRoles::new(vec![RoleFolder {
+                        role: FolderRole::Sent,
+                        name: crate::imap::folder_name(raw),
+                        raw: raw.into(),
+                        source: RoleSource::Server,
+                    }])
+                };
+                let list_sent = |raw| {
+                    store
+                        .apply_delta(
+                            &account.id,
+                            &MailboxDelta {
+                                roles: Some(role(raw)),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                };
+                list_sent("Outgoing");
+                let raw = source
+                    .copies
+                    .remove(&RemoteId("imap:1:2:Sent".into()))
+                    .unwrap();
+                let folder = crate::imap::folder_name(mailbox);
+                let message =
+                    crate::imap::to_message(&account.id, mailbox, &folder, 1, 2, &[], &raw);
+                let remote = message.remote_id;
+                let copy = crate::imap::parse_remote_id(&remote.0).unwrap();
+                source.copies.insert(remote.clone(), raw);
+                store
+                    .conn
+                    .execute(
+                        "UPDATE message_copies SET mailbox = ?2, folder = ?3, message_id = ?4
+                     WHERE account_id = ?1 AND mailbox = 'Sent'",
+                        params![account.id.as_str(), copy.mailbox, folder, owner],
+                    )
+                    .unwrap();
+                store
+                    .conn
+                    .execute(
+                        "UPDATE messages SET folders = replace(folders, 'Sent', ?2)
+                     WHERE account_id = ?1 AND message_id = 'sent@x'",
+                        params![account.id.as_str(), folder],
+                    )
+                    .unwrap();
+                for _ in 0..2 {
+                    assert!(
+                        !crate::sync::sync_once(&account, &source, &store)
+                            .unwrap()
+                            .changed
+                    );
+                }
+                assert!(Cursor::read(&store.conn, &account.id).unwrap().complete);
+                assert_eq!(source.requests.get(), 0);
+                assert_eq!(alias(&store, &account.id).as_deref(), Some("sent@x"));
+                list_sent(mailbox);
+                assert!(
+                    crate::sync::sync_once(&account, &source, &store)
+                        .unwrap()
+                        .changed,
+                    "Sent mailbox {mailbox:?}, copy keyed by {owner}"
+                );
+                assert_eq!(source.requests.get(), 1);
+                assert_eq!(alias(&store, &account.id), None);
+                assert_eq!(
+                    super::super::copies::row_of(&store.conn, &account.id, &copy)
+                        .unwrap()
+                        .as_deref(),
+                    Some("sent@x")
+                );
+            }
+        }
     }
 
     #[test]

@@ -10305,46 +10305,61 @@ mod tests {
 
     #[test]
     fn sent_echo_retries_when_only_a_copy_mailbox_becomes_a_view() {
-        let store = Store::open_in_memory().unwrap();
-        let account = account();
-        store.upsert_account(&account).unwrap();
-        let (sent, echo) = sent_and_rewritten_echo();
-        let root = msg("patch@x", None, None, "Patch", "Patch original");
-        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
-        echo_delta(&store, vec![root, sent, echo]);
-        // The joined row still lists the older folder name for a mailbox
-        // discovered under a different view name on the next LIST.
-        store.conn.execute_batch(
-            "INSERT INTO message_copies (account_id, mailbox, uidvalidity, uid, message_id, folder, source_message_id)
-             VALUES ('a1', 'Projection', 1, 33, 'sent@x', 'Archive', 'echo@x');
-             UPDATE messages SET folders = 'INBOX' || char(30) || 'Archive' WHERE message_id = 'sent@x';",
-        ).unwrap();
-        echo_delta(&store, vec![other]);
-        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
-
-        store
-            .apply_delta(
-                &account.id,
-                &MailboxDelta {
-                    views: Some(vec![crate::backend::MailboxView {
-                        mailbox: "Projection".into(),
-                        folder: "Unified".into(),
-                        kind: crate::backend::MailboxViewKind::All,
-                    }]),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(alias_target(&store, "echo@x"), None);
-        let folders = |id| {
+        for owner in ["sent@x", "echo@x"] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.upsert_account(&account).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent, echo]);
+            // The joined row still lists the older folder name for a mailbox
+            // discovered under a different view name on the next LIST.
+            store.conn.execute(
+                "INSERT INTO message_copies (account_id, mailbox, uidvalidity, uid, message_id, folder, source_message_id)
+                 VALUES (?1, 'Projection', 1, 33, ?2, 'Archive', 'echo@x')",
+                params![account.id.as_str(), owner],
+            ).unwrap();
+            store.conn.execute_batch(
+                "UPDATE messages SET folders = 'INBOX' || char(30) || 'Archive' WHERE message_id = 'sent@x';
+                 DELETE FROM list_echo_placement_dirty;",
+            ).unwrap();
+            list_echoes::mailbox_became_view(&store.conn, &account.id, "Projection").unwrap();
+            assert!(store.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM list_echo_placement_dirty WHERE account_id = ?1 AND alias_id = 'echo@x')",
+                [account.id.as_str()], |row| row.get::<_, bool>(0),
+            ).unwrap(), "Projection copy keyed by {owner} must wake the pair");
             store
-                .message(&account.id, &MessageId::new(id))
-                .unwrap()
-                .unwrap()
-                .folders
-        };
-        assert_eq!(folders("sent@x"), ["Archive"]);
-        assert_eq!(folders("echo@x"), ["INBOX"]);
+                .conn
+                .execute("DELETE FROM list_echo_placement_dirty", [])
+                .unwrap();
+            echo_delta(&store, vec![other]);
+            assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+
+            store
+                .apply_delta(
+                    &account.id,
+                    &MailboxDelta {
+                        views: Some(vec![crate::backend::MailboxView {
+                            mailbox: "Projection".into(),
+                            folder: "Unified".into(),
+                            kind: crate::backend::MailboxViewKind::All,
+                        }]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            let folders = |id| {
+                store
+                    .message(&account.id, &MessageId::new(id))
+                    .unwrap()
+                    .unwrap()
+                    .folders
+            };
+            assert_eq!(folders("sent@x"), ["Archive"]);
+            assert_eq!(folders("echo@x"), ["INBOX"]);
+        }
     }
 
     #[test]
