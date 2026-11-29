@@ -1,0 +1,5 @@
+case=caption
+baseline=1
+marker=24
+holding delta=0 before=173 holding=173
+after delta=298 before=173 after=471

@@ -1,0 +1,5 @@
+case=list
+baseline=0
+marker=24
+holding delta=0 before=239 holding=239
+after delta=0 before=239 after=239

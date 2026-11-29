@@ -1,0 +1,5 @@
+case=table
+baseline=0
+marker=24
+holding delta=0 before=560 holding=560
+after delta=0 before=560 after=560
