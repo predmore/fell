@@ -12756,6 +12756,7 @@ fn measured_message_body(
     let web = frame.web_frame(&message.id);
     let web_probe = web.and_then(|web| web.height.clone());
     let renderer_painted = web.and_then(|web| web.renderer_painted.clone());
+    let body_paint = web.and_then(|web| web.body_paint.clone());
     if probe.is_none() && web_probe.is_none() {
         return body;
     }
@@ -12791,6 +12792,9 @@ fn measured_message_body(
                     }
                 },
                 move |_, _, _, _| {
+                    if let Some((painted, body)) = body_paint {
+                        painted.set(Some(body));
+                    }
                     if let Some(painted) =
                         renderer_painted.filter(|painted| painted.get().is_none())
                     {

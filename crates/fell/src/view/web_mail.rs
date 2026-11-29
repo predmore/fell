@@ -273,6 +273,8 @@ struct Shown {
     native_overflow: Option<NativeOverflow>,
     outgoing: Option<Body>,
     fade: Option<Transition>,
+    body_start: BodyPaint,
+    body_painted: Option<Rc<Cell<Option<BodyPaint>>>>,
     renderer_painted: Option<Rc<Cell<Option<Instant>>>>,
     snapshot_geometry: Rc<Cell<Option<(f32, f32)>>>,
     height: Rc<Cell<Option<f32>>>,
@@ -298,6 +300,21 @@ struct NativeOverflow {
     too_wide: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BodyPaint {
+    alpha: [f32; 2],
+    web_tag: f32,
+}
+
+impl BodyPaint {
+    fn settled(body: &Body) -> Self {
+        Self {
+            alpha: [0., 1.],
+            web_tag: f32::from(u8::from(body.is_web())),
+        }
+    }
+}
+
 impl Shown {
     fn new(
         mail: Weak<WebMail>,
@@ -316,6 +333,7 @@ impl Shown {
             },
             Body::Web,
         );
+        let body_start = BodyPaint::settled(&body);
         Self {
             mail,
             sender: None,
@@ -325,6 +343,8 @@ impl Shown {
             native_overflow: None,
             outgoing: None,
             fade: None,
+            body_start,
+            body_painted: None,
             renderer_painted: None,
             snapshot_geometry: Rc::default(),
             height: Rc::default(),
@@ -359,12 +379,38 @@ impl Shown {
                 self.placeholder_height = self.placeholder_height(now);
                 self.placeholder_resize = None;
             }
-            let renderer_change = self.body.is_web() != body.is_web();
-            self.outgoing = Some(std::mem::replace(&mut self.body, body));
+            let painted = if self.outgoing.is_some() {
+                self.body_painted
+                    .as_ref()
+                    .and_then(|paint| paint.get())
+                    .unwrap_or(self.body_start)
+            } else {
+                BodyPaint::settled(&self.body)
+            };
+            let previous = std::mem::replace(&mut self.body, body);
+            let [outgoing, incoming] = painted.alpha;
+            let reversal = self
+                .outgoing
+                .as_ref()
+                .is_some_and(|old| old.same_as(&self.body));
+            let alpha = if reversal {
+                self.outgoing = Some(previous);
+                [incoming, outgoing]
+            } else if incoming == 0. && self.outgoing.is_some() {
+                [outgoing, 0.]
+            } else {
+                self.outgoing = Some(previous);
+                [incoming, 0.]
+            };
+            self.body_start = BodyPaint { alpha, ..painted };
+            self.body_painted = motion.enabled().then(Rc::default);
             self.from_height = self.height.get();
-            let paint_first = renderer_change || matches!(self.outgoing, Some(Body::Placeholder));
+            let paint_first = alpha[0] > 0.
+                && self.outgoing.as_ref().is_some_and(|outgoing| {
+                    outgoing.is_web() != self.body.is_web() || matches!(outgoing, Body::Placeholder)
+                });
             self.renderer_painted = (paint_first && motion.enabled()).then(Rc::default);
-            self.fade = (!paint_first)
+            self.fade = (!paint_first && alpha != [0., 1.])
                 .then(|| motion.start(motion::FADE, now))
                 .flatten();
         }
@@ -417,6 +463,7 @@ impl Shown {
     fn finish_body_fade(&mut self) {
         self.fade = None;
         self.renderer_painted = None;
+        self.body_painted = None;
         self.outgoing = None;
         self.from_height = None;
     }
@@ -466,15 +513,16 @@ impl Shown {
     }
 
     fn fade_through(&self) -> bool {
-        self.outgoing.as_ref().is_some_and(|outgoing| {
-            matches!(outgoing, Body::Placeholder)
-                || (outgoing.is_web() != self.body.is_web()
-                    && (!self.colorless_change()
-                        || self
-                            .mail
-                            .upgrade()
-                            .is_some_and(|mail| mail.has_remote_images())))
-        })
+        self.body_start.alpha[0] > 0.
+            && self.outgoing.as_ref().is_some_and(|outgoing| {
+                matches!(outgoing, Body::Placeholder)
+                    || (outgoing.is_web() != self.body.is_web()
+                        && (!self.colorless_change()
+                            || self
+                                .mail
+                                .upgrade()
+                                .is_some_and(|mail| mail.has_remote_images())))
+            })
     }
 
     fn colorless_change(&self) -> bool {
@@ -516,11 +564,17 @@ impl Shown {
             self.fade.map_or(1., |fade| fade.linear(now))
         };
         let progress = motion::ease_out(linear);
+        let [from, to] = self.body_start.alpha;
+        let incoming = motion::lerp(to, 1., progress);
         let body_alpha = match &self.outgoing {
+            Some(_) if from == 0. => [0., incoming],
             Some(_) if self.fade_through() => {
                 let exit = RENDERER_EXIT.as_secs_f32() / RENDERER_CHANGE.as_secs_f32();
                 if linear < exit {
-                    [motion::lerp(1., motion::ARRIVE_FROM, linear / exit), 0.]
+                    [
+                        motion::lerp(from, from.min(motion::ARRIVE_FROM), linear / exit),
+                        0.,
+                    ]
                 } else {
                     let incoming = motion::ease_out((linear - exit) / (1. - exit));
                     [0., motion::lerp(motion::ARRIVE_FROM, 1., incoming)]
@@ -529,13 +583,14 @@ impl Shown {
             Some(_) if self.colorless_change() => {
                 // The rasterizers place much of the same ink on the same
                 // pixels. Compensate for that overlap as the layers blend.
-                let outgoing = (1. - progress) / (1. - 0.7 * progress);
-                [outgoing, progress]
+                let outgoing = from * (1. - progress) / (1. - 0.7 * progress);
+                [outgoing, incoming]
             }
-            Some(_) if linear < 1. => [1., progress],
+            Some(_) if linear < 1. => [from, incoming],
             _ => [0., 1.],
         };
-        let leaving_clipped = matches!(&self.outgoing, Some(Body::Web(picture)) if picture.clipped)
+        let leaving_clipped = from > 0.
+            && matches!(&self.outgoing, Some(Body::Web(picture)) if picture.clipped)
             && matches!(self.body, Body::Native);
         let height_progress = if leaving_clipped {
             // Change both the height and the reader's position at the fade seam.
@@ -544,10 +599,11 @@ impl Shown {
             motion::ease_out_quad(linear)
         };
         let current_tag = f32::from(u8::from(self.body.is_web()));
-        let previous_tag = self
-            .outgoing
-            .as_ref()
-            .map_or(current_tag, |body| f32::from(u8::from(body.is_web())));
+        let web_tag = if self.outgoing.is_some() {
+            motion::lerp(self.body_start.web_tag, current_tag, progress)
+        } else {
+            current_tag
+        };
         let prompt_progress = motion::progress(self.prompt_fade.as_ref(), now);
         let [incoming_alpha, outgoing_alpha] = self.prompt_opacities(prompt_progress, now);
         Frame {
@@ -562,6 +618,15 @@ impl Shown {
             fading: linear < 1.,
             leaving_clipped,
             renderer_painted: self.renderer_painted.clone(),
+            body_paint: self.body_painted.as_ref().map(|paint| {
+                (
+                    paint.clone(),
+                    BodyPaint {
+                        alpha: body_alpha,
+                        web_tag,
+                    },
+                )
+            }),
             snapshot_geometry: self.snapshot_geometry.clone(),
             continuation: None,
             preparing_continuation: false,
@@ -578,9 +643,7 @@ impl Shown {
                 height: self.prompt_height(prompt_progress),
                 progress: prompt_progress,
             }),
-            web_tag: self
-                .reserves_tag
-                .then(|| motion::lerp(previous_tag, current_tag, progress)),
+            web_tag: self.reserves_tag.then_some(web_tag),
             height: Some(self.height.clone()),
             from_height: self.from_height,
             placeholder_height: self.placeholder_height(now),
@@ -675,6 +738,7 @@ pub(super) struct Frame {
     fading: bool,
     pub leaving_clipped: bool,
     pub renderer_painted: Option<Rc<Cell<Option<Instant>>>>,
+    pub body_paint: Option<(Rc<Cell<Option<BodyPaint>>>, BodyPaint)>,
     pub snapshot_geometry: Rc<Cell<Option<(f32, f32)>>>,
     pub continuation: Option<crate::scroll_anchor::Continuation>,
     pub preparing_continuation: bool,
@@ -3361,6 +3425,63 @@ mod tests {
     }
 
     #[test]
+    fn reversing_a_renderer_swap_keeps_the_last_painted_body_and_opacity() {
+        let now = Instant::now();
+        let motion = Motion::new(true);
+        for (ms, visible_web) in [(25, false), (85, true)] {
+            let mut shown = Shown::new(Weak::new(), None, false, false, None);
+            shown.update(Body::Web(snapshot()), None, true, motion, now);
+            shown.renderer_painted.as_ref().unwrap().set(Some(now));
+            shown.start_painted_fade(motion, now, now);
+            let painted = shown.frame(now + Duration::from_millis(ms));
+            let (slot, paint) = painted.body_paint.unwrap();
+            slot.set(Some(paint));
+            shown.height.set(Some(260.));
+
+            // The clock may be past the seam even though no intervening
+            // frame painted. Keep the last presented layer.
+            let reversed_at = now + Duration::from_millis(95);
+            shown.update(Body::Native, None, false, motion, reversed_at);
+            let reversed = shown.frame(reversed_at);
+            assert!(matches!(reversed.body, Body::Native));
+            assert_eq!(reversed.body_alpha, [paint.alpha[1], paint.alpha[0]]);
+            assert_eq!(reversed.web_tag, painted.web_tag);
+            assert_eq!(reversed.from_height, Some(260.));
+            assert_eq!(reversed.height_progress, 0.);
+            if let Some(painted) = reversed.renderer_painted {
+                painted.set(Some(reversed_at));
+                shown.start_painted_fade(motion, reversed_at, reversed_at);
+            }
+            for step in 0..=120 {
+                let alpha = shown
+                    .frame(reversed_at + Duration::from_millis(step))
+                    .body_alpha;
+                if !visible_web {
+                    assert_eq!(alpha[0], 0.);
+                    assert!(alpha[1] >= paint.alpha[0]);
+                }
+                assert!(alpha[0].max(alpha[1]) >= motion::ARRIVE_FROM);
+            }
+            assert_eq!(
+                shown.frame(reversed_at + RENDERER_CHANGE).body_alpha,
+                [0., 1.]
+            );
+        }
+    }
+
+    #[test]
+    fn a_renderer_reversal_before_any_paint_settles_the_unchanged_body() {
+        let now = Instant::now();
+        let motion = Motion::new(true);
+        let mut shown = Shown::new(Weak::new(), None, false, false, None);
+        shown.update(Body::Web(snapshot()), None, true, motion, now);
+        shown.update(Body::Native, None, false, motion, now);
+        let frame = shown.frame(now);
+        assert!(frame.outgoing.is_none());
+        assert_eq!(frame.body_alpha, [0., 1.]);
+    }
+
+    #[test]
     fn blocked_image_tiles_and_the_native_caption_do_not_overlap() {
         let now = Instant::now();
         let motion = Motion::new(true);
@@ -3383,6 +3504,7 @@ mod tests {
                 let [outgoing, incoming] = shown.frame(now + Duration::from_millis(ms)).body_alpha;
                 assert_eq!(outgoing * incoming, 0., "{ms} ms");
             }
+            shown.finish_body_fade();
         }
     }
 
