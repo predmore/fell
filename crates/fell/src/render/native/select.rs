@@ -1601,31 +1601,55 @@ impl Highlight {
                 ));
             }
         }
-        // Visual mode marks the end that moves, like a cursor: a bar on its
-        // character's outer side, which `o` moves to the other end.
-        if let (Some((head, after, alpha)), Some(layout)) = (&self.head, layout)
-            && head.start >= line.start
-            && head.start < line.end.max(line.start + 1)
-        {
-            let source = &text[line.clone()];
-            let start = head.start - line.start;
-            let end = head.end.saturating_sub(line.start).min(source.len());
-            let color = gpui::Hsla::from(gpui::rgb(self.head_color)).opacity(*alpha);
-            let rects = line_rects(layout, source, origin, line_height, (start, end.max(start)));
-            let outer = if *after != rtl {
-                rects.last().map(|rect| rect.right() - px(HEAD_BAR_PX / 2.))
-            } else {
-                rects.first().map(|rect| rect.left() - px(HEAD_BAR_PX / 2.))
-            };
-            let x = outer.unwrap_or(origin.x);
-            window.paint_quad(gpui::fill(
-                Bounds {
-                    origin: point(x, origin.y),
-                    size: size(px(HEAD_BAR_PX), line_height),
-                },
-                color,
-            ));
+    }
+
+    /// Visual mode's mark on the end that moves, like a cursor: a bar on
+    /// its character's outer side, which `o` moves to the other end. Drawn
+    /// after the line's text so the highlight cannot cover it. A head on a
+    /// line's hard break, or on a blank line, sits at the line's end.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_head(
+        &self,
+        text: &str,
+        line: Range<usize>,
+        layout: Option<&LineLayout>,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        rtl: bool,
+        window: &mut Window,
+    ) {
+        let Some((head, after, alpha)) = &self.head else {
+            return;
+        };
+        let on_break = head.start == line.end
+            && (line.end >= text.len() || text[line.end..].starts_with('\n'));
+        if head.start < line.start || (head.start >= line.end && !on_break) {
+            return;
         }
+        let width = layout.map_or(px(0.), |layout| layout.width);
+        let rects = match layout {
+            Some(layout) if !on_break => {
+                let source = &text[line.clone()];
+                let start = head.start - line.start;
+                let end = head.end.saturating_sub(line.start).min(source.len());
+                line_rects(layout, source, origin, line_height, (start, end.max(start)))
+            }
+            _ => Vec::new(),
+        };
+        let half = px(HEAD_BAR_PX / 2.);
+        let x = if *after != rtl {
+            rects.last().map_or(origin.x + width, |rect| rect.right())
+        } else {
+            rects.first().map_or(origin.x, |rect| rect.left())
+        };
+        let color = gpui::Hsla::from(gpui::rgb(self.head_color)).opacity(*alpha);
+        window.paint_quad(gpui::fill(
+            Bounds {
+                origin: point(x - half, origin.y),
+                size: size(px(HEAD_BAR_PX), line_height),
+            },
+            color,
+        ));
     }
 }
 
