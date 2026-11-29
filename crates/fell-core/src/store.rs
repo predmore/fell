@@ -2329,11 +2329,11 @@ impl Store {
                 let (body, html_snippet) = if let Some(html) =
                     html.filter(|html| html.len() as u64 > STORE_PREPARE_BYTES)
                 {
-                    // A plain alternative avoids converting the large HTML
-                    // to Markdown, but import still checks its formatting.
+                    // Keep list preparation bounded. A cheap formatting
+                    // check can fall back to the saved snippet. Import always
+                    // checks the full HTML before using the plain alternative.
                     let plain = parts.as_ref().and_then(Self::plain_draft_part);
-                    if let Some(plain) =
-                        plain.filter(|_| !fell_render::html_has_uneditable_draft_formatting(html))
+                    if let Some(plain) = plain.filter(|_| !Self::large_draft_formatting_hint(html))
                     {
                         let end = plain.floor_char_boundary(STORE_PREPARE_BYTES as usize);
                         (Some(plain[..end].to_owned()), None)
@@ -2413,6 +2413,30 @@ impl Store {
             .plain
             .as_deref()
             .filter(|plain| !plain.trim().is_empty())
+    }
+
+    fn large_draft_formatting_hint(html: &str) -> bool {
+        html.match_indices(['<', 'd', 'D', 'l', 'L'])
+            .any(|(at, marker)| {
+                let rest = &html.as_bytes()[at..];
+                let begins = |prefix: &[u8]| {
+                    rest.get(..prefix.len())
+                        .is_some_and(|text| text.eq_ignore_ascii_case(prefix))
+                };
+                match marker {
+                    "<" => {
+                        begins(b"<table")
+                            || begins(b"<del")
+                            || begins(b"<strike")
+                            || (begins(b"<s")
+                                && rest.get(2).is_some_and(|byte| {
+                                    byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/')
+                                }))
+                    }
+                    "d" | "D" => begins(b"data:"),
+                    _ => begins(b"line-through"),
+                }
+            })
     }
 
     /// One window of the list [`Store::folder_threads`] returns, whether the
