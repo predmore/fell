@@ -703,11 +703,11 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) {
         let availability_changed = self.refresh_settings_availability();
-        // Also when nothing changed: a dragged split whose save failed, or
-        // an adopted inbox's layout, still has to match the file.
-        let layout_changed = self.apply_layout(snapshot.values, next_motion);
         let prior = &self.settings_view.snapshot;
         if *prior == snapshot && self.theme == theme && self.motion.motion == next_motion {
+            // Also when nothing changed: a dragged split whose save failed,
+            // or an adopted inbox's layout, still has to match the file.
+            let layout_changed = self.apply_layout(snapshot.values, next_motion);
             if availability_changed || layout_changed {
                 cx.notify();
             }
@@ -729,6 +729,9 @@ impl Inbox {
             }
             self.row_widths = crate::row_widths::RowWidths::new(next_motion);
         }
+        // After the motion preference, so turning motion on animates this
+        // edit's layout change too.
+        self.apply_layout(next, next_motion);
         if self.session.overlay == Overlay::Settings
             && let Some(old) = old
         {
@@ -789,7 +792,7 @@ impl Inbox {
         }
         let split = f32::from(values.pane_split) / 1000.0;
         let target = self.split_shift.map_or(self.split, |(_, to, _)| to);
-        if self.split_saves == 0 && !self.dragging && (target - split).abs() >= 0.0005 {
+        if self.split_saves == 0 && !self.dragged && (target - split).abs() >= 0.0005 {
             changed = true;
             self.split_shift = motion
                 .start(motion::SLIDE, now)

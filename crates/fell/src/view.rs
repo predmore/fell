@@ -899,7 +899,10 @@ struct Inbox {
     split_shift: Option<(f32, f32, Transition)>,
     /// Dragged splits sent to settings.toml and not yet read back.
     split_saves: usize,
+    /// The divider is pressed.
     dragging: bool,
+    /// The pressed divider has moved: its split is the user's until saved.
+    dragged: bool,
     /// The thread rows' metrics as drawn this frame.
     rows: Rows,
     /// The rows moving to a density that changed in Settings.
@@ -1178,6 +1181,7 @@ impl Inbox {
             split_shift: None,
             split_saves: 0,
             dragging: false,
+            dragged: false,
             rows: values.density.rows(),
             density_shift: None,
             open_thread: None,
@@ -2062,6 +2066,8 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) {
         let (folder, label) = scope;
+        // Rows land, scroll and animate in their final height.
+        self.settle_layout_shifts();
         self.session.loading = false;
         let ListRead {
             rows: threads,
@@ -4137,6 +4143,7 @@ impl Inbox {
 
     /// Slide departed rows away and open the next conversation.
     fn remove_list_rows(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        self.settle_layout_shifts();
         let row_px = self.rows.height;
         let mut drawn = self.drawn_rows();
         // The action may have cleared visual mode or the marks already.
@@ -7443,18 +7450,17 @@ fn shell(
             let width = f32::from(window.viewport_size().width).max(1.0);
             let x = f32::from(event.position.x);
             inbox.split_shift = None;
+            inbox.dragged = true;
             inbox.split = (x / width).clamp(0.22, 0.52);
             cx.notify();
         }))
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|inbox, _: &MouseUpEvent, _, cx| {
-                if inbox.dragging {
-                    inbox.dragging = false;
-                    // A click that did not move a moving divider saves nothing.
-                    if inbox.split_shift.is_none() {
-                        inbox.save_dragged_split(cx);
-                    }
+                inbox.dragging = false;
+                // A press that never moved the divider saves nothing.
+                if std::mem::take(&mut inbox.dragged) {
+                    inbox.save_dragged_split(cx);
                 }
             }),
         )
