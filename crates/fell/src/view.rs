@@ -18726,6 +18726,136 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_open_lands_the_selected_message_after_the_body_reply() {
+        use std::sync::atomic::Ordering;
+
+        use crate::model::search::{Hit, SearchReply};
+        use fell_core::{MessageId, SearchMatch};
+
+        const COUNT: usize = 60;
+        const SEARCH_HIT: usize = 32;
+        const THREAD: &str = "cold-long-thread";
+
+        for searching in [false, true] {
+            let (mut app, window) = pending_inbox();
+            let target = if searching { SEARCH_HIT } else { COUNT - 1 };
+            let (view, generation, search_generation) = window
+                .update(&mut app, |inbox, window, cx| {
+                    inbox.first_preview = FirstPreview::Off;
+                    inbox.session.loading = false;
+                    inbox.session.pane = Pane::List;
+                    inbox.session.read_dwell_ms = 800;
+                    let mut row = inbox.session.threads[0].clone();
+                    row.id = THREAD.into();
+                    row.subject = "Long cold conversation".into();
+                    row.message_count = COUNT;
+                    row.unread = !searching;
+
+                    let mut sample = inbox.session.messages[0].clone();
+                    sample.rich = super::Rich::Plain;
+                    sample.body_state = fell_core::BodyState::Stored;
+                    let view: Vec<_> = (0..COUNT)
+                        .map(|index| {
+                            let mut message = sample.clone();
+                            message.id = format!("message-{index}");
+                            message.expanded = index == COUNT - 1;
+                            message
+                        })
+                        .collect();
+                    let search_generation = if searching {
+                        inbox.session.on_key(KeyId::Char('/'), 10);
+                        inbox.session.type_search("cold conversation");
+                        let generation = inbox.session.search_generation;
+                        let mut results = SearchReply {
+                            rows: vec![row],
+                            hits: [(
+                                THREAD.into(),
+                                Hit {
+                                    message: MessageId(view[target].id.clone()),
+                                    related: false,
+                                    preview: None,
+                                    folder: Some("INBOX".into()),
+                                },
+                            )]
+                            .into(),
+                            correction: None,
+                            error: None,
+                        };
+                        assert!(inbox.session.apply_search_reply(generation, &mut results));
+                        inbox.session.on_key(KeyId::Enter, 10);
+                        Some(generation)
+                    } else {
+                        inbox.session.set_threads(vec![row]);
+                        None
+                    };
+                    inbox.session.cursor_id = Some(THREAD.into());
+                    window.focus(&inbox.focus);
+                    let before = inbox.before_step();
+                    let step = inbox.session.on_key(KeyId::Enter, 10);
+                    assert_eq!(step.read_after.is_some(), !searching);
+                    inbox.apply_step(step, before, cx);
+                    assert!(inbox.session.messages.is_empty());
+                    assert!(inbox.active_opening_reader().unwrap().first_frame);
+                    (
+                        view,
+                        inbox.conv_gen.load(Ordering::SeqCst),
+                        search_generation,
+                    )
+                })
+                .unwrap();
+
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    assert!(!inbox.active_opening_reader().unwrap().first_frame);
+                    let matches = search_generation.map(|generation| {
+                        (
+                            generation,
+                            vec![SearchMatch {
+                                message: MessageId(view[target].id.clone()),
+                                preview: None,
+                            }],
+                        )
+                    });
+                    inbox.receive_conversation(
+                        THREAD.into(),
+                        generation,
+                        Instant::now(),
+                        Ok(Some(super::ConversationRead {
+                            notes: None,
+                            latest_note: None,
+                            note_generation: inbox.note_generation,
+                            view,
+                            reads: Default::default(),
+                            matches,
+                        })),
+                        cx,
+                    );
+                    assert_eq!(inbox.session.message_cursor, target);
+                })
+                .unwrap();
+            window
+                .update(&mut app, |inbox, _, _| {
+                    let scroll = &inbox.conv_scroll;
+                    let viewport = scroll.bounds();
+                    let card = scroll
+                        .bounds_for_item(target + usize::from(inbox.conv_note_slot))
+                        .expect("the target message was laid out");
+                    let offset = scroll.offset().y;
+                    assert!(
+                        offset < gpui::px(0.),
+                        "searching={searching} stayed at the top"
+                    );
+                    let heading = card.top() + offset;
+                    assert!(
+                        heading >= viewport.top() && heading < viewport.bottom(),
+                        "searching={searching} heading={heading:?} viewport={viewport:?}",
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn a_cold_reader_reply_stays_parked_while_the_picker_holds_the_old_thread() {
         use std::sync::atomic::Ordering;
 
