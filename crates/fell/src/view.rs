@@ -6702,7 +6702,7 @@ impl Render for Inbox {
             disclosure::follow_scroll_end(&self.conv_scroll);
         }
         if self.landing.preserves_position()
-            && !self.web_mail.awaiting_snapshot()
+            && !self.web_mail.awaiting_body_assets()
             && !web.values().any(web_mail::Frame::animating)
         {
             self.landing.hold(None);
@@ -10757,7 +10757,7 @@ impl ReaderColumns {
         place(column, layer(column.width, true))
     }
 
-    fn blocks(self, fill: u32) -> crate::render::BlockColumns {
+    fn blocks<'a>(self, fill: u32) -> crate::render::BlockColumns<'a> {
         let layout = |columns: Self| {
             crate::render::BlockColumn::reading(
                 (columns.wide.width, columns.wide.inset),
@@ -12990,6 +12990,7 @@ fn web_message_body(
                 .children(html_sections(
                     theme,
                     (body, web.continuation.as_ref(), false),
+                    web.native_image_frame(),
                     FoldView { live, ..folds },
                     reveal,
                     markers,
@@ -13111,6 +13112,7 @@ fn web_message_body(
                     card.children(html_sections(
                         theme,
                         (body, None, true),
+                        None,
                         FoldView { live, ..folds },
                         reveal,
                         markers,
@@ -13137,7 +13139,11 @@ fn web_message_body(
                             &palette,
                             web.image_consent,
                             &body.gallery,
-                            folds.columns.blocks(folds.fill).with_links(false),
+                            folds
+                                .columns
+                                .blocks(folds.fill)
+                                .with_remote_images(web.native_image_frame())
+                                .with_links(false),
                             gap,
                             &markers,
                         ))
@@ -13214,6 +13220,10 @@ fn stored_message_body(
             .children(html_sections(
                 theme,
                 (body, None, false),
+                frame
+                    .web
+                    .get(&message.id)
+                    .and_then(web_mail::Frame::native_image_frame),
                 folds,
                 reveal,
                 markers,
@@ -13378,6 +13388,7 @@ fn plain_message_body(
 fn html_sections(
     theme: &Theme,
     (body, continuation, only_folds): (&HtmlBody, Option<&Continuation>, bool),
+    remote_images: Option<crate::render::RemoteImageFrame<'_>>,
     folds: FoldView,
     reveal: Option<f32>,
     markers: &crate::render::ListMarkerFont,
@@ -13404,6 +13415,7 @@ fn html_sections(
             let blocks = folded.blocks(section);
             let layout = columns
                 .blocks(folds.fill)
+                .with_remote_images(remote_images)
                 .with_links(folds.live && (section.fold.is_none() || folds.open));
             match section.fold {
                 // A quote the sender answers under it: open, under the
@@ -13522,6 +13534,7 @@ pub(crate) fn gmail_reply_geometry(
                         .children(html_sections(
                             &theme,
                             (body, None, web),
+                            None,
                             folds,
                             None,
                             &markers,
@@ -13551,7 +13564,7 @@ fn history_section(
     (theme, rtl, layout, markers, image_consent): (
         &Theme,
         bool,
-        crate::render::BlockColumns,
+        crate::render::BlockColumns<'_>,
         &crate::render::ListMarkerFont,
         bool,
     ),
@@ -13601,7 +13614,7 @@ fn history_blocks(
     (theme, rtl, layout, markers, image_consent): (
         &Theme,
         bool,
-        crate::render::BlockColumns,
+        crate::render::BlockColumns<'_>,
         &crate::render::ListMarkerFont,
         bool,
     ),

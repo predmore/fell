@@ -229,7 +229,7 @@ fn markdown_image(source: &fell_render::ImageSource, alt: &str) -> String {
     use fell_render::ImageSource;
     let src = match source {
         ImageSource::Cid(cid) => format!("cid:{cid}"),
-        ImageSource::Remote(url) => markdown_url(url),
+        ImageSource::Remote { url, .. } => markdown_url(url),
         ImageSource::Data { .. } => return escape_markdown(alt),
     };
     format!("![{}]({src})", alt.replace("](", "] ("))

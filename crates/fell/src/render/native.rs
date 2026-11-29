@@ -108,6 +108,66 @@ impl ImageGallery {
     }
 }
 
+/// Rasters fetched for one message, held only while that consent is valid.
+#[derive(Clone, Default)]
+pub(crate) struct RemotePictures {
+    decoded: HashMap<String, (Arc<RenderImage>, f32, f32)>,
+    bytes: u64,
+}
+
+impl RemotePictures {
+    pub(crate) fn insert(
+        &mut self,
+        url: &str,
+        bytes: &[u8],
+    ) -> Result<(), super::remote_images::Failure> {
+        use super::remote_images::Failure;
+        let size = image_rgba_len(bytes).ok_or(Failure::Damaged)?;
+        if !fits_message_budget(self.bytes, size) {
+            return Err(Failure::Limit);
+        }
+        let rgba = decode_rgba(bytes).ok_or(Failure::Damaged)?;
+        let (width, height) = rgba.dimensions();
+        self.bytes += size;
+        self.decoded.insert(
+            url.to_owned(),
+            (render_frame(rgba), width as f32, height as f32),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn contains(&self, url: &str) -> bool {
+        self.decoded.contains_key(url)
+    }
+
+    pub(crate) fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
+        self.decoded.values().map(|(image, _, _)| image)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RemoteImageFrame<'a> {
+    pub pictures: Option<&'a RemotePictures>,
+    pub prior: Option<&'a RemotePictures>,
+    pub progress: f32,
+    pub loading: bool,
+}
+
+/// Collect fetchable references once, as part of document preparation.
+pub(crate) fn remote_image_sources(document: &StyledDocument) -> Vec<String> {
+    let mut urls = Vec::new();
+    walk_sources(&document.blocks, &mut |source| {
+        if let ImageSource::Remote { url, .. } = source
+            && url.len() <= 4096
+            && (url.starts_with("//")
+                || url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
+        {
+            urls.push(url.clone());
+        }
+    });
+    urls
+}
+
 /// A message may not decode more raster bytes than one image at the cap.
 pub(crate) fn fits_message_budget(used: u64, next: u64) -> bool {
     next > 0
@@ -234,7 +294,7 @@ pub fn blocks_column(
 
 /// The wide block width and, when set, the position of the prose within it.
 #[derive(Clone, Copy)]
-pub(crate) struct BlockColumn {
+pub(crate) struct BlockColumn<'a> {
     width: f32,
     prose: Option<(f32, f32)>,
     wide_inset: f32,
@@ -242,6 +302,8 @@ pub(crate) struct BlockColumn {
     quote_color: Option<u32>,
     list_depth: usize,
     links: bool,
+    remote_images: Option<RemoteImageFrame<'a>>,
+    in_table_cell: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -255,7 +317,7 @@ struct ReaderTable {
     pane_right: f32,
 }
 
-impl BlockColumn {
+impl BlockColumn<'_> {
     pub fn full(width: f32) -> Self {
         Self {
             width,
@@ -265,6 +327,8 @@ impl BlockColumn {
             quote_color: None,
             list_depth: 0,
             links: true,
+            remote_images: None,
+            in_table_cell: false,
         }
     }
 
@@ -291,6 +355,8 @@ impl BlockColumn {
             quote_color: None,
             list_depth: 0,
             links: true,
+            remote_images: None,
+            in_table_cell: false,
         }
     }
 
@@ -478,18 +544,34 @@ fn quote_rule(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum BlockColumns {
-    Fixed(BlockColumn),
-    Reflow([BlockColumn; 2], crate::motion::ReadingReflow),
+pub(crate) enum BlockColumns<'a> {
+    Fixed(BlockColumn<'a>),
+    Reflow([BlockColumn<'a>; 2], crate::motion::ReadingReflow),
 }
 
-impl From<BlockColumn> for BlockColumns {
-    fn from(layout: BlockColumn) -> Self {
+impl<'a> From<BlockColumn<'a>> for BlockColumns<'a> {
+    fn from(layout: BlockColumn<'a>) -> Self {
         Self::Fixed(layout)
     }
 }
 
-impl BlockColumns {
+impl<'a> BlockColumns<'a> {
+    pub(crate) fn with_remote_images(self, images: Option<RemoteImageFrame<'a>>) -> Self {
+        match self {
+            Self::Fixed(column) => Self::Fixed(BlockColumn {
+                remote_images: images,
+                ..column
+            }),
+            Self::Reflow(columns, frame) => Self::Reflow(
+                columns.map(|column| BlockColumn {
+                    remote_images: images,
+                    ..column
+                }),
+                frame,
+            ),
+        }
+    }
+
     pub fn with_links(self, links: bool) -> Self {
         match self {
             Self::Fixed(layout) => Self::Fixed(layout.with_links(links)),
@@ -500,8 +582,8 @@ impl BlockColumns {
     }
 
     pub fn reflow(
-        split: BlockColumn,
-        reading: BlockColumn,
+        split: BlockColumn<'a>,
+        reading: BlockColumn<'a>,
         frame: crate::motion::ReadingReflow,
     ) -> Self {
         Self::Reflow([split, reading], frame)
@@ -540,7 +622,7 @@ impl BlockColumns {
     fn draw(
         self,
         blocks: &[Block],
-        mut render: impl FnMut(BlockColumn) -> AnyElement,
+        mut render: impl FnMut(BlockColumn<'a>) -> AnyElement,
     ) -> AnyElement {
         match self {
             Self::Fixed(layout) => render(layout),
@@ -662,12 +744,12 @@ struct BlockPaint<'a> {
 
 /// [`blocks_column`] with `gap` between blocks instead of [`BLOCK_GAP`]:
 /// opened history sits tighter than the sender's own paragraphs.
-pub(crate) fn blocks_column_spaced(
+pub(crate) fn blocks_column_spaced<'a>(
     blocks: &[Block],
     palette: &Palette,
     allow_remote: bool,
     gallery: &ImageGallery,
-    layout: impl Into<BlockColumns>,
+    layout: impl Into<BlockColumns<'a>>,
     gap: f32,
     markers: &ListMarkerFont,
 ) -> gpui::Div {
@@ -682,12 +764,12 @@ pub(crate) fn blocks_column_spaced(
     )
 }
 
-pub(crate) fn blocks_column_with_headings(
+pub(crate) fn blocks_column_with_headings<'a>(
     blocks: &[Block],
     palette: &Palette,
     allow_remote: bool,
     gallery: &ImageGallery,
-    layout: impl Into<BlockColumns>,
+    layout: impl Into<BlockColumns<'a>>,
     (gap, continuation): (f32, Option<&crate::scroll_anchor::Continuation>),
     markers: &ListMarkerFont,
 ) -> gpui::Div {
@@ -842,7 +924,7 @@ fn placeholder_caption(block: &Block, allow_remote: bool, gallery: &ImageGallery
 fn paints_placeholder(source: &ImageSource, allow_remote: bool, gallery: &ImageGallery) -> bool {
     match source {
         ImageSource::Data { bytes, .. } => gallery.placed(bytes, false).is_none(),
-        ImageSource::Remote(_) => !allow_remote,
+        ImageSource::Remote { .. } => !allow_remote && summarizes_blocked_image(source),
         ImageSource::Cid(_) => true,
     }
 }
@@ -1127,11 +1209,14 @@ fn render_table(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(
-                    blocks
-                        .iter()
-                        .map(|block| render_block(block, context, BlockColumn::full(layout.width))),
-                )
+                .children(blocks.iter().map(|block| {
+                    let column = BlockColumn {
+                        remote_images: layout.remote_images,
+                        in_table_cell: true,
+                        ..BlockColumn::full(layout.width)
+                    };
+                    render_block(block, context, column)
+                }))
                 .into_any_element();
             TableCell {
                 content,
@@ -1147,7 +1232,17 @@ fn render_table(
                 .collect(),
             align: align.to_vec(),
             palette: *context.palette,
-            layout,
+            layout: BlockColumn {
+                width: layout.width,
+                prose: layout.prose,
+                wide_inset: layout.wide_inset,
+                reader: layout.reader,
+                quote_color: layout.quote_color,
+                list_depth: layout.list_depth,
+                links: layout.links,
+                remote_images: None,
+                in_table_cell: layout.in_table_cell,
+            },
             alternate: None,
             ink_alpha: 1.0,
             inner: None,
@@ -1176,7 +1271,7 @@ struct TableElement {
     rows: Vec<Vec<TableCell>>,
     align: Vec<Align>,
     palette: Palette,
-    layout: BlockColumn,
+    layout: BlockColumn<'static>,
     alternate: Option<(Box<TableElement>, crate::motion::ReadingReflow)>,
     ink_alpha: f32,
     inner: Option<AnyElement>,
@@ -2697,16 +2792,35 @@ fn blocked_text(alts: &[&str]) -> String {
     }
 }
 
+const REMOTE_CAPTION_HEIGHT: u32 = 20;
+
+fn summarizes_sized_image(width: u32, height: u32) -> bool {
+    (3..=32).contains(&width) && (3..=32).contains(&height)
+}
+
+fn summarizes_blocked_image(source: &ImageSource) -> bool {
+    match source {
+        ImageSource::Remote {
+            width: None,
+            height: None,
+            ..
+        } => true,
+        ImageSource::Remote {
+            width: Some(width),
+            height: Some(height),
+            ..
+        } => summarizes_sized_image(*width, *height),
+        _ => false,
+    }
+}
+
 /// Remote images from `at` on, linked or not, with only spaces between:
 /// where the run ends and each image's alt text. `None` when `at` is not
 /// an image.
 pub(crate) fn image_run(inlines: &[Inline], at: usize) -> Option<(usize, Vec<&str>)> {
     fn image_item<'a>(inline: &'a Inline, alts: &mut Vec<&'a str>) -> bool {
         match inline {
-            Inline::Image {
-                source: ImageSource::Remote(_),
-                alt,
-            } => {
+            Inline::Image { source, alt } if summarizes_blocked_image(source) => {
                 alts.push(alt.as_str());
                 true
             }
@@ -2750,10 +2864,7 @@ pub(crate) fn image_run(inlines: &[Inline], at: usize) -> Option<(usize, Vec<&st
 fn blocked_image_line(inlines: &[Inline], allow_remote: bool) -> Option<String> {
     fn collect<'a>(inlines: &'a [Inline], alts: &mut Vec<&'a str>) -> bool {
         inlines.iter().all(|inline| match inline {
-            Inline::Image {
-                source: ImageSource::Remote(_),
-                alt,
-            } => {
+            Inline::Image { source, alt } if summarizes_blocked_image(source) => {
                 alts.push(alt.as_str());
                 true
             }
@@ -3021,6 +3132,18 @@ fn image_el(
     gallery: &ImageGallery,
     layout: BlockColumn,
 ) -> AnyElement {
+    if let ImageSource::Remote { url, width, height } = source
+        && let Some(remote) = layout.remote_images
+    {
+        return remote_image_el(
+            (url, alt),
+            (*width, *height),
+            palette,
+            allow_remote,
+            layout,
+            remote,
+        );
+    }
     if let ImageSource::Data { bytes, .. } = source
         && let Some((rendered, width, height)) = gallery.placed(bytes, palette.scheme() == "dark")
     {
@@ -3058,14 +3181,14 @@ fn image_el(
         return frame.into_any_element();
     }
     let label = match source {
-        ImageSource::Remote(_) if !allow_remote => {
+        ImageSource::Remote { .. } if !allow_remote => {
             if alt.is_empty() {
                 "Image blocked".to_string()
             } else {
                 format!("Image blocked · {alt}")
             }
         }
-        ImageSource::Remote(_) => {
+        ImageSource::Remote { .. } => {
             if alt.is_empty() {
                 "Remote image".to_string()
             } else {
@@ -3093,6 +3216,204 @@ fn image_el(
     let mut placeholder = layout.prose(placeholder);
     placeholder.style().align_self = Some(gpui::AlignItems::FlexStart);
     placeholder.into_any_element()
+}
+
+fn remote_image_el(
+    (url, alt): (&str, &str),
+    (width, height): (Option<u32>, Option<u32>),
+    palette: &Palette,
+    allowed: bool,
+    layout: BlockColumn,
+    state: RemoteImageFrame<'_>,
+) -> AnyElement {
+    let picture = state
+        .pictures
+        .and_then(|pictures| pictures.decoded.get(url));
+    let progress = if state.prior.is_some_and(|prior| prior.contains(url)) {
+        1.
+    } else {
+        state.progress
+    };
+    let status = if !allowed {
+        "Image blocked"
+    } else if state.loading || picture.is_some() {
+        "Loading image"
+    } else if state.pictures.is_some() {
+        "Image unavailable"
+    } else {
+        "Remote image"
+    };
+    let label = if alt.is_empty() {
+        status.to_owned()
+    } else {
+        format!("{status} · {alt}")
+    };
+    let fill = layout
+        .reader
+        .map_or(palette.background, |reader| reader.fill);
+    let caption = || {
+        div()
+            .truncate()
+            .text_sm()
+            .when(layout.in_table_cell, |caption| {
+                caption.line_height(px(REMOTE_CAPTION_HEIGHT as f32))
+            })
+            .text_color(paint(crate::theme::note_text(palette.dimmed, fill)))
+            .child(label)
+    };
+
+    if !allowed
+        && width
+            .zip(height)
+            .is_some_and(|(width, height)| summarizes_sized_image(width, height))
+    {
+        return layout.prose(caption()).into_any_element();
+    }
+
+    // A full declaration reserves the exact rectangle. One dimension
+    // reserves a provisional aspect ratio and keeps the declared side
+    // when the real ratio arrives.
+    let size_from_ratio = |ratio| match (width, height) {
+        (Some(w), Some(h)) => Some((w as f32, h as f32)),
+        (Some(w), None) => Some((w as f32, w as f32 / ratio)),
+        (None, Some(h)) => Some((h as f32 * ratio, h as f32)),
+        (None, None) => None,
+    };
+    let reserved = size_from_ratio(1.5);
+    let size = picture
+        .map(|(_, w, h)| size_from_ratio(w / h).unwrap_or((*w, *h)))
+        .or(reserved);
+    let Some((width, height)) = size else {
+        return layout.prose(caption()).into_any_element();
+    };
+    let wide = layout.reader.is_some_and(|reader| width > reader.measure);
+    let (limit, inset) = if wide {
+        (layout.width, layout.wide_inset)
+    } else {
+        layout.prose.unwrap_or((layout.width, 0.))
+    };
+    let fit = |width: f32, height: f32| {
+        let shown_width = width.min(limit);
+        let shown_height =
+            (height * shown_width / width).min(fell_render::WebMail::image_height_limit(limit));
+        (shown_width, shown_height)
+    };
+    let (shown_width, shown_height) = fit(width, height);
+    let (from_width, from_height) = reserved
+        .map(|(width, height)| fit(width, height))
+        .unwrap_or((shown_width, REMOTE_CAPTION_HEIGHT as f32));
+    let drawn_width = crate::motion::lerp(from_width, shown_width, progress);
+    let drawn_height = crate::motion::lerp(from_height, shown_height, progress);
+    // The unsized placeholder starts at a line of text, independent of
+    // the cell's width. Only the image's share of the height scales.
+    let caption_height = if layout.in_table_cell && reserved.is_none() {
+        from_height * (1. - progress)
+    } else {
+        0.
+    };
+    let tile_height = drawn_height - caption_height;
+    let placeholder_alpha = if picture.is_some() { 1. - progress } else { 1. };
+    let mut caption = (drawn_height >= REMOTE_CAPTION_HEIGHT as f32 && placeholder_alpha > 0.)
+        .then(|| {
+            caption()
+                .px(px(if reserved.is_some() { 6. } else { 0. }))
+                .opacity(placeholder_alpha)
+        });
+    let mut tile = div()
+        .relative()
+        .overflow_hidden()
+        .when_else(
+            layout.in_table_cell && drawn_width > 0. && tile_height > 0.,
+            |mut tile| {
+                tile.style().aspect_ratio = Some(drawn_width / tile_height);
+                tile
+            },
+            |tile| tile.h(px(tile_height)),
+        )
+        .when(reserved.is_some() && placeholder_alpha > 0., |tile| {
+            tile.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_sm()
+                    .bg(paint(crate::theme::mix(fill, palette.dimmed, 0.07)))
+                    .opacity(placeholder_alpha),
+            )
+        });
+    if !layout.in_table_cell {
+        tile = tile.children(caption.take());
+    }
+    if let Some((image, _, _)) = picture {
+        tile = tile.child(
+            img(image.clone())
+                .absolute()
+                .top_0()
+                .left_0()
+                .when_else(
+                    layout.in_table_cell,
+                    |image| image.w_full().h_full(),
+                    |image| image.w(px(shown_width)).h(px(shown_height)),
+                )
+                .object_fit(gpui::ObjectFit::Contain)
+                .opacity(progress),
+        );
+    }
+    tile.style().align_self = Some(gpui::AlignItems::FlexStart);
+    if layout.in_table_cell {
+        // Use the width allocated by the table. A very short figure keeps
+        // its declared rectangle and omits a caption that would be cut off.
+        let tile = tile.w(px(drawn_width)).max_w_full();
+        let cell = if caption_height > 0. {
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .pb(px(caption_height))
+                .child(tile)
+        } else {
+            tile
+        };
+        return cell
+            .children(caption.map(|caption| {
+                gpui::canvas(
+                    move |bounds, window, cx| {
+                        if bounds.size.height < px(REMOTE_CAPTION_HEIGHT as f32) {
+                            return None;
+                        }
+                        let mut caption = caption.into_any_element();
+                        caption.prepaint_as_root(
+                            bounds.origin,
+                            bounds.size.map(gpui::AvailableSpace::Definite),
+                            window,
+                            cx,
+                        );
+                        Some(caption)
+                    },
+                    |_, caption, window, cx| {
+                        if let Some(mut caption) = caption {
+                            caption.paint(window, cx);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+            }))
+            .into_any_element();
+    }
+    match layout.reader {
+        Some(reader) => crate::view::disclosure::clip_column(
+            inset,
+            drawn_width,
+            if wide {
+                reader.pane_right
+            } else {
+                reader.card_right
+            },
+            tile,
+        ),
+        None => tile.w(px(drawn_width)),
+    }
+    .into_any_element()
 }
 
 /// A mail image or a web snapshot. Far below the image crate's 512MiB default,
@@ -4164,13 +4485,21 @@ mod decode_tests {
             Inline::Link {
                 href: "https://a.test".into(),
                 children: vec![Inline::Image {
-                    source: ImageSource::Remote("https://a.test/1.png".into()),
+                    source: ImageSource::Remote {
+                        url: "https://a.test/1.png".into(),
+                        width: Some(16),
+                        height: Some(16),
+                    },
                     alt: "One".into(),
                 }],
             },
             Inline::Text("\u{a0} ".into()),
             Inline::Image {
-                source: ImageSource::Remote("https://a.test/2.png".into()),
+                source: ImageSource::Remote {
+                    url: "https://a.test/2.png".into(),
+                    width: Some(16),
+                    height: Some(16),
+                },
                 alt: "Two".into(),
             },
             Inline::Text(" today".into()),
@@ -4178,6 +4507,181 @@ mod decode_tests {
         assert_eq!(image_run(&inlines, 0), None);
         let (end, alts) = image_run(&inlines, 1).expect("a run");
         assert_eq!((end, alts), (4, vec!["One", "Two"]));
+    }
+
+    #[test]
+    fn short_declared_remote_images_keep_their_exact_height_through_consent() {
+        use std::cell::Cell;
+
+        struct ShortImage {
+            size: (u32, u32),
+            heights: Rc<Cell<[Pixels; 3]>>,
+            pictures: RemotePictures,
+        }
+
+        impl gpui::Render for ShortImage {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let (width, height) = self.size;
+                let heights = self.heights.clone();
+                div()
+                    .w(px(700.))
+                    .flex()
+                    .flex_col()
+                    .children(
+                        [
+                            (false, None, 1.),
+                            (true, Some(&self.pictures), 0.5),
+                            (true, Some(&self.pictures), 1.),
+                        ]
+                        .map(|(allowed, pictures, progress)| {
+                            remote_image_el(
+                                ("https://images.example.test/figure.png", "Short figure"),
+                                (Some(width), Some(height)),
+                                &super::super::theme::ThemeKind::Dark.palette(),
+                                allowed,
+                                BlockColumn::full(700.),
+                                RemoteImageFrame {
+                                    pictures,
+                                    prior: None,
+                                    progress,
+                                    loading: false,
+                                },
+                            )
+                        }),
+                    )
+                    .on_children_prepainted(move |bounds, _, _| {
+                        heights.set(std::array::from_fn(|index| bounds[index].size.height));
+                    })
+            }
+        }
+
+        for (width, height) in [(600, 12), (1, 1)] {
+            let mut app = gpui::TestAppContext::single();
+            let mut pictures = RemotePictures::default();
+            pictures.decoded.insert(
+                "https://images.example.test/figure.png".into(),
+                (
+                    render_frame(image::RgbaImage::new(width, height)),
+                    width as f32,
+                    height as f32,
+                ),
+            );
+            let heights = Rc::new(Cell::new([px(0.); 3]));
+            let (_, cx) = app.add_window_view(|_, _| ShortImage {
+                size: (width, height),
+                heights: heights.clone(),
+                pictures,
+            });
+            cx.run_until_parked();
+            assert_eq!(heights.get(), [px(height as f32); 3]);
+        }
+    }
+
+    #[test]
+    fn remote_images_fit_the_allocated_table_cell_before_and_after_loading() {
+        use std::cell::Cell;
+
+        const URL: &str = "https://images.example.test/receipt.png";
+        struct Receipt {
+            pictures: RemotePictures,
+            image: (bool, bool, f32),
+            geometry: Rc<Cell<(Pixels, Pixels)>>,
+        }
+
+        impl gpui::Render for Receipt {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let (declared, allow_remote, progress) = self.image;
+                let palette = super::super::theme::ThemeKind::Dark.palette();
+                let gallery = ImageGallery::default();
+                let markers = ListMarkerFont::new(window, window.text_style());
+                let figure = Block::Image {
+                    source: ImageSource::Remote {
+                        url: URL.into(),
+                        width: declared.then_some(600),
+                        height: declared.then_some(400),
+                    },
+                    alt: "Receipt".into(),
+                };
+                let rows = [vec![vec![figure.clone()], vec![figure]]];
+                let geometry = self.geometry.clone();
+                let padding = window.rem_size() + px(1. + 2. * TABLE_BORDER_PX);
+                // Two equal slots share the inner 432 px. The 16 px of
+                // horizontal padding leaves 200 px for each figure.
+                div()
+                    .w(px(2. * (200. + TABLE_CELL_PAD_PX) + 2. * TABLE_BORDER_PX))
+                    .flex()
+                    .flex_col()
+                    .child(render_table(
+                        &[],
+                        &rows,
+                        &[],
+                        BlockPaint {
+                            palette: &palette,
+                            allow_remote,
+                            gallery: &gallery,
+                            markers: &markers,
+                        },
+                        BlockColumns::from(BlockColumn::full(600.)).with_remote_images(Some(
+                            RemoteImageFrame {
+                                pictures: allow_remote.then_some(&self.pictures),
+                                prior: None,
+                                progress,
+                                loading: false,
+                            },
+                        )),
+                    ))
+                    .on_children_prepainted(move |bounds, _, _| {
+                        geometry.set((bounds[0].size.height, padding));
+                    })
+            }
+        }
+
+        let mut app = gpui::TestAppContext::single();
+        let mut pictures = RemotePictures::default();
+        pictures.decoded.insert(
+            URL.into(),
+            (render_frame(image::RgbaImage::new(600, 400)), 600., 400.),
+        );
+        let geometry = Rc::new(Cell::new((px(0.), px(0.))));
+        let (view, cx) = app.add_window_view(|_, _| Receipt {
+            pictures,
+            image: (true, false, 1.),
+            geometry: geometry.clone(),
+        });
+        cx.run_until_parked();
+        let (blocked, padding) = geometry.get();
+        let fitted = 200. * 400. / 600.;
+        assert!(
+            (blocked - (padding + px(fitted))).abs() <= px(1.),
+            "{blocked:?} vs {:?}",
+            padding + px(fitted),
+        );
+        for (image, expected_height) in [
+            ((true, true, 1.), fitted),
+            ((false, false, 0.), 20.),
+            ((false, true, 0.), 20.),
+            ((false, true, 0.25), 15. + 0.25 * fitted),
+            ((false, true, 1.), fitted),
+        ] {
+            view.update(cx, |view, cx| {
+                view.image = image;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let (height, _) = geometry.get();
+            let expected = padding + px(expected_height);
+            assert!(
+                (height - expected).abs() <= px(1.),
+                "{image:?}: {height:?} vs {expected:?}"
+            );
+            if image.0 {
+                assert_eq!(height, blocked);
+            }
+        }
     }
 
     #[test]
@@ -4488,7 +4992,7 @@ mod decode_tests {
             &gallery
         ));
         match super::sole_image(&doc.blocks[sketch + 1]) {
-            Some(ImageSource::Remote(url)) => assert!(url.contains("cabin"), "{url}"),
+            Some(ImageSource::Remote { url, .. }) => assert!(url.contains("cabin"), "{url}"),
             other => panic!("caption is the blocked cabin image, got {other:?}"),
         }
 
