@@ -7,3 +7,7 @@ The desktop comparisons use the same Dispatch fixture with an 18 px UI font. Its
 The keyboard recording uses a shorter Dispatch variant with a fixed-width archive section above the WebKit height limit. The recording starts in Simple view with the Wide view action. The `w` key opens the full-width raster, and `Tab` moves focus to links. The last still shows the focus ring on “Read the full story” and its destination in the status line.
 
 The captures use seeded demo data in isolated Sway. The baseline is `63e3af7d` and the candidate is `e4ac34ab`. The later cache and sender-preference fixes are covered by reader tests. The keyboard clip uses a slowed animation clock on the CPU-rendered VM.
+
+## Native-image reconciliation
+
+The follow-up 490 px capture uses revision `8d78cc12`, which includes native remote images. The first and cached opens still match. The compact Simple view notice now leaves room for Load images. Pressing `i` changes the notice and image placeholders to their native loading state, while the newsletter text and links remain readable. The offline fixture then shows unavailable images and offers Retry.
