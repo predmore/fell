@@ -656,7 +656,8 @@ impl WebBodyProbes {
         let mut active = None;
         let adjustment = old.and_then(|old| {
             let same_raster = Weak::ptr_eq(&old.raster.image, &self.raster.image);
-            let resized = old.width != view.size.width || old.raster.scale != self.raster.scale;
+            let resized = old.width != view.size.width
+                || (same_raster && old.raster.scale != self.raster.scale);
             let local = (top > old.bounds.0 && top < old.bounds.1).then(|| top - old.bounds.0);
             let interrupted = old
                 .active
@@ -1186,6 +1187,30 @@ mod tests {
     #[test]
     fn a_web_fade_keeps_the_held_line_through_a_width_change() {
         check_interrupted_web_fade(true, false);
+    }
+
+    #[test]
+    fn an_image_replacement_at_a_different_raster_scale_holds_the_line() {
+        let blocked = web_raster(310.);
+        let mut allowed = web_raster(495.);
+        // Fitting a tall, consented snapshot can shrink its pixel width
+        // even though the card still uses the same display width.
+        allowed.width = 540.;
+        let position = WebBodyPosition::default();
+        let view = Bounds::new(point(px(0.), px(0.)), size(px(600.), px(600.)));
+        let body = Bounds::new(point(px(0.), px(200.)), size(px(600.), px(1500.)));
+        let offset = px(-515.);
+        position
+            .frame(&blocked, None, 600., false, 1.)
+            .update_layout(view, offset, true, Some(body));
+        let probes = position.frame(&allowed, Some(&blocked), 600., true, 0.5);
+        let adjustment = probes.update_layout(view, offset, true, Some(body));
+        let delta = match adjustment {
+            Some(BodyShift::Within(delta)) => delta,
+            _ => px(0.),
+        };
+        let y = body.top() + offset + delta + px(550.) + probes.layer_offsets.get()[1];
+        assert!((y - px(-5.)).abs() <= px(1.), "incoming line y={y:?}");
     }
 
     fn check_interrupted_web_fade(resize: bool, retain_original: bool) {
