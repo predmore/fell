@@ -1,2 +1,2 @@
-Visible line: 158 frames, displacement -1..0 px.
+Visible line: 157 frames, displacement -1..0 px.
 Reader pixels match before while pending: True; after replacement: False; after paging back: True.
