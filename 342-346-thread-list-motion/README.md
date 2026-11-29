@@ -8,6 +8,10 @@ The baseline is `171b8693993d`. The slowed recordings use `36c28cf6f670`. Both b
 | Catppuccin Latte | [PNG](light-before.png) | [PNG](light-after.png) | [Picker and batch](light-motion.mp4) |
 | Tokyo Night, 490 px | [PNG](narrow-before.png) | [PNG](narrow-after.png) | [Enter, Esc, folders, and far jump](narrow-motion.mp4) · [Picker and batch](narrow-batch-motion.mp4) |
 
+## Round 3
+
+[Final batch replays, recaptured narrow baseline, and reader and pointer checks](round-3/README.md).
+
 ## Round 2
 
 [Review fixes, new recordings and frame sequences](round-2/README.md).

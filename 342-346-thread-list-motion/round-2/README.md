@@ -8,6 +8,8 @@ Captured from `557ac1387fc2` on headless Sway with the demo mailbox. The motion 
 | Catppuccin Latte, 1000 px | [PNG](../light-before.png) | [PNG](light-after.png) | [Batch](light-motion.mp4) |
 | Tokyo Night, 490 px | [PNG](../narrow-before.png) | [PNG](narrow-after.png) | [Batch](narrow-batch-motion.mp4) · [Pane changes and list jumps](narrow-motion.mp4) |
 
+The independent UX score was 8/10. The final round includes updates to the batch highlight and a recaptured 490 px baseline. [Round 3](../round-3/README.md)
+
 ## Frame sequences
 
 - Confirm a two-row Move, then undo during the picker fade. The rows dim on confirmation and keep their positions through the picker exit. The outgoing reader remains visible during that hold. [Dark](dark-picker-frames.png) · [Light](light-picker-frames.png) · [490 px](narrow-picker-frames.png)

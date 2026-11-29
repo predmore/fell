@@ -1,0 +1,15 @@
+{"event":"process_start","at_ms":0}
+{"event":"window_created","at_ms":2500.701}
+{"event":"first_paint","at_ms":3042.835}
+{"event":"presentation_commit_discarded","at_ms":3862.338}
+{"event":"store_opened","at_ms":3904.699}
+{"event":"presentation_commit_discarded","at_ms":3922.534}
+{"event":"usable_inbox_paint","at_ms":5056.668}
+{"event":"first_frame_presented","at_ms":5149.251}
+{"event":"usable_inbox_presented","at_ms":5149.251}
+{"event":"key_received","key_id":0,"action":"Back to list","at_ms":9604.462}
+{"event":"key_painted","key_id":0,"action":"Back to list","at_ms":9604.462,"latency_ms":107.347}
+{"event":"key_received","key_id":1,"action":"Back to list","at_ms":9829.560}
+{"event":"key_painted","key_id":1,"action":"Back to list","at_ms":9829.560,"latency_ms":36.874}
+{"event":"key_presented","key_id":0,"action":"Back to list","at_ms":9604.462,"latency_ms":224.842}
+{"event":"key_presented","key_id":1,"action":"Back to list","at_ms":9829.560,"latency_ms":118.156}

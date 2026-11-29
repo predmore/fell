@@ -1,0 +1,21 @@
+{"event":"process_start","at_ms":0}
+{"event":"window_created","at_ms":6477.871}
+{"event":"first_paint","at_ms":6680.883}
+{"event":"first_frame_presented","at_ms":7455.482}
+{"event":"store_opened","at_ms":7767.081}
+{"event":"usable_inbox_paint","at_ms":9412.101}
+{"event":"usable_inbox_presented","at_ms":9576.374}
+{"event":"key_received","key_id":0,"action":"Back to list","at_ms":13000.790}
+{"event":"key_painted","key_id":0,"action":"Back to list","at_ms":13000.790,"latency_ms":53.796}
+{"event":"key_received","key_id":1,"action":"Back to list","at_ms":13194.884}
+{"event":"key_painted","key_id":1,"action":"Back to list","at_ms":13194.884,"latency_ms":28.911}
+{"event":"key_presented","key_id":0,"action":"Back to list","at_ms":13000.790,"latency_ms":193.642}
+{"event":"presentation_commit_discarded","at_ms":13416.907}
+{"event":"presentation_commit_discarded","at_ms":13416.930}
+{"event":"key_received","key_id":2,"action":"Next","at_ms":13608.752}
+{"event":"key_painted","key_id":2,"action":"Next","at_ms":13608.752,"latency_ms":77.980}
+{"event":"key_presented","key_id":1,"action":"Back to list","at_ms":13194.884,"latency_ms":416.235}
+{"event":"key_presented","key_id":2,"action":"Next","at_ms":13608.752,"latency_ms":252.827}
+{"event":"key_received","key_id":3,"action":"Archive","at_ms":17797.303}
+{"event":"key_painted","key_id":3,"action":"Archive","at_ms":17797.303,"latency_ms":382.289}
+{"event":"key_presented","key_id":3,"action":"Archive","at_ms":17797.303,"latency_ms":451.789}
