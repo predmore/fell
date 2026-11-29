@@ -2651,6 +2651,8 @@ mod tests {
     fn refreshing_sender_preferences_keeps_unrelated_images_and_pending_loads() {
         super::super::tests::with_pending_inbox(|inbox, cx| {
             split_view(inbox);
+            inbox.html_reading_action("older", Action::ToggleWebView, cx);
+            inbox.html_reading_action("newer", Action::ToggleWebView, cx);
             inbox.html_reading_action("older", Action::AllowMessageImages, cx);
             inbox.html_reading_action("older", Action::AllowSenderImages, cx);
             inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
@@ -2711,11 +2713,11 @@ mod tests {
             let reader = &inbox.web_mail;
             assert!(!reader.known_sender(Some("older@example.test")).1);
             assert!(!reader.allowed_once.contains_key("older"));
-            assert!(!reader.show_images_for.contains_key("older"));
+            assert!(reader.prefers_message_web(&inbox.session.messages[0]));
             assert!(!reader.shown.contains_key("older"));
             assert!(reader.entry(&keys[0]).is_none());
             assert!(reader.allowed_once.contains_key("newer"));
-            assert!(reader.show_images_for.contains_key("newer"));
+            assert!(reader.prefers_message_web(&inbox.session.messages[1]));
             assert!(
                 matches!(reader.shown.get("newer").map(|shown| &shown.body), Some(Body::Web(picture))
                     if Arc::ptr_eq(&picture.image, &newer_image)),
