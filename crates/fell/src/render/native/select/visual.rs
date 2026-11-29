@@ -95,7 +95,7 @@ impl ReaderSelection {
         }) {
             state.start_visual(group, viewport)
         } else {
-            state.visual_request = Some(group.to_owned().into());
+            state.visual_request = Some((group.to_owned().into(), 0));
             true
         }
     }
@@ -145,6 +145,10 @@ impl ReaderSelection {
     ) -> Option<Bounds<Pixels>> {
         let mut state = self.0.borrow_mut();
         state.visual?;
+        // The mouse has the selection until it lets go.
+        if state.press.is_some() {
+            return None;
+        }
         if !matches!(motion, Move::Down | Move::Up)
             && let Some(visual) = state.visual.as_mut()
         {
@@ -185,8 +189,26 @@ impl ReaderSelection {
 
 impl State {
     pub(super) fn start_visual(&mut self, group: &str, viewport: Bounds<Pixels>) -> bool {
-        // A selection there already, from the mouse: keep it and move it,
-        // with the head on its last character as a keyboard cursor sits.
+        if self.adopt_visual() {
+            return true;
+        }
+        self.start_visual_in(group, viewport)
+    }
+
+    /// Visual mode over the selection there is, from the mouse: keep it
+    /// and move it, with the head on its last character as a keyboard
+    /// cursor sits. Whole lines stay whole lines.
+    pub(super) fn adopt_visual(&mut self) -> bool {
+        if let Some(current) = self.current.clone()
+            && current.unit == Unit::Line
+            && self.span_of(&current).is_some()
+        {
+            self.visual = Some(Visual {
+                kind: VisualKind::Line,
+                goal_x: None,
+            });
+            return true;
+        }
         if let Some(current) = self.current.clone()
             && let Some((start, (last, end))) = self.span_of(&current)
             && let (Some(anchor), Some(head)) =
@@ -220,6 +242,10 @@ impl State {
             });
             return true;
         }
+        false
+    }
+
+    fn start_visual_in(&mut self, group: &str, viewport: Bounds<Pixels>) -> bool {
         let in_view = |leaf: &Leaf| {
             leaf.group
                 .as_ref()
@@ -349,10 +375,13 @@ impl State {
             },
             Move::ParagraphBack => {
                 let start = paragraph_at(&text, offset).start;
-                if start < offset {
+                // The text before this paragraph, less the blank lines
+                // between: a run of them is one gap.
+                let before = text[..start].trim_end_matches('\n').len();
+                if start < offset && !text[start..offset].trim_matches('\n').is_empty() {
                     (at, start)
-                } else if start >= 2 {
-                    (at, paragraph_at(&text, start - 2).start)
+                } else if before > 0 {
+                    (at, paragraph_at(&text, before).start)
                 } else {
                     self.prev_leaf(at).map_or((at, 0), |prev| {
                         let text = &self.leaves[prev].text;
@@ -401,20 +430,83 @@ impl State {
                 x
             }
         };
-        let (target, target_line) = if down {
-            if line + 1 < count {
-                (at, line + 1)
-            } else {
-                (self.next_leaf(at)?, 0)
-            }
-        } else if line > 0 {
+        let (target, target_line) = if down && line + 1 < count {
+            (at, line + 1)
+        } else if !down && line > 0 {
             (at, line - 1)
         } else {
-            let prev = self.prev_leaf(at)?;
-            (prev, self.leaves[prev].line_count().saturating_sub(1))
+            self.line_beside(at, line, down, goal)?
         };
         let leaf = &self.leaves[target];
         let y = leaf.bounds.top() + leaf.line_height * (target_line as f32 + 0.5);
         Some((target, leaf.hit(point(goal, y), window).under))
+    }
+
+    /// The nearest line below (or above) line `line` of leaf `at` in
+    /// another of the message's leaves, by where it is on screen: table
+    /// cells sit side by side, so the next leaf can be on the same row.
+    /// Among lines on the same row, the one nearest the column wins.
+    fn line_beside(
+        &self,
+        at: usize,
+        line: usize,
+        down: bool,
+        goal: Pixels,
+    ) -> Option<(usize, usize)> {
+        let from = &self.leaves[at];
+        let top = from.bounds.top() + from.line_height * line as f32;
+        let bottom = top + from.line_height;
+        let slack = px(1.);
+        let mut found: Option<(usize, usize, Pixels, Pixels)> = None;
+        for other in self.siblings(at) {
+            let leaf = &self.leaves[other];
+            let count = leaf.line_count();
+            if other == at || count == 0 || leaf.line_height <= px(0.) {
+                continue;
+            }
+            let height = f32::from(leaf.line_height);
+            // Its first line at or below this one's bottom, or its last at
+            // or above this one's top.
+            let index = if down {
+                let index = (f32::from(bottom - slack - leaf.bounds.top()) / height)
+                    .ceil()
+                    .max(0.) as usize;
+                if index >= count {
+                    continue;
+                }
+                index
+            } else {
+                let fits = (f32::from(top + slack - leaf.bounds.top()) / height).floor();
+                if fits < 1. {
+                    continue;
+                }
+                (fits as usize - 1).min(count - 1)
+            };
+            let line_top = leaf.bounds.top() + leaf.line_height * index as f32;
+            let distance = if goal < leaf.bounds.left() {
+                leaf.bounds.left() - goal
+            } else if goal > leaf.bounds.right() {
+                goal - leaf.bounds.right()
+            } else {
+                px(0.)
+            };
+            let better = match found {
+                None => true,
+                Some((_, _, best_top, best_distance)) => {
+                    let row = (line_top - best_top).abs() < leaf.line_height / 2.;
+                    if row {
+                        distance < best_distance
+                    } else if down {
+                        line_top < best_top
+                    } else {
+                        line_top > best_top
+                    }
+                }
+            };
+            if better {
+                found = Some((other, index, line_top, distance));
+            }
+        }
+        found.map(|(leaf, line, _, _)| (leaf, line))
     }
 }

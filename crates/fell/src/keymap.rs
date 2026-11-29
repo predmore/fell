@@ -503,7 +503,12 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('#')], Action::Delete, None);
     bind(&[KeyId::Char('!')], Action::Spam, None);
     bind(&[KeyId::Char('u')], Action::Undo, None);
-    for (key, action) in [('s', Action::SplitThread), ('m', Action::MergeThreads)] {
+    for (key, action) in [
+        ('s', Action::SplitThread),
+        ('m', Action::MergeThreads),
+        ('v', Action::ReaderVisual),
+        ('y', Action::CopySelection),
+    ] {
         bind(
             &[KeyId::Leader, KeyId::Char('c'), KeyId::Char(key)],
             action,

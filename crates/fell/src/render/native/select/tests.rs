@@ -877,11 +877,85 @@ fn a_visual_start_before_the_text_is_drawn_waits_and_reports_a_miss() {
     // A message with no text of its own is a miss, once.
     state.end_visual();
     assert!(state.start_visual("elsewhere", whole()));
-    window.update(|window, cx| {
-        window.refresh();
-        window.draw(cx).clear();
-    });
+    let mut misses = 0;
+    for _ in 0..6 {
+        window.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        misses += usize::from(state.take_visual_missed());
+    }
     assert_eq!(state.visual(), None);
-    assert!(state.take_visual_missed());
-    assert!(!state.take_visual_missed());
+    assert_eq!(misses, 1);
+}
+
+#[test]
+fn a_drag_in_visual_mode_replaces_the_selection_and_stays_in_it() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let from = point(x_of(&mut window, &state, 0, 9), y);
+    let to = point(x_of(&mut window, &state, 0, 15), y);
+    drag(&mut window, from, to);
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("Monday"));
+    // The head sits on the last character: one more takes the space.
+    moved(&mut window, &state, Move::Right, 1);
+    assert_eq!(state.text().as_deref(), Some("Monday "));
+}
+
+#[test]
+fn j_and_k_in_a_table_move_down_the_column_not_across_the_row() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td>North</td><td>Rafa</td></tr>\
+         <tr><td>South</td><td>Dee</td></tr></table>",
+    );
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("N"));
+    moved(&mut window, &state, Move::Down, 1);
+    // From "North" down to "South", not across to "Rafa". The range runs
+    // in reading order, so the copy takes the rest of the first row.
+    assert_eq!(state.text().as_deref(), Some("North\tRafa\nS"));
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(state.text().as_deref(), Some("N"));
+}
+
+#[test]
+fn paragraph_back_skips_a_run_of_blank_lines() {
+    let (_app, mut window, state) = reader("<pre>First\n\n\n\nSecond</pre>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with('S'));
+    moved(&mut window, &state, Move::ParagraphBack, 1);
+    assert_eq!(state.text().as_deref(), Some("F"));
+}
+
+#[test]
+fn a_visual_start_on_a_message_with_no_text_is_a_miss_after_a_few_frames() {
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shown = Rc::new(Cell::new(false));
+    let (shared, toggle) = (state.clone(), shown.clone());
+    let window = app.add_window(move |_, _| Collapsible {
+        doc: html_to_document("<p>Never drawn.</p>"),
+        state: shared,
+        shown: toggle,
+    });
+    let mut window = VisualTestContext::from_window(window.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(state.start_visual("message", whole()));
+    let mut missed = false;
+    for _ in 0..6 {
+        window.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        missed |= state.take_visual_missed();
+    }
+    assert!(missed);
+    assert_eq!(state.visual(), None);
 }

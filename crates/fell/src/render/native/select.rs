@@ -728,14 +728,18 @@ struct State {
     menu_leaving: Option<(Point<Pixels>, f32, Option<Transition>)>,
     /// Keyboard visual mode, while on.
     visual: Option<visual::Visual>,
-    /// `v` before the reader drew: start in this message on the next frame.
-    visual_request: Option<SharedString>,
+    /// `v` before the reader drew: start in this message once it is drawn,
+    /// and the frames waited for it.
+    visual_request: Option<(SharedString, u8)>,
     /// A `v` found no text in its message once it was drawn.
     visual_missed: bool,
     now: Option<Instant>,
     motion: Option<Motion>,
     color: u32,
 }
+
+/// Frames a `v` waits for its message's text before it counts as a miss.
+const VISUAL_WAIT_FRAMES: u8 = 3;
 
 thread_local! {
     static ACTIVE: RefCell<Option<(ReaderSelection, Option<SharedString>)>> =
@@ -1087,8 +1091,8 @@ impl State {
     fn press(&mut self, event: &MouseDownEvent, window: &Window) {
         DRAGGED.set(false);
         self.close_menu();
-        // The mouse takes over from the keyboard.
-        self.visual = None;
+        // Visual mode stays on through a press: a drag replaces its
+        // selection and a plain click ends it, on release.
         self.pointer = Some(event.position);
         // Shift-click extends within the selection's own message.
         if event.modifiers.shift
@@ -1102,6 +1106,10 @@ impl State {
                 let head = self.point(at, hit.caret);
                 if let Some(current) = self.current.as_mut() {
                     current.head = head;
+                    // The pointer sets a caret, not a character.
+                    if current.unit == Unit::Char {
+                        current.inclusive = false;
+                    }
                 }
                 // The press belongs to the selection: a link under it stays shut.
                 DRAGGED.set(true);
@@ -1220,9 +1228,13 @@ impl State {
             return false;
         };
         if press.dragging {
+            if self.visual.is_some() {
+                self.adopt_visual();
+            }
             return true;
         }
         self.clear();
+        self.visual = None;
         false
     }
 
@@ -1282,15 +1294,23 @@ impl State {
         if self.current.is_none() {
             self.visual = None;
         }
-        // A frame with no text at all is still opening: keep waiting.
-        if !self.leaves.is_empty()
-            && let Some(group) = self.visual_request.take()
-        {
-            self.visual_missed = !self.start_visual(&group, viewport);
-            self.current_span = self
-                .current
-                .as_ref()
-                .and_then(|current| self.span_of(current));
+        // The message's text may take a frame or two to show. After that
+        // it has none (an image, a web view): a miss, for a notice.
+        if let Some((group, waited)) = self.visual_request.take() {
+            let drawn = self
+                .leaves
+                .iter()
+                .any(|leaf| leaf.group.as_ref() == Some(&group));
+            if drawn || waited >= VISUAL_WAIT_FRAMES {
+                self.visual_missed = !self.start_visual(&group, viewport);
+                self.current_span = self
+                    .current
+                    .as_ref()
+                    .and_then(|current| self.span_of(current));
+            } else {
+                self.visual_request = Some((group, waited + 1));
+            }
+            window.request_animation_frame();
         }
         self.leaving_span = self
             .leaving
