@@ -1394,6 +1394,12 @@ enum FlowKind {
 }
 
 #[derive(Debug)]
+enum ReaderMarginTop {
+    Fixed(f32),
+    ParagraphGap,
+}
+
+#[derive(Debug)]
 struct Flow {
     children: Vec<Layout>,
     kind: FlowKind,
@@ -1412,8 +1418,9 @@ struct Flow {
     max_height: f32,
     reader_blank_line: bool,
     reader_spacer: Option<bool>,
-    reader_margin_top: Option<f32>,
+    reader_margin_top: Option<ReaderMarginTop>,
     reader_paragraph_bottom: Option<bool>,
+    reader_list_indent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1847,23 +1854,35 @@ impl Layout {
         let reader_spacer = element
             .attr("data-fell-reader-spacer")
             .map(|value| value != "hidden");
-        let paragraph = matches!(name, "p" | "ul" | "ol");
-        let nested_list = matches!(name, "ul" | "ol")
+        let list = matches!(name, "ul" | "ol");
+        let paragraph = name == "p" || list;
+        let nested_list = list
             && node
                 .parent()
                 .and_then(|parent| parent.value().as_element())
                 .is_some_and(|parent| parent.name() == "li");
-        let following_item = name == "li"
-            && node
-                .prev_siblings()
-                .find_map(|sibling| sibling.value().as_element())
-                .is_some_and(|before| before.name() == "li");
+        let before = (list || name == "li")
+            .then(|| {
+                node.prev_siblings()
+                    .find_map(|sibling| sibling.value().as_element())
+            })
+            .flatten();
+        let following_item = name == "li" && before.is_some_and(|before| before.name() == "li");
+        let list_after_prose = list
+            && before.is_some_and(|before| {
+                before.attr("data-fell-reader-prose").is_some()
+                    && (!styles.collapse_history || before.attr("data-fell-folded").is_none())
+            });
         let reader_margin_top = if margin[0].is_some() {
             None
         } else if following_item {
-            Some(super::READER_LIST_GAP)
+            Some(ReaderMarginTop::Fixed(super::READER_LIST_GAP))
+        } else if nested_list {
+            Some(ReaderMarginTop::Fixed(8.))
+        } else if list_after_prose {
+            Some(ReaderMarginTop::ParagraphGap)
         } else if paragraph {
-            Some(if nested_list { 8. } else { 0. })
+            Some(ReaderMarginTop::Fixed(0.))
         } else {
             None
         };
@@ -1888,6 +1907,8 @@ impl Layout {
         } else {
             [Length::Px(if cell { 1. } else { 0. }); 4]
         };
+        let reader_list_indent =
+            element.attr("data-fell-reader-compact-list").is_some() && padding[3].is_none();
         let padding = std::array::from_fn(|edge| padding[edge].unwrap_or(default_padding[edge]));
         // The themed reader gives these author spacers a native paragraph gap.
         let empty_paragraph = styles.collapse_history
@@ -2130,6 +2151,7 @@ impl Layout {
             reader_spacer,
             reader_margin_top,
             reader_paragraph_bottom,
+            reader_list_indent,
         })))
     }
 
@@ -2347,7 +2369,11 @@ impl Flow {
         if self.default_body_padding && !style.body_inset {
             [ZERO; 4]
         } else {
-            self.padding
+            let mut padding = self.padding;
+            if self.reader_list_indent && style.native_line_height.is_some() {
+                padding[3] = Length::Px(super::READER_LIST_INDENT);
+            }
+            padding
         }
     }
 
@@ -2452,7 +2478,11 @@ impl Flow {
                     ..Measured::default()
                 };
             }
-            above = self.reader_margin_top.unwrap_or(above);
+            above = match self.reader_margin_top {
+                Some(ReaderMarginTop::Fixed(margin)) => margin,
+                Some(ReaderMarginTop::ParagraphGap) => gap,
+                None => above,
+            };
             if let Some(gap_after) = self.reader_paragraph_bottom {
                 below = if gap_after { gap } else { 0. };
             }
