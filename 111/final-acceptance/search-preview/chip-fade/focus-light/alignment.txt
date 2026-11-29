@@ -1,0 +1,5 @@
+158 recorded frames at 20 fps
+Load images displacement: 0 px across all frames
+Always allow displacement: 0 px across all frames
+Uncompressed typing and reader-focus stills have pixel-identical label crops.
+Shortcut contrast around reveal: 1%, 13%, 36%, 51%, 58%, 58%, 73%, 85%, 88%, 91%, 99%
