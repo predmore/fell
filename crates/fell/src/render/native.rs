@@ -688,15 +688,21 @@ pub(crate) fn reading_measure(ui_px: f32) -> f32 {
 pub struct ListMarkerFont<'a> {
     window: &'a Window,
     style: gpui::TextStyle,
+    mono_family: Option<&'a str>,
     top_level_width: f32,
 }
 
 impl<'a> ListMarkerFont<'a> {
-    pub fn new(window: &'a Window, mut style: gpui::TextStyle) -> Self {
+    pub fn new(
+        window: &'a Window,
+        mut style: gpui::TextStyle,
+        mono_family: Option<&'a str>,
+    ) -> Self {
         style.font_features = crate::view::tabular_figures();
         Self {
             window,
             style,
+            mono_family,
             top_level_width: LIST_MIN_MARKER_PX,
         }
     }
@@ -1057,12 +1063,11 @@ fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyE
             .wide(
                 div().child(
                     div()
-                        .font_family(CODE_FONT)
                         .bg(paint(palette.code_bg))
                         .px_3()
                         .py_2()
                         .rounded(px(4.))
-                        .child(PreText::new(text)),
+                        .child(PreText::new(text, markers.mono_family)),
                 ),
             )
             .into_any_element(),
@@ -1073,12 +1078,11 @@ fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyE
                     div()
                         .flex_none()
                         .when(layout.prose.is_some(), |code| code.max_w_full())
-                        .font_family(CODE_FONT)
                         .bg(paint(palette.code_bg))
                         .px_3()
                         .py_2()
                         .rounded(px(4.))
-                        .child(PreText::large(text)),
+                        .child(PreText::large(text, markers.mono_family)),
                 ),
             )
             .into_any_element(),
@@ -1797,7 +1801,7 @@ struct Mark {
 /// Fine print's size: a step under the body, as the sender meant it.
 const FINE_PRINT_PX: f32 = 12.5;
 
-/// The face inline code and code blocks use.
+/// The default monospace face for native code.
 const CODE_FONT: &str = "Liberation Mono";
 
 /// About 2 px either side of inline code, inside its tint. No-break, so
@@ -2939,6 +2943,7 @@ pub(crate) fn wrap_pre(text: &str, columns: usize, indent: usize) -> Vec<(String
 /// painted one shaped line each.
 struct PreText {
     text: SharedString,
+    mono_family: Option<SharedString>,
     rows: Rc<RefCell<Vec<(String, bool)>>>,
     style: Option<(gpui::Font, Pixels, Pixels, gpui::Hsla)>,
     /// Pixels over the inherited size: a code the reader copies.
@@ -2946,9 +2951,10 @@ struct PreText {
 }
 
 impl PreText {
-    fn new(text: &str) -> Self {
+    fn new(text: &str, mono_family: Option<&str>) -> Self {
         Self {
             text: SharedString::from(text.to_string()),
+            mono_family: mono_family.map(|family| SharedString::from(family.to_owned())),
             rows: Rc::default(),
             style: None,
             grow: 0.,
@@ -2956,12 +2962,35 @@ impl PreText {
     }
 
     /// [`LARGE_CODE_GROW_PX`] over the body size, with room between lines.
-    fn large(text: &str) -> Self {
+    fn large(text: &str, mono_family: Option<&str>) -> Self {
         Self {
             grow: LARGE_CODE_GROW_PX,
-            ..Self::new(text)
+            ..Self::new(text, mono_family)
         }
     }
+}
+
+/// The generic GPUI fallback may be proportional. Try the desktop's
+/// configured monospace face and other installed monospace families first.
+fn pre_font(window: &Window, mut font: gpui::Font, preferred: Option<&str>) -> gpui::Font {
+    let text = window.text_system();
+    for family in preferred.into_iter().chain([
+        CODE_FONT,
+        "DejaVu Sans Mono",
+        "Noto Sans Mono",
+        "Nimbus Mono PS",
+    ]) {
+        font.family = family.to_owned().into();
+        let id = text.resolve_font(&font);
+        if text
+            .get_font_for_id(id)
+            .is_some_and(|resolved| resolved.family == family)
+        {
+            return font;
+        }
+    }
+    font.family = CODE_FONT.into();
+    font
 }
 
 /// How much larger than the body a code set large in the mail (a sign-in
@@ -2997,7 +3026,11 @@ impl Element for PreText {
         _: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let style = window.text_style();
-        let font = style.font();
+        let font = pre_font(
+            window,
+            style.font(),
+            self.mono_family.as_ref().map(SharedString::as_str),
+        );
         let font_size = style.font_size.to_pixels(window.rem_size()) + px(self.grow);
         let line_height = if self.grow > 0. {
             font_size * 1.4
@@ -4597,7 +4630,7 @@ mod decode_tests {
                 let (declared, allow_remote, progress) = self.image;
                 let palette = super::super::theme::ThemeKind::Dark.palette();
                 let gallery = ImageGallery::default();
-                let markers = ListMarkerFont::new(window, window.text_style());
+                let markers = ListMarkerFont::new(window, window.text_style(), None);
                 let figure = Block::Image {
                     source: ImageSource::Remote {
                         url: URL.into(),

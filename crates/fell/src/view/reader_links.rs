@@ -6,9 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{App, Context, ElementId, FocusHandle, SharedString, Window};
+use gpui::{
+    App, Context, ElementId, FocusHandle, Font, FontWeight, Pixels, SharedString, TextStyle, Window,
+};
 
-use super::{Inbox, Overlay, Pane, Rich};
+use super::{Inbox, Overlay, Pane, Rich, clip_line, line_px_with_style};
 use crate::motion::{self, Motion, Transition};
 
 pub(crate) const OPEN_FAILED: &str = "Couldn't open link";
@@ -16,8 +18,152 @@ pub(crate) const OPEN_FAILED: &str = "Couldn't open link";
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LinkPreview {
     pub destination: SharedString,
-    pub target: SharedString,
+    pub scheme: &'static str,
+    pub tail: SharedString,
     pub mismatch: bool,
+}
+
+struct PreviewText {
+    preview: LinkPreview,
+    font: Font,
+    size: Pixels,
+    room: f32,
+    text: Option<SharedString>,
+}
+
+thread_local! {
+    // The status bar redraws every frame of the preview's fade.
+    static PREVIEW_TEXT: RefCell<Option<PreviewText>> = const { RefCell::new(None) };
+}
+
+impl LinkPreview {
+    pub(super) fn fitted_text(
+        &self,
+        room: f32,
+        window: &Window,
+        style: &TextStyle,
+    ) -> Option<SharedString> {
+        let font = style.font();
+        let size = style.font_size.to_pixels(window.rem_size());
+        PREVIEW_TEXT.with_borrow_mut(|cached| {
+            if let Some(cached) = cached.as_ref()
+                && cached.preview == *self
+                && cached.font == font
+                && cached.size == size
+                && cached.room == room
+            {
+                return cached.text.clone();
+            }
+            let text = self
+                .fit(
+                    room,
+                    |text| line_px_with_style(window, style, text, FontWeight::NORMAL).ceil(),
+                    |text| clip_line(window, style, text, room, FontWeight::NORMAL),
+                )
+                .map(SharedString::from);
+            *cached = Some(PreviewText {
+                preview: self.clone(),
+                font,
+                size,
+                room,
+                text: text.clone(),
+            });
+            text
+        })
+    }
+
+    /// Keep the authority whole before spending space on the path. A long
+    /// common directory gives way to the last segment so links on the same
+    /// host stay distinguishable.
+    fn fit(
+        &self,
+        room: f32,
+        measure: impl Fn(&str) -> f32,
+        clip: impl Fn(&str) -> String,
+    ) -> Option<String> {
+        const MISMATCH: &str = "Link mismatch";
+        let warning = if self.mismatch {
+            "Link mismatch · "
+        } else {
+            ""
+        };
+        let fits = |text: &str| measure(text) <= room;
+        let full = format!("{warning}{}{}{}", self.scheme, self.destination, self.tail);
+        if fits(&full) {
+            return Some(full);
+        }
+
+        // Keep the explicit scheme when the web destination is insecure.
+        let scheme = if self.scheme == "http://" {
+            self.scheme
+        } else {
+            ""
+        };
+        let head = format!("{warning}{scheme}{}", self.destination);
+        let compact = format!("{head}{}", self.tail);
+        if fits(&compact) {
+            return Some(compact);
+        }
+        if !fits(&head) {
+            let destination = if self.scheme == "mailto:" {
+                let clipped = clip(&head);
+                (!clipped.is_empty()
+                    && clipped.starts_with(warning)
+                    && clipped != "…"
+                    && fits(&clipped))
+                .then_some(clipped)
+            } else {
+                // A prefix alone can hide the domain that owns the link.
+                let host = self
+                    .destination
+                    .rsplit_once(':')
+                    .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
+                    .map_or(self.destination.as_str(), |(host, _)| host);
+                let domain = crate::compose_ui::registrable_domain(host);
+                let first_domain_label = host.len() - domain.len();
+                host.match_indices('.')
+                    .map(|(dot, _)| dot + 1)
+                    .take_while(|&start| start <= first_domain_label)
+                    .map(|start| format!("{warning}{scheme}…{}", &self.destination[start..]))
+                    .find(|candidate| fits(candidate))
+            };
+            return destination
+                .or_else(|| (self.mismatch && fits(MISMATCH)).then(|| MISMATCH.into()));
+        }
+
+        let path = self.tail.split(['?', '#']).next().unwrap_or_default();
+        if !path.is_empty() && path.len() < self.tail.len() {
+            let without_query = format!("{head}{path}…");
+            if fits(&without_query) {
+                return Some(without_query);
+            }
+        }
+        let stem = path.trim_end_matches('/');
+        if let Some((parent, leaf)) = stem.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            let abbreviated = format!("{head}/…/{leaf}{}", &self.tail[stem.len()..]);
+            if fits(&abbreviated) {
+                return Some(abbreviated);
+            }
+            let clipped = clip(&abbreviated);
+            let prefix = format!("{head}/…/");
+            if clipped.strip_prefix(&prefix).is_some_and(|tail| {
+                tail.chars()
+                    .next()
+                    .is_some_and(|first| leaf.starts_with(first))
+            }) && fits(&clipped)
+            {
+                return Some(clipped);
+            }
+        }
+        let clipped = clip(&compact);
+        Some(if clipped.starts_with(&head) && fits(&clipped) {
+            clipped
+        } else {
+            head
+        })
+    }
 }
 
 pub(crate) struct Placement {
@@ -41,9 +187,14 @@ pub(super) struct ReaderLinks {
     current: Option<LinkPreview>,
     outgoing: Option<(LinkPreview, f32, Transition)>,
     incoming: Option<Transition>,
+    slot_fade: Option<(f32, Transition)>,
 }
 
-pub(super) type PreviewFrame = Option<(LinkPreview, f32)>;
+#[derive(Default)]
+pub(super) struct PreviewFrame {
+    pub(super) visible: Option<(LinkPreview, f32)>,
+    pub(super) link_visibility: f32,
+}
 
 impl ReaderLinks {
     fn placement(&self, handle: &FocusHandle) -> Option<Rc<Placement>> {
@@ -54,7 +205,7 @@ impl ReaderLinks {
         self.hovered = None;
     }
 
-    fn preview_at(&self, now: Instant) -> PreviewFrame {
+    fn preview_at(&self, now: Instant) -> Option<(LinkPreview, f32)> {
         if let Some((preview, opacity, fade)) = &self.outgoing
             && fade.running(now)
         {
@@ -65,15 +216,34 @@ impl ReaderLinks {
             .map(|preview| (preview, motion::progress(self.incoming.as_ref(), now)))
     }
 
+    fn link_visibility(&self, now: Instant) -> f32 {
+        let visible = self.current.is_some();
+        self.slot_fade
+            .as_ref()
+            .map_or(if visible { 1.0 } else { 0.0 }, |(from, fade)| {
+                if visible {
+                    motion::lerp(*from, 1.0, fade.progress(now))
+                } else {
+                    *from * fade.remaining(now)
+                }
+            })
+    }
+
     fn animate_preview(
         &mut self,
         next: Option<LinkPreview>,
         motion: Motion,
         now: Instant,
-    ) -> (PreviewFrame, bool) {
+    ) -> (Option<(LinkPreview, f32)>, bool) {
         const SWAP_OUT: Duration = Duration::from_millis(60);
         const SWAP_IN: Duration = Duration::from_millis(100);
         if next != self.current {
+            // Only entering or leaving link inspection hands the narrow
+            // status cell to sync. Destination swaps keep that cell.
+            if next.is_some() != self.current.is_some() {
+                let from = self.link_visibility(now);
+                self.slot_fade = motion.start(motion::FADE, now).map(|fade| (from, fade));
+            }
             let visible = self.preview_at(now).filter(|(_, alpha)| *alpha > 0.0);
             let replacing = next.is_some() && visible.is_some();
             let outgoing = if replacing { SWAP_OUT } else { motion::FADE };
@@ -88,19 +258,17 @@ impl ReaderLinks {
             });
             self.current = next;
         }
-        if self
-            .outgoing
-            .as_ref()
-            .is_some_and(|(_, _, fade)| !fade.running(now))
-        {
-            self.outgoing = None;
-        }
         if self.incoming.is_some_and(|fade| !fade.running(now)) {
             self.incoming = None;
         }
+        self.outgoing = self
+            .outgoing
+            .take()
+            .filter(|(_, _, fade)| fade.running(now));
+        self.slot_fade = self.slot_fade.filter(|(_, fade)| fade.running(now));
         (
             self.preview_at(now),
-            self.outgoing.is_some() || self.incoming.is_some(),
+            self.outgoing.is_some() || self.incoming.is_some() || self.slot_fade.is_some(),
         )
     }
 
@@ -128,7 +296,14 @@ impl ReaderLinks {
         } else {
             None
         };
-        self.animate_preview(next, motion, now)
+        let (visible, animating) = self.animate_preview(next, motion, now);
+        (
+            PreviewFrame {
+                visible,
+                link_visibility: self.link_visibility(now),
+            },
+            animating,
+        )
     }
 }
 
@@ -549,10 +724,64 @@ mod tests {
     }
 
     #[test]
+    fn link_preview_preserves_the_host_and_distinguishing_path() {
+        let preview = |scheme, tail: &'static str| LinkPreview {
+            destination: "email.northpine.example".into(),
+            scheme,
+            tail: tail.into(),
+            mismatch: false,
+        };
+        let fit = |preview: LinkPreview, room: usize| {
+            preview.fit(
+                room as f32,
+                |text| text.chars().count() as f32,
+                |text| {
+                    let mut clipped: String = text.chars().take(room.saturating_sub(1)).collect();
+                    clipped.push('…');
+                    clipped
+                },
+            )
+        };
+        assert_eq!(
+            fit(preview("https://", "/view/7731"), 34).as_deref(),
+            Some("email.northpine.example/view/7731"),
+        );
+        assert_eq!(
+            fit(preview("https://", "/tracking/campaign/jackets"), 35).as_deref(),
+            Some("email.northpine.example/…/jackets"),
+        );
+        assert_eq!(
+            fit(preview("http://", "/view/7731"), 42).as_deref(),
+            Some("http://email.northpine.example/view/7731"),
+        );
+        let long_host = LinkPreview {
+            destination: "weekly.reports.archive.example.test:8443".into(),
+            ..preview("https://", "/today")
+        };
+        assert_eq!(
+            fit(long_host.clone(), 24).as_deref(),
+            Some("…example.test:8443"),
+        );
+        assert_eq!(fit(long_host.clone(), 13), None);
+        assert_eq!(
+            fit(
+                LinkPreview {
+                    mismatch: true,
+                    ..long_host
+                },
+                14
+            )
+            .as_deref(),
+            Some("Link mismatch"),
+        );
+    }
+
+    #[test]
     fn link_previews_take_turns_in_the_status_slot() {
         let preview = |domain: &str| LinkPreview {
             destination: domain.to_owned().into(),
-            target: format!("https://{domain}").into(),
+            scheme: "https://",
+            tail: "".into(),
             mismatch: false,
         };
         let mut state = ReaderLinks::default();
@@ -570,6 +799,23 @@ mod tests {
         assert!(frame(&state, 60) == (new.clone(), 0.0));
         let (entering, alpha) = frame(&state, 90);
         assert!(entering == new && (0.0..1.0).contains(&alpha));
-        assert!(frame(&state, 160) == (new, 1.0));
+        assert!(frame(&state, 160) == (new.clone(), 1.0));
+
+        let seam = swap + Duration::from_millis(60);
+        let retarget = preview("next.example.test");
+        assert!(
+            state
+                .animate_preview(Some(retarget.clone()), motion, seam)
+                .1
+        );
+        assert_eq!(state.link_visibility(seam), 1.0);
+        assert!(state.preview_at(seam) == Some((retarget.clone(), 0.0)));
+        let settled = seam + motion::FADE;
+        assert!(!state.animate_preview(Some(retarget), motion, settled).1);
+        assert_eq!(state.link_visibility(settled), 1.0);
+
+        assert!(state.animate_preview(None, motion, settled).1);
+        assert_eq!(state.link_visibility(settled), 1.0);
+        assert_eq!(state.link_visibility(settled + motion::FADE), 0.0);
     }
 }

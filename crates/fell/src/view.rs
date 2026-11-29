@@ -8764,8 +8764,9 @@ fn thread_list(
                                 .as_ref()
                                 .is_some_and(|shift| shift.in_place_arrival(&row.id));
                         look.content_only |= batch_arrival;
-                        let element =
-                            thread_row(&theme_for_rows, &row, index, &look, text_width, window, cx);
+                        let element = (folder_arriving > 0.0).then(|| {
+                            thread_row(&theme_for_rows, &row, index, &look, text_width, window, cx)
+                        });
                         let ink_above_slider = batch_arrival
                             && moving.opacity > 0.0
                             && inbox
@@ -8785,6 +8786,12 @@ fn thread_list(
                                 motion: moving,
                             });
                         }
+                        // Keep the incoming list's slots and scroll handle
+                        // live during the fade-out. Only their snapshot data
+                        // is needed if a second folder read lands before paint.
+                        let Some(element) = element else {
+                            return div().h(px(ROW_PX)).w_full().into_any_element();
+                        };
                         if regroup.is_none()
                             && moving == RowMotion::STILL
                             && ghosts.is_empty()
@@ -9152,7 +9159,12 @@ fn leaving_list_rows(
                     .size_full()
                     .relative()
                     .opacity(opacity)
-                    .children(rows.iter().map(|frame| {
+                    .children(rows.iter().filter_map(|frame| {
+                        let top = frame.top + frame.motion.dy;
+                        let height = frame.motion.visible_height(ROW_PX, window.scale_factor());
+                        if top >= f32::from(bounds.size.height) || top + height <= 0.0 {
+                            return None;
+                        }
                         let look = RowLook {
                             ghost: true,
                             ..frame.look.clone()
@@ -9166,14 +9178,14 @@ fn leaving_list_rows(
                             window,
                             cx,
                         );
-                        moving_row_layer(
+                        Some(moving_row_layer(
                             frame.top,
                             frame.motion,
                             look.selected.then_some(theme.selection),
                             None,
                             element,
                             window,
-                        )
+                        ))
                     }))
                     .into_any_element()
             });
@@ -12232,14 +12244,19 @@ fn expanded_header_gaps([sender, email, ..]: [f32; 4]) -> f32 {
 fn expanded_header_widths(width: f32, fields: [f32; 4]) -> [f32; 4] {
     let [sender, email, triage, date] = fields;
     let date = date.min(width);
-    let room = (width - date - expanded_header_gaps(fields)).max(0.0);
+    let room = (width - date - expanded_header_gaps([sender, 0., triage, date])).max(0.0);
+    let email_gap = if email > 0.0 {
+        MESSAGE_HEADER_GAP_PX
+    } else {
+        0.0
+    };
     // Let whole labels use any spare room beside the identity. When they
     // compete for space, keep enough room for the sender.
-    let triage_room = (room - sender - email).max(room * 0.6);
+    let triage_room = (room - sender - email - email_gap).max(room * 0.6);
     let triage = if triage <= triage_room { triage } else { 0.0 };
     let identity = room - triage;
     let sender = sender.min(identity);
-    let email = email.min(identity - sender);
+    let email = email.min((identity - sender - email_gap).max(0.0));
     [sender, email, triage, date]
 }
 
@@ -12853,7 +12870,8 @@ fn message_body(
         && let Some(web) = frame.web_frame(&message.id).filter(|web| web.owns_body())
     {
         let style = conversation_line_style(window, theme, px(theme.ui_px));
-        let markers = crate::render::ListMarkerFont::new(window, style);
+        let markers =
+            crate::render::ListMarkerFont::new(window, style, theme.mono_family.as_deref());
         return web_message_body(theme, (message, body), folds, frame, web, &markers, cx);
     }
     let managed = frame
@@ -12866,7 +12884,7 @@ fn message_body(
         frame.body_labels(message)
     };
     let style = conversation_line_style(window, theme, px(theme.ui_px));
-    let markers = crate::render::ListMarkerFont::new(window, style);
+    let markers = crate::render::ListMarkerFont::new(window, style, theme.mono_family.as_deref());
     let body = if managed
         && (message.body_state == fell_core::BodyState::Pending
             || (message.rich == Rich::Pending && !frame.fallback_text.contains(&message.id)))
@@ -13512,7 +13530,11 @@ pub(crate) fn gmail_reply_geometry(
                     let mut theme = inbox.theme.clone();
                     theme.ui_px = 15.;
                     let style = conversation_line_style(window, &theme, px(theme.ui_px));
-                    let markers = crate::render::ListMarkerFont::new(window, style);
+                    let markers = crate::render::ListMarkerFont::new(
+                        window,
+                        style,
+                        theme.mono_family.as_deref(),
+                    );
                     let folds = FoldView {
                         open: false,
                         columns,
@@ -14528,11 +14550,39 @@ fn status_bar(
             .when(hint_opacity < 1.0, |hints| hints.opacity(hint_opacity))
             .child(format!("{count}{hint}"))
     });
-    let link_preview = link_preview.filter(|_| hints.is_none() && (!narrow || !status_has_details));
-    let link_opacity = link_preview.as_ref().map_or(0.0, |(_, alpha)| *alpha);
-    let link_layer = link_preview
-        .map(|(preview, alpha)| (preview, alpha * (1.0 - status.notice_slot)))
-        .filter(|(_, alpha)| *alpha > 0.0);
+    let link_visible = link_preview
+        .visible
+        .filter(|_| hints.is_none() && (!narrow || !status_has_details));
+    let link_layer = link_visible.and_then(|(preview, alpha)| {
+        let notice_room = if narrow {
+            0.0
+        } else {
+            // Wide layouts leave a place for link notices next to the preview.
+            bar_px(window, reader_links::OPEN_FAILED, size, ui).ceil() + gap
+        };
+        let room = (width - used - notice_room - 2.).max(0.).floor();
+        let style = conversation_line_style(window, theme, px(size));
+        let text = preview.fitted_text(room, window, &style)?;
+        Some((text, preview.mismatch, alpha))
+    });
+    let link_opacity = link_layer.as_ref().map_or(0.0, |(_, _, alpha)| *alpha);
+    // The narrow preview takes turns with sync in one cell. The link
+    // itself can swap destinations independently during its turn.
+    let link_visibility = link_layer
+        .as_ref()
+        .map_or(0.0, |_| link_preview.link_visibility);
+    let narrow_sync_opacity = status.sync * (1.0 - 2.0 * link_visibility).max(0.0);
+    // A wide notice can already be visible when a resize puts it in the
+    // same cell as the preview.
+    let link_opacity = (if narrow && notice_opacity > 0.0 {
+        0.0
+    } else if narrow {
+        status.sync * link_opacity.min((2.0 * link_visibility - 1.0).max(0.0))
+    } else {
+        link_opacity
+    }) * (1.0 - status.notice_slot);
+    #[cfg(test)]
+    tests::STATUS_LINK_OPACITY.set(link_opacity);
     let text = status
         .leaving
         .filter(|(_, opacity)| *opacity > 0.0)
@@ -14575,8 +14625,10 @@ fn status_bar(
                 div()
                     .flex_none()
                     .text_color(rgb(theme.dimmed))
-                    .when(!narrow && notice_opacity < 1.0, |dot| {
-                        dot.opacity(notice_opacity)
+                    .opacity(if narrow {
+                        (narrow_sync_opacity * status.sync_opacity).max(notice_opacity)
+                    } else {
+                        notice_opacity
                     })
                     .child("·"),
             )
@@ -14599,64 +14651,31 @@ fn status_bar(
                             .inset_0()
                             .flex()
                             .items_center()
-                            .opacity(status.sync * (1.0 - link_opacity))
+                            .opacity(narrow_sync_opacity)
                             .child(narrow_sync.unwrap().min_w_0().truncate()),
                     )
                 })
                 .when_some(text, |cell, (toast, opacity, dy)| {
                     cell.child(notice_text(&toast, opacity, dy))
                 })
-                .children(link_layer.map(|(preview, alpha)| {
-                    // Keep the right slot clear of the link action notices
-                    // throughout the fade, including the first and last frame.
-                    let notice_room = bar_px(window, reader_links::OPEN_FAILED, size, ui).ceil();
-                    let link_room = width - used - notice_room - gap - 2.;
-                    let mismatch_label = "Link mismatch";
-                    let title_width = bar_px(window, &preview.destination, size, ui)
-                        + dot_width
-                        + 8.
-                        + if preview.mismatch {
-                            bar_px(window, mismatch_label, size, ui) + 4.
-                        } else {
-                            0.
-                        };
-                    let url = clip_line(
-                        window,
-                        &conversation_line_style(window, theme, px(size)),
-                        &preview.target,
-                        (link_room - title_width).max(0.).floor(),
-                        FontWeight::NORMAL,
-                    );
+                .children(link_layer.map(|(text, mismatch, _)| {
                     div()
                         .absolute()
                         .inset_0()
                         .flex()
                         .items_center()
                         .justify_end()
-                        .opacity(alpha)
+                        .opacity(link_opacity)
                         .child(
                             div()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_color(rgb(theme.dimmed))
-                                .when(preview.mismatch, |line| {
-                                    line.child(div().flex_none().child(mismatch_label))
-                                })
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .whitespace_nowrap()
-                                        .text_color(rgb(if preview.mismatch {
-                                            theme.error
-                                        } else {
-                                            theme.foreground
-                                        }))
-                                        .child(preview.destination),
-                                )
-                                .child(div().flex_none().child("·"))
-                                .child(div().whitespace_nowrap().child(url)),
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_color(rgb(if mismatch {
+                                    theme.error
+                                } else {
+                                    theme.foreground
+                                }))
+                                .child(text),
                         )
                 })),
         )
@@ -15923,6 +15942,9 @@ mod tests {
         };
         pub(super) static STATUS_NOTICE_TEXT: std::cell::RefCell<Option<String>> = const {
             std::cell::RefCell::new(None)
+        };
+        pub(super) static STATUS_LINK_OPACITY: std::cell::Cell<f32> = const {
+            std::cell::Cell::new(0.0)
         };
     }
     use super::{
@@ -17679,6 +17701,76 @@ mod tests {
         assert_eq!(suffixes, 0);
     }
 
+    #[test]
+    fn a_narrow_notice_covers_the_link_preview_during_resize() {
+        use super::{InboxMotion, StatusLabel, StatusLabels, reader_links};
+        use crate::model::Session;
+        use gpui::{TestAppContext, point, px, size};
+
+        let theme = crate::theme::load();
+        let mut session = Session::new(
+            "Demo",
+            "demo@example.test",
+            SyncKind::LocalOffline,
+            Default::default(),
+        );
+        let width = 490.;
+        let now = Instant::now();
+        let motion = motion::Motion::new(true);
+        let mut status_motion = InboxMotion::new(motion);
+        status_motion.observe(&session, (true, true), now);
+        let resting = status_motion.status(&session, now);
+
+        // Start the notice in a wide window, then narrow the window during
+        // the handoff. Sync is still fading while the notice is visible.
+        session.show_toast(reader_links::OPEN_FAILED, true);
+        status_motion.observe(&session, (true, true), now);
+        status_motion.narrow_status = true;
+        let entering = status_motion.status(&session, now + motion::FADE / 4);
+        assert!(entering.sync > 0.0);
+        assert!((0.0..1.0).contains(&entering.notice_slot));
+
+        let mut app = TestAppContext::single();
+        let cx = app.add_empty_window();
+        for (status, preview_opacity, notice) in [
+            (resting, 1.0, None),
+            (entering, 0.0, Some(reader_links::OPEN_FAILED)),
+        ] {
+            let labels = StatusLabels::default().update(
+                StatusLabel::new(&theme, &session, None, width),
+                motion,
+                now,
+            );
+            let preview = reader_links::LinkPreview {
+                scheme: "https://",
+                destination: "field.example.test".into(),
+                tail: "/reports/2026/seasonal/routes/observation-sheet?view=field".into(),
+                mismatch: false,
+            };
+            STATUS_NOTICE_TEXT.take();
+            cx.draw(
+                point(px(0.), px(0.)),
+                size(px(width), px(30.)),
+                |window, _| {
+                    super::status_bar(
+                        &theme,
+                        &session,
+                        status,
+                        (labels, None),
+                        reader_links::PreviewFrame {
+                            visible: Some((preview, 1.0)),
+                            link_visibility: 1.0,
+                        },
+                        width,
+                        window,
+                    )
+                },
+            );
+            assert_eq!(STATUS_NOTICE_TEXT.take().as_deref(), notice);
+            assert_eq!(STATUS_LINK_OPACITY.get(), preview_opacity);
+        }
+    }
+
     fn draw_status_bar(
         theme: &crate::theme::Theme,
         session: &crate::model::Session,
@@ -19202,16 +19294,20 @@ mod tests {
         assert_eq!(expanded_header_widths(1_200.0, fields), fields);
         assert_eq!(
             expanded_header_widths(502.0, [900.0, 135.0, 0.0, 30.0]),
-            [442.0, 0.0, 0.0, 30.0]
+            [452.0, 0.0, 0.0, 30.0]
+        );
+        assert_eq!(
+            expanded_header_widths(219.0, [165.0, 135.0, 0.0, 30.0]),
+            [165.0, 0.0, 0.0, 30.0]
         );
 
         let width = 150.0;
         let [sender, email, folders, date] =
             expanded_header_widths(width, [300.0, 225.0, 0.0, 55.0]);
         assert_eq!(date, 55.0);
-        assert_eq!(sender, 65.0);
+        assert_eq!(sender, 75.0);
         assert_eq!(email, 0.0);
-        assert!(sender + email + folders + date + MESSAGE_HEADER_GAP_PX * 3.0 <= width);
+        assert!(sender + email + folders + date + MESSAGE_HEADER_GAP_PX * 2.0 <= width);
 
         let names = [360.0, 420.0, 460.0, 500.0, 560.0, 600.0]
             .map(|width| expanded_header_widths(width, [325.0, 280.0, 0.0, 55.0])[0]);
@@ -19242,6 +19338,7 @@ mod tests {
     #[test]
     fn expanded_header_fields_fit_the_moving_card_during_reading_reflow() {
         let long = [900.0, 450.0, 250.0, 55.0];
+        let long_address = [470.0, 450.0, 0.0, 55.0];
         let short = [80.0, 120.0, 60.0, 55.0];
         for (width, split) in [(760.0, 0.0), (1000.0, 387.0), (1920.0, 724.0)] {
             let columns_at = |reading, progress| {
@@ -19277,12 +19374,18 @@ mod tests {
                             card: progress,
                         }),
                     );
-                    for widths in measure(columns, long) {
-                        assert_eq!(widths[3], long[3]);
-                        assert!(
-                            widths.iter().sum::<f32>() + super::expanded_header_gaps(long)
-                                <= columns.card.width + 0.001
-                        );
+                    for fields in [long, long_address] {
+                        for widths in measure(columns, fields) {
+                            assert_eq!(widths[3], fields[3]);
+                            // A dropped address has no gap in the painted row.
+                            let used =
+                                widths.iter().sum::<f32>() + super::expanded_header_gaps(widths);
+                            assert!(
+                                used <= columns.card.width + 0.001,
+                                "{widths:?} use {used} px in a {} px card (progress {progress})",
+                                columns.card.width
+                            );
+                        }
                     }
                     assert_eq!(measure(columns, short), [short]);
                     let card_right = columns.card.inset + columns.card.width + 2.0 * MESSAGE_PAD_PX;

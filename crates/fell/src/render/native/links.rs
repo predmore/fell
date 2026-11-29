@@ -92,10 +92,31 @@ fn link_preview(label: &str, target: &str) -> Option<LinkPreview> {
     if label == target {
         return None;
     }
-    let (destination, mismatch) = crate::compose_ui::reader_link_destination(label, target)?;
+    let (_, mismatch) = crate::compose_ui::reader_link_destination(label, target)?;
+    let url = url::Url::parse(target).ok()?;
+    let (scheme, destination, tail) = match url.scheme() {
+        "mailto" => (
+            "mailto:",
+            url.path().to_owned().into(),
+            url[url::Position::AfterPath..].to_owned().into(),
+        ),
+        scheme @ ("http" | "https") => (
+            if scheme == "http" {
+                "http://"
+            } else {
+                "https://"
+            },
+            url[url::Position::BeforeHost..url::Position::AfterPort]
+                .to_owned()
+                .into(),
+            url[url::Position::AfterPort..].to_owned().into(),
+        ),
+        _ => return None,
+    };
     Some(LinkPreview {
-        destination: destination.into(),
-        target: target.to_owned().into(),
+        destination,
+        scheme,
+        tail,
         mismatch,
     })
 }
@@ -733,7 +754,10 @@ mod tests {
             let command = open_command(target);
             assert_eq!(command.get_program(), "xdg-open");
             assert!(command.get_args().eq([std::ffi::OsStr::new(canonical)]));
-            assert_eq!(preview.target.as_str(), canonical);
+            assert_eq!(
+                format!("{}{}{}", preview.scheme, preview.destination, preview.tail),
+                canonical
+            );
         };
 
         let plain = PlainText::from(raw);
@@ -794,7 +818,7 @@ mod tests {
             (
                 "mailto:ada+tag@example.com,bea@example.com?Subject=Hi",
                 "mailto:ada%2Btag@example.com,bea@example.com?subject=Hi",
-                "ada%2btag@example.com,bea@example.com",
+                "ada%2Btag@example.com,bea@example.com",
                 false,
             ),
         ] {
