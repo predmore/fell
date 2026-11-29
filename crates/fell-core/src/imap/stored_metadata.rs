@@ -29,6 +29,7 @@ pub(crate) fn fetch_reply_to(
             }
             Ok(())
         },
+        |_| {},
     )
     .map(|_| ())
 }
@@ -51,6 +52,7 @@ pub(crate) fn fetch_internal_dates(
             }
             Ok(())
         },
+        |_| {},
     )?;
     if !complete {
         return Err(crate::Error::Backend(
@@ -64,8 +66,9 @@ pub(crate) fn fetch_copy_dates(
     config: &ImapConfig,
     wanted: &[RemoteId],
     persist: &mut dyn FnMut(Vec<FetchedCopyDate>),
-) -> Result<()> {
-    let complete = fetch_copy_metadata(
+) -> Result<Vec<RemoteId>> {
+    let mut checked = Vec::new();
+    fetch_copy_metadata(
         config,
         wanted,
         session::FetchItems::CopyDates,
@@ -102,13 +105,9 @@ pub(crate) fn fetch_copy_dates(
             );
             Ok(())
         },
+        |copies| checked.extend(copies.values().map(|id| (*id).clone())),
     )?;
-    if !complete {
-        return Err(crate::Error::Backend(
-            "IMAP copy date fetch was truncated".into(),
-        ));
-    }
-    Ok(())
+    Ok(checked)
 }
 
 fn fetch_copy_metadata<T>(
@@ -118,6 +117,7 @@ fn fetch_copy_metadata<T>(
     persist_partial: bool,
     parse: impl Fn(&RemoteId, session::Fetched) -> Option<T>,
     mut persist: impl FnMut(&BTreeMap<u32, &RemoteId>, Vec<T>) -> Result<()>,
+    mut checked: impl FnMut(&BTreeMap<u32, &RemoteId>),
 ) -> Result<bool> {
     let mut mailboxes = BTreeMap::<_, BTreeMap<_, _>>::new();
     for id in wanted {
@@ -134,13 +134,29 @@ fn fetch_copy_metadata<T>(
         return Ok(true);
     }
 
-    let mut session = session::Session::open(config)?;
+    let mut session = Some(session::Session::open(config)?);
     let mut complete = true;
     for ((mailbox, uidvalidity), copies) in mailboxes {
-        let Some(examined) = session.examine(&mailbox)? else {
-            continue;
+        if session.is_none() {
+            // A transport error invalidated the old session. If reconnecting
+            // fails, leave the remaining copies incomplete for the next pass.
+            let Ok(reopened) = session::Session::open(config) else {
+                break;
+            };
+            session = Some(reopened);
+        }
+        let connection = session.as_mut().unwrap();
+        let examined = match connection.examine(&mailbox) {
+            Ok(examined) => examined,
+            Err(_) if persist_partial => {
+                complete = false;
+                session = None;
+                continue;
+            }
+            Err(error) => return Err(error),
         };
-        if examined.uidvalidity != uidvalidity {
+        if examined.is_none_or(|examined| examined.uidvalidity != uidvalidity) {
+            checked(&copies);
             continue;
         }
         let set = copies
@@ -149,7 +165,7 @@ fn fetch_copy_metadata<T>(
             .collect::<Vec<_>>()
             .join(",");
         let mut fetched = Vec::new();
-        let stop = session.uid_fetch_each(&set, None, items, |item| {
+        let stop = connection.uid_fetch_each(&set, None, items, |item| {
             if let Some(&remote_id) = copies.get(&item.uid)
                 && let Some(value) = parse(remote_id, item)
             {
@@ -162,10 +178,18 @@ fn fetch_copy_metadata<T>(
         if persist_partial || matches!(stop, Ok(session::FetchStop::Done)) {
             persist(&copies, fetched)?;
         }
-        if matches!(stop?, session::FetchStop::Truncated { .. }) {
-            complete = false;
+        match stop {
+            Ok(session::FetchStop::Done | session::FetchStop::Refused) => checked(&copies),
+            Ok(session::FetchStop::Truncated { .. }) => complete = false,
+            Err(_) if persist_partial => {
+                complete = false;
+                session = None;
+            }
+            Err(error) => return Err(error),
         }
     }
-    session.logout();
+    if let Some(mut session) = session {
+        session.logout();
+    }
     Ok(complete)
 }

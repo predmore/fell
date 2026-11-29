@@ -692,6 +692,11 @@ fn handle(
                     }
                     if let Some((field, prefixes)) = selected_headers(&upper_cmd) {
                         if field == "DATE LIST-ID"
+                            && header_value(&message.raw, "X-Test-Drop-Copy-Date").is_some()
+                        {
+                            return;
+                        }
+                        if field == "DATE LIST-ID"
                             && header_value(&message.raw, "X-Test-Refuse-Copy-Date").is_some()
                         {
                             refused_copy_date = true;

@@ -263,13 +263,14 @@ pub trait MailBackend {
     }
 
     /// Read the original dates of stored copies without downloading their bodies.
-    /// A missing or incomplete response leaves that copy unverified.
+    /// Return the IDs checked by a completed mailbox attempt. Evidence from an
+    /// interrupted mailbox can still arrive through `persist`.
     fn fetch_copy_dates(
         &self,
-        _copies: &[crate::RemoteId],
+        copies: &[crate::RemoteId],
         _persist: &mut dyn FnMut(Vec<FetchedCopyDate>),
-    ) -> Result<()> {
-        Ok(())
+    ) -> Result<Vec<crate::RemoteId>> {
+        Ok(copies.to_vec())
     }
 
     /// Check Reply-To by remote id. Deliver verified headers in batches;
@@ -414,7 +415,7 @@ impl MailBackend for BridgeBackend {
         &self,
         copies: &[crate::RemoteId],
         persist: &mut dyn FnMut(Vec<FetchedCopyDate>),
-    ) -> Result<()> {
+    ) -> Result<Vec<crate::RemoteId>> {
         crate::imap::fetch_copy_dates(&self.imap, copies, persist)
     }
 
@@ -523,7 +524,7 @@ impl MailBackend for ImapBackend {
         &self,
         copies: &[crate::RemoteId],
         persist: &mut dyn FnMut(Vec<FetchedCopyDate>),
-    ) -> Result<()> {
+    ) -> Result<Vec<crate::RemoteId>> {
         crate::imap::fetch_copy_dates(&self.config, copies, persist)
     }
 

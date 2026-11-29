@@ -100,17 +100,17 @@ impl Store {
         }
         let requested = copies_to_check(&self.conn, account, &jobs)?;
         let mut checked = Vec::new();
-        let fetch_complete = if requested.is_empty() {
-            true
+        let completed = if requested.is_empty() {
+            Vec::new()
         } else {
             let copies: Vec<_> = requested.keys().cloned().collect();
             // Keep verified responses from partial fetches. Only completed
             // passes spend the budget for copies that returned no evidence.
             backend
                 .fetch_copy_dates(&copies, &mut |batch| checked.extend(batch))
-                .is_ok()
+                .unwrap_or_default()
         };
-        self.finish_legacy_copy_dates(account, &jobs, &requested, checked, now, fetch_complete)
+        self.finish_legacy_copy_dates(account, &jobs, &requested, checked, now, completed)
     }
 
     fn queue_legacy_copy_dates(&self, account: &AccountId) -> Result<()> {
@@ -162,10 +162,15 @@ impl Store {
         requested: &HashMap<RemoteId, &str>,
         checked: Vec<FetchedCopyDate>,
         now: i64,
-        fetch_complete: bool,
+        completed: Vec<RemoteId>,
     ) -> Result<bool> {
         let tx = self.begin_sync_write()?;
         let attempted: HashSet<_> = requested.values().copied().collect();
+        let completed: HashSet<_> = completed.into_iter().collect();
+        let incomplete: HashSet<_> = requested
+            .iter()
+            .filter_map(|(copy, &message)| (!completed.contains(copy)).then_some(message))
+            .collect();
         let mut progressed = HashSet::new();
         for answer in checked {
             let Some(&message) = requested.get(&answer.remote_id) else {
@@ -219,7 +224,7 @@ impl Store {
                                 message,
                                 now.saturating_add(RETRY_SECONDS),
                                 progressed.contains(message),
-                                fetch_complete
+                                !incomplete.contains(message)
                             ],
                             |row| row.get(0),
                         )
@@ -400,7 +405,7 @@ mod tests {
         let requested = HashMap::from([(RemoteId("imap:1:1:INBOX".into()), "first")]);
         assert!(
             !store
-                .finish_legacy_copy_dates(&account, &jobs, &requested, Vec::new(), now, false)
+                .finish_legacy_copy_dates(&account, &jobs, &requested, Vec::new(), now, Vec::new())
                 .unwrap()
         );
         assert_eq!(due_jobs(&store.conn, &account, now + 1).unwrap(), ["next"]);
