@@ -1,0 +1,41 @@
+--- a/crates/fell/src/motion.rs
++++ b/crates/fell/src/motion.rs
+@@ -148,6 +148,18 @@
+     last: Option<Instant>,
+ }
+ 
++
++fn qa_clock_step(step: Duration) -> Duration {
++    static DIVISOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    step / *DIVISOR.get_or_init(|| {
++        std::env::var("FELL_QA_MOTION_DIVISOR")
++            .ok()
++            .and_then(|value| value.parse::<u32>().ok())
++            .unwrap_or(1)
++            .max(1)
++    })
++}
++
+ impl Clock {
+     /// Motion time at wall-clock `real`.
+     pub fn at(&self, real: Instant) -> Instant {
+@@ -168,7 +180,7 @@
+     /// clock caught up with it.
+     pub fn now_at(&mut self, real: Instant) -> Instant {
+         match self.last {
+-            Some(last) => self.at(real.min(last + MAX_STEP)),
++            Some(last) => self.at(last + qa_clock_step(real.saturating_duration_since(last)).min(MAX_STEP)),
+             None => {
+                 self.last = Some(real);
+                 self.at(real)
+@@ -180,9 +192,7 @@
+     pub fn frame(&mut self, real: Instant) -> Instant {
+         if let Some(last) = self.last {
+             let step = real.saturating_duration_since(last);
+-            if step > MAX_STEP {
+-                self.lag += step - MAX_STEP;
+-            }
++            self.lag += step - qa_clock_step(step).min(MAX_STEP);
+         }
+         self.last = Some(real);
+         self.at(real)
