@@ -282,10 +282,11 @@ fn positioned_link(
     rects: &[Bounds<Pixels>],
     bounds: Bounds<Pixels>,
     accent: Option<u32>,
-    window: &Window,
+    window: &mut Window,
 ) -> AnyElement {
     let mask = window.content_mask().bounds;
     let clip = mask.intersect(&bounds);
+    super::select::register_link(&state.target, rects, clip, window);
     let visible = |rect: &Bounds<Pixels>| !rect.intersect(&clip).is_empty();
     state.place.visible.set(rects.iter().any(visible));
     let handle = &state.handle;

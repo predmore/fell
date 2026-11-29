@@ -249,6 +249,17 @@ fn click(window: &mut VisualTestContext, position: Point<Pixels>, click_count: u
     });
 }
 
+fn right_click(window: &mut VisualTestContext, position: Point<Pixels>) {
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+}
+
 fn drag(window: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
     window.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
     let middle = from + (to - from) / 2.;
@@ -1174,11 +1185,18 @@ fn check_snapshot_selection(wide: bool) {
                 document_height: 220.,
                 resume_heading: None,
                 last_row_color: None,
-                links: Arc::new([WebLink {
-                    href: TARGET.into(),
-                    label: "Café".into(),
-                    rects: vec![[400., 20., 56., 24.]],
-                }]),
+                links: Arc::new([
+                    WebLink {
+                        href: TARGET.into(),
+                        label: "Café".into(),
+                        rects: vec![[400., 20., 56., 24.]],
+                    },
+                    WebLink {
+                        href: "https://example.test/logo".into(),
+                        label: "Logo".into(),
+                        rects: vec![[620., 20., 60., 24.]],
+                    },
+                ]),
                 text: Some(Arc::new(SnapshotText::fixture(
                     r#"[
                     {"quote":0,"list":0,"line":false,"runs":[
@@ -1204,6 +1222,43 @@ fn check_snapshot_selection(wide: bool) {
     let at = |x, y| body.origin + point(px(x) * scale, px(y) * scale);
     let start = at(405., 32.);
     let end = at(568., 77.);
+    right_click(&mut window, at(644., 32.));
+    let (menu, _) = state
+        .menu_frame(Instant::now(), Motion::new(false))
+        .open
+        .unwrap();
+    assert_eq!(menu.link.as_deref(), Some("https://example.test/logo"));
+    assert!(
+        !menu.has_text,
+        "a link can have geometry without selectable text"
+    );
+    let links = handle
+        .update(&mut app, |reader, _, cx| {
+            cx.notify();
+            std::mem::take(&mut reader.picture.links)
+        })
+        .unwrap();
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(
+        !state.menu_open(),
+        "a menu closes when its only link is gone"
+    );
+    handle
+        .update(&mut app, |reader, _, cx| {
+            reader.picture.links = links;
+            cx.notify();
+        })
+        .unwrap();
+    window.update(|window, cx| window.draw(cx).clear());
+    right_click(&mut window, start);
+    let (menu, _) = state
+        .menu_frame(Instant::now(), Motion::new(false))
+        .open
+        .unwrap();
+    assert_eq!(menu.link.as_deref(), Some(TARGET));
+    assert!(menu.has_text);
+    assert_eq!(state.text().as_deref(), Some("Café"));
+    state.clear();
     drag(&mut window, at(474., 32.), at(499., 32.));
     let within = state.text();
     drag(&mut window, at(443., 32.), at(487., 32.));
@@ -1712,16 +1767,33 @@ fn a_right_click_with_nothing_selected_selects_the_word_and_opens_the_menu() {
     let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
     let leaf = leaf_bounds(&state)[0];
     let on_monday = point(x_of(&mut window, &state, 0, 11), leaf.top() + px(4.));
-    window.simulate_event(MouseDownEvent {
-        button: MouseButton::Right,
-        position: on_monday,
-        modifiers: Modifiers::default(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    window.update(|window, cx| window.draw(cx).clear());
+    right_click(&mut window, on_monday);
     assert_eq!(state.text().as_deref(), Some("Monday"));
     assert!(state.menu_open());
+}
+
+#[test]
+fn a_native_link_menu_uses_the_destination_under_the_pointer() {
+    let (_app, mut window, state) = reader(
+        "<p>See the <a href='https://harbour.example/rota'>rota here</a> before Friday.</p>",
+    );
+    let y = leaf_bounds(&state)[0].center().y;
+    let link = point(x_of(&mut window, &state, 0, 9), y);
+    right_click(&mut window, link);
+    let (menu, _) = state
+        .menu_frame(Instant::now(), Motion::new(false))
+        .open
+        .unwrap();
+    assert_eq!(menu.link.as_deref(), Some("https://harbour.example/rota"));
+    assert_eq!(state.text().as_deref(), Some("rota"));
+    let before = point(x_of(&mut window, &state, 0, 5), y);
+    right_click(&mut window, before);
+    let (menu, _) = state
+        .menu_frame(Instant::now(), Motion::new(false))
+        .open
+        .unwrap();
+    assert_eq!(menu.link, None);
+    assert_eq!(state.text().as_deref(), Some("rota"));
 }
 
 #[test]

@@ -3037,10 +3037,13 @@ impl ComposeView {
         } else {
             "Quoted original"
         };
-        let label = if self.quote_open {
-            format!("{what}  ·  Space m q hide")
-        } else {
-            format!("{what}  ·  Space m q show")
+        let toggle = if self.quote_open { "hide" } else { "show" };
+        let label = match snap.quoted_excerpt_lines {
+            Some(count) => {
+                let lines = if count == 1 { "line" } else { "lines" };
+                format!("{what}  ·  {count} {lines}  ·  Space m q {toggle}")
+            }
+            None => format!("{what}  ·  Space m q {toggle}"),
         };
         let mut block = div()
             .px_5()
@@ -5819,9 +5822,19 @@ fn text_safe(text: &str) -> String {
 }
 
 fn render_doc(doc: &StyledDoc, folder: &Path, paint: Paint, colors: Palette) -> gpui::Div {
-    let mut column = div().flex().flex_col();
+    render_blocks(div(), &doc.blocks, folder, paint, colors)
+}
+
+fn render_blocks(
+    container: gpui::Div,
+    blocks: &[fell_core::compose::Block],
+    folder: &Path,
+    paint: Paint,
+    colors: Palette,
+) -> gpui::Div {
+    let mut column = container.flex().flex_col();
     let mut previous = None;
-    for block in &doc.blocks {
+    for block in blocks {
         let mut painted = render_block(block, folder, paint, colors);
         if previous.is_some() && !joins_previous(previous, Some(&block.body)) {
             painted = if matches!(block.body, BlockBody::Heading { .. }) {
@@ -5913,17 +5926,17 @@ fn render_block(
             }
             list
         }
-        BlockBody::Quote { blocks } => {
-            let mut quote = div()
+        BlockBody::Quote { blocks } => render_blocks(
+            div()
                 .border_l(px(2.))
                 .border_color(rgb(colors.dim))
                 .pl_3()
-                .text_color(rgb(colors.dim));
-            for block in blocks {
-                quote = quote.child(render_block(block, folder, paint, colors));
-            }
-            quote
-        }
+                .text_color(rgb(colors.dim)),
+            blocks,
+            folder,
+            paint,
+            colors,
+        ),
         BlockBody::Code { text } => div()
             .font_family("monospace")
             .bg(rgb(colors.panel))
@@ -7181,6 +7194,7 @@ fn empty_snapshot(id: &str) -> Snapshot {
         unreviewed: 0,
         quoted: None,
         quoted_excerpt: false,
+        quoted_excerpt_lines: None,
         open: false,
         focused: false,
         send_block: None,
