@@ -239,15 +239,6 @@ impl Downloads {
     }
 
     fn release_pictures(pictures: &crate::render::RemotePictures, app: &mut gpui::App) {
-        let images: Vec<_> = pictures.images().cloned().collect();
-        if !images.is_empty() {
-            // The active window is temporarily taken out of App during
-            // paint and input. Release its textures after it is restored.
-            app.defer(move |app| {
-                for image in images {
-                    app.drop_image(image, None);
-                }
-            });
-        }
+        super::retire_images(pictures.images().cloned(), app);
     }
 }

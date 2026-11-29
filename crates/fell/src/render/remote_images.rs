@@ -14,7 +14,8 @@ use url::Url;
 
 const IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const PAGE_BYTES: usize = 12 * 1024 * 1024;
-const MIN_DATA_URI_BYTES: usize = "data:image/png;base64,AAAA".len();
+// Allow at least one Base64 group after the longest supported MIME prefix.
+const MIN_DATA_URI_BYTES: usize = "data:image/jpeg;base64,AAAA".len();
 const FETCH_TIME: Duration = Duration::from_secs(3);
 const PAGE_TIME: Duration = Duration::from_secs(12);
 static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -865,6 +866,30 @@ mod tests {
             Err(UnavailableImages {
                 first: Failure::Limit,
                 count: 2,
+                retryable: false
+            })
+        ));
+    }
+
+    #[test]
+    fn an_exhausted_page_budget_does_not_request_another_image() {
+        let mail = fell_render::WebMail::prepare(
+            r#"<img src="https://example.test/first"><img src="https://example.test/next">"#,
+        );
+        let (_, result) = inline_page_with(
+            &mail,
+            "light",
+            None,
+            "data:image/png;base64,AAAA".len(),
+            Instant::now() + PAGE_TIME,
+            || true,
+            |_, _, _| panic!("insufficient budget for the longest MIME prefix"),
+        );
+        assert!(matches!(
+            result,
+            Err(UnavailableImages {
+                first: Failure::PageLimit,
+                count: 1,
                 retryable: false
             })
         ));

@@ -806,6 +806,19 @@ pub(super) fn sender_address(address: &str) -> Option<String> {
     Some(format!("{local}@{}", domain.to_ascii_lowercase()))
 }
 
+fn retire_images(images: impl IntoIterator<Item = Arc<gpui::RenderImage>>, app: &mut gpui::App) {
+    let images: Vec<_> = images.into_iter().collect();
+    if !images.is_empty() {
+        // The active window is temporarily taken out of App during paint
+        // and input. Release its textures after the window is restored.
+        app.defer(move |app| {
+            for image in images {
+                app.drop_image(image, None);
+            }
+        });
+    }
+}
+
 impl Reader {
     pub(super) fn new(reading: ReadingDefaults) -> Self {
         Self {
@@ -1157,13 +1170,15 @@ impl Reader {
         }
         self.shown
             .retain(|_, shown| shown.sender.as_deref() != Some(sender));
+        let mut retired = Vec::new();
         self.cache.retain(|cached| {
             let remove = cached.key.images && cached.key.sender.as_deref() == Some(sender);
             if remove && let Some(picture) = &cached.picture {
-                cx.drop_image(picture.image.clone(), None);
+                retired.push(picture.image.clone());
             }
             !remove
         });
+        retire_images(retired, cx);
     }
 
     fn retry_images(&mut self, id: &str, images: bool) {
@@ -1230,14 +1245,13 @@ impl Reader {
         self.native_images.release(app);
         self.pending.take();
         self.shown.clear();
-        for cached in self.cache.drain(..) {
-            if let Some(picture) = cached.picture {
-                app.drop_image(picture.image, None);
-            }
-        }
-        for image in self.retired.drain(..) {
-            app.drop_image(image, None);
-        }
+        retire_images(
+            self.cache
+                .drain(..)
+                .filter_map(|cached| cached.picture.map(|picture| picture.image))
+                .chain(self.retired.drain(..)),
+            app,
+        );
     }
 
     fn start(&mut self, key: Key, cx: &mut Context<Inbox>) {
@@ -1369,7 +1383,7 @@ impl Reader {
             });
         let keys: Vec<_> = key.into_iter().collect();
         self.request_snapshot(&keys, cx);
-        self.prune_cache(&keys, |image| cx.drop_image(image, None));
+        self.prune_cache(&keys, |image| retire_images([image], cx));
     }
 
     fn next_snapshot<'a>(&self, keys: &'a [Key]) -> Option<&'a Key> {
@@ -1782,7 +1796,7 @@ impl Reader {
         self.native_images.prune(cx);
         // Keep a one-time snapshot eligible for reuse while its card is native.
         keys.extend(native_keys);
-        self.prune_cache(&keys, |image| cx.drop_image(image, None));
+        self.prune_cache(&keys, |image| retire_images([image], cx));
         frames
     }
 
