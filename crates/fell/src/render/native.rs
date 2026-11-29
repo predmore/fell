@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::scroll_anchor::NativeElementProbes;
 use fell_render::{Align, Block, ImageSource, Inline, ListItem, ListLabelStyle, StyledDocument};
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
@@ -782,7 +783,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
     (gap, continuation, probes): (
         f32,
         Option<&crate::scroll_anchor::Continuation>,
-        Option<&crate::scroll_anchor::NativeBlockProbes<'_>>,
+        Option<&NativeElementProbes<'_>>,
     ),
     markers: &ListMarkerFont,
 ) -> gpui::Div {
@@ -799,12 +800,13 @@ pub(crate) fn blocks_column_with_headings<'a>(
     let mut previous: Option<&Block> = None;
     for (start, end) in column_runs(blocks, allow_remote, gallery) {
         let run = &blocks[start..end];
-        // Reflow paints two layouts of a block. Keep one outer probe until
-        // the column settles, when each quote child has one layout again.
-        let quote = match (layout, run, probes) {
-            (BlockColumns::Fixed(_), [Block::Quote { .. }], Some(probes)) => Some((probes, start)),
-            _ => None,
+        // Reflow can lay out two copies of a block. Use an outer probe
+        // while it moves, and address each descendant once it settles.
+        let fixed_probes = match layout {
+            BlockColumns::Fixed(_) => probes,
+            BlockColumns::Reflow(..) => None,
         };
+        let descendants = fixed_probes.map(|probes| probes.child(start));
         let child = if let [
             Block::Table {
                 header,
@@ -813,13 +815,19 @@ pub(crate) fn blocks_column_with_headings<'a>(
             },
         ] = run
         {
-            render_table(header, rows, align, context, layout)
+            render_table(header, rows, align, context, layout, descendants.as_ref())
         } else {
             layout.draw(run, |layout| {
                 if end - start == 2 {
-                    sketch_with_caption(&blocks[start], &blocks[start + 1], context, layout)
+                    sketch_with_caption(
+                        &blocks[start],
+                        &blocks[start + 1],
+                        context,
+                        layout,
+                        fixed_probes.map(|probes| (probes, start)),
+                    )
                 } else {
-                    render_block_with_probes(&blocks[start], context, layout, quote)
+                    render_block(&blocks[start], context, layout, descendants.as_ref())
                 }
             })
         };
@@ -843,8 +851,10 @@ pub(crate) fn blocks_column_with_headings<'a>(
         } else {
             child
         };
-        let child = match (quote, probes) {
-            (None, Some(probes)) => probes.block(start, child),
+        let child = match probes {
+            Some(probes) if run.len() == 1 || fixed_probes.is_none() => {
+                probes.element(start, child)
+            }
             _ => child,
         };
         column = column.child(div().mt(px(gap)).child(child));
@@ -877,13 +887,19 @@ fn sketch_with_caption(
     caption: &Block,
     context: BlockPaint,
     layout: BlockColumn,
+    position: Option<(&NativeElementProbes<'_>, usize)>,
 ) -> AnyElement {
     div()
         .flex()
         .flex_col()
         .gap(px(CAPTION_GAP))
-        .child(render_block(sketch, context, layout))
-        .child(render_block(caption, context, layout))
+        .child(render_block_at(sketch, context, layout, position))
+        .child(render_block_at(
+            caption,
+            context,
+            layout,
+            position.map(|(probes, index)| (probes, index + 1)),
+        ))
         .into_any_element()
 }
 
@@ -952,15 +968,36 @@ fn paints_placeholder(source: &ImageSource, allow_remote: bool, gallery: &ImageG
     }
 }
 
-fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyElement {
-    render_block_with_probes(block, context, layout, None)
-}
-
-fn render_block_with_probes(
+fn render_block_at(
     block: &Block,
     context: BlockPaint,
     layout: BlockColumn,
-    probes: Option<(&crate::scroll_anchor::NativeBlockProbes<'_>, usize)>,
+    position: Option<(&NativeElementProbes<'_>, usize)>,
+) -> AnyElement {
+    let descendants = position.map(|(probes, index)| probes.child(index));
+    let element = render_block(block, context, layout, descendants.as_ref());
+    match position {
+        Some((probes, index)) => probes.element(index, element),
+        None => element,
+    }
+}
+
+fn render_child_blocks(
+    blocks: &[Block],
+    context: BlockPaint<'_>,
+    layout: BlockColumn<'_>,
+    probes: Option<&NativeElementProbes<'_>>,
+) -> impl Iterator<Item = AnyElement> {
+    blocks.iter().enumerate().map(move |(index, block)| {
+        render_block_at(block, context, layout, probes.map(|probes| (probes, index)))
+    })
+}
+
+fn render_block(
+    block: &Block,
+    context: BlockPaint,
+    layout: BlockColumn,
+    probes: Option<&NativeElementProbes<'_>>,
 ) -> AnyElement {
     let BlockPaint {
         palette,
@@ -968,7 +1005,7 @@ fn render_block_with_probes(
         gallery,
         markers,
     } = context;
-    let element = match block {
+    match block {
         Block::Heading { level, inlines } => {
             let mut heading = div().font_weight(FontWeight::BOLD);
             heading = match level {
@@ -980,14 +1017,14 @@ fn render_block_with_probes(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(render_inlines(inlines, context, layout))
+                .children(render_inlines(inlines, context, layout, probes))
                 .into_any_element()
         }
         Block::Paragraph { inlines } => div()
             .flex()
             .flex_col()
             .gap_2()
-            .children(render_inlines(inlines, context, layout))
+            .children(render_inlines(inlines, context, layout, probes))
             .into_any_element(),
         Block::Small { blocks } => {
             let quiet = Palette {
@@ -1007,25 +1044,16 @@ fn render_block_with_probes(
                 .flex()
                 .flex_col()
                 .gap(px(BLOCK_GAP / 2.))
-                .children(
-                    blocks
-                        .iter()
-                        .map(|child| render_block(child, context, layout)),
-                )
+                .children(render_child_blocks(blocks, context, layout, probes))
                 .into_any_element()
         }
         Block::ReplyHeader { blocks } => div()
             .flex()
             .flex_col()
             .gap(px(BLOCK_GAP))
-            .children(
-                blocks
-                    .iter()
-                    .map(|child| render_block(child, context, layout)),
-            )
+            .children(render_child_blocks(blocks, context, layout, probes))
             .into_any_element(),
         Block::Quote { blocks } => {
-            let children = probes.map(|(probes, index)| probes.child(index));
             let (quote, layout) =
                 layout.quote(div(), QUOTE_INSET_PX, QUOTE_RULE_PX, palette.quote, false);
             quote
@@ -1033,14 +1061,7 @@ fn render_block_with_probes(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(blocks.iter().enumerate().map(|(index, child)| {
-                    render_block_with_probes(
-                        child,
-                        context,
-                        layout,
-                        children.as_ref().map(|probes| (probes, index)),
-                    )
-                }))
+                .children(render_child_blocks(blocks, context, layout, probes))
                 .into_any_element()
         }
         Block::List {
@@ -1073,7 +1094,18 @@ fn render_block_with_probes(
                     items
                         .iter()
                         .zip(labels)
-                        .map(|(item, label)| list_item(item, label, marker_width, context, layout)),
+                        .enumerate()
+                        .map(|(index, (item, label))| {
+                            let item_probes = probes.map(|probes| probes.child(index));
+                            list_item(
+                                item,
+                                label,
+                                marker_width,
+                                context,
+                                layout,
+                                item_probes.as_ref(),
+                            )
+                        }),
                 )
                 .into_any_element()
         }
@@ -1108,20 +1140,13 @@ fn render_block_with_probes(
             header,
             rows,
             align,
-        } => render_table(header, rows, align, context, layout.into()),
+        } => render_table(header, rows, align, context, layout.into(), probes),
         Block::Image { source, alt } => {
             image_el(source, alt, palette, allow_remote, gallery, layout)
         }
         Block::ThematicBreak => layout
             .prose(div().h(px(1.)).w_full().bg(paint(palette.border)))
             .into_any_element(),
-    };
-    if let Some((probes, index)) = probes
-        && !matches!(block, Block::Quote { .. })
-    {
-        probes.block(index, element)
-    } else {
-        element
     }
 }
 
@@ -1181,6 +1206,7 @@ fn list_item(
     marker_width: f32,
     context: BlockPaint,
     layout: BlockColumn,
+    probes: Option<&NativeElementProbes<'_>>,
 ) -> AnyElement {
     let nested = BlockColumn {
         list_depth: layout.list_depth + 1,
@@ -1214,11 +1240,7 @@ fn list_item(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(
-                    item.blocks
-                        .iter()
-                        .map(|block| render_block(block, context, nested)),
-                ),
+                .children(render_child_blocks(&item.blocks, context, nested, probes)),
         )
         .into_any_element()
 }
@@ -1229,36 +1251,49 @@ fn render_table(
     align: &[Align],
     context: BlockPaint,
     columns: BlockColumns,
+    probes: Option<&NativeElementProbes<'_>>,
 ) -> AnyElement {
-    let make = |layout: BlockColumn| {
-        let cell = |blocks: &Vec<Block>| {
-            let mut lines = Vec::new();
-            push_cell_lines(blocks, &mut lines);
-            let content = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(blocks.iter().map(|block| {
+    let make = |layout: BlockColumn, probes: Option<&NativeElementProbes<'_>>| {
+        let row = |index, cells: &[Vec<Block>]| {
+            let row_probes = probes.map(|probes| probes.child(index));
+            cells
+                .iter()
+                .enumerate()
+                .map(|(index, blocks)| {
+                    let cell_probes = row_probes.as_ref().map(|probes| probes.child(index));
+                    let mut lines = Vec::new();
+                    push_cell_lines(blocks, &mut lines);
                     let column = BlockColumn {
                         links: layout.links,
                         remote_images: layout.remote_images,
                         in_table_cell: true,
                         ..BlockColumn::full(layout.width)
                     };
-                    render_block(block, context, column)
-                }))
-                .into_any_element();
-            TableCell {
-                content,
-                lines,
-                bold: blocks_are_bold(blocks),
-            }
+                    let content = div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(render_child_blocks(
+                            blocks,
+                            context,
+                            column,
+                            cell_probes.as_ref(),
+                        ))
+                        .into_any_element();
+                    TableCell {
+                        content,
+                        lines,
+                        bold: blocks_are_bold(blocks),
+                    }
+                })
+                .collect()
         };
         TableElement {
-            header: header.iter().map(cell).collect(),
+            header: row(0, header),
             rows: rows
                 .iter()
-                .map(|row| row.iter().map(cell).collect())
+                .enumerate()
+                .map(|(index, cells)| row(index + 1, cells))
                 .collect(),
             align: align.to_vec(),
             palette: *context.palette,
@@ -1279,10 +1314,10 @@ fn render_table(
         }
     };
     match columns {
-        BlockColumns::Fixed(layout) => make(layout),
+        BlockColumns::Fixed(layout) => make(layout, probes),
         BlockColumns::Reflow([split, reading], frame) => {
-            let mut table = make(split);
-            table.alternate = Some((Box::new(make(reading)), frame));
+            let mut table = make(split, None);
+            table.alternate = Some((Box::new(make(reading, None)), frame));
             table
         }
     }
@@ -1838,6 +1873,7 @@ fn render_inlines(
     inlines: &[Inline],
     context: BlockPaint<'_>,
     layout: BlockColumn,
+    probes: Option<&NativeElementProbes<'_>>,
 ) -> Vec<AnyElement> {
     let BlockPaint {
         palette,
@@ -1887,6 +1923,18 @@ fn render_inlines(
     flush_text(&mut text, &mut ranges, context, layout, source, &mut out);
     if out.is_empty() {
         out.push(div().into_any_element());
+    }
+    // Images and text around them already lay out as separate elements.
+    // Reuse those elements so an image cannot move the anchored text within
+    // its paragraph, without inspecting or shaping the text again.
+    if let Some(probes) = probes
+        && out.len() > 1
+    {
+        return out
+            .into_iter()
+            .enumerate()
+            .map(|(index, element)| probes.element(index, element))
+            .collect();
     }
     out
 }
@@ -4697,6 +4745,7 @@ mod decode_tests {
                                 loading: false,
                             },
                         )),
+                        None,
                     ))
                     .on_children_prepainted(move |bounds, _, _| {
                         geometry.set((bounds[0].size.height, padding));
