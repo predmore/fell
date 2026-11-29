@@ -3511,15 +3511,20 @@ mod tests {
 
     #[test]
     fn a_cold_web_landing_does_not_overshoot_as_the_body_grows() {
-        check_cold_web_landing(false);
+        check_cold_web_landing(false, false);
     }
 
     #[test]
     fn an_aligned_web_header_stays_in_place_as_the_body_grows() {
-        check_cold_web_landing(true);
+        check_cold_web_landing(true, false);
     }
 
-    fn check_cold_web_landing(aligned: bool) {
+    #[test]
+    fn a_settled_web_opening_follows_later_growth_at_the_scroll_end() {
+        check_cold_web_landing(true, true);
+    }
+
+    fn check_cold_web_landing(aligned: bool, follow_after_opening: bool) {
         use gpui::VisualTestContext;
 
         let (mut app, handle) = super::super::tests::pending_inbox();
@@ -3577,7 +3582,10 @@ mod tests {
                     .key(message, body, &inbox.theme, width, false);
                 inbox.web_mail.cache.push_front(Cached {
                     key,
-                    picture: Some(snapshot_with_size(width as u32, 900)),
+                    picture: Some(snapshot_with_size(
+                        width as u32,
+                        if follow_after_opening { 500 } else { 900 },
+                    )),
                     overflow: None,
                     image_failure: None,
                 });
@@ -3636,6 +3644,45 @@ mod tests {
             previous = y;
         }
         assert!(previous.abs() <= px(1.));
+        if follow_after_opening {
+            let former_end = handle
+                .update(&mut app, |inbox, _, _| {
+                    let end = inbox.conv_scroll.max_offset().height;
+                    assert_eq!(inbox.conv_scroll.offset().y, -end);
+                    let shown = &inbox.web_mail.shown["newer"];
+                    assert!(!shown.frame(inbox.frame_now).animating());
+                    let key = shown.picture_key.clone().unwrap();
+                    let picture = snapshot_with_size(key.width as u32, 1300);
+                    inbox.web_mail.cache.push_front(Cached {
+                        key,
+                        picture: Some(picture),
+                        overflow: None,
+                        image_failure: None,
+                    });
+                    end
+                })
+                .unwrap();
+            view.update(|window, app| window.draw(app).clear());
+            handle
+                .update(&mut app, |inbox, _, _| {
+                    let now = inbox.motion.clock.now();
+                    let shown = inbox.web_mail.shown.get_mut("newer").unwrap();
+                    shown.fade = Some(Transition::new(now - motion::FADE / 2, motion::FADE));
+                })
+                .unwrap();
+            view.update(|window, app| window.draw(app).clear());
+            handle
+                .update(&mut app, |inbox, _, _| {
+                    let end = inbox.conv_scroll.max_offset().height;
+                    assert!(end > former_end);
+                    assert_eq!(
+                        inbox.conv_scroll.offset().y,
+                        -end,
+                        "later passive growth should keep the tail in view"
+                    );
+                })
+                .unwrap();
+        }
     }
 
     #[test]
