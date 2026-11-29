@@ -13738,23 +13738,14 @@ fn status_bar(
             .hint
             .as_ref()
             .map(|(key, suffix)| (key.as_str(), *suffix));
-        // The wide status label owns the hint through its transition.
-        // A plain notice takes over the narrow cell on its own.
+        // The sync hint stays with the sync label as it fades. Only a
+        // notice that offers details of its own can show the hint here.
         let own_details = toast.details && (narrow || !status_has_details);
-        let share_details = narrow && (toast.alert || toast.label.is_some() || hint.is_some());
-        let reserve_details = own_details || (share_details && status_has_details);
-        let shown_details = if own_details {
-            1.0
-        } else if share_details {
-            details_opacity
-        } else {
-            0.0
-        };
         let tail_width = |size| {
             let hint_width =
                 hint.map_or(0.0, |hint| status_hint_width(window, hint, size, ui, mono));
             hint_width
-                + if reserve_details {
+                + if own_details {
                     bar_px(window, DETAILS_SUFFIX, size, ui)
                 } else {
                     0.
@@ -13807,12 +13798,10 @@ fn status_bar(
                 text.relative().top(px(motion::snap(dy, scale)))
             })
             .child(status_text(text, hint, theme))
-            .when(shown_details > 0.0, |text| {
-                let details = status_details_suffix(theme)
-                    .when(!toast.alert, |details| {
-                        details.text_color(rgb(theme.dimmed))
-                    })
-                    .opacity(shown_details);
+            .when(own_details, |text| {
+                let details = status_details_suffix(theme).when(!toast.alert, |details| {
+                    details.text_color(rgb(theme.dimmed))
+                });
                 text.child(details)
             });
         #[cfg(test)]
@@ -16304,7 +16293,7 @@ mod tests {
                 motion::Motion::new(false),
                 Instant::now(),
             );
-            draw_status_notice(&theme, session, frame, 490.).0
+            draw_status_bar(&theme, session, frame, 490.).0.unwrap()
         };
         assert_eq!(
             fit(
@@ -16503,14 +16492,14 @@ mod tests {
             for width in [440., 1200.] {
                 let status = StatusLabel::new(&theme, &session, None, width);
                 let frame = StatusLabels::default().update(status, motion, now);
-                let (_, suffixes) = draw_status_notice(&theme, &session, frame, width);
+                let (_, suffixes) = draw_status_bar(&theme, &session, frame, width);
                 assert_eq!(suffixes, 1, "{width} px, {:?}", session.sync);
             }
         }
     }
 
     #[test]
-    fn a_narrow_label_notice_recovers_its_text_room_after_details_fade() {
+    fn a_narrow_label_notice_keeps_its_text_room_while_sync_details_change() {
         use super::{StatusLabel, StatusLabels};
         use crate::model::{QueryFault, Session};
 
@@ -16536,28 +16525,35 @@ mod tests {
         let motion = motion::Motion::new(true);
         session.fail_query(QueryFault::Folder, "database is locked".into());
         let failed = StatusLabel::new(&theme, &session, None, 440.);
-        let (with_details, suffixes) =
-            draw_status_notice(&theme, &session, labels.update(failed, motion, now), 440.);
-        assert_eq!(suffixes, 1);
+        let frame = labels.update(failed.clone(), motion, now);
+        let (fitted, suffixes) = draw_status_bar(&theme, &session, frame, 440.);
+        assert_eq!(suffixes, 0);
 
         session.clear_query_fault(QueryFault::Folder);
         let recovered = StatusLabel::new(&theme, &session, None, 440.);
         labels.update(recovered.clone(), motion, now);
         let fading = labels.update(recovered.clone(), motion, now + motion::FADE / 2);
         assert_eq!(
-            draw_status_notice(&theme, &session, fading, 440.),
-            (with_details.clone(), 1)
+            draw_status_bar(&theme, &session, fading, 440.),
+            (fitted.clone(), 0)
         );
 
         let settled = labels.update(recovered, motion, now + motion::FADE);
-        let (fitted, suffixes) = draw_status_notice(&theme, &session, settled, 440.);
-        assert_eq!(suffixes, 0);
+        assert_eq!(
+            draw_status_bar(&theme, &session, settled, 440.),
+            (fitted.clone(), 0)
+        );
+        let fitted = fitted.unwrap();
         assert!(
             fitted.starts_with("Removed “travel” from “Tickets"),
             "{fitted}"
         );
         assert!(fitted.ends_with("…” · u"), "{fitted}");
-        assert_ne!(fitted, with_details);
+
+        session.fail_query(QueryFault::Folder, "database is locked".into());
+        session.clear_toast();
+        let frame = StatusLabels::default().update(failed, motion, now);
+        assert_eq!(draw_status_bar(&theme, &session, frame, 440.), (None, 1));
     }
 
     #[test]
@@ -16584,17 +16580,18 @@ mod tests {
         assert!(status.details);
         let frame =
             StatusLabels::default().update(status, motion::Motion::new(false), Instant::now());
-        let (text, suffixes) = draw_status_notice(&theme, &session, frame, 490.);
+        let (text, suffixes) = draw_status_bar(&theme, &session, frame, 490.);
+        let text = text.unwrap();
         assert!(text == notice || text == "Clients is only in Studio");
         assert_eq!(suffixes, 0);
     }
 
-    fn draw_status_notice(
+    fn draw_status_bar(
         theme: &crate::theme::Theme,
         session: &crate::model::Session,
         labels: super::StatusLabelsFrame,
         width: f32,
-    ) -> (String, usize) {
+    ) -> (Option<String>, usize) {
         use gpui::{TestAppContext, point, px, size};
 
         let mut motion = super::InboxMotion::new(motion::Motion::new(false));
@@ -16621,10 +16618,7 @@ mod tests {
                 )
             },
         );
-        (
-            STATUS_NOTICE_TEXT.take().unwrap(),
-            STATUS_DETAILS_COUNT.get(),
-        )
+        (STATUS_NOTICE_TEXT.take(), STATUS_DETAILS_COUNT.get())
     }
 
     #[test]
