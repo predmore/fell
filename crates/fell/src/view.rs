@@ -2664,9 +2664,7 @@ impl Inbox {
         // predate both the new rows and a density change.
         let max = state.last_item_size.map_or_else(
             || f32::from(handle.max_offset().height) + rows.max(0) as f32 * row,
-            |size| {
-                (self.session.threads.len() as f32 * row - f32::from(size.item.height)).max(0.0)
-            },
+            |size| (self.session.threads.len() as f32 * row - f32::from(size.item.height)).max(0.0),
         );
         let next = (f32::from(offset.y) - rows as f32 * row).clamp(-max, 0.0);
         handle.set_offset(point(offset.x, px(next)));
@@ -7476,6 +7474,16 @@ fn shell(
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|inbox, _: &MouseUpEvent, _, cx| inbox.end_divider_drag(cx)),
+        )
+        // GPUI only reports a release over the root; one outside the window
+        // ends the drag here.
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|inbox, _: &MouseUpEvent, _, cx| {
+                if inbox.dragging {
+                    inbox.end_divider_drag(cx);
+                }
+            }),
         )
         .size_full()
         .flex()
