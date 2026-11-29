@@ -4412,10 +4412,6 @@ impl Inbox {
                         })
                     }
                     Err(err) => {
-                        if inbox.undos_in_flight == 0 {
-                            let now = inbox.motion.clock.now();
-                            inbox.motion.resume_list(now);
-                        }
                         let raw = err.to_string();
                         let (text, alert) = if raw == "nothing to undo" {
                             ("Nothing to undo".into(), false)
@@ -4427,10 +4423,14 @@ impl Inbox {
                         } else {
                             inbox.session.show_toast(text, alert);
                         }
-                        // Resume any folder read held while the undo ran.
-                        (inbox.undos_in_flight == 0 && !inbox.read_in_flight)
-                            .then(|| inbox.read_wanted.take())
-                            .flatten()
+                        // An earlier undo may still have a read to land.
+                        // Keep its painted rows steady until that read returns.
+                        let ready = inbox.undos_in_flight == 0 && !inbox.read_in_flight;
+                        if ready && inbox.read_wanted.is_none() {
+                            let now = inbox.motion.clock.now();
+                            inbox.motion.resume_list(now);
+                        }
+                        ready.then(|| inbox.read_wanted.take()).flatten()
                     }
                 }
             },
