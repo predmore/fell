@@ -12,10 +12,12 @@
         /^rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\s*\)$/.test(color) ||
         /\/\s*0(?:\.0+)?%?\s*\)$/.test(color);
     const cssSpace = /^[\t\n\f\r ]+$/;
+    const inlineBoxes = new Set(['inline-block', 'inline-flex', 'inline-grid', 'inline-table']);
     const deadline = performance.now() + 100;
     let remaining = 20000;
     let nodes = 0;
     let previous = null;
+    let previousInlineBox = null;
     let block = null;
     let pending = '';
     let trailingSpace = false;
@@ -48,7 +50,8 @@
                 !transparent(style.color) && !transparent(style.webkitTextFillColor),
             preserve: /^(pre|pre-wrap|break-spaces)$/.test(style.whiteSpace),
             keepNewlines: style.whiteSpace === 'pre-line', rtl: style.direction === 'rtl',
-            block: parent.block, quote: parent.quote, list: parent.list, item: parent.item,
+            block: parent.block, inlineBox: parent.inlineBox, quote: parent.quote,
+            list: parent.list, item: parent.item,
             table: parent.table, cell: parent.cell, clipTarget: parent.clipTarget
         };
         if (tag === 'BLOCKQUOTE') current.quote = Math.min(parent.quote + 1, 20);
@@ -65,8 +68,11 @@
         if ((tag === 'TD' || tag === 'TH') && current.table !== null) {
             current.cell = [current.table, element.parentElement.rowIndex, element.cellIndex];
         }
-        if (!['inline', 'contents', 'ruby', 'ruby-text', 'ruby-base'].includes(style.display)) {
+        if (inlineBoxes.has(style.display)) {
+            current.inlineBox = element;
+        } else if (!['inline', 'contents', 'ruby', 'ruby-text', 'ruby-base'].includes(style.display)) {
             current.block = element;
+            current.inlineBox = null;
         }
         // Limit the text to the part the bitmap can actually show, including
         // common overflow-hidden wrappers used for newsletter preheaders.
@@ -107,7 +113,7 @@
         return current;
     };
     const root = {
-        box: [0, 0, width, height], hidden: false, block: body,
+        box: [0, 0, width, height], hidden: false, block: body, inlineBox: null,
         quote: 0, list: 0, item: null, table: null, cell: null, clipTarget: null
     };
     if (context(body).hidden) return blocks;
@@ -142,14 +148,20 @@
             marker: firstItem ? marker(item) : null, runs: []};
         blocks.push(block);
         previous = ctx.block;
+        previousInlineBox = null;
         if (item) markedItems.add(item);
         pending = '';
         trailingSpace = false;
     };
     const append = (ctx, text, rects, isSpace) => {
         if (previous !== ctx.block) newBlock(ctx);
+        // Independent inline boxes can touch with no authored space between them.
+        const box = ctx.inlineBox;
+        if (!isSpace && !ctx.preserve && !pending && box && previousInlineBox &&
+            !box.contains(previousInlineBox) && !previousInlineBox.contains(box)) pending = ' ';
         const value = isSpace && !ctx.preserve ? ' ' : text;
         block.runs.push({before: pending, text: value, rects, rtl: ctx.rtl});
+        previousInlineBox = isSpace ? null : box;
         pending = '';
         trailingSpace = isSpace && !ctx.preserve;
     };
