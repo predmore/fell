@@ -89,6 +89,9 @@ def report(events, search, factor):
             print(f"{name.replace('_', ' ')}: {startup[name]:.3f} ms")
     describe("CPU paint", painted.values())
     frame_p95 = describe("Compositor presentation", presented.values())
+    discarded = sum(e["event"] == "presentation_commit_discarded" for e in events)
+    if discarded:
+        print(f"Discarded Wayland feedback requests: {discarded}")
     expected_actions = ["Next"] * 200 + ["Open conversation", "Page down", "Back to list",
                                           "Archive", "Undo"]
     if search:
@@ -102,7 +105,7 @@ def report(events, search, factor):
     if factor is None:
         return
     usable = startup.get("usable_inbox_presented")
-    if usable is None or missing or frame_p95 is None:
+    if usable is None or presented.keys() != received.keys() or frame_p95 is None:
         raise RuntimeError("presentation coverage is incomplete")
     if usable > 300 * factor or frame_p95 > 8 * factor:
         raise RuntimeError(f"UI budget exceeded (startup ≤ {300 * factor:g} ms, "
@@ -212,10 +215,17 @@ def replay(args):
                     wait_for(app, "final CPU paint", lambda: sum(
                         e["event"] == "key_painted" for e in read_events(path)
                     ) >= expected, timeout=4)
+                    expected_keys = set(range(expected))
+
+                    def feedback_done():
+                        events = read_events(path)
+                        # An unsupported compositor cannot return more samples.
+                        return any(e["event"] == "presentation_unavailable" for e in events) or {
+                            e["key_id"] for e in events if e["event"] == "key_presented"
+                        } == expected_keys
+
                     try:
-                        wait_for(app, "final presentation feedback", lambda: sum(
-                            e["event"] == "key_presented" for e in read_events(path)
-                        ) >= expected, timeout=2)
+                        wait_for(app, "final presentation feedback", feedback_done, timeout=2)
                     except RuntimeError:
                         if app.poll() is not None:
                             raise

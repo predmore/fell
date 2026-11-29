@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS pending_list_echoes (
     keeper_id TEXT NOT NULL,
     sent_id TEXT NOT NULL,
     action_floor INTEGER NOT NULL,
+    historical INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, alias_id),
     UNIQUE (account_id, keeper_id),
     FOREIGN KEY (account_id, keeper_id) REFERENCES messages(account_id, message_id)
@@ -115,6 +116,15 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
              WHERE account_id = old.account_id AND message_id IN (old.alias_id, old.keeper_id);
          END;"
     ))?;
+    if !bodies::has_column(conn, "pending_list_echoes", "historical")?
+        && let Err(error) = conn.execute(
+            "ALTER TABLE pending_list_echoes ADD COLUMN historical INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        && !super::duplicate_column(&error)
+    {
+        return Err(error.into());
+    }
     for (backup, source, columns) in [
         ("list_echo_sources", "messages", source_cols.as_str()),
         ("list_echo_bodies", "message_bodies", BODY_COLS),
@@ -326,6 +336,31 @@ pub(super) fn matching_parents(
     )
 }
 
+pub(super) fn matching_originals(
+    conn: &Connection,
+    keeper: &Message,
+    alias: &Message,
+) -> Result<Option<HashSet<String>>> {
+    let parents = |message: &Message| {
+        message
+            .headers
+            .parent_ids()
+            .take(MAX_PARENT_IDS + 1)
+            .cloned()
+            .collect()
+    };
+    compatible(
+        conn,
+        &keeper.account_id,
+        [
+            keeper.headers.message_id.as_str(),
+            alias.headers.message_id.as_str(),
+        ],
+        parents(keeper),
+        parents(alias),
+    )
+}
+
 pub(super) fn save_keeper(
     conn: &Connection,
     incoming: &Message,
@@ -339,6 +374,27 @@ pub(super) fn save_keeper(
     } else {
         &keeper.canonical_id
     };
+    save_pending(
+        conn,
+        account,
+        alias,
+        &keeper.canonical_id,
+        sent,
+        &pending.dependencies,
+        false,
+    )?;
+    save_source(conn, account, &keeper.canonical_id)
+}
+
+pub(super) fn save_pending(
+    conn: &Connection,
+    account: &AccountId,
+    alias: &str,
+    keeper: &str,
+    sent: &str,
+    dependencies: &HashSet<String>,
+    historical: bool,
+) -> Result<()> {
     let action_floor = if super::copies::table_exists(conn, "local_actions")? {
         conn.prepare_cached("SELECT coalesce(max(id), 0) FROM local_actions WHERE account_id = ?1")?
             .query_row([account.as_str()], |row| row.get::<_, i64>(0))?
@@ -346,18 +402,58 @@ pub(super) fn save_keeper(
         0
     };
     conn.execute(
-        "INSERT INTO pending_list_echoes (account_id, alias_id, keeper_id, sent_id, action_floor)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            account.as_str(),
-            alias,
-            keeper.canonical_id,
-            sent,
-            action_floor
-        ],
+        "INSERT INTO pending_list_echoes (account_id, alias_id, keeper_id, sent_id, action_floor, historical)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![account.as_str(), alias, keeper, sent, action_floor, historical],
     )?;
-    save_source(conn, account, &keeper.canonical_id)?;
-    record_dependencies(conn, account, alias, &pending.dependencies)
+    record_dependencies(conn, account, alias, dependencies)
+}
+
+pub(super) fn save_verified_source(
+    conn: &Connection,
+    message: &Message,
+    parts: &bodies::StoredParts,
+) -> Result<()> {
+    let headers = &message.headers;
+    let account = &message.account_id;
+    let id = headers.message_id.as_str();
+    let list = parts.mime_parts().unwrap_or_default();
+    conn.prepare_cached(&format!(
+        "INSERT INTO list_echo_sources ({SELECT_MESSAGE_COLS}, date_from_arrival) VALUES
+         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+          ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, 0)"
+    ))?
+    .execute(params![
+        account.as_str(),
+        id,
+        message.remote_id.0,
+        message.thread_id.as_str(),
+        headers.proton_conversation_id,
+        headers.in_reply_to.as_ref().map(MessageId::as_str),
+        references_header(headers),
+        headers.from.name,
+        headers.from.email,
+        headers.subject,
+        headers.date_unix,
+        message.snippet,
+        message.body_text,
+        message.unread,
+        union_tokens("", &message.folders, false),
+        union_tokens("", &message.labels, false),
+        union_tokens("", &message.arrived_via, true),
+        encode_addresses(&message.to),
+        encode_addresses(&message.cc),
+        encode_addresses(&message.bcc),
+        message.starred,
+        crate::imap::has_attachment(list),
+        message.archived,
+        message.snooze_until,
+        clean_list_id(&message.list_id),
+        crate::message::encode_reply_to(message.reply_to.as_deref()),
+        union_tokens("", &crate::imap::attachment_names(list), false),
+    ])?;
+    parts.save_for_echo(conn, account, id)?;
+    Ok(())
 }
 
 pub(super) fn save_source(conn: &Connection, account: &AccountId, id: &str) -> Result<()> {
@@ -634,7 +730,8 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
     conn.prepare_cached("DELETE FROM list_echo_placement_dirty WHERE account_id = ?1")?
         .execute([account.as_str()])?;
     let mut pairs = conn.prepare_cached(
-        "SELECT keeper_id, sent_id, action_floor FROM pending_list_echoes WHERE account_id = ?1 AND alias_id = ?2",
+        "SELECT keeper_id, sent_id, action_floor, historical FROM pending_list_echoes
+         WHERE account_id = ?1 AND alias_id = ?2",
     )?;
     let mut dependents = conn.prepare_cached(
         "SELECT alias_id FROM list_echo_dependencies
@@ -647,12 +744,13 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
          WHERE account_id = ?1 AND message_id = ?2",
     )?;
     while let Some(alias_id) = queue.pop_first() {
-        let Some((keeper_id, sent_id, action_floor)) = pairs
+        let Some((keeper_id, sent_id, action_floor, historical)) = pairs
             .query_row(params![account.as_str(), alias_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             })
             .optional()?
@@ -668,18 +766,36 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
                 })?,
             )
         };
+        let keeper_parents = parents(&keeper_id)?;
+        let alias_parents = parents(&alias_id)?;
+        let closest = |parents: &[MessageId]| {
+            if historical {
+                parents.first().cloned()
+            } else {
+                None
+            }
+        };
+        let keeper_parent = closest(&keeper_parents);
+        let alias_parent = closest(&alias_parents);
         match compatible(
             conn,
             account,
             [&keeper_id, &alias_id],
-            parents(&keeper_id)?,
-            parents(&alias_id)?,
+            keeper_parents,
+            alias_parents,
         )? {
             Some(dependencies) if !dependencies.is_empty() => {
                 record_dependencies(conn, account, &alias_id, &dependencies)?;
                 continue;
             }
             Some(_) => {}
+            None if historical
+                && super::legacy_list_echoes::parents_may_be_copies(
+                    conn,
+                    account,
+                    keeper_parent.as_ref().map(MessageId::as_str),
+                    alias_parent.as_ref().map(MessageId::as_str),
+                )? => {}
             None => {
                 if !split_echo(
                     conn,
@@ -687,6 +803,7 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
                     source(conn, account, &alias_id)?.expect("saved alias"),
                     &sent_id,
                     action_floor,
+                    historical,
                     &mut moved,
                 )? {
                     continue;
@@ -715,6 +832,7 @@ fn split_echo(
     alias: Source,
     sent_id: &str,
     action_floor: i64,
+    historical: bool,
     moved: &mut Vec<(MessageId, crate::ThreadId)>,
 ) -> Result<bool> {
     let alias_date_from_arrival = alias.date_from_arrival;
@@ -831,7 +949,9 @@ fn split_echo(
         &message_fingerprint(&alias),
         alias_date_from_arrival,
     )?;
-    preserve_untracked_body(conn, &account, &keeper_id, &alias_id)?;
+    if !historical {
+        preserve_untracked_body(conn, &account, &keeper_id, &alias_id)?;
+    }
     restore_parts(conn, &account, &keeper_id)?;
     restore_parts(conn, &account, &alias_id)?;
     if unread.is_some() || starred.is_some() {
