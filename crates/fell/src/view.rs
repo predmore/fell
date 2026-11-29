@@ -19470,6 +19470,12 @@ mod tests {
     }
 
     pub(super) fn pending_inbox() -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
+        pending_inbox_with_store(None)
+    }
+
+    fn pending_inbox_with_store(
+        shared_store: Option<super::StoreClient>,
+    ) -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
         use gpui::TestAppContext;
 
         let store = fell_core::Store::open_in_memory().unwrap();
@@ -19501,7 +19507,7 @@ mod tests {
 
         let mut app = TestAppContext::single();
         let inbox = app.add_window(|window, cx| {
-            super::Inbox::with_startup(
+            super::Inbox::with_store(
                 crate::mailbox::Startup {
                     keymap: Default::default(),
                     split: 0.4,
@@ -19513,6 +19519,7 @@ mod tests {
                 },
                 false,
                 Some(window),
+                shared_store,
                 cx,
             )
         });
@@ -19589,7 +19596,15 @@ mod tests {
     fn reader_offsets_restart_column_settle(
         move_scroll: impl Fn(&mut gpui::TestAppContext, gpui::WindowHandle<super::Inbox>),
     ) {
-        let (mut app, reader) = pending_inbox();
+        // Mailbox startup runs on an OS thread. Its ready event can clear
+        // the reader during the fake-clock sequence, so open the store first.
+        let (notices, _worker_events) = futures::channel::mpsc::unbounded();
+        let (store, ready) = super::StoreClient::spawn(
+            || (fell_core::Store::open_in_memory().unwrap(), ()),
+            notices,
+        );
+        futures::executor::block_on(ready).unwrap();
+        let (mut app, reader) = pending_inbox_with_store(Some(store));
         reader
             .update(&mut app, |inbox, window, cx| {
                 inbox.session.loading = false;
