@@ -866,6 +866,7 @@ struct Inbox {
     note_view: agent_notes::NoteView,
     conv_note_slot: bool,
     instant_conversation_scroll: bool,
+    reader_wheel_settle: Option<gpui::Task<()>>,
     note_pin: agent_notes::NotePin,
     note_band: Pixels,
     note_visit: Option<NoteVisit>,
@@ -1171,6 +1172,7 @@ impl Inbox {
             note_view: agent_notes::NoteView::default(),
             conv_note_slot: false,
             instant_conversation_scroll: false,
+            reader_wheel_settle: None,
             note_pin: agent_notes::NotePin::default(),
             note_band: px(0.),
             note_visit: None,
@@ -7211,6 +7213,8 @@ impl Render for Inbox {
                     .as_ref()
                     .map(|_| self.native_scroll_adjustment.clone()),
                 held_header,
+                learn_column: self.motion.conv_glide.is_none()
+                    && self.reader_wheel_settle.is_none(),
                 keep_position: reader_current
                     && preview_current
                     && self.conv_layout_current
@@ -8051,6 +8055,25 @@ fn observe_wheel(scroll: ScrollHandle, showing: bool, cx: &mut Context<Inbox>) -
                                 inbox.reader_took_over(false);
                             } else {
                                 inbox.reveal.cancel_pending();
+                            }
+                            if over_reader
+                                && moved
+                                && inbox.session.messages.iter().any(|message| {
+                                    message.expanded
+                                        && matches!(&message.rich, Rich::Html(body)
+                                            if body.track_blocked_table_position)
+                                })
+                            {
+                                // Wheel events can traverse a cell's gaps in
+                                // consecutive frames. Learn after input rests.
+                                inbox.reader_wheel_settle =
+                                    Some(cx.spawn(async move |this, cx| {
+                                        cx.background_executor().timer(motion::QUICK).await;
+                                        let _ = this.update(cx, |inbox, cx| {
+                                            inbox.reader_wheel_settle = None;
+                                            cx.notify();
+                                        });
+                                    }));
                             }
                             inbox.motion.cancel_glides();
                             cx.notify();

@@ -437,7 +437,11 @@ struct NativeBodyLayout {
 }
 
 impl NativeBodyLayout {
-    fn anchor(&self, top: Pixels) -> (Option<NativeAnchor<'_>>, Option<&NativeElementPath>) {
+    fn anchor(
+        &self,
+        top: Pixels,
+        learn_column: bool,
+    ) -> (Option<NativeAnchor<'_>>, Option<&NativeElementPath>) {
         if top <= self.body.0 || top >= self.body.1 {
             return (None, None);
         }
@@ -470,20 +474,23 @@ impl NativeBodyLayout {
                     && (*index == 0 || !self.elements[*index - 1].0.starts_with(path))
             })
             .inspect(|(_, (path, _, _))| {
-                common_leaf_path = Some(match common_leaf_path {
-                    Some(common) => {
-                        let length = common.iter().zip(path).take_while(|(a, b)| a == b).count();
-                        &common[..length]
-                    }
-                    None => path,
-                });
+                if learn_column {
+                    common_leaf_path = Some(match common_leaf_path {
+                        Some(common) => {
+                            let length =
+                                common.iter().zip(path).take_while(|(a, b)| a == b).count();
+                            &common[..length]
+                        }
+                        None => path,
+                    });
+                }
             })
             .min_by(|(_, (_, a_start, a_end)), (_, (_, b_start, b_end))| {
                 f32::from(*a_end - *a_start).total_cmp(&f32::from(*b_end - *b_start))
             })
             .map(|(_, (path, start, _))| (path, *start, false));
-        // Overlapping leaves do not establish a new reading column. The
-        // nearest-edge fallback also says nothing about which cell was read.
+        // Learn only from a resting viewport with leaves in a single column.
+        // The previous column can still hold its position through a gap.
         let reading_column = common_leaf_path
             .and_then(|path| {
                 cells_at_top()
@@ -570,6 +577,7 @@ impl NativeBodyProbes {
         &self,
         view: Bounds<Pixels>,
         offset: Pixels,
+        learn_column: bool,
         window: &mut Window,
     ) -> Option<BodyShift> {
         let mut previous = self.previous.0.borrow_mut();
@@ -610,7 +618,7 @@ impl NativeBodyProbes {
         });
         let anchor_layout = old.as_ref().unwrap_or(&layout);
         let (anchor, reading_column) = if image_changed || !anchor_layout.table_cells.is_empty() {
-            anchor_layout.anchor(top)
+            anchor_layout.anchor(top, learn_column)
         } else {
             (None, None)
         };
@@ -895,6 +903,7 @@ pub(super) struct BodyScrollHold {
     pub glide_adjustment: Option<Rc<Cell<Option<Pixels>>>>,
     pub held_header: Option<Rc<Cell<Pixels>>>,
     pub keep_position: bool,
+    pub learn_column: bool,
 }
 
 impl MessageProbes {
@@ -1058,6 +1067,8 @@ impl gpui::Element for LandingHold {
         let mut within = None;
         if let Some(bodies) = &self.bodies {
             let keep = bodies.keep_position && self.continuation.is_none();
+            let learn_column =
+                keep && bodies.learn_column && self.glide.is_none() && self.body_scroll.is_none();
             let mut add = |adjustment| match adjustment {
                 Some(BodyShift::Within(delta)) => within = Some(delta),
                 Some(BodyShift::Above(delta)) => {
@@ -1066,7 +1077,7 @@ impl gpui::Element for LandingHold {
                 None => {}
             };
             for body in &bodies.native {
-                let adjustment = body.update(bounds, offset, window);
+                let adjustment = body.update(bounds, offset, learn_column, window);
                 if keep {
                     add(adjustment);
                 }
@@ -1724,6 +1735,7 @@ mod tests {
                     glide_adjustment: None,
                     held_header: None,
                     keep_position: true,
+                    learn_column: true,
                 });
                 hold
             }
@@ -1864,6 +1876,7 @@ mod tests {
                     glide_adjustment: Some(self.adjustment.clone()),
                     held_header: self.landing.position(),
                     keep_position: true,
+                    learn_column: false,
                 });
                 hold
             }
