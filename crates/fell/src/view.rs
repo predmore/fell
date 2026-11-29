@@ -12816,6 +12816,11 @@ fn expanded_header_gaps([sender, email, ..]: [f32; 4]) -> f32 {
 }
 
 fn expanded_header_widths(width: f32, fields: [f32; 4]) -> [f32; 4] {
+    // Subtracting a fractional badge width can put a fully fitting address
+    // just under its measured width, where rounding down would truncate it.
+    if width >= fields.iter().sum::<f32>() + expanded_header_gaps(fields) {
+        return fields;
+    }
     let [sender, email, triage, date] = fields;
     let date = date.min(width);
     let room = (width - date - expanded_header_gaps([sender, 0., triage, date])).max(0.0);
@@ -20873,6 +20878,13 @@ mod tests {
                 div()
             },
         );
+    }
+
+    #[test]
+    fn expanded_header_keeps_the_full_address_when_a_fractional_badge_fits() {
+        let fields = [32., 94., 0., 193.0099];
+        let full_width = fields.iter().sum::<f32>() + super::expanded_header_gaps(fields);
+        assert_eq!(expanded_header_widths(full_width, fields), fields);
     }
 
     #[test]
