@@ -75,7 +75,9 @@ EOF
 clone_reclaim_lock() {
   local lock=$1 pid=$2 claim=$STATE/.reclaim.$$.$RANDOM now
   if [[ -z $pid ]]; then
-    [[ -f $lock/pid ]] && return 1
+    # An empty pid file is not a holder. A non-empty one appeared too late.
+    if [[ -s $lock/pid ]]; then return 1; fi
+    rm -f "$lock/pid"
     rmdir "$lock" 2>/dev/null || return 1
     return 0
   fi
@@ -86,23 +88,28 @@ clone_reclaim_lock() {
     rmdir "$lock" 2>/dev/null || true
     return 0
   fi
-  # macOS mv -n checks the destination, then rename()s, so a pid created
-  # between those calls is replaced. noclobber is one exclusive create.
+  # Hard link the finished claim. ln fails if pid already exists and never
+  # creates an empty file the way a noclobber redirect does.
   if [[ -d $lock ]]; then
-    (set -o noclobber; cat "$claim" > "$lock/pid") 2>/dev/null || true
+    ln "$claim" "$lock/pid" 2>/dev/null || true
   fi
   rm -f "$claim"
   return 1
 }
 
 clone_lock() {
-  local lock=$STATE/.lock pid i=0 mtime
+  local lock=$STATE/.lock pid i=0 mtime claim
   mkdir -p "$STATE" || return 1
   while [[ $i -lt 200 ]]; do
     if mkdir "$lock" 2>/dev/null; then
-      # A reclaimer may have renamed this directory before the pid landed.
-      # Do not remove the path: it may already be a newer lock.
-      if { echo $$ > "$lock/pid"; } 2>/dev/null; then return 0; fi
+      # Publish a finished pid file. A redirect into the lock would leave
+      # an empty pid if this process were killed mid-write.
+      claim=$STATE/.pid.$$.$RANDOM
+      if echo $$ > "$claim" && ln "$claim" "$lock/pid" 2>/dev/null; then
+        rm -f "$claim"
+        return 0
+      fi
+      rm -f "$claim"
       continue
     fi
     pid=$(cat "$lock/pid" 2>/dev/null || true)
