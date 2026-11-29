@@ -5072,9 +5072,7 @@ impl Inbox {
         if key == KeyId::Char('y') && event.is_held {
             return;
         }
-        let trace = cx
-            .try_global::<UiTrace>()
-            .map(|trace| (trace.clone(), Instant::now()));
+        let trace = cx.try_global::<UiTrace>().cloned();
         if let Some(log) = &self.frames {
             log.borrow_mut().key(started, event.keystroke.unparse());
         }
@@ -5134,7 +5132,7 @@ impl Inbox {
         let step = self.session.on_key(key, page);
         self.session
             .dismiss_key_notice(previous_notice, step.undo || self.undos_in_flight > 0);
-        if let Some((trace, started)) = trace {
+        if let Some(trace) = trace {
             trace.key(started, step.action.map_or("Inbox input", Action::label));
         }
         self.apply_step_with_input(step, before, key == KeyId::Enter, cx);

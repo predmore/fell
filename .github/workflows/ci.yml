@@ -154,7 +154,8 @@ jobs:
     needs: build-store-bench
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Allow time for slow Ubuntu mirrors. The replay itself is under a minute.
+    timeout-minutes: 30
     steps:
       - name: Require the benchmark build
         if: ${{ needs.build-store-bench.result != 'success' }}
