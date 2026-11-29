@@ -394,8 +394,8 @@ fn looks_like_pair(sent: &Message, list: &Message, fingerprint: &str) -> bool {
         && super::subject_key(&sent.headers.subject) == super::subject_key(&list.headers.subject)
         && super::message_fingerprint(sent) == fingerprint
         && super::message_fingerprint(list) == fingerprint
-        && crate::plausible_future_mail_date(sent.headers.date_unix, latest)
-        && crate::plausible_future_mail_date(list.headers.date_unix, latest)
+        && (1..=latest).contains(&sent.headers.date_unix)
+        && (1..=latest).contains(&list.headers.date_unix)
         && sent.headers.date_unix.abs_diff(list.headers.date_unix)
             <= super::LIST_ECHO_WINDOW_SECS as u64
 }
