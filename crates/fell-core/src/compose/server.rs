@@ -81,13 +81,8 @@ impl Store {
         draft: &mut StoredCompose,
     ) -> Result<Option<[u8; 32]>> {
         let review = self.load_compose_review(&draft.id)?;
-        let Some(attachments) = draft.saved_attachments(review.as_ref()) else {
-            return Ok(Some(draft.saved_edit_digest(review.as_ref())));
-        };
-        let total = draft.files.iter().map(|file| file.bytes.len() as u64).sum();
-        if !attachments.unavailable.is_empty()
-            || !workspace::limit_issues(draft.files.len(), total).is_empty()
-        {
+        let attachments = draft.saved_attachments(review.as_ref());
+        if !attachments.unavailable.is_empty() {
             return Ok(Some(draft.saved_edit_digest(review.as_ref())));
         }
         for file in &mut draft.files {
@@ -103,14 +98,10 @@ pub(super) struct SavedAttachments {
 }
 
 impl StoredCompose {
-    pub(super) fn saved_attachments(
-        &self,
-        review: Option<&StoredReview>,
-    ) -> Option<SavedAttachments> {
-        let parsed = review
-            .map(|review| super::frontmatter::parse_draft(&review.text))
-            .transpose()
-            .ok()?;
+    pub(super) fn saved_attachments(&self, review: Option<&StoredReview>) -> SavedAttachments {
+        // When review text cannot be parsed, restore the structured draft
+        // that will supply the replacement APPEND.
+        let parsed = review.and_then(|review| super::frontmatter::parse_draft(&review.text).ok());
         let declared = parsed.as_ref().map_or(&self.fields.attachments, |parsed| {
             &parsed.fields.attachments
         });
@@ -125,10 +116,10 @@ impl StoredCompose {
             })
             .cloned()
             .collect();
-        Some(SavedAttachments {
+        SavedAttachments {
             inline,
             unavailable,
-        })
+        }
     }
 }
 

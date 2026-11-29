@@ -935,12 +935,9 @@ impl Store {
                     failed_draft.map(|draft| draft.saved_edit_digest(review.as_ref()));
                 let failed_locally = saved_text_digest
                     .is_some_and(|digest| local_failure.as_deref() == Some(digest.as_slice()));
-                if failed_locally
-                    && let Some(attachments) = current
-                        .as_ref()
-                        .and_then(|draft| draft.saved_attachments(review.as_ref()))
-                {
-                    draft.unavailable_attachments = attachments.unavailable;
+                if failed_locally && let Some(current) = &current {
+                    draft.unavailable_attachments =
+                        current.saved_attachments(review.as_ref()).unavailable;
                 }
                 draft.server_save_failed = server_failed || failed_locally;
                 draft.local_server_save_failed = failed_locally && !server_failed;
