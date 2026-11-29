@@ -1,0 +1,7 @@
+reduced-before dy counts [(-167, 71), (0, 67)] last (138, -167, 0.65) max error 0.7
+reduced-after dy counts [(0, 137)] last (137, 0, 0.56) max error 0.56
+settled-mirror dy counts [(0, 138)] last (138, 0, 0.56) max error 0.56
+settled-gap dy counts [(0, 138)] last (138, 0, 0.79) max error 0.79
+settled-wheel dy counts [(0, 137)] last (137, 0, 0.7) max error 0.7
+settled-light dy counts [(0, 132)] last (132, 0, 0.82) max error 0.82
+settled-narrow dy counts [(0, 138)] last (138, 0, 0.92) max error 0.93

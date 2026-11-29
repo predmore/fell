@@ -1,0 +1,14 @@
+   Compiling fell-core v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell-core)
+   Compiling fell v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 29.98s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (/home/caleb/.cache/fell-target/t3-38088155-4da88741ef49b1a6-8a0b5373/debug/build/fell/10f80c29e18879b0/out/fell-10f80c29e18879b0)
+
+running 3 tests
+test view::tests::scrollbar_drag_offsets_restart_reader_column_settle ... ok
+test view::tests::reduced_motion_reader_keys_restart_column_settle ... ok
+test view::tests::reader_wheel_offsets_restart_column_settle ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1006 filtered out; finished in 0.22s
+

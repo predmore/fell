@@ -1,0 +1,24 @@
+   Compiling fell v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 18.73s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (/home/caleb/.cache/fell-target/t3-38088155-4da88741ef49b1a6-8a0b5373/debug/build/fell/10f80c29e18879b0/out/fell-10f80c29e18879b0)
+
+running 1 test
+test view::native_growth_tests::remembers_the_right_column_after_leaving_and_returning_to_the_message ... FAILED
+
+failures:
+
+---- view::native_growth_tests::remembers_the_right_column_after_leaving_and_returning_to_the_message stdout ----
+
+thread 'view::native_growth_tests::remembers_the_right_column_after_leaving_and_returning_to_the_message' (234628) panicked at crates/fell/src/view/native_growth_tests.rs:176:9:
+visible text moved by -22px at 0.25
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    view::native_growth_tests::remembers_the_right_column_after_leaving_and_returning_to_the_message
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1008 filtered out; finished in 0.14s
+
+error: test failed, to rerun pass `-p fell --lib`

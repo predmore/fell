@@ -1,0 +1,19 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (/home/caleb/.cache/fell-target/t3-38088155-4da88741ef49b1a6-8a0b5373/debug/build/fell/10f80c29e18879b0/out/fell-10f80c29e18879b0)
+
+running 10 tests
+test view::native_growth_tests::holds_text_inside_a_caption_below_an_inline_image ... ok
+test view::native_growth_tests::holds_text_beside_a_growing_image_in_a_table_row ... ok
+test view::native_growth_tests::holds_text_inside_fine_print_in_history ... ok
+test view::native_growth_tests::holds_text_in_a_list_item_below_an_image ... ok
+test view::native_growth_tests::holds_text_inside_open_and_nested_quotes ... ok
+test view::native_growth_tests::holds_text_in_a_table_row_below_an_image ... ok
+test view::native_growth_tests::holds_right_column_text_after_scrolling_past_overlapping_left_text ... ok
+test view::native_growth_tests::holds_the_right_column_when_scrolling_into_a_table_cell_gap ... ok
+test view::native_growth_tests::remembers_the_right_column_after_leaving_and_returning_to_the_message ... ok
+test view::native_growth_tests::gliding_past_a_gap_cannot_claim_the_other_column ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 999 filtered out; finished in 0.48s
+
