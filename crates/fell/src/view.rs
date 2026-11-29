@@ -3318,6 +3318,9 @@ impl Inbox {
             let generation = search.accepted_generation()?;
             Some((generation, search.effective_query().to_owned()))
         });
+        // Small search previews can arrive formatted within the existing
+        // local read budget, without first showing the stored plain text.
+        let prepare_latest = !opening || (query.is_some() && self.session.pane == Pane::List);
         let cached = self.bodies.stamps();
         let sender_preferences = self.web_mail.preferences.clone();
         let web_view_for_bulk = self.web_mail.reading.web_view_for_bulk;
@@ -3354,7 +3357,7 @@ impl Inbox {
                         &account,
                         &mut view,
                         &cached,
-                        !opening,
+                        prepare_latest,
                         |message| {
                             web_mail::sender_address(&message.email)
                                 .and_then(|sender| sender_preferences.get(&sender)?.0)
