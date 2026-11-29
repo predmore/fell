@@ -8,6 +8,8 @@ on:
       - '.github/workflows/release.yml'
       - 'packaging/linux/package.sh'
       - 'packaging/linux/release.sh'
+      - 'packaging/linux/*.desktop'
+      - 'packaging/arch/**'
   workflow_dispatch:
     inputs:
       tag:
@@ -104,12 +106,63 @@ jobs:
               test "$("/dist/$name.AppImage" --version)" = "$EXPECTED"
               test "$("/dist/$name.AppImage" mcp --version)" = "$EXPECTED"
             '
+      - name: Build the Arch package
+        run: |
+          echo "PKGFILE=$(packaging/linux/release.sh pkgfile "$FELL_RELEASE_VERSION" "$NATIVE_ARCH")" >> "$GITHUB_ENV"
+          docker run --rm --volume "$PWD:/src:ro" --volume "$PWD/dist:/dist" \
+            -e FELL_RELEASE_VERSION -e NATIVE_ARCH "$ARCH_IMAGE" bash -euc '
+              pacman -Syu --noconfirm --noprogressbar --disable-sandbox-filesystem >/dev/null
+              /src/packaging/arch/package.sh "/dist/fell-$FELL_RELEASE_VERSION-$NATIVE_ARCH-linux.tar.gz" /dist
+            '
+      - name: Fetch the latest stable release to upgrade from
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p previous
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-pre-releases --exclude-drafts \
+            --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [[ -z $tag || $tag == "v$FELL_RELEASE_VERSION" ]]; then
+            echo "No earlier stable release; the checks upgrade from a repackaged build."
+            exit 0
+          fi
+          # Releases from before the Arch package have no package to upgrade
+          # from. Any asset the release does list must download and verify.
+          assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for pattern in "fell-.*-$NATIVE_ARCH\.pkg\.tar\.zst" "fell-.*-$NATIVE_ARCH-linux\.tar\.gz"; do
+            if name=$(grep -xE "$pattern" <<<"$assets"); then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir previous --pattern "$name" --pattern SHA256SUMS --clobber
+            else
+              echo "$tag has no asset matching $pattern"
+            fi
+          done
+          if [[ -f previous/SHA256SUMS ]]; then
+            (cd previous && sha256sum --ignore-missing -c SHA256SUMS)
+          fi
+          ls -l previous
+      - name: Check the Arch package on clean Arch
+        run: |
+          shopt -s nullglob
+          previous_pkg=(previous/fell-*.pkg.tar.zst)
+          previous_tarball=(previous/fell-*-linux.tar.gz)
+          mkdir -p "$RUNNER_TEMP/arch-check"
+          docker run --rm --volume "$PWD:/src:ro" --volume "$PWD/dist:/dist:ro" \
+            --volume "$PWD/previous:/previous:ro" --volume "$RUNNER_TEMP/arch-check:/evidence" \
+            "$ARCH_IMAGE" /src/packaging/arch/check.sh \
+              "/dist/$PKGFILE" "/dist/fell-$FELL_RELEASE_VERSION-$NATIVE_ARCH-linux.tar.gz" /evidence \
+              "${previous_pkg[0]:+/$previous_pkg}" "${previous_tarball[0]:+/$previous_tarball}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arch-check-${{ matrix.arch }}
+          path: ${{ runner.temp }}/arch-check/
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
           path: |
             dist/fell-${{ env.FELL_RELEASE_VERSION }}-${{ matrix.arch }}-linux.tar.gz
             dist/fell-${{ env.FELL_RELEASE_VERSION }}-${{ matrix.arch }}.AppImage
+            dist/${{ env.PKGFILE }}
           if-no-files-found: error
           compression-level: 0
 
@@ -127,6 +180,19 @@ jobs:
           path: release-assets
           merge-multiple: true
       - run: packaging/linux/release.sh assemble "$FELL_RELEASE_VERSION" release-assets
+      - name: Dry run signing and the pacman repository with a throwaway key
+        if: github.event_name != 'push'
+        run: |
+          export GNUPGHOME=$RUNNER_TEMP/throwaway-gnupg
+          install -d -m 0700 "$GNUPGHOME"
+          gpg --batch --quiet --passphrase '' --quick-gen-key 'Fell dry run <dry-run@invalid>' ed25519 sign never
+          gpg --batch --armor --export > "$RUNNER_TEMP/throwaway.asc"
+          FELL_SIGNING_KEY=$(gpg --batch --armor --export-secret-keys)
+          rm -rf "$GNUPGHOME"
+          cp -r release-assets "$RUNNER_TEMP/dry-run-assets"
+          FELL_SIGNING_KEY=$FELL_SIGNING_KEY FELL_PUBLIC_KEY=$RUNNER_TEMP/throwaway.asc \
+            packaging/arch/publish.sh "$RUNNER_TEMP/dry-run-assets" "$RUNNER_TEMP/dry-run-site"
+          find "$RUNNER_TEMP/dry-run-site" -type f | sort
       - uses: actions/upload-artifact@v4
         with:
           name: fell-${{ env.FELL_RELEASE_VERSION }}-release
@@ -149,6 +215,18 @@ jobs:
         with:
           name: fell-${{ needs.plan.outputs.version }}-release
           path: release-assets
+      - name: Sign the Arch packages and build the pacman repository
+        env:
+          FELL_SIGNING_KEY: ${{ secrets.FELL_PACMAN_SIGNING_KEY }}
+        run: |
+          (cd release-assets && sha256sum -c SHA256SUMS)
+          packaging/arch/publish.sh release-assets site
+      # Only stable releases update the pacman repository. Stage the site
+      # before creating the release, so a rerun never meets an existing release.
+      - uses: actions/upload-pages-artifact@v3
+        if: needs.plan.outputs.prerelease == 'false'
+        with:
+          path: site
       - name: Publish release with generated PR notes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -164,3 +242,38 @@ jobs:
             args+=(--prerelease --latest=false)
           fi
           gh release create "$TAG" "${args[@]}" release-assets/*
+
+  pacman-repo:
+    name: Update the pacman repository
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.plan.outputs.prerelease == 'false'
+    needs: [plan, publish]
+    runs-on: ubuntu-24.04
+    # One deployment at a time, and never an older release over a newer one.
+    concurrency:
+      group: pacman-repo
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}pacman/
+    steps:
+      - id: newest
+        name: Check that this is the newest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          newest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-pre-releases --exclude-drafts \
+            --limit 100 --json tagName --jq '.[].tagName | ltrimstr("v")' | sort -V | tail -n1)
+          if [[ $newest == "$VERSION" ]]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::v$newest is newer than v$VERSION; leaving the pacman repository on v$newest"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+      - id: deploy
+        if: steps.newest.outputs.deploy == 'true'
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,7 @@
+post_install() {
+  cat <<'EOF'
+Copies of fell in ~/.local/bin and launchers in ~/.local/share/applications
+take precedence over this package. To move a manual install over, see
+https://github.com/predmore/fell/tree/main/packaging/arch#move-from-a-manual-install
+EOF
+}

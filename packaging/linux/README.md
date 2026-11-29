@@ -2,6 +2,8 @@
 
 Tagged GitHub Releases ship Linux builds for `x86_64` (amd64) and `aarch64` (arm64). The nightly Actions artifacts from `main` use unversioned x86_64 names. See the project README for release downloads and checksum verification. [Install from GitHub Releases](https://github.com/predmore/fell#install-from-github-releases)
 
+On Arch Linux and Omarchy, use the signed pacman package instead. It installs everything below in system locations and updates with `pacman -Syu`. [Arch install guide](../arch/README.md)
+
 ## Tarball
 
 Each `fell-<version>-<arch>-linux.tar.gz` release archive contains:
