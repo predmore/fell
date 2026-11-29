@@ -870,6 +870,22 @@ mod tests {
     }
 
     #[test]
+    fn appendonsend_keeps_a_forward_open_without_a_recognized_header() {
+        for header in [
+            "",
+            "<p>Von: ada@example.test</p><p>Gesendet: Montag</p><p>Betreff: Plans</p>",
+            "<p>From:</p><p>ada@example.test</p><p>Subject: Plans</p>",
+        ] {
+            let source = format!(
+                r#"<p>FYI.</p><div id="appendonsend"></div><hr>{header}<p>The forwarded plan.</p>"#
+            );
+            let doc = fold_history(html_to_document(&source), "FW: Plans");
+            assert!(!doc.has_folds(), "{header:?}");
+            assert!(doc.document.plain_text().ends_with("The forwarded plan."));
+        }
+    }
+
+    #[test]
     fn a_from_line_without_the_rest_of_a_header_is_body() {
         let doc = folded("<p>From: the team, with thanks.</p><p>See you.</p>");
         assert!(!doc.has_folds());

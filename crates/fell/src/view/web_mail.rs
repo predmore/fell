@@ -1631,7 +1631,7 @@ impl Inbox {
                     let deadline = Instant::now() + RETRY_MINIMUM;
                     shown.retry_until = Some(deadline);
                     self.web_mail.retry_images(id, images);
-                    self.hold_html_reader_position(index);
+                    self.hold_html_reader_position();
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
                             .timer(deadline.saturating_duration_since(Instant::now()))
@@ -1652,7 +1652,7 @@ impl Inbox {
         }
         if action == Action::ToggleWebView {
             let body = Arc::clone(body);
-            self.hold_html_reader_position(index);
+            self.hold_html_reader_position();
             if let Some(position) = self.web_mail.continuation_position(
                 id,
                 self.conv_scroll.bounds(),
@@ -1714,7 +1714,7 @@ impl Inbox {
                 .insert(id.to_owned(), (sender.clone(), Arc::downgrade(&body.web)));
             self.web_mail.show_web_for(id.to_owned(), sender, body);
             self.web_mail.retry_images(id, true);
-            self.hold_html_reader_position(index);
+            self.hold_html_reader_position();
         } else if let Some(sender) = sender {
             let allow = action == Action::AllowSenderImages;
             if allow && !self.web_mail.verified(body, Some(&sender)) {
@@ -1744,29 +1744,28 @@ impl Inbox {
                     .retain(|_, (address, _)| address.as_deref() != Some(&sender));
                 self.web_mail.evict_sender(&sender, cx);
             }
-            self.hold_html_reader_position(index);
+            self.hold_html_reader_position();
             self.persist_html_choice(sender, action, allow, cx);
         }
         self.session.messages[index].expanded = true;
         cx.notify();
     }
 
-    fn hold_html_reader_position(&mut self, index: usize) {
-        // With list focus the HTML target can differ from the reader cursor.
-        if index != self.session.message_cursor {
-            return;
-        }
+    fn hold_html_reader_position(&mut self) {
         self.release_landing();
         self.reveal.cancel_pending();
+        // List-focus shortcuts can target a different HTML card. Keep the
+        // reader's current header steady while that card changes height.
+        let selected = self.session.message_cursor;
         if self.conv_layout_current
+            && let Some(message) = self.session.messages.get(selected)
             && let Some(anchor) = ScrollAnchor::capture_message(
                 &self.conv_scroll,
-                index,
+                selected,
                 usize::from(self.conv_note_slot),
             )
         {
-            self.landing
-                .hold_position(&self.session.messages[index].id, anchor.y);
+            self.landing.hold_position(&message.id, anchor.y);
         }
     }
 
@@ -2210,6 +2209,85 @@ mod tests {
     #[test]
     fn loading_images_keeps_the_selected_header_in_place() {
         check_taller_web_view_landing(1, "i");
+    }
+
+    #[test]
+    fn loading_images_above_the_reader_cursor_keeps_its_header_in_place() {
+        let (mut app, window) = super::super::tests::pending_inbox();
+        window
+            .update(&mut app, |inbox, window, cx| {
+                split_view(inbox);
+                inbox.session.loading = false;
+                inbox.session.messages[1].rich = Rich::Plain;
+                let mut tail = inbox.session.messages[1].clone();
+                tail.id = "plain-tail".into();
+                tail.body = crate::text_render::render_stored_body(
+                    Some(&"A longer plain-text message.\n\n".repeat(48)),
+                    "",
+                    "Plans",
+                );
+                inbox.session.messages.push(tail);
+                inbox.release_landing();
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        let selected_y = |inbox: &Inbox| {
+            inbox.conv_scroll.bounds_for_item(1).unwrap().top() + inbox.conv_scroll.offset().y
+        };
+        let (original_y, original_height, snapshot_id) = window
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.message_cursor, 1);
+                assert_eq!(reading_key_target(&inbox.session), Some("older"));
+                assert_eq!(inbox.conv_scroll.offset().y, px(0.));
+                assert!(inbox.conv_scroll.max_offset().height > px(0.));
+                let viewport = inbox.conv_scroll.bounds();
+                let original_y = selected_y(inbox);
+                assert!(original_y > viewport.top() && original_y < viewport.bottom());
+                let target = &inbox.session.messages[0];
+                let Rich::Html(body) = &target.rich else {
+                    panic!("HTML fixture");
+                };
+                let width = inbox.painted_reader.unwrap().columns.header.width.round() as i32;
+                let mut key = inbox.web_mail.key(target, body, &inbox.theme, width, false);
+                key.images = true;
+                let height = inbox.conv_scroll.bounds_for_item(0).unwrap().size.height;
+                let picture =
+                    snapshot_with_size(width as u32, f32::from(height).ceil() as u32 + 200);
+                let snapshot_id = picture.image.id;
+                inbox.web_mail.cache.push_back(Cached {
+                    key,
+                    picture: Some(picture),
+                    too_wide: false,
+                    image_failure: None,
+                });
+                (original_y, height, snapshot_id)
+            })
+            .unwrap();
+        app.dispatch_keystroke(window.into(), gpui::Keystroke::parse("i").unwrap());
+        for elapsed in [RENDERER_CHANGE / 2, RENDERER_CHANGE] {
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    let now = inbox.motion.clock.now();
+                    let shown = inbox.web_mail.shown.get_mut("older").unwrap();
+                    assert!(
+                        matches!(&shown.body, Body::Web(picture) if picture.image.id == snapshot_id)
+                    );
+                    shown.renderer_painted = None;
+                    shown.fade = Some(Transition::new(now - elapsed, RENDERER_CHANGE));
+                    cx.notify();
+                })
+                .unwrap();
+            window
+                .update(&mut app, |inbox, _, _| {
+                    assert_eq!(inbox.session.message_cursor, 1);
+                    assert!(
+                        inbox.conv_scroll.bounds_for_item(0).unwrap().size.height > original_height
+                    );
+                    assert_eq!(selected_y(inbox), original_y);
+                })
+                .unwrap();
+        }
     }
 
     fn check_taller_web_view_landing(selected: usize, binding: &str) {
