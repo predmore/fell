@@ -30,6 +30,7 @@ mod dates;
 mod imap_namespace;
 pub(crate) mod inbox_arrivals;
 pub(crate) mod intents;
+mod keyword_bodies;
 pub(crate) mod keywords;
 mod legacy_dates;
 mod legacy_list_echoes;
@@ -106,6 +107,7 @@ CREATE TABLE IF NOT EXISTS messages (
     date_from_arrival INTEGER,
     snippet TEXT NOT NULL,
     body_text TEXT,
+    keyword_body TEXT,
     unread INTEGER NOT NULL DEFAULT 1,
     folders TEXT NOT NULL DEFAULT '',
     labels TEXT NOT NULL DEFAULT '',
@@ -299,7 +301,7 @@ SELECT
         replace(replace(cc_line, char(31), ' '), char(30), ' ') || ' ' ||
         replace(replace(bcc_line, char(31), ' '), char(30), ' ')
     ),
-    COALESCE(body_text, snippet),
+    COALESCE(keyword_body, body_text, snippet),
     account_id,
     message_id
 FROM messages;
@@ -322,7 +324,7 @@ CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
             replace(replace(new.cc_line, char(31), ' '), char(30), ' ') || ' ' ||
             replace(replace(new.bcc_line, char(31), ' '), char(30), ' ')
         ),
-        COALESCE(new.body_text, new.snippet),
+        COALESCE(new.keyword_body, new.body_text, new.snippet),
         new.account_id,
         new.message_id
     );
@@ -347,7 +349,7 @@ ON messages BEGIN
             replace(replace(new.cc_line, char(31), ' '), char(30), ' ') || ' ' ||
             replace(replace(new.bcc_line, char(31), ' '), char(30), ' ')
         ),
-        COALESCE(new.body_text, new.snippet),
+        COALESCE(new.keyword_body, new.body_text, new.snippet),
         new.account_id,
         new.message_id
     );
@@ -410,6 +412,13 @@ pub(crate) struct FetchedPartsInput<'a> {
     pub(crate) copy: Option<&'a RemoteId>,
     pub(crate) original: Option<&'a MessageId>,
     pub(crate) checked_missing: Option<&'a [RemoteId]>,
+}
+
+struct FetchedBodyText<'a> {
+    body: Cow<'a, str>,
+    snippet: String,
+    fingerprint: String,
+    keyword_body: Option<String>,
 }
 
 #[derive(Default)]
@@ -699,6 +708,7 @@ impl Store {
         conn.execute_batch(crate::actions::FOLDER_TOMBSTONE_SCHEMA)?;
         keywords::upgrade_undo_schema(&conn)?;
         bodies::ensure_bodies(&conn)?;
+        conn.execute_batch(keyword_bodies::SCHEMA)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_fingerprint_date
                 ON messages(account_id, body_fingerprint, date_unix);
@@ -1072,6 +1082,11 @@ impl Store {
         delta: &MailboxDelta,
         observer: Option<&mut inbox_arrivals::Observer<'_>>,
     ) -> Result<DeltaWrites> {
+        let keyword_bodies: Vec<_> = delta
+            .messages
+            .iter()
+            .map(keyword_bodies::for_message)
+            .collect();
         let mut tx = self.begin_sync_write()?;
         if let Some(uidplus) = delta.uidplus {
             crate::outbox::observe_uidplus(&tx, account_id, uidplus)?;
@@ -1107,7 +1122,7 @@ impl Store {
                 .get(FolderRole::Drafts)
                 .map(|folder| crate::imap::escape_mailbox(&folder.raw))
         };
-        for source in &delta.messages {
+        for (source, keyword_body) in delta.messages.iter().zip(&keyword_bodies) {
             if &source.account_id != account_id {
                 return Err(crate::Error::Backend(format!(
                     "delta for account {} includes message for {}",
@@ -1134,7 +1149,13 @@ impl Store {
             }
             // A combined delta can carry the listing for these messages.
             let date_from_arrival = delta.arrival_dates.contains(&message.remote_id);
-            let write = insert_message(&tx, &message, date_from_arrival, &mut merge_roles)?;
+            let write = insert_message(
+                &tx,
+                &message,
+                date_from_arrival,
+                keyword_body.as_deref(),
+                &mut merge_roles,
+            )?;
             let can_wake = check_snoozes && write.can_wake();
             if matches!(write, ArrivalWrite::Inserted) {
                 new_messages += 1;
@@ -1362,8 +1383,15 @@ impl Store {
     }
 
     pub fn upsert_message(&self, message: &Message) -> Result<ThreadId> {
+        let keyword_body = keyword_bodies::for_message(message);
         let tx = immediate_transaction(&self.conn)?;
-        let write = insert_message(&tx, message, false, &mut MergeRoles::new(None))?;
+        let write = insert_message(
+            &tx,
+            message,
+            false,
+            keyword_body.as_deref(),
+            &mut MergeRoles::new(None),
+        )?;
         self.rethread_written(&tx, &message.account_id)?;
         if write.can_wake() && triage::has_snoozes(&tx, &message.account_id)? {
             triage::wake_arrivals(
@@ -1688,6 +1716,12 @@ impl Store {
         bodies::repair_html_snippets(&self.conn)
     }
 
+    /// Reindex a bounded batch of cached HTML on the mailbox's background lane.
+    /// Returns true when another batch may be ready.
+    pub fn maintain_html_keywords(&self) -> Result<bool> {
+        keyword_bodies::maintain(self)
+    }
+
     /// Whether the conversation needs to check or download a message's parts.
     /// `message_id` is canonical, as returned by [`Self::thread_messages`].
     pub fn reader_parts(&self, account: &AccountId, message_id: &str) -> Result<ReaderParts> {
@@ -1903,13 +1937,14 @@ impl Store {
                 let stored = parts.map(bodies::StoredParts::new).unwrap_or_default();
                 let full_snippet = parts.and_then(crate::imap::html_only_snippet_text);
                 let plain = parts.and_then(|parts| parts.plain.as_deref());
+                let html = parts.and_then(|parts| parts.html.as_deref());
                 let body = plain
                     .map(Cow::Borrowed)
                     .or_else(|| {
                         if !foreground {
                             return None;
                         }
-                        let html = parts.as_ref()?.html.as_deref()?;
+                        let html = html?;
                         Some(Cow::Owned(mail_parser::decoders::html::html_to_text(html)))
                     })
                     .filter(|body| !body.trim().is_empty());
@@ -1924,7 +1959,15 @@ impl Store {
                         })
                         .unwrap_or_default();
                     let fingerprint = fingerprint_of(Some(&body));
-                    (body, snippet, fingerprint)
+                    let keyword_body = html
+                        .filter(|_| plain.is_none())
+                        .and_then(|html| keyword_bodies::from_decoded_body(html, &body));
+                    FetchedBodyText {
+                        body,
+                        snippet,
+                        fingerprint,
+                        keyword_body,
+                    }
                 });
                 (input, stored, full_snippet, text)
             })
@@ -1976,7 +2019,7 @@ impl Store {
                     account_id,
                     &source,
                     text.as_ref()
-                        .map(|(body, snippet, _)| (body.as_ref(), snippet.as_str())),
+                        .map(|text| (text.body.as_ref(), text.snippet.as_str())),
                     full_snippet.as_deref(),
                 )?;
             }
@@ -1997,16 +2040,8 @@ impl Store {
                 report.filled += 1;
             }
             let listed = bodies::write(&tx, account_id, &canonical, parts, bodies::Write::FillGap)?;
-            if let Some((body, snippet, fingerprint)) = text {
-                fill_fetched_body_text(
-                    &tx,
-                    account_id,
-                    &canonical,
-                    parts,
-                    body,
-                    snippet,
-                    fingerprint,
-                )?;
+            if let Some(text) = text {
+                fill_fetched_body_text(&tx, account_id, &canonical, parts, text)?;
             }
             if !foreground && let Some(full_snippet) = full_snippet {
                 // Retain the legacy spacing repair on the background lane.
@@ -2593,9 +2628,7 @@ fn fill_fetched_body_text(
     account: &AccountId,
     canonical: &str,
     parts: &bodies::StoredParts,
-    body: &str,
-    snippet: &str,
-    fingerprint: &str,
+    text: &FetchedBodyText<'_>,
 ) -> Result<()> {
     let Some(row) = arrival_without_body(conn, account.as_str(), canonical)? else {
         return Ok(());
@@ -2605,22 +2638,24 @@ fn fill_fetched_body_text(
     if !parts.matches_search_body(conn, account, canonical)? {
         return Ok(());
     }
-    let old = terms_for_indexed(row.indexed_text(&row.snippet));
-    let new = terms_for_indexed(row.indexed_text(body));
+    let old = terms_for_indexed(row.indexed_text(&row.body));
+    let new =
+        terms_for_indexed(row.indexed_text(text.keyword_body.as_deref().unwrap_or(&text.body)));
     conn.prepare_cached(
-        "UPDATE messages SET body_text = ?3, body_fingerprint = ?4,
+        "UPDATE messages SET body_text = ?3, body_fingerprint = ?4, keyword_body = ?6,
          snippet = CASE WHEN snippet = '' THEN ?5 ELSE snippet END
          WHERE account_id = ?1 AND message_id = ?2",
     )?
     .execute(params![
         account.as_str(),
         canonical,
-        body,
-        fingerprint,
-        snippet
+        text.body,
+        text.fingerprint,
+        text.snippet,
+        text.keyword_body,
     ])?;
     sync_terms(conn, account.as_str(), &old, &new)?;
-    invalidate_message_embedding(conn, account.as_str(), canonical, body)
+    invalidate_message_embedding(conn, account.as_str(), canonical, &text.body)
 }
 
 fn fetched_parts_target(
@@ -3507,9 +3542,10 @@ fn insert_message(
     conn: &Connection,
     message: &Message,
     date_from_arrival: bool,
+    keyword_body: Option<&str>,
     roles: &mut MergeRoles<'_>,
 ) -> Result<ArrivalWrite> {
-    let arrival = insert_arrival(conn, message, date_from_arrival, roles)?;
+    let arrival = insert_arrival(conn, message, date_from_arrival, keyword_body, roles)?;
     copies::record(conn, message)?;
     if date_from_arrival {
         legacy_dates::queue_earlier_arrival(
@@ -3544,6 +3580,7 @@ fn insert_arrival(
     conn: &Connection,
     message: &Message,
     date_from_arrival: bool,
+    keyword_body: Option<&str>,
     roles: &mut MergeRoles<'_>,
 ) -> Result<ArrivalWrite> {
     let date_from_arrival = (message.headers.date_unix > 0).then_some(date_from_arrival);
@@ -3562,8 +3599,15 @@ fn insert_arrival(
                 roles,
             )?
         {
-            let gained_inbox =
-                absorb_duplicate(conn, message, &stored, &other, date_from_arrival, roles)?;
+            let gained_inbox = absorb_duplicate(
+                conn,
+                message,
+                &stored,
+                &other,
+                date_from_arrival,
+                keyword_body,
+                roles,
+            )?;
             return Ok(ArrivalWrite::Folded {
                 keeper: other.row.canonical_id,
                 gained_inbox,
@@ -3577,6 +3621,7 @@ fn insert_arrival(
             CopySource {
                 alias: via_alias,
                 date_from_arrival,
+                keyword_body,
             },
             &[],
             None,
@@ -3589,11 +3634,18 @@ fn insert_arrival(
         if hit.pending.is_some() {
             // Stage the incoming copy with the same fields and MIME parts
             // it would have had as an independent message.
-            insert_new(conn, message, &fingerprint, date_from_arrival)?;
+            insert_new(conn, message, &fingerprint, date_from_arrival, keyword_body)?;
             let (source, _) = find_stored(conn, &message.account_id, &message.headers.message_id)?
                 .expect("source just inserted");
-            let gained_inbox =
-                absorb_duplicate(conn, message, &source, &hit, date_from_arrival, roles)?;
+            let gained_inbox = absorb_duplicate(
+                conn,
+                message,
+                &source,
+                &hit,
+                date_from_arrival,
+                keyword_body,
+                roles,
+            )?;
             return Ok(ArrivalWrite::Folded {
                 keeper: hit.row.canonical_id,
                 gained_inbox,
@@ -3607,6 +3659,7 @@ fn insert_arrival(
             CopySource {
                 alias: true,
                 date_from_arrival,
+                keyword_body,
             },
             &[],
             None,
@@ -3617,7 +3670,7 @@ fn insert_arrival(
             gained_inbox,
         });
     }
-    insert_new(conn, message, &fingerprint, date_from_arrival)?;
+    insert_new(conn, message, &fingerprint, date_from_arrival, keyword_body)?;
     Ok(ArrivalWrite::Inserted)
 }
 
@@ -3626,6 +3679,7 @@ fn insert_new(
     message: &Message,
     fingerprint: &str,
     date_from_arrival: Option<bool>,
+    keyword_body: Option<&str>,
 ) -> Result<ThreadId> {
     let account_id = &message.account_id;
     let thread_id = threads::initial_thread(conn, account_id, &message.headers)?;
@@ -3658,10 +3712,10 @@ fn insert_new(
             date_unix, snippet, body_text, unread, folders, labels, arrived_via,
             to_line, cc_line, bcc_line, starred, has_attachment, archived, snooze_until,
             body_fingerprint, list_id, reply_to_line, attachment_names, part_cache_stamp,
-            date_from_arrival
+            date_from_arrival, keyword_body
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, randomblob(16), ?29
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, randomblob(16), ?29, ?30
          )",
         params![
             message.account_id.as_str(),
@@ -3693,6 +3747,7 @@ fn insert_new(
             crate::message::encode_reply_to(message.reply_to.as_deref()),
             attachment_names,
             date_from_arrival,
+            keyword_body,
         ],
     )?;
     if let Some(parts) = &message.parts {
@@ -3704,7 +3759,9 @@ fn insert_new(
             bodies::Write::Replace,
         )?;
     }
-    let body = message.body_text.as_deref().unwrap_or(&message.snippet);
+    let body = keyword_body
+        .or(message.body_text.as_deref())
+        .unwrap_or(&message.snippet);
     let terms = terms_for_indexed(IndexedText {
         subject: &message.headers.subject,
         from_name: message.headers.from.name.as_deref(),
@@ -3725,9 +3782,10 @@ fn insert_new(
     Ok(thread_id)
 }
 
-struct CopySource {
+struct CopySource<'a> {
     alias: bool,
     date_from_arrival: Option<bool>,
+    keyword_body: Option<&'a str>,
 }
 
 /// Write `message` onto `stored`.
@@ -3744,7 +3802,7 @@ fn write_kept(
     conn: &Connection,
     message: &Message,
     stored: &Arrival,
-    source: CopySource,
+    source: CopySource<'_>,
     extra_folders: &[String],
     merged_labels: Option<String>,
     roles: &mut MergeRoles<'_>,
@@ -3752,6 +3810,7 @@ fn write_kept(
     let CopySource {
         alias,
         date_from_arrival,
+        keyword_body,
     } = source;
     let stored_list = list_is_set(&stored.list_id);
     let incoming_list = clean_list_id(&message.list_id).is_some();
@@ -3906,7 +3965,17 @@ fn write_kept(
         message.remote_id.0.clone()
     };
     let old_terms = terms_for_indexed(stored.indexed_text(&stored.body));
-    let indexed = body_text.as_deref().unwrap_or(&snippet);
+    let canonical = body_text.as_deref().unwrap_or(&snippet);
+    let replaces_body =
+        !body_is_missing(&message.body_text) && (!like_alias || body_is_missing(&stored.body_text));
+    let keyword_body = if replaces_body {
+        keyword_body
+    } else if body_text.is_none() && snippet != stored.snippet {
+        None
+    } else {
+        stored.keyword_body.as_deref()
+    };
+    let indexed = keyword_body.unwrap_or(canonical);
     let new_terms = terms_for_indexed(IndexedText {
         subject: &subject,
         from_name: from_name.as_deref(),
@@ -3946,7 +4015,8 @@ fn write_kept(
             list_id = ?24,
             reply_to_line = ?25,
             attachment_names = ?26,
-            date_from_arrival = ?27
+            date_from_arrival = ?27,
+            keyword_body = ?30
          WHERE account_id = ?28 AND message_id = ?29",
         params![
             remote_id,
@@ -3978,6 +4048,7 @@ fn write_kept(
             date_from_arrival,
             message.account_id.as_str(),
             stored.canonical_id,
+            keyword_body,
         ],
     )?;
     sync_terms(conn, message.account_id.as_str(), &old_terms, &new_terms)?;
@@ -3987,7 +4058,7 @@ fn write_kept(
         conn,
         message.account_id.as_str(),
         &stored.canonical_id,
-        indexed,
+        canonical,
     )?;
     Ok(gained_inbox)
 }
@@ -4006,6 +4077,7 @@ struct Arrival {
     date_from_arrival: Option<bool>,
     snippet: String,
     body_text: Option<String>,
+    keyword_body: Option<String>,
     body: String,
     folders: String,
     labels: String,
@@ -4042,15 +4114,17 @@ const ARRIVAL_COLS: &str = "m.message_id, m.remote_id, m.proton_conversation_id,
     m.references_header, m.from_name, m.from_email, m.subject, m.date_unix, m.snippet,
     m.body_text, m.folders, m.labels, m.arrived_via, m.to_line, m.cc_line, m.bcc_line,
     m.has_attachment, m.archived, m.starred, m.list_id, m.snooze_until, m.reply_to_line,
-    m.attachment_names, m.date_from_arrival";
+    m.attachment_names, m.date_from_arrival, m.keyword_body";
 
 fn map_arrival(row: &rusqlite::Row<'_>) -> rusqlite::Result<Arrival> {
     let snippet: String = row.get(9)?;
     let body_text: Option<String> = row.get(10)?;
-    let body = body_text
-        .clone()
-        .filter(|text| !text.trim().is_empty())
-        .unwrap_or_else(|| snippet.clone());
+    let keyword_body: Option<String> = row.get(25)?;
+    let body = keyword_body
+        .as_deref()
+        .or(body_text.as_deref())
+        .unwrap_or(&snippet)
+        .to_owned();
     Ok(Arrival {
         canonical_id: row.get(0)?,
         remote_id: row.get(1)?,
@@ -4064,6 +4138,7 @@ fn map_arrival(row: &rusqlite::Row<'_>) -> rusqlite::Result<Arrival> {
         date_from_arrival: row.get(24)?,
         snippet,
         body_text,
+        keyword_body,
         body,
         folders: row.get(11)?,
         labels: row.get(12)?,
@@ -4149,7 +4224,7 @@ fn find_stored(
     let hit = stmt
         .query_row(params![account_id.as_str(), message_id.as_str()], |row| {
             let stored = map_arrival(row)?;
-            let via_alias: i64 = row.get(25)?;
+            let via_alias: i64 = row.get(26)?;
             Ok((stored, via_alias != 0))
         })
         .optional()?;
@@ -4348,6 +4423,7 @@ fn absorb_duplicate(
     doomed: &Arrival,
     hit: &ListCollapse,
     date_from_arrival: Option<bool>,
+    keyword_body: Option<&str>,
     roles: &mut MergeRoles<'_>,
 ) -> Result<bool> {
     let keeper = &hit.row;
@@ -4378,6 +4454,7 @@ fn absorb_duplicate(
         CopySource {
             alias: true,
             date_from_arrival,
+            keyword_body,
         },
         &extra_folders,
         Some(labels),
@@ -4496,6 +4573,7 @@ fn merge_backfilled_duplicates(conn: &Connection) -> Result<()> {
                 &stored,
                 &other,
                 stored.date_from_arrival,
+                stored.keyword_body.as_deref(),
                 &mut roles,
             )?;
             intents::finish_fold(&tx, &message.account_id, &other.row.canonical_id)?;
@@ -5431,6 +5509,10 @@ fn add_missing_message_columns(conn: &Connection) -> Result<()> {
             "ALTER TABLE messages ADD COLUMN date_from_arrival INTEGER",
         ),
         (
+            "keyword_body",
+            "ALTER TABLE messages ADD COLUMN keyword_body TEXT",
+        ),
+        (
             "reply_to_line",
             "ALTER TABLE messages ADD COLUMN reply_to_line TEXT NOT NULL DEFAULT ''",
         ),
@@ -5562,19 +5644,24 @@ pub(crate) fn ensure_fts(conn: &Connection) -> Result<()> {
     let current = FTS_COLUMNS
         .iter()
         .all(|name| have.iter().any(|column| column == name));
-    let messages: i64 = tx.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?;
+    let messages: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM messages)", [], |row| {
+        row.get(0)
+    })?;
+    let indexed = current
+        && tx.query_row("SELECT EXISTS(SELECT 1 FROM messages_fts)", [], |row| {
+            row.get::<_, bool>(0)
+        })?;
     if !current {
         tx.execute_batch(&format!(
             "{DROP_FTS_TRIGGERS} DROP TABLE IF EXISTS messages_fts;"
         ))?;
         tx.execute_batch(FTS_TABLE)?;
+    }
+    if messages && !indexed {
         tx.execute_batch(FTS_COPY)?;
-    } else if messages > 0 {
-        let indexed: i64 =
-            tx.query_row("SELECT COUNT(*) FROM messages_fts", [], |row| row.get(0))?;
-        if indexed == 0 {
-            tx.execute_batch(FTS_COPY)?;
-        }
+    }
+    if !messages || !indexed {
+        keyword_bodies::fts_rebuilt(&tx, messages)?;
     }
     tx.execute_batch(DROP_FTS_TRIGGERS)?;
     tx.execute_batch(FTS_TRIGGERS)?;
@@ -5809,7 +5896,7 @@ mod tests {
     use crate::backend::SyncCursor;
     use crate::folders::ListedMailbox;
 
-    fn account() -> Account {
+    pub(super) fn account() -> Account {
         Account {
             id: AccountId("a1".into()),
             display_name: "Caleb".into(),
@@ -5957,8 +6044,8 @@ mod tests {
         let account = account();
         let sync = Store::open_in_memory().unwrap();
         let reader = Store::open_in_memory().unwrap();
-        // The renderer separates the heading from the paragraph. The sync
-        // text has an adjoining word and also shares terms with the snippet.
+        // The canonical text joins the heading and paragraph, while each
+        // indexing path has to keep their words separate.
         let raw = concat!(
             "From: demo@example.test\r\nSubject: Garden\r\nMessage-ID: <garden@x>\r\n",
             "Content-Type: text/html\r\n\r\n<h1>Periwinkle</h1><p>Color is blue.</p>"
@@ -5994,7 +6081,16 @@ mod tests {
         reader
             .store_fetched_parts_with(&account.id, &fetched, true)
             .unwrap();
-        assert_eq!(df("periwinkle"), 1, "the other message still counts");
+        assert_eq!(df("periwinkle"), 2, "both messages still count");
+        assert_eq!(df("color"), 1);
+        assert_eq!(reader.search(&account.id, "color").unwrap().hits.len(), 1);
+        assert!(
+            reader
+                .search(&account.id, "periwinklecolor")
+                .unwrap()
+                .hits
+                .is_empty()
+        );
         let rows = |store: &Store, sql: &str| {
             store
                 .conn
@@ -6214,7 +6310,7 @@ mod tests {
         }
     }
 
-    fn msg(
+    pub(super) fn msg(
         id: &str,
         proton: Option<&str>,
         in_reply_to: Option<&str>,
@@ -7508,7 +7604,12 @@ mod tests {
         let thread = {
             let store = Store::open(&path).unwrap();
             store.upsert_account(&account).unwrap();
-            store.upsert_message(&message).unwrap()
+            let tx = immediate_transaction(&store.conn).unwrap();
+            let thread =
+                insert_new(&tx, &message, &message_fingerprint(&message), None, None).unwrap();
+            store.rethread_written(&tx, &account.id).unwrap();
+            tx.commit().unwrap();
+            thread
         };
 
         let store = Store::open(&path).unwrap();
@@ -9411,6 +9512,53 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn html_keyword_boundaries_survive_a_staged_list_echo_fold() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let (mut sent, mut echo) = sent_and_rewritten_echo();
+        let html = "<h1>Quasar</h1><p>Junction survey results from the northern observatory</p>";
+        let flat = mail_parser::decoders::html::html_to_text(html);
+        assert!(flat.contains("QuasarJunction"));
+        echo.body_text = Some(flat);
+        echo.parts = Some(crate::MessageParts {
+            html: Some(html.into()),
+            ..Default::default()
+        });
+        sent.body_text = None;
+        sent.snippet = "Field report".into();
+        echo_delta(&store, vec![sent]);
+        // Seed a keeper matched by a saved fingerprint whose body needs filling.
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET body_fingerprint = ?1 WHERE message_id = 'sent@x'",
+                [message_fingerprint(&echo)],
+            )
+            .unwrap();
+
+        echo_delta(&store, vec![echo]);
+        assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+        assert!(!message_row_present(&store, "echo@x"));
+        assert!(list_echoes::has_pending(&store.conn, &account.id).unwrap());
+        // Search before maintenance can repair the keeper from its cached HTML.
+        let hit: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT message_id FROM messages_fts WHERE messages_fts MATCH 'junction'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(hit.as_deref(), Some("sent@x"));
+        let result = store.search(&account.id, "junction").unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].message_id.as_str(), "sent@x");
+        assert_eq!(result.did_you_mean, None);
     }
 
     #[test]
@@ -11972,7 +12120,7 @@ mod tests {
     fn seed_split_messages(store: &Store, messages: &[Message]) {
         let tx = immediate_transaction(&store.conn).unwrap();
         for message in messages {
-            insert_new(&tx, message, &message_fingerprint(message), None).unwrap();
+            insert_new(&tx, message, &message_fingerprint(message), None, None).unwrap();
             copies::record(&tx, message).unwrap();
         }
         store.rethread_written(&tx, &account().id).unwrap();
