@@ -1533,7 +1533,7 @@ impl Pass<'_> {
         let outcome = match (source, target) {
             (Some(_), Some((target, bound))) => self.locate(
                 session,
-                &entry.message_id,
+                &outbox::move_message_id(self.store.connection(), self.account_id, entry)?,
                 target,
                 Some(bound),
                 taken,

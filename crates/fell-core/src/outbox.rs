@@ -1125,6 +1125,24 @@ fn move_source_id(
         .optional()?)
 }
 
+/// The server searches by the original Message-ID. The replay snapshot
+/// may predate binding the UID or separating a provisional echo.
+pub(crate) fn move_message_id(
+    conn: &Connection,
+    account: &AccountId,
+    entry: &OutboxEntry,
+) -> Result<String> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT coalesce(source_message_id, message_id) FROM server_outbox
+         WHERE account_id = ?1 AND id = ?2 AND kind = 'move'",
+        )?
+        .query_row(params![account.as_str(), entry.id], |row| row.get(0))
+        .optional()?
+        .or_else(|| entry.source_message_id.clone())
+        .unwrap_or_else(|| entry.message_id.clone()))
+}
+
 /// The server's raw name for a folder: its role's, else one a recorded copy
 /// came from. `None` leaves it to the server's LIST at replay.
 fn raw_name(
@@ -2378,6 +2396,7 @@ fn synced_reversal(store: &Store, account: &AccountId, entry: &OutboxEntry) -> R
             "SELECT CASE WHEN COUNT(*) = 1 THEN MAX(c.uid) END FROM message_copies c
              WHERE c.account_id = ?1 AND c.message_id = ?2 AND c.mailbox = ?3
                AND c.uidvalidity = ?4 AND c.uid >= ?5 AND c.uid < ?6
+               AND (?8 IS NULL OR coalesce(c.source_message_id, c.message_id) = ?8)
                AND NOT EXISTS (SELECT 1 FROM server_outbox o
                                WHERE o.account_id = c.account_id AND o.kind = 'move'
                                  AND ((o.state = 'pending' AND o.source_mailbox = ?7
@@ -2392,6 +2411,7 @@ fn synced_reversal(store: &Store, account: &AccountId, entry: &OutboxEntry) -> R
                 first,
                 end,
                 mailbox,
+                entry.source_message_id,
             ],
             |row| row.get(0),
         )?;

@@ -9908,6 +9908,10 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(entry.source_message_id.as_deref(), Some("echo@x"));
+        assert_eq!(
+            crate::outbox::move_message_id(&store.conn, &account.id, &entry).unwrap(),
+            "echo@x"
+        );
         // An older queue may only capture the original when replay binds the UID.
         store
             .conn
