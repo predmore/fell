@@ -78,10 +78,15 @@ clone_lock() {
       return 0
     fi
     pid=$(cat "$lock/pid" 2>/dev/null || true)
-    if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null; then
+    if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+      sleep 0.05
+    elif [[ -n $pid ]]; then
       rm -rf "$lock"
     else
-      sleep 0.05
+      # mkdir has won, but the pid file is not there yet. Reclaim only
+      # after the directory has sat empty, so we do not drop a live holder.
+      mtime=$(stat -f %m "$lock" 2>/dev/null || echo 0)
+      if [[ $(( $(date +%s) - mtime )) -ge 5 ]]; then rm -rf "$lock"; else sleep 0.05; fi
     fi
     i=$((i + 1))
   done
@@ -94,9 +99,15 @@ clone_record_port() {
   clone_lock || return 1
   port=$((base + 1))
   while grep -qsx "port=$port" "$STATE"/*/info; do port=$((port + 1)); done
-  mkdir -p "$STATE/$m" || status=1
-  if [[ $status -eq 0 ]]; then
-    printf 'machine=%s\ncheckout=%s\nport=%s\n' "$m" "$root" "$port" > "$STATE/$m/info" || status=1
+  if [[ -e $STATE/$m/info ]]; then
+    status=1
+  else
+    mkdir -p "$STATE/$m" || status=1
+    if [[ $status -eq 0 ]]; then
+      # pid lets gc leave this record alone until fell-dev clone exits.
+      printf 'machine=%s\ncheckout=%s\nport=%s\npid=%s\n' \
+        "$m" "$root" "$port" "$$" > "$STATE/$m/info" || status=1
+    fi
   fi
   rm -rf "${STATE:?}/.lock"
   [[ $status -eq 0 ]] || return 1
@@ -193,17 +204,25 @@ mac_main() {
       port=$(clone_record_port "$m" "$root" "$base_port") \
         || die "could not choose a VNC port"
       echo "cloning $BASE -> $m (copy-on-write)..."
-      if ! orb clone "$BASE" "$m" || ! orb start "$m" >/dev/null; then
-        orb delete -f "$m" >/dev/null 2>&1 || true
+      # A duplicate name fails here. Do not orb-delete: that VM may be the
+      # clone that already owns this name. Only drop the record we published.
+      if ! orb clone "$BASE" "$m"; then
         rm -rf "${STATE:?}/$m"
         die "could not clone $m"
+      fi
+      if ! orb start "$m" >/dev/null; then
+        orb delete -f "$m" >/dev/null 2>&1 || true
+        rm -rf "${STATE:?}/$m"
+        die "could not start $m"
       fi
       # The clone's user manager (linger) comes up a moment after it starts.
       orb -m "$m" bash -lc "
         sed -i 's/^port=.*/port=$port/' ~/.config/fell-dev/wayvnc.conf 2>/dev/null || true
         for _ in \$(seq 100); do systemctl --user is-system-running >/dev/null 2>&1 && break; sleep 0.1; done
         systemctl --user stop fell-dev-session 2>/dev/null || true" \
-        || { orb delete -f "$m"; rm -rf "${STATE:?}/$m"; die "could not prepare $m"; }
+        || { orb delete -f "$m" >/dev/null 2>&1 || true
+             rm -rf "${STATE:?}/$m"
+             die "could not prepare $m"; }
       echo "$m" > "$gd/fell-dev-machine"
       echo "$m is bound to $root; VNC on localhost:$port once the session is up" ;;
     destroy)
@@ -229,13 +248,17 @@ mac_main() {
         printf '%-28s %-8s %-6s %s\n' "$m" "$s" "$p" "$c"
       done ;;
     gc)
-      local f m c machines
+      local f m c machines pid
       # A failed listing must not read as "every clone is missing".
       machines=$(orb list -q) || die "could not list OrbStack machines; nothing deleted"
       for f in "$STATE"/*/info; do
         [[ -f $f ]] || continue
         m=$(sed -n 's/^machine=//p' "$f"); c=$(sed -n 's/^checkout=//p' "$f")
         clone_name "$m" || { echo "skipping $f: not a clone name: $m" >&2; continue; }
+        # fell-dev clone writes info before the VM exists. Leave that record
+        # while its process is still running.
+        pid=$(sed -n 's/^pid=//p' "$f")
+        if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
         if checkout_gone "$c" || ! grep -qx -- "$m" <<<"$machines"; then destroy "$m"; fi
       done
       forward "$BASE" prune ;;
