@@ -4630,7 +4630,7 @@ mod decode_tests {
                 let (declared, allow_remote, progress) = self.image;
                 let palette = super::super::theme::ThemeKind::Dark.palette();
                 let gallery = ImageGallery::default();
-                let markers = ListMarkerFont::new(window, window.text_style());
+                let markers = ListMarkerFont::new(window, window.text_style(), None);
                 let figure = Block::Image {
                     source: ImageSource::Remote {
                         url: URL.into(),
