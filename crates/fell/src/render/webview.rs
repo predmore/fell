@@ -2331,12 +2331,14 @@ mod tests {
         let ordered = html.replace("<ul>", "<ol>").replace("</ul>", "</ol>");
         let numbered = ordered.replace("<ol>", "<ol start='100'>");
         let spacer = html.replace("<ul>", "<div><br></div><ul>");
+        let reset = format!("<style>* {{ margin: 0 }}</style>{html}");
         let authored =
             format!("<style>ul {{ padding-inline-start: 52px; margin-top: 12px }}</style>{html}");
         for (source, indent, gap) in [
-            (&ordered, 24., 46.),
+            (&ordered, 40., 46.),
             (&numbered, 40., 46.),
             (&spacer, 24., 46.),
+            (&reset, 24., 22.),
             (&authored, 52., 34.),
         ] {
             let body = prepare(source);
