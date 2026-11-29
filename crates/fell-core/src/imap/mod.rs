@@ -25,15 +25,14 @@ pub(crate) use bodies::{BodyConnection, cancelled as body_fetch_cancelled, fetch
 pub(crate) use part_fetch::{
     CANCELLED as PART_FETCH_CANCELLED, fetch_part, fetch_provisional_part,
 };
+pub(crate) use rfc822::{
+    CidReferences, SNIPPET_BYTES, attachment_names, cap_snippet, has_attachment,
+    html_only_snippet_text, html_snippet_text, is_bidi_control, snippet as plain_snippet,
+};
 /// The parser sync stores fetched mail with, for tests that read back what
 /// Fell sends.
 #[cfg(test)]
-pub(crate) use rfc822::to_message;
-pub(crate) use rfc822::{
-    CidReferences, SNIPPET_BYTES, attachment_names, cap_snippet, has_attachment,
-    html_only_snippet_text, html_snippet_text, is_bidi_control, parts_from_raw,
-    parts_from_trusted_raw, snippet as plain_snippet,
-};
+pub(crate) use rfc822::{parts_from_raw, to_message};
 pub(crate) use stored_metadata::{fetch_internal_dates, fetch_reply_to};
 pub use structure::BodyStructure;
 

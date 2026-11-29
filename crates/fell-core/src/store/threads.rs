@@ -432,6 +432,70 @@ fn index_refs(
     Ok(())
 }
 
+/// A joined echo can have replies already placed on its temporary thread.
+/// Move those replies to the recovered side before the next thread union
+/// can treat their old assignment as evidence to join the two parents.
+pub(super) fn reseed_echo_replies(
+    conn: &Connection,
+    account_id: &AccountId,
+    mut moved: Vec<(MessageId, ThreadId)>,
+) -> Result<()> {
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let account = account_id.as_str();
+    // The parent that forced the split and some replies can share a delta.
+    // Include freshly written references in the reverse lookup.
+    let dirty = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.rowid, m.in_reply_to, m.references_header
+             FROM thread_dirty_rows d CROSS JOIN messages m ON m.rowid = d.rowid
+             WHERE m.account_id = ?1",
+        )?;
+        stmt.query_map([account], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (rowid, parent, references) in dirty {
+        index_refs(conn, account, rowid, parent.as_deref(), &references)?;
+    }
+    let mut replies = conn.prepare_cached(&format!(
+        "SELECT {THREADING_COLS} FROM messages
+         WHERE rowid IN (
+             SELECT r.child_rowid FROM message_refs r
+             WHERE r.account_id = ?1 AND r.ref_id IN (
+                 SELECT ?2 UNION ALL SELECT a.message_id FROM message_aliases a
+                 WHERE a.account_id = ?1 AND a.canonical_message_id = ?2
+             )
+         ) AND thread_id = ?3",
+    ))?;
+    let mut moved_rows = HashSet::new();
+    while let Some((parent, old_thread)) = moved.pop() {
+        let rows = replies
+            .query_map(
+                params![account, parent.as_str(), old_thread.as_str()],
+                threading_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in rows {
+            if header_parent(conn, account, &row)?.is_none_or(|found| found.id != parent) {
+                continue;
+            }
+            let next = initial_thread(conn, account_id, &row.headers)?;
+            if next != old_thread && moved_rows.insert(row.rowid) {
+                set_member_thread(conn, account, &row.headers.message_id, &next)?;
+                moved.push((row.headers.message_id, old_thread.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Re-resolve the rows `account_id`'s writes queued since the last pass, and
 /// the stored replies that name a queued Message-ID. Clears that account's
 /// queue. Other accounts' queued rows wait for their own pass.

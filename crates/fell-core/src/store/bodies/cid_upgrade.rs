@@ -403,6 +403,12 @@ pub(in crate::store) fn prepare_fetched(
     }))
 }
 
+pub(in crate::store) enum FetchedCid {
+    FullBody,
+    Recorded,
+    Stale,
+}
+
 /// Consume a CID-only answer for the list it was read against. If sync
 /// moved the list or its body changed while preparing the roles, leave the
 /// request queued so the next backfill can use the current copy and cache.
@@ -411,16 +417,20 @@ pub(in crate::store) fn apply_fetched(
     account: &AccountId,
     id: &str,
     prepared: Option<FetchedRepair>,
-) -> Result<bool> {
+) -> Result<FetchedCid> {
     if !queued(conn, account, id)? {
-        return Ok(prepared.is_some());
+        return Ok(if prepared.is_some() {
+            FetchedCid::Stale
+        } else {
+            FetchedCid::FullBody
+        });
     }
     let Some(mut prepared) = prepared.filter(|prepared| prepared.canonical == id) else {
-        return Ok(true);
+        return Ok(FetchedCid::Stale);
     };
     if let Some(repair) = &mut prepared.repair {
         if !repair.is_current(conn)? {
-            return Ok(true);
+            return Ok(FetchedCid::Stale);
         }
         repair.apply_roles(conn)?;
     }
@@ -429,5 +439,5 @@ pub(in crate::store) fn apply_fetched(
          WHERE account_id = ?1 AND message_id = ?2 AND refresh_cid_roles = 1",
         params![account.as_str(), id],
     )?;
-    Ok(true)
+    Ok(FetchedCid::Recorded)
 }

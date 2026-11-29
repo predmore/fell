@@ -11,6 +11,20 @@ const MAX_CLOCK_ATTEMPTS: i64 = 5;
 const MAX_UNCHECKED_ATTEMPTS: i64 = 5;
 const CLOCK_RETRY_SECONDS: i64 = 10 * 60;
 
+pub(super) fn preferred_copy_date(
+    stored: (i64, Option<bool>),
+    incoming: (i64, Option<bool>),
+    keep_list_date: bool,
+) -> (i64, Option<bool>) {
+    let keep_date = if incoming.1 == Some(true) && !keep_list_date && stored.0 > 0 {
+        // Compare two INTERNALDATEs only when their provenance is known.
+        stored.1 != Some(true) || stored.0 <= incoming.0
+    } else {
+        stored.0 != 0 && (keep_list_date || incoming.0 == 0)
+    };
+    if keep_date { stored } else { incoming }
+}
+
 /// A projected mailbox can link a copy using its identity alone. Only
 /// compare its arrival with a row already known to be using INTERNALDATE.
 pub(super) fn keep_earlier_linked_arrival(
@@ -22,6 +36,12 @@ pub(super) fn keep_earlier_linked_arrival(
     if !(1..=crate::latest_mail_date()).contains(&date) {
         return Ok(false);
     }
+    conn.prepare_cached(
+        "UPDATE list_echo_sources SET date_unix = ?3
+         WHERE account_id = ?1 AND message_id = ?2
+           AND date_from_arrival = 1 AND date_unix > ?3",
+    )?
+    .execute(params![account.as_str(), id.as_str(), date])?;
     Ok(conn
         .prepare_cached(
             "UPDATE messages SET date_unix = ?3

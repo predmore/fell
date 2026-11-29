@@ -1779,30 +1779,35 @@ pub(crate) fn settle(
     let tx = crate::store::immediate_transaction(store.connection())?;
     ensure_schema(&tx)?;
     let now = now_unix();
-    let live: Option<(i64, bool, bool, bool)> = tx
+    let live: Option<(i64, bool, bool, bool, String)> = tx
         .query_row(
-            "SELECT generation, flag_superseded, sent, state = 'pending' FROM server_outbox
+            "SELECT generation, flag_superseded, sent, state = 'pending', message_id FROM server_outbox
              WHERE id = ?1 AND (kind = 'move' OR state = 'pending')",
             params![entry.id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
     let current = enabled(&tx, account_id)?
         .then(|| generation(&tx, account_id))
         .transpose()?;
-    if Some(live.map_or(entry.generation, |(generation, ..)| generation)) != current {
+    if Some(
+        live.as_ref()
+            .map_or(entry.generation, |(generation, ..)| *generation),
+    ) != current
+    {
         tx.commit()?;
         return Ok(Settled::Stale);
     }
-    if matches!(live, Some((_, _, _, false))) || (live.is_none() && entry.kind != OutboxKind::Move)
+    if matches!(live, Some((_, _, _, false, _)))
+        || (live.is_none() && entry.kind != OutboxKind::Move)
     {
         tx.commit()?;
         return Ok(Settled::Retired);
     }
     let recovering = entry.kind.flag_name().is_some()
-        && matches!(live, Some((_, true, true, _)))
+        && matches!(live, Some((_, true, true, ..)))
         && matches!(outcome, Outcome::Retry { refused: false, .. });
-    if entry.kind.flag_name().is_some() && matches!(live, Some((_, true, _, _))) && !recovering {
+    if entry.kind.flag_name().is_some() && matches!(live, Some((_, true, ..))) && !recovering {
         tx.execute(
             "UPDATE server_outbox SET state = 'dropped', error = 'superseded', settled_unix = ?2
              WHERE id = ?1 AND state = 'pending'",
@@ -1902,6 +1907,11 @@ pub(crate) fn settle(
         )?;
     }
     let mut sent = entry.clone();
+    // Sync can split a tentative list join while this move is on the wire.
+    // Settle it against the copy's current row, as recorded by the split.
+    if let Some((.., message_id)) = live {
+        sent.message_id = message_id;
+    }
     sent.state = OutboxState::Done;
     sent.source_mailbox = Some(source_mailbox.to_string());
     sent.uidvalidity = Some(uidvalidity);
@@ -2175,12 +2185,12 @@ fn move_copy(conn: &Connection, account_id: &AccountId, sent: &OutboxEntry) -> R
         uidvalidity,
         uid
     ];
-    let (seen, flagged, keywords): (Option<bool>, Option<bool>, String) = conn
-        .query_row(
-            "SELECT seen, flagged, keywords FROM message_copies
+    let (seen, flagged, keywords, source_id): (Option<bool>, Option<bool>, String, Option<String>) =
+        conn.query_row(
+            "SELECT seen, flagged, keywords, source_message_id FROM message_copies
              WHERE account_id = ?1 AND mailbox = ?2 AND uidvalidity = ?3 AND uid = ?4",
             copy,
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
         .unwrap_or_default();
@@ -2216,8 +2226,8 @@ fn move_copy(conn: &Connection, account_id: &AccountId, sent: &OutboxEntry) -> R
     }
     // MOVE keeps the flags. The destination's MODSEQ comes from its mailbox.
     conn.execute(
-        "INSERT INTO message_copies (account_id, mailbox, uidvalidity, uid, message_id, folder, seen, flagged, keywords)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO message_copies (account_id, mailbox, uidvalidity, uid, message_id, folder, seen, flagged, keywords, source_message_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(account_id, mailbox, uidvalidity, uid) DO NOTHING",
         params![
             account_id.as_str(),
@@ -2229,6 +2239,7 @@ fn move_copy(conn: &Connection, account_id: &AccountId, sent: &OutboxEntry) -> R
             seen,
             flagged,
             keywords,
+            source_id,
         ],
     )?;
     conn.execute(
