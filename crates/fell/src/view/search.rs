@@ -401,6 +401,10 @@ impl Inbox {
                     self.rows.height,
                 ));
             } else if let Some((scroll, height)) = self.search_view.folder_scroll.take() {
+                // The search list was laid out in the pane as it is now; the
+                // stashed folder handle still has the size it had when the
+                // search opened, before any resize.
+                let viewport = self.list_viewport();
                 self.list_scroll = scroll;
                 // Density changed during the search: keep the same row at
                 // the top of the restored list, within its new end.
@@ -409,7 +413,7 @@ impl Inbox {
                         self.list_offset(),
                         (height, self.rows.height),
                         self.session.threads.len(),
-                        self.list_viewport(),
+                        viewport.or_else(|| self.list_viewport()),
                     );
                     self.set_list_offset(offset);
                 }
@@ -2370,6 +2374,14 @@ mod tests {
             restored_offset(-800.0, (spacious, compact), rows, None),
             -560.0
         );
+        // The window shrank or grew while the search showed: the bound is
+        // the pane now, not the 800 px it had when the search opened.
+        for current in [700.0, 900.0] {
+            assert_eq!(
+                restored_offset(end, (spacious, compact), rows, Some(current)),
+                -(rows as f32 * compact - current)
+            );
+        }
         // A folder shorter than the viewport rests at the top.
         assert_eq!(
             restored_offset(-100.0, (56.0, 80.0), 5, Some(viewport)),

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use fell_render::{RenderMode, WebMail, WebTextStyle};
+use fell_render::{RenderMode, WebHeightLimit, WebMail, WebTextStyle};
 use gpui::{
     AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Styled, Window, div, prelude::*, px, rgb,
@@ -21,7 +21,7 @@ use crate::mail_body::HtmlBody;
 use crate::model::Session;
 use crate::motion::{self, Motion, Transition};
 use crate::render::remote_images;
-use crate::render::webview::{self, RenderError, Snapshot, WebRequest};
+use crate::render::webview::{self, RenderError, Snapshot, WebOutput, WebRequest};
 use crate::scroll_anchor::ScrollAnchor;
 use crate::settings::ReadingDefaults;
 
@@ -186,7 +186,7 @@ struct MeasuredHeight {
     mail: Weak<WebMail>,
     width: i32,
     images: bool,
-    wide_device_scale: Option<f32>,
+    output: WebOutput,
     text: Option<WebTextStyle>,
     height: f32,
 }
@@ -196,7 +196,7 @@ impl MeasuredHeight {
         self.id == key.id
             && self.width == key.width
             && self.images == key.images
-            && self.wide_device_scale == key.wide_device_scale
+            && self.output.same_raster(key.output)
             && self.text == key.text
             && Weak::ptr_eq(&self.mail, &Arc::downgrade(&key.mail))
     }
@@ -212,13 +212,13 @@ struct Key {
     background: Option<u32>,
     text: Option<WebTextStyle>,
     images: bool,
-    wide_device_scale: Option<f32>,
+    output: WebOutput,
     folds_open: bool,
 }
 
 impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
-        self.same_page(other) && self.images == other.images
+        self.same_page(other) && self.images == other.images && self.output == other.output
     }
 }
 
@@ -236,7 +236,7 @@ impl Key {
             && self.scheme == other.scheme
             && self.background == other.background
             && self.text == other.text
-            && self.wide_device_scale == other.wide_device_scale
+            && self.output.same_raster(other.output)
             && (self.folds_open == other.folds_open || self.mail.mapped_history())
     }
 
@@ -248,8 +248,27 @@ impl Key {
 struct Cached {
     key: Key,
     picture: Option<Snapshot>,
-    too_wide: bool,
+    overflow: Option<RenderError>,
     image_failure: Option<remote_images::UnavailableImages>,
+}
+
+impl Cached {
+    fn same_raster(&self, key: &Key) -> bool {
+        // Only the Wide view eligibility of a fitted overflow depends on the
+        // output scale. Reuse successful fitted snapshots across displays.
+        self.key.same_raster(key) && (self.overflow.is_none() || self.key.output == key.output)
+    }
+
+    fn matches_snapshot(&self, key: &Key) -> bool {
+        self.key.images == key.images && self.same_raster(key)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ViewToggle {
+    Switch,
+    Wide,
+    WaitForSnapshot,
 }
 
 struct Pending {
@@ -292,10 +311,12 @@ struct Shown {
     image_consent: bool,
     native_wrapping: Option<NativeWrapping>,
     native_images: Option<native_images::Frame>,
+    native_position: Option<crate::scroll_anchor::NativeBodyPosition>,
 }
 
 struct NativeOverflow {
     width: i32,
+    output: WebOutput,
     text: Option<WebTextStyle>,
     too_wide: bool,
 }
@@ -362,6 +383,7 @@ impl Shown {
             image_consent: false,
             native_wrapping: None,
             native_images: None,
+            native_position: None,
         }
     }
 
@@ -607,6 +629,21 @@ impl Shown {
         };
         let prompt_progress = motion::progress(self.prompt_fade.as_ref(), now);
         let [incoming_alpha, outgoing_alpha] = self.prompt_opacities(prompt_progress, now);
+        let native_images = self.native_images.as_ref().map(|images| images.at(now));
+        let native_probes = self.native_position.as_ref().and_then(|position| {
+            if !matches!(self.body, Body::Native) || body_alpha[1] == 0. {
+                position.clear();
+                return None;
+            }
+            let images = native_images.as_ref()?;
+            position.frame(
+                (
+                    images.pictures.as_ref().map(Arc::downgrade),
+                    images.progress,
+                ),
+                images.loading || images.progress < 1.,
+            )
+        });
         Frame {
             body: self.body.clone(),
             pan_left: self.pan_left,
@@ -653,7 +690,8 @@ impl Shown {
                     .placeholder_resize
                     .is_some_and(|(_, resize)| resize.running(now)),
             image_consent: self.image_consent,
-            native_images: self.native_images.as_ref().map(|images| images.at(now)),
+            native_images,
+            native_probes,
         }
     }
 
@@ -753,6 +791,7 @@ pub(super) struct Frame {
     placeholder_resizing: bool,
     pub image_consent: bool,
     native_images: Option<native_images::Frame>,
+    pub native_probes: Option<crate::scroll_anchor::NativeBodyProbes>,
 }
 
 impl Frame {
@@ -849,8 +888,9 @@ enum Prompt {
     Native {
         always: bool,
     },
-    RasterTooWide {
+    RasterTooLarge {
         always: bool,
+        load_images: bool,
     },
     NativeUnavailable {
         verified: bool,
@@ -1018,9 +1058,10 @@ impl Reader {
                 inset: body.suggested == RenderMode::Web,
             }),
             images,
-            wide_device_scale: self
-                .showing_wide(&message.id, body)
-                .then_some(self.device_scale.max(1.)),
+            output: WebOutput {
+                wide: self.showing_wide(&message.id, body),
+                scale: self.device_scale.max(1.),
+            },
             folds_open: background.is_none() && folds_open && body.folded.has_folds(),
         }
     }
@@ -1180,27 +1221,43 @@ impl Reader {
     fn entry(&self, key: &Key) -> Option<&Cached> {
         self.cache
             .iter()
-            .find(|cached| cached.key.matches_snapshot(key))
+            .find(|cached| cached.matches_snapshot(key))
     }
 
-    fn too_wide(&self, key: &Key) -> bool {
+    fn view_toggle(&self, key: &Key, waiting_for_web: bool) -> ViewToggle {
         if let Some(entry) = self
             .entry(key)
-            .or_else(|| self.cache.iter().find(|cached| cached.key.same_raster(key)))
+            .or_else(|| self.cache.iter().find(|cached| cached.same_raster(key)))
         {
-            return entry.too_wide;
+            return if entry.overflow == Some(RenderError::TooWide) {
+                ViewToggle::Wide
+            } else {
+                ViewToggle::Switch
+            };
         }
-        if let Some(shown) = self.shown.get(&key.id)
+        if !waiting_for_web
+            && let Some(shown) = self.shown.get(&key.id)
             && Weak::ptr_eq(&shown.mail, &Arc::downgrade(&key.mail))
             && let Some(overflow) = &shown.native_overflow
             && overflow.width == key.width
+            && overflow.output == key.output
             && overflow.text == key.text
         {
-            return overflow.too_wide;
+            return if overflow.too_wide {
+                ViewToggle::Wide
+            } else {
+                ViewToggle::Switch
+            };
         }
-        key.mail
-            .estimated_height_with_style(key.width as f32, key.text.as_ref())
-            .is_none()
+        match key
+            .mail
+            .snapshot_height(key.width as f32, key.text.as_ref())
+        {
+            Err(WebHeightLimit::Width) => ViewToggle::Wide,
+            // Wait for WebKit's raster check without changing the sender's preference.
+            Err(WebHeightLimit::ClippedWidth) if waiting_for_web => ViewToggle::WaitForSnapshot,
+            _ => ViewToggle::Switch,
+        }
     }
 
     fn image(&self, key: &Key) -> Option<(Snapshot, Key)> {
@@ -1285,7 +1342,7 @@ impl Reader {
         });
         while self.cache.len() > CACHE_SIZE {
             let evict = self.cache.iter().position(|cached| {
-                !wanted.iter().any(|key| key.matches_snapshot(&cached.key))
+                !wanted.iter().any(|key| cached.matches_snapshot(key))
                     && cached.picture.as_ref().is_none_or(|picture| {
                         !self.shown.values().any(|shown| shown.holds(&picture.image))
                     })
@@ -1343,11 +1400,9 @@ impl Reader {
         cx: &mut Context<Inbox>,
         render: impl FnOnce(WebRequest) -> F + 'static,
     ) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.key.matches_snapshot(&key))
-        {
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.key.matches_snapshot(&key) && pending.key.output == key.output
+        }) {
             return;
         }
         self.pending = None;
@@ -1358,7 +1413,7 @@ impl Reader {
         let task = cx.spawn(async move |this, cx| {
             let width = fetch.width;
             let background = fetch.background;
-            let wide_device_scale = fetch.wide_device_scale;
+            let output = fetch.output;
             if fetch.mail.has_grouped_layouts() {
                 let mail = fetch.mail.clone();
                 if cx
@@ -1393,7 +1448,7 @@ impl Reader {
                 html,
                 width,
                 background,
-                wide_device_scale,
+                output,
             })
             .await;
             let _ = this.update(cx, |inbox, cx| {
@@ -1406,16 +1461,16 @@ impl Reader {
                     return;
                 }
                 reader.pending = None;
-                let (picture, too_wide) = match picture {
-                    Ok(picture) => (picture, false),
-                    Err(RenderError::TooWide) => (None, true),
+                let (picture, overflow) = match picture {
+                    Ok(picture) => (picture, None),
                     Err(RenderError::Superseded) => {
                         cx.notify();
                         return;
                     }
+                    Err(error) => (None, Some(error)),
                 };
                 if let Some(log) = &inbox.frames {
-                    if too_wide {
+                    if overflow.is_some() {
                         log.borrow_mut().note("web_too_wide", 1.0);
                     } else if picture.is_some() {
                         log.borrow_mut().note("web_snapshot", 1.0);
@@ -1424,7 +1479,7 @@ impl Reader {
                 reader.cache.push_back(Cached {
                     key: install,
                     picture,
-                    too_wide,
+                    overflow,
                     image_failure,
                 });
                 cx.notify();
@@ -1583,7 +1638,7 @@ impl Reader {
                         mail: Arc::downgrade(&key.mail),
                         width: key.width,
                         images: key.images,
-                        wide_device_scale: key.wide_device_scale,
+                        output: key.output,
                         text: key.text.clone(),
                         height,
                     });
@@ -1616,32 +1671,36 @@ impl Reader {
                 .then(|| self.retry_until(&key))
                 .flatten()
                 .filter(|until| real < *until || entry.is_none());
-            let mut too_wide = entry.is_some_and(|entry| entry.too_wide);
+            let overflow = entry.and_then(|entry| entry.overflow);
+            let too_wide = overflow == Some(RenderError::TooWide);
             let failed = web_retry.is_none() && entry.is_some_and(|entry| entry.picture.is_none());
             let image = (web && !failed && !grouped && web_retry.is_none())
                 .then(|| self.image(&key))
                 .flatten();
             let large = key.mail.source_bytes() > webview::LARGE_HTML_BYTES;
-            let placeholder_height = if web && !failed && image.is_none() {
+            let estimate = if web && !failed && image.is_none() {
                 if let Some(measured) = self.measured.iter().find(|measured| measured.matches(&key))
                 {
-                    Some(measured.height)
+                    Some(Ok(measured.height))
                 } else {
-                    key.mail
-                        .estimated_height_with_style(width as f32, key.text.as_ref())
-                        .map(|height| {
-                            if height >= webview::SNAPSHOT_HEIGHT_LIMIT as f32 {
-                                height + crate::render::CLIP_NOTICE_HEIGHT
-                            } else {
-                                height.max(48.)
-                            }
-                        })
+                    Some(
+                        key.mail
+                            .snapshot_height(width as f32, key.text.as_ref())
+                            .map(|height| {
+                                if height >= webview::SNAPSHOT_HEIGHT_LIMIT as f32 {
+                                    height + crate::render::CLIP_NOTICE_HEIGHT
+                                } else {
+                                    height.max(48.)
+                                }
+                            }),
+                    )
                 }
             } else {
                 None
             };
-            too_wide |= web
-                && key.wide_device_scale.is_none()
+            let placeholder_height = estimate.and_then(Result::ok);
+            let predicted_fallback = web
+                && !key.output.wide
                 && entry.is_none()
                 && image.is_none()
                 && placeholder_height.is_none();
@@ -1649,14 +1708,17 @@ impl Reader {
             // the pane width while the worker confirms the document width.
             let wait = placeholder_height.is_some() && !large;
             let stored = placeholder_height.is_some() && large;
-            let check_native = !web && index == cursor && key.wide_device_scale.is_none();
-            let offer_wide = key.wide_device_scale.is_none()
-                && (too_wide || check_native && self.too_wide(&key));
+            let check_native = !web && index == cursor && !key.output.wide;
+            let offer_wide = !key.output.wide
+                && (too_wide
+                    || predicted_fallback && estimate == Some(Err(WebHeightLimit::Width))
+                    || check_native && self.view_toggle(&key, false) == ViewToggle::Wide);
             let verified = self.verified(body, key.sender.as_deref());
             let always = verified && self.known_sender(key.sender.as_deref()).1;
+            let width_fallback = overflow.is_some() || predicted_fallback;
             let native = !web
                 || entry.is_some_and(|entry| entry.picture.is_none())
-                || (too_wide && self.native_images.has_download(&key));
+                || (width_fallback && self.native_images.has_download(&key));
             let has_native_images = !body.remote_images.is_empty();
             let native_consent = native && has_native_images && key.images;
             let visible = visible.get(index).copied().unwrap_or(false);
@@ -1674,20 +1736,28 @@ impl Reader {
             } else {
                 web_retry
             };
-            let prompt = if too_wide && key.wide_device_scale.is_some() {
-                Some(Prompt::RasterTooWide { always })
+            let prompt = if too_wide && key.output.wide {
+                Some(Prompt::RasterTooLarge {
+                    always,
+                    load_images: false,
+                })
+            } else if overflow == Some(RenderError::TooLarge) && !native_consent {
+                Some(Prompt::RasterTooLarge {
+                    always,
+                    load_images: has_native_images && !key.images,
+                })
             } else if retry_until.is_some() {
                 Some(Prompt::Retrying)
-            } else if web && failed && !too_wide {
+            } else if web && failed && !width_fallback {
                 // Native images can still render in the fallback, and the
                 // failure notice keeps the action to retry the web view.
                 self.image_prompt(&key, true, verified, always)
             } else if native_consent {
                 Some(self.native_images.prompt(&key, verified, always))
-            } else if too_wide && has_native_images && key.images {
+            } else if width_fallback && has_native_images && key.images {
                 Some(Prompt::Loading { verified, always })
             } else {
-                self.image_prompt(&key, web && !too_wide, verified, always)
+                self.image_prompt(&key, web && !width_fallback, verified, always)
             };
 
             let mail = Arc::downgrade(&key.mail);
@@ -1712,12 +1782,14 @@ impl Reader {
             if check_native
                 && shown.native_overflow.as_ref().is_none_or(|prior| {
                     prior.width != key.width
+                        || prior.output != key.output
                         || prior.text != key.text
                         || prior.too_wide != offer_wide
                 })
             {
                 shown.native_overflow = Some(NativeOverflow {
                     width: key.width,
+                    output: key.output,
                     text: key.text.clone(),
                     too_wide: offer_wide,
                 });
@@ -1731,8 +1803,11 @@ impl Reader {
             }
             shown.native_images = has_native_images.then(|| {
                 self.native_images
-                    .frame(&key, key.images && (native || too_wide))
+                    .frame(&key, key.images && (native || width_fallback))
             });
+            if body.has_unsized_remote_images && key.images {
+                shown.native_position.get_or_insert_with(Default::default);
+            }
             let resume = self.continue_at.get_mut(&message.id);
             let prewarm = index == cursor
                 && visible
@@ -1793,8 +1868,7 @@ impl Reader {
             } else if web
                 && !failed
                 && shown.picture_key.as_ref().is_some_and(|picture| {
-                    (picture.same_raster(&key)
-                        || picture.wide_device_scale.is_some() && key.wide_device_scale.is_some())
+                    (picture.same_raster(&key) || picture.output.wide && key.output.wide)
                         && (!picture.images || key.images)
                 })
             {
@@ -2146,17 +2220,24 @@ impl Inbox {
                 cx.notify();
                 return;
             }
-            if self.painted_reader.is_some_and(|reader| {
+            let toggle = self.painted_reader.map_or(ViewToggle::Switch, |reader| {
                 let width = reader.columns.header.width.round().clamp(1., 1600.) as i32;
+                let open = self.session.is_open(id);
                 let key = self.web_mail.key(
                     &self.session.messages[index],
                     &body,
                     &self.theme,
                     width,
-                    self.session.is_open(id),
+                    open,
                 );
-                self.web_mail.too_wide(&key)
-            }) {
+                let waiting_for_web = Reader::can_snapshot(&body, open)
+                    && self.web_mail.prefers_web(id, key.sender.as_deref(), &body);
+                self.web_mail.view_toggle(&key, waiting_for_web)
+            });
+            if toggle == ViewToggle::WaitForSnapshot {
+                return;
+            }
+            if toggle == ViewToggle::Wide {
                 self.web_mail.clear_native_override(id);
                 self.web_mail
                     .wide_for
@@ -2396,11 +2477,21 @@ fn prompt_layer(
             Some(("Web view", Action::ToggleWebView)),
             always.then_some(("Revoke", Action::BlockSenderImages)),
         ),
-        Prompt::RasterTooWide { always } => (
-            "Page too wide to render · showing simple view".into(),
-            None,
-            always.then_some(("Revoke", Action::BlockSenderImages)),
-        ),
+        Prompt::RasterTooLarge {
+            always,
+            load_images,
+        } => {
+            let label = if *load_images && width < 480. * text_scale {
+                "Page too large · Simple view"
+            } else {
+                "Page too large to render · showing simple view"
+            };
+            (
+                label.into(),
+                load_images.then_some(("Load images", Action::AllowMessageImages)),
+                always.then_some(("Revoke", Action::BlockSenderImages)),
+            )
+        }
         Prompt::NativeUnavailable {
             verified,
             always,
@@ -2767,7 +2858,7 @@ mod tests {
                 inbox.web_mail.cache.push_back(Cached {
                     key: key.clone(),
                     picture: Some(snapshot()),
-                    too_wide: false,
+                    overflow: None,
                     image_failure: None,
                 });
             }
@@ -2910,7 +3001,7 @@ mod tests {
                 inbox.web_mail.cache.push_back(Cached {
                     key,
                     picture: Some(picture),
-                    too_wide: false,
+                    overflow: None,
                     image_failure: None,
                 });
                 inbox
@@ -3023,7 +3114,7 @@ mod tests {
                 inbox.web_mail.cache.push_back(Cached {
                     key,
                     picture: Some(picture),
-                    too_wide: false,
+                    overflow: None,
                     image_failure: None,
                 });
                 if loads_images {
@@ -3098,7 +3189,7 @@ mod tests {
             text: None,
             folds_open: false,
             images: false,
-            wide_device_scale: None,
+            output: WebOutput::FITTED,
         };
         let second_key = Key {
             id: "second-account".into(),
@@ -3558,7 +3649,7 @@ mod tests {
             reader.cache.push_back(Cached {
                 key: closed,
                 picture: Some(picture),
-                too_wide: false,
+                overflow: None,
                 image_failure: None,
             });
             for open in [false, true, false] {
@@ -3775,7 +3866,7 @@ mod tests {
                 width,
                 false,
             );
-            assert!(key.wide_device_scale.is_some() && key.images);
+            assert!(key.output.wide && key.images);
             assert!(
                 inbox
                     .web_mail
@@ -3791,7 +3882,7 @@ mod tests {
             inbox.web_mail.cache.push_back(Cached {
                 key: key.clone(),
                 picture: Some(picture.clone()),
-                too_wide: false,
+                overflow: None,
                 image_failure: None,
             });
             let painted = frame(inbox, cx);
@@ -3842,14 +3933,14 @@ mod tests {
             inbox.web_mail.cache.push_back(Cached {
                 key,
                 picture: None,
-                too_wide: true,
+                overflow: Some(RenderError::TooWide),
                 image_failure: None,
             });
             let refused = frame(inbox, cx);
             assert!(matches!(refused.body, Body::Native));
             assert!(matches!(
                 refused.prompt.unwrap().incoming,
-                Some(Prompt::RasterTooWide { .. })
+                Some(Prompt::RasterTooLarge { .. })
             ));
 
             inbox.web_mail.close_thread();
@@ -3857,6 +3948,167 @@ mod tests {
             assert_eq!(inbox.web_mail.known_sender(Some(&address)).0, None);
             assert!(matches!(frame(inbox, cx).body, Body::Native));
         });
+    }
+
+    #[test]
+    fn a_page_over_the_raster_limit_can_load_images_in_simple_view() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            let message = &mut inbox.session.messages[0];
+            let body = Arc::new(crate::mail_body::prepare_html(
+                "<table role='presentation' width='600'><tr><td style='height:10000px'>\
+                 <img src='https://dispatch.test/story.jpg'>Story</td></tr></table>",
+                &[("Precedence".into(), "bulk".into())],
+            ));
+            assert!(!body.remote_images.is_empty());
+            message.rich = Rich::Html(body.clone());
+            let id = message.id.clone();
+            let sender = sender_address(&message.email).unwrap();
+            inbox
+                .web_mail
+                .preferences
+                .insert(sender, (Some(true), false));
+            let width = 432.;
+            let key = inbox
+                .web_mail
+                .key(message, &body, &inbox.theme, width as i32, false);
+            let refusal = |images| Cached {
+                key: Key {
+                    images,
+                    ..key.clone()
+                },
+                picture: None,
+                overflow: Some(RenderError::TooLarge),
+                image_failure: None,
+            };
+            inbox.web_mail.cache.push_back(refusal(false));
+            let frame = |inbox: &mut Inbox, cx: &mut Context<Inbox>| {
+                let now = Instant::now();
+                inbox
+                    .web_mail
+                    .frames(
+                        &inbox.session.messages,
+                        (Some(0), &[true, true], &HashSet::new()),
+                        &inbox.theme,
+                        width,
+                        (Motion::new(false), now, now),
+                        cx,
+                    )
+                    .remove(&id)
+                    .unwrap()
+            };
+            let blocked = frame(inbox, cx);
+            assert!(matches!(blocked.body, Body::Native));
+            assert_eq!(blocked.view_action(width), None);
+            assert!(matches!(
+                blocked.prompt.unwrap().incoming,
+                Some(Prompt::RasterTooLarge {
+                    load_images: true,
+                    ..
+                })
+            ));
+
+            inbox.html_reading_action(&id, Action::AllowMessageImages, cx);
+            inbox.web_mail.cache.push_back(refusal(true));
+            let allowed = frame(inbox, cx);
+            assert!(matches!(allowed.body, Body::Native));
+            assert!(matches!(
+                allowed.prompt.unwrap().incoming,
+                Some(Prompt::Loading { .. })
+            ));
+            assert!(inbox.web_mail.native_images.awaiting());
+        });
+    }
+
+    #[test]
+    fn tall_overflow_waits_for_webkit_before_toggling_or_offering_wide_view() {
+        let key = Key {
+            id: "newsletter".into(),
+            sender: None,
+            mail: Arc::new(WebMail::prepare(
+                "<div style='width:600px;height:10000px'>Newsletter</div>",
+            )),
+            width: 432,
+            scheme: "light",
+            background: Some(0xffffff),
+            text: None,
+            folds_open: false,
+            images: false,
+            output: WebOutput::FITTED,
+        };
+        let mut reader = Reader::default();
+        assert_eq!(reader.view_toggle(&key, false), ViewToggle::Switch);
+        assert_eq!(reader.view_toggle(&key, true), ViewToggle::WaitForSnapshot);
+
+        let larger_scale = Key {
+            output: WebOutput {
+                wide: false,
+                scale: 2.,
+            },
+            ..key.clone()
+        };
+        reader.cache.push_back(Cached {
+            key: key.clone(),
+            picture: None,
+            overflow: Some(RenderError::TooWide),
+            image_failure: None,
+        });
+        assert_eq!(reader.view_toggle(&key, true), ViewToggle::Wide);
+        assert!(reader.entry(&larger_scale).is_none());
+        assert_eq!(
+            reader.view_toggle(&larger_scale, true),
+            ViewToggle::WaitForSnapshot
+        );
+
+        reader.cache.push_back(Cached {
+            key: larger_scale.clone(),
+            picture: None,
+            overflow: Some(RenderError::TooLarge),
+            image_failure: None,
+        });
+        assert_eq!(reader.view_toggle(&larger_scale, true), ViewToggle::Switch);
+        assert_eq!(reader.view_toggle(&larger_scale, false), ViewToggle::Switch);
+        assert_eq!(reader.view_toggle(&key, true), ViewToggle::Wide);
+    }
+
+    #[test]
+    fn a_fitted_snapshot_stays_cached_when_the_display_scale_changes() {
+        let key = Key {
+            id: "newsletter".into(),
+            sender: None,
+            mail: Arc::new(WebMail::prepare("<p>Newsletter</p>")),
+            width: 432,
+            scheme: "light",
+            background: Some(0xffffff),
+            text: None,
+            folds_open: false,
+            images: false,
+            output: WebOutput::FITTED,
+        };
+        let mut reader = Reader::default();
+        let picture = snapshot();
+        reader.cache.push_back(Cached {
+            key: key.clone(),
+            picture: Some(picture.clone()),
+            overflow: None,
+            image_failure: None,
+        });
+        let larger_scale = Key {
+            output: WebOutput {
+                wide: false,
+                scale: 2.,
+            },
+            ..key
+        };
+        assert!(
+            reader
+                .next_snapshot(std::slice::from_ref(&larger_scale))
+                .is_none()
+        );
+        assert_eq!(
+            reader.image(&larger_scale).unwrap().0.image.id,
+            picture.image.id
+        );
     }
 
     #[test]
@@ -3871,7 +4123,7 @@ mod tests {
             text: None,
             folds_open: false,
             images: false,
-            wide_device_scale: None,
+            output: WebOutput::FITTED,
         };
         let allowed = Key {
             images: true,
@@ -3882,13 +4134,13 @@ mod tests {
             Cached {
                 key: blocked.clone(),
                 picture: Some(snapshot()),
-                too_wide: false,
+                overflow: None,
                 image_failure: None,
             },
             Cached {
                 key: allowed.clone(),
                 picture: None,
-                too_wide: false,
+                overflow: None,
                 image_failure: None,
             },
         ]);
@@ -3911,13 +4163,13 @@ mod tests {
             text: None,
             folds_open: false,
             images: false,
-            wide_device_scale: None,
+            output: WebOutput::FITTED,
         };
         let mut reader = Reader::default();
         reader.cache.push_back(Cached {
             key: key.clone(),
             picture: None,
-            too_wide: false,
+            overflow: None,
             image_failure: None,
         });
         assert!(matches!(
@@ -3942,7 +4194,7 @@ mod tests {
             reader.cache.push_back(Cached {
                 key,
                 picture: None,
-                too_wide: false,
+                overflow: None,
                 image_failure: None,
             });
             let now = Instant::now();
@@ -3982,7 +4234,7 @@ mod tests {
             text: None,
             folds_open: false,
             images: false,
-            wide_device_scale: None,
+            output: WebOutput::FITTED,
         };
         let mut reader = Reader::default();
         let held = snapshot();
@@ -3999,7 +4251,7 @@ mod tests {
         reader.cache.push_back(Cached {
             key: key.clone(),
             picture: Some(held.clone()),
-            too_wide: false,
+            overflow: None,
             image_failure: None,
         });
         reader.cache.extend((0..CACHE_SIZE).map(|id| Cached {
@@ -4008,7 +4260,7 @@ mod tests {
                 ..key.clone()
             },
             picture: Some(snapshot()),
-            too_wide: false,
+            overflow: None,
             image_failure: None,
         }));
         let mut released = Vec::new();
@@ -4193,7 +4445,7 @@ mod tests {
             inbox.web_mail.cache.push_back(Cached {
                 key: key.clone(),
                 picture: Some(image.clone()),
-                too_wide: false,
+                overflow: None,
                 image_failure: None,
             });
             for n in 0..CACHE_SIZE {
@@ -4204,7 +4456,7 @@ mod tests {
                 inbox.web_mail.cache.push_back(Cached {
                     key,
                     picture: None,
-                    too_wide: false,
+                    overflow: None,
                     image_failure: None,
                 });
             }

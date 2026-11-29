@@ -71,8 +71,9 @@ use crate::render::reading_measure;
 use crate::reply_check::{ReplyCheck, ReplyChecks};
 use crate::row_widths::{self, RowFrame, RowWidths};
 use crate::scroll_anchor::{
-    Continuation, LandingGlide, LandingHold, LayoutProbe, LayoutSlot, MessageProbes, ReaderLanding,
-    Reveal, RevealPhase, ScrollAnchor, clamped_offset,
+    Continuation, LandingGlide, LandingHold, LayoutProbe, LayoutSlot, MessageProbes,
+    NativeBlockProbes, NativeBodyProbes, NativeScrollHold, ReaderLanding, Reveal, RevealPhase,
+    ScrollAnchor, clamped_offset,
 };
 use crate::store_actor::StoreClient;
 use crate::sync_worker::{self, SyncEvent, SyncHandle};
@@ -876,6 +877,7 @@ struct Inbox {
     reader_links: reader_links::ReaderLinks,
     list_scroll: UniformListScrollHandle,
     conv_scroll: ScrollHandle,
+    native_scroll_adjustment: Rc<Cell<Option<gpui::Pixels>>>,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1172,6 +1174,7 @@ impl Inbox {
             theme,
             list_scroll: UniformListScrollHandle::new(),
             conv_scroll: ScrollHandle::new(),
+            native_scroll_adjustment: Rc::default(),
             preview_padding: false,
             preview_laid_out: false,
             preview_card_height: Rc::default(),
@@ -3054,6 +3057,7 @@ impl Inbox {
     /// Offsets land on whole device pixels, so text stays crisp and its
     /// glyphs come from the atlas instead of being rasterized again.
     fn advance_glides(&mut self, now: Instant, scale: f32) {
+        self.apply_native_scroll_adjustment();
         if let Some(glide) = self.motion.list_glide {
             self.set_list_offset(motion::snap(glide.value(now), scale));
             if !glide.running(now) {
@@ -3076,6 +3080,7 @@ impl Inbox {
         if let Some(opening) = &mut self.opening_reader {
             opening.title = None;
         }
+        self.apply_native_scroll_adjustment();
         self.reveal.cancel_pending();
         self.setup_exit = None;
         let now = self.motion.clock.now();
@@ -3180,6 +3185,17 @@ impl Inbox {
         self.dragging = false;
         if std::mem::take(&mut self.dragged) {
             self.save_dragged_split(cx);
+        }
+    }
+
+    fn apply_native_scroll_adjustment(&mut self) {
+        let Some(adjustment) = self.native_scroll_adjustment.take() else {
+            return;
+        };
+        let adjustment = f32::from(adjustment);
+        if let Some(glide) = &mut self.motion.conv_glide {
+            glide.from += adjustment;
+            glide.to += adjustment;
         }
     }
 
@@ -6127,6 +6143,7 @@ impl Inbox {
     }
 
     fn invalidate_conversation_layout(&mut self) {
+        self.native_scroll_adjustment.set(None);
         self.body_refresh = BodyRefresh::default();
         self.note_visit = None;
         self.instant_conversation_scroll = false;
@@ -6398,6 +6415,7 @@ impl Inbox {
     }
 
     fn glide_conversation_for(&mut self, offset: f32, to: f32, duration: Duration, reach: f32) {
+        self.apply_native_scroll_adjustment();
         let from = self.motion.glide_from_conversation(offset);
         let x = self.conv_scroll.offset().x;
         self.conv_scroll.set_offset(point(x, px(to)));
@@ -6845,6 +6863,7 @@ impl Render for Inbox {
             newest_height: self.preview_card_height.clone(),
         });
         let first_preview_layout = self.first_preview_layout(panes.1);
+        let mut held_header = None;
         let anchor = if viewing_note {
             // Keep the note's top while message bodies finish loading.
             if self.motion.conv_glide.is_none() {
@@ -6855,7 +6874,11 @@ impl Render for Inbox {
         } else {
             self.growing_body_landing(now)
                 .or(arrival_anchor)
-                .or_else(|| self.hold_landing())
+                .or_else(|| {
+                    let anchor = self.hold_landing()?;
+                    held_header = self.landing.position();
+                    Some(anchor)
+                })
                 .or(first_preview_layout)
                 .or_else(|| {
                     anchor.or(note_anchor).map(|mut anchor| {
@@ -7010,6 +7033,26 @@ impl Render for Inbox {
                 1.
             }
         });
+        let native_bodies: Vec<_> = web
+            .values()
+            .filter_map(|frame| frame.native_probes.clone())
+            .collect();
+        let native_scroll = (!native_bodies.is_empty()).then(|| NativeScrollHold {
+            bodies: native_bodies,
+            glide_adjustment: self
+                .motion
+                .conv_glide
+                .as_ref()
+                .map(|_| self.native_scroll_adjustment.clone()),
+            held_header,
+            keep_position: reader_current
+                && preview_current
+                && self.conv_layout_current
+                && !viewing_note
+                && !reveal_attachment
+                && reflow.is_none()
+                && (!scrolling_to_target || self.reveal == (Reveal::Reading { selected: false })),
+        });
         let conv = ConvFrame {
             warm_card: None,
             opening_card: opening_title.map(|_| OpeningCard {
@@ -7030,6 +7073,7 @@ impl Render for Inbox {
             }),
             account_opacity: self.account_reader_opacity(real, now),
             web,
+            native_scroll,
             continuation_key,
             syncing: self.pending_bodies.downloading(&self.session.sync),
             missing_fade: self.pending_bodies.fade(now),
@@ -7312,7 +7356,7 @@ impl Render for Inbox {
             leaving.push(
                 overlay_card(
                     &self.session,
-                    (opacity, 0.0),
+                    (opacity.surface, 0.0),
                     false,
                     PickerCard {
                         choices: &layer.picker_choices,
@@ -7320,6 +7364,7 @@ impl Render for Inbox {
                         target: layer.folder_target.as_deref(),
                         mark_opacity: layer.label_marks,
                         merge_feedback: 0.,
+                        content_opacity: opacity.content,
                     },
                 )
                 .into_any_element(),
@@ -7337,6 +7382,7 @@ impl Render for Inbox {
                     target: self.session.folder_target().as_deref(),
                     mark_opacity: self.motion.label_marks(now),
                     merge_feedback,
+                    content_opacity: 1.,
                 },
             )
         });
@@ -7641,6 +7687,7 @@ struct ConvFrame {
     account_opacity: Option<f32>,
     web: HashMap<String, web_mail::Frame>,
     continuation_key: Option<(String, String)>,
+    native_scroll: Option<NativeScrollHold>,
     agent_note: Option<agent_notes::NoteFrame>,
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
@@ -8859,17 +8906,27 @@ fn thread_list(
                         &theme_for_rows,
                         px(theme_for_rows.ui_px - 1.),
                     );
-                    inbox
+                    // Departing rows still draw the same date column while
+                    // they are held by the picker or fading out.
+                    let departing = inbox
+                        .motion
+                        .list
+                        .iter()
+                        .flat_map(ListShift::ghosts)
+                        .map(|ghost| &ghost.row.row);
+                    let measured = inbox
                         .session
                         .threads
                         .iter()
+                        .chain(departing)
                         .map(|row| thread_date(row, now))
                         .collect::<HashSet<_>>()
                         .iter()
                         .map(|date| {
                             line_px_with_style(window, &style, date, FontWeight::NORMAL).ceil()
                         })
-                        .fold(0., f32::max)
+                        .fold(0., f32::max);
+                    inbox.row_widths.keep_date_slot(list_width, measured)
                 });
                 let frame_now = inbox.frame_now;
                 let now = inbox
@@ -12215,15 +12272,18 @@ fn conversation(
                     note.into_iter().chain(messages),
                     scroll,
                     hold,
-                    leaving
-                        .is_none()
-                        .then(|| {
-                            frame.web.values().find_map(|web| {
-                                web.continuation.clone().map(BodyLanding::Continuation)
+                    (
+                        leaving
+                            .is_none()
+                            .then(|| {
+                                frame.web.values().find_map(|web| {
+                                    web.continuation.clone().map(BodyLanding::Continuation)
+                                })
                             })
-                        })
-                        .flatten()
-                        .or_else(|| chip_probe.map(BodyLanding::Attachment)),
+                            .flatten()
+                            .or_else(|| chip_probe.map(BodyLanding::Attachment)),
+                        frame.native_scroll.clone(),
+                    ),
                     padding.map(|padding| padding.viewport),
                     arrival,
                     frame.frames.clone(),
@@ -12314,7 +12374,7 @@ fn conversation_body(
     children: impl IntoIterator<Item = gpui::AnyElement>,
     scroll: Option<ScrollHandle>,
     hold: Option<MessageProbes>,
-    landing: Option<BodyLanding>,
+    (landing, native): (Option<BodyLanding>, Option<NativeScrollHold>),
     preview_viewport: Option<gpui::Pixels>,
     arrival: f32,
     frames: Option<SharedFrameLog>,
@@ -12345,16 +12405,22 @@ fn conversation_body(
         .when(arrival < 1.0, |body| body.opacity(arrival))
         .children(children)
         .into_any_element();
-    match (scroll, hold, landing) {
-        (Some(scroll), _, Some(BodyLanding::Continuation(continuation))) => {
-            LandingHold::continue_body(body, scroll, continuation, frames).into_any_element()
+    let Some(scroll) = scroll else {
+        return body;
+    };
+    let mut landing = match (hold, landing) {
+        (_, Some(BodyLanding::Continuation(continuation))) => {
+            LandingHold::continue_body(body, scroll, continuation, frames)
         }
-        (Some(scroll), Some(hold), _) => hold.hold(body, scroll, bottom, frames).into_any_element(),
-        (Some(scroll), _, Some(BodyLanding::Attachment(probe))) => {
-            LandingHold::reveal(body, scroll, probe, frames).into_any_element()
+        (Some(hold), _) => hold.hold(body, scroll, bottom, frames),
+        (_, Some(BodyLanding::Attachment(probe))) => {
+            LandingHold::reveal(body, scroll, probe, frames)
         }
-        _ => body,
-    }
+        _ if native.is_some() => LandingHold::reveal(body, scroll, LayoutSlot::default(), frames),
+        _ => return body,
+    };
+    landing.native = native;
+    landing.into_any_element()
 }
 
 fn preview_shield(theme: &Theme, show_feedback: bool) -> impl IntoElement {
@@ -13316,6 +13382,14 @@ fn measured_message_body(
             .inset_0(),
         )
         .into_any_element();
+    let body = match web.and_then(|web| web.native_probes.as_ref()) {
+        Some(probes) => LayoutProbe {
+            inner: body,
+            slot: probes.body.clone(),
+        }
+        .into_any_element(),
+        None => body,
+    };
     if let Some(continuation) = web.and_then(|web| web.continuation.as_ref()) {
         LayoutProbe {
             inner: body,
@@ -13485,7 +13559,7 @@ fn web_message_body(
     let reveal = frame.disclosures().quotes.get(&message.id).copied();
     let colorless =
         web.body.is_colorless() || web.outgoing.as_ref().is_some_and(Body::is_colorless);
-    let mut layer = |shown: &Body, live| match shown {
+    let mut layer = |shown: &Body, live, probes: Option<&NativeBodyProbes>| match shown {
         Body::Placeholder => web_placeholder(theme, message, folds.columns, web.placeholder_height),
         Body::StoredText => native_link_scope(&message.id)
             .child(plain_message_body(
@@ -13504,7 +13578,7 @@ fn web_message_body(
                 .when(!colorless, |native| native.bg(rgb(folds.fill)))
                 .children(html_sections(
                     theme,
-                    (body, web.continuation.as_ref(), false),
+                    (body, web.continuation.as_ref(), false, probes),
                     web.native_image_frame(),
                     FoldView { live, ..folds },
                     reveal,
@@ -13512,6 +13586,14 @@ fn web_message_body(
                     cx,
                 ))
                 .into_any_element();
+            let native = match probes {
+                Some(probes) => LayoutProbe {
+                    inner: native,
+                    slot: probes.root.clone(),
+                }
+                .into_any_element(),
+                None => native,
+            };
             if let Some(continuation) = &web.continuation {
                 LayoutProbe {
                     inner: native,
@@ -13626,7 +13708,7 @@ fn web_message_body(
                 .when(colorless && body.web.mapped_history(), |card| {
                     card.children(html_sections(
                         theme,
-                        (body, None, true),
+                        (body, None, true, None),
                         None,
                         FoldView { live, ..folds },
                         reveal,
@@ -13637,7 +13719,7 @@ fn web_message_body(
                 .into_any_element()
         }
     };
-    let incoming = layer(&web.body, folds.live);
+    let incoming = layer(&web.body, folds.live, web.native_probes.as_ref());
     let incoming = if let Some(batch) = &web.continuation_batch {
         let palette = mail_body::palette(theme);
         let gap = fell_render::reader_paragraph_gap(theme.ui_px);
@@ -13675,7 +13757,7 @@ fn web_message_body(
             web.body_alpha,
             web.height_progress,
             web.from_height,
-            [layer(outgoing, false), incoming],
+            [layer(outgoing, false, None), incoming],
         )
     } else {
         incoming
@@ -13730,21 +13812,28 @@ fn stored_message_body(
 ) -> gpui::AnyElement {
     let reveal = frame.disclosures().quotes.get(&message.id).copied();
     if let Rich::Html(body) = &message.rich {
-        return div()
+        let web = frame.web.get(&message.id);
+        let probes = web.and_then(|web| web.native_probes.as_ref());
+        let native = div()
             .opacity(alpha)
             .children(html_sections(
                 theme,
-                (body, None, false),
-                frame
-                    .web
-                    .get(&message.id)
-                    .and_then(web_mail::Frame::native_image_frame),
+                (body, None, false, probes),
+                web.and_then(web_mail::Frame::native_image_frame),
                 folds,
                 reveal,
                 markers,
                 cx,
             ))
             .into_any_element();
+        return match probes {
+            Some(probes) => LayoutProbe {
+                inner: native,
+                slot: probes.root.clone(),
+            }
+            .into_any_element(),
+            None => native,
+        };
     }
     let body = match &message.rich {
         Rich::Pending if message.body.blocks.is_empty() => return div().into_any_element(),
@@ -13902,7 +13991,12 @@ fn plain_message_body(
 /// painted; quoted history and the signature fold to one line until `q`.
 fn html_sections(
     theme: &Theme,
-    (body, continuation, only_folds): (&HtmlBody, Option<&Continuation>, bool),
+    (body, continuation, only_folds, probes): (
+        &HtmlBody,
+        Option<&Continuation>,
+        bool,
+        Option<&NativeBodyProbes>,
+    ),
     remote_images: Option<crate::render::RemoteImageFrame<'_>>,
     folds: FoldView,
     reveal: Option<f32>,
@@ -13928,6 +14022,7 @@ fn html_sections(
         .map(|(at, section)| {
             let rtl = body.rtl.get(at).copied().unwrap_or(false);
             let blocks = folded.blocks(section);
+            let probes = probes.map(|probes| probes.section(section.blocks.start));
             let layout = columns
                 .blocks(folds.fill)
                 .with_remote_images(remote_images)
@@ -13946,6 +14041,7 @@ fn html_sections(
                         &quiet,
                         &body.gallery,
                         (theme, rtl, layout, markers, folds.image_consent),
+                        probes.as_ref(),
                     ))
                     .into_any_element(),
                 // A short signature shown in place ("Sent from my iPhone")
@@ -13963,7 +14059,11 @@ fn html_sections(
                             folds.image_consent,
                             &body.gallery,
                             layout,
-                            (fell_render::reader_paragraph_gap(theme.ui_px), continuation),
+                            (
+                                fell_render::reader_paragraph_gap(theme.ui_px),
+                                continuation,
+                                probes.as_ref(),
+                            ),
                             &top_level_markers,
                         )
                         .line_height(line),
@@ -13989,6 +14089,9 @@ fn html_sections(
                                 &history,
                                 &body.gallery,
                                 (theme, rtl, layout, markers, folds.image_consent),
+                                probes
+                                    .as_ref()
+                                    .filter(|_| reveal.is_none_or(|progress| progress >= 1.)),
                             )
                         },
                         cx,
@@ -14052,7 +14155,7 @@ pub(crate) fn gmail_reply_geometry(
                         })
                         .children(html_sections(
                             &theme,
-                            (body, None, web),
+                            (body, None, web, None),
                             None,
                             folds,
                             None,
@@ -14087,6 +14190,7 @@ fn history_section(
         &crate::render::ListMarkerFont,
         bool,
     ),
+    probes: Option<&NativeBlockProbes<'_>>,
 ) -> gpui::AnyElement {
     let (rule, layout) = layout.quote(
         div(),
@@ -14102,6 +14206,7 @@ fn history_section(
             palette,
             gallery,
             (theme, rtl, layout, markers, image_consent),
+            probes,
         ))
         .into_any_element()
 }
@@ -14137,6 +14242,7 @@ fn history_blocks(
         &crate::render::ListMarkerFont,
         bool,
     ),
+    probes: Option<&NativeBlockProbes<'_>>,
 ) -> gpui::AnyElement {
     use fell_render::{Block, Fold};
     let nested = matches!(
@@ -14144,14 +14250,14 @@ fn history_blocks(
         Some(Fold::SignatureAndQuote | Fold::QuoteAndSignature)
     );
     let line_height = px(theme.ui_px * 1.4);
-    let column = |run: &[Block], layout| {
-        crate::render::blocks_column_spaced(
+    let column = |run: &[Block], layout, probes: Option<&NativeBlockProbes<'_>>| {
+        crate::render::blocks_column_with_headings(
             run,
             history,
             image_consent,
             gallery,
             layout,
-            8.,
+            (8., None, probes),
             markers,
         )
         .line_height(line_height)
@@ -14160,19 +14266,30 @@ fn history_blocks(
         .flex()
         .flex_col()
         .gap(px(8.))
-        .children(blocks.iter().map(|block| match block {
-            Block::Quote { blocks } if nested => {
-                let (rule, nested_layout) = layout.quote(
-                    div(),
-                    HISTORY_INDENT_PX,
-                    2.0,
-                    crate::theme::strong_border(theme),
-                    rtl,
-                );
-                rule.child(column(blocks, nested_layout)).into_any_element()
+        .children(blocks.iter().enumerate().map(|(index, block)| match block {
+            Block::Quote { blocks } => {
+                let children = probes.map(|probes| probes.child(index));
+                if nested {
+                    let (rule, nested_layout) = layout.quote(
+                        div(),
+                        HISTORY_INDENT_PX,
+                        2.0,
+                        crate::theme::strong_border(theme),
+                        rtl,
+                    );
+                    rule.child(column(blocks, nested_layout, children.as_ref()))
+                        .into_any_element()
+                } else {
+                    column(blocks, layout, children.as_ref()).into_any_element()
+                }
             }
-            Block::Quote { blocks } => column(blocks, layout).into_any_element(),
-            other => column(std::slice::from_ref(other), layout).into_any_element(),
+            other => {
+                let child = column(std::slice::from_ref(other), layout, None).into_any_element();
+                match probes {
+                    Some(probes) => probes.block(index, child),
+                    None => child,
+                }
+            }
         }))
         .into_any_element()
 }
@@ -15804,6 +15921,7 @@ struct PickerCard<'a> {
     target: Option<&'a str>,
     mark_opacity: f32,
     merge_feedback: f32,
+    content_opacity: f32,
 }
 
 fn folder_picker(
@@ -15816,6 +15934,7 @@ fn folder_picker(
         target,
         mark_opacity,
         merge_feedback,
+        content_opacity,
     }: PickerCard<'_>,
     live: bool,
     window: &Window,
@@ -15909,6 +16028,7 @@ fn folder_picker(
             div()
                 .flex_none()
                 .h(px(present::CARD_QUERY_PX))
+                .opacity(content_opacity)
                 .px(px(PAD))
                 .flex()
                 .flex_row()
@@ -15959,6 +16079,7 @@ fn folder_picker(
         .child(
             div()
                 .id("folder-rows")
+                .opacity(content_opacity)
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -16463,6 +16584,146 @@ mod tests {
     use gpui::{IntoElement, Keystroke, Modifiers, div};
     use std::time::{Duration, Instant};
     use unicode_segmentation::UnicodeSegmentation;
+
+    #[test]
+    fn native_image_growth_holds_the_text_inside_a_quote() {
+        use super::{LandingHold, LayoutProbe, LayoutSlot, NativeScrollHold, history_section};
+        use crate::render::{
+            BlockColumn, ImageGallery, ListMarkerFont, RemoteImageFrame, RemotePictures,
+        };
+        use crate::scroll_anchor::NativeBodyPosition;
+        use fell_render::{Block, Fold, ImageSource, Inline};
+        use gpui::{
+            Context, InteractiveElement, ParentElement, Render, ScrollHandle,
+            StatefulInteractiveElement, Styled, TestAppContext, TextStyle, Window, point, px,
+        };
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        struct QuotedReader {
+            scroll: ScrollHandle,
+            position: NativeBodyPosition,
+            blocks: Vec<Block>,
+            pictures: Arc<RemotePictures>,
+            loaded: bool,
+            fold: Fold,
+        }
+
+        impl Render for QuotedReader {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let pictures = self.loaded.then_some(&self.pictures);
+                let probes = self
+                    .position
+                    .frame((pictures.map(Arc::downgrade), 1.), true)
+                    .unwrap();
+                let layout = crate::render::BlockColumns::from(BlockColumn::full(300.))
+                    .with_remote_images(Some(RemoteImageFrame {
+                        pictures: pictures.map(Arc::as_ref),
+                        prior: None,
+                        progress: 1.,
+                        loading: !self.loaded,
+                    }));
+                let theme = crate::theme::load();
+                let markers =
+                    ListMarkerFont::new(window, TextStyle::default(), theme.mono_family.as_deref());
+                let quote = history_section(
+                    &self.blocks,
+                    Some(self.fold),
+                    &crate::mail_body::history_palette(&theme),
+                    &ImageGallery::default(),
+                    (&theme, false, layout, &markers, true),
+                    Some(&probes.section(0)),
+                );
+                let native = LayoutProbe {
+                    inner: quote,
+                    slot: probes.root.clone(),
+                };
+                let body = LayoutProbe {
+                    inner: native.into_any_element(),
+                    slot: probes.body.clone(),
+                };
+                let content = div()
+                    .id("quoted-reader")
+                    .w(px(300.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(body)
+                    .child(div().h(px(300.)))
+                    .into_any_element();
+                let mut hold =
+                    LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
+                hold.native = Some(NativeScrollHold {
+                    bodies: vec![probes],
+                    glide_adjustment: None,
+                    held_header: None,
+                    keep_position: true,
+                });
+                hold
+            }
+        }
+
+        const URL: &str = "https://images.example.test/quoted-map.png";
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(240, 180))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut pictures = RemotePictures::default();
+        assert!(pictures.insert(URL, png.get_ref()).is_ok());
+        let pictures = Arc::new(pictures);
+        let quote = Block::Quote {
+            blocks: std::iter::once(Block::Image {
+                source: ImageSource::Remote {
+                    url: URL.into(),
+                    width: None,
+                    height: None,
+                },
+                alt: "Map".into(),
+            })
+            .chain((0..20).map(|index| Block::Paragraph {
+                inlines: vec![Inline::Text(format!("Quoted paragraph {index}"))],
+            }))
+            .collect(),
+        };
+
+        for (fold, quote) in [
+            (Fold::Quote, quote.clone()),
+            (Fold::SignatureAndQuote, quote.clone()),
+            (
+                Fold::Quote,
+                Block::Quote {
+                    blocks: vec![quote],
+                },
+            ),
+        ] {
+            let mut app = TestAppContext::single();
+            let scroll = ScrollHandle::new();
+            let (reader, cx) = app.add_window_view(|_, _| QuotedReader {
+                scroll: scroll.clone(),
+                position: NativeBodyPosition::default(),
+                blocks: vec![quote.clone()],
+                pictures: pictures.clone(),
+                loaded: false,
+                fold,
+            });
+            cx.run_until_parked();
+            let initial_height = scroll.bounds_for_item(0).unwrap().size.height;
+            let initial_offset = px(-120.);
+            scroll.set_offset(point(px(0.), initial_offset));
+            reader.update(cx, |reader, cx| {
+                reader.loaded = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let growth = scroll.bounds_for_item(0).unwrap().size.height - initial_height;
+            assert!(growth > px(100.), "the unsized image grew by {growth:?}");
+            assert_eq!(
+                scroll.offset().y + growth,
+                initial_offset,
+                "quoted text moved after the image arrived ({fold:?})"
+            );
+        }
+    }
 
     #[test]
     fn fitted_lines_follow_the_width_text_font_and_color() {
@@ -17488,6 +17749,73 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn all_inboxes_keeps_the_date_column_through_move_and_undo() {
+        use super::{FolderIntent, Overlay, now_unix};
+        use gpui::VisualTestContext;
+
+        let (mut app, inbox) = pending_inbox();
+        let mut view = VisualTestContext::from_window(*inbox, &app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let mut departing = row("departing");
+                departing.account_label = Some("Studio".into());
+                departing.date_unix = 86_400; // Includes a year in the rendered date.
+                let mut survivor = row("survivor");
+                survivor.account_label = Some("Club".into());
+                survivor.date_unix = now_unix();
+                inbox.session.all_inboxes = true;
+                inbox.session.cursor_id = Some(departing.id.clone());
+                inbox.session.set_threads(vec![departing, survivor]);
+                inbox.session.loading = false;
+                inbox.session.overlay = Overlay::Folders;
+                inbox.session.folder_intent = FolderIntent::Move;
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        let date_slot = |inbox: &super::Inbox| {
+            inbox
+                .painted_list_rows
+                .iter()
+                .find(|painted| painted.row.id == "survivor")
+                .unwrap()
+                .look
+                .date_slot
+                .unwrap()
+        };
+        let (before, departing) = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let width = date_slot(inbox);
+                let departing = inbox.session.threads[0].clone();
+                let now = inbox.motion.clock.now();
+                inbox.session.dismiss_overlay();
+                inbox.motion.accept_move_picker(now);
+                assert!(inbox.motion.move_picker_exit_end().is_some());
+                inbox.remove_list_rows(&["departing".into()], cx);
+                (width, departing)
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(date_slot(inbox), before);
+                inbox.motion.list = None;
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(date_slot(inbox), before);
+                let survivor = inbox.session.threads[0].clone();
+                inbox.session.set_threads(vec![departing, survivor]);
+            })
+            .unwrap();
+        view.update(|window, app| window.draw(app).clear());
+        inbox
+            .update(&mut app, |inbox, _, _| assert_eq!(date_slot(inbox), before))
+            .unwrap();
     }
 
     #[test]
@@ -20377,7 +20705,7 @@ mod tests {
                                 cards,
                                 Some(case.scroll.clone()),
                                 Some(probes),
-                                None,
+                                (None, None),
                                 padding.map(|padding| padding.viewport),
                                 1.,
                                 None,
