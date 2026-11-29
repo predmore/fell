@@ -1474,3 +1474,58 @@ fn a_blank_selection_inside_quoted_history_gets_no_quote_markers() {
     // Blank, so the reply quotes the whole message rather than markers.
     assert_eq!(state.reply_text().as_deref(), Some(""));
 }
+
+/// Select everything drawn and return what a reply would quote.
+fn reply_of_all(html: &str) -> Option<String> {
+    let (_app, mut window, state) = reader(html);
+    let leaves = leaf_bounds(&state);
+    let (first, last) = (leaves[0], *leaves.last().unwrap());
+    drag(
+        &mut window,
+        point(first.left(), first.top() + px(1.)),
+        point(last.right(), last.bottom() - px(2.)),
+    );
+    state.reply_text()
+}
+
+#[test]
+fn a_reply_keeps_quote_depth_across_two_quoted_paragraphs() {
+    let text =
+        reply_of_all("<blockquote><p>Can you send it?</p><p>Before Friday.</p></blockquote>");
+    assert_eq!(
+        text.as_deref(),
+        Some("> Can you send it?\n>\n> Before Friday.")
+    );
+}
+
+#[test]
+fn a_reply_keeps_quote_depth_from_a_quote_into_plain_text() {
+    let text = reply_of_all("<blockquote><p>Can you send it?</p></blockquote><p>Yes, today.</p>");
+    assert_eq!(text.as_deref(), Some("> Can you send it?\n\nYes, today."));
+}
+
+#[test]
+fn a_reply_keeps_quote_depth_from_plain_text_into_a_nested_quote() {
+    let text = reply_of_all(
+        "<p>Yes.</p><blockquote><blockquote><p>Who is around?</p></blockquote></blockquote>",
+    );
+    assert_eq!(text.as_deref(), Some("Yes.\n\n> > Who is around?"));
+}
+
+#[test]
+fn a_reply_keeps_quote_depth_from_the_middle_of_a_quoted_paragraph() {
+    let (_app, mut window, state) =
+        reader("<blockquote><p>Can you send it?</p></blockquote><p>Yes, today.</p>");
+    let leaves = leaf_bounds(&state);
+    let from = point(x_of(&mut window, &state, 0, 8), leaves[0].top() + px(4.));
+    drag(
+        &mut window,
+        from,
+        point(leaves[1].right(), leaves[1].bottom() - px(2.)),
+    );
+    assert_eq!(state.text().as_deref(), Some("> send it?\n\nYes, today."));
+    assert_eq!(
+        state.reply_text().as_deref(),
+        Some("> send it?\n\nYes, today.")
+    );
+}

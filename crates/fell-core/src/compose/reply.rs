@@ -1041,6 +1041,36 @@ mod tests {
     }
 
     #[test]
+    fn an_excerpt_with_quote_markers_keeps_every_level_in_the_reply() {
+        let mut start = start_reply_in_zone(
+            ReplyKind::Reply,
+            &parent(),
+            "jon@example.com",
+            &me(),
+            0,
+            &FolderRoles::default(),
+        );
+        // What the reader gives for a selection running from plain text
+        // into a quote two deep.
+        start
+            .parts
+            .quote_excerpt(&parent(), 0, "Yes.\n\n> > Who is around?");
+        assert_eq!(
+            start.parts.quote_text,
+            "On Tue, 14 Nov 2023 at 22:13, Ada Lovelace wrote:\n\
+             > Yes.\n\
+             >\n\
+             >> > Who is around?\n"
+        );
+        assert_eq!(
+            start.parts.quote_html,
+            "<p>On Tue, 14 Nov 2023 at 22:13, Ada Lovelace wrote:</p><blockquote>\
+             <p>Yes.</p>\
+             <blockquote><blockquote><p>Who is around?</p></blockquote></blockquote></blockquote>"
+        );
+    }
+
+    #[test]
     fn a_selected_excerpt_is_quoted_alone_under_the_same_intro() {
         let mut start = start_reply_in_zone(
             ReplyKind::ReplyAll,
