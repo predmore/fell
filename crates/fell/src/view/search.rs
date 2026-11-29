@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use fell_core::{MessageId, SearchPreview, Store};
-use gpui::{HighlightStyle, StyledText};
+use gpui::HighlightStyle;
 
 use super::*;
 use crate::model::search::{
@@ -2187,20 +2187,35 @@ fn visible_excerpt(preview: &SearchPreview) -> (String, Vec<Range<usize>>) {
 #[derive(Clone, PartialEq, Eq)]
 struct MatchLine {
     position: usize,
-    total: usize,
+    total: Option<usize>,
     preview: Option<SearchPreview>,
 }
 
 impl MatchLine {
     fn for_message(session: &Session, message: &ConvMessage) -> Option<Self> {
         let search = session.search.as_ref()?;
-        if search.hits.get(session.cursor_id.as_deref()?)?.related {
+        let primary = search.hits.get(session.cursor_id.as_deref()?)?;
+        if primary.related {
             return None;
         }
-        let hit = search
+        let matched = search
             .matches
             .iter()
-            .find(|hit| hit.message.0 == message.id)?;
+            .find(|hit| hit.message.0 == message.id);
+        let Some(hit) = matched else {
+            // The ranked hit is already known when the reader opens. Use
+            // its excerpt while the store gathers the full thread count.
+            return (primary.message.0 == message.id
+                && !search.matches_thread(session.cursor_id.as_deref()))
+            .then(|| Self {
+                position: 1,
+                total: None,
+                preview: primary
+                    .preview
+                    .clone()
+                    .filter(|preview| !preview.highlights.is_empty()),
+            });
+        };
         let position = session.messages[..session.message_cursor]
             .iter()
             .filter(|message| search.matches.iter().any(|hit| hit.message.0 == message.id))
@@ -2208,7 +2223,7 @@ impl MatchLine {
             + 1;
         Some(Self {
             position,
-            total: search.matches.len(),
+            total: Some(search.matches.len()),
             preview: hit
                 .preview
                 .clone()
@@ -2216,35 +2231,42 @@ impl MatchLine {
         })
     }
 
-    fn render(&self, theme: &Theme, line_height: f32) -> gpui::Div {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .line_height(px(line_height))
-            .min_w_0()
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(theme.accent))
-                    .child(format!("Match {} of {}", self.position, self.total)),
-            )
-            .children(self.preview.as_ref().map(|preview| {
-                let (text, ranges) = visible_excerpt(preview);
-                let style = HighlightStyle {
+    fn render(&self, theme: &Theme, line_height: f32, width: f32, window: &Window) -> gpui::Div {
+        let label = self.total.map_or_else(
+            || "Match".to_owned(),
+            |total| format!("Match {} of {total}", self.position),
+        );
+        let gap = 9.;
+        let excerpt = self.preview.as_ref().and_then(|preview| {
+            let mut style = window.text_style();
+            let size = style.font_size.to_pixels(window.rem_size());
+            let label_width = window
+                .text_system()
+                .layout_line(&label, size, &[style.to_run(label.len())], None)
+                .width;
+            style.color = rgb(theme.dimmed).into();
+            let (text, ranges) = visible_excerpt(preview);
+            fit_highlighted_excerpt(
+                window,
+                &style,
+                &text,
+                &ranges,
+                HighlightStyle {
                     color: Some(rgb(theme.accent).into()),
                     font_weight: Some(FontWeight::SEMIBOLD),
                     ..HighlightStyle::default()
-                };
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(theme.dimmed))
-                    .child(
-                        StyledText::new(text)
-                            .with_highlights(ranges.into_iter().map(|range| (range, style))),
-                    )
-            }))
+                },
+                (width - gap - f32::from(label_width)).max(0.),
+            )
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(gap))
+            .line_height(px(line_height))
+            .min_w_0()
+            .child(div().flex_none().text_color(rgb(theme.accent)).child(label))
+            .children(excerpt.map(|line| paint_shaped_text(line, px(line_height), true)))
     }
 }
 
@@ -2322,7 +2344,13 @@ impl MatchLineFrame {
         self.height * (Self::line_height(theme) + Self::GAP)
     }
 
-    pub(super) fn render(&self, theme: &Theme, message: &ConvMessage) -> Option<gpui::Div> {
+    pub(super) fn render(
+        &self,
+        theme: &Theme,
+        message: &ConvMessage,
+        width: f32,
+        window: &Window,
+    ) -> Option<gpui::Div> {
         if self.message.as_deref() != Some(&message.id) || self.height == 0. {
             return None;
         }
@@ -2334,7 +2362,7 @@ impl MatchLineFrame {
                 .left_0()
                 .right_0()
                 .opacity(alpha)
-                .child(line.render(theme, line_height))
+                .child(line.render(theme, line_height, width, window))
         };
         Some(
             div()
@@ -2390,6 +2418,44 @@ mod tests {
     }
 
     #[test]
+    fn ranked_match_reserves_its_line_before_the_thread_count_arrives() {
+        super::super::tests::with_pending_inbox(|inbox, _| {
+            inbox.settle_pending_bodies();
+            let thread = inbox.session.cursor_id.clone().unwrap();
+            let message = MessageId::new(&inbox.session.messages[inbox.session.message_cursor].id);
+            inbox.session.pane = Pane::Conversation;
+            let search = inbox.session.search.insert(Search::default());
+            search.hits.insert(
+                thread,
+                crate::model::search::Hit {
+                    message: message.clone(),
+                    related: false,
+                    preview: None,
+                    folder: Some("INBOX".into()),
+                },
+            );
+
+            let now = Instant::now();
+            let pending = inbox.search_match_frame(now, true);
+            assert_eq!(pending.height, 1.);
+            assert!(pending.current.is_some_and(|line| line.total.is_none()));
+            inbox
+                .session
+                .search
+                .as_mut()
+                .unwrap()
+                .matches
+                .push(fell_core::SearchMatch {
+                    message,
+                    preview: None,
+                });
+            let counted = inbox.search_match_frame(now + motion::QUICK, true);
+            assert_eq!(counted.height, pending.height);
+            assert!(counted.current.is_some_and(|line| line.total == Some(1)));
+        });
+    }
+
+    #[test]
     fn cached_search_preview_keeps_the_match_line_after_the_fade() {
         super::super::tests::with_pending_inbox(|inbox, _| {
             inbox.settle_pending_bodies();
@@ -2425,7 +2491,7 @@ mod tests {
             let frame = CachedPreview::frame(inbox).match_line;
             assert_eq!(
                 frame.current.map(|line| (line.position, line.total)),
-                Some((1, 1))
+                Some((1, Some(1)))
             );
             assert_eq!(frame.height, 1.);
             assert!(frame.outgoing.is_none());

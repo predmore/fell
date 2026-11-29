@@ -485,7 +485,8 @@ fn wait_for_images(
                         const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
                         return a === 255 ? r * 65536 + g * 256 + b : null;
                     };
-                    paper = [color(style.backgroundColor), color(getComputedStyle(root).backgroundColor)];
+                    const bodyPaper = color(style.backgroundColor);
+                    paper = [bodyPaper, bodyPaper ?? color(getComputedStyle(root).backgroundColor)];
                 }
             }
             if (!clipped && width + leftGutter + rightGutter > readableWidth) return -1;
