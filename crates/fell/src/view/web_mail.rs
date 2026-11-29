@@ -1384,19 +1384,6 @@ impl Reader {
     fn image(&self, key: &Key) -> Option<(Snapshot, Key)> {
         self.entry(key)
             .and_then(|cached| Some((cached.picture.clone()?, cached.key.clone())))
-            .or_else(|| {
-                // Only a blocked frame may be reused across permission changes.
-                if !key.images {
-                    return None;
-                }
-                self.cache.iter().find_map(|cached| {
-                    if !cached.key.images && cached.key.same_raster(key) {
-                        Some((cached.picture.clone()?, cached.key.clone()))
-                    } else {
-                        None
-                    }
-                })
-            })
     }
 
     pub(super) fn refresh_sender_preferences(
@@ -1901,7 +1888,7 @@ impl Reader {
                     matches!(shown.body, Body::Native)
                         && Weak::ptr_eq(&shown.mail, &Arc::downgrade(&key.mail))
                 });
-            let image = (web && !hold_native_images && !failed && !grouped && web_retry.is_none())
+            let image = (web && !failed && !grouped && web_retry.is_none())
                 .then(|| self.image(&key))
                 .flatten();
             let large = key.mail.source_bytes() > webview::LARGE_HTML_BYTES;
@@ -2110,6 +2097,8 @@ impl Reader {
                         && (!picture.images || key.images)
                 })
             {
+                // Keep the painted blocked page during an explicit allow.
+                // A cold open waits for a raster with its current permission.
                 shown.body.clone()
             } else if (wait || stored) && !matches!(shown.body, Body::Native) {
                 shown.picture_key = None;
@@ -3211,6 +3200,89 @@ mod tests {
                 Some(Prompt::Loading { .. })
             ));
         });
+    }
+
+    #[test]
+    fn a_blocked_web_raster_only_stays_visible_if_it_was_already_shown() {
+        for already_shown in [false, true] {
+            super::super::tests::with_pending_inbox(|inbox, cx| {
+                split_view(inbox);
+                inbox.session.messages[0].expanded = false;
+                let message = &inbox.session.messages[1];
+                let sender = message.email.clone();
+                let Rich::Html(body) = &message.rich else {
+                    panic!("HTML fixture");
+                };
+                let width = 440;
+                let blocked = inbox
+                    .web_mail
+                    .key(message, body, &inbox.theme, width, false);
+                let picture = snapshot();
+                let blocked_id = picture.image.id;
+                inbox.web_mail.cache.push_back(Cached {
+                    key: blocked.clone(),
+                    picture: Some(picture),
+                    overflow: None,
+                    image_failure: None,
+                });
+                inbox
+                    .web_mail
+                    .preferences
+                    .insert(sender.clone(), (Some(true), false));
+                let now = Instant::now();
+                let render = |inbox: &mut Inbox, cx: &mut Context<Inbox>| {
+                    inbox
+                        .web_mail
+                        .frames(
+                            &inbox.session.messages,
+                            (Some(1), &[false, true], &HashSet::new()),
+                            &inbox.theme,
+                            width as f32,
+                            (Motion::new(false), now, now),
+                            cx,
+                        )
+                        .remove("newer")
+                        .unwrap()
+                };
+                if already_shown {
+                    assert!(
+                        matches!(render(inbox, cx).body, Body::Web(p) if p.image.id == blocked_id)
+                    );
+                }
+
+                inbox
+                    .web_mail
+                    .preferences
+                    .insert(sender, (Some(true), true));
+                let waiting = render(inbox, cx);
+                if already_shown {
+                    assert!(matches!(waiting.body, Body::Web(p) if p.image.id == blocked_id));
+                } else {
+                    assert!(matches!(waiting.body, Body::StoredText));
+                }
+                let allowed = Key {
+                    images: true,
+                    ..blocked
+                };
+                assert!(
+                    inbox
+                        .web_mail
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.key == allowed)
+                );
+
+                let picture = snapshot();
+                let allowed_id = picture.image.id;
+                inbox.web_mail.cache.push_back(Cached {
+                    key: allowed,
+                    picture: Some(picture),
+                    overflow: None,
+                    image_failure: None,
+                });
+                assert!(matches!(render(inbox, cx).body, Body::Web(p) if p.image.id == allowed_id));
+            });
+        }
     }
 
     #[test]
@@ -5389,7 +5461,8 @@ mod tests {
         reader.retry_images(&allowed.id, true);
         assert!(reader.entry(&allowed).is_none());
         assert!(reader.entry(&blocked).is_some());
-        assert!(reader.image(&allowed).is_some());
+        assert!(reader.image(&blocked).is_some());
+        assert!(reader.image(&allowed).is_none());
     }
 
     #[test]
