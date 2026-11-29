@@ -1,0 +1,60 @@
+   Compiling fell v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.75s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (/home/caleb/.cache/fell-target/t3-38088155-4da88741ef49b1a6-8a0b5373/debug/build/fell/3a778714e8c61ac4/out/fell-3a778714e8c61ac4)
+
+running 51 tests
+test view::web_mail::tests::a_failure_reveals_the_prompt_and_retry_keeps_its_height ... ok
+test view::web_mail::tests::a_fast_download_replaces_the_unpainted_loading_label ... ok
+test view::web_mail::tests::a_fitted_snapshot_stays_cached_when_the_display_scale_changes ... ok
+test view::web_mail::tests::a_failed_blocked_snapshot_offers_retry_without_consent ... ok
+test view::web_mail::tests::a_page_over_the_raster_limit_can_load_images_in_simple_view ... ok
+test view::web_mail::tests::a_refined_placeholder_resizes_from_the_painted_height ... ok
+test view::web_mail::tests::a_renderer_reversal_before_any_paint_settles_the_unchanged_body ... ok
+test view::web_mail::tests::a_retry_label_hands_off_to_the_failure_without_a_blank_frame ... ok
+test view::web_mail::tests::a_cold_consented_web_open_shows_stored_text_while_images_load ... ok
+test view::web_mail::tests::a_loaded_native_image_stays_visible_until_the_allowed_web_raster_arrives ... ok
+test view::web_mail::tests::an_expanded_native_body_transitions_from_its_painted_height ... ok
+test view::web_mail::tests::arrival_hold_expires_at_150_ms_without_a_snapshot ... ok
+test view::web_mail::tests::blocked_image_tiles_and_the_native_caption_do_not_overlap ... ok
+test view::web_mail::tests::a_covered_image_failure_keeps_its_full_display_time ... ok
+test view::web_mail::tests::a_cold_web_landing_does_not_overshoot_as_the_body_grows ... ok
+test view::web_mail::tests::a_prompt_click_finds_its_card_after_an_insertion ... ok
+test view::web_mail::tests::colorless_switches_fade_both_layers_without_a_gap ... ok
+test view::web_mail::tests::cached_search_preview_refreshes_when_the_web_placeholder_leaves ... ok
+test view::web_mail::tests::cached_search_preview_refreshes_when_the_image_prompt_height_changes ... ok
+test view::web_mail::tests::a_settled_web_opening_follows_later_growth_at_the_scroll_end ... ok
+test view::web_mail::tests::clipped_mail_toggles_the_sender_at_the_top_and_continues_at_the_row ... ok
+test view::web_mail::tests::an_aligned_web_header_stays_in_place_as_the_body_grows ... ok
+test view::web_mail::tests::explicitly_fitting_a_wide_message_is_temporary_and_honors_the_raster_limit ... ok
+test view::web_mail::tests::hiding_the_blocked_image_prompt_keeps_consent_rules ... ok
+test view::web_mail::tests::image_feedback_follows_the_action_and_yields_to_the_banner ... ok
+test view::web_mail::tests::image_consent_preserves_each_messages_renderer ... ok
+test view::web_mail::tests::loading_images_above_the_reader_cursor_keeps_its_header_in_place ... ok
+test view::web_mail::tests::loading_images_keeps_the_selected_header_in_place ... ok
+test view::web_mail::tests::pruning_keeps_a_snapshot_held_by_a_non_cursor_card ... ok
+test view::web_mail::tests::native_round_trip_keeps_the_one_time_snapshot_under_cache_pressure ... ok
+test view::web_mail::tests::retry_evicts_a_failed_snapshot_even_if_the_images_downloaded ... ok
+test view::web_mail::tests::returning_to_a_snapshot_keeps_it_painted_under_the_placeholder ... ok
+test view::web_mail::tests::reversing_a_renderer_swap_keeps_the_last_painted_body_and_opacity ... ok
+test view::web_mail::tests::opening_a_wide_preview_keeps_the_selected_message_anchored ... ok
+test view::web_mail::tests::opening_and_closing_native_history_reuses_the_compact_web_raster ... ok
+test view::web_mail::tests::prompt_actions_keep_the_clicked_id_with_list_focus ... ok
+test view::web_mail::tests::refreshing_sender_preferences_keeps_unrelated_images_and_pending_loads ... ok
+test view::web_mail::tests::switching_accounts_reschedules_a_superseded_snapshot ... ok
+test view::web_mail::tests::switching_renderers_fades_through_while_loading_images_keeps_the_old_snapshot ... ok
+test view::web_mail::tests::tall_overflow_waits_for_webkit_before_toggling_or_offering_wide_view ... ok
+test view::web_mail::tests::revoking_images_cancels_the_native_download ... ok
+test view::web_mail::tests::sender_image_action_reports_the_pending_web_snapshot ... ok
+test view::web_mail::tests::shift_wheel_at_the_pan_edge_scrolls_the_parent ... ok
+test view::web_mail::tests::shift_wheel_pans_by_the_dominant_axis ... ok
+test view::web_mail::tests::loading_images_in_web_view_keeps_the_text_at_the_viewport_top ... ok
+test view::web_mail::tests::web_view_default_applies_only_without_a_sender_choice ... ok
+test view::web_mail::tests::the_continuation_key_frame_keeps_the_web_body_until_warming_finishes ... ok
+test view::web_mail::tests::toggle_web_uses_a_message_override_without_a_sender_key ... ok
+test view::web_mail::tests::toggling_to_a_shorter_web_view_keeps_the_selected_header_in_place ... ok
+test view::web_mail::tests::toggling_to_a_taller_web_view_keeps_the_first_card_in_place ... ok
+test view::web_mail::tests::toggling_to_a_taller_web_view_keeps_the_selected_header_in_place ... ok
+
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 913 filtered out; finished in 4.58s
