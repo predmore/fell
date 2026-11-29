@@ -1890,3 +1890,16 @@ fn j_keeps_to_a_grid_column_from_a_cells_second_paragraph() {
     // Down the right column to "Three", not across into "B".
     assert!(state.text().unwrap().ends_with("\tT"), "{:?}", state.text());
 }
+
+#[test]
+fn a_drag_along_a_paragraph_gap_selects_nothing() {
+    let (_app, mut window, state) = reader("<p>First line</p><p>Second line</p>");
+    let leaves = leaf_bounds(&state);
+    let y = leaves[1].top() - px(2.);
+    drag(
+        &mut window,
+        point(leaves[1].left() + px(4.), y),
+        point(leaves[1].left() + px(40.), y),
+    );
+    assert_eq!(state.text(), None);
+}

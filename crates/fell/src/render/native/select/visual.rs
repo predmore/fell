@@ -662,25 +662,32 @@ impl State {
         // sit side by side. Stacked on a narrow screen, its cells read top
         // to bottom like paragraphs.
         let grid = cell.is_some_and(|(table, ..)| {
-            // Group the table's cells by row, then compare within each row
-            // only: a long table costs one pass, not every pair of cells.
-            let mut rows: std::collections::HashMap<u32, Vec<(u32, Bounds<Pixels>)>> =
-                std::collections::HashMap::new();
+            // Each column's extent within each row, then a comparison of
+            // the columns of a row: one pass over the table's text.
+            let mut rows: std::collections::HashMap<
+                u32,
+                std::collections::HashMap<u32, (Pixels, Pixels)>,
+            > = std::collections::HashMap::new();
             for &other in &siblings {
                 let leaf = &self.leaves[other];
                 if let Some((t, row, column)) = leaf.ctx.cell
                     && t == table
                 {
-                    rows.entry(row).or_default().push((column, leaf.bounds));
+                    let span = rows
+                        .entry(row)
+                        .or_default()
+                        .entry(column)
+                        .or_insert((leaf.bounds.top(), leaf.bounds.bottom()));
+                    span.0 = span.0.min(leaf.bounds.top());
+                    span.1 = span.1.max(leaf.bounds.bottom());
                 }
             }
-            rows.values().any(|cells| {
-                cells.iter().enumerate().any(|(index, &(column, bounds))| {
-                    cells[index + 1..].iter().any(|&(other_column, other)| {
-                        other_column != column
-                            && other.bottom() > bounds.top()
-                            && other.top() < bounds.bottom()
-                    })
+            rows.values().any(|columns| {
+                let spans: Vec<(Pixels, Pixels)> = columns.values().copied().collect();
+                spans.iter().enumerate().any(|(index, &(top, bottom))| {
+                    spans[index + 1..]
+                        .iter()
+                        .any(|&(other_top, other_bottom)| other_bottom > top && other_top < bottom)
                 })
             })
         });

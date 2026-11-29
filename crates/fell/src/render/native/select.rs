@@ -1449,6 +1449,7 @@ impl State {
         let Some(press) = self.press.as_mut() else {
             return false;
         };
+        let started = !press.dragging;
         if !press.dragging {
             const DRAG_THRESHOLD: f32 = 3.;
             let Some(start) = press.anchor.clone() else {
@@ -1472,7 +1473,10 @@ impl State {
                 inclusive: false,
             });
         }
+        // A drag that just started redraws even before its head moves, so
+        // a start at the reader's edge begins scrolling.
         self.follow_pointer(window)
+            || (started && self.press.as_ref().is_some_and(|press| press.dragging))
     }
 
     /// Move the head of a dragged selection to the pointer, which may have
@@ -1487,7 +1491,20 @@ impl State {
         let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) else {
             return false;
         };
-        let head = self.point(at, hit.caret);
+        let mut head = self.point(at, hit.caret);
+        // Still in the gap it started in: nothing is selected yet, so a
+        // drag along the gap does not take its paragraph break.
+        if let Some(gap) = &press.gap
+            && self.gap_at(position).is_some_and(|(above, below)| {
+                (
+                    self.point(above, self.leaves[above].text.len()),
+                    self.point(below, 0),
+                ) == *gap
+            })
+            && let Some(current) = self.current.as_ref()
+        {
+            head = current.anchor.0.clone();
+        }
         match self.current.as_mut() {
             Some(current) if current.head != head => {
                 current.head = head;
