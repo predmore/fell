@@ -681,6 +681,7 @@ pub enum ListChange {
 #[derive(Clone, Debug)]
 pub struct ListShift<R> {
     transition: Transition,
+    paused_at: Option<Instant>,
     opening_top: bool,
     /// Rows arriving in place, from [`ARRIVE_FROM`]: never from empty.
     /// Its clock starts on the first frame that draws them, so a late
@@ -758,6 +759,7 @@ impl<R: Clone> ListShift<R> {
         }
         Some(ListShift {
             transition,
+            paused_at: None,
             opening_top: false,
             arrive: None,
             batch_fades: HashMap::new(),
@@ -844,10 +846,51 @@ impl<R: Clone> ListShift<R> {
         now < self.transition.started
     }
 
+    /// Keep the last painted positions while a picker Move is being undone.
+    pub fn pause_for_picker_undo(&mut self, painted: Instant) {
+        if self.picker_cursor_fade {
+            self.paused_at.get_or_insert(painted);
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    pub fn paint_time(&self, now: Instant) -> Instant {
+        self.paused_at.unwrap_or(now)
+    }
+
+    /// Resume every layer from the same frame, including the ghost ink.
+    pub fn resume(&mut self, now: Instant) -> bool {
+        let Some(paused) = self.paused_at.take() else {
+            return false;
+        };
+        let delay = now.saturating_duration_since(paused);
+        self.transition.started += delay;
+        for fade in self
+            .arrive
+            .iter_mut()
+            .chain(self.batch_fades.values_mut().flatten())
+        {
+            fade.started += delay;
+        }
+        for ghost in &mut self.ghosts {
+            ghost.transition.started += delay;
+            if let Some(exit) = &mut ghost.picker_exit {
+                exit.started += delay;
+            }
+        }
+        if let Some((_, fade)) = &mut self.restored_marks {
+            fade.started += delay;
+        }
+        true
+    }
+
     /// Apply the handoff to whichever row is selected when the hold ends.
     pub fn cursor_fill(&self, now: Instant) -> f32 {
         if self.picker_cursor_fade {
-            Transition::new(self.transition.started, QUICK).progress(now)
+            Transition::new(self.transition.started, QUICK).progress(self.paint_time(now))
         } else {
             1.0
         }
@@ -1640,6 +1683,43 @@ mod tests {
         let end = start + FADE;
         assert_eq!(shift.row("far", 0.0, h, None, end), RowMotion::STILL);
         assert!(!shift.running(end));
+    }
+
+    #[test]
+    fn picker_undo_keeps_the_painted_slide_and_ink_until_the_reply() {
+        let start = Instant::now();
+        let motion = Motion::new(true);
+        let height = 68.0;
+        let exit = start + QUICK;
+        for elapsed in [10, 60] {
+            let mut shift = ListShift::start(
+                &motion,
+                vec![("next".into(), height)],
+                vec![((), 0.0)],
+                vec![],
+                640.0,
+                ListChange::BatchLeave { row_height: height },
+                start,
+            )
+            .unwrap()
+            .after_overlay(exit, true);
+            shift.begin_frame(exit);
+            let painted = at(exit, elapsed);
+            let before = shift.batch_row("next", 0.0, false, painted);
+            let ghost = shift.ghosts()[0].ink_opacity(painted);
+            let cursor = shift.cursor_fill(painted);
+            shift.pause_for_picker_undo(painted);
+            let reply = painted + Duration::from_millis(500);
+            assert!(shift.is_paused());
+            assert_eq!(shift.paint_time(reply), painted);
+            assert_eq!(shift.cursor_fill(reply), cursor);
+            assert!(shift.resume(reply));
+            assert!(!shift.is_paused());
+            assert_eq!(shift.batch_row("next", 0.0, false, reply), before);
+            assert_eq!(shift.ghosts()[0].ink_opacity(reply), ghost);
+            assert_eq!(shift.cursor_fill(reply), cursor);
+            assert!(shift.batch_row("next", 0.0, false, reply + SLIDE).dy.abs() < 0.001);
+        }
     }
 
     #[test]

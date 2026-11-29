@@ -940,6 +940,8 @@ struct Inbox {
     /// An in-flight read can already see rows restored on the store thread.
     /// Wait for the undo reply so those rows arrive with their selection.
     undos_in_flight: usize,
+    /// An Undo supersedes the notice for the latest picker Move.
+    picker_move_undo: Option<Rc<Cell<bool>>>,
     /// Threads taken out of the list whose archive or move has not landed.
     /// A read that started before the write cannot paint them back.
     pending_removals: std::collections::HashSet<String>,
@@ -1202,6 +1204,7 @@ impl Inbox {
             read_gen: 0,
             read_wanted: None,
             undos_in_flight: 0,
+            picker_move_undo: None,
             pending_removals: std::collections::HashSet::new(),
             pending_flags: std::collections::HashMap::new(),
             pending_labels: PendingLabels::default(),
@@ -2068,6 +2071,8 @@ impl Inbox {
         } = match result {
             Ok(found) => found,
             Err(err) => {
+                let now = self.motion.clock.now();
+                self.motion.resume_list(now);
                 self.session.all_inboxes_read_notice = None;
                 if intent.switch {
                     self.session.folder = self.session.list_folder.clone();
@@ -2780,6 +2785,11 @@ impl Inbox {
         top_arrival: bool,
     ) {
         let now = self.motion.clock.now();
+        let painted = if self.motion.resume_list(now) {
+            now
+        } else {
+            self.frame_now
+        };
         let replace = matches!(change, ListChange::Replace);
         // Ghosts keep their place in the list's content, as of the offset
         // the next frame draws at.
@@ -2875,7 +2885,7 @@ impl Inbox {
                     let id = &ghost.row.row.id;
                     let top = ghost.top + old_offset;
                     if ids.contains_key(id.as_str())
-                        && ghost.can_restore(self.frame_now)
+                        && ghost.can_restore(painted)
                         && !drawn.iter().any(|live| {
                             overlaps_ink(live.top, live.top, top)
                                 && shift.in_place_visibility(&live.row.id, live.slot) != Some(false)
@@ -2883,7 +2893,7 @@ impl Inbox {
                         && restored.remove(id)
                     {
                         before.push((id.clone(), top));
-                        let opacity = ghost.ink_opacity(self.frame_now);
+                        let opacity = ghost.ink_opacity(painted);
                         if opacity < 1.0 {
                             sliding_arrivals.insert(id.clone(), opacity);
                         }
@@ -3738,6 +3748,7 @@ impl Inbox {
         + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.picker_move_undo = None;
         // Retain the current view while the write runs. It will be
         // reread once the store can see the change.
         self.begin_search_refresh(cx);
@@ -3951,11 +3962,14 @@ impl Inbox {
         let ids: Vec<_> = scopes.iter().map(|(id, _)| id.0.clone()).collect();
         let to = destination.clone();
         let key = self.selected_key();
-        if !search && !self.session.roles.is_view(&self.session.list_folder) {
+        let picker_move = (!search && !self.session.roles.is_view(&self.session.list_folder))
+            .then(|| Rc::new(Cell::new(false)));
+        if picker_move.is_some() {
             let now = self.motion.clock.now();
             self.motion.accept_move_picker(now);
             self.take_out_of_list(&ids, cx);
         }
+        let undo_requested = picker_move.clone();
         self.change_mailbox(
             move |store| store.move_scoped_threads(&account, &scopes, &to),
             move |inbox, result, _| {
@@ -3964,8 +3978,13 @@ impl Inbox {
                 }
                 match result {
                     Ok((_, count)) => {
-                        let label = inbox.session.folder_text(&destination);
-                        inbox.session.show_toast(moved_notice(count, &label), false);
+                        if !undo_requested
+                            .as_ref()
+                            .is_some_and(|requested| requested.get())
+                        {
+                            let label = inbox.session.folder_text(&destination);
+                            inbox.session.show_toast(moved_notice(count, &label), false);
+                        }
                         inbox.send_to_server();
                         Some(ReadIntent {
                             changed: true,
@@ -3984,6 +4003,7 @@ impl Inbox {
             },
             cx,
         );
+        self.picker_move_undo = picker_move;
     }
 
     /// Local actions may have queued a server write: send it now
@@ -4262,6 +4282,15 @@ impl Inbox {
             .get(self.session.message_cursor)
             .map(|message| MessageId(message.id.clone()));
         let expected = notice.as_ref().map(|(_, action_id)| *action_id);
+        if expected.is_none()
+            && let Some(requested) = self.picker_move_undo.take()
+        {
+            requested.set(true);
+            if let Some(shift) = self.motion.list.as_mut() {
+                shift.pause_for_picker_undo(self.frame_now);
+            }
+            self.session.show_toast("Undoing…", false);
+        }
         self.undos_in_flight += 1;
         self.change_mailbox(
             move |store| {
@@ -4383,6 +4412,10 @@ impl Inbox {
                         })
                     }
                     Err(err) => {
+                        if inbox.undos_in_flight == 0 {
+                            let now = inbox.motion.clock.now();
+                            inbox.motion.resume_list(now);
+                        }
                         let raw = err.to_string();
                         let (text, alert) = if raw == "nothing to undo" {
                             ("Nothing to undo".into(), false)
@@ -8498,11 +8531,16 @@ fn thread_list(
                         })
                         .fold(0., f32::max)
                 });
-                let now = inbox.frame_now;
+                let frame_now = inbox.frame_now;
+                let now = inbox
+                    .motion
+                    .list
+                    .as_ref()
+                    .map_or(frame_now, |shift| shift.paint_time(frame_now));
                 let offset = inbox.list_offset();
                 let viewport = inbox.list_viewport().unwrap_or(0.0);
                 let last = count - 1;
-                let bar_dx = unread_bar_dx(inbox.motion.pane_entry(Pane::List, now).dx);
+                let bar_dx = unread_bar_dx(inbox.motion.pane_entry(Pane::List, frame_now).dx);
                 let capture = inbox.motion.motion.enabled();
                 let mut painted = Vec::new();
                 let ids = inbox.session.threads.iter().map(|row| row.id.as_str());
@@ -8535,7 +8573,7 @@ fn thread_list(
                 let batch_motion = batch_layers.is_some();
                 let leaving_selection = inbox
                     .motion
-                    .leaving_selection(now)
+                    .leaving_selection(frame_now)
                     .map(|(id, fill)| (id.to_owned(), fill));
                 let selection_fill =
                     |id: &str, selected, shift: Option<&ListShift<ThreadGhost>>| {
@@ -8565,11 +8603,13 @@ fn thread_list(
                                 (row.not_on_server, row.server_save_failed),
                             ),
                             |unread| line_px(window, &row.subject, row_weight(unread)),
-                            now,
+                            frame_now,
                             true,
                         );
                         let previous_labels =
-                            inbox.row_widths.labels_frame(&row.id, &row.labels, now);
+                            inbox
+                                .row_widths
+                                .labels_frame(&row.id, &row.labels, frame_now);
                         let selected = highlighted.contains(&row.id);
                         let shift = inbox.motion.list.as_ref();
                         let fill = selection_fill(&row.id, selected, shift);
@@ -8593,7 +8633,7 @@ fn thread_list(
                             attachment_alpha: inbox.row_widths.attachment_alpha(
                                 &row.id,
                                 row.has_attachment,
-                                now,
+                                frame_now,
                                 true,
                             ),
                         };
@@ -8678,7 +8718,7 @@ fn thread_list(
                                         attachment_alpha: inbox.row_widths.attachment_alpha(
                                             &row.id,
                                             row.has_attachment,
-                                            now,
+                                            frame_now,
                                             false,
                                         ),
                                     };
@@ -8763,7 +8803,7 @@ fn thread_list(
                             moving,
                         );
                         let layer = if let Some(regroup) = regroup {
-                            let progress = regroup.fade.progress(now);
+                            let progress = regroup.fade.progress(frame_now);
                             let previous = &regroup.previous;
                             let old_look = RowLook {
                                 content_only: true,
@@ -8882,7 +8922,7 @@ fn thread_list(
                 }
                 // A row that turned read, unread or starred this frame
                 // needs the next one; render keeps asking while it moves.
-                if inbox.row_widths.running(now) {
+                if inbox.row_widths.running(frame_now) {
                     window.request_animation_frame();
                 }
                 rows

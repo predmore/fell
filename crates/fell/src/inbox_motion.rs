@@ -921,11 +921,11 @@ impl InboxMotion {
         if self
             .list
             .as_ref()
-            .is_some_and(|shift| !shift.running(now) || shift.is_still())
+            .is_some_and(|shift| !shift.is_paused() && (!shift.running(now) || shift.is_still()))
         {
             self.list = None;
         }
-        running |= self.list.is_some();
+        running |= self.list.as_ref().is_some_and(|shift| !shift.is_paused());
         // Glides end in the view, which sets their last offset.
         running |= self.list_glide.is_some() || self.conv_glide.is_some();
         running
@@ -951,7 +951,11 @@ impl InboxMotion {
     pub fn row_offset(&self, id: &str, top: f32, now: Instant) -> f32 {
         self.list
             .as_ref()
-            .map_or(0.0, |shift| shift.offset_of(id, top, now))
+            .map_or(0.0, |shift| shift.offset_of(id, top, shift.paint_time(now)))
+    }
+
+    pub fn resume_list(&mut self, now: Instant) -> bool {
+        self.list.as_mut().is_some_and(|shift| shift.resume(now))
     }
 
     /// Keep the tail of a shrinking list sliding even beyond the old
