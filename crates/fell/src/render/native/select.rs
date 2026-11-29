@@ -140,8 +140,14 @@ pub(crate) fn plain_text(pieces: &[Piece]) -> String {
         if at == 0 {
             lines.push(line(0));
         } else if let Some(((row, column), (next_row, next_column))) = cells {
-            // Empty cells draw no text: keep their tabs and rows.
-            if (row, column) == (next_row, next_column) {
+            // A line has one quote depth: text quoted at another depth in
+            // the same cell or row starts a line of its own.
+            let depth_changes =
+                next_row == row && lines.last().is_some_and(|line| line.quote != ctx.quote);
+            if depth_changes {
+                lines.push(line(indent));
+            } else if (row, column) == (next_row, next_column) {
+                // Empty cells draw no text: keep their tabs and rows.
                 lines.last_mut().expect("a line was started").text.push(' ');
             } else if next_row == row {
                 let tabs = next_column.saturating_sub(column).max(1) as usize;
@@ -834,6 +840,11 @@ impl ReaderSelection {
 
     /// The selected text, as it would be copied.
     pub(crate) fn text(&self) -> Option<String> {
+        self.with_pieces(plain_text).filter(|text| !text.is_empty())
+    }
+
+    /// The selection's pieces, in reading order, for `f`.
+    fn with_pieces<R>(&self, f: impl FnOnce(&[Piece]) -> R) -> Option<R> {
         let state = self.0.borrow();
         let ((first, start), (last, end)) = state.span_now()?;
         if (first, start) == (last, end) {
@@ -853,7 +864,7 @@ impl ReaderSelection {
                 }),
             }
         }
-        Some(plain_text(&pieces)).filter(|text| !text.is_empty())
+        Some(f(&pieces))
     }
 
     /// The selection as text to quote in a reply: as [`Self::text`] copies
@@ -866,10 +877,15 @@ impl ReaderSelection {
         if text.chars().all(|ch| ch.is_whitespace() || ch == '>') {
             return Some(String::new());
         }
-        let state = self.0.borrow();
-        let ((first, _), (last, _)) = state.span_now()?;
-        let depth = usize::from(state.leaves[first].ctx.quote);
-        if first != last || depth == 0 {
+        // One piece copies bare. Its own depth, not its element's: a web
+        // view's text keeps its quote depth per block.
+        let depth = self
+            .with_pieces(|pieces| match pieces {
+                [piece] => usize::from(piece.ctx.quote),
+                _ => 0,
+            })
+            .unwrap_or(0);
+        if depth == 0 {
             return Some(text);
         }
         let prefix = "> ".repeat(depth);

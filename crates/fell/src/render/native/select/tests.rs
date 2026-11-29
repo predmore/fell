@@ -1529,3 +1529,97 @@ fn a_reply_keeps_quote_depth_from_the_middle_of_a_quoted_paragraph() {
         Some("> send it?\n\nYes, today.")
     );
 }
+
+#[test]
+fn a_quote_inside_a_table_cell_keeps_its_own_depth_on_its_own_line() {
+    let same_cell = reply_of_all(
+        "<table><tr><td><p>Hello</p><blockquote><p>Said</p></blockquote></td></tr></table>",
+    );
+    // Two paragraphs of one cell: a paragraph break, each at its depth.
+    assert_eq!(same_cell.as_deref(), Some("Hello\n\n> Said"));
+    let next_cell = reply_of_all(
+        "<table><tr><td>Hello</td><td><blockquote><p>Said</p></blockquote></td></tr></table>",
+    );
+    assert_eq!(next_cell.as_deref(), Some("Hello\n> Said"));
+}
+
+#[test]
+fn a_reply_keeps_the_depth_of_one_quoted_web_view_paragraph() {
+    use crate::render::{
+        web_snapshot,
+        webview::{Snapshot, SnapshotText},
+    };
+    use std::sync::Arc;
+
+    struct WebReader {
+        state: ReaderSelection,
+        picture: Snapshot,
+    }
+
+    impl gpui::Render for WebReader {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let body = web_snapshot(
+                &self.picture,
+                240.,
+                0xffffff,
+                0x222222,
+                Some(("message", 0x2244cc)),
+                None,
+                (300., None),
+            );
+            div().size_full().p(px(20.)).child(Scope::new(
+                self.state.clone(),
+                group("message", body.into_any_element()).into_any_element(),
+                (Instant::now(), Motion::new(false)),
+                0x99bbff,
+                None,
+            ))
+        }
+    }
+
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shared = state.clone();
+    let handle = app.add_window(move |_, _| WebReader {
+        state: shared,
+        picture: Snapshot {
+            image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                image::Frame::new(image::RgbaImage::new(2, 2))
+            ])),
+            width: 800.,
+            height: 220.,
+            css_width: 800.,
+            wide: false,
+            clipped: false,
+            document_height: 220.,
+            resume_heading: None,
+            last_row_color: None,
+            links: Arc::new([]),
+            text: Some(Arc::new(SnapshotText::fixture(
+                r#"[
+                {"quote":0,"list":0,"line":false,"runs":[
+                    {"before":"","text":"Yes.","rects":[[400,20,56,24]],"rtl":false}
+                ]},
+                {"quote":1,"list":0,"line":false,"runs":[
+                    {"before":"","text":"Arrives","rects":[[400,65,80,24]],"rtl":false},
+                    {"before":" ","text":"Monday","rects":[[484,65,90,24]],"rtl":false}
+                ]}
+            ]"#,
+            ))),
+            fallback_links: Arc::new([]),
+            scroll_anchors: Arc::default(),
+        },
+    });
+    let mut window = VisualTestContext::from_window(handle.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    let web = leaf_bounds(&state)[0];
+    let scale = web.size.width / px(800.);
+    // A triple-click on "Arrives": the quoted paragraph alone.
+    click(
+        &mut window,
+        point(web.left() + px(440.) * scale, web.top() + px(77.) * scale),
+        3,
+    );
+    assert_eq!(state.text().as_deref(), Some("Arrives Monday"));
+    assert_eq!(state.reply_text().as_deref(), Some("> Arrives Monday"));
+}
