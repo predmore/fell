@@ -234,6 +234,7 @@ pub fn watch_folder(
             if watcher.watch(&folder, RecursiveMode::NonRecursive).is_err() {
                 return;
             }
+            merge_from_disk(&hub, &id, &folder);
             current = Some((id, folder));
         }
         loop {
@@ -279,18 +280,24 @@ pub fn watch_folder(
 
 /// Merge `draft.md` in `folder` into live draft `id`, as an outside edit.
 fn merge_from_disk(hub: &DraftHub, id: &str, folder: &std::path::Path) {
-    if fell_core::compose::draft_file_is_symlink(folder) {
+    let Some(disk) = hub
+        .with_session(id, |session| {
+            if session.folder() == folder {
+                session.draft_disk()
+            } else {
+                None
+            }
+        })
+        .flatten()
+    else {
+        return;
+    };
+    let content = disk.read_outside_edit();
+    if matches!(content, Ok(None)) {
         return;
     }
-    // Sample before reading: the read happens outside the lock, and a save
-    // can land in between.
-    let since = hub
-        .with_session(id, |session| session.disk_generation())
-        .unwrap_or(0);
-    let content = std::fs::read_to_string(folder.join("draft.md")).ok();
     hub.with_session(id, |session| {
-        session.push_disk_seen(content, since, 0);
-        session.poll_disk(150);
+        session.apply_disk_read(&disk, content);
     });
 }
 

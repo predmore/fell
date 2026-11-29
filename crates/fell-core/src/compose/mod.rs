@@ -64,4 +64,4 @@ pub use workspace::{
     draft_root, draft_socket_path, image_file, materialize_in, materialize_workspace, read_account,
     read_owner, require_owner, resolve_inside, write_owner, write_store_link,
 };
-pub use writer::SaveWaiter;
+pub use writer::{DraftDisk, SaveWaiter};
