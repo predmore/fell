@@ -129,7 +129,7 @@ impl Render for CachedPreview {
                     &inbox.motion,
                     inbox.frame_now,
                     Some(inbox.conv_scroll.clone()),
-                    ReaderColumns::split(width),
+                    ReaderColumns::split(width, inbox.theme.ui_px),
                     Live(false),
                     &frame,
                     window,

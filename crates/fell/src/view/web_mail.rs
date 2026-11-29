@@ -2835,7 +2835,7 @@ mod tests {
             let id = message.id.clone();
             let address = message.email.clone();
             let width = 432;
-            let mut columns = super::super::ReaderColumns::split(490.);
+            let mut columns = super::super::ReaderColumns::split(490., inbox.theme.ui_px);
             columns.header.width = width as f32;
             inbox.painted_reader = Some(super::super::ReaderLayout {
                 columns,
