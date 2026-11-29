@@ -2240,7 +2240,7 @@ fn read_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<Snapshot> {
 
 fn read_saved(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedRow> {
     let mut saved = read_saved_from(row, 0)?;
-    saved.keyword_body = row.get(23)?;
+    saved.keyword_body = row.get("keyword_body")?;
     Ok(saved)
 }
 
@@ -3163,6 +3163,23 @@ mod tests {
 
     fn text<T: std::fmt::Debug>(result: Result<T>) -> String {
         result.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn archive_a_message_with_known_date_provenance() {
+        let store = open(&[("a1", "a@x")]);
+        let mut message = sample("a1", "dated@x", "Hello", "Plain message");
+        message.headers.date_unix = 10;
+        let thread = store.upsert_message(&message).unwrap();
+        store
+            .connection()
+            .execute("UPDATE messages SET date_from_arrival = 0", [])
+            .unwrap();
+        let action = store
+            .archive_thread(&account("a1"), &thread, "INBOX")
+            .unwrap();
+        assert_eq!(action.kind, ActionKind::Archive);
+        assert_eq!(messages(&store, "a1", &thread)[0].folders, [FOLDER_ARCHIVE]);
     }
 
     #[test]

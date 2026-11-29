@@ -66,17 +66,46 @@ fn from_html(html: &str, body: Option<&str>, snippet: &str) -> Option<String> {
     // A list echo can supply supplemental HTML for a different stored
     // body. Only replace the index when this is the source of its text.
     let flat = html_to_text(html);
-    if let Some(body) = body {
-        if !same_text(body, &flat) {
-            return None;
-        }
-    } else if snippet != crate::imap::rfc822::snippet(&flat) {
+    if let Some(body) = body
+        && !same_text(body, &flat)
+    {
+        let (part, decoded) = canonical_html_part(html, body, &flat)?;
+        return with_block_spacing(part, &decoded, body);
+    }
+    if body.is_none() && snippet != crate::imap::rfc822::snippet(&flat) {
         let preview = crate::imap::html_snippet_text(html)?;
         if snippet != crate::imap::cap_snippet(&preview) {
             return None;
         }
     }
     with_block_spacing(html, &flat, body.unwrap_or(snippet))
+}
+
+fn canonical_html_part<'a>(html: &'a str, body: &str, flat: &str) -> Option<(&'a str, String)> {
+    // Sync stores the first textual MIME body, while the cached HTML joins
+    // the reader's parts on newlines. Verify a prefix ending at a possible
+    // join before using its markup. Later parts must stay out of the index.
+    let mut decoded = non_whitespace(flat);
+    let mut canonical_count = 0;
+    for ch in non_whitespace(body) {
+        if decoded.next() != Some(ch) {
+            return None;
+        }
+        canonical_count += 1;
+    }
+    if canonical_count == 0 {
+        return None;
+    }
+
+    use mail_parser::decoders::html::html_to_text;
+    let ends: Vec<_> = html.match_indices('\n').map(|(at, _)| at).collect();
+    let index = ends.partition_point(|&end| {
+        let prefix = html_to_text(&html[..end]);
+        non_whitespace(&prefix).count() < canonical_count
+    });
+    let part = &html[..*ends.get(index)?];
+    let decoded = html_to_text(part);
+    same_text(body, &decoded).then_some((part, decoded))
 }
 
 /// The foreground fetch already decoded this HTML into the canonical body.
@@ -93,11 +122,11 @@ fn with_block_spacing(html: &str, flat: &str, indexed: &str) -> Option<String> {
 }
 
 fn same_text(left: &str, right: &str) -> bool {
-    left == right
-        || left
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .eq(right.chars().filter(|ch| !ch.is_whitespace()))
+    left == right || non_whitespace(left).eq(non_whitespace(right))
+}
+
+fn non_whitespace(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().filter(|ch| !ch.is_whitespace())
 }
 
 /// Give the decoder an explicit break after each block tag. It can ignore
@@ -361,8 +390,17 @@ fn apply(conn: &Connection, candidate: &Candidate) -> Result<()> {
             row.get(0)
         })?;
     if !unchanged {
-        // A deleted message can leave no source behind. Keep the entry
-        // only when the message still exists and has newer work.
+        // The sweep can move past a stale candidate even when only a body
+        // header changed. Requeue HTML that still needs indexing.
+        conn.prepare_cached(
+            "INSERT INTO html_keyword_pending
+             SELECT m.account_id, m.message_id
+             FROM messages m JOIN message_bodies b USING (account_id, message_id)
+             WHERE m.account_id = ?1 AND m.message_id = ?2 AND m.keyword_body IS NULL
+               AND b.html IS NOT NULL AND b.plain IS NULL
+             ON CONFLICT(account_id, message_id) DO NOTHING",
+        )?
+        .execute(params![account, message])?;
         conn.prepare_cached(
             "DELETE FROM html_keyword_pending WHERE account_id = ?1 AND message_id = ?2
              AND NOT EXISTS (SELECT 1 FROM messages WHERE account_id = ?1 AND message_id = ?2)",
@@ -524,6 +562,94 @@ mod tests {
         assert_eq!(hits(&store, "quasar"), 0);
         assert_eq!(frequency(&store, "junction"), None);
         assert_eq!(hits(&store, "observatory"), 1);
+    }
+
+    #[test]
+    fn html_keyword_spacing_uses_the_canonical_part_of_joined_html() {
+        let raw = concat!(
+            "From: survey@example.test\r\nSubject: Field notes\r\nMessage-ID: <multipart@x>\r\n",
+            "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
+            "--parts\r\nContent-Type: text/html\r\n\r\n",
+            "<h1>Quasar</h1><p>Junction</p>\r\n",
+            "--parts\r\nContent-Type: text/html\r\n\r\n",
+            "<p>Footer</p>\r\n--parts--\r\n",
+        );
+        let account = account();
+        let mail =
+            crate::imap::to_message(&account.id, "INBOX", "INBOX", 7, 1, &[], raw.as_bytes());
+        assert_eq!(mail.body_text.as_deref().unwrap().trim(), "QuasarJunction");
+        assert!(
+            mail.parts
+                .as_ref()
+                .unwrap()
+                .html
+                .as_ref()
+                .unwrap()
+                .contains("Footer")
+        );
+
+        for legacy in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&account).unwrap();
+            if legacy {
+                insert_new(&store.conn, &mail, &message_fingerprint(&mail), None, None).unwrap();
+                while store.maintain_html_keywords().unwrap() {}
+            } else {
+                store.upsert_message(&mail).unwrap();
+            }
+            assert_eq!(hits(&store, "quasar"), 1, "legacy={legacy}");
+            assert_eq!(hits(&store, "junction"), 1);
+            assert_eq!(hits(&store, "quasarjunction"), 0);
+            assert_eq!(
+                hits(&store, "footer"),
+                0,
+                "only the canonical body is indexed"
+            );
+            assert_eq!(frequency(&store, "junction"), Some(1));
+            let stored = store
+                .message(&account.id, &mail.headers.message_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.body_text, mail.body_text);
+        }
+    }
+
+    #[test]
+    fn html_keyword_backfill_retries_a_concurrent_body_metadata_write() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let mail = html_message("attested@x");
+        insert_new(&store.conn, &mail, &message_fingerprint(&mail), None, None).unwrap();
+        store
+            .conn
+            .execute("DELETE FROM html_keyword_pending", [])
+            .unwrap();
+        let (_, candidates) = read_batch(&store.conn, 0).unwrap();
+        assert_eq!(candidates.len(), 1);
+
+        let changed = crate::MessageParts {
+            trusted_sender_delivery: true,
+            bulk_headers: vec![(
+                crate::message::VERIFIED_SENDER_HEADER.into(),
+                "survey@example.test".into(),
+            )],
+            ..Default::default()
+        };
+        bodies::refresh_sender_attestation(
+            &store.conn,
+            &account.id,
+            "attested@x",
+            &bodies::StoredParts::new(&changed),
+        )
+        .unwrap();
+        apply(&store.conn, &candidates[0]).unwrap();
+        assert_eq!(hits(&store, "junction"), 0, "discard the stale candidate");
+        assert!(
+            store.maintain_html_keywords().unwrap(),
+            "retry from the pending queue after the scan"
+        );
+        assert_eq!(hits(&store, "junction"), 1);
     }
 
     #[test]
