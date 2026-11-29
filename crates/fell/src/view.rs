@@ -10822,6 +10822,14 @@ fn conversation(
                 split_key.as_deref().filter(|_| focused),
                 live,
             );
+            let block = if index == 0 {
+                div()
+                    .pt(px(CONVERSATION_TOP_PX))
+                    .child(block)
+                    .into_any_element()
+            } else {
+                block
+            };
             let added = regroup.filter(|frame| frame.arriving.contains(&message.id));
             let block = if let Some(alpha) = frame.card_alphas.get(&message.id) {
                 div().opacity(*alpha).child(block).into_any_element()
@@ -10871,14 +10879,6 @@ fn conversation(
             let block = match &hold {
                 Some(probes) => probes.wrap(index, block),
                 None => block,
-            };
-            let block = if index == 0 {
-                div()
-                    .pt(px(CONVERSATION_TOP_PX))
-                    .child(block)
-                    .into_any_element()
-            } else {
-                block
             };
             messages.push(if let Some(closing) = closing {
                 div().child(closing).child(block).into_any_element()

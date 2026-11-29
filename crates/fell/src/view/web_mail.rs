@@ -2182,6 +2182,15 @@ mod tests {
 
     #[test]
     fn toggling_to_a_taller_web_view_keeps_the_selected_header_in_place() {
+        check_taller_web_view_landing(1);
+    }
+
+    #[test]
+    fn toggling_to_a_taller_web_view_keeps_the_first_card_in_place() {
+        check_taller_web_view_landing(0);
+    }
+
+    fn check_taller_web_view_landing(selected: usize) {
         let (mut app, window) = super::super::tests::pending_inbox();
         // GPUI draws notified test windows synchronously. Keep the executor
         // parked so the inbox's startup reply cannot replace the fixture.
@@ -2189,8 +2198,12 @@ mod tests {
             .update(&mut app, |inbox, window, cx| {
                 split_view(inbox);
                 inbox.session.pane = Pane::Conversation;
-                inbox.session.message_cursor = 1;
+                inbox.session.message_cursor = selected;
                 inbox.session.loading = false;
+                if selected == 0 {
+                    inbox.session.messages[0].body_state = fell_core::BodyState::Stored;
+                    inbox.session.messages[0].expanded = true;
+                }
                 inbox.session.messages[0].rich =
                     Rich::Html(Arc::new(crate::mail_body::prepare_html(
                         &"<p>The path leads down to the pier.</p>".repeat(24),
@@ -2202,19 +2215,24 @@ mod tests {
             })
             .unwrap();
         let geometry = |inbox: &Inbox| {
-            let card = inbox.conv_scroll.bounds_for_item(1).unwrap();
+            let card = inbox.conv_scroll.bounds_for_item(selected).unwrap();
             (card.top() + inbox.conv_scroll.offset().y, card.size.height)
         };
-        let (original_y, original_height, snapshot_id) = window
+        let (original_y, original_height, message_id, snapshot_id) = window
             .update(&mut app, |inbox, _, _| {
                 let (y, height) = geometry(inbox);
-                assert!(y > inbox.conv_scroll.bounds().top());
-                assert!(inbox.conv_scroll.offset().y < px(0.));
-                assert_eq!(
-                    inbox.conv_scroll.offset().y,
-                    -inbox.conv_scroll.max_offset().height
-                );
-                let message = &inbox.session.messages[1];
+                if selected == 0 {
+                    assert_eq!(y, inbox.conv_scroll.bounds().top());
+                    assert_eq!(inbox.conv_scroll.offset().y, px(0.));
+                    assert!(inbox.conv_scroll.max_offset().height > px(0.));
+                } else {
+                    assert!(y > inbox.conv_scroll.bounds().top());
+                    assert_eq!(
+                        inbox.conv_scroll.offset().y,
+                        -inbox.conv_scroll.max_offset().height
+                    );
+                }
+                let message = &inbox.session.messages[selected];
                 let Rich::Html(body) = &message.rich else {
                     panic!("HTML fixture");
                 };
@@ -2238,7 +2256,7 @@ mod tests {
                     too_wide: false,
                     image_failure: None,
                 });
-                (y, height, snapshot_id)
+                (y, height, message.id.clone(), snapshot_id)
             })
             .unwrap();
         app.dispatch_keystroke(window.into(), gpui::Keystroke::parse("w").unwrap());
@@ -2246,7 +2264,7 @@ mod tests {
             window
                 .update(&mut app, |inbox, _, cx| {
                     let now = inbox.motion.clock.now();
-                    let shown = inbox.web_mail.shown.get_mut("newer").unwrap();
+                    let shown = inbox.web_mail.shown.get_mut(&message_id).unwrap();
                     assert!(
                         matches!(&shown.body, Body::Web(picture) if picture.image.id == snapshot_id)
                     );
