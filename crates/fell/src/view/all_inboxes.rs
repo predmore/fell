@@ -1139,16 +1139,17 @@ impl Inbox {
                 if inbox.label_targets_read == generation && inbox.session.label_picker_active() {
                     let before = inbox.before_step();
                     let partial = read_any && !unavailable.is_empty();
+                    let no_targets_read = labels.is_empty();
                     let result = if !read_any && !unavailable.is_empty() {
                         Err(unavailable.join(", "))
                     } else {
                         Ok(labels)
                     };
-                    let step = inbox.session.load_label_targets(result);
+                    let step = inbox.session.load_label_targets(result, &unavailable);
                     if partial {
                         inbox.session.show_toast(
                             format!("Labels unavailable · {}", unavailable.join(", ")),
-                            true,
+                            no_targets_read,
                         );
                         inbox.expire_action_notice(cx);
                     }

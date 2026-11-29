@@ -3597,18 +3597,18 @@ pub(super) mod tests {
         window
             .update(&mut app, |view, _, cx| {
                 view.active.update(cx, |inbox, cx| {
-                    assert_eq!(
-                        inbox.session.status_notice().unwrap().text,
-                        "Labels unavailable · work"
-                    );
+                    let notice = inbox.session.status_notice().unwrap();
+                    assert_eq!(notice.text, "Labels unavailable · work");
+                    assert_eq!(notice.alert, lookup == LabelLookup::Missing);
                     if lookup == LabelLookup::Missing {
                         assert!(!inbox.session.label_picker_active());
                         return;
                     }
                     assert!(inbox.session.label_picker_active());
+                    inbox.session.clear_toast();
                     assert_eq!(
                         inbox.session.folder_target().as_deref(),
-                        Some("1 of 2 conversations")
+                        Some("1 of 2 · work unavailable")
                     );
                     let choices = inbox.session.picker_choices();
                     let choice = choices
