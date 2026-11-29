@@ -884,7 +884,7 @@ struct Inbox {
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
     preview_laid_out: bool,
-    preview_card_height: Rc<Cell<gpui::Pixels>>,
+    tail_card_height: Rc<Cell<gpui::Pixels>>,
     palette_scroll: ScrollHandle,
     folder_scroll: ScrollHandle,
     agents_scroll: ScrollHandle,
@@ -1179,7 +1179,7 @@ impl Inbox {
             native_scroll_adjustment: Rc::default(),
             preview_padding: false,
             preview_laid_out: false,
-            preview_card_height: Rc::default(),
+            tail_card_height: Rc::default(),
             palette_scroll: ScrollHandle::new(),
             folder_scroll: ScrollHandle::new(),
             agents_scroll: ScrollHandle::new(),
@@ -6199,15 +6199,14 @@ impl Inbox {
             .is_some_and(|message| refresh.rich.contains_key(&message.id));
         let layout_current = self.conv_layout_current;
         let scroll = &self.conv_scroll;
-        let padded_last = self
-            .preview_padding
+        let padded_last = (self.preview_padding || self.landing.tail_y().is_some())
             .then(|| self.session.messages.len().saturating_sub(1));
         let height = |index| {
             if !layout_current {
                 return None;
             }
             let height = if padded_last == Some(index) {
-                self.preview_card_height.get()
+                self.tail_card_height.get()
             } else {
                 scroll
                     .bounds_for_item(index + usize::from(self.conv_note_slot))?
@@ -6853,7 +6852,7 @@ impl Render for Inbox {
         }
         let returning = self.note_return(now);
         let viewing_note = visiting && returning.is_none();
-        let preview_padding = self.preview_padding.then(|| PreviewPadding {
+        let preview_padding = self.preview_padding.then(|| ReaderTailPadding {
             // The previous scroll bounds can still belong to a different
             // thread, or be empty when a narrow reader has never opened.
             // Start with an upper bound and trim the slack after layout.
@@ -6862,7 +6861,8 @@ impl Render for Inbox {
             } else {
                 window.viewport_size().height
             },
-            newest_height: self.preview_card_height.clone(),
+            held_y: None,
+            newest_height: self.tail_card_height.clone(),
         });
         let first_preview_layout = self.first_preview_layout(panes.1);
         let mut held_header = None;
@@ -6889,6 +6889,14 @@ impl Render for Inbox {
                     })
                 })
         };
+        let tail_padding = preview_padding.or_else(|| {
+            let y = self.landing.tail_y()?;
+            Some(ReaderTailPadding {
+                viewport: self.conv_scroll.bounds().size.height,
+                held_y: Some(y),
+                newest_height: self.tail_card_height.clone(),
+            })
+        });
         let note_details_only = self.note_visit.as_ref().is_some_and(|visit| {
             agent_note
                 .as_ref()
@@ -7013,6 +7021,9 @@ impl Render for Inbox {
             disclosure::follow_scroll_end(&self.conv_scroll);
         }
         if self.landing.preserves_position()
+            // Keep enough scroll range for a switched card until the
+            // reader moves. Releasing it at fade-out would clamp the header.
+            && self.landing.tail_y().is_none()
             && !self.web_mail.awaiting_body_assets()
             && !web.values().any(web_mail::Frame::animating)
         {
@@ -7118,7 +7129,7 @@ impl Render for Inbox {
             now: Some(now),
             heights: self.motion.body_heights(now),
             outgoing_placeholders: self.motion.body_placeholders(),
-            preview_padding,
+            tail_padding,
             disclosures: self.motion.disclosures(&self.session, now),
             anchor: returning.map(|(anchor, _)| anchor).or(anchor),
             frames: self.frames.clone(),
@@ -7733,7 +7744,7 @@ struct ConvFrame {
     regroup: Option<threading::RegroupFrame>,
     heights: HashMap<String, (f32, f32)>,
     outgoing_placeholders: HashMap<String, bool>,
-    preview_padding: Option<PreviewPadding>,
+    tail_padding: Option<ReaderTailPadding>,
     disclosures: Disclosures,
     /// The message held at its previous viewport position, or at the top on open.
     anchor: Option<ScrollAnchor>,
@@ -7817,18 +7828,24 @@ impl ConvFrame {
     }
 }
 
-struct PreviewPadding {
+struct ReaderTailPadding {
     viewport: gpui::Pixels,
+    held_y: Option<gpui::Pixels>,
     newest_height: Rc<Cell<gpui::Pixels>>,
 }
 
-impl PreviewPadding {
+impl ReaderTailPadding {
+    fn bottom_padding(&self) -> gpui::Pixels {
+        self.held_y.map_or(px(0.), |_| px(CONVERSATION_BOTTOM_PX))
+    }
+
     fn wrap_newest(&self, card: gpui::AnyElement) -> gpui::AnyElement {
         let height = self.newest_height.clone();
         // The difference between the pane and the card becomes space after
         // the card in the same layout pass, even while the body is growing.
+        let minimum = self.viewport - self.held_y.unwrap_or(px(0.)) - self.bottom_padding();
         div()
-            .min_h(self.viewport)
+            .min_h(minimum.max(px(0.)))
             .child(card)
             .on_children_prepainted(move |bounds, _, _| height.set(bounds[0].size.height))
             .into_any_element()
@@ -12021,7 +12038,7 @@ fn conversation(
             },
         )
     };
-    let padding = frame.preview_padding.as_ref().filter(|_| scroll.is_some());
+    let padding = frame.tail_padding.as_ref().filter(|_| scroll.is_some());
     let split_key = (leaving.is_none() && session.pane == Pane::Conversation)
         .then(|| keymap::binding_text(&session.keymap, Action::SplitThread));
     let regroup = frame.regroup.as_ref().filter(|_| leaving.is_none());
@@ -12309,7 +12326,7 @@ fn conversation(
                             .or_else(|| chip_probe.map(BodyLanding::Attachment)),
                         frame.native_scroll.clone(),
                     ),
-                    padding.map(|padding| padding.viewport),
+                    padding,
                     arrival,
                     frame.frames.clone(),
                 );
@@ -12400,16 +12417,17 @@ fn conversation_body(
     scroll: Option<ScrollHandle>,
     hold: Option<MessageProbes>,
     (landing, native): (Option<BodyLanding>, Option<NativeScrollHold>),
-    preview_viewport: Option<gpui::Pixels>,
+    tail_padding: Option<&ReaderTailPadding>,
     arrival: f32,
     frames: Option<SharedFrameLog>,
 ) -> gpui::AnyElement {
-    let bottom = px(if preview_viewport.is_some() {
-        0.
-    } else {
-        CONVERSATION_BOTTOM_PX
-    });
-    let resize = preview_viewport.zip(scroll.clone());
+    let bottom = tail_padding.map_or(
+        px(CONVERSATION_BOTTOM_PX),
+        ReaderTailPadding::bottom_padding,
+    );
+    let resize = tail_padding
+        .map(|padding| padding.viewport)
+        .zip(scroll.clone());
     let body = div()
         .when_some(resize, |body, (height, scroll)| {
             body.on_children_prepainted(move |_, window, _| {
@@ -20629,7 +20647,7 @@ mod tests {
     #[ignore = "requires an isolated nested Wayland compositor"]
     fn opening_landings_use_the_real_conversation_end_probe() {
         use super::{
-            MessageProbes, PreviewPadding, ReaderLanding, ScrollAnchor, conversation_body,
+            MessageProbes, ReaderLanding, ReaderTailPadding, ScrollAnchor, conversation_body,
         };
         use gpui::{App, Context, IntoElement, Render, ScrollHandle, Window, div, prelude::*, px};
         use std::cell::Cell;
@@ -20655,8 +20673,9 @@ mod tests {
                     .children(self.0.iter().enumerate().map(|(index, case)| {
                         let mut landing = ReaderLanding::default();
                         landing.hold(Some("newest"));
-                        let padding = case.automatic.then(|| PreviewPadding {
+                        let padding = case.automatic.then(|| ReaderTailPadding {
                             viewport: px(340.),
+                            held_y: None,
                             newest_height: case.newest_height.clone(),
                         });
                         let anchor = landing
@@ -20698,7 +20717,7 @@ mod tests {
                                 Some(case.scroll.clone()),
                                 Some(probes),
                                 (None, None),
-                                padding.map(|padding| padding.viewport),
+                                padding.as_ref(),
                                 1.,
                                 None,
                             ))
