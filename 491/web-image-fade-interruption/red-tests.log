@@ -1,0 +1,53 @@
+   Compiling fell-version v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell-version)
+   Compiling fell-core v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell-core)
+   Compiling fell v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 43.04s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (/home/caleb/.cache/fell-target/t3-38088155-4da88741ef49b1a6-8a0b5373/debug/build/fell/3a778714e8c61ac4/out/fell-3a778714e8c61ac4)
+
+running 22 tests
+test scroll_anchor::tests::a_reserving_note_band_and_body_growth_share_the_header_landing ... ok
+test scroll_anchor::tests::a_scroll_during_a_web_fade_uses_the_new_line ... ok
+test scroll_anchor::tests::a_message_at_the_scroll_top_stays_there ... ok
+test scroll_anchor::tests::a_header_follows_its_eased_path_as_cards_above_it_grow ... ok
+test scroll_anchor::tests::a_navigation_landing_uses_fresh_bounds_after_the_glide ... ok
+test scroll_anchor::tests::a_short_conversation_follows_later_batches_until_the_reader_takes_over ... ok
+test scroll_anchor::tests::content_after_a_clipped_raster_follows_its_height ... ok
+test scroll_anchor::tests::continuation_aligns_below_the_subject_at_its_laid_out_height ... ok
+test scroll_anchor::tests::a_second_web_raster_keeps_the_held_line_through_the_fade ... FAILED
+test scroll_anchor::tests::continuation_chooses_the_first_nearby_section ... ok
+test scroll_anchor::tests::continuation_gives_a_unique_heading_room_for_uneven_reflow ... ok
+test scroll_anchor::tests::continuation_ignores_distant_copies_of_a_repeated_heading ... ok
+test scroll_anchor::tests::continuation_reuses_the_heading_from_the_web_clip ... ok
+test scroll_anchor::tests::continuation_uses_the_mapped_position_when_headings_are_far_away ... ok
+test scroll_anchor::tests::header_landing_keeps_the_newest_visible_when_only_a_long_body_precedes_it ... ok
+test scroll_anchor::tests::header_landing_uses_the_limit_when_an_earlier_header_cuts_off_newest_mail ... ok
+test scroll_anchor::tests::only_messages_with_area_inside_the_view_can_be_anchors ... ok
+test scroll_anchor::tests::a_web_fade_keeps_the_held_line_through_a_width_change ... FAILED
+test scroll_anchor::tests::repeated_body_growth_holds_a_partly_visible_message ... ok
+test scroll_anchor::tests::revealing_a_chip_scrolls_only_when_it_needs_room ... ok
+test scroll_anchor::tests::native_image_growth_keeps_group_padding_and_gaps_anchored ... ok
+test scroll_anchor::tests::an_earlier_native_image_keeps_the_first_visible_block_at_its_viewport_y ... ok
+
+failures:
+
+---- scroll_anchor::tests::a_second_web_raster_keeps_the_held_line_through_the_fade stdout ----
+
+thread 'scroll_anchor::tests::a_second_web_raster_keeps_the_held_line_through_the_fade' (158976) panicked at crates/fell/src/scroll_anchor.rs:1182:13:
+frame 2 incoming line y=265px
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- scroll_anchor::tests::a_web_fade_keeps_the_held_line_through_a_width_change stdout ----
+
+thread 'scroll_anchor::tests::a_web_fade_keeps_the_held_line_through_a_width_change' (158978) panicked at crates/fell/src/scroll_anchor.rs:1182:13:
+frame 2 incoming line y=5px
+
+
+failures:
+    scroll_anchor::tests::a_second_web_raster_keeps_the_held_line_through_the_fade
+    scroll_anchor::tests::a_web_fade_keeps_the_held_line_through_a_width_change
+
+test result: FAILED. 20 passed; 2 failed; 0 ignored; 0 measured; 978 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p fell --lib`
