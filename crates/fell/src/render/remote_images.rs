@@ -121,11 +121,31 @@ impl UnavailableImages {
     }
 }
 
+/// Compressed originals of the images the native reader successfully decoded.
+/// Their owner ties them to one message and discards them on revocation.
+#[derive(Clone, Default)]
+pub(crate) struct RasterCache {
+    rasters: HashMap<String, (&'static str, Arc<[u8]>)>,
+    encoded_bytes: usize,
+}
+
 pub(crate) fn inline_page(
     mail: &fell_render::WebMail,
     scheme: &str,
     text: Option<&fell_render::WebTextStyle>,
+    reuse: Option<&RasterCache>,
     allowed: impl Fn() -> bool,
+) -> (String, Result<(), UnavailableImages>) {
+    inline_page_using(mail, scheme, text, reuse, allowed, AGENT.get_or_init(agent))
+}
+
+fn inline_page_using(
+    mail: &fell_render::WebMail,
+    scheme: &str,
+    text: Option<&fell_render::WebTextStyle>,
+    reuse: Option<&RasterCache>,
+    allowed: impl Fn() -> bool,
+    agent: &ureq::Agent,
 ) -> (String, Result<(), UnavailableImages>) {
     let deadline = Instant::now() + PAGE_TIME;
     inline_page_with(
@@ -136,14 +156,14 @@ pub(crate) fn inline_page(
         deadline,
         &allowed,
         |url, limit, bytes_read| {
-            fetch(
-                AGENT.get_or_init(agent),
-                url,
-                limit,
-                deadline,
-                &allowed,
-                bytes_read,
-            )
+            if let Some((mime, bytes)) = reuse.and_then(|cache| cache.rasters.get(url)) {
+                return if encoded_len(mime, bytes) <= limit {
+                    Ok(data_uri(mime, bytes))
+                } else {
+                    Err(Failure::PageLimit)
+                };
+            }
+            fetch(agent, url, limit, deadline, &allowed, bytes_read)
         },
     )
 }
@@ -209,12 +229,29 @@ fn inline_page_with(
 /// stay scoped to a single consented message, including duplicate sources.
 pub(crate) fn native_page(
     urls: &[String],
-    mut pictures: super::native::RemotePictures,
+    previous: (super::native::RemotePictures, RasterCache),
     allowed: impl Fn() -> bool,
-) -> (super::native::RemotePictures, Option<UnavailableImages>) {
+) -> (
+    super::native::RemotePictures,
+    RasterCache,
+    Option<UnavailableImages>,
+) {
+    native_page_with(urls, previous, allowed, AGENT.get_or_init(agent))
+}
+
+fn native_page_with(
+    urls: &[String],
+    (mut pictures, mut reuse): (super::native::RemotePictures, RasterCache),
+    allowed: impl Fn() -> bool,
+    agent: &ureq::Agent,
+) -> (
+    super::native::RemotePictures,
+    RasterCache,
+    Option<UnavailableImages>,
+) {
     let mut unavailable = None;
     let mut seen = HashSet::new();
-    let mut remaining = PAGE_BYTES;
+    let mut remaining = PAGE_BYTES - reuse.encoded_bytes;
     let deadline = Instant::now() + PAGE_TIME;
     for url in urls {
         if !allowed() {
@@ -228,22 +265,26 @@ pub(crate) fn native_page(
             break;
         }
         let mut bytes_read = 0;
-        let result = fetch_raster(
-            AGENT.get_or_init(agent),
-            url,
-            remaining,
-            deadline,
-            &allowed,
-            &mut bytes_read,
-        );
+        let result = fetch_raster(agent, url, remaining, deadline, &allowed, &mut bytes_read);
         if !allowed() {
             break;
         }
         match result {
             Ok((mime, bytes)) => {
-                remaining -= data_uri_prefix(mime) + bytes.len().div_ceil(3) * 4;
-                if let Err(error) = pictures.insert(url, &bytes) {
-                    UnavailableImages::record(&mut unavailable, error);
+                let encoded = encoded_len(mime, &bytes);
+                remaining -= encoded;
+                match pictures.insert(url, &bytes) {
+                    Ok(()) => {
+                        // WebMail canonicalizes image sources while the native
+                        // document retains the original spelling for display.
+                        if let Some(source) = fell_render::remote_image_url(url)
+                            && let Entry::Vacant(entry) = reuse.rasters.entry(source)
+                        {
+                            reuse.encoded_bytes += encoded;
+                            entry.insert((mime, bytes.into()));
+                        }
+                    }
+                    Err(error) => UnavailableImages::record(&mut unavailable, error),
                 }
             }
             Err(error) => {
@@ -252,7 +293,7 @@ pub(crate) fn native_page(
             }
         }
     }
-    (pictures, unavailable)
+    (pictures, reuse, unavailable)
 }
 
 fn agent() -> ureq::Agent {
@@ -320,9 +361,17 @@ fn fetch(
     bytes_read: &mut usize,
 ) -> Result<String, Failure> {
     let (mime, bytes) = fetch_raster(agent, source, encoded_limit, deadline, allowed, bytes_read)?;
+    Ok(data_uri(mime, &bytes))
+}
+
+fn data_uri(mime: &str, bytes: &[u8]) -> String {
     let mut data = format!("data:{mime};base64,");
     base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut data);
-    Ok(data)
+    data
+}
+
+fn encoded_len(mime: &str, bytes: &[u8]) -> usize {
+    data_uri_prefix(mime) + bytes.len().div_ceil(3) * 4
 }
 
 fn data_uri_prefix(mime: &str) -> usize {
@@ -598,6 +647,72 @@ mod tests {
                 "writing fixture response: {error}"
             );
         }
+    }
+
+    #[test]
+    fn web_uses_the_loaded_native_image_and_only_fetches_missing_urls() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = ureq::Agent::with_parts(
+            agent_config(ureq::tls::TlsConfig::default()),
+            DefaultConnector::default(),
+            LoopbackResolver,
+        );
+        let map = format!("http://{}:{port}/map.png", HOST.to_ascii_uppercase());
+        let other = format!("http://{HOST}:{port}/other.gif");
+        let mail = fell_render::WebMail::prepare(&format!(
+            r#"<img src="{map}"><img src="{map}"><img src="{other}">"#
+        ));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let render =
+            |reuse, allowed| inline_page_using(&mail, "light", None, reuse, || allowed, &client);
+        let no_request = || {
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock)
+            )
+        };
+        assert!(!render(None, false).0.contains("data:image/png"));
+        no_request();
+        let reuse = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                respond(
+                    accept(&listener),
+                    "/map.png",
+                    "200 OK\r\nContent-Type: image/png",
+                    &png,
+                )
+            });
+            let (pictures, reuse, failure) = native_page_with(
+                &[map.clone(), map.clone()],
+                Default::default(),
+                || true,
+                &client,
+            );
+            assert!(failure.is_none());
+            assert!(pictures.contains(&map));
+            reuse
+        });
+        assert!(!render(Some(&reuse), false).0.contains("data:image/png"));
+        no_request();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                respond(
+                    accept(&listener),
+                    "/other.gif",
+                    "200 OK\r\nContent-Type: image/png",
+                    &png,
+                )
+            });
+            let (html, result) = render(Some(&reuse), true);
+            assert!(result.is_ok());
+            assert_eq!(html.matches("data:image/png").count(), 3);
+        });
+        no_request();
     }
 
     #[test]

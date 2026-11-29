@@ -1542,7 +1542,8 @@ fn srcset_is_remote(value: &str) -> bool {
     value.split(',').any(is_remote_url)
 }
 
-fn remote_image_url(value: &str) -> Option<String> {
+/// Normalize an HTTP(S) image source as it appears in the sanitized Web page.
+pub fn remote_image_url(value: &str) -> Option<String> {
     let value = value.trim();
     if value.len() > 4096 {
         return None;
