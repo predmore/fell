@@ -69,28 +69,60 @@ EOF
 # Hold $STATE/.lock across the port scan and the info write. mkdir is atomic.
 # The pid inside is this process; a dead holder is removed so a killed clone
 # cannot block the next one.
+# Remove a dead lock by renaming it aside. Two waiters can both see the same
+# dead pid; only the rename winner may delete, so it cannot remove a lock
+# created after that read. A live pid is put back.
+clone_reclaim_lock() {
+  local lock=$1 pid=$2 stale=$STATE/.reclaim.$$.$RANDOM now
+  if ! mv "$lock" "$stale" 2>/dev/null; then return 1; fi
+  now=$(cat "$stale/pid" 2>/dev/null || true)
+  if [[ $now == "$pid" ]] && { [[ -z $now ]] || ! kill -0 "$now" 2>/dev/null; }; then
+    rm -rf "$stale"
+    return 0
+  fi
+  if [[ ! -e $lock ]] || { [[ ! -f $lock/pid ]] && rmdir "$lock" 2>/dev/null; }; then
+    mv "$stale" "$lock" 2>/dev/null || true
+  fi
+  return 1
+}
+
 clone_lock() {
-  local lock=$STATE/.lock pid i=0
+  local lock=$STATE/.lock pid i=0 mtime
   mkdir -p "$STATE" || return 1
   while [[ $i -lt 200 ]]; do
     if mkdir "$lock" 2>/dev/null; then
-      echo $$ > "$lock/pid" || { rm -rf "$lock"; return 1; }
-      return 0
+      # A reclaimer may have renamed this directory before the pid landed.
+      # Do not remove the path: it may already be a newer lock.
+      if { echo $$ > "$lock/pid"; } 2>/dev/null; then return 0; fi
+      continue
     fi
     pid=$(cat "$lock/pid" 2>/dev/null || true)
     if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
       sleep 0.05
     elif [[ -n $pid ]]; then
-      rm -rf "$lock"
+      clone_reclaim_lock "$lock" "$pid" || true
     else
       # mkdir has won, but the pid file is not there yet. Reclaim only
       # after the directory has sat empty, so we do not drop a live holder.
       mtime=$(stat -f %m "$lock" 2>/dev/null || echo 0)
-      if [[ $(( $(date +%s) - mtime )) -ge 5 ]]; then rm -rf "$lock"; else sleep 0.05; fi
+      if [[ $(( $(date +%s) - mtime )) -ge 5 ]]; then
+        clone_reclaim_lock "$lock" "" || true
+      else
+        sleep 0.05
+      fi
     fi
     i=$((i + 1))
   done
   return 1
+}
+
+# Remove $STATE/$1 only when a fresh listing shows that VM is gone.
+clone_drop_if_gone() {
+  local m=$1 machines
+  [[ $m =~ ^[A-Za-z0-9-]+$ && $m != .lock ]] || return 1
+  machines=$(orb list -q) || return 1
+  if grep -qx -- "$m" <<<"$machines"; then return 1; fi
+  rm -rf "${STATE:?}/$m"
 }
 
 # Record a free port above $3 for machine $1 at checkout $2. Prints the port.
@@ -212,7 +244,7 @@ mac_main() {
       fi
       if ! orb start "$m" >/dev/null; then
         orb delete -f "$m" >/dev/null 2>&1 || true
-        rm -rf "${STATE:?}/$m"
+        clone_drop_if_gone "$m" || true
         die "could not start $m"
       fi
       # The clone's user manager (linger) comes up a moment after it starts.
@@ -221,7 +253,7 @@ mac_main() {
         for _ in \$(seq 100); do systemctl --user is-system-running >/dev/null 2>&1 && break; sleep 0.1; done
         systemctl --user stop fell-dev-session 2>/dev/null || true" \
         || { orb delete -f "$m" >/dev/null 2>&1 || true
-             rm -rf "${STATE:?}/$m"
+             clone_drop_if_gone "$m" || true
              die "could not prepare $m"; }
       echo "$m" > "$gd/fell-dev-machine"
       echo "$m is bound to $root; VNC on localhost:$port once the session is up" ;;
@@ -248,7 +280,7 @@ mac_main() {
         printf '%-28s %-8s %-6s %s\n' "$m" "$s" "$p" "$c"
       done ;;
     gc)
-      local f m c machines pid
+      local f m c machines pid current
       # A failed listing must not read as "every clone is missing".
       machines=$(orb list -q) || die "could not list OrbStack machines; nothing deleted"
       for f in "$STATE"/*/info; do
@@ -259,7 +291,14 @@ mac_main() {
         # while its process is still running.
         pid=$(sed -n 's/^pid=//p' "$f")
         if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
-        if checkout_gone "$c" || ! grep -qx -- "$m" <<<"$machines"; then destroy "$m"; fi
+        if checkout_gone "$c"; then
+          destroy "$m"
+        elif ! grep -qx -- "$m" <<<"$machines"; then
+          # The snapshot may predate the VM. destroy would delete a machine
+          # it finds now, so only drop the record when a new list agrees.
+          current=$(orb list -q) || continue
+          if ! grep -qx -- "$m" <<<"$current"; then rm -rf "${STATE:?}/$m"; fi
+        fi
       done
       forward "$BASE" prune ;;
     view)
