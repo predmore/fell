@@ -277,6 +277,20 @@ impl WebMail {
         self.source_bytes
     }
 
+    pub fn has_grouped_layouts(&self) -> bool {
+        self.layout.has_grouped_layouts()
+    }
+
+    /// Make the exact layout for a grouped interval available. Call on a
+    /// preparation worker: a cache miss parses the sanitized page and builds
+    /// the layout for the active media rules. Returns true once the viewport
+    /// can use a refined layout, including on a cache hit.
+    pub fn prepare_width(&self, width: i32) -> bool {
+        self.layout.prepare_width(width, || {
+            html::parse_html(&format!("<body{}</body>", self.content))
+        })
+    }
+
     pub fn estimated_height(&self, width: f32) -> f32 {
         self.layout.height(width, Self::image_height_limit(width))
     }

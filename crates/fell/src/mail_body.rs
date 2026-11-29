@@ -293,12 +293,15 @@ impl BodyReads {
         !self.jobs.is_empty()
     }
 
-    pub fn prepare_jobs(&mut self) {
-        self.prepared.extend(
-            self.jobs
-                .drain(..)
-                .map(|(index, job)| (index, job.prepare())),
-        );
+    pub fn prepare_jobs(&mut self, web_width: Option<i32>) {
+        self.prepared
+            .extend(self.jobs.drain(..).map(|(index, job)| {
+                let prepared = job.prepare();
+                if let Some(width) = web_width {
+                    prepared.body.web.prepare_width(width);
+                }
+                (index, prepared)
+            }));
     }
 }
 
@@ -316,7 +319,7 @@ fn read_bodies(
 ) -> BodyReads {
     let mut reads =
         read_bodies_with_latest(store, account, messages, cached, false, |_| Some(false));
-    reads.prepare_jobs();
+    reads.prepare_jobs(None);
     reads
 }
 
@@ -779,7 +782,7 @@ mod tests {
         );
         assert!(reads.prepared.is_empty());
         assert_eq!(reads.jobs.len(), 1);
-        reads.prepare_jobs();
+        reads.prepare_jobs(None);
         assert_eq!(reads.prepared.len(), 1);
         let mut loads = BodyLoads::default();
         loads.accept(reads, &mut BodyCache::default(), &mut view);
@@ -890,7 +893,7 @@ mod tests {
             |_| None,
         );
         assert!(reads.has_jobs());
-        reads.prepare_jobs();
+        reads.prepare_jobs(None);
         BodyLoads::default().accept(reads, &mut BodyCache::default(), &mut view);
         let Rich::Html(body) = &view[0].rich else {
             panic!("expected web body on arrival")
@@ -1238,7 +1241,7 @@ mod tests {
         );
         assert!(reads.prepared.is_empty());
         assert_eq!(reads.jobs.len(), 1);
-        reads.prepare_jobs();
+        reads.prepare_jobs(None);
         assert_eq!(reads.prepared.len(), 1);
         let mut loads = BodyLoads::default();
         loads.accept(reads, &mut BodyCache::default(), &mut view);
