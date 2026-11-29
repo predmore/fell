@@ -533,13 +533,24 @@ impl Inbox {
         if changed {
             self.retain_picker_reader();
             // Retain paint from the old mailbox while clearing its live reader state.
-            if let Some(reader) = self.take_painted_reader() {
-                let now = self.motion.clock.now();
-                self.waiting_all_reader = Some(super::WaitingReader {
-                    snapshot: Rc::new(reader),
-                    dim: self.motion.motion.start(crate::motion::QUICK, now),
+            let now = self.motion.clock.now();
+            let picker_snapshot = self
+                .picker_reader
+                .as_ref()
+                .filter(|reader| self.open_thread.as_ref() == Some(&reader.thread))
+                .cloned();
+            // If the store is still busy when the picker finishes, dim the
+            // same snapshot until the replacement conversation is ready.
+            let retained = picker_snapshot
+                .map(|snapshot| (snapshot, self.motion.move_picker_exit_end().unwrap_or(now)))
+                .or_else(|| {
+                    self.take_painted_reader()
+                        .map(|reader| (Rc::new(reader), now))
                 });
-            }
+            self.waiting_all_reader = retained.map(|(snapshot, dim_at)| super::WaitingReader {
+                snapshot,
+                dim: self.motion.motion.start(crate::motion::QUICK, dim_at),
+            });
             self.clear_open_message();
             self.session.leave_attachments();
             self.bodies = Default::default();

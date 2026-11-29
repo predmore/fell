@@ -1418,6 +1418,7 @@ impl AccountWindow {
     ) -> Option<u64> {
         (self.all_inboxes_active() && self.views.get(account.as_str()) == Some(owner)).then(|| {
             self.active.update(cx, |inbox, _| {
+                inbox.picker_move_undo = None;
                 inbox
                     .all_inboxes
                     .as_mut()
@@ -1460,7 +1461,10 @@ impl AccountWindow {
         {
             merged.update(cx, |inbox, cx| {
                 let all = inbox.all_inboxes.as_mut().expect("merged inbox");
-                let serial = pending.unwrap_or_else(|| all.begin_edit());
+                let serial = pending.unwrap_or_else(|| {
+                    inbox.picker_move_undo = None;
+                    all.begin_edit()
+                });
                 let entries = commit.map_or_else(Vec::new, |(action, title)| {
                     let undo = crate::keymap::binding_text(&inbox.session.keymap, Action::Undo);
                     inbox
@@ -3849,6 +3853,11 @@ pub(super) mod tests {
                 view.active.update(cx, |inbox, cx| {
                     assert_eq!(inbox.open_thread.as_deref(), Some(first.as_str()));
                     inbox.session.set_page(Vec::from(rows), false, false, 0);
+                    inbox.motion.clock.idle();
+                    inbox
+                        .motion
+                        .clock
+                        .now_at(Instant::now() - Duration::from_secs(1));
                     key(inbox, KeyId::Enter, cx);
                     assert_eq!(inbox.session.cursor_id.as_deref(), Some(survivor.as_str()));
                     assert_eq!(inbox.account_id.as_str(), "work");
@@ -3857,7 +3866,12 @@ pub(super) mod tests {
                     let held_reader = inbox.picker_reader.as_ref().unwrap();
                     assert_eq!(held_reader.thread, first);
                     assert!(!held_reader.messages.is_empty());
-                    assert!(inbox.waiting_all_reader.is_none());
+                    let waiting = inbox.waiting_all_reader.as_ref().unwrap();
+                    assert!(std::rc::Rc::ptr_eq(held_reader, &waiting.snapshot));
+                    let dim = waiting.dim.unwrap();
+                    assert_eq!(dim.linear(during_exit), 0.);
+                    assert_eq!(dim.linear(exit), 0.);
+                    assert!(dim.linear(exit + motion::QUICK / 2) > 0.);
                     let shift = inbox.motion.list.as_mut().unwrap();
                     assert!(shift.holding(during_exit));
                     assert_eq!(
@@ -3869,8 +3883,11 @@ pub(super) mod tests {
                     let painted = interrupt_at(exit);
                     if painted >= exit {
                         shift.begin_frame(exit);
+                        let offset = shift.batch_row(&survivor, 0., false, painted).dy;
+                        assert!(offset > 0. && offset < 2. * ROW_PX);
                     }
-                    inbox.frame_now = painted;
+                    inbox.motion.clock.idle();
+                    inbox.frame_now = inbox.motion.clock.frame(painted);
                     key(inbox, KeyId::Char('u'), cx);
                     assert!(inbox.undo_in_progress());
                     let shift = inbox.motion.list.as_ref().unwrap();
@@ -3879,6 +3896,9 @@ pub(super) mod tests {
                     assert_eq!(inbox.session.status_notice().unwrap().text, "Undoing…");
                     inbox.request_threads(ReadIntent::default(), cx);
                     assert!(inbox.read_wanted.is_some());
+                    // Keep the completed undo's intent visible before allowing its next page.
+                    assert!(!inbox.read_in_flight);
+                    inbox.read_in_flight = true;
                 });
             })
             .unwrap();
@@ -3889,13 +3909,33 @@ pub(super) mod tests {
         settle_inbox_reads(&mut app, &stores);
         window
             .update(&mut app, |view, _, cx| {
+                view.active.update(cx, |inbox, cx| {
+                    assert!(!inbox.undo_in_progress());
+                    let intent = inbox.read_wanted.take().unwrap();
+                    assert_eq!(intent.select.as_ref().unwrap().thread_id, landing);
+                    assert_eq!(intent.restored.len(), 2);
+                    assert!(intent.restored.iter().any(|id| id.as_str() == first));
+                    assert!(intent.restored.iter().any(|id| id.as_str() == second));
+                    assert!(inbox.motion.list.as_ref().unwrap().is_paused());
+                    inbox.read_in_flight = false;
+                    inbox.request_threads(intent, cx);
+                });
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, _, cx| {
                 let inbox = view.active.read(cx);
                 assert!(!inbox.undo_in_progress());
                 assert_eq!(inbox.session.cursor_id.as_deref(), Some(landing.as_str()));
                 assert!(inbox.session.threads.iter().any(|row| &row.id == other));
-                let shift = inbox.motion.list.as_ref().unwrap();
-                assert!(!shift.is_paused());
-                assert!(shift.restored_mark_fill(other, inbox.frame_now).is_some());
+                assert!(
+                    inbox
+                        .motion
+                        .list
+                        .as_ref()
+                        .is_none_or(|shift| !shift.is_paused())
+                );
             })
             .unwrap();
     }

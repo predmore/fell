@@ -7547,7 +7547,6 @@ fn shell(
     let departing = departing_reader.map(|(reader, opacity)| {
         let layout = reader.layout;
         let frame = ConvFrame {
-            web: reader.web.clone(),
             leaving: Some((reader, opacity)),
             ..ConvFrame::default()
         };
@@ -12581,7 +12580,7 @@ fn expanded_message(
             status.filter(|_| message.recipients.is_none()),
             marker,
             (
-                frame.web.get(&message.id).and_then(|frame| frame.web_tag),
+                frame.web_frame(&message.id).and_then(|frame| frame.web_tag),
                 fill,
                 metadata_below,
                 frame
@@ -12752,7 +12751,7 @@ fn measured_message_body(
         body
     };
     let probe = frame.body_probes.get(&message.id).cloned();
-    let web = frame.web.get(&message.id);
+    let web = frame.web_frame(&message.id);
     let web_probe = web.and_then(|web| web.height.clone());
     let renderer_painted = web.and_then(|web| web.renderer_painted.clone());
     if probe.is_none() && web_probe.is_none() {
@@ -12845,7 +12844,7 @@ fn message_body(
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
     if let Rich::Html(body) = &message.rich
-        && let Some(web) = frame.web.get(&message.id).filter(|web| web.owns_body())
+        && let Some(web) = frame.web_frame(&message.id).filter(|web| web.owns_body())
     {
         let style = conversation_line_style(window, theme, px(theme.ui_px));
         let markers = crate::render::ListMarkerFont::new(window, style);
@@ -12908,6 +12907,13 @@ fn message_body(
 }
 
 impl ConvFrame {
+    fn web_frame(&self, id: &str) -> Option<&web_mail::Frame> {
+        self.leaving
+            .as_ref()
+            .map_or(&self.web, |(reader, _)| &reader.web)
+            .get(id)
+    }
+
     fn body_labels(&self, message: &ConvMessage) -> (f32, Option<String>) {
         use fell_core::BodyState::Pending;
 
