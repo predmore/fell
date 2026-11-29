@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use fell_render::WebMail;
-use gpui::Context;
+use gpui::{AppContext, Context};
 
 use super::{Inbox, Key, Prompt, remote_images};
 use crate::motion::{self, Transition};
