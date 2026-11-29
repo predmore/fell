@@ -736,7 +736,7 @@ impl Store {
         outbox_tx.commit()?;
         threads::ensure_thread_schema(&conn)?;
         list_echoes::ensure_schema(&conn)?;
-        conn.execute_batch(legacy_list_echoes::SCHEMA)?;
+        legacy_list_echoes::ensure_schema(&conn)?;
         // Version 3 is stamped only after the fingerprint backfill finishes.
         // Batches commit on their own so a large mailbox is not one transaction.
         let version = schema_version(&conn)?

@@ -12,7 +12,7 @@ use crate::{AccountId, Message, MessageId, RemoteId, Result};
 
 use super::{Store, bodies, list_echoes};
 
-pub(super) const SCHEMA: &str = "
+const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS legacy_list_echo_scan (
     account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
     after_id TEXT NOT NULL,
@@ -30,6 +30,28 @@ const UNDO_INDEXES: [(&str, &str); 2] = [
     ("local_action_messages", "idx_local_action_messages_message"),
     ("local_action_flags", "idx_local_action_flags_message"),
 ];
+
+pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    for (column, ddl) in [
+        (
+            "retry_id",
+            "ALTER TABLE legacy_list_echo_scan ADD COLUMN retry_id TEXT",
+        ),
+        (
+            "failures",
+            "ALTER TABLE legacy_list_echo_scan ADD COLUMN failures INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !bodies::has_column(conn, "legacy_list_echo_scan", column)?
+            && let Err(error) = conn.execute(ddl, [])
+            && !super::duplicate_column(&error)
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default, PartialEq, Eq)]
 struct Cursor {
@@ -995,6 +1017,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("snapshot.sqlite");
         let (account, source) = make_snapshot(&path, true);
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE legacy_list_echo_scan DROP COLUMN retry_id;
+             ALTER TABLE legacy_list_echo_scan DROP COLUMN failures;
+             INSERT INTO legacy_list_echo_scan (account_id, after_id, complete)
+             VALUES ('legacy', '', 0);",
+            )
+            .unwrap();
+        drop(store);
         for attempt in 1..=FETCH_ATTEMPTS {
             let store = Store::open(&path).unwrap();
             source.interrupt.set(true);
