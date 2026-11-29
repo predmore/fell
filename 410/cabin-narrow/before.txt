@@ -1,0 +1,38 @@
+7 cabin weekend
+Cabin weekend
+Tootpriage.
+Milestone number 9. The path stays narrow past the
+cedars, and the lake stays on the left the whole way to
+the boathouse. Count the blazes on the right before the
+footbridge.
+Milestone number 10. The path stays narrow past the
+cedars, and the lake stays on the left the whole way to
+the boathouse. Count the blazes on the right before the
+footbridge.
+Milestone number 11. The path stays narrow past the
+cedars, and the lake stays on the left the whole way to
+the boathouse. Count the blazes on the right before the
+footbridge.
+Milestone number 12. The path stays narrow past the
+cedars, and the lake stays on the left the whole way to
+the boathouse. Count the blazes on the right before the
+footbridge.
+Milestone number 13. The path stays narrow past the
+cedars, and the lake stays on the left the whole way to
+the boathouse. Count the blazes on the right before the
+footbridge.
+Milestone number 14. The path stays narrow past the
+cedars, and the lake stays on the left the whole way to
+the boathouse. Count the blazes on the right before the
+footbridge.
+Milestone number 15. The path stays narrow past the
+cedars, and the lake stays on the left the whole way to
+fixture - offline
+normal
+HIT y=157 text=Milestone number 9. The path stays narrow past the
+HIT y=269 text=Milestone number 10. The path stays narrow past the
+HIT y=381 text=Milestone number 11. The path stays narrow past the
+HIT y=493 text=Milestone number 12. The path stays narrow past the
+HIT y=605 text=Milestone number 13. The path stays narrow past the
+HIT y=717 text=Milestone number 14. The path stays narrow past the
+HIT y=829 text=Milestone number 15. The path stays narrow past the
