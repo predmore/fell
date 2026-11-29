@@ -699,7 +699,8 @@ fn a_drag_from_a_panned_snapshot_link_copies_the_text_and_leaves_the_link_closed
                     ]},
                     {"quote":1,"list":0,"line":false,"runs":[
                         {"before":"","text":"Arrives","rects":[[400,65,80,24]],"rtl":false},
-                        {"before":" ","text":"Monday","rects":[[484,65,90,24]],"rtl":false}
+                        {"before":" ","text":"Monday","rects":[[484,65,90,24]],"rtl":false},
+                        {"before":" ","text":"Elsewhere","rects":[[794,65,6,24]],"rtl":false}
                     ]}
                 ]"#,
                 ))),
@@ -724,6 +725,13 @@ fn a_drag_from_a_panned_snapshot_link_copies_the_text_and_leaves_the_link_closed
         Some(expected)
     );
     window.update(|_, cx| assert!(cx.global::<OpenedLinks>().0.is_empty()));
+
+    drag(&mut window, start, at(820., 77.));
+    assert_eq!(
+        state.text().as_deref(),
+        Some(expected),
+        "offscreen text is not a drag endpoint"
+    );
 
     click(&mut window, at(480., 32.), 2);
     assert_eq!(state.text().as_deref(), Some("tracking"));

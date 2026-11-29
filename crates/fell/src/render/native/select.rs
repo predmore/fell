@@ -1343,6 +1343,9 @@ pub(super) fn register_snapshot(
     scale: f32,
     window: &mut Window,
 ) -> Option<usize> {
+    if !scale.is_finite() || scale <= 0. {
+        return None;
+    }
     register_leaf(LeafId::of(id, Some(map.fingerprint)), || LeafParts {
         text: map.text.clone(),
         ctx: TextCtx::default(),
@@ -1350,7 +1353,7 @@ pub(super) fn register_snapshot(
         bounds,
         hitbox: Some(window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)),
         line_height: px(0.),
-        lines: Lines::Snapshot(SnapshotLayout { map, bounds, scale }),
+        lines: Lines::Snapshot(SnapshotLayout::new(map, bounds, scale, window)),
     })
 }
 

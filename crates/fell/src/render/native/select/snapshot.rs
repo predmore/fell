@@ -9,11 +9,30 @@ use super::{Highlight, LineHit, Piece, strong_direction};
 /// The snapshot may be moved by Wide view or scaled to fit the current card.
 pub(in crate::render::native) struct SnapshotLayout {
     pub map: Arc<SnapshotText>,
-    pub bounds: Bounds<Pixels>,
-    pub scale: f32,
+    bounds: Bounds<Pixels>,
+    scale: f32,
+    horizontal_clip: Range<f32>,
 }
 
 impl SnapshotLayout {
+    pub(in crate::render::native) fn new(
+        map: Arc<SnapshotText>,
+        bounds: Bounds<Pixels>,
+        scale: f32,
+        window: &Window,
+    ) -> Self {
+        let mask = window.content_mask().bounds;
+        let raster_x = |x| f32::from(x - bounds.left()) / scale;
+        let left = raster_x(mask.left().max(bounds.left()));
+        let right = raster_x(mask.right().min(bounds.right()));
+        Self {
+            map,
+            bounds,
+            scale,
+            horizontal_clip: left..right,
+        }
+    }
+
     fn raster_point(&self, pointer: Point<Pixels>) -> (f32, f32) {
         let offset = pointer - self.bounds.origin;
         (
@@ -24,6 +43,11 @@ impl SnapshotLayout {
 
     pub(super) fn hit(&self, pointer: Point<Pixels>, on_text: bool) -> Option<LineHit> {
         let (x, y) = self.raster_point(pointer);
+        let visible = &self.horizontal_clip;
+        if visible.is_empty() {
+            return None;
+        }
+        let x = x.clamp(visible.start, visible.end);
         if !on_text && (pointer.y < self.bounds.top() || pointer.y >= self.bounds.bottom()) {
             let at = if pointer.y < self.bounds.top() {
                 0
@@ -47,6 +71,9 @@ impl SnapshotLayout {
                 .iter()
                 .filter_map(|part| {
                     let [left, top, width, height] = part.rect;
+                    if left >= visible.end || left + width <= visible.start {
+                        return None;
+                    }
                     let dx = distance(x, left, width);
                     let dy = distance(y, top, height);
                     (dy <= radius && (!on_text || dx == 0.)).then_some((part, dx, dy))

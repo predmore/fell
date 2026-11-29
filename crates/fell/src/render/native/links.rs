@@ -517,11 +517,12 @@ impl gpui::Element for SnapshotOverlay {
         if let Some(highlight) = super::select::Highlight::for_leaf(controls.leaf, px(0.))
             && let Some(map) = &self.text
         {
-            super::select::SnapshotLayout {
-                map: map.clone(),
+            super::select::SnapshotLayout::new(
+                map.clone(),
                 bounds,
-                scale: f32::from(bounds.size.width) / self.width,
-            }
+                f32::from(bounds.size.width) / self.width,
+                window,
+            )
             .paint(&highlight, self.accent, window);
         }
         for control in &mut controls.links {
