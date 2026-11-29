@@ -561,6 +561,7 @@ struct WebRasterGeometry {
     image: Weak<gpui::RenderImage>,
     anchors: Arc<[crate::render::webview::WebAnchor]>,
     scale: f32,
+    height: Pixels,
 }
 
 #[derive(Clone, Copy)]
@@ -594,6 +595,7 @@ impl WebBodyPosition {
                 image: Arc::downgrade(&picture.image),
                 anchors: picture.scroll_anchors.clone(),
                 scale: picture.display_width(card) / picture.width,
+                height: px(picture.display_height(card)),
             }),
             replacement,
             progress,
@@ -621,12 +623,12 @@ impl WebBodyProbes {
         let top = -offset;
         let mut active = None;
         let adjustment = old.and_then(|old| {
-            if !keep || old.width != view.size.width {
+            if old.width != view.size.width {
                 return None;
             }
             let shift = if Weak::ptr_eq(&old.raster.image, &self.raster.image) {
                 old.active?
-            } else if self.replacement {
+            } else if keep && self.replacement {
                 let distance = if top > old.bounds.0 && top < old.bounds.1 {
                     old.raster.distance(&self.raster, top - old.bounds.0)
                 } else {
@@ -646,7 +648,7 @@ impl WebBodyProbes {
             if self.progress < 1. {
                 active = Some(WebBodyShift { applied, ..shift });
             }
-            if top <= old.bounds.0 {
+            if !keep || top <= old.bounds.0 {
                 return None;
             }
             if top >= old.bounds.1 {
@@ -668,6 +670,11 @@ impl WebBodyProbes {
 
 impl WebRasterGeometry {
     fn distance(&self, next: &Self, top: Pixels) -> Pixels {
+        if top >= self.height {
+            // Continuation controls and fallback links sit after the raster.
+            // Their position follows the raster's size, including clipping.
+            return next.height - self.height;
+        }
         let top = f32::from(top);
         let mut crossing = None;
         let mut edge = None;
@@ -1067,6 +1074,23 @@ impl gpui::Element for LayoutProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_after_a_clipped_raster_follows_its_height() {
+        let raster = |height, line| WebRasterGeometry {
+            image: Weak::new(),
+            anchors: Arc::new([crate::render::webview::WebAnchor {
+                text: true,
+                lines: vec![[line, line + 20.]],
+            }]),
+            scale: 1.,
+            height: px(height),
+        };
+        let before = raster(600., 310.);
+        let after = raster(600., 550.);
+        assert_eq!(before.distance(&after, px(320.)), px(240.));
+        assert_eq!(before.distance(&after, px(610.)), px(0.));
+    }
     use gpui::{point, size};
 
     fn vertical_bounds(y: f32, height: f32) -> Bounds<Pixels> {

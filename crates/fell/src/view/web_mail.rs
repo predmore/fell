@@ -3472,12 +3472,12 @@ mod tests {
 
     #[test]
     fn loading_images_in_web_view_keeps_the_text_at_the_viewport_top() {
-        for animate in [false, true] {
-            check_web_image_landing(animate);
+        for (animate, line_growth) in [(false, 240.), (true, 240.), (true, 0.)] {
+            check_web_image_landing(animate, line_growth);
         }
     }
 
-    fn check_web_image_landing(animate: bool) {
+    fn check_web_image_landing(animate: bool, line_growth: f32) {
         let (mut app, window) = super::super::tests::pending_inbox();
         window
             .update(&mut app, |inbox, window, cx| {
@@ -3505,7 +3505,7 @@ mod tests {
                 .key(message, body, &inbox.theme, width, false);
             key.images = images;
             let mut picture = snapshot_with_size(width as u32, height);
-            let y = if images { 340. } else { 100. };
+            let y = if images { 100. + line_growth } else { 100. };
             picture.scroll_anchors = Arc::new([webview::WebAnchor {
                 text: true,
                 lines: vec![[y, y + 20.]],
@@ -3558,7 +3558,10 @@ mod tests {
                         let height = inbox.conv_scroll.bounds_for_item(0).unwrap().size.height;
                         let growth = height - initial_height;
                         assert!(growth > px(0.));
-                        assert!((inbox.conv_scroll.offset().y + px(400.) + growth).abs() <= px(1.));
+                        let line_growth = growth * (line_growth / 240.);
+                        assert!(
+                            (inbox.conv_scroll.offset().y + px(400.) + line_growth).abs() <= px(1.)
+                        );
                     })
                     .unwrap();
             }
@@ -3566,7 +3569,7 @@ mod tests {
         window.update(&mut app, |_, _, cx| cx.notify()).unwrap();
         window
             .update(&mut app, |inbox, _, _| {
-                assert!((inbox.conv_scroll.offset().y - px(-640.)).abs() <= px(1.));
+                assert!((inbox.conv_scroll.offset().y + px(400. + line_growth)).abs() <= px(1.));
             })
             .unwrap();
     }

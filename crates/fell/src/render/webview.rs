@@ -501,19 +501,32 @@ fn wait_for_images(
             const scrollAnchors = [];
             let resumeHeading = null;
             if (collectLinks && !losesColumns) {
-                const visible = element => {
-                    if (getComputedStyle(element).visibility !== 'visible') return false;
-                    for (; element; element = element.parentElement) {
-                        if (Number(getComputedStyle(element).opacity) <= 0) return false;
+                const styles = new WeakMap();
+                const styleOf = element => {
+                    let style = styles.get(element);
+                    if (!style) {
+                        style = getComputedStyle(element);
+                        styles.set(element, style);
                     }
-                    return true;
+                    return style;
+                };
+                const opacity = new WeakMap();
+                const hasOpacity = element => {
+                    if (!element) return true;
+                    if (opacity.has(element)) return opacity.get(element);
+                    const opaque = Number(styleOf(element).opacity) > 0 && hasOpacity(element.parentElement);
+                    opacity.set(element, opaque);
+                    return opaque;
+                };
+                const visible = element => {
+                    return styleOf(element).visibility === 'visible' && hasOpacity(element);
                 };
                 // Computed CSS colors serialize an alpha as rgba(...) or / alpha.
                 const transparent = color => color === 'transparent'
                     || /^rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\s*\)$/.test(color)
                     || /\/\s*0(?:\.0+)?%?\s*\)$/.test(color);
                 const hasTextInk = element => {
-                    const style = getComputedStyle(element);
+                    const style = styleOf(element);
                     // Shadows by themselves do not establish a text target.
                     return !transparent(style.color) && !transparent(style.webkitTextFillColor);
                 };
