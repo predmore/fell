@@ -154,18 +154,20 @@ pub(crate) struct RemoteImageFrame<'a> {
 }
 
 /// Collect fetchable references once, as part of document preparation.
-pub(crate) fn remote_image_sources(document: &StyledDocument) -> Vec<String> {
+pub(crate) fn remote_image_sources(document: &StyledDocument) -> (Vec<String>, bool) {
     let mut urls = Vec::new();
+    let mut missing_dimensions = false;
     walk_sources(&document.blocks, &mut |source| {
-        if let ImageSource::Remote { url, .. } = source
+        if let ImageSource::Remote { url, width, height } = source
             && url.len() <= 4096
             && (url.starts_with("//")
                 || url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
         {
             urls.push(url.clone());
+            missing_dimensions |= width.is_none() || height.is_none();
         }
     });
-    urls
+    (urls, missing_dimensions)
 }
 
 /// A message may not decode more raster bytes than one image at the cap.
@@ -765,7 +767,7 @@ pub(crate) fn blocks_column_spaced<'a>(
         allow_remote,
         gallery,
         layout,
-        (gap, None),
+        (gap, None, None),
         markers,
     )
 }
@@ -776,7 +778,11 @@ pub(crate) fn blocks_column_with_headings<'a>(
     allow_remote: bool,
     gallery: &ImageGallery,
     layout: impl Into<BlockColumns<'a>>,
-    (gap, continuation): (f32, Option<&crate::scroll_anchor::Continuation>),
+    (gap, continuation, probes): (
+        f32,
+        Option<&crate::scroll_anchor::Continuation>,
+        Option<(&crate::scroll_anchor::NativeBodyProbes, usize)>,
+    ),
     markers: &ListMarkerFont,
 ) -> gpui::Div {
     // A short letter should reach the lower part of the pane. The gaps and
@@ -829,6 +835,10 @@ pub(crate) fn blocks_column_with_headings<'a>(
                 .into_any_element()
         } else {
             child
+        };
+        let child = match probes {
+            Some((probes, first)) => probes.block(first + start, child),
+            None => child,
         };
         column = column.child(div().mt(px(gap)).child(child));
         previous = Some(&blocks[end - 1]);

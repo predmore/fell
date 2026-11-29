@@ -70,8 +70,9 @@ use crate::render::reading_measure;
 use crate::reply_check::{ReplyCheck, ReplyChecks};
 use crate::row_widths::{self, RowFrame, RowWidths};
 use crate::scroll_anchor::{
-    Continuation, LandingGlide, LandingHold, LayoutProbe, LayoutSlot, MessageProbes, ReaderLanding,
-    Reveal, RevealPhase, ScrollAnchor, clamped_offset,
+    Continuation, LandingGlide, LandingHold, LayoutProbe, LayoutSlot, MessageProbes,
+    NativeBodyProbes, NativeScrollHold, ReaderLanding, Reveal, RevealPhase, ScrollAnchor,
+    clamped_offset,
 };
 use crate::store_actor::StoreClient;
 use crate::sync_worker::{self, SyncEvent, SyncHandle};
@@ -870,6 +871,7 @@ struct Inbox {
     reader_links: reader_links::ReaderLinks,
     list_scroll: UniformListScrollHandle,
     conv_scroll: ScrollHandle,
+    native_scroll_adjustment: Rc<Cell<gpui::Pixels>>,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1153,6 +1155,7 @@ impl Inbox {
             theme,
             list_scroll: UniformListScrollHandle::new(),
             conv_scroll: ScrollHandle::new(),
+            native_scroll_adjustment: Rc::new(Cell::new(px(0.))),
             preview_padding: false,
             preview_laid_out: false,
             preview_card_height: Rc::default(),
@@ -3018,6 +3021,7 @@ impl Inbox {
     /// Offsets land on whole device pixels, so text stays crisp and its
     /// glyphs come from the atlas instead of being rasterized again.
     fn advance_glides(&mut self, now: Instant, scale: f32) {
+        self.apply_native_scroll_adjustment();
         if let Some(glide) = self.motion.list_glide {
             self.set_list_offset(motion::snap(glide.value(now), scale));
             if !glide.running(now) {
@@ -3040,6 +3044,7 @@ impl Inbox {
         if let Some(opening) = &mut self.opening_reader {
             opening.title = None;
         }
+        self.apply_native_scroll_adjustment();
         self.reveal.cancel_pending();
         self.setup_exit = None;
         let now = self.motion.clock.now();
@@ -3056,6 +3061,14 @@ impl Inbox {
             self.instant_conversation_scroll = true;
             let offset = self.conv_scroll.offset();
             self.conv_scroll.set_offset(point(offset.x, px(y)));
+        }
+    }
+
+    fn apply_native_scroll_adjustment(&mut self) {
+        let adjustment = f32::from(self.native_scroll_adjustment.replace(px(0.)));
+        if let Some(glide) = &mut self.motion.conv_glide {
+            glide.from += adjustment;
+            glide.to += adjustment;
         }
     }
 
@@ -6001,6 +6014,7 @@ impl Inbox {
     }
 
     fn invalidate_conversation_layout(&mut self) {
+        self.native_scroll_adjustment.set(px(0.));
         self.body_refresh = BodyRefresh::default();
         self.note_visit = None;
         self.instant_conversation_scroll = false;
@@ -6880,6 +6894,25 @@ impl Render for Inbox {
                 1.
             }
         });
+        let native_bodies: Vec<_> = web
+            .values()
+            .filter_map(|frame| frame.native_probes.clone())
+            .collect();
+        let native_scroll = (!native_bodies.is_empty()).then(|| NativeScrollHold {
+            bodies: native_bodies,
+            glide_adjustment: self
+                .motion
+                .conv_glide
+                .is_some()
+                .then(|| self.native_scroll_adjustment.clone()),
+            keep_position: reader_current
+                && preview_current
+                && self.conv_layout_current
+                && !viewing_note
+                && !reveal_attachment
+                && reflow.is_none()
+                && (!scrolling_to_target || self.reveal == (Reveal::Reading { selected: false })),
+        });
         let conv = ConvFrame {
             warm_card: None,
             opening_card: opening_title.map(|_| OpeningCard {
@@ -6900,6 +6933,7 @@ impl Render for Inbox {
             }),
             account_opacity: self.account_reader_opacity(real, now),
             web,
+            native_scroll,
             continuation_key,
             syncing: self.pending_bodies.downloading(&self.session.sync),
             missing_fade: self.pending_bodies.fade(now),
@@ -7505,6 +7539,7 @@ struct ConvFrame {
     account_opacity: Option<f32>,
     web: HashMap<String, web_mail::Frame>,
     continuation_key: Option<(String, String)>,
+    native_scroll: Option<NativeScrollHold>,
     agent_note: Option<agent_notes::NoteFrame>,
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
@@ -12027,15 +12062,18 @@ fn conversation(
                     note.into_iter().chain(messages),
                     scroll,
                     hold,
-                    leaving
-                        .is_none()
-                        .then(|| {
-                            frame.web.values().find_map(|web| {
-                                web.continuation.clone().map(BodyLanding::Continuation)
+                    (
+                        leaving
+                            .is_none()
+                            .then(|| {
+                                frame.web.values().find_map(|web| {
+                                    web.continuation.clone().map(BodyLanding::Continuation)
+                                })
                             })
-                        })
-                        .flatten()
-                        .or_else(|| chip_probe.map(BodyLanding::Attachment)),
+                            .flatten()
+                            .or_else(|| chip_probe.map(BodyLanding::Attachment)),
+                        frame.native_scroll.clone(),
+                    ),
                     padding.map(|padding| padding.viewport),
                     arrival,
                     frame.frames.clone(),
@@ -12126,7 +12164,7 @@ fn conversation_body(
     children: impl IntoIterator<Item = gpui::AnyElement>,
     scroll: Option<ScrollHandle>,
     hold: Option<MessageProbes>,
-    landing: Option<BodyLanding>,
+    (landing, native): (Option<BodyLanding>, Option<NativeScrollHold>),
     preview_viewport: Option<gpui::Pixels>,
     arrival: f32,
     frames: Option<SharedFrameLog>,
@@ -12157,16 +12195,22 @@ fn conversation_body(
         .when(arrival < 1.0, |body| body.opacity(arrival))
         .children(children)
         .into_any_element();
-    match (scroll, hold, landing) {
-        (Some(scroll), _, Some(BodyLanding::Continuation(continuation))) => {
-            LandingHold::continue_body(body, scroll, continuation, frames).into_any_element()
+    let Some(scroll) = scroll else {
+        return body;
+    };
+    let mut landing = match (hold, landing) {
+        (_, Some(BodyLanding::Continuation(continuation))) => {
+            LandingHold::continue_body(body, scroll, continuation, frames)
         }
-        (Some(scroll), Some(hold), _) => hold.hold(body, scroll, bottom, frames).into_any_element(),
-        (Some(scroll), _, Some(BodyLanding::Attachment(probe))) => {
-            LandingHold::reveal(body, scroll, probe, frames).into_any_element()
+        (Some(hold), _) => hold.hold(body, scroll, bottom, frames),
+        (_, Some(BodyLanding::Attachment(probe))) => {
+            LandingHold::reveal(body, scroll, probe, frames)
         }
-        _ => body,
-    }
+        _ if native.is_some() => LandingHold::reveal(body, scroll, LayoutSlot::default(), frames),
+        _ => return body,
+    };
+    landing.native = native;
+    landing.into_any_element()
 }
 
 fn preview_shield(theme: &Theme, show_feedback: bool) -> impl IntoElement {
@@ -13128,6 +13172,14 @@ fn measured_message_body(
             .inset_0(),
         )
         .into_any_element();
+    let body = match web.and_then(|web| web.native_probes.as_ref()) {
+        Some(probes) => LayoutProbe {
+            inner: body,
+            slot: probes.body.clone(),
+        }
+        .into_any_element(),
+        None => body,
+    };
     if let Some(continuation) = web.and_then(|web| web.continuation.as_ref()) {
         LayoutProbe {
             inner: body,
@@ -13297,7 +13349,7 @@ fn web_message_body(
     let reveal = frame.disclosures().quotes.get(&message.id).copied();
     let colorless =
         web.body.is_colorless() || web.outgoing.as_ref().is_some_and(Body::is_colorless);
-    let mut layer = |shown: &Body, live| match shown {
+    let mut layer = |shown: &Body, live, probes: Option<&NativeBodyProbes>| match shown {
         Body::Placeholder => web_placeholder(theme, message, folds.columns, web.placeholder_height),
         Body::StoredText => native_link_scope(&message.id)
             .child(plain_message_body(
@@ -13316,7 +13368,7 @@ fn web_message_body(
                 .when(!colorless, |native| native.bg(rgb(folds.fill)))
                 .children(html_sections(
                     theme,
-                    (body, web.continuation.as_ref(), false),
+                    (body, web.continuation.as_ref(), false, probes),
                     web.native_image_frame(),
                     FoldView { live, ..folds },
                     reveal,
@@ -13324,6 +13376,14 @@ fn web_message_body(
                     cx,
                 ))
                 .into_any_element();
+            let native = match probes {
+                Some(probes) => LayoutProbe {
+                    inner: native,
+                    slot: probes.root.clone(),
+                }
+                .into_any_element(),
+                None => native,
+            };
             if let Some(continuation) = &web.continuation {
                 LayoutProbe {
                     inner: native,
@@ -13438,7 +13498,7 @@ fn web_message_body(
                 .when(colorless && body.web.mapped_history(), |card| {
                     card.children(html_sections(
                         theme,
-                        (body, None, true),
+                        (body, None, true, None),
                         None,
                         FoldView { live, ..folds },
                         reveal,
@@ -13449,7 +13509,7 @@ fn web_message_body(
                 .into_any_element()
         }
     };
-    let incoming = layer(&web.body, folds.live);
+    let incoming = layer(&web.body, folds.live, web.native_probes.as_ref());
     let incoming = if let Some(batch) = &web.continuation_batch {
         let palette = mail_body::palette(theme);
         let gap = fell_render::reader_paragraph_gap(theme.ui_px);
@@ -13487,7 +13547,7 @@ fn web_message_body(
             web.body_alpha,
             web.height_progress,
             web.from_height,
-            [layer(outgoing, false), incoming],
+            [layer(outgoing, false, None), incoming],
         )
     } else {
         incoming
@@ -13542,21 +13602,28 @@ fn stored_message_body(
 ) -> gpui::AnyElement {
     let reveal = frame.disclosures().quotes.get(&message.id).copied();
     if let Rich::Html(body) = &message.rich {
-        return div()
+        let web = frame.web.get(&message.id);
+        let probes = web.and_then(|web| web.native_probes.as_ref());
+        let native = div()
             .opacity(alpha)
             .children(html_sections(
                 theme,
-                (body, None, false),
-                frame
-                    .web
-                    .get(&message.id)
-                    .and_then(web_mail::Frame::native_image_frame),
+                (body, None, false, probes),
+                web.and_then(web_mail::Frame::native_image_frame),
                 folds,
                 reveal,
                 markers,
                 cx,
             ))
             .into_any_element();
+        return match probes {
+            Some(probes) => LayoutProbe {
+                inner: native,
+                slot: probes.root.clone(),
+            }
+            .into_any_element(),
+            None => native,
+        };
     }
     let body = match &message.rich {
         Rich::Pending if message.body.blocks.is_empty() => return div().into_any_element(),
@@ -13714,7 +13781,12 @@ fn plain_message_body(
 /// painted; quoted history and the signature fold to one line until `q`.
 fn html_sections(
     theme: &Theme,
-    (body, continuation, only_folds): (&HtmlBody, Option<&Continuation>, bool),
+    (body, continuation, only_folds, probes): (
+        &HtmlBody,
+        Option<&Continuation>,
+        bool,
+        Option<&NativeBodyProbes>,
+    ),
     remote_images: Option<crate::render::RemoteImageFrame<'_>>,
     folds: FoldView,
     reveal: Option<f32>,
@@ -13740,6 +13812,7 @@ fn html_sections(
         .map(|(at, section)| {
             let rtl = body.rtl.get(at).copied().unwrap_or(false);
             let blocks = folded.blocks(section);
+            let probes = probes.map(|probes| (probes, section.blocks.start));
             let layout = columns
                 .blocks(folds.fill)
                 .with_remote_images(remote_images)
@@ -13758,6 +13831,7 @@ fn html_sections(
                         &quiet,
                         &body.gallery,
                         (theme, rtl, layout, markers, folds.image_consent),
+                        probes,
                     ))
                     .into_any_element(),
                 // A short signature shown in place ("Sent from my iPhone")
@@ -13775,7 +13849,11 @@ fn html_sections(
                             folds.image_consent,
                             &body.gallery,
                             layout,
-                            (fell_render::reader_paragraph_gap(theme.ui_px), continuation),
+                            (
+                                fell_render::reader_paragraph_gap(theme.ui_px),
+                                continuation,
+                                probes,
+                            ),
                             &top_level_markers,
                         )
                         .line_height(line),
@@ -13801,6 +13879,7 @@ fn html_sections(
                                 &history,
                                 &body.gallery,
                                 (theme, rtl, layout, markers, folds.image_consent),
+                                probes.filter(|_| reveal.is_none_or(|progress| progress >= 1.)),
                             )
                         },
                         cx,
@@ -13864,7 +13943,7 @@ pub(crate) fn gmail_reply_geometry(
                         })
                         .children(html_sections(
                             &theme,
-                            (body, None, web),
+                            (body, None, web, None),
                             None,
                             folds,
                             None,
@@ -13899,6 +13978,7 @@ fn history_section(
         &crate::render::ListMarkerFont,
         bool,
     ),
+    probes: Option<(&NativeBodyProbes, usize)>,
 ) -> gpui::AnyElement {
     let (rule, layout) = layout.quote(
         div(),
@@ -13914,6 +13994,7 @@ fn history_section(
             palette,
             gallery,
             (theme, rtl, layout, markers, image_consent),
+            probes,
         ))
         .into_any_element()
 }
@@ -13949,6 +14030,7 @@ fn history_blocks(
         &crate::render::ListMarkerFont,
         bool,
     ),
+    probes: Option<(&NativeBodyProbes, usize)>,
 ) -> gpui::AnyElement {
     use fell_render::{Block, Fold};
     let nested = matches!(
@@ -13972,19 +14054,25 @@ fn history_blocks(
         .flex()
         .flex_col()
         .gap(px(8.))
-        .children(blocks.iter().map(|block| match block {
-            Block::Quote { blocks } if nested => {
-                let (rule, nested_layout) = layout.quote(
-                    div(),
-                    HISTORY_INDENT_PX,
-                    2.0,
-                    crate::theme::strong_border(theme),
-                    rtl,
-                );
-                rule.child(column(blocks, nested_layout)).into_any_element()
+        .children(blocks.iter().enumerate().map(|(index, block)| {
+            let child = match block {
+                Block::Quote { blocks } if nested => {
+                    let (rule, nested_layout) = layout.quote(
+                        div(),
+                        HISTORY_INDENT_PX,
+                        2.0,
+                        crate::theme::strong_border(theme),
+                        rtl,
+                    );
+                    rule.child(column(blocks, nested_layout)).into_any_element()
+                }
+                Block::Quote { blocks } => column(blocks, layout).into_any_element(),
+                other => column(std::slice::from_ref(other), layout).into_any_element(),
+            };
+            match probes {
+                Some((probes, first)) => probes.block(first + index, child),
+                None => child,
             }
-            Block::Quote { blocks } => column(blocks, layout).into_any_element(),
-            other => column(std::slice::from_ref(other), layout).into_any_element(),
         }))
         .into_any_element()
 }
@@ -20045,7 +20133,7 @@ mod tests {
                                 cards,
                                 Some(case.scroll.clone()),
                                 Some(probes),
-                                None,
+                                (None, None),
                                 padding.map(|padding| padding.viewport),
                                 1.,
                                 None,
