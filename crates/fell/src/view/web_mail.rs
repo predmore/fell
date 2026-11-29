@@ -1588,15 +1588,19 @@ impl Reader {
         self.start_with(key, cx, webview::render);
     }
 
+    fn snapshot_pending(&self, key: &Key) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.key.matches_snapshot(key) && pending.key.output == key.output
+        })
+    }
+
     fn start_with<F: Future<Output = webview::RenderResult> + 'static>(
         &mut self,
         key: Key,
         cx: &mut Context<Inbox>,
         render: impl FnOnce(WebRequest) -> F + 'static,
     ) {
-        if self.pending.as_ref().is_some_and(|pending| {
-            pending.key.matches_snapshot(&key) && pending.key.output == key.output
-        }) {
+        if self.snapshot_pending(&key) {
             return;
         }
         self.pending = None;
@@ -1861,7 +1865,7 @@ impl Reader {
                 .as_ref()
                 .is_some_and(|open| open.cards.contains(&key.id));
             let entry = web.then(|| self.entry(&key)).flatten();
-            let loading_web_images =
+            let waiting_for_web_images =
                 web && key.images && key.mail.has_remote_images() && entry.is_none();
             let web_retry = web
                 .then(|| self.retry_until(&key))
@@ -1931,7 +1935,7 @@ impl Reader {
             // the pane width while the worker confirms the document width.
             // An image fetch can outlast the initial renderer handoff.
             // Keep the message readable throughout that wait.
-            let show_stored_text = large || loading_web_images;
+            let show_stored_text = large || waiting_for_web_images;
             let wait = placeholder_height.is_some() && !show_stored_text;
             let stored = placeholder_height.is_some() && show_stored_text;
             let check_native = !web && index == cursor && !key.output.wide;
@@ -1971,12 +1975,14 @@ impl Reader {
                 })
             } else if retry_until.is_some() {
                 Some(Prompt::Retrying)
-            } else if hold_native_images || loading_web_images && !native_consent {
-                Some(Prompt::Loading { verified, always })
             } else if web && failed && !width_fallback {
                 // Native images can still render in the fallback, and the
                 // failure notice keeps the action to retry the web view.
                 self.image_prompt(&key, true, verified, always)
+            } else if (hold_native_images || waiting_for_web_images && !native_consent)
+                && self.snapshot_pending(&key)
+            {
+                Some(Prompt::Loading { verified, always })
             } else if native_consent {
                 Some(self.native_images.prompt(&key, verified, always))
             } else if width_fallback && has_native_images && key.images {
@@ -3099,6 +3105,111 @@ mod tests {
                 Some(Prompt::Loading { always: true, .. })
             ));
             assert!(inbox.web_mail.pending.as_ref().unwrap().key.images);
+        });
+    }
+
+    #[test]
+    fn a_cold_web_failure_offers_retry_after_the_retry_notice() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.session.messages[0].expanded = false;
+            let message = &inbox.session.messages[1];
+            inbox
+                .web_mail
+                .preferences
+                .insert(message.email.clone(), (Some(true), true));
+            let Rich::Html(body) = &message.rich else {
+                panic!("HTML fixture");
+            };
+            let allowed = inbox.web_mail.key(message, body, &inbox.theme, 600, false);
+            assert!(allowed.images);
+            let render = |inbox: &mut Inbox, now, cx: &mut Context<Inbox>| {
+                inbox
+                    .web_mail
+                    .frames(
+                        &inbox.session.messages,
+                        (Some(1), &[false, true], &HashSet::new()),
+                        &inbox.theme,
+                        600.,
+                        (Motion::new(false), now, now),
+                        cx,
+                    )
+                    .remove("newer")
+                    .unwrap()
+            };
+            let now = Instant::now();
+            assert!(matches!(
+                render(inbox, now, cx).prompt.unwrap().incoming,
+                Some(Prompt::Loading { .. })
+            ));
+            inbox
+                .web_mail
+                .native_images
+                .install_test_pictures(&allowed, crate::render::RemotePictures::default());
+            let failed = || Cached {
+                key: allowed.clone(),
+                picture: None,
+                overflow: None,
+                image_failure: None,
+            };
+            inbox.web_mail.cache.push_back(failed());
+            assert!(matches!(
+                render(inbox, now, cx).prompt.unwrap().incoming,
+                Some(Prompt::Unavailable {
+                    images: true,
+                    failure: None,
+                    ..
+                })
+            ));
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            let retry_until = inbox.web_mail.shown["newer"].retry_until.unwrap();
+            assert!(inbox.web_mail.entry(&allowed).is_none());
+            assert!(matches!(
+                render(inbox, now, cx).prompt.unwrap().incoming,
+                Some(Prompt::Retrying)
+            ));
+
+            inbox.web_mail.cache.push_back(failed());
+            assert!(matches!(
+                render(inbox, retry_until, cx).prompt.unwrap().incoming,
+                Some(Prompt::Unavailable {
+                    images: true,
+                    failure: None,
+                    ..
+                })
+            ));
+        });
+    }
+
+    #[test]
+    fn a_queued_web_image_open_only_shows_loading_when_its_request_starts() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            for message in &inbox.session.messages {
+                inbox
+                    .web_mail
+                    .preferences
+                    .insert(message.email.clone(), (Some(true), true));
+            }
+            let now = Instant::now();
+            let frames = inbox.web_mail.frames(
+                &inbox.session.messages,
+                (Some(1), &[true, true], &HashSet::new()),
+                &inbox.theme,
+                600.,
+                (Motion::new(false), now, now),
+                cx,
+            );
+            assert_eq!(inbox.web_mail.pending.as_ref().unwrap().key.id, "newer");
+            assert!(matches!(frames["older"].body, Body::StoredText));
+            assert!(matches!(
+                frames["older"].prompt.as_ref().unwrap().incoming,
+                Some(Prompt::AllowedSender)
+            ));
+            assert!(matches!(
+                frames["newer"].prompt.as_ref().unwrap().incoming,
+                Some(Prompt::Loading { .. })
+            ));
         });
     }
 
