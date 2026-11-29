@@ -195,7 +195,7 @@ impl UiTrace {
         let waiting = trace
             .presentation
             .as_ref()
-            .is_some_and(Presentation::waiting);
+            .is_some_and(|probe| probe.waiting() || trace.recent_painted_key().is_some());
         if !waiting || trace.polling {
             return;
         }
@@ -204,19 +204,29 @@ impl UiTrace {
         window.on_next_frame(move |window, _| {
             let mut trace = this.0.borrow_mut();
             trace.poll();
-            if let Some(probe) = &trace.presentation
+            let keys_through = trace.recent_painted_key();
+            let usable = trace.ready_paint && !trace.ready_presented;
+            let awaiting_startup =
+                (!trace.first_presented || usable) && trace.start.elapsed().as_secs() < 5;
+            if let Some(probe) = &mut trace.presentation
                 && probe.state.registry_done
-                && probe.state.pending == 0
-                && (((!trace.first_presented || (trace.folder_ready && !trace.ready_presented))
-                    && trace.start.elapsed().as_secs() < 5)
-                    || trace
-                        .awaiting_presentation
-                        .back()
-                        .is_some_and(|key| key.at.elapsed().as_secs_f32() < 1.))
             {
-                // A discarded commit can leave a painted scene without any
-                // feedback. Ask the next frame to submit it again.
-                window.refresh();
+                if keys_through.is_some() && window.is_window_active() {
+                    // GPUI presents the cached scene for one second after
+                    // input. Probe those submissions too, since only some
+                    // of them run the inbox paint hook.
+                    if probe.state.pending < 2 {
+                        probe.request(
+                            window,
+                            Frame {
+                                keys_through,
+                                usable,
+                            },
+                        );
+                    }
+                } else if probe.state.pending == 0 && (awaiting_startup || keys_through.is_some()) {
+                    window.refresh();
+                }
             }
             drop(trace);
             this.schedule_poll(window);
@@ -225,6 +235,13 @@ impl UiTrace {
 }
 
 impl Trace {
+    fn recent_painted_key(&self) -> Option<u64> {
+        self.awaiting_presentation
+            .back()
+            .filter(|key| key.at.elapsed().as_millis() < 750)
+            .map(|key| key.id)
+    }
+
     fn event(&mut self, event: std::fmt::Arguments<'_>) {
         let _ = writeln!(self.out, "{event}");
         let _ = self.out.flush();
@@ -289,6 +306,8 @@ impl Trace {
                     let elapsed = self.latency("key_presented", &key, at);
                     self.presented_ms.push(elapsed);
                 }
+            } else if time.is_some() {
+                self.milestone("presentation_timestamp_unavailable");
             } else {
                 self.milestone("presentation_commit_discarded");
             }
