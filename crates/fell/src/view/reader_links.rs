@@ -454,16 +454,21 @@ impl Inbox {
                 .messages
                 .iter()
                 .filter(|message| message.expanded)
-                .all(|message| match message.rich {
-                    Rich::Html(_) | Rich::PlainPart(_) => true,
-                    Rich::Pending | Rich::PendingWeb => false,
-                    Rich::Plain | Rich::Missing => {
-                        !self.body_loads.awaiting(&message.id)
-                            && !self.reader_bodies.active.as_ref().is_some_and(|request| {
-                                request.ids.iter().any(|id| id.as_str() == message.id)
-                            })
-                    }
-                })
+                .all(|message| self.body_settled(message))
+    }
+
+    /// Whether a message's body is the one the reader will keep showing.
+    pub(super) fn body_settled(&self, message: &crate::present::ConvMessage) -> bool {
+        match message.rich {
+            Rich::Html(_) | Rich::PlainPart(_) => true,
+            Rich::Pending | Rich::PendingWeb => false,
+            Rich::Plain | Rich::Missing => {
+                !self.body_loads.awaiting(&message.id)
+                    && !self.reader_bodies.active.as_ref().is_some_and(|request| {
+                        request.ids.iter().any(|id| id.as_str() == message.id)
+                    })
+            }
+        }
     }
 
     fn pending_link_direction(&self) -> Option<bool> {

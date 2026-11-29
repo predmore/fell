@@ -632,6 +632,455 @@ fn a_nested_list_and_inline_code_copy_as_they_read() {
     );
 }
 
+fn whole() -> Bounds<Pixels> {
+    Bounds {
+        origin: point(px(0.), px(0.)),
+        size: gpui::size(px(4000.), px(4000.)),
+    }
+}
+
+fn moved(window: &mut VisualTestContext, state: &ReaderSelection, motion: Move, count: usize) {
+    window.update(|window, _| {
+        state.visual_move(motion, count, window);
+    });
+}
+
+#[test]
+fn visual_mode_starts_on_a_character_and_moves_by_words() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("S"));
+    moved(&mut window, &state, Move::WordNext, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships o"));
+    moved(&mut window, &state, Move::WordEnd, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships on"));
+    moved(&mut window, &state, Move::WordNext, 2);
+    assert_eq!(state.text().as_deref(), Some("Ships on Monday f"));
+    moved(&mut window, &state, Move::WordBack, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships on M"));
+    moved(&mut window, &state, Move::LineEnd, 1);
+    assert_eq!(
+        state.text().as_deref(),
+        Some("Ships on Monday from the harbour.")
+    );
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::Right, 6);
+    assert_eq!(state.text().as_deref(), Some("on Monday from the harbour."));
+    state.end_visual();
+    assert_eq!(state.visual(), None);
+    assert_eq!(state.text(), None);
+}
+
+#[test]
+fn visual_lines_and_paragraphs_cross_blocks_within_the_message() {
+    let (_app, mut window, state) =
+        reader("<p>First paragraph here.</p><p>Second one.</p><p>Third and last.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::Down, 1);
+    let text = state.text().unwrap();
+    assert!(text.starts_with("First paragraph here.\n\nS"), "{text:?}");
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with("\n\nT"));
+    state.set_visual_kind(VisualKind::Line);
+    assert_eq!(
+        state.text().as_deref(),
+        Some("First paragraph here.\n\nSecond one.\n\nThird and last.")
+    );
+    moved(&mut window, &state, Move::Up, 2);
+    assert_eq!(state.text().as_deref(), Some("First paragraph here."));
+    // A motion past the message's last character stays on it.
+    moved(&mut window, &state, Move::Down, 9);
+    assert!(state.text().unwrap().ends_with("Third and last."));
+}
+
+#[test]
+fn a_mouse_selection_carries_into_visual_mode_and_a_press_ends_it() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let to = point(x_of(&mut window, &state, 0, 5), y);
+    drag(&mut window, point(leaf.left(), y), to);
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    assert!(state.start_visual("message", whole()));
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    moved(&mut window, &state, Move::WordNext, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships o"));
+    click(&mut window, point(leaf.right() - px(2.), y), 1);
+    assert_eq!(state.visual(), None);
+}
+
+#[test]
+fn visual_lines_keep_both_ends_when_they_swap() {
+    let (_app, mut window, state) = reader("<p>First line.</p><p>Second line.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    state.set_visual_kind(VisualKind::Line);
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(state.text().as_deref(), Some("First line.\n\nSecond line."));
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    assert_eq!(state.text().as_deref(), Some("First line.\n\nSecond line."));
+    // The far end is now the first line: moving it down leaves the second.
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(state.text().as_deref(), Some("Second line."));
+}
+
+#[test]
+fn visual_lines_take_the_next_line_of_a_word_that_wraps() {
+    let (_app, mut window, state) = reader(&format!("<p>{}</p>", "a".repeat(400)));
+    window.simulate_resize(gpui::size(px(240.), px(600.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    let second_end = {
+        let state = state.0.borrow();
+        let leaf = &state.leaves[0];
+        assert!(leaf.line_count() > 2);
+        // One unbroken word: each line starts where the last one ended.
+        assert_eq!(leaf.line_range(1).start, leaf.line_range(0).end);
+        leaf.line_range(1).end
+    };
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    state.set_visual_kind(VisualKind::Line);
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(state.text().map(|text| text.len()), Some(second_end));
+}
+
+#[test]
+fn a_count_past_the_last_line_still_reports_where_the_head_is() {
+    let (_app, mut window, state) = reader("<p>One.</p><p>Two.</p><p>Three.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    let last = leaf_bounds(&state)[2];
+    let line = window.update(|window, _| state.visual_move(Move::Down, 999, window));
+    assert_eq!(line.map(|line| line.top()), Some(last.top()));
+    assert!(state.text().unwrap().ends_with("\n\nT"));
+}
+
+#[test]
+fn a_backward_drag_carries_into_visual_mode_with_both_ends_on_characters() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let from = point(x_of(&mut window, &state, 0, 5), y);
+    drag(&mut window, from, point(leaf.left(), y));
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    assert!(state.start_visual("message", whole()));
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    // The head is on "S" and the anchor on the last "s": past it, the
+    // selection turns round rather than going empty.
+    moved(&mut window, &state, Move::Right, 4);
+    assert_eq!(state.text().as_deref(), Some("s"));
+    moved(&mut window, &state, Move::Right, 1);
+    assert_eq!(state.text().as_deref(), Some("s "));
+}
+
+#[test]
+fn the_column_for_j_and_k_is_the_glyph_of_the_head_in_mixed_direction_text() {
+    // "abc אבג def": the Hebrew run shows reversed, ג ב א, each 10 px.
+    let glyph = |left: f32, index| (px(left), px(left + 10.), index);
+    let spans = [
+        glyph(0., 0),
+        glyph(10., 1),
+        glyph(20., 2),
+        glyph(30., 3),
+        glyph(40., 8),
+        glyph(50., 6),
+        glyph(60., 4),
+        glyph(70., 10),
+        glyph(80., 11),
+    ];
+    assert_eq!(visual::glyph_middle(&spans, 4), px(65.));
+    assert_eq!(visual::glyph_middle(&spans, 8), px(45.));
+    assert_eq!(visual::glyph_middle(&spans, 1), px(15.));
+}
+
+struct Collapsible {
+    doc: StyledDocument,
+    state: ReaderSelection,
+    shown: Rc<Cell<bool>>,
+}
+
+impl gpui::Render for Collapsible {
+    fn render(&mut self, window: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        let palette = ThemeKind::Light.palette();
+        let markers = ListMarkerFont::new(window, window.text_style(), None);
+        let gallery = ImageGallery::default();
+        let body = if self.shown.get() {
+            document_column(&self.doc, &palette, false, &gallery, 360., &markers).into_any_element()
+        } else {
+            div().h(px(24.)).into_any_element()
+        };
+        div().size_full().p(px(20.)).child(Scope::new(
+            self.state.clone(),
+            group("message", body).into_any_element(),
+            (Instant::now(), Motion::new(false)),
+            0x99bbff,
+            None,
+        ))
+    }
+}
+
+#[test]
+fn visual_mode_ends_when_its_message_collapses() {
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shown = Rc::new(Cell::new(true));
+    let (shared, toggle) = (state.clone(), shown.clone());
+    let window = app.add_window(move |_, _| Collapsible {
+        doc: html_to_document("<p>Ships on Monday.</p>"),
+        state: shared,
+        shown: toggle,
+    });
+    let mut window = VisualTestContext::from_window(window.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(state.start_visual("message", whole()));
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    shown.set(false);
+    window.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear();
+    });
+    assert_eq!(state.visual(), None);
+    assert_eq!(state.text(), None);
+}
+
+#[test]
+fn a_visual_start_before_the_text_is_drawn_waits_and_reports_a_miss() {
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shown = Rc::new(Cell::new(false));
+    let (shared, toggle) = (state.clone(), shown.clone());
+    let window = app.add_window(move |_, _| Collapsible {
+        doc: html_to_document("<p>Ships on Monday.</p>"),
+        state: shared,
+        shown: toggle,
+    });
+    let mut window = VisualTestContext::from_window(window.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    // Nothing drawn yet: the request waits rather than failing.
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear();
+    });
+    assert_eq!(state.visual(), None);
+    assert!(!state.take_visual_missed());
+    shown.set(true);
+    window.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear();
+    });
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("S"));
+    // A message with no text of its own is a miss, once.
+    state.end_visual();
+    assert!(state.start_visual("elsewhere", whole()));
+    let mut misses = 0;
+    for _ in 0..6 {
+        window.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        misses += usize::from(state.take_visual_missed());
+    }
+    assert_eq!(state.visual(), None);
+    assert_eq!(misses, 1);
+}
+
+#[test]
+fn a_drag_in_visual_mode_replaces_the_selection_and_stays_in_it() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let from = point(x_of(&mut window, &state, 0, 9), y);
+    let to = point(x_of(&mut window, &state, 0, 15), y);
+    drag(&mut window, from, to);
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("Monday"));
+    // The head sits on the last character: one more takes the space.
+    moved(&mut window, &state, Move::Right, 1);
+    assert_eq!(state.text().as_deref(), Some("Monday "));
+}
+
+#[test]
+fn j_and_k_in_a_table_move_down_the_column_not_across_the_row() {
+    let (_app, mut window, state) = reader(
+        "<table><tr><td>North</td><td>Rafa</td></tr>\
+         <tr><td>South</td><td>Dee</td></tr></table>",
+    );
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("N"));
+    moved(&mut window, &state, Move::Down, 1);
+    // From "North" down to "South", not across to "Rafa". The range runs
+    // in reading order, so the copy takes the rest of the first row.
+    assert_eq!(state.text().as_deref(), Some("North\tRafa\nS"));
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(state.text().as_deref(), Some("N"));
+}
+
+#[test]
+fn paragraph_back_skips_a_run_of_blank_lines() {
+    let (_app, mut window, state) = reader("<pre>First\n\n\n\nSecond</pre>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with('S'));
+    moved(&mut window, &state, Move::ParagraphBack, 1);
+    assert_eq!(state.text().as_deref(), Some("F"));
+    // Blank lines at the end of the element before count as the gap too.
+    let (_app, mut window, state) = reader("<pre>First\n\n\n </pre><p>Second</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with('S'));
+    moved(&mut window, &state, Move::ParagraphBack, 1);
+    assert_eq!(state.text().as_deref(), Some("F"));
+}
+
+#[test]
+fn a_visual_start_on_a_message_with_no_text_is_a_miss_after_a_few_frames() {
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shown = Rc::new(Cell::new(false));
+    let (shared, toggle) = (state.clone(), shown.clone());
+    let window = app.add_window(move |_, _| Collapsible {
+        doc: html_to_document("<p>Never drawn.</p>"),
+        state: shared,
+        shown: toggle,
+    });
+    let mut window = VisualTestContext::from_window(window.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(state.start_visual("message", whole()));
+    let mut missed = false;
+    for _ in 0..6 {
+        window.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        missed |= state.take_visual_missed();
+    }
+    assert!(missed);
+    assert_eq!(state.visual(), None);
+}
+
+#[test]
+fn after_dollar_j_and_k_keep_to_the_ends_of_lines() {
+    let (_app, mut window, state) =
+        reader("<p>A longer first line.</p><p>Short.</p><p>The third one here.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::LineEnd, 1);
+    moved(&mut window, &state, Move::Down, 2);
+    assert!(state.text().unwrap().ends_with("The third one here."));
+    // Any other motion lets go of the line ends.
+    moved(&mut window, &state, Move::LineStart, 1);
+    moved(&mut window, &state, Move::Up, 1);
+    assert!(state.text().unwrap().ends_with("\n\nS"));
+}
+
+#[test]
+fn the_head_mark_sits_on_the_end_that_moves_and_o_swaps_it() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    let mark = |state: &ReaderSelection| {
+        let state = state.0.borrow();
+        state.head_mark(0).map(|(range, after, _)| (range, after))
+    };
+    assert_eq!(mark(&state), Some((0..1, true)));
+    moved(&mut window, &state, Move::WordNext, 1);
+    assert_eq!(mark(&state), Some((6..7, true)));
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    // The head is back on "S", before the anchor: the mark goes before it.
+    assert_eq!(mark(&state), Some((0..1, false)));
+    state.end_visual();
+    assert_eq!(mark(&state), None);
+}
+
+#[test]
+fn v_starts_on_a_line_the_viewport_cuts_into() {
+    let (_app, mut window, state) = reader(&format!("<p>{}</p>", "word ".repeat(80)));
+    window.simulate_resize(gpui::size(px(240.), px(600.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    let leaf = leaf_bounds(&state)[0];
+    // The first line shows all but its top pixel.
+    let viewport = Bounds {
+        origin: point(leaf.left(), leaf.top() + px(1.)),
+        size: gpui::size(leaf.size.width, px(300.)),
+    };
+    assert!(state.start_visual("message", viewport));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("w"));
+    // On the first line, not the one below it.
+    assert_eq!(state.head_line().map(|line| line.top()), Some(leaf.top()));
+}
+
+#[test]
+fn v_on_a_message_scrolled_out_of_view_starts_on_its_nearest_line() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
+    let leaves = leaf_bounds(&state);
+    let below = Bounds {
+        origin: point(px(0.), leaves[1].bottom() + px(200.)),
+        size: gpui::size(px(4000.), px(300.)),
+    };
+    // Scrolled past it: the nearest line is its last.
+    assert!(state.start_visual("message", below));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("S"));
+    let line = state.head_line().unwrap();
+    assert_eq!(line.top(), leaves[1].top());
+    state.end_visual();
+    // Not yet reached: the nearest line is its first.
+    let above = Bounds {
+        origin: point(px(0.), leaves[0].top() - px(500.)),
+        size: gpui::size(px(4000.), px(300.)),
+    };
+    assert!(state.start_visual("message", above));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("F"));
+    assert!(!state.take_visual_missed());
+}
+
+#[test]
+fn paragraph_next_skips_lines_of_only_spaces() {
+    // A line of just a tab, as a code block keeps it.
+    let (_app, mut window, state) = reader("<pre>First\n\n\t\nSecond</pre>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with('S'), "{:?}", state.text());
+    // A code block that ends in blank lines moves on to the next element.
+    let (_app, mut window, state) = reader("<pre>First\n\n\n </pre><p>Second</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    moved(&mut window, &state, Move::ParagraphNext, 1);
+    assert!(state.text().unwrap().ends_with('S'), "{:?}", state.text());
+}
+
+#[test]
+fn v_with_the_viewport_between_paragraphs_starts_on_the_nearer_line() {
+    let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p><p>Third one.</p>");
+    let leaves = leaf_bounds(&state);
+    // A sliver just above the third paragraph, touching none of the text.
+    let between = Bounds {
+        origin: point(px(0.), leaves[2].top() - px(3.)),
+        size: gpui::size(px(4000.), px(2.)),
+    };
+    assert!(between.bottom() <= leaves[2].top() && between.top() >= leaves[1].bottom());
+    assert!(state.start_visual("message", between));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(
+        state.head_line().map(|line| line.top()),
+        Some(leaves[2].top())
+    );
+}
+
 #[test]
 fn a_drag_from_snapshot_text_or_a_link_selects_without_opening_the_link() {
     for wide in [false, true] {
@@ -786,6 +1235,12 @@ fn check_snapshot_selection(wide: bool) {
 
     click(&mut window, at(480., 32.), 2);
     assert_eq!(state.text().as_deref(), Some("tracking"));
+    // Visual mode walks native lines only: web view text keeps to the
+    // mouse, and `v` leaves its selection alone rather than failing on it.
+    assert!(!state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.visual(), None);
+    assert_eq!(state.text().as_deref(), Some("tracking"));
     click(&mut window, at(480., 32.), 3);
     assert_eq!(state.text().as_deref(), Some("Café tracking"));
     click(&mut window, at(315., 32.), 2);
@@ -793,4 +1248,178 @@ fn check_snapshot_selection(wide: bool) {
 
     click(&mut window, start, 1);
     window.update(|_, cx| assert_eq!(cx.global::<OpenedLinks>().0[0].as_ref(), TARGET));
+}
+
+#[test]
+fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
+    use crate::render::{
+        web_snapshot,
+        webview::{Snapshot, SnapshotText},
+    };
+    use std::sync::Arc;
+
+    // One message holding native text and a web snapshot, as a mixed body
+    // could.
+    struct Mixed {
+        doc: StyledDocument,
+        state: ReaderSelection,
+        picture: Snapshot,
+        gallery: ImageGallery,
+    }
+
+    impl gpui::Render for Mixed {
+        fn render(&mut self, window: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let palette = ThemeKind::Light.palette();
+            let markers = ListMarkerFont::new(window, window.text_style(), None);
+            let native = document_column(&self.doc, &palette, false, &self.gallery, 360., &markers);
+            let web = web_snapshot(
+                &self.picture,
+                240.,
+                0xffffff,
+                0x222222,
+                Some(("message", 0x2244cc)),
+                None,
+                (300., None),
+            );
+            let body = div().flex().flex_col().child(native).child(web);
+            div().size_full().p(px(20.)).child(Scope::new(
+                self.state.clone(),
+                group("message", body.into_any_element()).into_any_element(),
+                (Instant::now(), Motion::new(false)),
+                0x99bbff,
+                None,
+            ))
+        }
+    }
+
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shared = state.clone();
+    let handle = app.add_window(move |_, _| Mixed {
+        doc: html_to_document("<p>Native first line.</p><p>Native second line.</p>"),
+        state: shared,
+        gallery: ImageGallery::default(),
+        picture: Snapshot {
+            image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                image::Frame::new(image::RgbaImage::new(2, 2))
+            ])),
+            width: 800.,
+            height: 220.,
+            css_width: 800.,
+            wide: false,
+            clipped: false,
+            document_height: 220.,
+            resume_heading: None,
+            last_row_color: None,
+            links: Arc::new([]),
+            text: Some(Arc::new(SnapshotText::fixture(
+                r#"[{"quote":0,"list":0,"line":false,"runs":[
+                    {"before":"","text":"Web","rects":[[400,20,56,24]],"rtl":false},
+                    {"before":" ","text":"words","rects":[[462,20,100,24]],"rtl":false}
+                ]}]"#,
+            ))),
+            fallback_links: Arc::new([]),
+            scroll_anchors: Arc::default(),
+        },
+    });
+    let mut window = VisualTestContext::from_window(handle.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    state.set_visual_kind(VisualKind::Line);
+    assert_eq!(state.text().as_deref(), Some("Native first line."));
+    let web = {
+        let state = state.0.borrow();
+        state
+            .leaves
+            .iter()
+            .find(|leaf| !leaf.keyed())
+            .map(|leaf| leaf.bounds)
+            .expect("the snapshot registers its text")
+    };
+    // On "words": its rectangle's middle in the page, scaled to the width
+    // the snapshot is drawn at.
+    let scale = web.size.width / px(800.);
+    let on_web = point(web.left() + px(512.) * scale, web.top() + px(32.) * scale);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: on_web,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: on_web,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+    });
+    window.update(|window, cx| window.draw(cx).clear());
+    // Visual mode ends, the selection runs from the native text into the
+    // web text, and nothing asked a snapshot for lines it does not have.
+    assert_eq!(state.visual(), None);
+    let text = state.text().unwrap();
+    assert!(text.starts_with("Native first line."), "{text:?}");
+    assert!(text.contains("Native second line."), "{text:?}");
+    assert!(text.contains("Web"), "{text:?}");
+}
+
+#[test]
+fn shift_click_before_a_visual_anchor_keeps_the_anchor_character() {
+    let (_app, mut window, state) = reader("<p>ABCDE</p>");
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    // Anchor on "C", head on "A".
+    moved(&mut window, &state, Move::Right, 2);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::Left, 2);
+    assert_eq!(state.text().as_deref(), Some("ABC"));
+    let leaf = leaf_bounds(&state)[0];
+    let y = leaf.top() + px(4.);
+    let before_b = point(x_of(&mut window, &state, 0, 1), y);
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: before_b,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: before_b,
+        modifiers: Modifiers::shift(),
+        click_count: 1,
+    });
+    // "C", the anchor's character, stays.
+    assert_eq!(state.text().as_deref(), Some("BC"));
+}
+
+#[test]
+fn a_visual_start_that_waited_for_its_text_asks_to_be_revealed_once() {
+    let mut app = TestAppContext::single();
+    let state = ReaderSelection::default();
+    let shown = Rc::new(Cell::new(false));
+    let (shared, toggle) = (state.clone(), shown.clone());
+    let window = app.add_window(move |_, _| Collapsible {
+        doc: html_to_document("<p>Ships on Monday.</p>"),
+        state: shared,
+        shown: toggle,
+    });
+    let mut window = VisualTestContext::from_window(window.into(), &app);
+    window.update(|window, cx| window.draw(cx).clear());
+    // Nothing drawn yet: the start waits for the text.
+    assert!(state.start_visual("message", whole()));
+    shown.set(true);
+    window.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear();
+    });
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert!(state.take_visual_reveal());
+    assert!(!state.take_visual_reveal());
+    // A start on text already drawn glides at once and asks for nothing.
+    state.end_visual();
+    assert!(state.start_visual("message", whole()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(!state.take_visual_reveal());
 }

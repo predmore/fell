@@ -25,8 +25,8 @@ pub(crate) use links::SnapshotOverlay;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
 pub(super) use select::Marker;
 pub(crate) use select::{
-    Lead, ReaderSelection, Scope as SelectionScope, TextCtx, group as selection_group,
-    release as selection_release,
+    Lead, Move as SelectionMove, ReaderSelection, Scope as SelectionScope, TextCtx, VisualKind,
+    group as selection_group, release as selection_release,
 };
 
 /// Decoded inline images for one message.
@@ -472,7 +472,12 @@ impl BlockColumn<'_> {
             };
         };
         let width = intrinsic.min(self.width);
-        if width > reader.measure && table_columns_fit(widths, width) {
+        let prose_width = intrinsic.min(reader.table_measure);
+        let prose_grid = table_columns_fit(widths, prose_width);
+        // A grid that needs no more than a cell's padding worth of wrapping
+        // can stay in the card without spilling over its outline.
+        let fits_near_prose = prose_grid && width - prose_width <= TABLE_CELL_PAD_PX;
+        if width > reader.measure && !fits_near_prose && table_columns_fit(widths, width) {
             let reading_width = intrinsic.min(reader.reading_wide);
             TableLayout {
                 width,
@@ -487,13 +492,15 @@ impl BlockColumn<'_> {
         } else {
             // Keep the grid or stacked form chosen at rest while the card
             // changes width during the fade.
-            let width = intrinsic.min(reader.table_measure);
-            let grid = table_columns_fit(widths, width);
             TableLayout {
-                width: if grid { width } else { reader.table_measure },
+                width: if prose_grid {
+                    prose_width
+                } else {
+                    reader.table_measure
+                },
                 inset: prose_inset,
                 right: reader.card_right,
-                grid,
+                grid: prose_grid,
             }
         }
     }
@@ -2856,6 +2863,15 @@ impl Element for MailText {
                     self.rtl,
                     window,
                 );
+                highlight.paint_head(
+                    &self.text,
+                    line.range.clone(),
+                    None,
+                    origin,
+                    self.line_height,
+                    self.rtl,
+                    window,
+                );
             });
         }
         // Selected text is recoloured to stay readable on the highlight.
@@ -2913,6 +2929,15 @@ impl Element for MailText {
                         };
                         let _ = line.paint(origin, self.line_height, align, None, window, cx);
                     },
+                );
+                highlight.paint_head(
+                    &self.text,
+                    line.range.clone(),
+                    Some(&*shaped.unwrapped_layout),
+                    origin,
+                    self.line_height,
+                    self.rtl,
+                    window,
                 );
             },
         );
@@ -3542,6 +3567,15 @@ impl Element for PreText {
                         false,
                         window,
                     );
+                    highlight.paint_head(
+                        &text,
+                        range.clone(),
+                        None,
+                        origin,
+                        line_height,
+                        false,
+                        window,
+                    );
                 }
                 continue;
             }
@@ -3578,6 +3612,15 @@ impl Element for PreText {
                 };
                 let _ = row.paint(origin, line_height, window, cx);
             });
+            highlight.paint_head(
+                &text,
+                range.clone(),
+                Some(&*shaped),
+                origin,
+                line_height,
+                false,
+                window,
+            );
         }
     }
 }
@@ -4797,6 +4840,41 @@ mod decode_tests {
         };
         assert!(super::table_columns_fit(&widths_for(2), 250.));
         assert!(!super::table_columns_fit(&widths_for(4), 250.));
+    }
+
+    #[test]
+    fn a_nearly_fitting_grid_stays_inside_the_reader_card() {
+        use super::BlockColumn;
+
+        let layout =
+            BlockColumn::reading((745., 0.), (600., 0., 600.), (745., 0.), (600., 745.), 0);
+        let columns = [
+            ColumnWidth {
+                min: 86.,
+                basis: 94.,
+                max: 94.,
+            },
+            ColumnWidth {
+                min: 106.,
+                basis: 114.,
+                max: 114.,
+            },
+            ColumnWidth {
+                min: 136.,
+                basis: 150.,
+                max: 150.,
+            },
+            ColumnWidth {
+                min: 92.,
+                basis: 92.,
+                max: 253.,
+            },
+        ];
+        let table = layout.table(613., &columns);
+        assert!(table.grid);
+        assert_eq!(table.inset, 0.);
+        assert_eq!(table.width, 600.);
+        assert_eq!(table.right, 600.);
     }
 
     #[test]

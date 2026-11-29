@@ -497,11 +497,19 @@ pub(super) struct LeafParts {
 }
 
 impl Leaf {
+    /// Text drawn natively, as lines the keyboard can walk. A web view's
+    /// snapshot text selects with the mouse only.
+    fn keyed(&self) -> bool {
+        !matches!(self.lines, Lines::Snapshot(_))
+    }
+
     fn line_count(&self) -> usize {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines.len(),
             Lines::Pre { rows, .. } => rows.len(),
-            Lines::Snapshot(_) => unreachable!("snapshot uses measured rectangles"),
+            // Snapshot text has no lines of its own here: as one line, so
+            // anything asking for lines gets an answer rather than a panic.
+            Lines::Snapshot(_) => 1,
         }
     }
 
@@ -509,8 +517,25 @@ impl Leaf {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines[line].range.clone(),
             Lines::Pre { rows, .. } => rows[line].0.clone(),
-            Lines::Snapshot(_) => unreachable!("snapshot uses measured rectangles"),
+            Lines::Snapshot(_) => 0..self.text.len(),
         }
+    }
+
+    /// The visual line holding `offset`, and its byte range.
+    fn line_of(&self, offset: usize) -> (usize, Range<usize>) {
+        let count = self.line_count();
+        let mut line = 0;
+        for at in 0..count {
+            if self.line_range(at).start <= offset {
+                line = at;
+            } else {
+                break;
+            }
+        }
+        if count == 0 {
+            return (0, offset..offset);
+        }
+        (line, self.line_range(line))
     }
 
     fn rtl(&self) -> bool {
@@ -688,6 +713,8 @@ enum Unit {
     Char,
     Word,
     Paragraph,
+    /// Whole visual lines: keyboard `V`.
+    Line,
 }
 
 #[derive(Clone, Debug)]
@@ -697,6 +724,9 @@ struct Selection {
     anchor: (TextPoint, TextPoint),
     head: TextPoint,
     unit: Unit,
+    /// The character at the far end is selected too, as a keyboard
+    /// cursor sits on a character: vim's visual mode.
+    inclusive: bool,
 }
 
 /// Leaf indices and offsets of a selection's ends this frame.
@@ -745,10 +775,27 @@ struct State {
     pointer: Option<Point<Pixels>>,
     menu: Option<Menu>,
     menu_leaving: Option<(Point<Pixels>, f32, Option<Transition>)>,
+    /// Keyboard visual mode, while on.
+    visual: Option<visual::Visual>,
+    /// `v` before the reader drew: start in this message once it is drawn,
+    /// and the frames waited for it.
+    visual_request: Option<(SharedString, u8)>,
+    /// A `v` found no text in its message once it was drawn.
+    visual_missed: bool,
+    /// A `v` started once its message was drawn: its line wants revealing.
+    visual_reveal: bool,
     now: Option<Instant>,
     motion: Option<Motion>,
     color: u32,
+    /// Visual mode's mark on the head.
+    head_color: u32,
 }
+
+/// The width of visual mode's mark on the head.
+const HEAD_BAR_PX: f32 = 2.;
+
+/// Frames a `v` waits for its message's text before it counts as a miss.
+const VISUAL_WAIT_FRAMES: u8 = 3;
 
 thread_local! {
     static ACTIVE: RefCell<Option<(ReaderSelection, Option<SharedString>)>> =
@@ -877,6 +924,10 @@ impl ReaderSelection {
         state.press = None;
         state.menu = None;
         state.menu_leaving = None;
+        state.visual = None;
+        state.visual_request = None;
+        state.visual_missed = false;
+        state.visual_reveal = false;
     }
 
     /// Drop the context menu at once: something now covers it.
@@ -962,13 +1013,27 @@ impl State {
         let a0 = self.resolve(&selection.anchor.0)?;
         let a1 = self.resolve(&selection.anchor.1)?;
         let head = self.resolve(&selection.head)?;
-        Some(if head < a0 {
+        // Whole lines: from the line at one end to the line at the other,
+        // whichever way round and wherever in their lines the ends are.
+        if selection.unit == Unit::Line {
+            let (first, last) = (a0.min(head), a1.max(head));
+            let start = self.leaves[first.0].line_of(first.1).1.start;
+            let end = self.leaves[last.0].line_of(last.1).1.end;
+            return Some(((first.0, start), (last.0, end)));
+        }
+        let (start, (last, end)) = if head < a0 {
             (self.widen(head, selection.unit, true), a1)
         } else if head > a1 {
             (a0, self.widen(head, selection.unit, false))
         } else {
             (a0, a1)
-        })
+        };
+        let end = if selection.inclusive {
+            visual::next_grapheme(&self.leaves[last].text, end)
+        } else {
+            end
+        };
+        Some((start, (last, end)))
     }
 
     fn has_text(&self) -> bool {
@@ -997,6 +1062,7 @@ impl State {
                 self.leaves[at].word_at(floor_char(text, probe))
             }
             Unit::Paragraph => self.leaves[at].paragraph_at(offset),
+            Unit::Line => self.leaves[at].line_of(offset).1,
         };
         (at, if start { range.start } else { range.end })
     }
@@ -1082,6 +1148,8 @@ impl State {
     fn press(&mut self, event: &MouseDownEvent, window: &Window) {
         DRAGGED.set(false);
         self.close_menu();
+        // Visual mode stays on through a press: a drag replaces its
+        // selection and a plain click ends it, on release.
         self.pointer = Some(event.position);
         // Shift-click extends within the selection's own message.
         if event.modifiers.shift
@@ -1093,8 +1161,36 @@ impl State {
                 .is_some_and(|at| self.leaves[at].group == group);
             if on_group && let Some((at, hit)) = self.hit(event.position, group.as_ref(), window) {
                 let head = self.point(at, hit.caret);
+                // Into web view text, which has no lines for the keys:
+                // whole lines become characters and visual mode ends.
+                let keyed = self.leaves[at].keyed();
+                if !keyed {
+                    self.visual = None;
+                }
+                // The pointer sets a caret, not a character. A visual
+                // selection's anchor is a character: before giving up
+                // `inclusive`, the anchor becomes that character's range,
+                // so a caret on either side of it keeps the character.
+                let anchor = self
+                    .current
+                    .as_ref()
+                    .filter(|current| current.unit == Unit::Char && current.inclusive)
+                    .and_then(|current| self.resolve(&current.anchor.0))
+                    .map(|(leaf, offset)| {
+                        let after = visual::next_grapheme(&self.leaves[leaf].text, offset);
+                        (self.point(leaf, offset), self.point(leaf, after))
+                    });
                 if let Some(current) = self.current.as_mut() {
                     current.head = head;
+                    if !keyed && current.unit == Unit::Line {
+                        current.unit = Unit::Char;
+                    }
+                    if current.unit == Unit::Char {
+                        current.inclusive = false;
+                    }
+                    if let Some(anchor) = anchor {
+                        current.anchor = anchor;
+                    }
                 }
                 // The press belongs to the selection: a link under it stays shut.
                 DRAGGED.set(true);
@@ -1140,6 +1236,7 @@ impl State {
             head: anchor.1.clone(),
             anchor,
             unit,
+            inclusive: false,
         });
         self.press = Some(Press {
             origin: event.position,
@@ -1176,6 +1273,7 @@ impl State {
                 anchor: (start.clone(), start.clone()),
                 head: start,
                 unit: Unit::Char,
+                inclusive: false,
             });
         }
         self.follow_pointer(window)
@@ -1210,19 +1308,26 @@ impl State {
             return false;
         };
         if press.dragging {
+            // A drag into web view text leaves visual mode: it has no lines
+            // for the keys to walk. The selection stays.
+            if self.visual.is_some() && !self.adopt_visual() {
+                self.visual = None;
+            }
             return true;
         }
         self.clear();
+        self.visual = None;
         false
     }
 
-    fn begin_frame(&mut self, now: Instant, motion: Motion, color: u32) {
+    fn begin_frame(&mut self, now: Instant, motion: Motion, (color, head_color): (u32, u32)) {
         self.leaves.clear();
         self.index.clear();
         self.scoped = true;
         self.now = Some(now);
         self.motion = Some(motion);
         self.color = color;
+        self.head_color = head_color;
         if std::mem::take(&mut self.arrive) {
             self.arriving = motion.start(motion::QUICK, now);
         }
@@ -1245,7 +1350,7 @@ impl State {
 
     /// After the leaves registered: find the selection's ends among them.
     /// A selection whose text is no longer drawn is gone.
-    fn settle(&mut self, window: &mut Window) {
+    fn settle(&mut self, window: &mut Window, viewport: Bounds<Pixels>) {
         self.follow_pointer(window);
         self.current_span = self
             .current
@@ -1258,13 +1363,38 @@ impl State {
             self.close_menu();
             window.request_animation_frame();
         }
+        // Visual mode ends with its text, even when nothing else is drawn:
+        // its message collapsed or the reader moved on.
         if self.current.is_some()
             && self.current_span.is_none()
             && self.press.is_none()
-            && !self.leaves.is_empty()
+            && (!self.leaves.is_empty() || self.visual.is_some())
         {
             self.current = None;
             self.arriving = None;
+            self.visual = None;
+        }
+        if self.current.is_none() {
+            self.visual = None;
+        }
+        // The message's text may take a frame or two to show. After that
+        // it has none (an image, a web view): a miss, for a notice.
+        if let Some((group, waited)) = self.visual_request.take() {
+            let drawn = self
+                .leaves
+                .iter()
+                .any(|leaf| leaf.group.as_ref() == Some(&group));
+            if drawn || waited >= VISUAL_WAIT_FRAMES {
+                self.visual_missed = !self.start_visual(&group, viewport);
+                self.visual_reveal = !self.visual_missed;
+                self.current_span = self
+                    .current
+                    .as_ref()
+                    .and_then(|current| self.span_of(current));
+            } else {
+                self.visual_request = Some((group, waited + 1));
+            }
+            window.request_animation_frame();
         }
         self.leaving_span = self
             .leaving
@@ -1390,6 +1520,10 @@ pub(super) struct Highlight {
     ranges: Vec<(Range<usize>, f32)>,
     color: u32,
     tail: Pixels,
+    /// Visual mode's head: its character, whether the mark goes after it,
+    /// and its opacity.
+    head: Option<(Range<usize>, bool, f32)>,
+    head_color: u32,
 }
 
 impl Highlight {
@@ -1403,6 +1537,8 @@ impl Highlight {
                 ranges,
                 color: state.color,
                 tail: font_size * 0.3,
+                head: state.head_mark(index),
+                head_color: state.head_color,
             })
         })
     }
@@ -1565,6 +1701,59 @@ impl Highlight {
             }
         }
     }
+
+    /// Visual mode's mark on the end that moves, like a cursor: a bar on
+    /// its character's outer side, which `o` moves to the other end. Drawn
+    /// after the line's text so the highlight cannot cover it. A head on a
+    /// line's hard break, or on a blank line, sits at the line's end.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_head(
+        &self,
+        text: &str,
+        line: Range<usize>,
+        layout: Option<&LineLayout>,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        rtl: bool,
+        window: &mut Window,
+    ) {
+        let Some((head, after, alpha)) = &self.head else {
+            return;
+        };
+        let on_break = head.start == line.end
+            && (line.end >= text.len() || text[line.end..].starts_with('\n'));
+        if head.start < line.start || (head.start >= line.end && !on_break) {
+            return;
+        }
+        let width = layout.map_or(px(0.), |layout| layout.width);
+        let rects = match layout {
+            Some(layout) if !on_break => {
+                let source = &text[line.clone()];
+                let start = head.start - line.start;
+                let end = head.end.saturating_sub(line.start).min(source.len());
+                line_rects(layout, source, origin, line_height, (start, end.max(start)))
+            }
+            _ => Vec::new(),
+        };
+        let half = px(HEAD_BAR_PX / 2.);
+        let x = if *after != rtl {
+            rects.last().map_or(origin.x + width, |rect| rect.right())
+        } else {
+            rects.first().map_or(origin.x, |rect| rect.left())
+        };
+        // Whole device pixels, so the bar is as wide at rest as it fades in.
+        let scale = window.scale_factor();
+        let left = px((f32::from(x - half) * scale).round() / scale);
+        let width = px((HEAD_BAR_PX * scale).round().max(1.) / scale);
+        let color = gpui::Hsla::from(gpui::rgb(self.head_color)).opacity(*alpha);
+        window.paint_quad(gpui::fill(
+            Bounds {
+                origin: point(left, origin.y),
+                size: size(width, line_height),
+            },
+            color,
+        ));
+    }
 }
 
 /// `color` as it reads on the selection `background`: moved toward AA
@@ -1678,6 +1867,7 @@ pub(crate) struct Scope {
     now: Instant,
     motion: Motion,
     color: u32,
+    head_color: u32,
     scroll: Option<ScrollHandle>,
 }
 
@@ -1695,8 +1885,15 @@ impl Scope {
             now,
             motion,
             color,
+            head_color: color,
             scroll,
         }
+    }
+
+    /// The colour of visual mode's mark on the head.
+    pub(crate) fn head_color(mut self, color: u32) -> Self {
+        self.head_color = color;
+        self
     }
 }
 
@@ -1742,7 +1939,7 @@ impl Element for Scope {
         self.state
             .0
             .borrow_mut()
-            .begin_frame(self.now, self.motion, self.color);
+            .begin_frame(self.now, self.motion, (self.color, self.head_color));
         let child = &mut self.child;
         with_active(&self.state, None, || child.prepaint(window, cx));
         let visible = bounds.intersect(&window.content_mask().bounds);
@@ -1759,7 +1956,7 @@ impl Element for Scope {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.state.0.borrow_mut().settle(window);
+        self.state.0.borrow_mut().settle(window, hitbox.bounds);
         let child = &mut self.child;
         with_active(&self.state, None, || child.paint(window, cx));
         let dragging = {
@@ -1896,6 +2093,9 @@ fn write_primary(state: &ReaderSelection, cx: &mut App) {
         cx.write_to_primary(ClipboardItem::new_string(text));
     }
 }
+
+mod visual;
+pub(crate) use visual::{Move, VisualKind};
 
 #[cfg(test)]
 mod tests;
