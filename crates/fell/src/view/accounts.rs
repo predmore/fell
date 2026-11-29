@@ -3740,6 +3740,167 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn all_inboxes_move_holds_the_reader_through_picker_exit() {
+        check_merged_move_undo(|exit| exit - motion::QUICK / 2);
+    }
+
+    #[test]
+    fn all_inboxes_move_undo_keeps_the_painted_rows_when_the_slide_interrupts() {
+        check_merged_move_undo(|exit| exit + motion::SLIDE / 4);
+    }
+
+    fn check_merged_move_undo(interrupt_at: fn(Instant) -> Instant) {
+        use super::super::{ROW_PX, ReadIntent, all_inboxes::owner_and_thread};
+        use gpui::{px, size};
+
+        let Some(_temp) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let mut app = TestAppContext::single();
+        let (_, window, stores) = all_inboxes_fixture(&mut app, &["mail", "work"]);
+        app.simulate_window_resize(window.into(), size(px(1200.), px(780.)));
+        window
+            .update(&mut app, |view, window, cx| {
+                view.switch(ALL_INBOXES, window, cx)
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+
+        let rows = window
+            .update(&mut app, |view, _, cx| {
+                view.active.update(cx, |inbox, cx| {
+                    let list = &inbox.session.threads;
+                    let mail = list
+                        .iter()
+                        .find(|row| row.account_label.as_deref() == Some("mail"))
+                        .unwrap();
+                    let (_, thread) = owner_and_thread(&mail.id).unwrap();
+                    let work_id = row_id(&fell_core::AccountId("work".into()), &thread);
+                    let work = list.iter().find(|row| row.id == work_id).unwrap();
+                    let survivor = list
+                        .iter()
+                        .find(|row| {
+                            row.account_label.as_deref() == Some("work") && row.id != work_id
+                        })
+                        .unwrap();
+                    let rows = [mail.clone(), work.clone(), survivor.clone()];
+                    assert!(inbox.session.select_if_present(&rows[0].id));
+                    inbox.request_messages(true, cx);
+                    rows
+                })
+            })
+            .unwrap();
+        settle_inbox_reads(&mut app, &stores);
+
+        let [first, second, survivor] = rows.each_ref().map(|row| row.id.clone());
+        let landing = rows[..2]
+            .iter()
+            .map(super::super::row_key)
+            .min()
+            .unwrap()
+            .thread_id;
+        let other = if landing.as_str() == first {
+            &second
+        } else {
+            &first
+        };
+        let key = |inbox: &mut super::super::Inbox, key, cx: &mut Context<super::super::Inbox>| {
+            let before = inbox.before_step();
+            let step = inbox.session.on_key(key, 10);
+            inbox.apply_step(step, before, cx);
+        };
+        window
+            .update(&mut app, |view, _, cx| {
+                view.active.update(cx, |inbox, cx| {
+                    inbox.motion.motion = motion::Motion::new(true);
+                    inbox.session.set_page(rows.to_vec(), false, false, 0);
+                    assert!(inbox.session.select_if_present(&first));
+                    inbox.set_list_offset(0.);
+                    for row in &rows[..2] {
+                        inbox
+                            .session
+                            .picked
+                            .insert(row.id.clone(), row.subject.clone());
+                    }
+                    key(inbox, KeyId::Char('m'), cx);
+                    for ch in "archive".chars() {
+                        key(inbox, KeyId::Char(ch), cx);
+                    }
+                    assert_eq!(inbox.session.picker_choices()[0].title, "Archive");
+                });
+            })
+            .unwrap();
+        app.update(|cx| {
+            gpui::AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        });
+
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let held = stores["work"].call(move |_| {
+            entered.send(()).unwrap();
+            let _ = blocked.recv();
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        window
+            .update(&mut app, |view, _, cx| {
+                view.active.update(cx, |inbox, cx| {
+                    assert_eq!(inbox.open_thread.as_deref(), Some(first.as_str()));
+                    inbox.session.set_page(Vec::from(rows), false, false, 0);
+                    key(inbox, KeyId::Enter, cx);
+                    assert_eq!(inbox.session.cursor_id.as_deref(), Some(survivor.as_str()));
+                    assert_eq!(inbox.account_id.as_str(), "work");
+                    let exit = inbox.motion.move_picker_exit_end().unwrap();
+                    let during_exit = exit - motion::QUICK / 2;
+                    let held_reader = inbox.picker_reader.as_ref().unwrap();
+                    assert_eq!(held_reader.thread, first);
+                    assert!(!held_reader.messages.is_empty());
+                    assert!(inbox.waiting_all_reader.is_none());
+                    let shift = inbox.motion.list.as_mut().unwrap();
+                    assert!(shift.holding(during_exit));
+                    assert_eq!(
+                        shift.batch_row(&survivor, 0., false, during_exit).dy,
+                        2. * ROW_PX
+                    );
+                    assert!(!shift.holding(exit));
+
+                    let painted = interrupt_at(exit);
+                    if painted >= exit {
+                        shift.begin_frame(exit);
+                    }
+                    inbox.frame_now = painted;
+                    key(inbox, KeyId::Char('u'), cx);
+                    assert!(inbox.undo_in_progress());
+                    let shift = inbox.motion.list.as_ref().unwrap();
+                    assert!(shift.is_paused());
+                    assert_eq!(shift.paint_time(painted + motion::SLIDE), painted);
+                    assert_eq!(inbox.session.status_notice().unwrap().text, "Undoing…");
+                    inbox.request_threads(ReadIntent::default(), cx);
+                    assert!(inbox.read_wanted.is_some());
+                });
+            })
+            .unwrap();
+
+        release.send(()).unwrap();
+        futures::executor::block_on(held).unwrap();
+        settle_inbox_reads(&mut app, &stores);
+        settle_inbox_reads(&mut app, &stores);
+        window
+            .update(&mut app, |view, _, cx| {
+                let inbox = view.active.read(cx);
+                assert!(!inbox.undo_in_progress());
+                assert_eq!(inbox.session.cursor_id.as_deref(), Some(landing.as_str()));
+                assert!(inbox.session.threads.iter().any(|row| &row.id == other));
+                let shift = inbox.motion.list.as_ref().unwrap();
+                assert!(!shift.is_paused());
+                assert!(shift.restored_mark_fill(other, inbox.frame_now).is_some());
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn all_inboxes_move_lists_unshared_folders_without_selecting_them() {
         use crate::keymap::KeyId;
 
