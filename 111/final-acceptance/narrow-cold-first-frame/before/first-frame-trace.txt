@@ -1,0 +1,7 @@
+qa web start width=428 images=false wide=false folds=false replacing=None
+qa web narrow pane=false visible=false current=false preview=false html=false has_frame=false owns=false
+qa web start width=428 images=false wide=false folds=false replacing=None
+qa web narrow pane=false visible=false current=true preview=true html=true has_frame=false owns=false
+qa web narrow pane=true visible=true current=true preview=false html=true has_frame=false owns=false
+qa web start width=428 images=true wide=false folds=false replacing=None
+qa web narrow pane=true visible=true current=true preview=true html=true has_frame=true owns=true

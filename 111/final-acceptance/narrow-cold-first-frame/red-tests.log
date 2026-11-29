@@ -1,0 +1,26 @@
+   Compiling fell-version v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell-version)
+   Compiling fell-core v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell-core)
+   Compiling fell v0.1.0 (/Volumes/Builds/worktrees/fell/t3-38088155-4da88741ef49b1a6/crates/fell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 29.49s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (/home/caleb/.cache/fell-target/t3-38088155-4da88741ef49b1a6-8a0b5373/debug/build/fell/3a778714e8c61ac4/out/fell-3a778714e8c61ac4)
+
+running 1 test
+test view::web_mail::tests::a_focused_narrow_search_open_has_a_web_body_before_matches_refresh ... FAILED
+
+failures:
+
+---- view::web_mail::tests::a_focused_narrow_search_open_has_a_web_body_before_matches_refresh stdout ----
+
+thread 'view::web_mail::tests::a_focused_narrow_search_open_has_a_web_body_before_matches_refresh' (138654) panicked at crates/fell/src/view/web_mail.rs:3065:17:
+assertion failed: matches!(body.map(|shown| &shown.body), Some(Body::StoredText))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    view::web_mail::tests::a_focused_narrow_search_open_has_a_web_body_before_matches_refresh
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 968 filtered out; finished in 0.08s
+
+error: test failed, to rerun pass `-p fell --lib`

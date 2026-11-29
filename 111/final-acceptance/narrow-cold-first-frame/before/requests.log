@@ -1,0 +1,3 @@
+serving 93.184.216.34:18881 hold=2.20s status=200 bytes=1933
+29/Nov/2026 10:30:15 - holding /map.png for 2.20s
+29/Nov/2026 10:30:17 - "GET /map.png HTTP/1.1" 200 -
