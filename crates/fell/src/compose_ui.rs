@@ -2559,7 +2559,17 @@ impl Render for ComposeView {
                     .children(
                         self.preview
                             .then(|| preview_panel(&snap, colors, self.ui_px)),
-                    ),
+                    )
+                    .children(self.which_visible.then(|| {
+                        which_key(
+                            colors,
+                            window.viewport_size().width,
+                            &crate::keymap::binding_key_label(
+                                crate::keymap::KeyId::Leader,
+                                &self.keymap,
+                            ),
+                        )
+                    })),
             )
             .child(attachment_row(&snap, colors, wide).flex_shrink_0())
             .children(feedback)
@@ -2573,7 +2583,6 @@ impl Render for ComposeView {
                         draft_save,
                         invalid_recipients: self.recipient_errors.iter().any(Option::is_some),
                         ui_px: self.ui_px,
-                        mono_font: mono.as_deref().unwrap_or("monospace"),
                         hidden_fresh: self
                             .recipient_heights
                             .iter()
@@ -2587,14 +2596,10 @@ impl Render for ComposeView {
                     &|text, size| {
                         text_px(window, text, size, mono.as_deref().unwrap_or(&ui_family))
                     },
-                    (&ui_family, &|text, size| {
-                        text_px(window, text, size, &ui_family)
-                    }),
                 )
                 .flex_shrink_0()
                 .when_some(mono, |bar, family| bar.font_family(family))
             }))
-            .children(self.which_visible.then(|| which_key(colors)))
             .children(self.palette.as_ref().map(|query| {
                 palette_view(
                     query,
@@ -2961,9 +2966,9 @@ impl ComposeView {
             "Quoted original"
         };
         let label = if self.quote_open {
-            format!("{what}  ·  space m q hide")
+            format!("{what}  ·  Space m q hide")
         } else {
-            format!("{what}  ·  space m q show")
+            format!("{what}  ·  Space m q show")
         };
         let mut block = div()
             .px_5()
@@ -3786,7 +3791,13 @@ fn hunk_banner(
 }
 
 fn review_strip() -> gpui::Div {
-    div().ml(px(-6.)).pl(px(10.)).pr_1().py_1().border_l(px(2.))
+    div()
+        .ml(px(-6.))
+        .mr_1()
+        .pl_2()
+        .pr(px(2.))
+        .py_1()
+        .border_l(px(2.))
 }
 
 /// The bar's parts, the longest set that fits `room` as `measure` lays
@@ -3805,9 +3816,9 @@ fn hunk_banner_parts(
     let count = format!("{} of {}", at + 1, order.len().max(1));
     // Moving between edits needs two of them.
     let keys: &[&str] = if order.len() > 1 {
-        &["]h [h move", "space a k keep", "space a x reject"]
+        &["]h [h move", "Space a k keep", "Space a x reject"]
     } else {
-        &["space a k keep", "space a x reject"]
+        &["Space a k keep", "Space a x reject"]
     };
     // The edit's names, longest first: its first plain words, then what it
     // changed in two words.
@@ -6359,7 +6370,6 @@ struct ComposeStatus<'a> {
     draft_save: Option<(DraftSaveStatus, f32)>,
     invalid_recipients: bool,
     ui_px: f32,
-    mono_font: &'a str,
     hidden_fresh: usize,
 }
 
@@ -6375,7 +6385,6 @@ fn status_bar(
     colors: Palette,
     width: f32,
     measure: StatusMeasure<'_>,
-    (warning_font, measure_warning): (&str, StatusMeasure<'_>),
 ) -> gpui::Div {
     let wide = width >= crate::present::DRAFT_STATUS_WIDE;
     let ComposeStatus {
@@ -6386,14 +6395,13 @@ fn status_bar(
         draft_save,
         invalid_recipients,
         ui_px,
-        mono_font,
         hidden_fresh,
     } = status;
     let idle = idle_status(note);
     let saved =
         draft_save.filter(|(status, _)| idle && (hidden_fresh == 0 || status.warning().is_some()));
     let warning = saved.is_some_and(|(status, _)| status.warning().is_some());
-    let size = ui_px - if wide || warning { 1. } else { 2. };
+    let size = ui_px - if wide { 1. } else { 2. };
     let right = if invalid_recipients || warning {
         Vec::new()
     } else {
@@ -6427,8 +6435,8 @@ fn status_bar(
         } else {
             "recipients"
         };
-        let full = format!("{hidden_fresh} first-time {noun}");
-        let compact = format!("{hidden_fresh} first-time");
+        let full = format!("{hidden_fresh} first-time {noun} hidden");
+        let compact = format!("{hidden_fresh} first-time hidden");
         [full, compact]
             .into_iter()
             .find(|label| measure(label, size) <= room)
@@ -6466,7 +6474,6 @@ fn status_bar(
     let message = log_tail
         .as_ref()
         .map_or(message.clone(), |tail| format!("{message}{tail}").into());
-    let message_measure = if warning { measure_warning } else { measure };
     const INVALID_PREFIX: &str = "invalid address ";
     let invalid = message
         .strip_prefix("invalid address `")
@@ -6476,12 +6483,12 @@ fn status_bar(
         if let Some(key) = &log_key
             && let Some(base) = log_tail.as_deref().and_then(|tail| text.strip_suffix(tail))
         {
-            return measure_warning(base, size)
-                + measure_warning(" · ", size)
+            return measure(base, size)
+                + measure(" · ", size)
                 + measure(key, size)
-                + measure_warning(" for log", size);
+                + measure(" for log", size);
         }
-        message_measure(text, size)
+        measure(text, size)
     };
     let message = fit_status(plain.as_deref().unwrap_or(&message), room, &with_key);
     let dot = || div().text_color(rgb(colors.dim)).child("·");
@@ -6510,12 +6517,7 @@ fn status_bar(
                 .flex()
                 .items_baseline()
                 .child(format!("{base} · "))
-                .child(
-                    div()
-                        .font_family(mono_font.to_owned())
-                        .text_color(rgb(colors.accent))
-                        .child(key),
-                )
+                .child(div().text_color(rgb(colors.accent)).child(key))
                 .child(" for log")
         } else {
             div().child(
@@ -6539,9 +6541,6 @@ fn status_bar(
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_color(rgb(color))
-                .when(warning, |message| {
-                    message.font_family(warning_font.to_owned())
-                })
                 .opacity(opacity)
                 .child(text),
         );
@@ -6564,7 +6563,7 @@ fn status_bar(
         .justify_between()
         .gap_x(px(16.))
         .px(px(16.))
-        .py(px(6.))
+        .h(px((size * 1.35).ceil() + 13.))
         .bg(rgb(colors.panel))
         .border_t_1()
         .border_color(rgb(colors.rule))
@@ -6735,28 +6734,44 @@ fn fit_words(text: &str, max_px: f32, measure: &dyn Fn(&str) -> f32) -> String {
     fit_px(text, max_px, measure)
 }
 
-fn which_key(colors: Palette) -> gpui::Div {
+fn which_key(colors: Palette, width: Pixels, leader: &str) -> gpui::Div {
+    let group = |name: &str, keys: &[&'static str]| {
+        div().child(format!("{leader} {name}")).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_x_3()
+                .text_color(rgb(colors.dim))
+                .children(keys.iter().map(|key| div().whitespace_nowrap().child(*key))),
+        )
+    };
     div()
         .absolute()
-        .bottom(px(48.))
-        .left(px(24.))
+        .bottom_3()
+        .left_5()
+        .max_w((width - px(40.)).max(px(0.)))
+        .flex()
+        .flex_col()
+        .gap_1()
         .bg(rgb(colors.panel))
         .border_1()
         .border_color(rgb(colors.selection))
         .p_3()
         .text_sm()
-        .child("space m  mail")
-        .child(
-            div()
-                .text_color(rgb(colors.dim))
-                .child("d discard   s send   p preview   r raw   q quote   t theme"),
-        )
-        .child("space c  compose")
-        .child(div().text_color(rgb(colors.dim)).child("f  Choose From"))
-        .child("space a  agent edit")
-        .child(div().text_color(rgb(colors.dim)).child("k keep   x reject"))
-        .child("space ?  help")
-        .child(div().text_color(rgb(colors.dim)).child("l diagnostic log"))
+        .child(group(
+            "m  mail",
+            &[
+                "d discard",
+                "s send",
+                "p preview",
+                "r raw",
+                "q quote",
+                "t theme",
+            ],
+        ))
+        .child(group("c  compose", &["f from"]))
+        .child(group("a  agent edit", &["k keep", "x reject"]))
+        .child(group("?  help", &["l diagnostic log"]))
 }
 
 const DISCARD_DRAFT_LABEL: &str = "Discard draft";
@@ -9154,7 +9169,7 @@ mod tests {
         let line =
             "The [March plan](https://files.example/plan-v2) is attached, with the lodge booking.";
         let mut snap = one_body_edit(&format!("Hi Ada,\n\n{line}\n\nThanks\n"), line);
-        let keys = ["]h [h move", "space a k keep", "space a x reject"];
+        let keys = ["]h [h move", "Space a k keep", "Space a x reject"];
         let width = |parts: &[String]| {
             parts.iter().map(|part| eight_px(part)).sum::<f32>()
                 + parts.len().saturating_sub(1) as f32 * (eight_px("·") + 16.0)
