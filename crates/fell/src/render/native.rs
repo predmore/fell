@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::scroll_anchor::NativeElementProbes;
+use crate::scroll_anchor::{LayoutProbe, LayoutSlot, NativeElementProbes};
 use fell_render::{Align, Block, ImageSource, Inline, ListItem, ListLabelStyle, StyledDocument};
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
@@ -1255,7 +1255,7 @@ fn render_table(
     let make = |layout: BlockColumn, probes: Option<&NativeElementProbes<'_>>| {
         let row = |index, cells: &[Vec<Block>]| {
             let row_probes = probes.map(|probes| probes.child(index));
-            cells
+            let cells = cells
                 .iter()
                 .enumerate()
                 .map(|(index, blocks)| {
@@ -1284,7 +1284,12 @@ fn render_table(
                         bold: blocks_are_bold(blocks),
                     }
                 })
-                .collect()
+                .collect();
+            TableRow {
+                cells,
+                // Row padding moves with the row when an image above it grows.
+                position: probes.map(|probes| probes.slot(index)),
+            }
         };
         TableElement {
             header: row(0, header),
@@ -1328,10 +1333,16 @@ struct TableCell {
     bold: bool,
 }
 
+#[derive(Default)]
+struct TableRow {
+    cells: Vec<TableCell>,
+    position: Option<LayoutSlot>,
+}
+
 /// Measure with the inherited body face before laying out the rows.
 struct TableElement {
-    header: Vec<TableCell>,
-    rows: Vec<Vec<TableCell>>,
+    header: TableRow,
+    rows: Vec<TableRow>,
     align: Vec<Align>,
     palette: Palette,
     layout: BlockColumn<'static>,
@@ -1388,10 +1399,11 @@ impl Element for TableElement {
         let lines: Vec<MeasuredRow<'_>> = std::iter::once(&self.header)
             .chain(&self.rows)
             .enumerate()
-            .map(|(row, cells)| {
+            .map(|(row, table_row)| {
                 (
                     row == 0,
-                    cells
+                    table_row
+                        .cells
                         .iter()
                         .map(|cell| (cell.lines.as_slice(), row == 0 || cell.bold))
                         .collect(),
@@ -1414,6 +1426,7 @@ impl Element for TableElement {
                 .map(|column| {
                     let label = self
                         .header
+                        .cells
                         .get(column)
                         .map_or_else(String::new, |cell| cell.lines.join(" "));
                     if label.trim().is_empty() {
@@ -1586,15 +1599,15 @@ impl TableElement {
     fn grid(
         &self,
         mut table: gpui::Div,
-        header: Vec<TableCell>,
-        rows: Vec<Vec<TableCell>>,
+        header: TableRow,
+        rows: Vec<TableRow>,
         widths: &[ColumnWidth],
     ) -> gpui::Div {
         for (index, row) in std::iter::once(header).chain(rows).enumerate() {
-            if index == 0 && row.is_empty() {
+            if index == 0 && row.cells.is_empty() {
                 continue;
             }
-            let mut cells = row.into_iter();
+            let mut cells = row.cells.into_iter();
             let mut line = self.row().w_full();
             if index == 0 {
                 line = line
@@ -1618,7 +1631,7 @@ impl TableElement {
                 };
                 line = line.child(slot.children(cells.next().map(|cell| cell.content)));
             }
-            table = table.child(line);
+            table = table.child(Self::probe_row(line, row.position));
         }
         table
     }
@@ -1626,21 +1639,21 @@ impl TableElement {
     fn stacked(
         &self,
         table: gpui::Div,
-        header: Vec<TableCell>,
-        rows: Vec<Vec<TableCell>>,
+        header: TableRow,
+        rows: Vec<TableRow>,
         widths: &[ColumnWidth],
         width: f32,
         (labels, label_width): (&[String], f32),
     ) -> gpui::Div {
         if rows.is_empty() {
-            return table.child(
-                self.row()
-                    .flex_col()
-                    .gap_2()
-                    .p_2()
-                    .font_weight(FontWeight::BOLD)
-                    .children(header.into_iter().map(|cell| cell.content)),
-            );
+            let line = self
+                .row()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .font_weight(FontWeight::BOLD)
+                .children(header.cells.into_iter().map(|cell| cell.content));
+            return table.child(Self::probe_row(line, header.position));
         }
         let room = (width - 2. * TABLE_BORDER_PX - TABLE_CELL_PAD_PX).max(0.);
         // Share a label column across rows while it leaves room for the
@@ -1648,8 +1661,9 @@ impl TableElement {
         let value_basis = widths.iter().map(|width| width.basis).fold(0., f32::max);
         let beside = label_width + TABLE_CELL_PAD_PX + value_basis <= room;
         table.children(rows.into_iter().map(|row| {
-            let mut cells = row.into_iter();
-            self.row()
+            let mut cells = row.cells.into_iter();
+            let line = self
+                .row()
                 .flex_col()
                 .gap(px(4.))
                 .px(px(TABLE_CELL_PAD_PX / 2.))
@@ -1675,8 +1689,17 @@ impl TableElement {
                         )
                         .child(label)
                         .child(value)
-                }))
+                }));
+            Self::probe_row(line, row.position)
         }))
+    }
+
+    fn probe_row(row: gpui::Div, position: Option<LayoutSlot>) -> AnyElement {
+        let inner = row.into_any_element();
+        match position {
+            Some(slot) => LayoutProbe { inner, slot }.into_any_element(),
+            None => inner,
+        }
     }
 
     fn row(&self) -> gpui::Div {

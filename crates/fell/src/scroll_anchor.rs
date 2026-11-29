@@ -402,12 +402,17 @@ impl NativeElementProbes<'_> {
     }
 
     pub fn element(&self, index: usize, inner: AnyElement) -> AnyElement {
+        let slot = self.slot(index);
+        LayoutProbe { inner, slot }.into_any_element()
+    }
+
+    pub fn slot(&self, index: usize) -> LayoutSlot {
         let slot = LayoutSlot::default();
         self.body
             .elements
             .borrow_mut()
             .push((self.key(index), slot.clone()));
-        LayoutProbe { inner, slot }.into_any_element()
+        slot
     }
 }
 
@@ -499,13 +504,13 @@ impl NativeBodyProbes {
                     old.body.1 - old.body.0 - body.size.height,
                 ));
             }
-            // Probes are recorded after their children. Keep containers
-            // as a fallback, and prefer the smallest laid-out leaf at
-            // the viewport top or the nearest one immediately below it.
+            // Prefer a leaf at the viewport top. If the top is in a gap,
+            // keep its container before looking for a leaf farther down.
             let rank = |at: usize, (path, start, end): &(NativeElementPath, Pixels, Pixels)| {
+                // Probes are recorded after their children.
                 let container = at > 0 && old.elements[at - 1].0.starts_with(path);
                 (
-                    container,
+                    (*start > top, container),
                     f32::from((*start - top).max(px(0.))),
                     f32::from(*end - *start),
                 )
@@ -516,10 +521,10 @@ impl NativeBodyProbes {
                 .enumerate()
                 .filter(|(_, (_, start, end))| end > start && *end > top)
                 .min_by(|(a, first), (b, second)| {
-                    let (container_a, distance_a, height_a) = rank(*a, first);
-                    let (container_b, distance_b, height_b) = rank(*b, second);
-                    container_a
-                        .cmp(&container_b)
+                    let (priority_a, distance_a, height_a) = rank(*a, first);
+                    let (priority_b, distance_b, height_b) = rank(*b, second);
+                    priority_a
+                        .cmp(&priority_b)
                         .then_with(|| distance_a.total_cmp(&distance_b))
                         .then_with(|| height_a.total_cmp(&height_b))
                 })?;
@@ -1135,6 +1140,93 @@ mod tests {
         assert_eq!(offset_to_reveal(view, visible, px(-60.)), px(-60.));
         assert_eq!(offset_to_reveal(view, below, px(-60.)), px(-110.));
         assert_eq!(offset_to_reveal(view, above, px(-60.)), px(-42.));
+    }
+
+    #[test]
+    fn native_image_growth_below_a_group_gap_keeps_the_viewport_in_place() {
+        use gpui::{
+            InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, point,
+        };
+
+        struct Reader {
+            scroll: ScrollHandle,
+            position: NativeBodyPosition,
+            progress: f32,
+        }
+
+        impl gpui::Render for Reader {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let probes = self.position.frame((None, self.progress), true).unwrap();
+                let blocks = probes.section(0);
+                let children = blocks.child(0);
+                // The group spans the viewport top in its leading padding.
+                // The image below it starts out with no laid-out height.
+                let group = div()
+                    .flex()
+                    .flex_col()
+                    .pt(px(56.))
+                    .child(
+                        children.element(0, div().h(px(160. * self.progress)).into_any_element()),
+                    )
+                    .child(
+                        children.element(
+                            1,
+                            div()
+                                .h(px(300.))
+                                .child("Later paragraph")
+                                .into_any_element(),
+                        ),
+                    );
+                let native = LayoutProbe {
+                    inner: blocks.element(0, group.into_any_element()),
+                    slot: probes.root.clone(),
+                };
+                let body = LayoutProbe {
+                    inner: native.into_any_element(),
+                    slot: probes.body.clone(),
+                };
+                let content = div()
+                    .id("native-image-below-gap")
+                    .w(px(300.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(body)
+                    .into_any_element();
+                let mut hold =
+                    LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
+                hold.native = Some(NativeScrollHold {
+                    bodies: vec![probes],
+                    glide_adjustment: None,
+                    held_header: None,
+                    keep_position: true,
+                });
+                hold
+            }
+        }
+
+        let mut app = gpui::TestAppContext::single();
+        let scroll = ScrollHandle::new();
+        let (reader, cx) = app.add_window_view(|_, _| Reader {
+            scroll: scroll.clone(),
+            position: NativeBodyPosition::default(),
+            progress: 0.,
+        });
+        cx.run_until_parked();
+        let before = scroll.bounds_for_item(0).unwrap().size.height;
+        scroll.set_offset(point(px(0.), px(-32.)));
+        for progress in [0.25, 0.5, 0.75, 1.] {
+            reader.update(cx, |reader, cx| {
+                reader.progress = progress;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                scroll.bounds_for_item(0).unwrap().size.height - before,
+                px(160. * progress)
+            );
+            assert_eq!(scroll.offset().y, px(-32.), "image growth at {progress}");
+        }
     }
 
     #[test]
