@@ -82,7 +82,7 @@ jobs:
         # Its WebKitGTK lays out and rasters mail differently from the 26.04
         # WebKitGTK the WebKit tests are written against, so those tests run
         # only in CI, on Ubuntu 26.04.
-        run: cargo test --locked --workspace --all-features -- --skip render::webview::tests::
+        run: cargo test --locked --workspace --all-features -- --skip 'render::webview::tests::'
       - name: Build release binaries
         # Separate invocations keep fell's UI confirmation feature out of fell-mcp.
         run: |
