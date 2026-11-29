@@ -1,15 +1,16 @@
 use std::{ops::Range, sync::Arc};
 
-use gpui::{Bounds, Pixels, Point, Window, point, px, size};
+use gpui::{Bounds, Hitbox, HitboxBehavior, Pixels, Point, Window, point, px, size};
 
-use crate::render::webview::SnapshotText;
+use crate::render::webview::{SnapshotText, TextFragment};
 
 use super::{Highlight, LineHit, Piece, strong_direction};
 
 /// The snapshot may be moved by Wide view or scaled to fit the current card.
+#[derive(Clone)]
 pub(in crate::render::native) struct SnapshotLayout {
     pub map: Arc<SnapshotText>,
-    bounds: Bounds<Pixels>,
+    pub bounds: Bounds<Pixels>,
     scale: f32,
     horizontal_clip: Range<f32>,
 }
@@ -48,12 +49,15 @@ impl SnapshotLayout {
             return None;
         }
         let x = x.clamp(visible.start, visible.end);
-        if !on_text && (pointer.y < self.bounds.top() || pointer.y >= self.bounds.bottom()) {
-            let at = if pointer.y < self.bounds.top() {
-                0
-            } else {
-                self.map.text.len()
-            };
+        let height = f32::from(self.bounds.size.height) / self.scale;
+        let above = y < 0.;
+        let below = y >= height;
+        if !on_text
+            && (above || below)
+            && visible.start <= 0.
+            && visible.end >= f32::from(self.bounds.size.width) / self.scale
+        {
+            let at = if above { 0 } else { self.map.text.len() };
             return Some(LineHit {
                 caret: at,
                 under: at,
@@ -63,7 +67,7 @@ impl SnapshotLayout {
             (start - value).max(value - start - length).max(0.)
         };
         let mut radius = 0.;
-        let height = f32::from(self.bounds.size.height) / self.scale;
+        let y = y.clamp(0., height);
         loop {
             let nearest = self
                 .map
@@ -85,7 +89,7 @@ impl SnapshotLayout {
                     .chars()
                     .find_map(strong_direction)
                     .unwrap_or(part.rtl);
-                let caret = if (x < left + width / 2.) != rtl {
+                let caret = if above || (!below && (x < left + width / 2.) != rtl) {
                     part.range.start
                 } else {
                     part.range.end
@@ -138,35 +142,66 @@ impl SnapshotLayout {
         accent: u32,
         window: &mut Window,
     ) {
-        let visible = self.bounds.intersect(&window.content_mask().bounds);
+        // The raster carries both foreground and background. A translucent
+        // tint preserves the authored ink, with enough accent to show on
+        // paper near the theme's selection colour.
+        let ink = gpui::Hsla::from(gpui::rgb(crate::motion::mix(highlight.color, accent, 0.55)));
+        self.for_visible_bands(
+            window.content_mask().bounds,
+            |part| {
+                highlight
+                    .ranges
+                    .iter()
+                    .filter(|(range, _)| {
+                        range.start < part.range.end && part.range.start < range.end
+                    })
+                    .map(|(_, alpha)| *alpha)
+                    .fold(0., f32::max)
+            },
+            |bounds, alpha| {
+                window.paint_quad(gpui::fill(bounds, ink.opacity(0.32 * alpha)));
+            },
+        );
+    }
+
+    pub(in crate::render::native) fn cursor_hitboxes(&self, window: &mut Window) -> Vec<Hitbox> {
+        let mut hitboxes = Vec::new();
+        self.for_visible_bands(
+            window.content_mask().bounds,
+            |_| 1.,
+            |bounds, _| {
+                hitboxes.push(window.insert_hitbox(bounds, HitboxBehavior::Normal));
+            },
+        );
+        hitboxes
+    }
+
+    fn for_visible_bands(
+        &self,
+        mask: Bounds<Pixels>,
+        opacity: impl Fn(&TextFragment) -> f32,
+        mut draw: impl FnMut(Bounds<Pixels>, f32),
+    ) {
+        let visible = self.bounds.intersect(&mask);
         if visible.is_empty() {
             return;
         }
         let (left, top) = self.raster_point(visible.origin);
         let (right, bottom) = self.raster_point(point(visible.right(), visible.bottom()));
-        // The raster carries both foreground and background. A translucent
-        // tint preserves the authored ink, with enough accent to show on
-        // paper near the theme's selection colour.
-        let ink = gpui::Hsla::from(gpui::rgb(crate::motion::mix(highlight.color, accent, 0.55)));
         let mut previous: Option<([f32; 4], f32)> = None;
-        let paint = |([x, y, w, h], alpha): ([f32; 4], f32), window: &mut Window| {
+        let mut draw_band = |([x, y, w, h], alpha): ([f32; 4], f32)| {
             let bounds = Bounds {
                 origin: self.bounds.origin + point(px(x * self.scale), px(y * self.scale)),
                 size: size(px(w * self.scale), px(h * self.scale)),
             };
-            window.paint_quad(gpui::fill(bounds, ink.opacity(0.32 * alpha)));
+            draw(bounds.intersect(&visible), alpha);
         };
         for part in self.map.between(top, bottom) {
             let [x, y, w, h] = part.rect;
             if x + w <= left || x >= right || y + h <= top {
                 continue;
             }
-            let alpha = highlight
-                .ranges
-                .iter()
-                .filter(|(range, _)| range.start < part.range.end && part.range.start < range.end)
-                .map(|(_, alpha)| *alpha)
-                .fold(0., f32::max);
+            let alpha = opacity(part);
             if alpha == 0. {
                 continue;
             }
@@ -180,11 +215,11 @@ impl SnapshotLayout {
                 continue;
             }
             if let Some(rect) = previous.replace((part.rect, alpha)) {
-                paint(rect, window);
+                draw_band(rect);
             }
         }
         if let Some(rect) = previous {
-            paint(rect, window);
+            draw_band(rect);
         }
     }
 }

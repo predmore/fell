@@ -21,6 +21,21 @@
     let trailingSpace = false;
     let tableId = 0;
 
+    const readsAsData = table => {
+        let dataRows = 0;
+        for (const row of table.rows) {
+            if (performance.now() > deadline) return false;
+            let filled = 0;
+            for (const cell of row.cells) {
+                const text = cell.textContent.trim();
+                if (text.length > 60 || cell.querySelector('br')) return false;
+                if (text) filled++;
+            }
+            if (filled >= 2) dataRows++;
+        }
+        return dataRows >= 2;
+    };
+
     const context = element => {
         if (contexts.has(element)) return contexts.get(element);
         const parent = element === body ? root : contexts.get(element.parentElement);
@@ -34,14 +49,16 @@
             preserve: /^(pre|pre-wrap|break-spaces)$/.test(style.whiteSpace),
             keepNewlines: style.whiteSpace === 'pre-line', rtl: style.direction === 'rtl',
             block: parent.block, quote: parent.quote, list: parent.list, item: parent.item,
-            table: parent.table, cell: parent.cell
+            table: parent.table, cell: parent.cell, clipTarget: parent.clipTarget
         };
         if (tag === 'BLOCKQUOTE') current.quote = Math.min(parent.quote + 1, 20);
         if (tag === 'UL' || tag === 'OL') current.list = Math.min(parent.list + 1, 20);
         if (tag === 'LI') current.item = element;
         if (tag === 'TABLE') {
-            const layout = /^(presentation|none)$/i.test(element.getAttribute('role') ?? '') ||
-                !Array.prototype.some.call(element.rows, row => row.cells.length > 1);
+            const presentation = /^(presentation|none)$/i.test(element.getAttribute('role') ?? '');
+            const layout = element.querySelector('table') ||
+                !Array.prototype.some.call(element.rows, row => row.cells.length > 1) ||
+                (presentation && !readsAsData(element));
             current.table = layout ? null : ++tableId;
             current.cell = null;
         }
@@ -58,12 +75,14 @@
         const cropX = clipsOverflow && /^(hidden|clip|scroll|auto)$/.test(style.overflowX);
         const cropY = clipsOverflow && /^(hidden|clip|scroll|auto)$/.test(style.overflowY);
         const inset = /^inset\(([^()]*)\)$/.exec(style.clipPath);
-        if (!hidden && (cropX || cropY || style.clip !== 'auto' || inset)) {
+        if (style.clipPath && style.clipPath !== 'none' && !inset) current.clipTarget = element;
+        const clip = /^(absolute|fixed)$/.test(style.position)
+            && /^rect\(([^,]+), ([^,]+), ([^,]+), ([^)]+)\)$/.exec(style.clip);
+        if (!hidden && (cropX || cropY || clip || inset)) {
             const box = element.getBoundingClientRect();
             const [left, top, right, bottom] = parent.box;
             const x = box.left + element.clientLeft;
             const y = box.top + element.clientTop;
-            const clip = /^rect\(([^,]+), ([^,]+), ([^,]+), ([^)]+)\)$/.exec(style.clip);
             const edge = (at, fallback) => clip && clip[at] !== 'auto' ? parseFloat(clip[at]) : fallback;
             current.box = [
                 Math.max(left, cropX ? x : left, box.left + edge(4, -Infinity)),
@@ -90,7 +109,7 @@
     };
     const root = {
         box: [0, 0, width, height], hidden: false, block: body,
-        quote: 0, list: 0, item: null, table: null, cell: null
+        quote: 0, list: 0, item: null, table: null, cell: null, clipTarget: null
     };
     if (context(body).hidden) return blocks;
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
@@ -104,7 +123,7 @@
         const style = getComputedStyle(item).listStyleType;
         if (style === 'none') return null;
         const list = item.parentElement;
-        if (list.tagName !== 'OL') return {style};
+        if (list.tagName !== 'OL' || /^(disc|circle|square)$/.test(style)) return {style};
         if (!ordinals.has(list)) {
             const items = Array.from(list.children).filter(child => child.tagName === 'LI');
             let value = list.hasAttribute('start') ? list.start : list.reversed ? items.length : 1;
@@ -135,7 +154,16 @@
         pending = '';
         trailingSpace = isSpace && !ctx.preserve;
     };
-    const measure = (node, start, length, [left, top, right, bottom], cluster) => {
+    const hitsClip = (element, x, y) => {
+        if (!element) return true;
+        const scroll = x >= window.innerWidth;
+        if (scroll) window.scrollTo({left: x - window.innerWidth / 2, behavior: 'instant'});
+        const hit = document.elementFromPoint(x - window.scrollX, y);
+        if (scroll) window.scrollTo({left: 0, behavior: 'instant'});
+        return hit && element.contains(hit);
+    };
+    const measure = (node, start, length, ctx, cluster) => {
+        const [left, top, right, bottom] = ctx.box;
         range.setStart(node, start);
         range.setEnd(node, start + length);
         const rects = [];
@@ -148,7 +176,12 @@
             const endY = Math.min(bottom, rect.bottom);
             clipped ||= x !== rect.left || y !== rect.top || end !== rect.right || endY !== rect.bottom;
             // At a crop edge, only keep a grapheme whose center is visible.
-            if (cluster && (end - x < rect.width / 2 || endY - y < rect.height / 2)) continue;
+            if (cluster) {
+                const centerX = rect.left + rect.width / 2;
+                const centerY = rect.top + rect.height / 2;
+                if (centerX < left || centerX >= right || centerY < top || centerY >= bottom) continue;
+                if (!hitsClip(ctx.clipTarget, centerX, centerY)) continue;
+            }
             if (end > x && endY > y) rects.push([x, y, end - x, endY - y]);
             if (rects.length === 32) break;
         }
@@ -193,16 +226,16 @@
                 if (isSpace && !ctx.preserve &&
                     (ctx.block !== previous || trailingSpace || pending)) continue;
                 const start = match.index + index;
-                const {rects, clipped} = measure(node, start, segment.length, ctx.box, false);
+                const {rects, clipped} = measure(node, start, segment.length, ctx, false);
                 if (!rects.length) {
                     // Collapsed spaces at a soft wrap still separate words.
                     if (isSpace && previous === ctx.block && !trailingSpace && !pending) pending = ' ';
                     continue;
                 }
-                if (clipped && !isSpace) {
+                if ((ctx.clipTarget || clipped || rects.length > 1) && !isSpace) {
                     for (const part of graphemes.segment(segment)) {
                         if (--remaining < 0 || performance.now() > deadline) break;
-                        const {rects} = measure(node, start + part.index, part.segment.length, ctx.box, true);
+                        const {rects} = measure(node, start + part.index, part.segment.length, ctx, true);
                         if (rects.length) append(ctx, part.segment, rects, false);
                     }
                 } else {

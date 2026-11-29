@@ -14,7 +14,6 @@ use std::{
     cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
-    sync::Arc,
     time::Instant,
 };
 
@@ -29,7 +28,6 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{LIST_BULLETS, PRE_CONTINUATION_PX, SOFT_HYPHEN, WrappedMail};
 use crate::motion::{self, Motion, Transition};
-use crate::render::webview::SnapshotText;
 
 mod snapshot;
 pub(super) use snapshot::SnapshotLayout;
@@ -1338,22 +1336,17 @@ pub(super) fn register(id: &GlobalElementId, parts: impl FnOnce() -> LeafParts) 
 
 pub(super) fn register_snapshot(
     id: &GlobalElementId,
-    map: Arc<SnapshotText>,
-    bounds: Bounds<Pixels>,
-    scale: f32,
+    layout: SnapshotLayout,
     window: &mut Window,
 ) -> Option<usize> {
-    if !scale.is_finite() || scale <= 0. {
-        return None;
-    }
-    register_leaf(LeafId::of(id, Some(map.fingerprint)), || LeafParts {
-        text: map.text.clone(),
+    register_leaf(LeafId::of(id, Some(layout.map.fingerprint)), || LeafParts {
+        text: layout.map.text.clone(),
         ctx: TextCtx::default(),
         skip: Vec::new(),
-        bounds,
-        hitbox: Some(window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)),
+        bounds: layout.bounds,
+        hitbox: Some(window.insert_hitbox(layout.bounds, gpui::HitboxBehavior::Normal)),
         line_height: px(0.),
-        lines: Lines::Snapshot(SnapshotLayout::new(map, bounds, scale, window)),
+        lines: Lines::Snapshot(layout),
     })
 }
 

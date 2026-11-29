@@ -639,6 +639,7 @@ fn a_drag_from_a_panned_snapshot_link_copies_the_text_and_leaves_the_link_closed
         web_snapshot,
         webview::{Snapshot, SnapshotText, WebLink},
     };
+    use std::sync::Arc;
 
     const TARGET: &str = "https://example.test/tracking";
     struct WebReader {
@@ -726,12 +727,14 @@ fn a_drag_from_a_panned_snapshot_link_copies_the_text_and_leaves_the_link_closed
     );
     window.update(|_, cx| assert!(cx.global::<OpenedLinks>().0.is_empty()));
 
-    drag(&mut window, start, at(820., 77.));
-    assert_eq!(
-        state.text().as_deref(),
-        Some(expected),
-        "offscreen text is not a drag endpoint"
-    );
+    for y in [77., 221.] {
+        drag(&mut window, start, at(820., y));
+        assert_eq!(
+            state.text().as_deref(),
+            Some(expected),
+            "offscreen text is not a drag endpoint at y={y}"
+        );
+    }
 
     click(&mut window, at(480., 32.), 2);
     assert_eq!(state.text().as_deref(), Some("tracking"));

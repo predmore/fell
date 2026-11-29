@@ -18,7 +18,7 @@ use webkit2gtk::{
 use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
 
 mod selection;
-pub(crate) use selection::SnapshotText;
+pub(crate) use selection::{Fragment as TextFragment, SnapshotText};
 
 const UNLAID_HEIGHT: i32 = 1;
 pub(crate) const SNAPSHOT_HEIGHT_LIMIT: i32 = super::native::MAX_IMAGE_EDGE as i32;
@@ -1221,15 +1221,20 @@ mod tests {
                 let html = r#"<html><body style="margin:0;color:#132131">
                     <div style="display:none">Hidden</div>
                     <div style="height:0;overflow:hidden">Preview</div>
+                    <div style="height:1px;overflow:hidden">Barely visible preview</div>
                     <div style="opacity:0"><span>Invisible</span></div>
-                    <p><span style="overflow:hidden">Ships</span> <b>to</b>day<br>Bring   ID</p>
+                    <p style="clip:rect(0px, 0px, 0px, 0px)"><span style="overflow:hidden">Ships</span> <b>to</b>day<br>Bring   ID</p>
                     <blockquote><p>Café and 余白</p></blockquote>
                     <ol type="A" start="4"><li>First</li><li>Second</li></ol>
-                    <table style="width:1400px"><tr><td>One</td><td>Two</td></tr>
+                    <table role="presentation" style="width:1400px"><tr><td>One</td><td>Two</td></tr>
                     <tr><td>Three</td><td>Four</td></tr></table>
                     <table role="presentation"><tr><td>Layout</td><td>only</td></tr></table>
                     <p style="clip-path:inset(50%)">Clipped out</p>
+                    <p style="clip-path:circle(0px)">Also clipped out</p>
                     <p style="font:16px monospace;width:4ch;overflow:hidden;white-space:nowrap">ABCDHIDDEN</p>
+                    <p style="width:80px;overflow-wrap:anywhere">ABCDEFGHIJKLMNOPQRSTUVWXYZ</p>
+                    <ol start="-1"><li>Negative</li></ol>
+                    <ol style="list-style-type:disc"><li>Bullet</li></ol>
                     </body></html>"#;
                 for scale in [1., 1.25, 2.] {
                     let picture = futures::executor::block_on(render(WebRequest {
@@ -1246,6 +1251,7 @@ mod tests {
                         concat!(
                             "Ships today\nBring ID\n\nCafé and 余白\n\nFirst\n\nSecond",
                             "\n\nOne\n\nTwo\n\nThree\n\nFour\n\nLayout\n\nonly\n\nABCD",
+                            "\n\nABCDEFGHIJKLMNOPQRSTUVWXYZ\n\nNegative\n\nBullet",
                         ),
                         "at {scale}×"
                     );
@@ -1260,6 +1266,22 @@ mod tests {
                     assert_eq!(map.blocks[4].ctx.cell, Some((1, 0, 0)));
                     assert_eq!(map.blocks[7].ctx.cell, Some((1, 1, 1)));
                     assert_eq!(map.blocks[8].ctx.cell, None, "layout table");
+                    let letters = &map.blocks[11].range;
+                    assert!(
+                        map.between(0., picture.height)
+                            .iter()
+                            .filter(|part| { letters.contains(&part.range.start) })
+                            .all(|part| part.range.len() == 1),
+                        "a wrapped token maps to individual graphemes"
+                    );
+                    assert_eq!(
+                        map.blocks[12].ctx.marker,
+                        Some(super::super::native::Marker::SignedDecimal(-1))
+                    );
+                    assert_eq!(
+                        map.blocks[13].ctx.marker,
+                        Some(super::super::native::Marker::Bullet(0))
+                    );
                     let fragment = map
                         .between(0., picture.height)
                         .iter()

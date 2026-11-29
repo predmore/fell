@@ -390,7 +390,13 @@ pub(crate) struct SnapshotOverlay {
 
 pub(crate) struct SnapshotControls {
     links: Vec<AnyElement>,
-    leaf: Option<usize>,
+    selection: Option<SnapshotSelection>,
+}
+
+struct SnapshotSelection {
+    leaf: usize,
+    layout: super::select::SnapshotLayout,
+    cursor_hitboxes: Vec<gpui::Hitbox>,
 }
 
 impl IntoElement for SnapshotOverlay {
@@ -440,8 +446,18 @@ impl gpui::Element for SnapshotOverlay {
     ) -> SnapshotControls {
         let scale = f32::from(bounds.size.width) / self.width;
         let id = id.expect("the snapshot overlay has an ID");
-        let leaf = self.text.as_ref().and_then(|text| {
-            super::select::register_snapshot(id, text.clone(), bounds, scale, window)
+        let selection = self.text.as_ref().and_then(|text| {
+            if !scale.is_finite() || scale <= 0. {
+                return None;
+            }
+            let layout = super::select::SnapshotLayout::new(text.clone(), bounds, scale, window);
+            let leaf = super::select::register_snapshot(id, layout.clone(), window)?;
+            let cursor_hitboxes = layout.cursor_hitboxes(window);
+            Some(SnapshotSelection {
+                leaf,
+                layout,
+                cursor_hitboxes,
+            })
         });
         let links = window.with_element_state(id, |state, window| {
             let mut states: Vec<Option<LinkState>> = state.unwrap_or_default();
@@ -501,29 +517,28 @@ impl gpui::Element for SnapshotOverlay {
                 .collect();
             (controls, states)
         });
-        SnapshotControls { links, leaf }
+        SnapshotControls { links, selection }
     }
 
     fn paint(
         &mut self,
         _: Option<&gpui::GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _: Bounds<Pixels>,
         _: &mut (),
         controls: &mut SnapshotControls,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(highlight) = super::select::Highlight::for_leaf(controls.leaf, px(0.))
-            && let Some(map) = &self.text
-        {
-            super::select::SnapshotLayout::new(
-                map.clone(),
-                bounds,
-                f32::from(bounds.size.width) / self.width,
-                window,
-            )
-            .paint(&highlight, self.accent, window);
+        if let Some(selection) = &controls.selection {
+            for hitbox in &selection.cursor_hitboxes {
+                window.set_cursor_style(CursorStyle::IBeam, hitbox);
+            }
+            if let Some(highlight) =
+                super::select::Highlight::for_leaf(Some(selection.leaf), px(0.))
+            {
+                selection.layout.paint(&highlight, self.accent, window);
+            }
         }
         for control in &mut controls.links {
             control.paint(window, cx);
