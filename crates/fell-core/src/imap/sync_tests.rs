@@ -3217,12 +3217,15 @@ fn usable_dates_for_headerless_copies_keep_the_earliest_arrival() {
             .into_bytes(),
         )
     };
-    for (first, second, expected) in [
-        ((broken, early), ("", late), 1_707_508_800),
-        (("", late), (broken, early), 1_707_508_800),
-        ((header, late), ("", early), 1_707_512_400),
-        (("", early), (header, late), 1_707_512_400),
-        (("", late), (list, early), 1_707_516_000),
+    for (legacy, first, second, expected) in [
+        (false, (broken, early), ("", late), 1_707_508_800),
+        (false, ("", late), (broken, early), 1_707_508_800),
+        (false, (header, late), ("", early), 1_707_512_400),
+        (false, ("", early), (header, late), 1_707_512_400),
+        (false, ("", late), (list, early), 1_707_516_000),
+        (true, (header, late), ("", early), 1_707_512_400),
+        (true, ("", late), ("", early), 1_707_516_000),
+        (true, ("", late), (header, early), 1_707_512_400),
     ] {
         let server = TestServer::spawn(TestState {
             mailboxes: vec![
@@ -3245,6 +3248,12 @@ fn usable_dates_for_headerless_copies_keep_the_earliest_arrival() {
         {
             let store = Store::open(&path).unwrap();
             sync_once(&acct, &backend, &store).unwrap();
+            if legacy {
+                store
+                    .connection()
+                    .execute("ALTER TABLE messages DROP COLUMN date_from_arrival", [])
+                    .unwrap();
+            }
         }
         mailbox(&mut server.state.lock().unwrap(), "Archive")
             .messages
@@ -3253,8 +3262,20 @@ fn usable_dates_for_headerless_copies_keep_the_earliest_arrival() {
         let store = Store::open(&path).unwrap();
         sync_once(&acct, &backend, &store).unwrap();
         let kept = stored(&store, &acct, "survey@x").unwrap();
-        assert_eq!(kept.headers.date_unix, expected, "{first:?}, {second:?}");
-        assert_eq!(kept.folders.len(), 2, "{first:?}, {second:?}");
+        let context = format!("legacy={legacy}, {first:?}, {second:?}");
+        assert_eq!(kept.headers.date_unix, expected, "{context}");
+        assert_eq!(kept.folders.len(), 2, "{context}");
+        if legacy {
+            let source: Option<bool> = store
+                .connection()
+                .query_row(
+                    "SELECT date_from_arrival FROM messages WHERE message_id = 'survey@x'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(source, (second.0 == header).then_some(false), "{context}");
+        }
         assert!(store.missing_internal_dates(&acct.id).unwrap().is_empty());
     }
 }

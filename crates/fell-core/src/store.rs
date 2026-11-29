@@ -3712,9 +3712,9 @@ fn write_kept(
     let incoming_date = message.headers.date_unix;
     let keep_list_date = alias || incoming_list;
     let keep_date = if date_from_arrival == Some(true) && !keep_list_date && stored.date_unix > 0 {
-        // A usable message Date wins over INTERNALDATE. Legacy rows have
-        // unknown provenance, so keep their earlier date when both are usable.
-        stored.date_from_arrival == Some(false) || stored.date_unix <= incoming_date
+        // Only a known arrival date can be compared to another arrival.
+        // A legacy row can already hold a usable Date header.
+        stored.date_from_arrival != Some(true) || stored.date_unix <= incoming_date
     } else {
         // An echo or a copy without a date can fill a gap.
         stored.date_unix != 0 && (keep_list_date || incoming_date == 0)
