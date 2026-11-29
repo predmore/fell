@@ -101,7 +101,7 @@ pub fn open_registered_store(
         };
         let registry = Registry::resolve().map_err(|err| err.to_string())?;
         let base = store_path()?;
-        let open = registry
+        let lock = registry
             .lock_for_mailbox_open(&base, &config.id)
             .map_err(|err| err.cli_message())?;
         let account = AccountId(config.id.clone());
@@ -119,16 +119,10 @@ pub fn open_registered_store(
         if path.as_ref().is_ok_and(|path| *path != current) {
             return Err("The mailbox link changed while opening the account.".into());
         }
-        Ok(Some((open, current)))
+        Ok(Some((lock, current)))
     })();
     match locked {
-        // `open` stays alive through schema creation. A sibling account waits
-        // on this lock instead of opening an empty in-memory mailbox.
-        Ok(Some((open, current))) => {
-            let opened = open_store(Ok(current), config, demo);
-            drop(open);
-            opened
-        }
+        Ok(Some((_lock, current))) => open_store(Ok(current), config, demo),
         Ok(None) => open_store(path, config, demo),
         Err(error) => fallback(error),
     }
