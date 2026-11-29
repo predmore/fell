@@ -529,18 +529,17 @@ impl Leaf {
 
     /// The visual line holding `offset`, and its byte range.
     fn line_of(&self, offset: usize) -> (usize, Range<usize>) {
-        let count = self.line_count();
-        let mut line = 0;
-        for at in 0..count {
-            if self.line_range(at).start <= offset {
-                line = at;
-            } else {
-                break;
-            }
-        }
-        if count == 0 {
+        if self.line_count() == 0 {
             return (0, offset..offset);
         }
+        let line = match &self.lines {
+            Lines::Mail { wrapped, .. } => wrapped
+                .lines
+                .partition_point(|line| line.range.start <= offset),
+            Lines::Pre { rows, .. } => rows.partition_point(|(range, _)| range.start <= offset),
+            Lines::Snapshot(_) => 1,
+        }
+        .saturating_sub(1);
         (line, self.line_range(line))
     }
 
@@ -791,6 +790,7 @@ pub(crate) struct MenuFrame {
 #[derive(Default)]
 struct State {
     leaves: Vec<Leaf>,
+    non_text: Vec<Bounds<Pixels>>,
     index: std::collections::HashMap<LeafId, usize>,
     /// The last frame drew the reader: its leaves are what is on screen.
     scoped: bool,
@@ -1380,8 +1380,6 @@ impl State {
         });
     }
 
-    /// A new selection replaces the old one in place: the old highlight
-    /// fades out under the new one.
     /// The two text elements of one message that `position` lies between,
     /// above and below, when the I-beam reaches across the gap: a gap
     /// between paragraphs, not the space beside an image or a control.
@@ -1417,6 +1415,12 @@ impl State {
         let (upper, lower) = (self.leaves[above].bounds, self.leaves[below].bounds);
         if self.leaves[above].group != self.leaves[below].group
             || lower.top() - upper.bottom() > reach
+            || self.non_text.iter().any(|bounds| {
+                bounds.top() < lower.top()
+                    && bounds.bottom() > upper.bottom()
+                    && bounds.left() < upper.right().min(lower.right())
+                    && bounds.right() > upper.left().max(lower.left())
+            })
         {
             return None;
         }
@@ -1451,6 +1455,7 @@ impl State {
         });
     }
 
+    /// The old highlight fades out under the new one.
     fn clear_for_replacement(&mut self) {
         self.clear();
         self.arrive = true;
@@ -1470,11 +1475,6 @@ impl State {
             if (position - press.origin).magnitude() as f32 <= DRAG_THRESHOLD {
                 return false;
             }
-            let start = match &press.gap {
-                Some((_, below)) if position.y > press.origin.y => below.clone(),
-                Some((above, _)) => above.clone(),
-                None => start,
-            };
             press.dragging = true;
             DRAGGED.set(true);
             self.clear_for_replacement();
@@ -1500,22 +1500,32 @@ impl State {
         if !press.dragging {
             return false;
         }
+        // Wait for the pointer to cross one of the original gap's edges.
+        // Movement within it can reverse without committing to either side.
+        let gap_anchor = if let Some((above, below)) = &press.gap {
+            let (Some((upper, _)), Some((lower, _))) = (self.resolve(above), self.resolve(below))
+            else {
+                return false;
+            };
+            if position.y <= self.leaves[upper].bounds.bottom() {
+                Some(above.clone())
+            } else if position.y >= self.leaves[lower].bounds.top() {
+                Some(below.clone())
+            } else {
+                return false;
+            }
+        } else {
+            None
+        };
         let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) else {
             return false;
         };
-        let mut head = self.point(at, hit.caret);
-        // Still in the gap it started in: nothing is selected yet, so a
-        // drag along the gap does not take its paragraph break.
-        if let Some(gap) = &press.gap
-            && self.gap_at(position).is_some_and(|(above, below)| {
-                (
-                    self.point(above, self.leaves[above].text.len()),
-                    self.point(below, 0),
-                ) == *gap
-            })
-            && let Some(current) = self.current.as_ref()
+        let head = self.point(at, hit.caret);
+        if let Some(anchor) = gap_anchor
+            && let (Some(press), Some(current)) = (self.press.as_mut(), self.current.as_mut())
         {
-            head = current.anchor.0.clone();
+            press.gap = None;
+            current.anchor = (anchor.clone(), anchor);
         }
         match self.current.as_mut() {
             Some(current) if current.head != head => {
@@ -1547,6 +1557,7 @@ impl State {
 
     fn begin_frame(&mut self, now: Instant, motion: Motion, (color, head_color): (u32, u32)) {
         self.leaves.clear();
+        self.non_text.clear();
         self.index.clear();
         self.scoped = true;
         self.now = Some(now);
@@ -2013,20 +2024,34 @@ fn with_active<R>(
     result
 }
 
-/// The leaves drawn inside `child` belong to one message.
-pub(crate) struct Group {
-    id: SharedString,
+enum RegionKind {
+    Message(SharedString),
+    NonText,
+}
+
+pub(crate) struct Region {
+    kind: RegionKind,
     child: AnyElement,
 }
 
-pub(crate) fn group(id: impl Into<SharedString>, child: AnyElement) -> Group {
-    Group {
-        id: id.into(),
+/// The leaves drawn inside `child` belong to one message.
+pub(crate) fn group(id: impl Into<SharedString>, child: AnyElement) -> Region {
+    Region {
+        kind: RegionKind::Message(id.into()),
         child,
     }
 }
 
-impl IntoElement for Group {
+/// Mark the occupied space between text leaves without registering text.
+pub(super) fn non_text(child: AnyElement) -> AnyElement {
+    Region {
+        kind: RegionKind::NonText,
+        child,
+    }
+    .into_any_element()
+}
+
+impl IntoElement for Region {
     type Element = Self;
 
     fn into_element(self) -> Self {
@@ -2034,7 +2059,7 @@ impl IntoElement for Group {
     }
 }
 
-impl Element for Group {
+impl Element for Region {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -2060,19 +2085,22 @@ impl Element for Group {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
         let child = &mut self.child;
-        let id = self.id.clone();
         let active = ACTIVE.with_borrow(|active| active.as_ref().map(|(state, _)| state.clone()));
-        match active {
-            Some(state) => {
-                with_active(&state, Some(id), || child.prepaint(window, cx));
+        match (&self.kind, active) {
+            (RegionKind::Message(id), Some(state)) => {
+                with_active(&state, Some(id.clone()), || child.prepaint(window, cx));
             }
-            None => {
+            (RegionKind::NonText, Some(state)) => {
+                state.0.borrow_mut().non_text.push(bounds);
+                child.prepaint(window, cx);
+            }
+            (_, None) => {
                 child.prepaint(window, cx);
             }
         }

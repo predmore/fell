@@ -1241,9 +1241,11 @@ fn render_block(
         Block::Image { source, alt } => {
             image_el(source, alt, palette, allow_remote, gallery, layout)
         }
-        Block::ThematicBreak => layout
-            .prose(div().h(px(1.)).w_full().bg(paint(palette.border)))
-            .into_any_element(),
+        Block::ThematicBreak => select::non_text(
+            layout
+                .prose(div().h(px(1.)).w_full().bg(paint(palette.border)))
+                .into_any_element(),
+        ),
     }
 }
 
@@ -3687,14 +3689,14 @@ fn image_el(
     if let ImageSource::Remote { url, width, height } = source
         && let Some(remote) = layout.remote_images
     {
-        return remote_image_el(
+        return select::non_text(remote_image_el(
             (url, alt),
             (*width, *height),
             palette,
             allow_remote,
             layout,
             remote,
-        );
+        ));
     }
     if let ImageSource::Data { bytes, .. } = source
         && let Some((rendered, width, height)) = gallery.placed(bytes, palette.scheme() == "dark")
@@ -3730,7 +3732,7 @@ fn image_el(
             ),
             None => frame.w(px(shown_width)),
         };
-        return frame.into_any_element();
+        return select::non_text(frame.into_any_element());
     }
     let label = match source {
         ImageSource::Remote { .. } if !allow_remote => {
@@ -3767,7 +3769,7 @@ fn image_el(
         .child(label);
     let mut placeholder = layout.prose(placeholder);
     placeholder.style().align_self = Some(gpui::AlignItems::FlexStart);
-    placeholder.into_any_element()
+    select::non_text(placeholder.into_any_element())
 }
 
 fn remote_image_el(

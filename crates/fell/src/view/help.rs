@@ -289,7 +289,7 @@ enum HelpRow {
 const SUB_ROW_INSET: f32 = 12.;
 
 /// The keys inside reader visual mode, which have no actions of their own.
-const VISUAL_MODE_KEYS: &str = "hjkl w b e 0 $ {} gg G  o V y";
+const VISUAL_MODE_KEYS: &str = "hjkl w b e 0 $ {} gg G ^d ^u  o V y";
 
 fn help_rows(
     keymap: &Keymap,

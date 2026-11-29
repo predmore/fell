@@ -65,11 +65,18 @@ fn last_char(text: &str) -> usize {
     prev_grapheme(text, text.len())
 }
 
-/// Word starts and the starts of their last graphemes, skipping spaces.
-fn words(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+/// Word stops, skipping spaces. Walk backward for `b` so reaching an early
+/// count does not visit any more words than it needs.
+fn word_stops(text: &str, motion: Move) -> impl DoubleEndedIterator<Item = usize> + '_ {
     text.split_word_bound_indices()
         .filter(|(_, word)| !word.trim().is_empty())
-        .map(|(at, word)| (at, prev_grapheme(text, at + word.len())))
+        .map(move |(at, word)| {
+            if motion == Move::WordEnd {
+                prev_grapheme(text, at + word.len())
+            } else {
+                at
+            }
+        })
 }
 
 /// The middle of the glyph for byte `index` of a shaped line. In
@@ -167,22 +174,35 @@ impl ReaderSelection {
             visual.goal_x = None;
             visual.line_end = motion == Move::LineEnd;
         }
-        for _ in 0..count.clamp(1, 10_000) {
-            let head = state
-                .current
-                .as_ref()
-                .and_then(|current| state.resolve(&current.head))?;
-            // At the message's first or last line a count stops early.
-            let Some(next) = state.moved(head, motion, window) else {
-                break;
-            };
-            if motion == Move::SwapEnds || next == head {
-                break;
+        let count = count.clamp(1, 10_000);
+        let mut head = state
+            .current
+            .as_ref()
+            .and_then(|current| state.resolve(&current.head))?;
+        head = match motion {
+            Move::WordNext | Move::WordBack | Move::WordEnd => {
+                state.move_words(head, motion, count)
             }
-            let point = state.point(next.0, next.1);
-            if let Some(current) = state.current.as_mut() {
-                current.head = point;
+            Move::Down | Move::Up => state.vertical(head, motion == Move::Down, count, window),
+            _ => {
+                for _ in 0..count {
+                    let Some(next) = state.moved(head, motion) else {
+                        break;
+                    };
+                    if motion == Move::SwapEnds {
+                        return state.head_line();
+                    }
+                    if next == head {
+                        break;
+                    }
+                    head = next;
+                }
+                head
             }
+        };
+        let point = state.point(head.0, head.1);
+        if let Some(current) = state.current.as_mut() {
+            current.head = point;
         }
         state.head_line()
     }
@@ -401,31 +421,75 @@ impl State {
 
     /// The leaves of `at`'s message, in order.
     fn siblings(&self, at: usize) -> Vec<usize> {
-        let group = &self.leaves[at].group;
         (0..self.leaves.len())
-            .filter(|&other| self.leaves[other].keyed() && &self.leaves[other].group == group)
+            .filter(|&other| self.is_sibling(at, other))
             .collect()
     }
 
     fn next_leaf(&self, at: usize) -> Option<usize> {
-        let siblings = self.siblings(at);
-        let index = siblings.iter().position(|&leaf| leaf == at)?;
-        siblings.get(index + 1).copied()
+        (at + 1..self.leaves.len()).find(|&other| self.is_sibling(at, other))
     }
 
     fn prev_leaf(&self, at: usize) -> Option<usize> {
-        let siblings = self.siblings(at);
-        let index = siblings.iter().position(|&leaf| leaf == at)?;
-        index.checked_sub(1).map(|index| siblings[index])
+        (0..at).rev().find(|&other| self.is_sibling(at, other))
+    }
+
+    fn is_sibling(&self, at: usize, other: usize) -> bool {
+        self.leaves[other].keyed() && self.leaves[other].group == self.leaves[at].group
+    }
+
+    fn move_words(
+        &self,
+        mut head: (usize, usize),
+        motion: Move,
+        mut count: usize,
+    ) -> (usize, usize) {
+        let (mut at, offset) = head;
+        let mut from = Some(offset);
+        let back = motion == Move::WordBack;
+        loop {
+            let mut stops = word_stops(&self.leaves[at].text, motion);
+            let visit = |stop| {
+                if from.is_some_and(|from| if back { stop >= from } else { stop <= from }) {
+                    return false;
+                }
+                head = (at, stop);
+                count -= 1;
+                count == 0
+            };
+            let done = if back {
+                stops.rev().any(visit)
+            } else {
+                stops.any(visit)
+            };
+            if done {
+                return head;
+            }
+            if from.is_none() && head.0 != at {
+                // A whitespace-only element still has a first character.
+                head = (at, 0);
+                count -= 1;
+                if count == 0 {
+                    return head;
+                }
+            }
+            let next = if back {
+                self.prev_leaf(at)
+            } else {
+                self.next_leaf(at)
+            };
+            let Some(next) = next else {
+                // A backward motion in the leading whitespace goes to the
+                // start if there is no earlier element or word.
+                return if back { (at, 0) } else { head };
+            };
+            at = next;
+            from = None;
+        }
     }
 
     /// Where `motion` takes the head at `(at, offset)`.
-    fn moved(
-        &mut self,
-        (at, offset): (usize, usize),
-        motion: Move,
-        window: &Window,
-    ) -> Option<(usize, usize)> {
+    fn moved(&mut self, (at, offset): (usize, usize), motion: Move) -> Option<(usize, usize)> {
         let text = self.leaves[at].text.clone();
         let len = text.len();
         Some(match motion {
@@ -446,34 +510,13 @@ impl State {
                     })
                 }
             }
-            Move::WordNext => match words(&text).find(|&(start, _)| start > offset) {
-                Some((start, _)) => (at, start),
-                None => self.next_leaf(at).map_or((at, offset), |next| {
-                    let text = &self.leaves[next].text;
-                    (next, words(text).next().map_or(0, |(start, _)| start))
-                }),
-            },
-            Move::WordBack => match words(&text).filter(|&(start, _)| start < offset).last() {
-                Some((start, _)) => (at, start),
-                None => self.prev_leaf(at).map_or((at, 0), |prev| {
-                    let text = &self.leaves[prev].text;
-                    (prev, words(text).last().map_or(0, |(start, _)| start))
-                }),
-            },
-            Move::WordEnd => match words(&text).find(|&(_, end)| end > offset) {
-                Some((_, end)) => (at, end),
-                None => self.next_leaf(at).map_or((at, offset), |next| {
-                    let text = &self.leaves[next].text;
-                    (next, words(text).next().map_or(0, |(_, end)| end))
-                }),
-            },
+            Move::WordNext | Move::WordBack | Move::WordEnd | Move::Down | Move::Up => {
+                unreachable!("word and line motions apply their count together")
+            }
             Move::LineStart => (at, self.leaves[at].line_of(offset).1.start),
             Move::LineEnd => {
                 let range = self.leaves[at].line_of(offset).1;
                 (at, prev_grapheme(&text, range.end).max(range.start))
-            }
-            Move::Down | Move::Up => {
-                return self.vertical(at, offset, motion == Move::Down, window);
             }
             Move::ParagraphNext => match text[offset..].find("\n\n") {
                 Some(gap) => {
@@ -530,22 +573,40 @@ impl State {
     /// column the run of them started from as the line allows.
     fn vertical(
         &mut self,
-        at: usize,
-        offset: usize,
+        (mut at, offset): (usize, usize),
         down: bool,
+        mut count: usize,
         window: &Window,
-    ) -> Option<(usize, usize)> {
-        let (line, _) = self.leaves[at].line_of(offset);
-        let count = self.leaves[at].line_count();
+    ) -> (usize, usize) {
+        let (mut line, _) = self.leaves[at].line_of(offset);
         let goal = self.goal_x(at, offset, window);
-        let (target, target_line) = if down && line + 1 < count {
-            (at, line + 1)
-        } else if !down && line > 0 {
-            (at, line - 1)
+        let start = (at, line);
+        loop {
+            let remaining = if down {
+                self.leaves[at].line_count().saturating_sub(line + 1)
+            } else {
+                line
+            };
+            let step = count.min(remaining);
+            line = if down { line + step } else { line - step };
+            count -= step;
+            if count == 0 {
+                break;
+            }
+            let Some(next) = self.line_beside(at, line, down, goal) else {
+                break;
+            };
+            (at, line) = next;
+            count -= 1;
+            if count == 0 {
+                break;
+            }
+        }
+        if (at, line) == start {
+            (at, offset)
         } else {
-            self.line_beside(at, line, down, goal)?
-        };
-        Some(self.on_line(target, target_line, goal, window))
+            self.on_line(at, line, goal, window)
+        }
     }
 
     /// The head's place on line `line` of leaf `at`: at the goal column, or
@@ -601,54 +662,44 @@ impl State {
         let top = from.bounds.top() + from.line_height * line as f32;
         let target = top + distance;
         let down = distance > px(0.);
-        let mut best: Option<(usize, usize, Pixels, Pixels)> = None;
-        let mut edge: Option<(usize, usize, Pixels, Pixels)> = None;
-        // Lines on one row (table cells side by side): the one under the
-        // column the head keeps.
-        let off_column = |leaf: &Leaf| {
-            if goal < leaf.bounds.left() {
-                leaf.bounds.left() - goal
-            } else if goal > leaf.bounds.right() {
-                goal - leaf.bounds.right()
-            } else {
-                px(0.)
-            }
-        };
-        for other in self.siblings(at) {
+        let siblings = self.siblings(at);
+        let along = |y: Pixels| if down { y } else { -y };
+        let mut reached: Option<Pixels> = None;
+        let mut edge: Option<Pixels> = None;
+        for &other in &siblings {
             let leaf = &self.leaves[other];
-            let aside = off_column(leaf);
             for index in 0..leaf.line_count() {
-                let line_top = leaf.bounds.top() + leaf.line_height * index as f32;
-                let same_row = |known: Pixels| (line_top - known).abs() < leaf.line_height / 2.;
-                // Beyond `known` in this direction, or on its row and nearer
-                // the column.
-                let beyond = |known: Pixels, known_aside: Pixels, outward: bool| {
-                    if same_row(known) {
-                        aside < known_aside
-                    } else if down == outward {
-                        line_top > known
-                    } else {
-                        line_top < known
-                    }
-                };
-                // The farthest line in this direction, if none is far enough.
-                if edge.is_none_or(|(_, _, known, known_aside)| beyond(known, known_aside, true)) {
-                    edge = Some((other, index, line_top, aside));
+                let y = leaf.bounds.top() + leaf.line_height * index as f32;
+                if edge.is_none_or(|known| along(y) > along(known)) {
+                    edge = Some(y);
                 }
-                let reached = if down {
-                    line_top >= target
-                } else {
-                    line_top <= target
-                };
-                if reached
-                    && best
-                        .is_none_or(|(_, _, known, known_aside)| beyond(known, known_aside, false))
+                if along(y) >= along(target) && reached.is_none_or(|known| along(y) < along(known))
                 {
-                    best = Some((other, index, line_top, aside));
+                    reached = Some(y);
                 }
             }
         }
-        let (leaf, index, ..) = best.or(edge)?;
+        // Pick the row before the column. A line in a staggered table cell
+        // can be just short of the page target and still belong to that row.
+        let row = reached.or(edge)?;
+        let (leaf, index, _) = siblings
+            .into_iter()
+            .filter_map(|at| {
+                let leaf = &self.leaves[at];
+                let index =
+                    (f32::from(row - leaf.bounds.top()) / f32::from(leaf.line_height)).round();
+                let y = leaf.bounds.top() + leaf.line_height * index;
+                (index >= 0.
+                    && (index as usize) < leaf.line_count()
+                    && (y - row).abs() < leaf.line_height / 2.)
+                    .then(|| {
+                        let aside = (leaf.bounds.left() - goal)
+                            .max(goal - leaf.bounds.right())
+                            .max(px(0.));
+                        (at, index as usize, aside)
+                    })
+            })
+            .min_by(|a, b| f32::from(a.2).total_cmp(&f32::from(b.2)))?;
         Some(self.on_line(leaf, index, goal, window))
     }
 
