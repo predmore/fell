@@ -1472,5 +1472,5 @@ fn a_blank_selection_inside_quoted_history_gets_no_quote_markers() {
     moved(&mut window, &state, Move::Right, 3);
     assert_eq!(state.text().as_deref(), Some(" "));
     // Blank, so the reply quotes the whole message rather than markers.
-    assert_eq!(state.reply_text().as_deref(), Some(" "));
+    assert_eq!(state.reply_text().as_deref(), Some(""));
 }

@@ -861,11 +861,15 @@ impl ReaderSelection {
     /// depth, so the reply shows whose words they were.
     pub(crate) fn reply_text(&self) -> Option<String> {
         let text = self.text()?;
+        // Only spaces and the quote markers the copy adds between quoted
+        // paragraphs: nothing to quote, so the reply quotes all of it.
+        if text.chars().all(|ch| ch.is_whitespace() || ch == '>') {
+            return Some(String::new());
+        }
         let state = self.0.borrow();
         let ((first, _), (last, _)) = state.span_now()?;
         let depth = usize::from(state.leaves[first].ctx.quote);
-        // Only spaces: nothing to quote, so the reply quotes all of it.
-        if first != last || depth == 0 || text.trim().is_empty() {
+        if first != last || depth == 0 {
             return Some(text);
         }
         let prefix = "> ".repeat(depth);

@@ -199,16 +199,19 @@ impl Inbox {
             }
             MenuItem::Reply => {
                 self.reader_selection.close_menu();
-                // Reply to the message the text is in, quoting just it.
-                if let Some(group) = self.reader_selection.group()
-                    && let Some(index) = self
-                        .session
+                // Reply to the message the text is in, quoting just it. A
+                // menu left from another thread has no selection here, and
+                // does nothing.
+                let Some(index) = self.reader_selection.group().and_then(|group| {
+                    self.session
                         .messages
                         .iter()
                         .position(|message| message.id == group.as_ref())
-                {
-                    self.focus_message(index);
-                }
+                }) else {
+                    cx.notify();
+                    return;
+                };
+                self.focus_message(index);
                 self.start_reply(fell_core::compose::ReplyKind::Reply, None, cx);
                 cx.notify();
             }
