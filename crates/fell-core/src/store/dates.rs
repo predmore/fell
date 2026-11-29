@@ -8,7 +8,7 @@ use crate::{AccountId, MessageId, RemoteId, Result, plausible_future_mail_date};
 use super::{Store, bodies, immediate_transaction};
 
 const MAX_CLOCK_ATTEMPTS: i64 = 5;
-const MAX_UNCHECKED_ATTEMPTS: i64 = 5;
+pub(super) const MAX_UNCHECKED_ATTEMPTS: i64 = 5;
 const CLOCK_RETRY_SECONDS: i64 = 10 * 60;
 
 pub(super) fn preferred_copy_date(
