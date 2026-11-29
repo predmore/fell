@@ -1267,26 +1267,6 @@ pub(crate) fn repoint_echo_followups(
          WHERE child.id = ?1 AND prior.state IN ('pending', 'done')
            AND prior.target_folder = child.source_folder COLLATE NOCASE",
     )?;
-    // Legacy undo rows have no action ID. Only a unique, already-applied
-    // move from an undone action with the exact inverse folders can qualify.
-    let mut legacy_reverse = crate::store::copies::table_exists(conn, "local_actions")?.then(|| conn.prepare_cached(
-        "SELECT p.id FROM server_outbox child JOIN server_outbox p ON p.account_id = child.account_id
-         JOIN local_actions a ON a.id = p.action_id AND a.account_id = p.account_id
-         WHERE child.id = ?1 AND p.message_id IN (?2, ?3) AND p.id < child.id
-           AND p.kind = 'move' AND p.state = 'done' AND p.generation = child.generation AND a.undone = 1
-           AND p.placed_uid IS NULL
-           AND p.target_folder = child.source_folder COLLATE NOCASE
-           AND p.source_folder = child.target_folder COLLATE NOCASE
-           AND NOT EXISTS (
-               SELECT 1 FROM server_outbox r WHERE r.account_id = child.account_id
-                 AND r.message_id IN (?2, ?3) AND r.id != child.id
-                 AND r.kind = 'move' AND r.uid IS NULL AND r.action_id IS NULL AND r.reverses = 0
-                 AND r.follows_move IS NULL AND r.state IN ('pending', 'held')
-                 AND r.generation = child.generation
-                 AND r.source_folder = child.source_folder COLLATE NOCASE
-                 AND r.target_folder = child.target_folder COLLATE NOCASE
-           ) LIMIT 2",
-    )).transpose()?;
     let mut prior = conn.prepare_cached(
         "SELECT message_id, source_message_id FROM server_outbox WHERE account_id = ?1 AND id = ?2",
     )?;
@@ -1304,18 +1284,13 @@ pub(crate) fn repoint_echo_followups(
         let previous = match recorded {
             Some(previous) => Some(previous),
             None if reverse => {
-                if let Some(reverse) = &mut legacy_reverse {
-                    let candidates = reverse
-                        .query_map(params![id, keeper, alias], |row| row.get::<_, i64>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    if let [previous] = candidates.as_slice() {
-                        Some(*previous)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                // A remaining inverse MOVE can belong to an earlier undo.
+                // The actual predecessor may already have been pruned.
+                conn.prepare_cached(
+                    "UPDATE server_outbox SET error = ?2, retry_unix = 0 WHERE id = ?1",
+                )?
+                .execute(params![id, UNIDENTIFIED_SPLIT_MOVE])?;
+                continue;
             }
             None => legacy_parent
                 .query_row(params![id, keeper, alias], |row| row.get::<_, i64>(0))
@@ -1332,18 +1307,16 @@ pub(crate) fn repoint_echo_followups(
         let owner = parent
             .as_ref()
             .and_then(|(row, original)| match original.as_deref() {
-                Some(id) if id == keeper || id == alias => Some(id),
-                None if row == alias => Some(alias),
+                Some(id) if id == alias => Some((alias, id)),
+                Some(id) if row == keeper || row == alias => Some((row.as_str(), id)),
+                None if row == alias => Some((alias, alias)),
                 _ => None,
             });
-        if let Some(owner) = owner {
+        if let Some((owner, source)) = owner {
             conn.prepare_cached(
-                "UPDATE server_outbox SET message_id = ?2, source_message_id = ?2 WHERE id = ?1",
+                "UPDATE server_outbox SET message_id = ?2, source_message_id = ?3 WHERE id = ?1",
             )?
-            .execute(params![id, owner])?;
-        } else if recorded.is_none() {
-            conn.prepare_cached("UPDATE server_outbox SET error = ?2 WHERE id = ?1")?
-                .execute(params![id, UNIDENTIFIED_SPLIT_MOVE])?;
+            .execute(params![id, owner, source])?;
         }
     }
     Ok(())
@@ -1587,7 +1560,7 @@ pub(crate) fn find_copy(
             "SELECT MAX(c.uid) FROM server_outbox m JOIN message_copies c
                ON c.account_id = m.account_id AND c.message_id = m.message_id
              WHERE m.account_id = ?1 AND m.id = ?2 AND c.mailbox = ?3
-               AND c.uidvalidity = ?4
+               AND c.uidvalidity = ?4 AND m.state = 'pending' AND m.error != ?6
                AND (m.source_message_id IS NULL
                     OR coalesce(c.source_message_id, c.message_id) = m.source_message_id)
                AND NOT EXISTS (
@@ -1601,6 +1574,7 @@ pub(crate) fn find_copy(
                 crate::imap::escape_mailbox(mailbox),
                 uidvalidity,
                 mailbox,
+                UNIDENTIFIED_SPLIT_MOVE,
             ],
             |row| row.get(0),
         )
@@ -1654,8 +1628,9 @@ pub(crate) fn mark_moves_sent(
                          WHERE c.account_id = ?8 AND c.mailbox = ?10 AND c.uidvalidity = ?3 AND c.uid = ?4
                      ))
                  WHERE id = ?1 AND account_id = ?8 AND state = 'pending'
-                   AND generation = ?9 AND sent = 0
-                   AND (source_message_id IS NULL OR NOT EXISTS (
+                   AND generation = ?9 AND sent = 0 AND error != ?11
+                   AND ((source_mailbox = ?2 AND uidvalidity = ?3 AND uid = ?4)
+                     OR source_message_id IS NULL OR NOT EXISTS (
                        SELECT 1 FROM message_copies c
                        WHERE c.account_id = ?8 AND c.mailbox = ?10 AND c.uidvalidity = ?3 AND c.uid = ?4
                          AND coalesce(c.source_message_id, c.message_id) != server_outbox.source_message_id
@@ -1678,6 +1653,7 @@ pub(crate) fn mark_moves_sent(
                     account_id.as_str(),
                     generation,
                     mailbox,
+                    UNIDENTIFIED_SPLIT_MOVE,
                 ],
             )?;
             if changed != 0 {
@@ -2095,14 +2071,15 @@ pub(crate) fn settle(
                  SET attempts = attempts + ?2, retry_unix = ?3, error = ?4,
                      sent = CASE WHEN ?5 THEN 0 ELSE sent END,
                      append_checks = append_checks + ?6
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND error != ?7",
                 params![
                     entry.id,
                     i64::from(counts),
                     retry_unix,
                     error,
                     refused,
-                    append_check
+                    append_check,
+                    UNIDENTIFIED_SPLIT_MOVE,
                 ],
             )?;
             tx.commit()?;

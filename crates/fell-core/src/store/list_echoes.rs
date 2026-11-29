@@ -1285,7 +1285,6 @@ impl RoutedAction {
         let Some(alias_undo) = self.alias else {
             return Ok(());
         };
-        alias_undo.restore_tombstones(conn, account, self.id, alias)?;
         let Some(own) = self.keeper else {
             conn.prepare_cached(
                 "UPDATE local_action_messages SET message_id = ?3, folders = ?4, after_folders = ?5
@@ -1303,8 +1302,10 @@ impl RoutedAction {
                  WHERE account_id = ?1 AND action_id = ?2 AND message_id = ?3",
             )?
             .execute(params![account.as_str(), self.id, keeper, alias])?;
+            alias_undo.restore_tombstones(conn, account, self.id, alias)?;
             return Ok(());
         };
+        alias_undo.restore_tombstones(conn, account, self.id, alias)?;
 
         // Ensure the optional destination column exists for older actions
         // before the recovered snapshot writes through the normal action code.

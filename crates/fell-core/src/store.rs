@@ -9597,6 +9597,11 @@ mod tests {
         assert_eq!(alias_target(&store, "echo@x"), None);
         assert_eq!(get(&sent).folders, ["Sent"]);
         assert_eq!(get(&echo).folders, ["Archive"]);
+        assert!(
+            crate::actions::tombstoned_folders(&store.conn, &account().id, "sent@x")
+                .unwrap()
+                .is_empty()
+        );
         store.undo(&account().id).unwrap();
         assert_eq!(get(&sent).folders, ["Sent"]);
         assert_eq!(get(&echo).folders, ["INBOX"]);
@@ -9999,30 +10004,34 @@ mod tests {
     }
 
     #[test]
-    fn sent_echo_legacy_reverse_needs_unique_move_history_before_it_can_replay() {
-        for history in [0, 1, 2] {
+    fn sent_echo_legacy_reverse_cannot_bind_or_lose_its_retirement_marker() {
+        for has_unrelated_history in [false, true] {
             let store = Store::open_in_memory().unwrap();
             let account = account();
             store.configure_account(&account, true).unwrap();
-            let (sent, echo) = sent_and_rewritten_echo();
+            let (mut sent, echo) = sent_and_rewritten_echo();
+            sent.folders.push("INBOX".into());
+            let mut inbox = sent.clone();
+            inbox.folders = vec!["INBOX".into()];
+            inbox.remote_id = RemoteId("imap:1:11:INBOX".into());
             let root = msg("patch@x", None, None, "Patch", "Patch original");
             let other = msg("patch-list@x", None, None, "Patch", "Another patch");
-            echo_delta(&store, vec![root, sent, echo]);
+            echo_delta(&store, vec![root, inbox, sent, echo]);
             crate::actions::ensure_action_schema(&store.conn).unwrap();
             let now = crate::outbox::now_unix();
-            for action_id in 1..=history {
+            if has_unrelated_history {
                 store.conn.execute(
                     "INSERT INTO local_actions (id, account_id, kind, summary, undone, created_unix)
-                     VALUES (?1, 'a1', 'move', 'Move', 1, ?2)",
-                    params![action_id, now],
+                     VALUES (1, 'a1', 'move', 'Move', 1, ?1)",
+                    [now],
                 ).unwrap();
                 store
                     .conn
                     .execute(
                         "INSERT INTO server_outbox (account_id, kind, state, action_id, message_id,
                         source_message_id, source_folder, target_folder, created_unix)
-                     VALUES ('a1', 'move', 'done', ?1, 'sent@x', 'echo@x', 'Archive', 'INBOX', ?2)",
-                        params![action_id, now],
+                     VALUES ('a1', 'move', 'done', 1, 'sent@x', 'echo@x', 'Archive', 'INBOX', ?1)",
+                        [now],
                     )
                     .unwrap();
             }
@@ -10035,18 +10044,48 @@ mod tests {
                     [now],
                 )
                 .unwrap();
+            let stale = crate::outbox::unfinished(&store, &account.id, true, None)
+                .unwrap()
+                .remove(0);
+            assert!(stale.error.is_empty());
             echo_delta(&store, vec![other]);
             assert_eq!(alias_target(&store, "echo@x"), None);
+            assert_eq!(
+                crate::outbox::find_copy(&store, &account.id, stale.id, "INBOX", 1).unwrap(),
+                None
+            );
+            assert!(
+                crate::outbox::mark_moves_sent(
+                    &store,
+                    &account.id,
+                    &[(stale.id, 11)],
+                    ("INBOX", 1),
+                    "Archive",
+                    (1, 103),
+                )
+                .unwrap()
+                .is_empty()
+            );
+            crate::outbox::settle(
+                &store,
+                &account.id,
+                &stale,
+                None,
+                None,
+                crate::outbox::Outcome::Retry {
+                    error: "folder missing in the earlier replay",
+                    retry_unix: now + 60,
+                    counts: true,
+                    refused: false,
+                    append_check: false,
+                },
+            )
+            .unwrap();
             let reverse = crate::outbox::unfinished(&store, &account.id, true, None)
                 .unwrap()
                 .remove(0);
-            if history == 1 {
-                assert_eq!(reverse.message_id, "echo@x");
-                assert_eq!(reverse.source_message_id.as_deref(), Some("echo@x"));
-                assert!(reverse.error.is_empty());
-            } else {
-                assert_eq!(reverse.error, crate::outbox::UNIDENTIFIED_SPLIT_MOVE);
-            }
+            assert_eq!(reverse.error, crate::outbox::UNIDENTIFIED_SPLIT_MOVE);
+            assert_eq!(reverse.retry_unix, 0);
         }
     }
 
@@ -10054,109 +10093,146 @@ mod tests {
     fn sent_echo_undo_restores_the_successful_copy_after_a_partial_move_failure() {
         use crate::outbox::{DropReason, MoveSource, Outcome};
 
-        let store = Store::open_in_memory().unwrap();
-        let account = account();
-        store.configure_account(&account, true).unwrap();
-        let (mut sent, echo) = sent_and_rewritten_echo();
-        sent.folders.extend(["INBOX".into(), "Archive".into()]);
-        let mut inbox = sent.clone();
-        inbox.folders = vec!["INBOX".into()];
-        inbox.remote_id = RemoteId("imap:1:11:INBOX".into());
-        let root = msg("patch@x", None, None, "Patch", "Patch original");
-        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
-        echo_delta(&store, vec![root, inbox, sent.clone(), echo.clone()]);
-        let thread = store
-            .thread_for_message(&account.id, &echo.headers.message_id)
-            .unwrap()
-            .unwrap();
-        store
-            .move_thread(&account.id, &thread, "INBOX", "Archive")
-            .unwrap();
-        let entries = crate::outbox::unfinished(&store, &account.id, true, None).unwrap();
-        assert_eq!(entries.len(), 2);
-        let moved = entries.iter().find(|entry| entry.uid == Some(3)).unwrap();
-        let failed = entries.iter().find(|entry| entry.uid == Some(11)).unwrap();
-        crate::outbox::mark_moves_sent(
-            &store,
-            &account.id,
-            &[(moved.id, 3), (failed.id, 11)],
-            ("INBOX", 1),
-            "Archive",
-            (1, 103),
-        )
-        .unwrap();
-        crate::outbox::settle(
-            &store,
-            &account.id,
-            moved,
-            Some(("INBOX", 1, 3)),
-            Some("Archive"),
-            Outcome::Done {
-                placed: (1, 103),
-                uidplus: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            crate::outbox::give_up_move(
+        for (moved_uid, failed_uid) in [(3, 11), (11, 3)] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.configure_account(&account, true).unwrap();
+            let (mut sent, echo) = sent_and_rewritten_echo();
+            sent.folders.push("INBOX".into());
+            if moved_uid == 3 {
+                sent.folders.push("Archive".into());
+            }
+            let mut inbox = sent.clone();
+            inbox.folders = vec!["INBOX".into()];
+            inbox.remote_id = RemoteId("imap:1:11:INBOX".into());
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, inbox, sent.clone(), echo.clone()]);
+            let thread = store
+                .thread_for_message(&account.id, &echo.headers.message_id)
+                .unwrap()
+                .unwrap();
+            store
+                .move_thread(&account.id, &thread, "INBOX", "Archive")
+                .unwrap();
+            let entries = crate::outbox::unfinished(&store, &account.id, true, None).unwrap();
+            assert_eq!(entries.len(), 2);
+            let moved = entries
+                .iter()
+                .find(|entry| entry.uid == Some(moved_uid))
+                .unwrap();
+            let failed = entries
+                .iter()
+                .find(|entry| entry.uid == Some(failed_uid))
+                .unwrap();
+            crate::outbox::mark_moves_sent(
                 &store,
                 &account.id,
-                failed,
-                MoveSource::Present,
-                Some(("INBOX", (1, 11)))
+                &[(moved.id, moved_uid), (failed.id, failed_uid)],
+                ("INBOX", 1),
+                "Archive",
+                (1, 103),
             )
-            .unwrap(),
-            Some(DropReason::MoveRestored)
-        );
-        assert!(
-            crate::actions::tombstoned_folders(&store.conn, &account.id, "sent@x")
-                .unwrap()
-                .is_empty()
-        );
-
-        store
-            .apply_delta(
+            .unwrap();
+            crate::outbox::settle(
+                &store,
                 &account.id,
-                &MailboxDelta {
-                    messages: vec![other],
-                    settle: crate::backend::Settle::All,
-                    ..Default::default()
+                moved,
+                Some(("INBOX", 1, moved_uid)),
+                Some("Archive"),
+                Outcome::Done {
+                    placed: (1, 103),
+                    uidplus: true,
                 },
             )
             .unwrap();
-        assert_eq!(alias_target(&store, "echo@x"), None);
-        let folders = |id| {
-            store
-                .message(&account.id, id)
-                .unwrap()
-                .unwrap()
-                .folders
-                .into_iter()
-                .collect::<HashSet<_>>()
-        };
-        let sent_folders: HashSet<_> = sent.folders.into_iter().collect();
-        assert_eq!(folders(&sent.headers.message_id), sent_folders);
-        assert_eq!(
-            folders(&echo.headers.message_id),
-            HashSet::from(["Archive".into()])
-        );
-        assert_eq!(
-            crate::actions::tombstoned_folders(&store.conn, &account.id, "echo@x").unwrap(),
-            ["INBOX"]
-        );
+            assert_eq!(
+                crate::outbox::give_up_move(
+                    &store,
+                    &account.id,
+                    failed,
+                    MoveSource::Present,
+                    Some(("INBOX", (1, failed_uid)))
+                )
+                .unwrap(),
+                Some(DropReason::MoveRestored)
+            );
+            assert!(
+                crate::actions::tombstoned_folders(&store.conn, &account.id, "sent@x")
+                    .unwrap()
+                    .is_empty()
+            );
 
-        store.undo(&account.id).unwrap();
-        assert_eq!(folders(&sent.headers.message_id), sent_folders);
-        assert_eq!(
-            folders(&echo.headers.message_id),
-            HashSet::from(["INBOX".into()])
-        );
-        let reverses = crate::outbox::unfinished(&store, &account.id, true, None).unwrap();
-        assert_eq!(reverses.len(), 1);
-        assert_eq!(
-            (reverses[0].message_id.as_str(), reverses[0].uid),
-            ("echo@x", Some(103))
-        );
+            store
+                .apply_delta(
+                    &account.id,
+                    &MailboxDelta {
+                        messages: vec![other],
+                        settle: crate::backend::Settle::All,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            let folders = |id| {
+                store
+                    .message(&account.id, id)
+                    .unwrap()
+                    .unwrap()
+                    .folders
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            };
+            let sent_folders: HashSet<_> = sent.folders.iter().cloned().collect();
+            let (moved_source, failed_source, moved_folders, failed_folders) = if moved_uid == 3 {
+                (
+                    &echo,
+                    &sent,
+                    HashSet::from(["Archive".into()]),
+                    sent_folders.clone(),
+                )
+            } else {
+                (
+                    &sent,
+                    &echo,
+                    HashSet::from(["Sent".into(), "Archive".into()]),
+                    HashSet::from(["INBOX".into()]),
+                )
+            };
+            assert_eq!(folders(&moved_source.headers.message_id), moved_folders);
+            assert_eq!(folders(&failed_source.headers.message_id), failed_folders);
+            assert_eq!(
+                crate::actions::tombstoned_folders(
+                    &store.conn,
+                    &account.id,
+                    moved_source.headers.message_id.as_str()
+                )
+                .unwrap(),
+                ["INBOX"]
+            );
+            assert!(
+                crate::actions::tombstoned_folders(
+                    &store.conn,
+                    &account.id,
+                    failed_source.headers.message_id.as_str()
+                )
+                .unwrap()
+                .is_empty()
+            );
+
+            store.undo(&account.id).unwrap();
+            assert_eq!(folders(&sent.headers.message_id), sent_folders);
+            assert_eq!(
+                folders(&echo.headers.message_id),
+                HashSet::from(["INBOX".into()])
+            );
+            let reverses = crate::outbox::unfinished(&store, &account.id, true, None).unwrap();
+            assert_eq!(reverses.len(), 1);
+            assert_eq!(
+                (reverses[0].message_id.as_str(), reverses[0].uid),
+                (moved_source.headers.message_id.as_str(), Some(103))
+            );
+        }
     }
 
     #[test]
