@@ -1861,6 +1861,8 @@ impl Reader {
                 .as_ref()
                 .is_some_and(|open| open.cards.contains(&key.id));
             let entry = web.then(|| self.entry(&key)).flatten();
+            let loading_web_images =
+                web && key.images && key.mail.has_remote_images() && entry.is_none();
             let web_retry = web
                 .then(|| self.retry_until(&key))
                 .flatten()
@@ -1927,8 +1929,11 @@ impl Reader {
                 && placeholder_height.is_none();
             // A predicted width fallback lays out the actual native body at
             // the pane width while the worker confirms the document width.
-            let wait = placeholder_height.is_some() && !large;
-            let stored = placeholder_height.is_some() && large;
+            // An image fetch can outlast the initial renderer handoff.
+            // Keep the message readable throughout that wait.
+            let show_stored_text = large || loading_web_images;
+            let wait = placeholder_height.is_some() && !show_stored_text;
+            let stored = placeholder_height.is_some() && show_stored_text;
             let check_native = !web && index == cursor && !key.output.wide;
             let offer_wide = !key.output.wide
                 && (too_wide
@@ -1966,7 +1971,7 @@ impl Reader {
                 })
             } else if retry_until.is_some() {
                 Some(Prompt::Retrying)
-            } else if hold_native_images {
+            } else if hold_native_images || loading_web_images {
                 Some(Prompt::Loading { verified, always })
             } else if web && failed && !width_fallback {
                 // Native images can still render in the fallback, and the
@@ -3065,6 +3070,35 @@ mod tests {
                 (Some(message.email.clone()), Arc::downgrade(&body.web)),
             );
             assert!(key(reader).images);
+        });
+    }
+
+    #[test]
+    fn a_cold_consented_web_open_shows_stored_text_while_images_load() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.session.messages[0].expanded = false;
+            let message = &inbox.session.messages[1];
+            inbox
+                .web_mail
+                .preferences
+                .insert(message.email.clone(), (Some(true), true));
+            let now = Instant::now();
+            let frames = inbox.web_mail.frames(
+                &inbox.session.messages,
+                (Some(1), &[false, true], &HashSet::new()),
+                &inbox.theme,
+                600.,
+                (Motion::new(false), now, now),
+                cx,
+            );
+            let waiting = &frames["newer"];
+            assert!(matches!(waiting.body, Body::StoredText));
+            assert!(matches!(
+                waiting.prompt.as_ref().unwrap().incoming,
+                Some(Prompt::Loading { always: true, .. })
+            ));
+            assert!(inbox.web_mail.pending.as_ref().unwrap().key.images);
         });
     }
 
