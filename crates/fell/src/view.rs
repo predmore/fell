@@ -2241,15 +2241,12 @@ impl Inbox {
                 .iter()
                 .map(|row| row.id.as_str())
                 .collect();
-            RestoredRows {
-                ids: intent
-                    .restored
-                    .iter()
-                    .filter(|id| !present.contains(id.as_str()))
-                    .map(|id| id.0.clone())
-                    .collect(),
-                previous_cursor: before_id.as_deref(),
-            }
+            intent
+                .restored
+                .iter()
+                .filter(|id| !present.contains(id.as_str()))
+                .map(|id| id.0.clone())
+                .collect()
         });
         let regroup_previous = intent
             .hold_selection
@@ -2282,6 +2279,7 @@ impl Inbox {
         if let Some(key) = &intent.select
             && self.session.select_if_present(key.thread_id.as_str())
             && self.session.cursor_id != before_id
+            && restoration.is_none()
         {
             self.motion.land_selection(self.session.cursor_id.clone());
         }
@@ -2772,7 +2770,7 @@ impl Inbox {
         &mut self,
         drawn: Vec<Drawn>,
         change: ListChange,
-        restoration: Option<RestoredRows<'_>>,
+        restoration: Option<HashSet<String>>,
         top_arrival: bool,
     ) {
         let now = self.motion.clock.now();
@@ -2865,17 +2863,11 @@ impl Inbox {
             keep_ordered_starts(&mut before, &ids, &arrivals)
         });
         let undo = restoration.is_some();
-        let mut restored_marks = HashMap::new();
+        let mut restored_marks = HashSet::new();
         let mut sliding_arrivals = HashMap::new();
-        let selection = restoration.and_then(|mut restored| {
-            let to = self
-                .session
-                .cursor_id
-                .as_ref()
-                .filter(|id| restored.ids.contains(*id));
+        if let Some(mut restored) = restoration {
             // Undo during the picker exit or on the first slide frame can
             // carry departing rows' painted positions and opacity.
-            let mut restored_band = None;
             if let Some(shift) = interrupted {
                 let old_offset = self.motion.painted_list_offset().unwrap_or(offset);
                 for ghost in shift.ghosts() {
@@ -2887,45 +2879,25 @@ impl Inbox {
                             overlaps_ink(live.top, live.top, top)
                                 && shift.in_place_visibility(&live.row.id, live.slot) != Some(false)
                         })
-                        && restored.ids.remove(id)
+                        && restored.remove(id)
                     {
                         before.push((id.clone(), top));
                         let opacity = ghost.ink_opacity(self.frame_now);
                         if opacity < 1.0 {
                             sliding_arrivals.insert(id.clone(), opacity);
                         }
-                        if ghost.row.selected {
-                            if to == Some(id) {
-                                restored_band = Some(top - offset);
-                            } else {
-                                restored_marks.insert(id.clone(), opacity);
-                            }
+                        if ghost.row.selected && self.session.cursor_id.as_ref() != Some(id) {
+                            restored_marks.insert(id.clone());
                         }
                     }
                 }
             }
             waiting.extend(
                 restored
-                    .ids
                     .into_iter()
                     .filter(|id| ids.contains_key(id.as_str())),
             );
-            let to = to?;
-            let painted = restored_band.or_else(|| {
-                let from = restored.previous_cursor?;
-                interrupted
-                    .and_then(|shift| shift.selection_band(self.frame_now))
-                    .filter(|(id, _)| *id == from)
-                    .map(|(_, top)| top)
-                    .or_else(|| {
-                        drawn
-                            .iter()
-                            .find(|old| old.row.id == from)
-                            .map(|old| old.top - offset)
-                    })
-            })?;
-            Some((to.clone(), painted, *ids.get(to.as_str())? as f32 * ROW_PX))
-        });
+        }
         if !replace && batch {
             let threads = &self.session.threads;
             let visible_start = (-offset / ROW_PX).floor() as usize;
@@ -3025,8 +2997,6 @@ impl Inbox {
             }
             if top_arrival && !batch_leave {
                 shift.top_arrival()
-            } else if let Some((id, from, to)) = selection {
-                shift.with_restored_selection(id, from, to)
             } else {
                 shift
             }
@@ -7170,11 +7140,6 @@ struct Drawn {
     slot: f32,
 }
 
-struct RestoredRows<'a> {
-    ids: HashSet<String>,
-    previous_cursor: Option<&'a str>,
-}
-
 /// Reserve the opaque rows' starts first. An arrival can join those rows
 /// if it has shown ink and that ink fits between them in the new list order.
 fn keep_ordered_starts(
@@ -8556,44 +8521,20 @@ fn thread_list(
                 if let Some(shift) = inbox.motion.list.as_mut() {
                     shift.begin_frame(now);
                 }
-                let shift = inbox.motion.list.as_ref();
-                let holding = shift.is_some_and(|shift| shift.holding(now));
-                let selection_band = shift
-                    .and_then(|shift| shift.selection_band(now))
-                    .filter(|(id, _)| inbox.session.cursor_id.as_deref() == Some(*id))
-                    .map(|(_, top)| top);
                 let mut batch_layers = inbox
                     .motion
                     .list
                     .as_ref()
                     .filter(|shift| shift.batch_arrivals() || shift.layers_departures(now))
                     .map(|shift| {
-                        let mut layers = BatchLayers::for_frame(
+                        BatchLayers::for_frame(
                             &inbox.session.threads,
                             visible.clone(),
                             shift,
                             (offset, viewport),
                             now,
                             scale,
-                        );
-                        layers.bands.extend(selection_band.map(|top| {
-                            let fill = inbox
-                                .session
-                                .cursor_id
-                                .as_deref()
-                                .map_or(1.0, |id| shift.slid_in_opacity(id, now));
-                            (top, fill)
-                        }));
-                        layers
-                            .bands
-                            .extend(shift.restored_marks(now).filter_map(|(id, alpha)| {
-                                let index = visible
-                                    .clone()
-                                    .find(|&i| inbox.session.threads[i].id == id)?;
-                                let slot = slot_top(index);
-                                Some((slot + shift.offset_of(id, slot + offset, now), alpha))
-                            }));
-                        layers
+                        )
                     });
                 let batch_motion = batch_layers.is_some();
                 let rows: Vec<_> = range
@@ -8613,33 +8554,26 @@ fn thread_list(
                         );
                         let previous_labels =
                             inbox.row_widths.labels_frame(&row.id, &row.labels, now);
-                        let selected = !holding && highlighted.contains(&row.id);
+                        let selected = highlighted.contains(&row.id);
+                        let shift = inbox.motion.list.as_ref();
                         let fill = if selected {
-                            inbox
-                                .motion
-                                .list
-                                .as_ref()
-                                .map_or(1.0, |shift| shift.cursor_fill(now))
+                            shift.map_or(1.0, |shift| shift.cursor_fill(now))
                         } else {
-                            0.0
+                            shift
+                                .and_then(|shift| shift.restored_mark_fill(&row.id, now))
+                                .or_else(|| inbox.motion.selection_left(&row.id, now))
+                                .unwrap_or(0.0)
                         };
-                        let band_owns_fill = selection_band.is_some()
-                            && (!selected || inbox.session.cursor_id.as_deref() == Some(&row.id));
                         let regroup = inbox
                             .regroup_selection
                             .as_ref()
                             .filter(|fade| selected && fade.selected == row.id);
                         let mut look = RowLook {
-                            content_only: regroup.is_some() || band_owns_fill,
+                            content_only: regroup.is_some(),
                             selected: selected && fill == 1.0,
-                            fading: if selected && fill < 1.0 {
-                                Some(fill)
-                            } else {
-                                inbox
-                                    .motion
-                                    .selection_left(&row.id, now)
-                                    .filter(|_| !selected)
-                            },
+                            fading: (!selected || fill < 1.0)
+                                .then_some(fill)
+                                .filter(|&fill| fill > 0.0),
                             ghost: false,
                             bar_dx,
                             date_slot,
@@ -8713,12 +8647,18 @@ fn thread_list(
                                     } else {
                                         motion::snap(painted - top, scale)
                                     };
-                                    let fill = shift.cursor_fill(now);
-                                    let selected = !holding && highlighted.contains(&row.id);
+                                    let selected = highlighted.contains(&row.id);
+                                    let fill = if selected {
+                                        shift.cursor_fill(now)
+                                    } else {
+                                        shift.restored_mark_fill(&row.id, now).unwrap_or(0.0)
+                                    };
                                     let look = RowLook {
-                                        content_only: selection_band.is_some(),
+                                        content_only: false,
                                         selected: selected && fill == 1.0,
-                                        fading: (selected && fill < 1.0).then_some(fill),
+                                        fading: (!selected || fill < 1.0)
+                                            .then_some(fill)
+                                            .filter(|&fill| fill > 0.0),
                                         ghost: false,
                                         bar_dx,
                                         date_slot,
@@ -8763,9 +8703,6 @@ fn thread_list(
                                 .list
                                 .as_ref()
                                 .is_some_and(|shift| shift.in_place_arrival(&row.id));
-                        let bands = batch_layers
-                            .as_ref()
-                            .map_or(&[][..], |layers| layers.bands.as_slice());
                         look.content_only |= batch_arrival;
                         let element =
                             thread_row(&theme_for_rows, &row, index, &look, text_width, window, cx);
@@ -8792,7 +8729,6 @@ fn thread_list(
                             && moving == RowMotion::STILL
                             && ghosts.is_empty()
                             && overflow.is_empty()
-                            && (index != visible.start || bands.is_empty())
                             && (index != last_visible
                                 || (sliders.is_empty()
                                     && batch_layers
@@ -8864,22 +8800,13 @@ fn thread_list(
                             } else {
                                 Some(element)
                             };
-                            batch_arrival_layer(
-                                &theme_for_rows,
-                                index as f32 * ROW_PX,
-                                moving.opacity,
-                                if band_owns_fill { 0.0 } else { fill },
-                                bands,
-                                element,
-                                window.scale_factor(),
-                            )
+                            batch_arrival_layer(&theme_for_rows, moving.opacity, fill, element)
                         } else {
                             moving_row_layer(
                                 (index as f32 - slider_slot.unwrap_or(index) as f32) * ROW_PX,
                                 moving,
                                 look.selected.then_some(theme_for_rows.selection),
-                                (batch && selection_band.is_none())
-                                    .then_some(theme_for_rows.background),
+                                batch.then_some(theme_for_rows.background),
                                 element,
                                 window,
                             )
@@ -8899,12 +8826,6 @@ fn thread_list(
                             .relative()
                             .h(px(ROW_PX))
                             .w_full()
-                            .when(index == visible.start, |slot| {
-                                slot.children(bands.iter().map(|&(top, opacity)| {
-                                    slot_layer(motion::snap(top - slot_top(index), scale), opacity)
-                                        .bg(rgb(theme_for_rows.selection))
-                                }))
-                            })
                             .children(ghosts)
                             .map(|slot| {
                                 if regroup.is_some() {
@@ -9020,7 +8941,6 @@ fn overlaps_ink(first: f32, last: f32, slot: f32) -> bool {
 
 struct BatchLayers<R> {
     slides: Vec<BatchSlider>,
-    bands: Vec<(f32, f32)>,
     ink: Vec<(R, f32, f32)>,
 }
 
@@ -9062,11 +8982,7 @@ impl BatchLayers<ThreadGhost> {
                 .then(|| (ghost.row.clone(), top, alpha))
             })
             .collect();
-        Self {
-            slides,
-            bands: Vec::new(),
-            ink,
-        }
+        Self { slides, ink }
     }
 
     fn departure_bands(&self) -> impl Iterator<Item = (f32, f32)> {
@@ -9295,26 +9211,18 @@ fn fading_row_layer(
     }
 }
 
-/// Keep the background and selection bands independent of the incoming ink.
-/// Band tops are in content pixels, like the ghosts they came from.
+/// Fade the text and its selection fill together inside the restored slot.
 fn batch_arrival_layer(
     theme: &Theme,
-    top: f32,
     opacity: f32,
     fill: f32,
-    bands: &[(f32, f32)],
     element: Option<gpui::AnyElement>,
-    scale: f32,
 ) -> gpui::Div {
     let selection = rgb(theme.selection);
     let fill = fill * opacity;
     slot_layer(0.0, 1.0)
         .bg(rgb(theme.background))
         .overflow_hidden()
-        .children(bands.iter().filter_map(|&(band_top, alpha)| {
-            let dy = motion::snap(band_top - top, scale);
-            (dy.abs() < ROW_PX).then(|| slot_layer(dy, alpha).bg(selection))
-        }))
         .when(fill > 0.0, |layer| {
             layer.child(slot_layer(0.0, fill).bg(selection))
         })
@@ -16277,7 +16185,6 @@ mod tests {
                     start: 2.0 * h + start,
                     painted: 2.0 * h + dy,
                 }],
-                bands: vec![],
                 ink: vec![],
             };
             let row = layers.row(&mut shift, "arrival", (h, h), at);
@@ -16323,7 +16230,6 @@ mod tests {
             let now = start + Duration::from_millis(ms);
             let mut layers = BatchLayers {
                 slides: vec![],
-                bands: vec![],
                 ink: shift
                     .ghosts()
                     .iter()
@@ -16426,7 +16332,6 @@ mod tests {
                 let overlaps = slider.remaining_distance(0.0) <= super::ROW_INK_PX;
                 let mut layers = BatchLayers {
                     slides: vec![slider],
-                    bands: vec![],
                     ink: if ms == 0 {
                         vec![((), slider_top, 0.25)]
                     } else {
@@ -16519,7 +16424,6 @@ mod tests {
             let now = start + Duration::from_millis(ms);
             let mut layers = BatchLayers {
                 slides: vec![],
-                bands: vec![],
                 ink: archive
                     .ghosts()
                     .iter()
@@ -16760,10 +16664,8 @@ mod tests {
                     .h(px(super::ROW_PX))
                     .child(super::batch_arrival_layer(
                         &crate::theme::load(),
-                        0.0,
                         self.opacity,
                         1.0,
-                        &[],
                         Some(
                             div()
                                 .size_full()
@@ -16771,7 +16673,6 @@ mod tests {
                                 .child("Arriving thread")
                                 .into_any_element(),
                         ),
-                        1.0,
                     ))
                     .children(
                         (self.opacity == 0.0)
@@ -16853,7 +16754,7 @@ mod tests {
 
     #[test]
     fn undo_reuses_departures_on_the_first_frame_after_the_picker_hold() {
-        use super::{Drawn, ListChange, ListShift, ROW_PX, RestoredRows, ThreadGhost};
+        use super::{Drawn, ListChange, ListShift, ROW_PX, ThreadGhost};
 
         let (mut app, inbox) = pending_inbox();
         inbox
@@ -16901,17 +16802,13 @@ mod tests {
                         slot: 0.0,
                     }],
                     ListChange::Shift,
-                    Some(RestoredRows {
-                        ids: ["first".into(), "second".into()].into(),
-                        previous_cursor: Some("survivor"),
-                    }),
+                    Some(["first".into(), "second".into()].into()),
                     false,
                 );
                 let mut undo = inbox.motion.list.take().unwrap();
                 let first = painted;
                 undo.begin_frame(first);
                 assert!(undo.ghosts().is_empty());
-                assert_eq!(undo.selection_band(first), Some(("first", 0.0)));
                 for (id, top) in [("first", 0.0), ("second", h)] {
                     assert_eq!(
                         undo.row(id, top, h, None, first),
@@ -16921,9 +16818,10 @@ mod tests {
                         },
                     );
                 }
-                let (id, alpha) = undo.restored_marks(first).next().unwrap();
-                assert_eq!(id, "second");
-                assert_eq!(alpha, painted_alpha, "the band keeps its painted opacity");
+                assert_eq!(undo.restored_mark_fill("first", first), None);
+                let fill = undo.restored_mark_fill("second", first).unwrap();
+                let opacity = undo.row("second", h, h, None, first).opacity;
+                assert_eq!(fill * opacity, painted_alpha);
             })
             .unwrap();
     }
@@ -17890,7 +17788,6 @@ mod tests {
         }
 
         let restore = |session: &mut Session, expected: &ListKey| {
-            let from = session.cursor_index() as f32 * ROW_PX;
             let before = session
                 .threads
                 .iter()
@@ -17923,16 +17820,12 @@ mod tests {
                 first,
             )
             .unwrap()
-            .with_waiting_arrivals(restored.iter().map(|id| id.0.clone()).collect())
-            .with_restored_selection(cursor_id.to_owned(), from, top);
+            .with_waiting_arrivals(restored.iter().map(|id| id.0.clone()).collect());
             shift.begin_frame(first);
-            assert_eq!(shift.selection_band(first), Some((cursor_id, from)));
             let midpoint = first + motion::SLIDE / 2;
-            let band_top = shift.selection_band(midpoint).unwrap().1;
-            assert_eq!(band_top, motion::lerp(from, top, motion::ease_out(0.5)));
             let settled = first + motion::SLIDE;
-            assert_eq!(shift.selection_band(settled), Some((cursor_id, top)));
-            for now in [first, midpoint, settled] {
+            let mut previous_opacity = 0.0;
+            for now in [first, midpoint, settled, settled + motion::QUICK] {
                 let mut layers = BatchLayers::for_frame(
                     &session.threads,
                     0..session.threads.len(),
@@ -17942,11 +17835,12 @@ mod tests {
                     1.0,
                 );
                 let row = layers.row(&mut shift, cursor_id, (top, top), now);
+                assert_eq!(row.dy, 0.0, "the restored fill and ink share one slot");
                 assert_eq!(row.reveal, None);
-                if now == settled {
-                    assert!(row.opacity >= motion::ARRIVE_FROM);
-                }
+                assert!(row.opacity >= previous_opacity);
+                previous_opacity = row.opacity;
             }
+            assert_eq!(previous_opacity, 1.0);
             restored
         };
         for key in keys.iter().rev() {
@@ -18136,11 +18030,12 @@ mod tests {
             .update(&mut app, |inbox, _, _| {
                 let id = inbox.open_thread.clone().unwrap();
                 inbox.conv_layout_current = true;
+                inbox.conv_scroll = gpui::ScrollHandle::new();
                 inbox.painted_reader = Some(ReaderLayout {
                     columns: ReaderColumns::split(590.0),
                     left: 410.0,
                     focus: 0.0,
-                    message_cursor: 0,
+                    message_cursor: inbox.session.messages.len() - 1,
                 });
                 let mut incoming = inbox.session.messages.clone();
                 inbox.picker_reader = inbox.take_painted_reader().map(Rc::new);

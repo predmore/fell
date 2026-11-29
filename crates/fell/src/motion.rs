@@ -697,9 +697,7 @@ pub struct ListShift<R> {
     /// on their original clock.
     first_frame: Option<usize>,
     first_new_ghost: usize,
-    /// Cursor highlight traveling between list positions in content pixels.
-    selection: Option<(String, f32, f32)>,
-    restored_marks: Option<(HashMap<String, f32>, Transition)>,
+    restored_marks: Option<(HashSet<String>, Transition)>,
     picker_cursor_fade: bool,
     /// Row id → its top before the change, in viewport pixels.
     before: HashMap<String, f32>,
@@ -767,7 +765,6 @@ impl<R: Clone> ListShift<R> {
             sliding_arrivals: HashMap::new(),
             first_frame: batch_leave.then_some(first_new_ghost),
             first_new_ghost,
-            selection: None,
             restored_marks: None,
             picker_cursor_fade: false,
             before: before.into_iter().collect(),
@@ -803,6 +800,9 @@ impl<R: Clone> ListShift<R> {
     }
 
     pub fn with_waiting_arrivals(mut self, ids: HashSet<String>) -> Self {
+        if !ids.is_empty() {
+            self.first_frame.get_or_insert(self.ghosts.len());
+        }
         self.waiting_arrivals = ids;
         self
     }
@@ -854,38 +854,25 @@ impl<R: Clone> ListShift<R> {
         }
     }
 
-    pub fn with_restored_marks(mut self, marks: HashMap<String, f32>, now: Instant) -> Self {
+    pub fn with_restored_marks(mut self, marks: HashSet<String>, now: Instant) -> Self {
         if !marks.is_empty() {
             self.restored_marks = Some((marks, Transition::new(now, QUICK)));
         }
         self
     }
 
-    pub fn restored_marks(&self, now: Instant) -> impl Iterator<Item = (&str, f32)> {
+    /// The row's own opacity applies to its restored mark and text together.
+    pub fn restored_mark_fill(&self, id: &str, now: Instant) -> Option<f32> {
         self.restored_marks
-            .iter()
-            .filter(move |(_, fade)| fade.running(now))
-            .flat_map(move |(ids, fade)| {
-                ids.iter()
-                    .map(move |(id, alpha)| (id.as_str(), alpha * fade.remaining(now)))
-            })
+            .as_ref()
+            .filter(|(ids, fade)| fade.running(now) && ids.contains(id))
+            .map(|(_, fade)| fade.remaining(now))
     }
 
     /// A leading arrival opens its slot from the first frame that paints it.
     pub fn top_arrival(mut self) -> Self {
         self.opening_top = true;
         self
-    }
-
-    pub fn with_restored_selection(mut self, id: String, from: f32, to: f32) -> Self {
-        self.selection = Some((id, from, to));
-        self.first_frame.get_or_insert(self.ghosts.len());
-        self
-    }
-
-    pub fn selection_band(&self, now: Instant) -> Option<(&str, f32)> {
-        let (id, from, to) = self.selection.as_ref()?;
-        Some((id, lerp(*from, *to, self.slide_progress(now))))
     }
 
     /// The list was replaced (another folder): the old list's rows below
@@ -1116,7 +1103,7 @@ impl<R: Clone> ListShift<R> {
     }
 
     pub fn batch_arrivals(&self) -> bool {
-        self.batch_leave || !self.waiting_arrivals.is_empty() || self.selection.is_some()
+        self.batch_leave || !self.waiting_arrivals.is_empty()
     }
 
     pub fn layers_departures(&self, now: Instant) -> bool {
@@ -1195,7 +1182,6 @@ impl<R: Clone> ListShift<R> {
     /// change moved nothing on screen, so no more frames are needed.
     pub fn is_still(&self) -> bool {
         !self.resolved.is_empty()
-            && self.selection.is_none()
             && self.restored_marks.is_none()
             && self.sliding_arrivals.is_empty()
             && self.ghosts.is_empty()
@@ -1461,14 +1447,15 @@ mod tests {
         assert!(shift.row("survivor", 0.0, h, None, first + QUICK).dy < 5.0 * h);
 
         let undo = start + QUICK / 2;
-        let shift = shift.with_restored_marks([("second".into(), PICKER_HELD_INK)].into(), undo);
-        assert_eq!(
-            shift.restored_marks(undo).collect::<Vec<_>>(),
-            [("second", PICKER_HELD_INK)]
+        let shift = shift.with_restored_marks(["second".into()].into(), undo);
+        assert_eq!(shift.restored_mark_fill("second", undo), Some(1.0));
+        assert_eq!(shift.restored_mark_fill("another", undo), None);
+        assert!(
+            shift
+                .restored_mark_fill("second", undo + QUICK / 2)
+                .is_some_and(|alpha| (0.0..1.0).contains(&alpha))
         );
-        let (_, alpha) = shift.restored_marks(undo + QUICK / 2).next().unwrap();
-        assert!((0.0..1.0).contains(&alpha));
-        assert!(shift.restored_marks(undo + QUICK).next().is_none());
+        assert_eq!(shift.restored_mark_fill("second", undo + QUICK), None);
     }
 
     fn shift<'a>(
