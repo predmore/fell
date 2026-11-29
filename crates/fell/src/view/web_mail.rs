@@ -2417,12 +2417,15 @@ impl Inbox {
                 return;
             }
             let next = !self.web_mail.prefers_web(id, sender.as_deref(), &body);
+            // Reserve room for a visible header. Deep inside a long card,
+            // the shorter renderer may have no content at the saved offset.
             if !self.preview_padding
                 && index == self.session.message_cursor
                 && index + 1 == self.session.messages.len()
-                && let Some(position) = self.landing.position()
+                && let Some(y) = self.landing.position().map(|position| position.get())
+                && y >= px(0.)
             {
-                self.renderer_tail = Some((id.to_owned(), position.get()));
+                self.renderer_tail = Some((id.to_owned(), y));
             }
             self.web_mail.show_web_for.remove(id);
             self.web_mail.clear_native_override(id);
