@@ -114,7 +114,10 @@ clone_lock() {
     fi
     pid=$(cat "$lock/pid" 2>/dev/null || true)
     if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
-      sleep 0.05
+      # The locked section only takes seconds. A lock older than a minute
+      # is stuck, even if the recorded pid is still alive.
+      mtime=$(stat -f %m "$lock" 2>/dev/null || echo 0)
+      if [[ $(( $(date +%s) - mtime )) -ge 60 ]]; then rm -rf "$lock"; else sleep 0.05; fi
     elif [[ -n $pid ]]; then
       clone_reclaim_lock "$lock" "$pid" || true
     else
@@ -143,22 +146,27 @@ clone_drop_if_gone() {
 
 # Record a free port above $3 for machine $1 at checkout $2. Prints the port.
 clone_record_port() {
-  local m=$1 root=$2 base=$3 port status=0
+  local m=$1 root=$2 base=$3 port tmp
   clone_lock || return 1
   port=$((base + 1))
   while grep -qsx "port=$port" "$STATE"/*/info; do port=$((port + 1)); done
   if [[ -e $STATE/$m/info ]]; then
-    status=1
-  else
-    mkdir -p "$STATE/$m" || status=1
-    if [[ $status -eq 0 ]]; then
-      # pid lets gc leave this record alone until fell-dev clone exits.
-      printf 'machine=%s\ncheckout=%s\nport=%s\npid=%s\n' \
-        "$m" "$root" "$port" "$$" > "$STATE/$m/info" || status=1
-    fi
+    rm -rf "${STATE:?}/.lock"
+    return 1
+  fi
+  tmp=$STATE/$m/.info.$$
+  # Write the record aside and rename it into place, so a crash cannot
+  # publish a partial info file. On failure, drop the directory before
+  # the lock is released.
+  if ! mkdir -p "$STATE/$m" \
+      || ! printf 'machine=%s\ncheckout=%s\nport=%s\npid=%s\n' \
+           "$m" "$root" "$port" "$$" > "$tmp" \
+      || ! mv "$tmp" "$STATE/$m/info"; then
+    rm -f "$tmp"
+    rm -rf "${STATE:?}/$m" "${STATE:?}/.lock"
+    return 1
   fi
   rm -rf "${STATE:?}/.lock"
-  [[ $status -eq 0 ]] || return 1
   printf '%s\n' "$port"
 }
 
@@ -237,7 +245,7 @@ mac_main() {
   local cmd=${1:-help}
   case $cmd in
     clone)
-      local gd root name m port base_port
+      local gd root name m port base_port tmp
       gd=$(git_dir); [[ -n $gd ]] || die "run inside the checkout to bind"
       root=$(checkout_root)
       [[ -z $(bound) ]] || die "this checkout already uses $(bound) (fell-dev destroy first)"
@@ -271,6 +279,13 @@ mac_main() {
         || { orb delete -f "$m" >/dev/null 2>&1 || true
              clone_drop_if_gone "$m" || true
              die "could not prepare $m"; }
+      # The clone is up, so drop pid=. A reused pid must not make gc skip it.
+      tmp=$STATE/$m/.info.$$
+      if grep -v '^pid=' "$STATE/$m/info" > "$tmp"; then
+        mv "$tmp" "$STATE/$m/info"
+      else
+        rm -f "$tmp"
+      fi
       echo "$m" > "$gd/fell-dev-machine"
       echo "$m is bound to $root; VNC on localhost:$port once the session is up" ;;
     destroy)
