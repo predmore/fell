@@ -88,3 +88,17 @@ A separate retake used the 143 KB synthetic Dispatch with a fixed-width table an
 A separate persistence check opened the Cabin weekend reply, pressed `w`, restarted the app, and reopened the reply. WebKit was still selected. Pressing `w` again returned the sender to the native setting. [Before](round3/sender-native-before-w.png) · [After pressing w](round3/sender-web-after-w.png) · [After app restart](round3/sender-web-after-restart.png) · [SQLite check](round3/web-preference-check.txt)
 
 The fourth Opus 5.5 review scored **8.5/10** after seeing the narrow heavy-newsletter reproduction. It also identified a mismatch warning that needed clearer text and a blocked-image label that could stay expanded in the narrow single-action row. The larger findings are tracked in [#352](https://github.com/predmore/fell/issues/352), [#370](https://github.com/predmore/fell/issues/370), and [#372](https://github.com/predmore/fell/issues/372). A separate code review identified a rapid reversal issue tracked in [#371](https://github.com/predmore/fell/issues/371).
+
+## Selected header and warning retake
+
+The same reply at 1280×900 in Catppuccin Latte previously moved the Ada header text from y176 to y130 after `i`. That hid the preceding collapsed reply. The selected header stays at y176 through the failure and subsequent revocation in the new captures. The preceding reply stays visible. [Before the anchor fix](final/light-image-failed-before-anchor.png) · [Blocked](final/light-images-blocked.png) · [Failed after loading](final/light-image-failed.png) · [Revoked](final/light-images-revoked.png)
+
+The 490 px unverified prompt keeps “Remote images blocked” and the full action. A mismatched link now adds an explicit text warning while retaining the destination. [Narrow native](final/narrow-blocked.png) · [Narrow web](final/narrow-web.png) · [Tab focus on the mismatched link](final/mismatch-focus.png)
+
+These captures exercise the selected reader. The final code also guards against holding a different card when a shortcut targets an HTML message from the inbox list.
+
+The fifth Opus 5.5 review scored the revised surfaces **9.4/10** with the tracked follow-ups set aside. In the narrow web view, keeping the grouping shortcut had shortened the sender address. The final build gives the address priority and keeps the grouping label when it fits. At 490 px, the header shows the full sender and the web badge, and the pointer hover still identifies the actual link destination. [Before](final/narrow-web.png) · [Final native header](final/narrow-blocked.png) · [Final web header](final/narrow-web-sender.png) · [Narrow web hover](final/narrow-mismatch-hover.png)
+
+A settled wide native capture shows the complete card after returning from web mode. [Wide native](final/wide-native-settled.png)
+
+The sixth independent Opus 5.5 review scored the revised PR surfaces **9.5/10** and full #111 acceptance **8.6/10** with the follow-ups in view. Native image loading, clipping in tall fixed-width newsletters and renderer differences remain open. The narrow hover separator and URL truncation are already tracked in [#356](https://github.com/predmore/fell/issues/356). The hardware timing acceptance remains open.
