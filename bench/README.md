@@ -87,4 +87,6 @@ The calibrated factor is **6**, giving limits of **48 ms** for key-to-presentati
 | Intel Xeon 6975P-C | 599.2 ms | 36.2 ms | 54.9 ms |
 | AMD EPYC 9V45 | 349.3 ms | 37.1 ms | 54.2 ms |
 
+The final profile passed on four further workers, with startup at 227–698 ms and key p95 at 35.5–37.3 ms. With the 30 ms delay after the key timer starts, both proof jobs rejected p95 values of 55.4 and 61.2 ms. Both proof jobs received all 211 presentation samples and met the startup budget. [Clean validation](https://github.com/predmore/fell/actions/runs/46205363907), [injected-delay proof](https://github.com/predmore/fell/actions/runs/46205364166)
+
 The job uploads the JSONL trace and process logs as `fell-inbox-replay`, including on budget failures. The CI multiplier is set in [the workflow](../.github/workflows/ci.yml). Native Wayland measurements on supported hardware are tracked by [#83](https://github.com/predmore/fell/issues/83).
