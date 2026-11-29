@@ -332,7 +332,9 @@ pub(crate) fn requeue_held_writes(
     };
     let mut queued = Vec::new();
     for row in rows {
-        if is_synthetic_message_id(&row.message_id)
+        let original = row.source_message_id.as_deref().unwrap_or(&row.message_id);
+        if row.error == outbox::UNIDENTIFIED_SPLIT_MOVE
+            || is_synthetic_message_id(original)
             || row.reverses.is_some()
             || !matches!(
                 row.kind,
@@ -350,10 +352,16 @@ pub(crate) fn requeue_held_writes(
         if row.kind == OutboxKind::Move && (target.is_none() || target == Some(source)) {
             continue;
         }
-        match locate_for_resend(&mut session, source, &row.message_id) {
+        match locate_for_resend(&mut session, source, original) {
             Ok(Some((validity, uid))) => {
-                if outbox::endpoint::requeue(store, config, &row, (source, validity, uid), target)?
-                {
+                if outbox::endpoint::requeue(
+                    store,
+                    config,
+                    &row,
+                    (source, validity, uid),
+                    target,
+                    original,
+                )? {
                     queued.push(row.id);
                 }
             }
