@@ -758,7 +758,10 @@ enum Prompt {
     Blocked {
         verified: bool,
     },
-    Loading,
+    Loading {
+        verified: bool,
+        always: bool,
+    },
     Retrying,
     AllowedOnce {
         verified: bool,
@@ -769,6 +772,12 @@ enum Prompt {
     },
     RasterTooWide {
         always: bool,
+    },
+    NativeUnavailable {
+        verified: bool,
+        always: bool,
+        failure: remote_images::UnavailableImages,
+        retried: bool,
     },
     Unavailable {
         verified: bool,
@@ -1583,7 +1592,7 @@ impl Reader {
             } else if native_consent {
                 Some(self.native_images.prompt(&key, verified, always))
             } else if too_wide && has_native_images && key.images {
-                Some(Prompt::Loading)
+                Some(Prompt::Loading { verified, always })
             } else {
                 self.image_prompt(&key, web && !too_wide, verified, always)
             };
@@ -1798,7 +1807,7 @@ impl Reader {
             } else if always {
                 Prompt::AllowedSender
             } else if entry.is_none() {
-                Prompt::Loading
+                Prompt::Loading { verified, always }
             } else {
                 Prompt::AllowedOnce { verified }
             }
@@ -1982,16 +1991,22 @@ impl Inbox {
             if shown.retry_until.is_some() {
                 return;
             }
-            if let Some(Prompt::Unavailable {
-                images,
-                ref failure,
-                ..
-            }) = shown.prompt
-            {
-                if failure
-                    .as_ref()
-                    .is_none_or(remote_images::UnavailableImages::retryable)
-                {
+            let retry = match shown.prompt.as_ref() {
+                Some(Prompt::Unavailable {
+                    images, failure, ..
+                }) => Some((
+                    *images,
+                    failure
+                        .as_ref()
+                        .is_none_or(remote_images::UnavailableImages::retryable),
+                )),
+                Some(Prompt::NativeUnavailable { failure, .. }) => {
+                    Some((true, failure.retryable()))
+                }
+                _ => None,
+            };
+            if let Some((images, retryable)) = retry {
+                if retryable {
                     let deadline = Instant::now() + RETRY_MINIMUM;
                     shown.retry_until = Some(deadline);
                     self.web_mail.retry_images(id, images);
@@ -2233,11 +2248,19 @@ fn prompt_layer(
     width: f32,
     cx: &mut Context<Inbox>,
 ) -> gpui::Div {
+    let sender_action = |verified: bool, always| {
+        if always {
+            Some(("Revoke", Action::BlockSenderImages))
+        } else {
+            verified.then_some(("Always allow", Action::AllowSenderImages))
+        }
+    };
+    let text_scale = (theme.ui_px - 1.) / 14.;
     let (label, once, sender): (gpui::SharedString, _, _) = match prompt {
         Prompt::Blocked { verified } => {
             // Leave room for the fixed-width actions before expanding the label.
             let label_width = if *verified { 480. } else { 350. };
-            let label_width = label_width * (theme.ui_px - 1.) / 14.;
+            let label_width = label_width * text_scale;
             let label = if width < label_width {
                 "Images blocked"
             } else {
@@ -2252,18 +2275,29 @@ fn prompt_layer(
                 verified.then_some(("Always allow", Action::AllowSenderImages)),
             )
         }
-        Prompt::Loading => ("Loading remote images…".into(), None, None),
+        Prompt::Loading { verified, always } => (
+            "Loading remote images…".into(),
+            None,
+            sender_action(*verified, *always),
+        ),
         Prompt::Retrying => ("Retrying…".into(), None, None),
-        Prompt::AllowedOnce { verified } => (
-            "Remote images allowed for this message".into(),
-            None,
-            verified.then_some(("Always allow", Action::AllowSenderImages)),
-        ),
-        Prompt::AllowedSender => (
-            "Remote images allowed for this sender".into(),
-            None,
-            Some(("Revoke", Action::BlockSenderImages)),
-        ),
+        Prompt::AllowedOnce { verified } => {
+            let wide = if *verified { 500. } else { 380. };
+            let label = if width < wide * text_scale {
+                "Allowed for this message"
+            } else {
+                "Remote images allowed for this message"
+            };
+            (label.into(), None, sender_action(*verified, false))
+        }
+        Prompt::AllowedSender => {
+            let label = if width < 440. * text_scale {
+                "Allowed for this sender"
+            } else {
+                "Remote images allowed for this sender"
+            };
+            (label.into(), None, sender_action(true, true))
+        }
         Prompt::Native { always } => (
             "Images show in web view".into(),
             Some(("Web view", Action::ToggleWebView)),
@@ -2273,6 +2307,20 @@ fn prompt_layer(
             "Page too wide to render · showing simple view".into(),
             None,
             always.then_some(("Revoke", Action::BlockSenderImages)),
+        ),
+        Prompt::NativeUnavailable {
+            verified,
+            always,
+            failure,
+            retried,
+        } => (
+            failure
+                .native_label(width < COMPACT_FAILURE_WIDTH * text_scale, *retried)
+                .into(),
+            failure
+                .retryable()
+                .then_some(("Retry", Action::AllowMessageImages)),
+            sender_action(*verified, *always),
         ),
         Prompt::Unavailable {
             verified,
@@ -2288,11 +2336,7 @@ fn prompt_layer(
                 .as_ref()
                 .is_none_or(remote_images::UnavailableImages::retryable)
                 .then_some(("Retry", Action::AllowMessageImages)),
-            if *always {
-                Some(("Revoke", Action::BlockSenderImages))
-            } else {
-                verified.then_some(("Always allow", Action::AllowSenderImages))
-            },
+            sender_action(*verified, *always),
         ),
     };
     let button = |(label, action): (&'static str, Action), cx: &mut Context<Inbox>| {
@@ -3526,7 +3570,7 @@ mod tests {
             assert!(matches!(consent.body, Body::Native));
             assert!(matches!(
                 consent.prompt.unwrap().incoming,
-                Some(Prompt::Loading)
+                Some(Prompt::Loading { .. })
             ));
             assert!(!inbox.web_mail.native_images.awaiting());
 
@@ -3812,7 +3856,16 @@ mod tests {
         let mut shown = Shown::new(Weak::new(), None, true, false, Some(blocked.clone()));
         let now = Instant::now();
         let motion = Motion::new(true);
-        shown.update(Body::Placeholder, Some(Prompt::Loading), true, motion, now);
+        shown.update(
+            Body::Placeholder,
+            Some(Prompt::Loading {
+                verified: false,
+                always: false,
+            }),
+            true,
+            motion,
+            now,
+        );
         let finished = now + motion::FADE / 4;
         let loading = shown.frame(finished).prompt.unwrap();
         shown.update(

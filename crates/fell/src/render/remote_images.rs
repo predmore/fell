@@ -93,6 +93,28 @@ impl UnavailableImages {
         }
     }
 
+    pub(crate) fn native_label(&self, compact: bool, retried: bool) -> String {
+        let state = if retried {
+            "still unavailable"
+        } else {
+            "unavailable"
+        };
+        let title = if self.count == 1 {
+            format!("Image {state}")
+        } else {
+            format!("{} images {state}", self.count)
+        };
+        if compact {
+            return title;
+        }
+        let reason = match &self.first {
+            Failure::NotFound => "Not found".into(),
+            Failure::TimedOut => "Timed out".into(),
+            error => error.label(false),
+        };
+        format!("{title} · {reason}")
+    }
+
     pub(crate) fn retryable(&self) -> bool {
         self.retryable
     }

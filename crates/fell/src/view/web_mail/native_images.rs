@@ -59,6 +59,7 @@ struct Loaded {
     failure: Option<remote_images::UnavailableImages>,
     fade: Option<Transition>,
     retry: bool,
+    retried: bool,
 }
 
 #[derive(Clone)]
@@ -99,14 +100,14 @@ impl Downloads {
 
     pub(super) fn prompt(&self, key: &Key, verified: bool, always: bool) -> Prompt {
         let Some(loaded) = self.get(key).filter(|loaded| !loaded.retry) else {
-            return Prompt::Loading;
+            return Prompt::Loading { verified, always };
         };
         if let Some(failure) = &loaded.failure {
-            Prompt::Unavailable {
+            Prompt::NativeUnavailable {
                 verified,
                 always,
-                images: true,
-                failure: Some(failure.clone()),
+                failure: failure.clone(),
+                retried: loaded.retried,
             }
         } else if always {
             Prompt::AllowedSender
@@ -176,6 +177,7 @@ impl Downloads {
                         || !Weak::ptr_eq(&prior.message.mail, &install.mail)
                 });
                 loads.cached.push_back(Loaded {
+                    retried: previous.is_some(),
                     message: install,
                     pictures: Arc::new(pictures),
                     prior: previous,
