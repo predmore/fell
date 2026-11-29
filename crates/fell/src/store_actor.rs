@@ -323,6 +323,7 @@ fn run_background(
     // when nobody has opened an attachment in this window.
     let mut next_sweep = Instant::now();
     let mut next_correspondents = next_sweep;
+    let mut next_html_keywords = next_sweep;
     let mut failed = false;
     while !stop.load(Ordering::Acquire) {
         if Instant::now() >= next_sweep {
@@ -341,13 +342,28 @@ fn run_background(
             }
             next_sweep = Instant::now() + PART_CACHE_SWEEP_INTERVAL;
         }
-        let due = next_sweep.min(next_correspondents);
+        let due = next_sweep.min(next_correspondents).min(next_html_keywords);
         match jobs.recv_timeout(due.saturating_duration_since(Instant::now())) {
             Ok(job) => {
                 job(store);
                 recovered();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= next_html_keywords {
+                    let wait = match store.maintain_html_keywords() {
+                        Ok(true) => CORRESPONDENT_BATCH_GAP,
+                        Ok(false) => CORRESPONDENT_RECHECK,
+                        Err(err) => {
+                            diagnostic!(
+                                DEBUG,
+                                "Could not refresh HTML search index",
+                                error = &err as &dyn std::error::Error
+                            );
+                            CORRESPONDENT_RECHECK
+                        }
+                    };
+                    next_html_keywords = Instant::now() + wait;
+                }
                 if Instant::now() >= next_correspondents {
                     // A queued read gets a turn between batches, and a
                     // waiting writer gets time to take SQLite's lock.

@@ -6,7 +6,7 @@ use std::time::Duration;
 use rusqlite::{Connection, ErrorCode, params};
 
 use super::{MergeRoles, Store, canonical_id_on, copies, find_stored, immediate_transaction};
-use super::{insert_arrival, sent_bcc, split_field, thread_id_for_message_id};
+use super::{insert_arrival, keyword_bodies, sent_bcc, split_field, thread_id_for_message_id};
 use crate::folders::{FolderRole, FolderRoles};
 use crate::{AccountId, Address, Error, Message, MessageId, Result, ThreadId};
 
@@ -81,6 +81,7 @@ impl Store {
         message: &mut Message,
         append: Option<&[u8]>,
     ) -> Result<ThreadId> {
+        let keyword_body = keyword_bodies::for_message(message);
         self.conn.pragma_update(None, "synchronous", "FULL")?;
         let tx = immediate_transaction(&self.conn)?;
         let account = &message.account_id;
@@ -89,7 +90,13 @@ impl Store {
         let folder = roles.name(FolderRole::Sent);
         message.folders = vec![folder.to_string()];
         if !has_copy(&tx, account, id, folder)? {
-            insert_arrival(&tx, message, false, &mut MergeRoles::new(Some(&roles)))?;
+            insert_arrival(
+                &tx,
+                message,
+                false,
+                keyword_body.as_deref(),
+                &mut MergeRoles::new(Some(&roles)),
+            )?;
             let canonical = canonical_id_on(&tx, account, id)?
                 .ok_or_else(|| Error::Action("sent message missing after insert".into()))?;
             tx.execute(

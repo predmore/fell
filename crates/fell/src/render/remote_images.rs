@@ -1,7 +1,7 @@
 //! The only HTTP client that reads remote content for the message renderer.
 
-use std::collections::{HashMap, hash_map::Entry};
-use std::io::Read;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::io::{ErrorKind, Read};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,9 +14,11 @@ use url::Url;
 
 const IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const PAGE_BYTES: usize = 12 * 1024 * 1024;
-const MIN_DATA_URI_BYTES: usize = "data:image/png;base64,AAAA".len();
+// Allow at least one Base64 group after the longest supported MIME prefix.
+const MIN_DATA_URI_BYTES: usize = "data:image/jpeg;base64,AAAA".len();
 const FETCH_TIME: Duration = Duration::from_secs(3);
 const PAGE_TIME: Duration = Duration::from_secs(12);
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
@@ -62,6 +64,17 @@ pub(crate) struct UnavailableImages {
 }
 
 impl UnavailableImages {
+    fn record(unavailable: &mut Option<Self>, error: Failure) {
+        let retryable = error.retryable();
+        let failure = unavailable.get_or_insert(Self {
+            first: error,
+            count: 0,
+            retryable: false,
+        });
+        failure.count += 1;
+        failure.retryable |= retryable;
+    }
+
     pub(crate) fn label(&self, compact: bool) -> String {
         let noun = if self.count == 1 { "image" } else { "images" };
         match (&self.first, self.count) {
@@ -81,6 +94,28 @@ impl UnavailableImages {
         }
     }
 
+    pub(crate) fn native_label(&self, compact: bool, retried: bool) -> String {
+        let state = if retried {
+            "still unavailable"
+        } else {
+            "unavailable"
+        };
+        let title = if self.count == 1 {
+            format!("Image {state}")
+        } else {
+            format!("{} images {state}", self.count)
+        };
+        if compact {
+            return title;
+        }
+        let reason = match &self.first {
+            Failure::NotFound => "Not found".into(),
+            Failure::TimedOut => "Timed out".into(),
+            error => error.label(false),
+        };
+        format!("{title} · {reason}")
+    }
+
     pub(crate) fn retryable(&self) -> bool {
         self.retryable
     }
@@ -92,7 +127,6 @@ pub(crate) fn inline_page(
     text: Option<&fell_render::WebTextStyle>,
     allowed: impl Fn() -> bool,
 ) -> (String, Result<(), UnavailableImages>) {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     let deadline = Instant::now() + PAGE_TIME;
     inline_page_with(
         mail,
@@ -130,14 +164,7 @@ fn inline_page_with(
         if error == Failure::PageLimit && std::mem::replace(&mut limited, true) {
             return None;
         }
-        let retryable = error.retryable();
-        let failure = unavailable.get_or_insert(UnavailableImages {
-            first: error,
-            count: 0,
-            retryable: false,
-        });
-        failure.count += 1;
-        failure.retryable |= retryable;
+        UnavailableImages::record(&mut unavailable, error);
         None
     };
     let html = mail.page_with_remote_images(scheme, text, |url| {
@@ -176,6 +203,56 @@ fn inline_page_with(
         }
     });
     (html, unavailable.map_or(Ok(()), Err))
+}
+
+/// Fetch the same validated rasters without building a WebKit page. URLs
+/// stay scoped to a single consented message, including duplicate sources.
+pub(crate) fn native_page(
+    urls: &[String],
+    mut pictures: super::native::RemotePictures,
+    allowed: impl Fn() -> bool,
+) -> (super::native::RemotePictures, Option<UnavailableImages>) {
+    let mut unavailable = None;
+    let mut seen = HashSet::new();
+    let mut remaining = PAGE_BYTES;
+    let deadline = Instant::now() + PAGE_TIME;
+    for url in urls {
+        if !allowed() {
+            break;
+        }
+        if pictures.contains(url) || !seen.insert(url) {
+            continue;
+        }
+        if remaining < MIN_DATA_URI_BYTES {
+            UnavailableImages::record(&mut unavailable, Failure::PageLimit);
+            break;
+        }
+        let mut bytes_read = 0;
+        let result = fetch_raster(
+            AGENT.get_or_init(agent),
+            url,
+            remaining,
+            deadline,
+            &allowed,
+            &mut bytes_read,
+        );
+        if !allowed() {
+            break;
+        }
+        match result {
+            Ok((mime, bytes)) => {
+                remaining -= data_uri_prefix(mime) + bytes.len().div_ceil(3) * 4;
+                if let Err(error) = pictures.insert(url, &bytes) {
+                    UnavailableImages::record(&mut unavailable, error);
+                }
+            }
+            Err(error) => {
+                remaining = remaining.saturating_sub(bytes_read);
+                UnavailableImages::record(&mut unavailable, error);
+            }
+        }
+    }
+    (pictures, unavailable)
 }
 
 fn agent() -> ureq::Agent {
@@ -242,7 +319,30 @@ fn fetch(
     allowed: &impl Fn() -> bool,
     bytes_read: &mut usize,
 ) -> Result<String, Failure> {
-    let mut url = Url::parse(source).map_err(|_| Failure::Address)?;
+    let (mime, bytes) = fetch_raster(agent, source, encoded_limit, deadline, allowed, bytes_read)?;
+    let mut data = format!("data:{mime};base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut data);
+    Ok(data)
+}
+
+fn data_uri_prefix(mime: &str) -> usize {
+    "data:;base64,".len() + mime.len()
+}
+
+fn fetch_raster(
+    agent: &ureq::Agent,
+    source: &str,
+    encoded_limit: usize,
+    deadline: Instant,
+    allowed: &impl Fn() -> bool,
+    bytes_read: &mut usize,
+) -> Result<(&'static str, Vec<u8>), Failure> {
+    let mut url = if source.starts_with("//") {
+        Url::parse(&format!("https:{source}"))
+    } else {
+        Url::parse(source)
+    }
+    .map_err(|_| Failure::Address)?;
     let deadline = deadline.min(Instant::now() + FETCH_TIME);
     for _ in 0..=3 {
         url.set_fragment(None);
@@ -291,34 +391,54 @@ fn fetch(
             Some("image/gif") => ("image/gif", image::ImageFormat::Gif),
             _ => return Err(Failure::Format),
         };
-        let mut data = format!("data:{mime};base64,");
-        // Base64 takes four bytes per three input bytes, including padding.
-        let limit = (encoded_limit.saturating_sub(data.len()) / 4 * 3).min(IMAGE_BYTES);
+        let limit = (encoded_limit.saturating_sub(data_uri_prefix(mime)) / 4 * 3).min(IMAGE_BYTES);
         if limit == 0 {
             return Err(Failure::PageLimit);
         }
-        let mut bytes = Vec::new();
-        let result = response
-            .into_body()
-            .into_reader()
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes);
-        *bytes_read = bytes.len();
-        result.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                Failure::TimedOut
-            } else {
-                unreachable(Some(&url))
-            }
-        })?;
-        if !allowed() || bytes.len() > limit {
-            return Err(Failure::Limit);
-        }
+        let bytes = read_raster_body(
+            response.into_body().into_reader(),
+            &url,
+            limit,
+            allowed,
+            bytes_read,
+        )?;
         check_raster(&bytes, format)?;
-        base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut data);
-        return Ok(data);
+        return Ok((mime, bytes));
     }
     Err(Failure::Response)
+}
+
+fn read_raster_body(
+    reader: impl Read,
+    url: &Url,
+    limit: usize,
+    allowed: &impl Fn() -> bool,
+    bytes_read: &mut usize,
+) -> Result<Vec<u8>, Failure> {
+    let mut bytes = Vec::new();
+    let mut reader = reader.take(limit as u64 + 1);
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        if !allowed() {
+            return Err(Failure::Address);
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::TimedOut => return Err(Failure::TimedOut),
+            Err(_) => return Err(unreachable(Some(url))),
+        };
+        *bytes_read += read;
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    if !allowed() {
+        return Err(Failure::Address);
+    }
+    if bytes.len() > limit {
+        return Err(Failure::Limit);
+    }
+    Ok(bytes)
 }
 
 fn check_raster(bytes: &[u8], format: image::ImageFormat) -> Result<(), Failure> {
@@ -343,6 +463,36 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
     const HOST: &str = "images.example.test";
+
+    #[test]
+    fn an_interruption_between_short_reads_does_not_discard_the_body() {
+        struct Interrupted<'a> {
+            calls: usize,
+            bytes: &'a [u8],
+        }
+
+        impl Read for Interrupted<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let count = buffer.len().min(3);
+                self.bytes.read(&mut buffer[..count])
+            }
+        }
+
+        let body = b"complete image payload";
+        let reader = Interrupted {
+            calls: 0,
+            bytes: body,
+        };
+        let url = Url::parse("https://images.example.test/image.png").unwrap();
+        let mut bytes_read = 0;
+        let bytes = read_raster_body(reader, &url, body.len(), &|| true, &mut bytes_read).unwrap();
+        assert_eq!(bytes, body);
+        assert_eq!(bytes_read, body.len());
+    }
 
     #[test]
     fn single_damaged_and_timed_out_images_have_short_labels() {
@@ -696,7 +846,7 @@ mod tests {
             r#"<img src="https://example.test/good"><img src="https://example.test/skipped">"#,
             r#"<img src="https://example.test/good"><img src="https://example.test/also-skipped">"#,
         ));
-        let data = "data:image/png;base64,AAAA";
+        let data = "data:image/jpeg;base64,AAAA";
         let (page, result) = inline_page_with(
             &mail,
             "light",
@@ -760,6 +910,30 @@ mod tests {
             Err(UnavailableImages {
                 first: Failure::Limit,
                 count: 2,
+                retryable: false
+            })
+        ));
+    }
+
+    #[test]
+    fn an_exhausted_page_budget_does_not_request_another_image() {
+        let mail = fell_render::WebMail::prepare(
+            r#"<img src="https://example.test/first"><img src="https://example.test/next">"#,
+        );
+        let (_, result) = inline_page_with(
+            &mail,
+            "light",
+            None,
+            "data:image/png;base64,AAAA".len(),
+            Instant::now() + PAGE_TIME,
+            || true,
+            |_, _, _| panic!("insufficient budget for the longest MIME prefix"),
+        );
+        assert!(matches!(
+            result,
+            Err(UnavailableImages {
+                first: Failure::PageLimit,
+                count: 1,
                 retryable: false
             })
         ));

@@ -973,6 +973,7 @@ fn split_echo(
         &alias,
         &message_fingerprint(&alias),
         alias_date_from_arrival,
+        None,
     )?;
     if !historical {
         preserve_untracked_body(conn, &account, &keeper_id, &alias_id)?;
@@ -1051,7 +1052,7 @@ fn restore_keeper(conn: &Connection, source: &Message, current: &Arrival) -> Res
         "UPDATE messages SET ({columns}) = (
              SELECT {columns} FROM list_echo_sources WHERE account_id = ?1 AND message_id = ?2
          ), folders = ?3, labels = ?4, body_fingerprint = ?5,
-            unread = ?6, starred = ?7, part_cache_stamp = randomblob(16)
+            unread = ?6, starred = ?7, keyword_body = NULL, part_cache_stamp = randomblob(16)
          WHERE account_id = ?1 AND message_id = ?2"
     ))?
     .execute(params![
@@ -1071,7 +1072,12 @@ fn restore_keeper(conn: &Connection, source: &Message, current: &Arrival) -> Res
         &terms_for_indexed(current.indexed_text(&current.body)),
         &terms_for_indexed(restored.indexed_text(&restored.body)),
     )?;
-    invalidate_message_embedding(conn, account, id, &restored.body)?;
+    let embedding_body = restored
+        .body_text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(&restored.snippet);
+    invalidate_message_embedding(conn, account, id, embedding_body)?;
     Ok(())
 }
 

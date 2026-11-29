@@ -207,7 +207,7 @@ pub(crate) mod outline {
 
     fn image(source: &ImageSource, alt: &str) -> String {
         let kind = match source {
-            ImageSource::Remote(_) => "remote",
+            ImageSource::Remote { .. } => "remote",
             ImageSource::Cid(_) => "cid",
             ImageSource::Data { .. } => "data",
         };
