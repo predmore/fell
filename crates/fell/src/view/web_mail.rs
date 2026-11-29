@@ -3511,10 +3511,20 @@ mod tests {
 
     #[test]
     fn a_cold_web_landing_does_not_overshoot_as_the_body_grows() {
+        check_cold_web_landing(false);
+    }
+
+    #[test]
+    fn an_aligned_web_header_stays_in_place_as_the_body_grows() {
+        check_cold_web_landing(true);
+    }
+
+    fn check_cold_web_landing(aligned: bool) {
         use gpui::VisualTestContext;
 
         let (mut app, handle) = super::super::tests::pending_inbox();
-        app.simulate_window_resize(handle.into(), gpui::size(px(1280.), px(900.)));
+        let width = if aligned { 490. } else { 1280. };
+        app.simulate_window_resize(handle.into(), gpui::size(px(width), px(900.)));
         let mut view = VisualTestContext::from_window(*handle, &app);
         handle
             .update(&mut app, |inbox, _, _| {
@@ -3527,7 +3537,14 @@ mod tests {
                     .web_mail
                     .preferences
                     .insert("newer@example.test".into(), (Some(true), false));
-                inbox.release_landing();
+                if aligned {
+                    inbox.session.pane = Pane::Conversation;
+                    inbox.preview_padding = true;
+                    inbox.preview_laid_out = true;
+                    inbox.land_on_reader();
+                } else {
+                    inbox.release_landing();
+                }
             })
             .unwrap();
         view.update(|window, app| window.draw(app).clear());
@@ -3544,7 +3561,12 @@ mod tests {
                 ));
                 assert!(inbox.conv_layout_current);
                 let before = header(inbox);
-                assert!(before > px(0.));
+                if aligned {
+                    assert!(before.abs() <= px(1.));
+                    assert!(inbox.conv_scroll.offset().y < px(0.));
+                } else {
+                    assert!(before > px(0.));
+                }
                 let message = &inbox.session.messages[1];
                 let Rich::Html(body) = &message.rich else {
                     panic!("HTML fixture")
@@ -3565,18 +3587,24 @@ mod tests {
             })
             .unwrap();
         view.update(|window, app| window.draw(app).clear());
-        handle
+        let from = handle
             .update(&mut app, |inbox, _, _| {
                 assert!(
                     inbox.web_mail.shown["newer"]
                         .frame(inbox.frame_now)
                         .opening_web()
                 );
-                let (from, _) = inbox
-                    .body_landing
-                    .expect("first Web frame starts a landing");
-                assert_eq!(from, inbox.conv_scroll.bounds().top() + before);
                 assert_eq!(header(inbox), before);
+                if aligned {
+                    assert!(inbox.body_landing.is_none());
+                    None
+                } else {
+                    let (from, _) = inbox
+                        .body_landing
+                        .expect("first Web frame starts a landing");
+                    assert_eq!(from, inbox.conv_scroll.bounds().top() + before);
+                    Some(from)
+                }
             })
             .unwrap();
         let mut previous = before;
@@ -3591,11 +3619,12 @@ mod tests {
                         now - RENDERER_CHANGE.mul_f32(progress),
                         RENDERER_CHANGE,
                     ));
-                    let (from, _) = inbox.body_landing.unwrap();
-                    inbox.body_landing = Some((
-                        from,
-                        Transition::new(now - motion::PANE.mul_f32(progress), motion::PANE),
-                    ));
+                    if let Some(from) = from {
+                        inbox.body_landing = Some((
+                            from,
+                            Transition::new(now - motion::PANE.mul_f32(progress), motion::PANE),
+                        ));
+                    }
                 })
                 .unwrap();
             view.update(|window, app| window.draw(app).clear());
