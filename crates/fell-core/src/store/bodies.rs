@@ -994,18 +994,33 @@ pub(super) fn mark_withheld(
     account_id: &AccountId,
     message_id: &str,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO message_bodies (account_id, message_id, codec, withheld)
-         VALUES (?1, ?2, ?3, 1)
-         ON CONFLICT(account_id, message_id) DO UPDATE SET withheld = 1
-         WHERE message_bodies.html IS NULL AND message_bodies.plain IS NULL",
-        params![account_id.as_str(), message_id, CODEC_DEFLATE],
-    )?;
+    mark_withheld_in(conn, PartTarget::Live, account_id, message_id)?;
     conn.execute(
         "DELETE FROM body_backfill WHERE account_id = ?1 AND message_id = ?2
          AND refresh_cid_roles = 0",
         params![account_id.as_str(), message_id],
     )?;
+    Ok(())
+}
+
+pub(super) fn mark_echo_withheld(conn: &Connection, account: &AccountId, id: &str) -> Result<()> {
+    mark_withheld_in(conn, PartTarget::Echo, account, id)
+}
+
+fn mark_withheld_in(
+    conn: &Connection,
+    target: PartTarget,
+    account: &AccountId,
+    id: &str,
+) -> Result<()> {
+    let (bodies, _) = target.tables();
+    conn.prepare_cached(&format!(
+        "INSERT INTO {bodies} (account_id, message_id, codec, bulk_headers, parts_listed, withheld)
+         VALUES (?1, ?2, ?3, '', 0, 1)
+         ON CONFLICT(account_id, message_id) DO UPDATE SET withheld = 1
+         WHERE {bodies}.html IS NULL AND {bodies}.plain IS NULL"
+    ))?
+    .execute(params![account.as_str(), id, CODEC_DEFLATE])?;
     Ok(())
 }
 

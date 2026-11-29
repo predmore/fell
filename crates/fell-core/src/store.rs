@@ -1032,7 +1032,7 @@ impl Store {
     ///
     /// The end of a mailbox can carry a flag for every copy and, on its first
     /// listing, every copy's Message-ID. A delta with at least
-    /// [`SPLIT_DELTA_AT`] flags and work on copies is two transactions, and
+    /// [`SPLIT_DELTA_AT`] flags and work on copies can use two transactions, and
     /// the second begins behind any write that is waiting:
     ///
     /// 1. its new messages and every flag;
@@ -1046,8 +1046,8 @@ impl Store {
     /// action reading them in between (an archive queueing the UIDs to move)
     /// never sees half a listing. The cursor is written only in the second
     /// part, so a pass cut short after the first is done again by the next.
-    /// Any other delta is one transaction, including deltas that confirm
-    /// a send so the Sent copy and confirmed claim become visible together.
+    /// A delta confirming a send or with an echo recheck already queued
+    /// after the arrivals and flags commits together with the copy work.
     pub fn apply_delta(&self, account_id: &AccountId, delta: &MailboxDelta) -> Result<()> {
         self.apply_sync_delta(account_id, delta).map(|_| ())
     }
@@ -1159,14 +1159,6 @@ impl Store {
         }
         let has_arrivals = !delta.messages.is_empty();
         let mut rethread = has_arrivals;
-        if has_arrivals {
-            list_echoes::recheck(&tx, account_id)?;
-        }
-        for message_id in &delta.too_large {
-            if let Some(canonical) = canonical_id_on(&tx, account_id, message_id)? {
-                bodies::mark_withheld(&tx, account_id, &canonical)?;
-            }
-        }
         let mut linked = false;
         for link in &delta.links {
             let id = &link.message_id;
@@ -1206,45 +1198,52 @@ impl Store {
             || !delta.removals.is_empty()
             || delta.settle != crate::backend::Settle::Later;
         let confirmed = crate::compose::confirm_synced_sends(&tx, account_id, delta)?;
-        let split = copy_work && delta.flags.len() >= SPLIT_DELTA_AT && confirmed.is_empty();
-        let woken = if split {
+        let split = copy_work
+            && delta.flags.len() >= SPLIT_DELTA_AT
+            && confirmed.is_empty()
+            && !list_echoes::has_affected_pairs(&tx, account_id)?;
+        let mut woken = HashSet::new();
+        if split {
             if rethread {
-                self.rethread_written(&tx, account_id)?;
+                self.rethread_rows(&tx, account_id)?;
             }
-            let woken =
-                triage::wake_arrivals(&tx, account_id, &wake_candidates, delta.roles.as_ref())?;
+            woken = triage::wake_arrivals(&tx, account_id, &wake_candidates, delta.roles.as_ref())?;
             tx.commit()?;
             #[cfg(test)]
             if let Some(hook) = self.on_sync_commit.borrow_mut().as_mut() {
                 hook()?;
             }
             tx = self.begin_sync_write()?;
-            woken
-        } else {
-            HashSet::new()
-        };
-        let repaired = if let Some(found) = &delta.roles {
+        }
+        let sent_changed = if let Some(found) = &delta.roles {
             correspondents::roles_changed(&tx, account_id, found)?;
             roles::replace(&tx, account_id, found)?;
-            let sent_changed = sent::on_listing(&tx, account_id, found)?;
-            sent_echo_repair::on_listing(&tx, account_id, found)? || sent_changed
+            sent::on_listing(&tx, account_id, found)?
         } else {
             false
         };
         let took_over = copies::apply_removals(&tx, account_id, &delta.removals)?;
         let settled = copies::settle(&tx, account_id, delta.settle)?;
-        let needs_rethread = (rethread && !split) || repaired || took_over || settled;
-        // A copy can disappear from a folder that was already hidden on
-        // the joined row, so settle may have had no folder change to report.
-        let echo_split = !needs_rethread && list_echoes::recheck(&tx, account_id)?;
-        if needs_rethread || echo_split {
-            self.rethread_written(&tx, account_id)?;
-        }
-        let woken = if split {
-            woken
+        let repaired = if let Some(found) = &delta.roles {
+            sent_echo_repair::on_listing(&tx, account_id, found)? || sent_changed
         } else {
-            triage::wake_arrivals(&tx, account_id, &wake_candidates, None)?
+            false
         };
+        let echo_split = list_echoes::recheck(&tx, account_id)?;
+        for message_id in &delta.too_large {
+            if let Some(canonical) = canonical_id_on(&tx, account_id, message_id)? {
+                bodies::mark_withheld(&tx, account_id, &canonical)?;
+                if list_echoes::has_source(&tx, account_id, message_id.as_str())? {
+                    bodies::mark_echo_withheld(&tx, account_id, message_id.as_str())?;
+                }
+            }
+        }
+        if (rethread && !split) || repaired || took_over || settled || echo_split {
+            self.rethread_rows(&tx, account_id)?;
+        }
+        if !split {
+            woken = triage::wake_arrivals(&tx, account_id, &wake_candidates, None)?;
+        }
         if let Some(cursor) = &delta.cursor {
             set_sync_cursor_on(&tx, account_id, cursor)?;
         }
@@ -1335,6 +1334,14 @@ impl Store {
         account_id: &AccountId,
     ) -> Result<HashMap<MessageId, ThreadId>> {
         list_echoes::recheck(conn, account_id)?;
+        self.rethread_rows(conn, account_id)
+    }
+
+    fn rethread_rows(
+        &self,
+        conn: &Connection,
+        account_id: &AccountId,
+    ) -> Result<HashMap<MessageId, ThreadId>> {
         #[cfg(test)]
         if self.full_rethread.get() {
             threads::index_queued_subjects(conn)?;
@@ -9599,6 +9606,161 @@ mod tests {
             assert_eq!(survivor.headers.in_reply_to, Some(MessageId::new(parent)));
             assert_eq!(survivor.folders, [surviving_folder]);
         }
+    }
+
+    #[test]
+    fn sent_echo_waits_for_a_copy_link_in_the_disproving_delta() {
+        for many_flags in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.upsert_account(&account).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            echo_delta(&store, vec![root, sent, echo.clone()]);
+            store
+                .conn
+                .execute_batch(
+                    "DELETE FROM message_copies WHERE source_message_id = 'echo@x';
+                 UPDATE messages SET folders = 'Sent' WHERE message_id = 'sent@x';",
+                )
+                .unwrap();
+            let flags = crate::backend::FlagUpdate {
+                remote_id: RemoteId("imap:1:33:INBOX".into()),
+                unread: Some(false),
+                flagged: None,
+                keywords: None,
+                delivery_keywords: None,
+                modseq: None,
+            };
+            let fills = if many_flags {
+                vec![flags.clone(); SPLIT_DELTA_AT]
+            } else {
+                vec![]
+            };
+            store
+                .apply_delta(
+                    &account.id,
+                    &MailboxDelta {
+                        messages: vec![other],
+                        links: vec![crate::backend::CopyLink {
+                            message_id: echo.headers.message_id.clone(),
+                            flags: flags.clone(),
+                            internal_date: None,
+                        }],
+                        flags: fills,
+                        settle: crate::backend::Settle::All,
+                        ..MailboxDelta::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            let restored = store
+                .message(&account.id, &echo.headers.message_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.folders, ["INBOX"]);
+            assert!(!restored.unread);
+            let copy = crate::imap::parse_remote_id(&flags.remote_id.0).unwrap();
+            assert_eq!(
+                copies::row_of(&store.conn, &account.id, &copy)
+                    .unwrap()
+                    .as_deref(),
+                Some("echo@x")
+            );
+        }
+    }
+
+    #[test]
+    fn sent_echo_recheck_and_same_delta_expunge_commit_together() {
+        use crate::backend::Settle;
+
+        for settle in [Settle::Later, Settle::KeepRows, Settle::All] {
+            let store = Store::open_in_memory().unwrap();
+            let account = account();
+            store.upsert_account(&account).unwrap();
+            let (sent, echo) = sent_and_rewritten_echo();
+            let root = msg("patch@x", None, None, "Patch", "Patch original");
+            let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+            let copy = crate::imap::parse_remote_id(&echo.remote_id.0).unwrap();
+            let repeated = crate::backend::FlagUpdate {
+                remote_id: echo.remote_id.clone(),
+                unread: Some(false),
+                flagged: None,
+                keywords: None,
+                delivery_keywords: None,
+                modseq: None,
+            };
+            echo_delta(&store, vec![root, sent, echo]);
+            *store.on_sync_commit.borrow_mut() = Some(Box::new(|| {
+                panic!("another writer could recheck before the expunge")
+            }));
+            store
+                .apply_delta(
+                    &account.id,
+                    &MailboxDelta {
+                        messages: vec![other],
+                        flags: vec![repeated; SPLIT_DELTA_AT],
+                        removals: vec![crate::backend::FolderRemoval {
+                            mailbox: copy.mailbox,
+                            folder: copy.folder,
+                            kind: crate::backend::RemovalKind::Vanished {
+                                uidvalidity: copy.uidvalidity,
+                                ranges: vec![(copy.uid, copy.uid)],
+                            },
+                        }],
+                        settle,
+                        ..MailboxDelta::default()
+                    },
+                )
+                .unwrap();
+            if settle != Settle::All {
+                assert_eq!(alias_target(&store, "echo@x").as_deref(), Some("sent@x"));
+                store
+                    .apply_delta(
+                        &account.id,
+                        &MailboxDelta {
+                            settle: Settle::All,
+                            ..MailboxDelta::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(alias_target(&store, "echo@x"), None);
+            assert!(!message_row_present(&store, "echo@x"));
+            assert!(message_row_present(&store, "sent@x"));
+        }
+    }
+
+    #[test]
+    fn sent_echo_restores_a_size_limit_marker_written_while_joined() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        let (sent, echo) = sent_and_rewritten_echo();
+        let root = msg("patch@x", None, None, "Patch", "Patch original");
+        let other = msg("patch-list@x", None, None, "Patch", "Another patch");
+        echo_delta(&store, vec![root, sent, echo.clone()]);
+        store
+            .apply_delta(
+                &account.id,
+                &MailboxDelta {
+                    too_large: vec![echo.headers.message_id],
+                    ..MailboxDelta::default()
+                },
+            )
+            .unwrap();
+        echo_delta(&store, vec![other]);
+        assert!(store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_bodies WHERE message_id = 'echo@x' AND withheld = 1)",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
+        assert!(!store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_bodies WHERE message_id = 'sent@x' AND withheld = 1)",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
     }
 
     #[test]

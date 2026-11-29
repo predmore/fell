@@ -535,34 +535,53 @@ fn source(conn: &Connection, account: &AccountId, id: &str) -> Result<Option<Mes
         .optional()?)
 }
 
-/// Read only pairs linked to the rows and aliases changed by this batch.
+const AFFECTED_PAIRS: &str = "
+    WITH changed(id) AS (
+        SELECT m.message_id FROM thread_dirty_rows d CROSS JOIN messages m ON m.rowid = d.rowid
+        WHERE m.account_id = ?1
+        UNION
+        SELECT message_id FROM thread_dirty_ids WHERE account_id = ?1
+    ), affected(alias_id) AS (
+        SELECT d.alias_id FROM changed c
+        CROSS JOIN list_echo_dependencies d ON d.account_id = ?1 AND d.parent_id = c.id
+        UNION
+        SELECT p.alias_id FROM changed c
+        CROSS JOIN pending_list_echoes p ON p.account_id = ?1 AND p.alias_id = c.id
+        UNION
+        SELECT p.alias_id FROM changed c
+        CROSS JOIN pending_list_echoes p ON p.account_id = ?1 AND p.keeper_id = c.id
+        UNION
+        SELECT alias_id FROM list_echo_placement_dirty WHERE account_id = ?1
+    ) SELECT alias_id FROM affected";
+
+fn has_pending(conn: &Connection, account: &AccountId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM pending_list_echoes WHERE account_id = ?1 LIMIT 1")?
+        .exists([account.as_str()])?)
+}
+
+/// A queued pair must stay in the delta's transaction through copy handling.
+pub(super) fn has_affected_pairs(conn: &Connection, account: &AccountId) -> Result<bool> {
+    Ok(has_pending(conn, account)?
+        && conn
+            .prepare_cached(&format!("{AFFECTED_PAIRS} LIMIT 1"))?
+            .exists([account.as_str()])?)
+}
+
+/// Sync records arrivals and their MIME, then links and flags. Recheck runs
+/// after the final listing, removals and settle so a split sees the final
+/// copies and folders. Keep affected pairs in the same transaction through
+/// settle so other writers cannot recheck halfway through the delta. Apply
+/// size-limit markers after recheck to the surviving row and any snapshot.
+/// Incomplete passes retain pending removals, which defer splitting.
+///
 /// A resolved pair can in turn be a parent of another provisional pair.
 pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
-    if !conn
-        .prepare_cached("SELECT 1 FROM pending_list_echoes WHERE account_id = ?1 LIMIT 1")?
-        .exists([account.as_str()])?
-    {
+    if !has_pending(conn, account)? {
         return Ok(false);
     }
     let mut queue = {
-        let mut stmt = conn.prepare_cached(
-            "WITH changed(id) AS (
-                 SELECT m.message_id FROM thread_dirty_rows d CROSS JOIN messages m ON m.rowid = d.rowid
-                 WHERE m.account_id = ?1
-                 UNION
-                 SELECT message_id FROM thread_dirty_ids WHERE account_id = ?1
-             )
-             SELECT d.alias_id FROM changed c
-             CROSS JOIN list_echo_dependencies d ON d.account_id = ?1 AND d.parent_id = c.id
-             UNION
-             SELECT p.alias_id FROM changed c
-             CROSS JOIN pending_list_echoes p ON p.account_id = ?1 AND p.alias_id = c.id
-             UNION
-             SELECT p.alias_id FROM changed c
-             CROSS JOIN pending_list_echoes p ON p.account_id = ?1 AND p.keeper_id = c.id
-             UNION
-             SELECT alias_id FROM list_echo_placement_dirty WHERE account_id = ?1",
-        )?;
+        let mut stmt = conn.prepare_cached(AFFECTED_PAIRS)?;
         stmt.query_map([account.as_str()], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<BTreeSet<_>>>()?
     };
@@ -655,6 +674,16 @@ fn split_echo(
     let account = keeper.account_id.clone();
     let keeper_id = keeper.headers.message_id.0.clone();
     let alias_id = alias.headers.message_id.0.clone();
+    if conn
+        .prepare_cached(
+            "SELECT 1 FROM copy_orphans WHERE account_id = ?1 AND message_id = ?2 LIMIT 1",
+        )?
+        .exists(params![account.as_str(), keeper_id])?
+    {
+        // A pending removal may still have a replacement UID to discover.
+        // Its folder is also still attributed to the joined row.
+        return Ok(false);
+    }
     let (current, _) = find_stored(conn, &account, &keeper.headers.message_id)?
         .expect("pending join has a live keeper");
     let joined_thread =
@@ -694,15 +723,6 @@ fn split_echo(
             // A hidden or locally filed copy may still be live. Keep its
             // existing representation when we can't place it independently.
             if has_copy || crate::imap::parse_remote_id(&copy.remote_id.0).is_none() {
-                return Ok(false);
-            }
-            if conn
-                .prepare_cached(
-                    "SELECT 1 FROM copy_orphans WHERE account_id = ?1 AND message_id = ?2 LIMIT 1",
-                )?
-                .exists(params![account.as_str(), keeper_id])?
-            {
-                // The pass may still discover the UID that replaced it.
                 return Ok(false);
             }
             gone.push(copy.headers.message_id.clone());

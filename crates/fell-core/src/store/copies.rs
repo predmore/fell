@@ -855,10 +855,22 @@ pub(super) fn settle(conn: &Connection, account_id: &AccountId, settle: Settle) 
                 deleted.insert(message_id);
             }
             Outcome::Done => {
+                // An incomplete pass can drop the joined row's stale folder
+                // while the missing source UID is still undiscovered elsewhere.
+                // Retain its orphan so the echo cannot split before a full pass.
                 conn.execute(
                     "DELETE FROM copy_orphans
-                     WHERE account_id = ?1 AND message_id = ?2 AND folder = ?3",
-                    params![account_id.as_str(), message_id, folder],
+                     WHERE account_id = ?1 AND message_id = ?2 AND folder = ?3
+                       AND (?4 OR NOT EXISTS (
+                           SELECT 1 FROM pending_list_echoes
+                           WHERE account_id = ?1 AND keeper_id = ?2
+                       ))",
+                    params![
+                        account_id.as_str(),
+                        message_id,
+                        folder,
+                        settle == Settle::All
+                    ],
                 )?;
             }
             Outcome::Wait => {}
