@@ -71,3 +71,15 @@ Recorded from `0c81d884`. The active table begins painting directly once its lay
 | 760 × 900, Tokyo Night | [Normal](round6/760-normal.png) · [Reading](round6/760-reading.png) | [Entry](round6/760-entry.png) · [Exit](round6/760-exit.png) · [MP4](round6/760-toggle.mp4) |
 | 1000 × 900, Tokyo Night | [Normal](round6/1000-normal.png) · [Reading](round6/1000-reading.png) | [Entry](round6/1000-entry.png) · [Exit](round6/1000-exit.png) · [MP4](round6/1000-toggle.mp4) · [Repeat](round6/1000-repeat.mp4) |
 | 1440 × 900, Catppuccin Latte | [Normal](round6/1440-normal.png) · [Reading](round6/1440-reading.png) | [Entry](round6/1440-entry.png) · [Exit](round6/1440-exit.png) · [MP4](round6/1440-toggle.mp4) |
+
+## Reconciled with main
+
+Recorded from `6eaf15e7`, whose product code matches `6ac1649f`. Main caps both cards at the font-scaled 40 em measure. At 760 px the card translates at a constant width and the grid stays fixed. Opus scored the reconciled captures **9/10**. The table stays visible through the 120-frame 1000 px recording, the grid resizes continuously at 1440 px, and the recipients remain steady in both themes. The 760 px normal still was retaken after the conversation finished opening.
+
+| Viewport and theme | Settled | Slowed transition |
+| --- | --- | --- |
+| 760 × 900, Tokyo Night | [Normal](reconciled/760-normal.png) · [Reading](reconciled/760-reading.png) | [Entry](reconciled/760-entry.png) · [Exit](reconciled/760-exit.png) · [MP4](reconciled/760-toggle.mp4) |
+| 1000 × 900, Tokyo Night | [Normal](reconciled/1000-normal.png) · [Reading](reconciled/1000-reading.png) | [Entry](reconciled/1000-entry.png) · [Exit](reconciled/1000-exit.png) · [MP4](reconciled/1000-toggle.mp4) |
+| 1440 × 900, Catppuccin Latte | [Normal](reconciled/1440-normal.png) · [Reading](reconciled/1440-reading.png) | [Entry](reconciled/1440-entry.png) · [Exit](reconciled/1440-exit.png) · [MP4](reconciled/1440-toggle.mp4) |
+
+Run `python3 reconciled/check-table-frames.py reconciled/1000-toggle.mp4` here to scan for an isolated loss of table ink.
