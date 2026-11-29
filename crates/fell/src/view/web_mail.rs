@@ -1719,6 +1719,10 @@ impl Reader {
         }
     }
 
+    pub(super) fn has_frames(&self) -> bool {
+        !self.shown.is_empty()
+    }
+
     pub(super) fn previous_frames(&self, now: Instant) -> HashMap<String, Frame> {
         self.shown
             .iter()
@@ -3020,6 +3024,65 @@ mod tests {
             !allowed.load(Ordering::Acquire),
             "leaving the thread cancels the request"
         );
+    }
+
+    #[test]
+    fn a_focused_narrow_search_open_has_a_web_body_before_matches_refresh() {
+        use gpui::VisualTestContext;
+
+        let (mut app, handle) = super::super::tests::pending_inbox();
+        app.simulate_window_resize(handle.into(), gpui::size(px(490.), px(900.)));
+        let mut view = VisualTestContext::from_window(*handle, &app);
+        handle
+            .update(&mut app, |inbox, _, _| {
+                split_view(inbox);
+                inbox.session.loading = false;
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = 1;
+                inbox.session.messages[0].expanded = false;
+                inbox.motion.motion = Motion::new(false);
+                inbox
+                    .web_mail
+                    .preferences
+                    .insert("newer@example.test".into(), (Some(true), true));
+                inbox.web_mail.shown.clear();
+                let search = inbox.session.search.insert(Default::default());
+                search.pending = true;
+                search.hits.insert(
+                    inbox.session.cursor_id.clone().unwrap(),
+                    crate::model::search::Hit {
+                        message: fell_core::MessageId("newer".into()),
+                        related: false,
+                        preview: None,
+                        folder: Some("INBOX".into()),
+                    },
+                );
+                assert_eq!(inbox.open_thread, inbox.session.cursor_id);
+                assert!(!inbox.search_preview_current());
+            })
+            .unwrap();
+
+        view.update(|window, app| window.draw(app).clear());
+        handle
+            .update(&mut app, |inbox, _, _| {
+                let body = inbox.web_mail.shown.get("newer");
+                assert!(matches!(
+                    body.map(|shown| &shown.body),
+                    Some(Body::StoredText)
+                ));
+                assert!(matches!(
+                    body.and_then(|shown| shown.prompt.as_ref()),
+                    Some(Prompt::Loading { always: true, .. })
+                ));
+                assert!(
+                    inbox
+                        .web_mail
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| { pending.key.id == "newer" && pending.key.images })
+                );
+            })
+            .unwrap();
     }
 
     #[test]
