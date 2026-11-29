@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::MailBackend;
 use crate::folders::{FolderRole, FolderRoles};
-use crate::{AccountId, Message, RemoteId, Result};
+use crate::{AccountId, Message, MessageId, RemoteId, Result};
 
 use super::{Store, bodies, list_echoes};
 
@@ -16,30 +16,41 @@ pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS legacy_list_echo_scan (
     account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
     after_id TEXT NOT NULL,
-    complete INTEGER NOT NULL
+    complete INTEGER NOT NULL,
+    retry_id TEXT,
+    failures INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 ";
 
 const ALIASES_PER_PASS: usize = 32;
 const COPIES_PER_PAIR: i64 = 4;
-const UNDO_ROWS: i64 = 4096;
+const FETCH_ATTEMPTS: i64 = 3;
+
+const UNDO_INDEXES: [(&str, &str); 2] = [
+    ("local_action_messages", "idx_local_action_messages_message"),
+    ("local_action_flags", "idx_local_action_flags_message"),
+];
 
 #[derive(Default, PartialEq, Eq)]
 struct Cursor {
     after: String,
     complete: bool,
+    retry: Option<String>,
+    failures: i64,
 }
 
 impl Cursor {
     fn read(conn: &Connection, account: &AccountId) -> Result<Self> {
         Ok(conn
             .prepare_cached(
-                "SELECT after_id, complete FROM legacy_list_echo_scan WHERE account_id = ?1",
+                "SELECT after_id, complete, retry_id, failures FROM legacy_list_echo_scan WHERE account_id = ?1",
             )?
             .query_row([account.as_str()], |row| {
                 Ok(Self {
                     after: row.get(0)?,
                     complete: row.get(1)?,
+                    retry: row.get(2)?,
+                    failures: row.get(3)?,
                 })
             })
             .optional()?
@@ -48,11 +59,19 @@ impl Cursor {
 
     fn save(&self, conn: &Connection, account: &AccountId) -> Result<()> {
         conn.prepare_cached(
-            "INSERT INTO legacy_list_echo_scan (account_id, after_id, complete) VALUES (?1, ?2, ?3)
+            "INSERT INTO legacy_list_echo_scan (account_id, after_id, complete, retry_id, failures)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(account_id) DO UPDATE SET
-                after_id = excluded.after_id, complete = excluded.complete",
+                after_id = excluded.after_id, complete = excluded.complete,
+                retry_id = excluded.retry_id, failures = excluded.failures",
         )?
-        .execute(params![account.as_str(), self.after, self.complete])?;
+        .execute(params![
+            account.as_str(),
+            self.after,
+            self.complete,
+            self.retry,
+            self.failures
+        ])?;
         Ok(())
     }
 }
@@ -101,13 +120,17 @@ impl Store {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
+        if page.iter().any(|(_, checked)| !checked) {
+            self.ensure_legacy_undo_indexes()?;
+        }
         let mut next = Cursor {
             after: cursor.after.clone(),
             complete: page.len() < ALIASES_PER_PASS,
+            ..Cursor::default()
         };
-        let mut verified = None;
+        let mut checked_pair = None;
         for (alias, checked) in page {
-            next.after = alias;
+            let previous = std::mem::replace(&mut next.after, alias);
             if checked {
                 continue;
             }
@@ -115,11 +138,24 @@ impl Store {
                 continue;
             };
             next.complete = false;
-            let Some(raw) = fetch_pair(&pair, backend, stop)? else {
-                // An interrupted or capped fetch has not answered for both.
-                return Ok(false);
+            let originals = match fetch_pair(&pair, backend, stop) {
+                Ok(Some(raw)) => verify(account, &pair, raw, backend),
+                Ok(None) | Err(_) => {
+                    // A refused UID must not keep the rest of the account
+                    // behind it forever. A stopped pass spends no attempt.
+                    let past = if cursor.retry.as_deref() == Some(&next.after) {
+                        cursor.failures
+                    } else {
+                        0
+                    };
+                    if past + 1 < FETCH_ATTEMPTS {
+                        next.retry = Some(std::mem::replace(&mut next.after, previous));
+                        next.failures = past + 1;
+                    }
+                    None
+                }
             };
-            verified = verify(account, &pair, raw, backend).map(|originals| (pair, originals));
+            checked_pair = Some((pair, originals));
             break;
         }
         if stop() {
@@ -129,12 +165,15 @@ impl Store {
         if Cursor::read(&tx, account)? != cursor {
             return Ok(false);
         }
-        let changed = if let Some((pair, originals)) = &verified {
-            if candidate(&tx, account, &next.after)?.as_ref() != Some(pair) {
+        let changed = if let Some((pair, originals)) = &checked_pair {
+            if candidate(&tx, account, &pair.alias)?.as_ref() != Some(pair) {
                 // A copy or local edit changed while the fetch was open.
                 return Ok(false);
             }
-            if stage_pair(&tx, account, pair, originals)? && list_echoes::recheck(&tx, account)? {
+            if let Some(originals) = originals
+                && stage_pair(&tx, account, pair, originals)?
+                && list_echoes::recheck(&tx, account)?
+            {
                 self.rethread_written(&tx, account)?;
                 true
             } else {
@@ -146,6 +185,23 @@ impl Store {
         next.save(&tx, account)?;
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// Build each index once on the sync worker, behind waiting writes.
+    /// Candidate repair can then look at the two originals' exact histories.
+    fn ensure_legacy_undo_indexes(&self) -> Result<()> {
+        for (table, index) in UNDO_INDEXES {
+            if super::copies::table_exists(&self.conn, table)?
+                && !has_undo_index(&self.conn, index)?
+            {
+                let tx = self.begin_sync_write()?;
+                tx.execute_batch(&format!(
+                    "CREATE INDEX IF NOT EXISTS {index} ON {table}(message_id, action_id)"
+                ))?;
+                tx.commit()?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -273,27 +329,28 @@ fn protected(conn: &Connection, account: &AccountId, keeper: &str, alias: &str) 
             return Ok(true);
         }
     }
-    // A legacy undo snapshot has no per-message index. Probe a bounded
-    // history and leave it intact when there is too much to verify.
-    for table in ["local_action_messages", "local_action_flags"] {
+    for (table, index) in UNDO_INDEXES {
         if !super::copies::table_exists(conn, table)? {
             continue;
         }
-        let mut history = conn.prepare_cached(&format!(
-            "SELECT count(*), coalesce(max(s.message_id IN (?2, ?3) AND a.account_id = ?1
-                        AND a.undone = 0), 0)
-             FROM (SELECT action_id, message_id FROM {table} LIMIT ?4) s
-             JOIN local_actions a ON a.id = s.action_id",
-        ))?;
-        let (count, touches): (i64, bool) = history.query_row(
-            params![account.as_str(), keeper, alias, UNDO_ROWS + 1],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if count > UNDO_ROWS || touches {
+        // An action can create its first table while a fetch is in flight.
+        // Revalidate on a later pass after that table has its index.
+        if !has_undo_index(conn, index)?
+            || conn.prepare_cached(&format!(
+                "SELECT 1 FROM {table} s INDEXED BY {index} JOIN local_actions a ON a.id = s.action_id
+                 WHERE s.message_id IN (?2, ?3) AND a.account_id = ?1 AND a.undone = 0",
+            ))?.exists(params![account.as_str(), keeper, alias])?
+        {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn has_undo_index(conn: &Connection, index: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1")?
+        .exists([index])?)
 }
 
 struct Verified {
@@ -307,13 +364,11 @@ struct Originals {
     copy_ids: Vec<String>,
 }
 
-type RawCopy = Option<Vec<u8>>;
-
 fn fetch_pair(
     pair: &Pair,
     backend: &dyn MailBackend,
     stop: &dyn Fn() -> bool,
-) -> Result<Option<Vec<RawCopy>>> {
+) -> Result<Option<Vec<Vec<u8>>>> {
     let wanted: Vec<_> = pair.copies.iter().map(|copy| copy.remote.clone()).collect();
     let mut answers: HashMap<_, _> = backend
         .fetch_bodies(&wanted)?
@@ -334,19 +389,21 @@ fn fetch_pair(
             );
         }
     }
-    Ok(wanted.iter().map(|remote| answers.remove(remote)).collect())
+    Ok(wanted
+        .iter()
+        .map(|remote| answers.remove(remote).flatten())
+        .collect())
 }
 
 fn verify(
     account: &AccountId,
     pair: &Pair,
-    raw: Vec<RawCopy>,
+    raw: Vec<Vec<u8>>,
     backend: &dyn MailBackend,
 ) -> Option<Originals> {
     let mut copy_ids = Vec::new();
     let mut sources = Vec::new();
     for (copy, raw) in pair.copies.iter().zip(raw) {
-        let raw = raw?;
         let id = crate::imap::rfc822::draft_message_id(&raw)?;
         if (id != pair.keeper && id != pair.alias)
             || copy.source.as_ref().is_some_and(|recorded| *recorded != id)
@@ -400,6 +457,42 @@ fn looks_like_pair(sent: &Message, list: &Message, fingerprint: &str) -> bool {
             <= super::LIST_ECHO_WINDOW_SECS as u64
 }
 
+pub(super) fn parents_may_be_copies(
+    conn: &Connection,
+    account: &AccountId,
+    left: Option<&str>,
+    right: Option<&str>,
+) -> Result<bool> {
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(false);
+    };
+    if left == right {
+        return Ok(false);
+    }
+    let mut by_id = conn.prepare_cached(
+        "SELECT body_fingerprint, from_email FROM messages
+         WHERE account_id = ?1 AND message_id = ?2 AND body_fingerprint != ''",
+    )?;
+    let mut body_and_sender = |id: &str| -> Result<Option<(String, String)>> {
+        let Some(canonical) = super::canonical_id_on(conn, account, &MessageId::new(id))? else {
+            return Ok(None);
+        };
+        Ok(by_id
+            .query_row(params![account.as_str(), canonical], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?)
+    };
+    let (Some((left_body, left_sender)), Some((right_body, right_sender))) =
+        (body_and_sender(left)?, body_and_sender(right)?)
+    else {
+        return Ok(false);
+    };
+    // #61 can leave a parent under separate direct and list IDs. Matching
+    // senders and bodies leave their identity ambiguous for a historical split.
+    Ok(left_body == right_body && super::same_sender(&left_sender, &right_sender))
+}
+
 fn stage_pair(
     conn: &Connection,
     account: &AccountId,
@@ -409,7 +502,15 @@ fn stage_pair(
     let sent = &originals.sent.message;
     let list = &originals.list.message;
     let dependencies = list_echoes::matching_originals(conn, sent, list)?;
-    if dependencies.as_ref().is_some_and(HashSet::is_empty) {
+    if dependencies.as_ref().is_some_and(HashSet::is_empty)
+        || (dependencies.is_none()
+            && parents_may_be_copies(
+                conn,
+                account,
+                sent.headers.in_reply_to.as_ref().map(MessageId::as_str),
+                list.headers.in_reply_to.as_ref().map(MessageId::as_str),
+            )?)
+    {
         return Ok(false);
     }
     list_echoes::save_pending(
@@ -419,6 +520,7 @@ fn stage_pair(
         &pair.keeper,
         sent.headers.message_id.as_str(),
         &dependencies.unwrap_or_default(),
+        true,
     )?;
     for verified in [&originals.sent, &originals.list] {
         list_echoes::save_verified_source(conn, &verified.message, &verified.parts)?;
@@ -452,10 +554,10 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::Error;
     use crate::account::{Account, BackendKind};
     use crate::backend::{FetchedBody, MailboxDelta, SyncCursor};
     use crate::send::{Draft, PendingSend, SentMessage, UserSendConfirmation};
-    use crate::{Error, MessageId};
 
     struct Source {
         copies: HashMap<RemoteId, Vec<u8>>,
@@ -724,10 +826,6 @@ mod tests {
         let path = temp.path().join("snapshot.sqlite");
         let (account, mut source) = make_snapshot(&path, true);
         let remote = RemoteId("imap:1:5:All Mail".into());
-        source.copies.insert(
-            remote.clone(),
-            source.copies[&RemoteId("imap:1:3:INBOX".into())].clone(),
-        );
         let store = Store::open(&path).unwrap();
         store
             .conn
@@ -738,6 +836,19 @@ mod tests {
                VALUES ('legacy', 'All Mail', 1, 5, 'sent@x', 'All Mail');",
             )
             .unwrap();
+        // The virtual UID can be temporarily unavailable even when both
+        // physical sources were fetched successfully.
+        assert!(
+            !crate::sync::sync_once(&account, &source, &store)
+                .unwrap()
+                .changed
+        );
+        let cursor = Cursor::read(&store.conn, &account.id).unwrap();
+        assert_eq!(cursor.retry.as_deref(), Some("echo@x"));
+        source.copies.insert(
+            remote.clone(),
+            source.copies[&RemoteId("imap:1:3:INBOX".into())].clone(),
+        );
         assert!(
             crate::sync::sync_once(&account, &source, &store)
                 .unwrap()
@@ -751,5 +862,190 @@ mod tests {
                 .as_deref(),
             Some("echo@x")
         );
+    }
+
+    #[test]
+    fn legacy_echoes_leave_a_join_when_its_two_direct_parents_may_be_copies() {
+        for parent_arrives_later in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("snapshot.sqlite");
+            let (account, source) = make_snapshot(&path, false);
+            let store = Store::open(&path).unwrap();
+            let direct = parent(&account.id, "patch@x", 1);
+            let mut listed = parent(&account.id, "patch-list@x", 4);
+            listed.body_text = direct.body_text;
+            listed.headers.subject = "[list] Patch".into();
+            listed.list_id = Some("review.list.example".into());
+            // A moderated parent can be delivered outside the echo window.
+            listed.headers.date_unix += 7 * 60 * 60;
+            if !parent_arrives_later {
+                store.upsert_message(&listed).unwrap();
+            }
+            assert!(
+                !crate::sync::sync_once(&account, &source, &store)
+                    .unwrap()
+                    .changed
+            );
+            if parent_arrives_later {
+                assert!(list_echoes::has_source(&store.conn, &account.id, "echo@x").unwrap());
+                store.upsert_message(&listed).unwrap();
+            }
+            assert_eq!(alias(&store, &account.id).as_deref(), Some("sent@x"));
+            assert!(!list_echoes::has_source(&store.conn, &account.id, "echo@x").unwrap());
+            assert_eq!(
+                store
+                    .message(&account.id, &listed.headers.message_id)
+                    .unwrap()
+                    .unwrap()
+                    .headers
+                    .message_id,
+                listed.headers.message_id,
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_echoes_recheck_when_the_late_parent_arrives_as_an_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("snapshot.sqlite");
+        let (account, source) = make_snapshot(&path, false);
+        let store = Store::open(&path).unwrap();
+        assert!(
+            !crate::sync::sync_once(&account, &source, &store)
+                .unwrap()
+                .changed
+        );
+        assert!(list_echoes::has_source(&store.conn, &account.id, "echo@x").unwrap());
+        let direct = parent(&account.id, "patch@x", 1);
+        let mut listed = parent(&account.id, "patch-list@x", 4);
+        listed.body_text = direct.body_text;
+        listed.headers.subject = "[list] Patch".into();
+        listed.list_id = Some("review.list.example".into());
+        store.upsert_message(&listed).unwrap();
+        assert_eq!(
+            store
+                .message(&account.id, &listed.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .headers
+                .message_id,
+            direct.headers.message_id,
+        );
+        assert_eq!(alias(&store, &account.id).as_deref(), Some("sent@x"));
+        assert!(!list_echoes::has_source(&store.conn, &account.id, "echo@x").unwrap());
+    }
+
+    #[test]
+    fn legacy_echoes_seek_only_undo_entries_for_the_two_originals() {
+        for touched in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("snapshot.sqlite");
+            let (account, source) = make_snapshot(&path, true);
+            let store = Store::open(&path).unwrap();
+            let tx = super::super::immediate_transaction(&store.conn).unwrap();
+            crate::actions::ensure_action_schema(&tx).unwrap();
+            tx.execute_batch(
+                "INSERT INTO local_actions (account_id, kind, summary, created_unix)
+                 VALUES ('legacy', 'read', 'read', 1);
+                 WITH RECURSIVE numbers(n) AS (
+                   SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 4097
+                 )
+                 INSERT INTO local_action_flags (action_id, message_id, unread, starred)
+                 SELECT 1, 'other-' || n, 1, 0 FROM numbers;",
+            )
+            .unwrap();
+            if touched {
+                tx.execute(
+                    "INSERT INTO local_action_flags (action_id, message_id, unread, starred)
+                     VALUES (1, 'echo@x', 1, 0)",
+                    [],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            assert_eq!(
+                crate::sync::sync_once(&account, &source, &store)
+                    .unwrap()
+                    .changed,
+                !touched
+            );
+            if touched {
+                assert_eq!(source.requests.get(), 0);
+                assert_eq!(alias(&store, &account.id).as_deref(), Some("sent@x"));
+            } else {
+                assert_originals(&store, &account.id);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_echoes_move_the_scan_past_a_persistently_refused_fetch() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("snapshot.sqlite");
+        let (account, source) = make_snapshot(&path, true);
+        for attempt in 1..=FETCH_ATTEMPTS {
+            let store = Store::open(&path).unwrap();
+            source.interrupt.set(true);
+            assert!(
+                !crate::sync::sync_once(&account, &source, &store)
+                    .unwrap()
+                    .changed
+            );
+            let persisted = Cursor::read(&store.conn, &account.id).unwrap();
+            assert_eq!(
+                persisted.after,
+                if attempt < FETCH_ATTEMPTS {
+                    ""
+                } else {
+                    "echo@x"
+                }
+            );
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(
+            !crate::sync::sync_once(&account, &source, &store)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(source.requests.get(), FETCH_ATTEMPTS as usize);
+        assert_eq!(alias(&store, &account.id).as_deref(), Some("sent@x"));
+    }
+
+    #[test]
+    fn legacy_echoes_restore_only_the_mime_formats_in_the_independent_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("snapshot.sqlite");
+        let (account, mut source) = make_snapshot(&path, true);
+        for raw in source.copies.values_mut() {
+            let message = std::str::from_utf8(raw).unwrap();
+            let (headers, _) = message.split_once("Content-Type: multipart/mixed").unwrap();
+            *raw = format!("{headers}Content-Type: text/plain\r\n\r\nLooks right to me, merging this afternoon.").into_bytes();
+        }
+        let store = Store::open(&path).unwrap();
+        let sent = MessageId::new("sent@x");
+        assert!(
+            store
+                .message_body(&account.id, &sent)
+                .unwrap()
+                .unwrap()
+                .html
+                .is_some()
+        );
+        assert!(
+            crate::sync::sync_once(&account, &source, &store)
+                .unwrap()
+                .changed
+        );
+        for id in ["sent@x", "echo@x"] {
+            let parts = store
+                .message_body(&account.id, &MessageId::new(id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                parts.plain.as_deref(),
+                Some("Looks right to me, merging this afternoon.")
+            );
+            assert!(parts.html.is_none());
+        }
     }
 }

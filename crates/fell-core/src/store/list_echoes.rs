@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS pending_list_echoes (
     keeper_id TEXT NOT NULL,
     sent_id TEXT NOT NULL,
     action_floor INTEGER NOT NULL,
+    historical INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, alias_id),
     UNIQUE (account_id, keeper_id),
     FOREIGN KEY (account_id, keeper_id) REFERENCES messages(account_id, message_id)
@@ -115,6 +116,15 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
              WHERE account_id = old.account_id AND message_id IN (old.alias_id, old.keeper_id);
          END;"
     ))?;
+    if !bodies::has_column(conn, "pending_list_echoes", "historical")?
+        && let Err(error) = conn.execute(
+            "ALTER TABLE pending_list_echoes ADD COLUMN historical INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        && !super::duplicate_column(&error)
+    {
+        return Err(error.into());
+    }
     for (backup, source, columns) in [
         ("list_echo_sources", "messages", source_cols.as_str()),
         ("list_echo_bodies", "message_bodies", BODY_COLS),
@@ -371,6 +381,7 @@ pub(super) fn save_keeper(
         &keeper.canonical_id,
         sent,
         &pending.dependencies,
+        false,
     )?;
     save_source(conn, account, &keeper.canonical_id)
 }
@@ -382,6 +393,7 @@ pub(super) fn save_pending(
     keeper: &str,
     sent: &str,
     dependencies: &HashSet<String>,
+    historical: bool,
 ) -> Result<()> {
     let action_floor = if super::copies::table_exists(conn, "local_actions")? {
         conn.prepare_cached("SELECT coalesce(max(id), 0) FROM local_actions WHERE account_id = ?1")?
@@ -390,9 +402,9 @@ pub(super) fn save_pending(
         0
     };
     conn.execute(
-        "INSERT INTO pending_list_echoes (account_id, alias_id, keeper_id, sent_id, action_floor)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![account.as_str(), alias, keeper, sent, action_floor],
+        "INSERT INTO pending_list_echoes (account_id, alias_id, keeper_id, sent_id, action_floor, historical)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![account.as_str(), alias, keeper, sent, action_floor, historical],
     )?;
     record_dependencies(conn, account, alias, dependencies)
 }
@@ -718,7 +730,8 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
     conn.prepare_cached("DELETE FROM list_echo_placement_dirty WHERE account_id = ?1")?
         .execute([account.as_str()])?;
     let mut pairs = conn.prepare_cached(
-        "SELECT keeper_id, sent_id, action_floor FROM pending_list_echoes WHERE account_id = ?1 AND alias_id = ?2",
+        "SELECT keeper_id, sent_id, action_floor, historical FROM pending_list_echoes
+         WHERE account_id = ?1 AND alias_id = ?2",
     )?;
     let mut dependents = conn.prepare_cached(
         "SELECT alias_id FROM list_echo_dependencies
@@ -731,39 +744,47 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
          WHERE account_id = ?1 AND message_id = ?2",
     )?;
     while let Some(alias_id) = queue.pop_first() {
-        let Some((keeper_id, sent_id, action_floor)) = pairs
+        let Some((keeper_id, sent_id, action_floor, historical)) = pairs
             .query_row(params![account.as_str(), alias_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             })
             .optional()?
         else {
             continue;
         };
-        let mut parents = |id| -> Result<Vec<MessageId>> {
+        let mut parents = |id| -> Result<(Option<String>, String)> {
             Ok(
                 source_parents.query_row(params![account.as_str(), id], |row| {
-                    let parent: Option<String> = row.get(0)?;
-                    let references: String = row.get(1)?;
-                    Ok(parent_ids(parent.as_deref(), &references))
+                    Ok((row.get(0)?, row.get(1)?))
                 })?,
             )
         };
+        let (keeper_parent, keeper_refs) = parents(&keeper_id)?;
+        let (alias_parent, alias_refs) = parents(&alias_id)?;
         match compatible(
             conn,
             account,
             [&keeper_id, &alias_id],
-            parents(&keeper_id)?,
-            parents(&alias_id)?,
+            parent_ids(keeper_parent.as_deref(), &keeper_refs),
+            parent_ids(alias_parent.as_deref(), &alias_refs),
         )? {
             Some(dependencies) if !dependencies.is_empty() => {
                 record_dependencies(conn, account, &alias_id, &dependencies)?;
                 continue;
             }
             Some(_) => {}
+            None if historical
+                && super::legacy_list_echoes::parents_may_be_copies(
+                    conn,
+                    account,
+                    keeper_parent.as_deref(),
+                    alias_parent.as_deref(),
+                )? => {}
             None => {
                 if !split_echo(
                     conn,
@@ -771,6 +792,7 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
                     source(conn, account, &alias_id)?.expect("saved alias"),
                     &sent_id,
                     action_floor,
+                    historical,
                     &mut moved,
                 )? {
                     continue;
@@ -799,6 +821,7 @@ fn split_echo(
     alias: Source,
     sent_id: &str,
     action_floor: i64,
+    historical: bool,
     moved: &mut Vec<(MessageId, crate::ThreadId)>,
 ) -> Result<bool> {
     let alias_date_from_arrival = alias.date_from_arrival;
@@ -918,7 +941,9 @@ fn split_echo(
         &message_fingerprint(&alias),
         alias_date_from_arrival,
     )?;
-    preserve_untracked_body(conn, &account, &keeper_id, &alias_id)?;
+    if !historical {
+        preserve_untracked_body(conn, &account, &keeper_id, &alias_id)?;
+    }
     restore_parts(conn, &account, &keeper_id)?;
     restore_parts(conn, &account, &alias_id)?;
     if unread.is_some() || starred.is_some() {
