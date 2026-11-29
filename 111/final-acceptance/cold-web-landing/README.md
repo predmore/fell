@@ -5,3 +5,5 @@ The saved Web and sender-image preferences load the delayed map in the Cabin wee
 The earlier main recording went to scroll offset −130 px and then returned to −46 px. Each new recording approaches about −46 px without reversing. The selected header originally sits below the previous collapsed card. The delayed raster makes the page tall enough to align that header at the top of the scrollport.
 
 Two GPUI tests cover a wide opening that needs a glide and a narrow header that is already aligned. Without their corresponding guards, both tests fail on header overshoot.
+
+Opus approved the code and scored the scoped change 9.2/10. The narrow still comes from the end of the recording, after the map has settled. The isolated still captured during the crossfade was removed. The narrow replay still moves up in fewer steps than the two wide replays.
