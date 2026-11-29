@@ -3573,7 +3573,13 @@ mod tests {
                     assert_eq!(geometry(inbox).0, original_y);
                 })
                 .unwrap();
-            app.dispatch_keystroke(window.into(), gpui::Keystroke::parse(binding).unwrap());
+            // Address the same card even if the scroll key changed the
+            // reading cursor. The live keyboard round trip is also captured.
+            window
+                .update(&mut app, |inbox, _, cx| {
+                    inbox.click_html_action(&message_id, Action::ToggleWebView, cx);
+                })
+                .unwrap();
             window
                 .update(&mut app, |inbox, _, cx| {
                     let now = inbox.motion.clock.now();
