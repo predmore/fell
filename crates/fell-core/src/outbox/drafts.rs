@@ -90,8 +90,7 @@ pub(crate) fn save_status(
             "SELECT (SELECT CASE WHEN o.state = 'pending' AND o.placed_uid IS NOT NULL THEN 'placed'
                                  WHEN o.state = 'pending' AND (o.error != '' OR
                                     (SELECT (p.state = 'pending' AND p.sent AND p.placed_uid IS NULL)
-                                            OR (p.state = 'dropped' AND
-                                                (p.append_checks > 0 OR p.draft_digest != o.draft_digest))
+                                            OR p.state = 'dropped'
                                      FROM server_outbox p
                                      WHERE p.account_id = o.account_id AND p.draft_id = o.draft_id
                                        AND p.generation = o.generation AND p.kind = 'append_draft'

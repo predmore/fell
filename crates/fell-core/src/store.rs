@@ -2326,28 +2326,33 @@ impl Store {
                 let fallback: Option<String> = row.get(4)?;
                 let parts = bodies::read_body_text(&self.conn, account_id, &id)?;
                 let html = parts.as_ref().and_then(|parts| parts.html.as_deref());
-                let (body, html_snippet) =
-                    if html.is_some_and(|html| html.len() as u64 > STORE_PREPARE_BYTES) {
-                        // A plain alternative is already editable. Keep the
-                        // size limit for previews that require parsing HTML.
-                        if let Some(plain) = parts.as_ref().and_then(Self::plain_draft_part) {
-                            (Some(plain.to_owned()), None)
-                        } else {
-                            (None, Some(row.get(7)?))
-                        }
+                let (body, html_snippet) = if let Some(html) =
+                    html.filter(|html| html.len() as u64 > STORE_PREPARE_BYTES)
+                {
+                    // A plain alternative avoids converting the large HTML
+                    // to Markdown, but import still checks its formatting.
+                    let plain = parts.as_ref().and_then(Self::plain_draft_part);
+                    if let Some(plain) =
+                        plain.filter(|_| !fell_render::html_has_uneditable_draft_formatting(html))
+                    {
+                        let end = plain.floor_char_boundary(STORE_PREPARE_BYTES as usize);
+                        (Some(plain[..end].to_owned()), None)
                     } else {
-                        let body = Self::editable_draft_text(parts.as_ref(), fallback.as_deref());
-                        let snippet = if body.is_none() {
-                            html.map(|html| {
-                                crate::imap::rfc822::html_snippet_text(html)
-                                    .map(|text| crate::imap::rfc822::cap_snippet(&text).to_owned())
-                                    .unwrap_or_default()
-                            })
-                        } else {
-                            None
-                        };
-                        (body, snippet)
+                        (None, Some(row.get(7)?))
+                    }
+                } else {
+                    let body = Self::editable_draft_text(parts.as_ref(), fallback.as_deref());
+                    let snippet = if body.is_none() {
+                        html.map(|html| {
+                            crate::imap::rfc822::html_snippet_text(html)
+                                .map(|text| crate::imap::rfc822::cap_snippet(&text).to_owned())
+                                .unwrap_or_default()
+                        })
+                    } else {
+                        None
                     };
+                    (body, snippet)
+                };
                 out.insert(
                     thread.clone(),
                     SyncedDraftPreview {

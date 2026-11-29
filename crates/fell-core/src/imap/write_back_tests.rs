@@ -5918,6 +5918,14 @@ fn server_draft_marker_tracks_the_latest_revision_after_close_and_restart() {
         "exhausted retries turn the marker red"
     );
 
+    queue_draft_body(&hub, "First revision of the retry");
+    queue_draft_body(&hub, "Latest draft");
+    assert_eq!(
+        marker(),
+        (true, false),
+        "restoring the failed text retries it without hiding the marker"
+    );
+
     fx.server.writes.lock().unwrap().refuse_append = false;
     queue_draft_body(&hub, "Retried draft");
     assert_eq!(marker(), (true, false), "a new edit retries a failed draft");
@@ -5988,12 +5996,12 @@ fn a_large_html_only_server_draft_uses_its_stored_snippet() {
 #[test]
 fn a_large_html_alternative_keeps_the_editable_plain_preview() {
     let fx = draft_fixture(Store::open_in_memory().unwrap());
-    let html = format!(
-        "<p>{}</p>",
-        "x".repeat(crate::store::STORE_PREPARE_BYTES as usize)
-    );
+    let limit = crate::store::STORE_PREPARE_BYTES as usize;
+    let heading = "# Editable text";
+    let plain = format!("{heading} {}é", "x".repeat(limit - heading.len() - 2));
+    let html = format!("<p>{}</p>", "x".repeat(limit));
     let mime = format!(
-        "From: Reader <c@x>\r\nSubject: Multipart draft\r\nMessage-ID: <multipart-draft@x>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\n# Editable text\r\n--alt\r\nContent-Type: text/html\r\n\r\n{html}\r\n--alt--\r\n"
+        "From: Reader <c@x>\r\nSubject: Multipart draft\r\nMessage-ID: <multipart-draft@x>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{plain}\r\n--alt\r\nContent-Type: text/html\r\n\r\n{html}\r\n--alt--\r\n"
     );
     fx.deliver(SERVER_DRAFTS, 1, mime.into_bytes());
     fx.sync();
@@ -6002,8 +6010,49 @@ fn a_large_html_alternative_keeps_the_editable_plain_preview() {
         .store
         .synced_draft_previews(&fx.account.id, SERVER_DRAFTS, std::slice::from_ref(&thread))
         .unwrap();
-    assert_eq!(previews[&thread].body.trim(), "# Editable text");
+    assert!(previews[&thread].body.starts_with(heading));
+    assert_eq!(previews[&thread].body.len(), limit - 1);
+    assert!(!previews[&thread].body.contains('é'));
     assert_eq!(previews[&thread].html_snippet, None);
+    let draft = fx
+        .account_config()
+        .import_server_draft(&fx.store, &thread, "multipart-draft")
+        .unwrap();
+    let stored = fx.store.load_compose(&draft).unwrap().unwrap();
+    assert!(stored.body.trim_end().ends_with('é'));
+}
+
+#[test]
+fn a_large_uneditable_html_alternative_keeps_the_stored_preview() {
+    let fx = draft_fixture(Store::open_in_memory().unwrap());
+    let padding = "x".repeat(crate::store::STORE_PREPARE_BYTES as usize);
+    let mime = format!(
+        "From: Reader <c@x>\r\nSubject: Multipart table\r\nMessage-ID: <multipart-table@x>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\nPlain alternative.\r\n--alt\r\nContent-Type: text/html\r\n\r\n<p>{padding}</p><table><tr><td>West</td></tr></table>\r\n--alt--\r\n"
+    );
+    fx.deliver(SERVER_DRAFTS, 1, mime.into_bytes());
+    fx.sync();
+    fx.store
+        .connection()
+        .execute(
+            "UPDATE messages SET snippet = 'Stored preview' WHERE message_id = 'multipart-table@x'",
+            [],
+        )
+        .unwrap();
+    let thread = fx.thread(SERVER_DRAFTS, "Multipart table");
+    let previews = fx
+        .store
+        .synced_draft_previews(&fx.account.id, SERVER_DRAFTS, std::slice::from_ref(&thread))
+        .unwrap();
+    assert_eq!(
+        previews[&thread].html_snippet.as_deref(),
+        Some("Stored preview")
+    );
+    assert!(previews[&thread].body.is_empty());
+    assert!(matches!(
+        fx.account_config()
+            .import_server_draft(&fx.store, &thread, "multipart-table"),
+        Err(crate::Error::DraftFormattingUnavailable)
+    ));
 }
 
 #[test]
