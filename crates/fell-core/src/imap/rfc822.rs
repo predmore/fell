@@ -1027,6 +1027,25 @@ pub(super) fn reply_to_from_header(raw: &[u8]) -> Option<Vec<Address>> {
         .then(|| address_list(parsed.reply_to()))
 }
 
+/// A complete header-fields response can prove Date is missing or invalid.
+pub(super) fn copy_date_header(raw: &[u8]) -> Option<(Option<i64>, bool)> {
+    if raw == b"\r\n" {
+        return Some((None, false));
+    }
+    if !raw.ends_with(b"\r\n\r\n") {
+        return None;
+    }
+    let parsed = MessageParser::new().parse_headers(raw)?;
+    let has_field = parsed.headers().iter().any(|header| {
+        header.raw_name().eq_ignore_ascii_case("Date")
+            || header.raw_name().eq_ignore_ascii_case("List-Id")
+    });
+    has_field.then(|| {
+        let date = parsed.date().and_then(|date| valid_date(&date));
+        (date, list_id_header(&parsed).is_some())
+    })
+}
+
 fn address_list(list: Option<mail_parser::AddressList<'_>>) -> Vec<Address> {
     let Some(list) = list else {
         return Vec::new();
