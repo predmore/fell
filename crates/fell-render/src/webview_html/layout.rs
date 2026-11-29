@@ -38,6 +38,7 @@ pub(super) struct Estimate {
     grouped: Option<GroupedLayouts>,
     pub author_colors: bool,
     pub native_body_inset: bool,
+    root_decimal_digits: u32,
 }
 
 #[derive(Debug)]
@@ -74,6 +75,7 @@ impl Estimate {
         metrics: TextMetrics,
         author_background: bool,
         mapped_history: bool,
+        root_decimal_digits: u32,
     ) -> Self {
         let mut styles = LayoutStyles::from_document(layout_dom);
         let elements = layout_dom
@@ -142,6 +144,7 @@ impl Estimate {
             }),
             author_colors,
             native_body_inset,
+            root_decimal_digits,
         }
     }
 
@@ -235,6 +238,7 @@ impl Estimate {
             body_inset,
             native_line_height: (native_line && !self.author_colors)
                 .then(|| super::reader_line_height(font_size)),
+            root_decimal_digits: self.root_decimal_digits,
         };
         let collapsed = native_line && !self.collapsed_layouts.is_empty();
         let layouts = if collapsed {
@@ -1420,7 +1424,13 @@ struct Flow {
     reader_spacer: Option<bool>,
     reader_margin_top: Option<ReaderMarginTop>,
     reader_paragraph_bottom: Option<bool>,
-    reader_list_indent: bool,
+    reader_list_indent: Option<ReaderListIndent>,
+}
+
+#[derive(Debug)]
+enum ReaderListIndent {
+    Root,
+    Local(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -1430,6 +1440,7 @@ struct MeasureStyle {
     font_scale: f32,
     body_inset: bool,
     native_line_height: Option<f32>,
+    root_decimal_digits: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1869,10 +1880,11 @@ impl Layout {
             .flatten();
         let following_item = name == "li" && before.is_some_and(|before| before.name() == "li");
         let list_after_prose = list
-            && before.is_some_and(|before| {
-                before.attr("data-fell-reader-prose").is_some()
-                    && (!styles.collapse_history || before.attr("data-fell-folded").is_none())
-            });
+            && (element.attr("data-fell-reader-list-intro").is_some()
+                || before.is_some_and(|before| {
+                    before.attr("data-fell-reader-prose").is_some()
+                        && (!styles.collapse_history || before.attr("data-fell-folded").is_none())
+                }));
         let reader_margin_top = if margin[0].is_some() {
             None
         } else if following_item {
@@ -1907,8 +1919,18 @@ impl Layout {
         } else {
             [Length::Px(if cell { 1. } else { 0. }); 4]
         };
-        let reader_list_indent =
-            element.attr("data-fell-reader-compact-list").is_some() && padding[3].is_none();
+        let reader_list_indent = if padding[3].is_some() {
+            None
+        } else if element.attr("data-fell-reader-root-list").is_some() {
+            Some(ReaderListIndent::Root)
+        } else if element.attr("data-fell-reader-compact-list").is_some() {
+            Some(ReaderListIndent::Local(0))
+        } else {
+            element
+                .attr("data-fell-reader-decimal")
+                .and_then(|digits| digits.parse().ok())
+                .map(ReaderListIndent::Local)
+        };
         let padding = std::array::from_fn(|edge| padding[edge].unwrap_or(default_padding[edge]));
         // The themed reader gives these author spacers a native paragraph gap.
         let empty_paragraph = styles.collapse_history
@@ -2370,8 +2392,18 @@ impl Flow {
             [ZERO; 4]
         } else {
             let mut padding = self.padding;
-            if self.reader_list_indent && style.native_line_height.is_some() {
-                padding[3] = Length::Px(super::READER_LIST_INDENT);
+            if let Some(indent) = &self.reader_list_indent
+                && style.native_line_height.is_some()
+            {
+                let digits = match indent {
+                    ReaderListIndent::Root => style.root_decimal_digits,
+                    ReaderListIndent::Local(digits) => *digits,
+                };
+                padding[3] = Length::Px(super::reader_decimal_indent(
+                    digits,
+                    // Like prose advances, this estimates the UI font before WebKit shapes it.
+                    self.border.font_size(style) * 0.6,
+                ));
             }
             padding
         }
@@ -2959,6 +2991,7 @@ fn height_estimates_cap_image_hints_and_total_layout() {
                     font_scale: 1.,
                     body_inset: true,
                     native_line_height: None,
+                    root_decimal_digits: 0,
                 }
             )
             .outer_height(),

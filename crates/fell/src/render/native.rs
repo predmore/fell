@@ -694,6 +694,7 @@ pub struct ListMarkerFont<'a> {
     style: gpui::TextStyle,
     mono_family: Option<SharedString>,
     top_level_width: f32,
+    decimal_cell: Option<f32>,
 }
 
 impl<'a> ListMarkerFont<'a> {
@@ -708,6 +709,7 @@ impl<'a> ListMarkerFont<'a> {
             style,
             mono_family: mono_family.map(|family| SharedString::from(family.to_owned())),
             top_level_width: LIST_MIN_MARKER_PX,
+            decimal_cell: None,
         }
     }
 
@@ -721,11 +723,21 @@ impl<'a> ListMarkerFont<'a> {
         }
     }
 
+    pub(crate) fn with_reader_decimal_lists(&self, enabled: bool) -> Self {
+        Self {
+            decimal_cell: enabled.then(|| self.width(&"0".into())),
+            ..self.clone()
+        }
+    }
+
     fn with_size(&self, font_size: Pixels) -> Self {
         let mut style = self.style.clone();
         style.font_size = font_size.into();
         Self {
             style,
+            decimal_cell: self
+                .decimal_cell
+                .map(|cell| f32::from(font_size) / f32::from(self.size()) * cell),
             ..self.clone()
         }
     }
@@ -736,11 +748,23 @@ impl<'a> ListMarkerFont<'a> {
 
     fn width(&self, label: &SharedString) -> f32 {
         let run = self.style.to_run(label.len());
-        self.window
+        let width: f32 = self
+            .window
             .text_system()
             .shape_line(label.clone(), self.size(), &[run], None)
             .width
-            .into()
+            .into();
+        if let Some(cell) = self.decimal_cell
+            && let Some(number) = label.strip_suffix('.')
+            && !number.is_empty()
+            && number.bytes().all(|digit| digit.is_ascii_digit())
+        {
+            width.max(
+                fell_render::reader_decimal_indent(number.len() as u32, cell) - LIST_MARKER_GAP_PX,
+            )
+        } else {
+            width
+        }
     }
 }
 
@@ -1152,7 +1176,7 @@ fn render_block(
 
 const QUOTE_RULE_PX: f32 = 3.;
 const QUOTE_INSET_PX: f32 = QUOTE_RULE_PX + 16.;
-const LIST_MARKER_GAP_PX: f32 = 6.;
+const LIST_MARKER_GAP_PX: f32 = fell_render::READER_MARKER_GAP;
 const LIST_MIN_MARKER_PX: f32 = fell_render::READER_LIST_INDENT - LIST_MARKER_GAP_PX;
 const LIST_BULLETS: [&str; 3] = ["•", "◦", "▪"];
 
