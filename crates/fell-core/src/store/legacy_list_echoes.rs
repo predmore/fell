@@ -507,8 +507,8 @@ fn stage_pair(
             && parents_may_be_copies(
                 conn,
                 account,
-                sent.headers.in_reply_to.as_ref().map(MessageId::as_str),
-                list.headers.in_reply_to.as_ref().map(MessageId::as_str),
+                sent.headers.parent_ids().next().map(MessageId::as_str),
+                list.headers.parent_ids().next().map(MessageId::as_str),
             )?)
     {
         return Ok(false);
@@ -866,10 +866,22 @@ mod tests {
 
     #[test]
     fn legacy_echoes_leave_a_join_when_its_two_direct_parents_may_be_copies() {
-        for parent_arrives_later in [false, true] {
+        for (parent_arrives_later, references_only) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("snapshot.sqlite");
-            let (account, source) = make_snapshot(&path, false);
+            let (account, mut source) = make_snapshot(&path, false);
+            if references_only {
+                let raw = source
+                    .copies
+                    .get_mut(&RemoteId("imap:1:3:INBOX".into()))
+                    .unwrap();
+                *raw = std::str::from_utf8(raw)
+                    .unwrap()
+                    .replace("In-Reply-To: <patch-list@x>\r\n", "")
+                    .into_bytes();
+            }
             let store = Store::open(&path).unwrap();
             let direct = parent(&account.id, "patch@x", 1);
             let mut listed = parent(&account.id, "patch-list@x", 4);

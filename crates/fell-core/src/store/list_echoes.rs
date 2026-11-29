@@ -757,21 +757,32 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
         else {
             continue;
         };
-        let mut parents = |id| -> Result<(Option<String>, String)> {
+        let mut parents = |id| -> Result<Vec<MessageId>> {
             Ok(
                 source_parents.query_row(params![account.as_str(), id], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                    let parent: Option<String> = row.get(0)?;
+                    let references: String = row.get(1)?;
+                    Ok(parent_ids(parent.as_deref(), &references))
                 })?,
             )
         };
-        let (keeper_parent, keeper_refs) = parents(&keeper_id)?;
-        let (alias_parent, alias_refs) = parents(&alias_id)?;
+        let keeper_parents = parents(&keeper_id)?;
+        let alias_parents = parents(&alias_id)?;
+        let closest = |parents: &[MessageId]| {
+            if historical {
+                parents.first().cloned()
+            } else {
+                None
+            }
+        };
+        let keeper_parent = closest(&keeper_parents);
+        let alias_parent = closest(&alias_parents);
         match compatible(
             conn,
             account,
             [&keeper_id, &alias_id],
-            parent_ids(keeper_parent.as_deref(), &keeper_refs),
-            parent_ids(alias_parent.as_deref(), &alias_refs),
+            keeper_parents,
+            alias_parents,
         )? {
             Some(dependencies) if !dependencies.is_empty() => {
                 record_dependencies(conn, account, &alias_id, &dependencies)?;
@@ -782,8 +793,8 @@ pub(super) fn recheck(conn: &Connection, account: &AccountId) -> Result<bool> {
                 && super::legacy_list_echoes::parents_may_be_copies(
                     conn,
                     account,
-                    keeper_parent.as_deref(),
-                    alias_parent.as_deref(),
+                    keeper_parent.as_ref().map(MessageId::as_str),
+                    alias_parent.as_ref().map(MessageId::as_str),
                 )? => {}
             None => {
                 if !split_echo(
