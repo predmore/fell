@@ -688,7 +688,7 @@ pub(crate) fn reading_measure(ui_px: f32) -> f32 {
 pub struct ListMarkerFont<'a> {
     window: &'a Window,
     style: gpui::TextStyle,
-    mono_family: Option<&'a str>,
+    mono_family: Option<SharedString>,
     top_level_width: f32,
 }
 
@@ -702,7 +702,7 @@ impl<'a> ListMarkerFont<'a> {
         Self {
             window,
             style,
-            mono_family,
+            mono_family: mono_family.map(|family| SharedString::from(family.to_owned())),
             top_level_width: LIST_MIN_MARKER_PX,
         }
     }
@@ -954,26 +954,14 @@ fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyE
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(render_inlines(
-                    inlines,
-                    palette,
-                    allow_remote,
-                    gallery,
-                    layout,
-                ))
+                .children(render_inlines(inlines, context, layout))
                 .into_any_element()
         }
         Block::Paragraph { inlines } => div()
             .flex()
             .flex_col()
             .gap_2()
-            .children(render_inlines(
-                inlines,
-                palette,
-                allow_remote,
-                gallery,
-                layout,
-            ))
+            .children(render_inlines(inlines, context, layout))
             .into_any_element(),
         Block::Small { blocks } => {
             let quiet = Palette {
@@ -1067,7 +1055,7 @@ fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyE
                         .px_3()
                         .py_2()
                         .rounded(px(4.))
-                        .child(PreText::new(text, markers.mono_family)),
+                        .child(PreText::new(text, markers.mono_family.clone())),
                 ),
             )
             .into_any_element(),
@@ -1082,7 +1070,7 @@ fn render_block(block: &Block, context: BlockPaint, layout: BlockColumn) -> AnyE
                         .px_3()
                         .py_2()
                         .rounded(px(4.))
-                        .child(PreText::large(text, markers.mono_family)),
+                        .child(PreText::large(text, markers.mono_family.clone())),
                 ),
             )
             .into_any_element(),
@@ -1810,11 +1798,14 @@ const CODE_PAD: &str = "\u{202F}";
 
 fn render_inlines(
     inlines: &[Inline],
-    palette: &Palette,
-    allow_remote: bool,
-    gallery: &ImageGallery,
+    context: BlockPaint<'_>,
     layout: BlockColumn,
 ) -> Vec<AnyElement> {
+    let BlockPaint {
+        palette,
+        allow_remote,
+        ..
+    } = context;
     if let Some(line) = blocked_image_line(inlines, allow_remote) {
         return vec![
             layout
@@ -1834,7 +1825,7 @@ fn render_inlines(
             && let Some((end, alts)) = image_run(inlines, at)
             && alts.len() >= 2
         {
-            flush_text(&mut text, &mut ranges, palette, layout, source, &mut out);
+            flush_text(&mut text, &mut ranges, context, layout, source, &mut out);
             out.push(
                 layout
                     .prose(div().child(blocked_label(&alts, palette)))
@@ -1846,9 +1837,7 @@ fn render_inlines(
         walk_inlines(
             &inlines[at..at + 1],
             &plain,
-            palette,
-            allow_remote,
-            gallery,
+            context,
             layout,
             source,
             &mut text,
@@ -1857,7 +1846,7 @@ fn render_inlines(
         );
         at += 1;
     }
-    flush_text(&mut text, &mut ranges, palette, layout, source, &mut out);
+    flush_text(&mut text, &mut ranges, context, layout, source, &mut out);
     if out.is_empty() {
         out.push(div().into_any_element());
     }
@@ -1868,9 +1857,7 @@ fn render_inlines(
 fn walk_inlines(
     inlines: &[Inline],
     mark: &Mark,
-    palette: &Palette,
-    allow_remote: bool,
-    gallery: &ImageGallery,
+    context: BlockPaint<'_>,
     layout: BlockColumn,
     source: usize,
     text: &mut String,
@@ -1893,50 +1880,17 @@ fn walk_inlines(
             Inline::Emphasis(children) => {
                 let mut next = mark.clone();
                 next.emphasis = true;
-                walk_inlines(
-                    children,
-                    &next,
-                    palette,
-                    allow_remote,
-                    gallery,
-                    layout,
-                    source,
-                    text,
-                    ranges,
-                    out,
-                );
+                walk_inlines(children, &next, context, layout, source, text, ranges, out);
             }
             Inline::Strike(children) => {
                 let mut next = mark.clone();
                 next.strike = true;
-                walk_inlines(
-                    children,
-                    &next,
-                    palette,
-                    allow_remote,
-                    gallery,
-                    layout,
-                    source,
-                    text,
-                    ranges,
-                    out,
-                );
+                walk_inlines(children, &next, context, layout, source, text, ranges, out);
             }
             Inline::Strong(children) => {
                 let mut next = mark.clone();
                 next.strong = true;
-                walk_inlines(
-                    children,
-                    &next,
-                    palette,
-                    allow_remote,
-                    gallery,
-                    layout,
-                    source,
-                    text,
-                    ranges,
-                    out,
-                );
+                walk_inlines(children, &next, context, layout, source, text, ranges, out);
             }
             Inline::Link { href, children } => {
                 let mut next = mark.clone();
@@ -1944,22 +1898,18 @@ fn walk_inlines(
                     source: inline as *const Inline as usize,
                     target,
                 });
-                walk_inlines(
-                    children,
-                    &next,
-                    palette,
-                    allow_remote,
-                    gallery,
-                    layout,
-                    source,
-                    text,
-                    ranges,
-                    out,
-                );
+                walk_inlines(children, &next, context, layout, source, text, ranges, out);
             }
             Inline::Image { source: image, alt } => {
-                flush_text(text, ranges, palette, layout, source, out);
-                out.push(image_el(image, alt, palette, allow_remote, gallery, layout));
+                flush_text(text, ranges, context, layout, source, out);
+                out.push(image_el(
+                    image,
+                    alt,
+                    context.palette,
+                    context.allow_remote,
+                    context.gallery,
+                    layout,
+                ));
             }
         }
     }
@@ -1976,7 +1926,7 @@ fn push_text(text: &mut String, ranges: &mut Vec<(Range<usize>, Mark)>, value: &
 fn flush_text(
     text: &mut String,
     ranges: &mut Vec<(Range<usize>, Mark)>,
-    palette: &Palette,
+    context: BlockPaint<'_>,
     layout: BlockColumn,
     source: usize,
     out: &mut Vec<AnyElement>,
@@ -1988,7 +1938,12 @@ fn flush_text(
         .drain(..)
         .map(|(range, mark)| (range.len(), mark))
         .collect();
-    let mut element = MailText::new(SharedString::from(std::mem::take(text)), runs, *palette);
+    let mut element = MailText::new(
+        SharedString::from(std::mem::take(text)),
+        runs,
+        *context.palette,
+        context.markers.mono_family.clone(),
+    );
     if layout.links && !element.links.is_empty() {
         // The source inlines belong to the cached document. Images can
         // split the same paragraph into several separate text elements.
@@ -2031,7 +1986,7 @@ pub(crate) fn plain_text(
     if at < text.len() {
         runs.push((text.len() - at, Mark::default()));
     }
-    let mut element = MailText::new(text.text.clone(), runs, palette);
+    let mut element = MailText::new(text.text.clone(), runs, palette, None);
     if live && !element.links.is_empty() {
         element.id = Some(ElementId::named_usize("plain-mail-text", block));
     }
@@ -2462,6 +2417,7 @@ struct MailText {
     links: Vec<LinkSpan>,
     rtl: bool,
     palette: Palette,
+    mono_family: Option<SharedString>,
     wrapped: Rc<RefCell<Rc<WrappedMail>>>,
     line_height: Pixels,
     font_size: Pixels,
@@ -2469,7 +2425,12 @@ struct MailText {
 }
 
 impl MailText {
-    fn new(text: SharedString, runs: Vec<(usize, Mark)>, palette: Palette) -> Self {
+    fn new(
+        text: SharedString,
+        runs: Vec<(usize, Mark)>,
+        palette: Palette,
+        mono_family: Option<SharedString>,
+    ) -> Self {
         let links = link_spans(&runs);
         Self {
             id: None,
@@ -2479,6 +2440,7 @@ impl MailText {
             text,
             runs,
             palette,
+            mono_family,
             wrapped: Rc::default(),
             line_height: px(0.),
             font_size: px(0.),
@@ -2524,6 +2486,8 @@ impl Element for MailText {
             .to_pixels(font_size.into(), window.rem_size());
         self.line_height = line_height;
         self.font_size = font_size;
+        let preferred = self.mono_family.as_ref().map(SharedString::as_str);
+        let mut code_family = None;
         self.text_runs = self
             .runs
             .iter()
@@ -2533,7 +2497,9 @@ impl Element for MailText {
                     style = style.highlight(highlight);
                 }
                 if mark.mono {
-                    style.font_family = CODE_FONT.into();
+                    style.font_family = code_family
+                        .get_or_insert_with(|| code_font(window, base.font(), preferred).family)
+                        .clone();
                 }
                 style.to_run(*len)
             })
@@ -2951,10 +2917,10 @@ struct PreText {
 }
 
 impl PreText {
-    fn new(text: &str, mono_family: Option<&str>) -> Self {
+    fn new(text: &str, mono_family: Option<SharedString>) -> Self {
         Self {
             text: SharedString::from(text.to_string()),
-            mono_family: mono_family.map(|family| SharedString::from(family.to_owned())),
+            mono_family,
             rows: Rc::default(),
             style: None,
             grow: 0.,
@@ -2962,7 +2928,7 @@ impl PreText {
     }
 
     /// [`LARGE_CODE_GROW_PX`] over the body size, with room between lines.
-    fn large(text: &str, mono_family: Option<&str>) -> Self {
+    fn large(text: &str, mono_family: Option<SharedString>) -> Self {
         Self {
             grow: LARGE_CODE_GROW_PX,
             ..Self::new(text, mono_family)
@@ -2972,7 +2938,7 @@ impl PreText {
 
 /// The generic GPUI fallback may be proportional. Try the desktop's
 /// configured monospace face and other installed monospace families first.
-fn pre_font(window: &Window, mut font: gpui::Font, preferred: Option<&str>) -> gpui::Font {
+fn code_font(window: &Window, mut font: gpui::Font, preferred: Option<&str>) -> gpui::Font {
     let text = window.text_system();
     for family in preferred.into_iter().chain([
         CODE_FONT,
@@ -3026,7 +2992,7 @@ impl Element for PreText {
         _: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let style = window.text_style();
-        let font = pre_font(
+        let font = code_font(
             window,
             style.font(),
             self.mono_family.as_ref().map(SharedString::as_str),

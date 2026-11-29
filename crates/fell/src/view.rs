@@ -12317,7 +12317,7 @@ struct WebHeaderAction {
 
 fn expanded_message_header(
     theme: &Theme,
-    message: &ConvMessage,
+    (message, snoozed_folder): (&ConvMessage, bool),
     columns: ReaderColumns,
     status: Option<ReaderStatusSlot<'_>>,
     marker: GroupingMarker<'_>,
@@ -12375,11 +12375,25 @@ fn expanded_message_header(
         )
     });
     let short_wake = || {
-        let text = crate::model::snooze::toast_time(now, message.wake_at?);
+        let at = message.wake_at?;
+        let (prefix, text, font_size) = if snoozed_folder {
+            (
+                "Until",
+                crate::model::snooze::toast_time(now, at),
+                theme.ui_px - 1.,
+            )
+        } else {
+            (
+                "Snoozed ·",
+                crate::model::snooze::compact_header_time(now, at),
+                (theme.ui_px - 2.).max(11.),
+            )
+        };
+        let style = conversation_line_style(window, theme, px(font_size));
         shape_ui_line(
             window,
             &style,
-            &format!("Until {text}"),
+            &format!("{prefix} {text}"),
             FontWeight::NORMAL,
             Some(theme.dimmed),
         )
@@ -12559,6 +12573,9 @@ fn expanded_message(
         .then(|| reader_folder_caption(&message.folders, columns.card.width, theme, window))
         .flatten();
     let metadata_below = message.recipients.is_some() || folder_only.is_some();
+    let snoozed_folder = session.list_folder == fell_core::store::SNOOZED
+        && session.search.is_none()
+        && session.list_label.is_none();
     let dim = theme.dimmed;
     div()
         .id(id)
@@ -12596,7 +12613,7 @@ fn expanded_message(
         })
         .child(expanded_message_header(
             theme,
-            message,
+            (message, snoozed_folder),
             columns,
             status.filter(|_| message.recipients.is_none()),
             marker,
@@ -19422,7 +19439,7 @@ mod tests {
                     let header = window.with_text_style(text_style, |window| {
                         super::expanded_message_header(
                             &theme,
-                            &message,
+                            (&message, false),
                             ReaderColumns::split(600., theme.ui_px),
                             None,
                             super::GroupingMarker::default(),
