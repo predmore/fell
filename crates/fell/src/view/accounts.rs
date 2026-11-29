@@ -2706,7 +2706,7 @@ pub(super) mod tests {
                     assert_eq!(inbox.open_thread.as_ref(), Some(&selected));
                     let subject = inbox.shown_subject();
                     inbox.painted_reader = Some(super::super::ReaderLayout {
-                        columns: super::super::ReaderColumns::split(740.),
+                        columns: super::super::ReaderColumns::split(740., 15.),
                         left: 430.,
                         focus: 0.,
                         message_cursor: inbox.session.message_cursor,
