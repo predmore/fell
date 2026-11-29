@@ -16771,7 +16771,7 @@ mod tests {
     #[test]
     fn undo_reuses_departures_on_the_first_frame_after_the_picker_hold() {
         use super::{
-            Drawn, ListChange, ListKey, ListRead, ListShift, ROW_PX, ReadIntent, ThreadGhost,
+            Drawn, ListChange, ListRead, ListShift, ROW_PX, ReadIntent, ThreadGhost, row_key,
         };
 
         let (mut app, inbox) = pending_inbox();
@@ -16862,11 +16862,8 @@ mod tests {
                     }),
                     ReadIntent {
                         changed: true,
-                        select: Some(ListKey {
-                            date_unix: 0,
-                            thread_id: "first".into(),
-                        }),
-                        restored: vec!["first".into(), "second".into()],
+                        select: Some(row_key(&old[0])),
+                        restored: old[..2].iter().map(|row| row_key(row).thread_id).collect(),
                         ..ReadIntent::default()
                     },
                     false,
