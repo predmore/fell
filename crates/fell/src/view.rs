@@ -3108,6 +3108,7 @@ impl Inbox {
         self.activity_motion.settle();
         self.settings_view.settle();
         self.settle_search_match();
+        self.search_view.image_key_fade = None;
         if let Some(y) = settled.list {
             self.set_list_offset(y);
         }
@@ -5729,6 +5730,11 @@ impl Inbox {
             label: self.session.label_scope.clone(),
             pane: self.session.pane,
             searching: self.session.search.is_some(),
+            search_editing: self
+                .session
+                .search
+                .as_ref()
+                .is_some_and(|search| search.editing),
             search_generation: self.session.search_generation,
             overlay: self.session.overlay.clone(),
             settings_page: (self.session.overlay == Overlay::Settings)
@@ -5760,6 +5766,7 @@ impl Inbox {
             label: label_before,
             pane: pane_before,
             searching,
+            search_editing,
             search_generation,
             overlay,
             settings_page,
@@ -5860,6 +5867,15 @@ impl Inbox {
             self.motion.finish_empty_list_entry();
         }
         let search_changed = self.after_search_step(&step, searching, search_generation, cx);
+        if search_editing
+            && self
+                .session
+                .search
+                .as_ref()
+                .is_some_and(|search| !search.editing)
+        {
+            self.fade_search_image_keys();
+        }
         if self.open_thread.is_some() && self.open_thread == self.session.cursor_id {
             if step.reveal_attachment {
                 self.reveal_selected_attachment();
@@ -6625,13 +6641,21 @@ impl Inbox {
         self.session.cursor_id = Some(id);
         self.session.pane = Pane::List;
         if let Some(search) = self.session.search.as_mut() {
-            search.editing = false;
+            let was_editing = std::mem::replace(&mut search.editing, false);
             self.session.remember_search();
+            if was_editing {
+                self.fade_search_image_keys();
+            }
         }
         if changed || self.first_preview != FirstPreview::Off {
             self.request_messages(true, cx);
         }
         self.scroll_list_to_cursor();
+    }
+
+    fn fade_search_image_keys(&mut self) {
+        let now = self.motion.clock.now();
+        self.search_view.image_key_fade = self.motion.motion.start(motion::FADE, now);
     }
 }
 
@@ -6907,7 +6931,7 @@ impl Render for Inbox {
         });
         let first_preview_layout = self.first_preview_layout(panes.1);
         let mut held_header = None;
-        let anchor = if viewing_note {
+        let mut anchor = if viewing_note {
             // Keep the note's top while message bodies finish loading.
             if self.motion.conv_glide.is_none() {
                 self.conv_scroll
@@ -7013,6 +7037,34 @@ impl Render for Inbox {
             }
             HashMap::new()
         };
+        if reader_current
+            && preview_current
+            && self.conv_layout_current
+            && held_header.is_none()
+            && anchor.is_some_and(|anchor| {
+                anchor.index == self.session.message_cursor
+                    && anchor.y == px(0.)
+                    && anchor.body_scroll.is_none()
+            })
+            && self
+                .session
+                .messages
+                .get(self.session.message_cursor)
+                .and_then(|message| web.get(&message.id))
+                .is_some_and(web_mail::Frame::opening_web)
+            && let Some(placeholder) = ScrollAnchor::capture_message(
+                &self.conv_scroll,
+                self.session.message_cursor,
+                usize::from(self.conv_note_slot),
+            )
+            && placeholder.y > px(0.)
+            && let Some(slide) = self.motion.motion.start(motion::PANE, now)
+        {
+            // Ease the default header landing from the painted placeholder
+            // when the arriving Web body first makes room for it.
+            self.body_landing = Some((self.conv_scroll.bounds().top() + placeholder.y, slide));
+            anchor = self.growing_body_landing(now);
+        }
         let image_notice = if reader_current
             && preview_current
             && panes.1
@@ -7191,6 +7243,11 @@ impl Render for Inbox {
             preview_current,
             quiet_preview: self.quiet_search_preview(),
             match_line: self.search_match_frame(now, preview_current),
+            image_key_alpha: self
+                .search_view
+                .image_key_fade
+                .as_ref()
+                .map(|fade| fade.progress(now)),
             leaving: self.waiting_all_reader.as_ref().map(|reader| {
                 let dim = motion::progress(reader.dim.as_ref(), now);
                 (reader.snapshot.clone(), motion::lerp(1., 0.65, dim))
@@ -7486,7 +7543,8 @@ impl Render for Inbox {
         });
         let warm = self.warm_layer(width, panes, animating || opening_pending, window, cx);
         let subject = self.shown_subject();
-        let cached_preview = self.search_preview_for(panes, animating || refreshing_body, &subject);
+        let cached_preview =
+            self.search_preview_for(panes, animating || refreshing_body, &subject, &conv.web);
         let cached_search_rows = self.search_rows_for(animating);
         let background = theme.background;
         let leaving_banner = self.motion.leaving_banner(now);
@@ -7826,6 +7884,7 @@ struct ConvFrame {
     preview_current: bool,
     quiet_preview: bool,
     match_line: search::MatchLineFrame,
+    image_key_alpha: Option<f32>,
     leaving: Option<(Rc<LeavingReader>, f32)>,
     /// The reader's text selection, its highlight colour and motion.
     selection: Option<(crate::render::ReaderSelection, (u32, u32), motion::Motion)>,
@@ -9915,6 +9974,7 @@ struct StepBefore {
     label: Option<String>,
     pane: Pane,
     searching: bool,
+    search_editing: bool,
     search_generation: u64,
     overlay: Overlay,
     settings_page: Option<crate::model::settings::Page>,
@@ -13472,11 +13532,19 @@ fn expanded_message(
                         &message.id,
                         (
                             live.0,
-                            (live.0
-                                && frame.preview_current
+                            ((live.0 && frame.preview_current || session.search.is_some())
                                 && web_mail::reading_key_target(session)
                                     == Some(message.id.as_str()))
-                            .then_some(&session.keymap),
+                            .then(|| web_mail::PromptKeys {
+                                keymap: &session.keymap,
+                                search_alpha: session.search.as_ref().map(|search| {
+                                    if search.editing {
+                                        0.
+                                    } else {
+                                        frame.image_key_alpha.unwrap_or(1.)
+                                    }
+                                }),
+                            }),
                         ),
                         columns.card.width,
                         cx,
