@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [test/435-action-clean]
+    branches: [test/435-enter-matched]
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5]
+        sample: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - name: Install headless Wayland runtime
@@ -32,21 +32,27 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: fell-store-bench
-          run-id: 46230953094
+          run-id: 46232231351
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/fell-store-bench
       - uses: actions/download-artifact@v4
         with:
           name: fell-inbox-app
-          run-id: 46230953094
+          run-id: 46232231351
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/fell-inbox-app
       - uses: actions/download-artifact@v4
         with:
           name: fell-inbox-baseline
-          run-id: 46230953094
+          run-id: 46232231351
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/fell-inbox-baseline
+      - uses: actions/download-artifact@v4
+        with:
+          name: fell-inbox-app
+          run-id: 46232958002
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fell-inbox-enter-stall
       - name: Seed the synthetic mailbox
         run: |
           chmod +x "$RUNNER_TEMP/fell-store-bench/fell-bench"
@@ -57,16 +63,20 @@ jobs:
           baseline="$RUNNER_TEMP/fell-inbox-baseline/fell"
           output="$RUNNER_TEMP/fell-inbox-replay"
           fixture="$RUNNER_TEMP/fell-100k.db"
-          chmod +x "$app" "$baseline"
+          stall="$RUNNER_TEMP/fell-inbox-enter-stall/fell"
+          chmod +x "$app" "$baseline" "$stall"
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           lscpu | awk '/^Model name:/ { print }'
           weston --version
           mkdir "$output"
-          echo "Replay binaries and seeder from CI run 46230953094"
+          echo "Replay binaries and seeder from CI run 46232231351"
           python3 -u bench/inbox-replay.py "$baseline" "$fixture" "$output/baseline" \
             --software-ci --search --repeat-actions
           python3 -u bench/inbox-replay.py "$app" "$fixture" "$output/candidate" --software-ci --search \
+            --baseline-trace "$output/baseline/trace.jsonl"
+          echo "Enter-only fault from CI run 46232958002"
+          python3 -u bench/inbox-replay.py "$stall" "$fixture" "$output/enter-stall" --software-ci --search \
             --baseline-trace "$output/baseline/trace.jsonl"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
