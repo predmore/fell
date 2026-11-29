@@ -13,15 +13,20 @@
         /\/\s*0(?:\.0+)?%?\s*\)$/.test(color);
     const cssSpace = /^[\t\n\f\r ]+$/;
     const inlineBoxes = new Set(['inline-block', 'inline-flex', 'inline-grid', 'inline-table']);
+    const layoutBoxes = new Set(['flex', 'inline-flex', 'grid', 'inline-grid']);
+    const caretRuns = [];
     const deadline = performance.now() + 100;
     let remaining = 20000;
     let nodes = 0;
     let previous = null;
     let previousInlineBox = null;
+    let previousItem = null;
     let block = null;
     let pending = '';
     let trailingSpace = false;
     let tableId = 0;
+
+    const layoutItem = (owner, node, outer) => ({owner, node, outer, depth: (outer?.depth ?? 0) + 1});
 
     const readsAsData = table => {
         let dataRows = 0;
@@ -45,12 +50,17 @@
         const tag = element.tagName;
         const hidden = parent.hidden || style.display === 'none' ||
             style.contentVisibility === 'hidden' || Number(style.opacity) === 0;
+        const layout = layoutBoxes.has(style.display) ? {
+            singleFlexLine: style.display.endsWith('flex') && style.flexWrap === 'nowrap',
+            horizontal: style.flexDirection.startsWith('row'),
+        } : style.display === 'contents' ? parent.layout : null;
         const current = {
             box: parent.box, hidden, visible: style.visibility === 'visible' &&
                 !transparent(style.color) && !transparent(style.webkitTextFillColor),
             preserve: /^(pre|pre-wrap|break-spaces)$/.test(style.whiteSpace),
             keepNewlines: style.whiteSpace === 'pre-line', rtl: style.direction === 'rtl',
             block: parent.block, inlineBox: parent.inlineBox, quote: parent.quote,
+            layout, layoutItem: parent.layoutItem,
             list: parent.list, item: parent.item,
             table: parent.table, cell: parent.cell, clipTarget: parent.clipTarget
         };
@@ -68,7 +78,11 @@
         if ((tag === 'TD' || tag === 'TH') && current.table !== null) {
             current.cell = [current.table, element.parentElement.rowIndex, element.cellIndex];
         }
-        if (inlineBoxes.has(style.display)) {
+        if (parent.layout && !hidden && style.display !== 'contents' &&
+            !['BLOCKQUOTE', 'OL', 'UL', 'LI', 'TABLE', 'TD', 'TH'].includes(tag) &&
+            !/^(absolute|fixed)$/.test(style.position)) {
+            current.layoutItem = layoutItem(parent.layout, element, parent.layoutItem);
+        } else if (inlineBoxes.has(style.display)) {
             current.inlineBox = element;
         } else if (!['inline', 'contents', 'ruby', 'ruby-text', 'ruby-base'].includes(style.display)) {
             current.block = element;
@@ -80,7 +94,9 @@
         const cropX = clipsOverflow && /^(hidden|clip|scroll|auto)$/.test(style.overflowX);
         const cropY = clipsOverflow && /^(hidden|clip|scroll|auto)$/.test(style.overflowY);
         const inset = /^inset\(([^()]*)\)$/.exec(style.clipPath);
-        if (style.clipPath && style.clipPath !== 'none' && !inset) current.clipTarget = element;
+        if (style.clipPath && style.clipPath !== 'none' && !inset) {
+            current.clipTarget = {element, pointerDisabled: style.pointerEvents === 'none'};
+        }
         const clip = /^(absolute|fixed)$/.test(style.position)
             && /^rect\(([^,]+), ([^,]+), ([^,]+), ([^)]+)\)$/.exec(style.clip);
         if (!hidden && (cropX || cropY || clip || inset)) {
@@ -114,7 +130,8 @@
     };
     const root = {
         box: [0, 0, width, height], hidden: false, block: body, inlineBox: null,
-        quote: 0, list: 0, item: null, table: null, cell: null, clipTarget: null
+        quote: 0, list: 0, item: null, table: null, cell: null, clipTarget: null,
+        layout: null, layoutItem: null
     };
     if (context(body).hidden) return blocks;
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
@@ -149,29 +166,65 @@
         blocks.push(block);
         previous = ctx.block;
         previousInlineBox = null;
+        previousItem = null;
         if (item) markedItems.add(item);
         pending = '';
         trailingSpace = false;
     };
+    const itemSeparator = (a, b) => {
+        // Keep DOM copy order, using each item's painted row for the separator.
+        if (a.owner.singleFlexLine) return a.owner.horizontal ? ' ' : '\n';
+        const bounds = node => {
+            if (node.nodeType === Node.ELEMENT_NODE) return node.getBoundingClientRect();
+            range.selectNodeContents(node);
+            return range.getBoundingClientRect();
+        };
+        const first = bounds(a.node);
+        const next = bounds(b.node);
+        return first.top < next.bottom && next.top < first.bottom ? ' ' : '\n';
+    };
+    const layoutSeparator = (a, b) => {
+        // Nested layouts can still be siblings in an outer flex or grid.
+        while (a && b && a !== b) {
+            if (a.owner === b.owner) return itemSeparator(a, b);
+            if (a.depth >= b.depth) a = a.outer;
+            else b = b.outer;
+        }
+        return '';
+    };
     const append = (ctx, text, rects, isSpace) => {
         if (previous !== ctx.block) newBlock(ctx);
+        const item = ctx.layoutItem;
+        const separator = layoutSeparator(previousItem, item);
+        if (separator === '\n' || (separator && !pending && !trailingSpace)) pending = separator;
+        previousItem = item;
         // Independent inline boxes can touch with no authored space between them.
         const box = ctx.inlineBox;
         if (!isSpace && !ctx.preserve && !pending && box && previousInlineBox &&
             !box.contains(previousInlineBox) && !previousInlineBox.contains(box)) pending = ' ';
         const value = isSpace && !ctx.preserve ? ' ' : text;
-        block.runs.push({before: pending, text: value, rects, rtl: ctx.rtl});
+        const run = {before: pending, text: value, rects, rtl: ctx.rtl};
+        block.runs.push(run);
         previousInlineBox = isSpace ? null : box;
         pending = '';
         trailingSpace = isSpace && !ctx.preserve;
+        return run;
     };
-    const hitsClip = (element, x, y) => {
-        if (!element) return true;
-        const scroll = x >= window.innerWidth;
-        if (scroll) window.scrollTo({left: x - window.innerWidth / 2, behavior: 'instant'});
-        const hit = document.elementFromPoint(x - window.scrollX, y);
-        if (scroll) window.scrollTo({left: 0, behavior: 'instant'});
-        return hit && element.contains(hit);
+    const hitsClip = (target, x, y) => {
+        if (!target) return true;
+        const left = window.scrollX;
+        const top = window.scrollY;
+        try {
+            if (x - left >= window.innerWidth) {
+                window.scrollTo({left: x - window.innerWidth / 2, behavior: 'instant'});
+            }
+            const hit = document.elementFromPoint(x - window.scrollX, y - window.scrollY);
+            return hit && target.element.contains(hit);
+        } finally {
+            if (window.scrollX !== left || window.scrollY !== top) {
+                window.scrollTo({left, top, behavior: 'instant'});
+            }
+        }
     };
     const measure = (node, start, length, ctx, cluster) => {
         const [left, top, right, bottom] = ctx.box;
@@ -198,28 +251,37 @@
         }
         return {rects, clipped};
     };
-    while (walker.nextNode() && nodes <= 30000 && remaining > 0 && performance.now() < deadline) {
-        const node = walker.currentNode;
-        if (node.nodeType !== Node.TEXT_NODE) {
-            if (node.tagName === 'BR' && context(node).visible &&
-                previous === contexts.get(node.parentElement).block) {
-                // The break belongs to this paragraph, not to its next block.
-                pending += '\n';
-                trailingSpace = false;
+    const spend = () => --remaining >= 0 && performance.now() < deadline;
+    const appendMeasured = (ctx, node, start, text, rects, space) => {
+        const run = append(ctx, text, rects, space);
+        if (!space && rects.length === 1 && text.length > 1 && text.length <= 32) {
+            caretRuns.push({node, start, run});
+        }
+    };
+    const splitWrapped = (ctx, node, start, parts, from, to, measured) => {
+        if (!measured.rects.length) return;
+        if (measured.rects.length === 1 && !measured.clipped) {
+            appendMeasured(ctx, node, start + from, node.data.slice(start + from, start + to),
+                measured.rects, false);
+        } else {
+            // A single rectangle covers a visual run. Only subdivide ranges
+            // that cross a wrap or crop, keeping each grapheme intact.
+            const part = parts.containing((from + to) >> 1);
+            const mid = part.index > from ? part.index : part.index + part.segment.length;
+            if (mid === to) {
+                if (!spend()) return;
+                const {rects} = measure(node, start + from, to - from, ctx, true);
+                if (rects.length) append(ctx, part.segment, rects, false);
+                return;
             }
-            continue;
+            for (const [a, b] of [[from, mid], [mid, to]]) {
+                if (!spend()) break;
+                splitWrapped(ctx, node, start, parts, a, b,
+                    measure(node, start + a, b - a, ctx, false));
+            }
         }
-        const ctx = contexts.get(node.parentElement);
-        const [left, top, right, bottom] = ctx.box;
-        if (!ctx.visible || left >= right || top >= bottom) continue;
-        const text = node.data;
-        if (!text || (cssSpace.test(text) && previous !== ctx.block && !ctx.preserve)) continue;
-        range.selectNodeContents(node);
-        const box = range.getBoundingClientRect();
-        if (box.right <= left || box.left >= right || box.bottom <= top || box.top >= bottom) {
-            if (cssSpace.test(text) && previous === ctx.block && !trailingSpace && !pending) pending = ' ';
-            continue;
-        }
+    };
+    const probeText = (node, ctx, text) => {
         // Iterate Unicode word boundaries (including scripts without spaces).
         // A limit on the input as well as on the output bounds pathological nodes.
         const bounded = text.slice(0, 65536).replace(/[\uD800-\uDBFF]$/, '');
@@ -232,27 +294,114 @@
                 continue;
             }
             for (const {segment, index} of segmenter.segment(match[0])) {
-                if (--remaining < 0 || performance.now() > deadline) break;
+                if (!spend()) break;
                 const isSpace = cssSpace.test(segment);
                 if (isSpace && !ctx.preserve &&
                     (ctx.block !== previous || trailingSpace || pending)) continue;
                 const start = match.index + index;
-                const {rects, clipped} = measure(node, start, segment.length, ctx, false);
+                const measured = measure(node, start, segment.length, ctx, false);
+                const {rects, clipped} = measured;
                 if (!rects.length) {
                     // Collapsed spaces at a soft wrap still separate words.
                     if (isSpace && previous === ctx.block && !trailingSpace && !pending) pending = ' ';
                     continue;
                 }
-                if ((ctx.clipTarget || clipped || rects.length > 1) && !isSpace) {
+                if (ctx.clipTarget) {
                     for (const part of graphemes.segment(segment)) {
-                        if (--remaining < 0 || performance.now() > deadline) break;
+                        if (!spend()) break;
                         const {rects} = measure(node, start + part.index, part.segment.length, ctx, true);
-                        if (rects.length) append(ctx, part.segment, rects, false);
+                        if (rects.length) {
+                            append(ctx, part.segment, rects, isSpace);
+                            if (isSpace && !ctx.preserve) break;
+                        }
                     }
+                } else if ((clipped || rects.length > 1) && !isSpace) {
+                    splitWrapped(ctx, node, start, graphemes.segment(segment), 0, segment.length, measured);
                 } else {
-                    append(ctx, segment, rects, isSpace);
+                    appendMeasured(ctx, node, start, segment, rects, isSpace);
                 }
             }
+        }
+    };
+    while (walker.nextNode() && nodes <= 30000 && remaining > 0 && performance.now() < deadline) {
+        const node = walker.currentNode;
+        if (node.nodeType !== Node.TEXT_NODE) {
+            if (node.tagName === 'BR' && context(node).visible &&
+                previous === contexts.get(node.parentElement).block) {
+                // The break belongs to this paragraph, not to its next block.
+                pending += '\n';
+                trailingSpace = false;
+            }
+            continue;
+        }
+        let ctx = contexts.get(node.parentElement);
+        const [left, top, right, bottom] = ctx.box;
+        if (!ctx.visible || left >= right || top >= bottom) continue;
+        const text = node.data;
+        const whitespace = cssSpace.test(text);
+        if (!text || (whitespace && previous !== ctx.block && !ctx.preserve)) continue;
+        if (ctx.layout && !whitespace) {
+            // Direct text participates in flex and grid as an anonymous item.
+            ctx = {...ctx, layoutItem: layoutItem(ctx.layout, node, ctx.layoutItem)};
+        }
+        range.selectNodeContents(node);
+        const box = range.getBoundingClientRect();
+        if (box.right <= left || box.left >= right || box.bottom <= top || box.top >= bottom) {
+            if (cssSpace.test(text) && previous === ctx.block && !trailingSpace && !pending) pending = ' ';
+            continue;
+        }
+        if (ctx.clipTarget?.pointerDisabled) {
+            const element = ctx.clipTarget.element;
+            const style = element.getAttribute('style');
+            // Use WebKit's shape hit test without changing the captured page.
+            element.style.setProperty('pointer-events', 'auto', 'important');
+            try {
+                probeText(node, ctx, text);
+            } finally {
+                if (style === null) element.removeAttribute('style');
+                else element.setAttribute('style', style);
+            }
+        } else {
+            probeText(node, ctx, text);
+        }
+    }
+
+    // Use spare work for proportional carets only after collecting the text.
+    // A run with ambiguous advances still has its original word geometry.
+    remaining = Math.min(remaining, 3500);
+    for (const {node, start, run} of caretRuns) {
+        if (remaining <= 0 || performance.now() >= deadline) break;
+        const rects = [];
+        const [x, y, width, height] = run.rects[0];
+        for (const part of graphemes.segment(run.text)) {
+            if (!spend()) { rects.length = 0; break; }
+            range.setStart(node, start + part.index);
+            range.setEnd(node, start + part.index + part.segment.length);
+            const boxes = range.getClientRects();
+            if (boxes.length !== 1 || boxes[0].width <= 0 || boxes[0].y !== y || boxes[0].height !== height) {
+                rects.length = 0;
+                break;
+            }
+            rects.push(boxes[0]);
+        }
+        if (rects.length < 2) continue;
+        const rtl = rects[0].left > rects[1].left;
+        const advances = [];
+        let last = 0;
+        for (let i = 1; i < rects.length; i++) {
+            const a = rects[i - 1];
+            const b = rects[i];
+            // Pixel rounding can overlap adjacent boxes. Their edges must
+            // still progress in reading order to define a caret between them.
+            if (rtl ? a.left <= b.left || a.right <= b.right : a.left >= b.left || a.right >= b.right) break;
+            const boundary = rtl ? (a.left + b.right) / 2 : (a.right + b.left) / 2;
+            const advance = rtl ? (x + width - boundary) / width : (boundary - x) / width;
+            if (advance <= last || advance >= 1) break;
+            advances.push(advance);
+            last = advance;
+        }
+        if (advances.length === rects.length - 1) {
+            run.carets = {rtl, advances};
         }
     }
     return blocks;
