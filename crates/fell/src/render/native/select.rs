@@ -1642,11 +1642,15 @@ impl Highlight {
         } else {
             rects.first().map_or(origin.x, |rect| rect.left())
         };
+        // Whole device pixels, so the bar is as wide at rest as it fades in.
+        let scale = window.scale_factor();
+        let left = px((f32::from(x - half) * scale).round() / scale);
+        let width = px((HEAD_BAR_PX * scale).round().max(1.) / scale);
         let color = gpui::Hsla::from(gpui::rgb(self.head_color)).opacity(*alpha);
         window.paint_quad(gpui::fill(
             Bounds {
-                origin: point(x - half, origin.y),
-                size: size(px(HEAD_BAR_PX), line_height),
+                origin: point(left, origin.y),
+                size: size(width, line_height),
             },
             color,
         ));

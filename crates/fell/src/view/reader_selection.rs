@@ -182,8 +182,8 @@ impl Inbox {
         };
         let viewport = self.conv_scroll.bounds();
         if !self.reader_selection.start_visual(&message.id, viewport) {
-            self.session
-                .show_toast("No text to select in this message", false);
+            let toast = self.visual_miss_toast();
+            self.session.set_toast(toast);
             self.expire_action_notice(cx);
         }
         cx.notify();
@@ -217,11 +217,30 @@ impl Inbox {
         }
     }
 
+    /// Why `v` found nothing to select: a message in the web view selects
+    /// in the native view (`w`); otherwise it has no text.
+    fn visual_miss_toast(&self) -> crate::model::Toast {
+        let web = self
+            .session
+            .messages
+            .get(self.session.message_cursor)
+            .is_some_and(|message| self.web_mail.prefers_message_web(message));
+        if web {
+            let key = crate::keymap::binding_text(
+                &self.session.keymap,
+                crate::keymap::Action::ToggleWebView,
+            );
+            crate::model::Toast::with_hint("Text selects in the native view", key, " to switch")
+        } else {
+            crate::model::Toast::plain("No text to select in this message", false)
+        }
+    }
+
     /// Say so when `v` found no text in its message once it was drawn.
     pub(super) fn report_visual_miss(&mut self, cx: &mut Context<Self>) {
         if self.reader_selection.take_visual_missed() {
-            self.session
-                .show_toast("No text to select in this message", false);
+            let toast = self.visual_miss_toast();
+            self.session.set_toast(toast);
             self.expire_action_notice(cx);
             cx.notify();
         }
