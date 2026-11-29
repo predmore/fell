@@ -1866,19 +1866,24 @@ fn prompt_layer(
     cx: &mut Context<Inbox>,
 ) -> gpui::Div {
     let (label, once, sender): (gpui::SharedString, _, _) = match prompt {
-        Prompt::Blocked { verified } => (
-            if width < COMPACT_PROMPT_WIDTH {
+        Prompt::Blocked { verified } => {
+            // Leave room for the fixed-width actions before expanding the label.
+            let label_width = if *verified { 480. } else { 350. };
+            let label_width = label_width * (theme.ui_px - 1.) / 14.;
+            let label = if width < label_width {
                 "Images blocked"
             } else {
                 "Remote images blocked"
-            }
-            .into(),
-            Some((
-                Action::AllowMessageImages.label(),
-                Action::AllowMessageImages,
-            )),
-            verified.then_some(("Always allow", Action::AllowSenderImages)),
-        ),
+            };
+            (
+                label.into(),
+                Some((
+                    Action::AllowMessageImages.label(),
+                    Action::AllowMessageImages,
+                )),
+                verified.then_some(("Always allow", Action::AllowSenderImages)),
+            )
+        }
         Prompt::Loading => ("Loading remote images…".into(), None, None),
         Prompt::Retrying => ("Retrying…".into(), None, None),
         Prompt::AllowedOnce { verified } => (
