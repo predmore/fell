@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 pub(crate) use fell_core::accounts::FileError as AccountConfigError;
-use fell_core::accounts::{self, Registry};
-use fell_core::file_lock::try_lock_briefly;
+use fell_core::accounts::{self, Registry, RegistryLock};
 use fell_core::{Account, AccountConfig, AccountId, Store};
 
 use crate::fixtures::{fixture_account, seed_if_empty};
@@ -494,7 +493,7 @@ pub(crate) struct StagedAccountConfig {
     file: tempfile::NamedTempFile,
     first_run: bool,
     backup: Option<tempfile::NamedTempFile>,
-    lock: fs::File,
+    lock: RegistryLock,
     original: Option<(Registry, PathBuf, String)>,
     keep: Option<(Registry, PathBuf, String, String)>,
     credential_journal: Option<crate::credential_recovery::Journal>,
@@ -678,20 +677,19 @@ fn import_identities_at(
     Ok(updated)
 }
 
-fn lock_account_dir(path: &Path) -> Result<fs::File, AccountFileError> {
+fn lock_account_dir(path: &Path) -> Result<RegistryLock, AccountFileError> {
     let dir = path.parent().expect("account file has a parent directory");
     // Serialize setup through publication, since a concurrent attempt could
     // otherwise replace the credential while this config is being written.
-    let lock = private_config_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-    try_lock_briefly(&lock).map_err(|err| format!("Couldn't lock the account directory: {err}"))?;
-    Ok(lock)
+    let file = private_config_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    RegistryLock::lock_open_directory(dir, file).map_err(|err| err.to_string().into())
 }
 
 fn stage_account_text_at(
     path: PathBuf,
     config: &str,
     first_run: bool,
-    lock: fs::File,
+    lock: RegistryLock,
 ) -> Result<StagedAccountConfig, AccountFileError> {
     if first_run {
         match path.symlink_metadata() {

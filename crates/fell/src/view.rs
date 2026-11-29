@@ -3742,7 +3742,7 @@ impl Inbox {
             .map(|(id, load, _)| (id.clone(), *load))
             .collect();
         let account = self.account_id.clone();
-        let reply = self.store.call_body_read(move |store| {
+        let reply = self.store.call_maintenance(move |store| {
             read.into_iter()
                 .map(|(id, load, headers)| {
                     mail_body::read_job_at_stamp(store, &account, &id, load.stamp, &headers)

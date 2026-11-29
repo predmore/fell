@@ -158,22 +158,14 @@ impl StoreClient {
         self.call(job).await
     }
 
-    /// Queue maintenance on the background connection even while it opens.
-    /// If opening fails, cancel the reply instead of blocking the reader.
+    /// Queue maintenance on the file-backed background connection even
+    /// while it opens. An in-memory mailbox runs jobs on its only connection.
     pub fn call_maintenance<R: Send + 'static>(
         &self,
         job: impl FnOnce(&Store) -> R + Send + 'static,
     ) -> oneshot::Receiver<R> {
-        send(&self.background, job, None)
-    }
-
-    /// Large body reads can queue while the file-backed lane opens.
-    pub fn call_body_read<R: Send + 'static>(
-        &self,
-        job: impl FnOnce(&Store) -> R + Send + 'static,
-    ) -> oneshot::Receiver<R> {
         if self.file_backed.load(Ordering::Acquire) {
-            self.call_maintenance(job)
+            send(&self.background, job, None)
         } else {
             self.call(job)
         }
@@ -481,6 +473,26 @@ mod tests {
         let search = client.call_search(|store| store.db_path().is_none());
         assert!(futures::executor::block_on(search).unwrap());
         assert!(!client.has_background_lane());
+    }
+
+    #[test]
+    fn an_in_memory_mailbox_runs_maintenance_before_and_after_readiness() {
+        let (release, start) = mpsc::channel();
+        let (client, ready) = spawn(move || {
+            start.recv().unwrap();
+            (
+                Store::open_in_memory().unwrap(),
+                std::thread::current().id(),
+            )
+        });
+        let check_lane = |_: &Store| std::thread::current().id();
+        let queued = client.call_maintenance(check_lane);
+        release.send(()).unwrap();
+        let store_thread = futures::executor::block_on(ready).unwrap();
+        assert_eq!(futures::executor::block_on(queued).unwrap(), store_thread);
+        let queued = client.call_maintenance(check_lane);
+        assert_eq!(futures::executor::block_on(queued).unwrap(), store_thread);
+        client.stop().unwrap().join().unwrap();
     }
 
     #[test]
