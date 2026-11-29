@@ -13470,7 +13470,11 @@ fn expanded_message(
                         &message.id,
                         (
                             live.0,
-                            ((live.0 && frame.preview_current || session.search.is_some())
+                            ((live.0 && frame.preview_current
+                                || session
+                                    .search
+                                    .as_ref()
+                                    .is_some_and(|search| !search.editing))
                                 && web_mail::reading_key_target(session)
                                     == Some(message.id.as_str()))
                             .then_some(&session.keymap),
