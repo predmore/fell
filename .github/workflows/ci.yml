@@ -59,7 +59,7 @@ jobs:
       - run: cargo test --workspace --all-features
 
   build-store-bench:
-    name: Build store benchmark
+    name: Build performance benchmarks
     runs-on: ubuntu-latest
     # A slow Ubuntu mirror alone has taken 20 minutes to install build deps.
     timeout-minutes: 45
@@ -84,6 +84,10 @@ jobs:
           # Linux artifacts on main populates the release dependency cache.
           shared-key: artifacts
           save-if: 'false'
+      - name: Build release app
+        run: |
+          cargo build --locked --release -p fell --bin fell
+          install -Dm755 target/release/fell "$RUNNER_TEMP/fell-inbox-app/fell"
       - name: Build benchmark executable
         run: |
           output="$RUNNER_TEMP/fell-bench-build.jsonl"
@@ -99,6 +103,12 @@ jobs:
         with:
           name: fell-store-bench
           path: ${{ runner.temp }}/fell-store-bench/fell-bench
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fell-inbox-app
+          path: ${{ runner.temp }}/fell-inbox-app/fell
           if-no-files-found: error
           retention-days: 7
 
@@ -138,3 +148,53 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/fell-store-bench/fell-bench"
           time "$RUNNER_TEMP/fell-store-bench/fell-bench"
+
+  inbox-budgets:
+    name: 100k-message inbox replay budgets
+    needs: build-store-bench
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require the benchmark build
+        if: ${{ needs.build-store-bench.result != 'success' }}
+        run: |
+          echo "The release app and fixture seeder were not built."
+          exit 1
+      - uses: actions/checkout@v4
+      - name: Install headless Wayland runtime
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            libwebkit2gtk-4.1-0 libfreetype6 libxkbcommon0 libxkbcommon-x11-0 libvulkan1 \
+            mesa-vulkan-drivers fonts-dejavu-core weston xvfb xauth xdotool
+      - uses: actions/download-artifact@v4
+        with:
+          name: fell-store-bench
+          path: ${{ runner.temp }}/fell-store-bench
+      - uses: actions/download-artifact@v4
+        with:
+          name: fell-inbox-app
+          path: ${{ runner.temp }}/fell-inbox-app
+      - name: Seed the synthetic mailbox
+        run: |
+          chmod +x "$RUNNER_TEMP/fell-store-bench/fell-bench"
+          "$RUNNER_TEMP/fell-store-bench/fell-bench" --seed "$RUNNER_TEMP/fell-100k.db"
+      - name: Enforce startup and presentation budgets
+        env:
+          FELL_UI_CI_FACTOR: '7'
+        run: |
+          app="$RUNNER_TEMP/fell-inbox-app/fell"
+          chmod +x "$app"
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          lscpu | awk '/^Model name:/ { print }'
+          weston --version
+          python3 -u bench/inbox-replay.py "$app" "$RUNNER_TEMP/fell-100k.db" \
+            "$RUNNER_TEMP/fell-inbox-replay" --software-ci --search --ci-factor "$FELL_UI_CI_FACTOR"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: fell-inbox-replay
+          path: ${{ runner.temp }}/fell-inbox-replay/
+          retention-days: 7

@@ -76,7 +76,7 @@ def describe(name, samples):
     return p95
 
 
-def report(events, expected, factor):
+def report(events, search, factor):
     received = {e["key_id"]: e["action"] for e in events if e["event"] == "key_received"}
     painted = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_painted"}
     presented = {e["key_id"]: e["latency_ms"] for e in events if e["event"] == "key_presented"}
@@ -91,9 +91,10 @@ def report(events, expected, factor):
     frame_p95 = describe("Compositor presentation", presented.values())
     expected_actions = ["Next"] * 200 + ["Open conversation", "Page down", "Back to list",
                                           "Archive", "Undo"]
-    if (len(received) != expected or painted.keys() != received.keys()
-            or list(received.values())[:len(expected_actions)] != expected_actions):
-        raise RuntimeError(f"incomplete replay: expected {expected} inbox keys, "
+    if search:
+        expected_actions += ["Search mail"] + ["Edit search"] * 5
+    if (painted.keys() != received.keys() or list(received.values()) != expected_actions):
+        raise RuntimeError(f"incomplete replay: expected {len(expected_actions)} inbox keys, "
                            f"received {len(received)}, painted {len(painted)}")
     missing = len(received.keys() - presented.keys())
     if missing:
@@ -108,7 +109,31 @@ def report(events, expected, factor):
                            f"presentation p95 ≤ {8 * factor:g} ms)")
 
 
+def warm_shaders(args, root, env):
+    # Use an unrelated demo profile. Only Mesa's cache survives into the
+    # measured process, which still starts from the freshly copied mailbox.
+    warm_env = dict(env)
+    warm_env.pop("FELL_STORE")
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        path = root / "warm-shaders" / name.lower()
+        path.mkdir(mode=0o700, parents=True)
+        warm_env[name] = str(path)
+    traces = Path(warm_env["XDG_STATE_HOME"]) / "fell" / "trace"
+    with open(args.output / "warmup.log", "w") as log, running(
+        [args.binary, "--trace", "--demo"], env=warm_env, stdout=log, stderr=log,
+    ) as app:
+        path = wait_for(app, "shader warmup trace", lambda: next(traces.glob("*.jsonl"), None))
+        def warmed():
+            milestones = {event["event"] for event in read_events(path)}
+            return "usable_inbox_presented" in milestones or {
+                "usable_inbox_paint", "presentation_unavailable",
+            } <= milestones
+
+        wait_for(app, "shader warmup frame", warmed, timeout=30)
+
+
 def replay(args):
+    width, height = args.window
     with tempfile.TemporaryDirectory(prefix="fell-ui-") as directory:
         root = Path(directory)
         env = {k: v for k, v in os.environ.items() if not k.startswith("FELL_")}
@@ -120,10 +145,19 @@ def replay(args):
             env[name] = str(path)
         fixture = root / "store.db"
         copy_fixture(args.fixture, fixture)
-        env.update(WAYLAND_DISPLAY="fell-replay", FELL_STORE=str(fixture), FELL_WINDOW="1200x780")
+        env.update(
+            WAYLAND_DISPLAY="fell-replay", FELL_STORE=str(fixture), FELL_WINDOW=f"{width}x{height}"
+        )
+        if args.software_ci:
+            cache = root / "mesa-cache"
+            cache.mkdir(mode=0o700)
+            env.update(
+                FELL_REDUCE_MOTION="1", LP_NUM_THREADS="2",
+                MESA_SHADER_CACHE_DIR=str(cache), MESA_VK_WSI_PRESENT_MODE="immediate",
+            )
         compositor_log = args.output / "weston.log"
         command = ["weston", "--no-config", "--backend=x11", "--shell=kiosk",
-                   f"--renderer={args.renderer}", "--width=1200", "--height=780",
+                   f"--renderer={args.renderer}", f"--width={width}", f"--height={height}",
                    "--socket=fell-replay", f"--log={compositor_log}"]
         with running(command, env=env) as compositor, open(args.output / "fell.log", "w") as log:
             def window_id():
@@ -135,6 +169,8 @@ def replay(args):
             app_env = dict(env, XDG_SESSION_TYPE="wayland")
             app_env.pop("DISPLAY")
             window = wait_for(compositor, "Weston window", window_id)
+            if args.software_ci:
+                warm_shaders(args, root, app_env)
             traces = Path(env["XDG_STATE_HOME"]) / "fell" / "trace"
             with running([args.binary, "--trace", "--demo"], env=app_env, stdout=log, stderr=log) as app:
                 path = wait_for(app, "trace file", lambda: next(traces.glob("*.jsonl"), None))
@@ -164,12 +200,14 @@ def replay(args):
                     subprocess.run(["xdotool", "windowfocus", window, "mousemove",
                                     "--window", window, "8", "55", "click", "1"],
                                    env=env, check=True, timeout=10)
-                    batches = [(45, ["j"] * 200), (300, ["Return", "ctrl+d", "Escape", "e", "u"])]
+                    navigation_delay = 125 if args.software_ci else 45
+                    batches = [(navigation_delay, ["j"] * 200),
+                               (300, ["Return", "ctrl+d", "Escape", "e", "u"])]
                     if args.search:
                         batches.append((70, ["slash", *"boile"]))
                     for delay, keys in batches:
                         subprocess.run(["xdotool", "key", "--delay", str(delay), *keys],
-                                       env=env, check=True, timeout=30)
+                                       env=env, check=True, timeout=60)
                     expected = sum(len(keys) for _, keys in batches)
                     wait_for(app, "final CPU paint", lambda: sum(
                         e["event"] == "key_painted" for e in read_events(path)
@@ -181,7 +219,7 @@ def replay(args):
                     except RuntimeError:
                         if app.poll() is not None:
                             raise
-                    report(read_events(path), expected, args.ci_factor)
+                    report(read_events(path), args.search, args.ci_factor)
                 finally:
                     (args.output / "trace.jsonl").write_bytes(path.read_bytes())
 
@@ -192,18 +230,21 @@ def main():
     parser.add_argument("fixture", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("output", type=Path, help="new directory for logs and the trace")
     parser.add_argument("--renderer", choices=("pixman", "gl"), default="pixman")
+    parser.add_argument("--software-ci", action="store_true", help="use the hosted software replay settings")
     parser.add_argument("--search", action="store_true", help="replay slash search in builds with it")
     parser.add_argument("--ci-factor", type=float, help="enforce the 300/8 ms budgets times this factor")
     parser.add_argument("--inside-xvfb", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    args.window = (480, 360) if args.software_ci else (1200, 780)
     if args.ci_factor is not None and not (math.isfinite(args.ci_factor) and args.ci_factor > 0):
         parser.error("--ci-factor must be finite and positive")
     if args.inside_xvfb:
         args.output.mkdir(mode=0o700)
         replay(args)
     else:
+        width, height = args.window
         return subprocess.run([
-            "xvfb-run", "-a", "-s", "-screen 0 1200x780x24 -nolisten tcp",
+            "xvfb-run", "-a", "-s", f"-screen 0 {width}x{height}x24 -nolisten tcp",
             sys.executable, __file__, *sys.argv[1:], "--inside-xvfb",
         ]).returncode
 

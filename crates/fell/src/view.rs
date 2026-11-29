@@ -4994,6 +4994,9 @@ impl Inbox {
             cx.notify();
         }
         if self.session.search_editing() && self.search_edit_key(event, started, cx) {
+            if let Some(trace) = cx.try_global::<UiTrace>() {
+                trace.key(started, "Edit search");
+            }
             cx.stop_propagation();
             // Prepare the edited field as soon as input dispatch has
             // released the inbox entity. GPUI presents the prepared scene

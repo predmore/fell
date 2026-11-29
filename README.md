@@ -76,6 +76,8 @@ Run `fell --report` to write a local bundle under `fell/reports/` containing the
 
 Run `fell --trace` or `FELL_TRACE=1 fell` and open the inbox as usual. Fell prints the path to a private JSONL file under `${XDG_STATE_HOME:-$HOME/.local/state}/fell/trace/`. The trace records startup milestones and measures inbox keyboard actions through CPU paint and Wayland compositor presentation. It records action names and timings. Closing the inbox prints p50, p95, max, and sample counts for both measurements. The [100,000-message replay](bench/README.md#replay-the-inbox) runs the same trace against a synthetic mailbox.
 
+The [inbox replay CI gate](bench/README.md#inbox-replay-in-ci) checks usable-inbox startup and key-to-presentation p95 on a hosted Ubuntu runner with software rendering.
+
 ## Connect your mail
 
 Open Fell to choose Proton Mail Bridge or another IMAP account, enter your account details, and test both mail connections. For Proton, install and start [Proton Mail Bridge](https://proton.me/mail/bridge), sign in, and use the IMAP credentials shown under Mailbox details in Bridge. Fell starts syncing when you save the account.
