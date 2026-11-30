@@ -31,7 +31,9 @@ use crate::{ExitInfo, HostError, HostEvent, LaunchSpec, TurnEndReason};
 
 const STDIN_GRACE: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(2);
-const SUPERVISOR_GRACE: Duration = Duration::from_secs(3);
+// The supervisor's own 2 s SIGTERM grace and its sweep fit well inside
+// this; Fell's SIGKILL is only for a supervisor that is stuck.
+const SUPERVISOR_GRACE: Duration = Duration::from_secs(5);
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 const STDERR_LIMIT: usize = 64 * 1024;
 

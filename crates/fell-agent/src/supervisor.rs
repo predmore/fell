@@ -327,6 +327,9 @@ impl Descendants {
     }
 
     fn kill_and_reap(&mut self, signals: &Signals) {
+        // Stop the tree first: a stopped process can't fork, so nothing new
+        // appears between the /proc snapshot and the kill.
+        signal_descendants(Signal::STOP);
         signal_descendants(Signal::KILL);
         loop {
             let direct = direct_children();
@@ -446,8 +449,13 @@ impl Signals {
             for signal in [libc::SIGUSR1, libc::SIGTERM, libc::SIGCHLD] {
                 libc::sigaddset(&mut watched, signal);
             }
+            // Block every catchable signal, not just the watched ones, so a
+            // stray SIGQUIT or SIGALRM from a descendant can't end the
+            // supervisor before its sweep. It waits only on the watched set.
+            let mut blocked = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigfillset(&mut blocked);
             let mut previous = std::mem::zeroed();
-            if libc::sigprocmask(libc::SIG_BLOCK, &watched, &mut previous) < 0 {
+            if libc::sigprocmask(libc::SIG_BLOCK, &blocked, &mut previous) < 0 {
                 return Err(io::Error::last_os_error());
             }
             let mut action = std::mem::zeroed::<libc::sigaction>();
