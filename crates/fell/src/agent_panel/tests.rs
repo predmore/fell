@@ -1,0 +1,428 @@
+use std::time::{Duration, Instant};
+
+use fell_agent::{
+    HostEvent, OptionId, PermissionId, PermissionKind, PermissionOption, ToolCallInfo, ToolKind,
+    ToolStatus, TurnEndReason, TurnId,
+};
+
+use super::*;
+
+fn never(_: &ToolCallInfo) -> bool {
+    false
+}
+
+fn ready_panel(now: Instant) -> Panel {
+    let mut panel = Panel {
+        account: "acct".into(),
+        ..Panel::default()
+    };
+    let mut session = Session::new(
+        "acct".into(),
+        "claude-code".into(),
+        "Claude Code".into(),
+        never,
+        now,
+    );
+    session.apply(
+        HostEvent::Started {
+            agent_name: None,
+            agent_version: None,
+            modes: Vec::new(),
+            current_mode: None,
+        },
+        now,
+    );
+    panel.begin_session(session, now);
+    panel.open_from_closed(now);
+    panel
+}
+
+fn text(key: &str) -> Key {
+    Key::Text(key.into())
+}
+
+fn enter() -> Key {
+    Key::Enter {
+        shift: false,
+        ctrl: false,
+    }
+}
+
+fn press(panel: &mut Panel, key: Key, now: Instant) -> Outcome {
+    panel.key(key, &Context::default(), now)
+}
+
+fn type_text(panel: &mut Panel, words: &str, now: Instant) {
+    press(panel, text(words), now);
+}
+
+fn shell_card(panel: &mut Panel, now: Instant) {
+    let call = ToolCallInfo {
+        id: "c1".into(),
+        title: "rm -rf build".into(),
+        kind: ToolKind::Execute,
+        status: ToolStatus::Pending,
+        raw_input: None,
+        raw_output: None,
+        content: String::new(),
+        mcp_tool: None,
+    };
+    let options = vec![
+        PermissionOption {
+            id: OptionId("once".into()),
+            name: "Allow once".into(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOption {
+            id: OptionId("always".into()),
+            name: "Always allow".into(),
+            kind: PermissionKind::AllowAlways,
+        },
+        PermissionOption {
+            id: OptionId("no".into()),
+            name: "Deny".into(),
+            kind: PermissionKind::RejectOnce,
+        },
+    ];
+    panel.session_mut().unwrap().apply(
+        HostEvent::Permission {
+            id: PermissionId(1),
+            tool_call: call,
+            options,
+        },
+        now,
+    );
+}
+
+fn start_turn(panel: &mut Panel, now: Instant) {
+    panel
+        .session_mut()
+        .unwrap()
+        .apply(HostEvent::TurnStarted { turn: TurnId(1) }, now);
+}
+
+#[test]
+fn opening_from_closed_types_into_the_prompt() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    assert_eq!(panel.cursor, Some(Cursor::Prompt));
+    assert_eq!(panel.prompt.mode, Mode::Insert);
+    type_text(&mut panel, "summarize this", now);
+    let Outcome::Handled(effects) = press(&mut panel, enter(), now) else {
+        panic!("sent");
+    };
+    assert_eq!(
+        effects,
+        [Effect::Send {
+            text: "summarize this".into(),
+            chips: Vec::new()
+        }]
+    );
+    assert!(panel.prompt.is_empty());
+}
+
+#[test]
+fn shift_enter_adds_a_line_and_the_chip_rides_along() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    type_text(&mut panel, "a", now);
+    press(
+        &mut panel,
+        Key::Enter {
+            shift: true,
+            ctrl: false,
+        },
+        now,
+    );
+    type_text(&mut panel, "b", now);
+    let chip = Chip::Thread {
+        id: "t1".into(),
+        subject: "Re: Q3".into(),
+    };
+    let context = Context {
+        chip: Some(chip.clone()),
+        ..Context::default()
+    };
+    let Outcome::Handled(effects) = panel.key(enter(), &context, now) else {
+        panic!("sent");
+    };
+    assert_eq!(
+        effects,
+        [Effect::Send {
+            text: "a\nb".into(),
+            chips: vec![chip]
+        }]
+    );
+}
+
+#[test]
+fn backspace_on_an_empty_prompt_drops_the_chip_for_one_message() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    let context = Context {
+        chip: Some(Chip::Thread {
+            id: "t".into(),
+            subject: "S".into(),
+        }),
+        ..Context::default()
+    };
+    panel.key(Key::Backspace, &context, now);
+    assert!(panel.chip(&context).is_none());
+    panel.key(text("hi"), &context, now);
+    panel.key(enter(), &context, now);
+    assert!(panel.chip(&context).is_some());
+}
+
+#[test]
+fn a_running_turn_queues_and_ctrl_enter_steers() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    type_text(&mut panel, "also check Ada", now);
+    assert_eq!(press(&mut panel, enter(), now), Outcome::done());
+    type_text(&mut panel, "and Bo", now);
+    press(&mut panel, enter(), now);
+    let queued = panel.session().unwrap().queue.clone().unwrap();
+    assert_eq!(queued.text, "also check Ada\n\nand Bo");
+    // Up in an empty prompt takes the queue back.
+    press(&mut panel, Key::Up, now);
+    assert_eq!(panel.prompt.text(), "also check Ada\n\nand Bo");
+    assert!(panel.session().unwrap().queue.is_none());
+    // Ctrl-Enter stops the turn and sends it all when the turn ends.
+    let Outcome::Handled(effects) = press(
+        &mut panel,
+        Key::Enter {
+            shift: false,
+            ctrl: true,
+        },
+        now,
+    ) else {
+        panic!("steered");
+    };
+    assert_eq!(effects, [Effect::Cancel]);
+    let follow = panel.session_mut().unwrap().apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(1),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    assert_eq!(follow, [Follow::SendQueue]);
+    assert!(matches!(panel.send_queue(), Some(Effect::Send { text, .. }) if text.contains("Bo")));
+}
+
+#[test]
+fn ctrl_c_leaves_insert_then_does_nothing_in_the_prompt_but_stops_from_the_transcript() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    panel.session_mut().unwrap().apply(
+        HostEvent::MessageChunk {
+            turn: TurnId(1),
+            text: "Working".into(),
+        },
+        now,
+    );
+    assert_eq!(press(&mut panel, Key::Ctrl('c'), now), Outcome::done());
+    assert_eq!(panel.prompt.mode, Mode::Normal);
+    assert_eq!(press(&mut panel, Key::Ctrl('c'), now), Outcome::done());
+    press(&mut panel, text("k"), now);
+    assert_eq!(panel.cursor, Some(Cursor::Item(0)));
+    assert_eq!(
+        press(&mut panel, Key::Ctrl('c'), now),
+        Outcome::Handled(vec![Effect::Cancel])
+    );
+    // A selection copies instead.
+    let context = Context {
+        selection: Some("Work".into()),
+        ..Context::default()
+    };
+    assert_eq!(
+        panel.key(Key::Ctrl('c'), &context, now),
+        Outcome::Handled(vec![Effect::Copy("Work".into())])
+    );
+}
+
+#[test]
+fn a_card_takes_keys_only_once_armed_and_always_needs_a_row() {
+    let start = Instant::now();
+    let mut panel = ready_panel(start);
+    shell_card(&mut panel, start);
+    // In insert mode, `y` is just text.
+    type_text(&mut panel, "y", start);
+    assert_eq!(panel.prompt.text(), "y");
+    press(&mut panel, Key::Backspace, start);
+    // Alt-k goes to the waiting card's header.
+    press(&mut panel, Key::Alt('k'), start);
+    assert_eq!(panel.cursor, Some(Cursor::Item(0)));
+    assert_eq!(press(&mut panel, text("y"), start), Outcome::done());
+    assert!(panel.session().unwrap().waiting());
+    // Enter on the header does nothing, armed or not.
+    let armed = start + ARMING;
+    assert_eq!(press(&mut panel, enter(), armed), Outcome::done());
+    // Rows: down to "Always allow" and Enter.
+    press(&mut panel, text("j"), armed);
+    press(&mut panel, text("j"), armed);
+    assert_eq!(panel.cursor, Some(Cursor::Choice { item: 0, row: 1 }));
+    let Outcome::Handled(effects) = press(&mut panel, enter(), armed) else {
+        panic!("answered");
+    };
+    assert_eq!(
+        effects,
+        [Effect::Answer {
+            id: PermissionId(1),
+            option: Some(OptionId("always".into()))
+        }]
+    );
+    assert!(!panel.session().unwrap().waiting());
+    assert_eq!(panel.cursor, Some(Cursor::Prompt));
+}
+
+#[test]
+fn arriving_again_restarts_arming() {
+    let start = Instant::now();
+    let mut panel = ready_panel(start);
+    shell_card(&mut panel, start);
+    press(&mut panel, Key::Alt('k'), start);
+    let later = start + Duration::from_secs(5);
+    press(&mut panel, Key::Alt('j'), later);
+    press(&mut panel, Key::Alt('k'), later);
+    assert_eq!(press(&mut panel, text("n"), later), Outcome::done());
+    assert!(panel.session().unwrap().waiting());
+    let Outcome::Handled(effects) = press(&mut panel, text("n"), later + ARMING) else {
+        panic!("denied");
+    };
+    assert_eq!(
+        effects,
+        [Effect::Answer {
+            id: PermissionId(1),
+            option: Some(OptionId("no".into()))
+        }]
+    );
+}
+
+#[test]
+fn entering_with_a_waiting_card_lands_on_it_in_normal_mode() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    shell_card(&mut panel, now);
+    panel.enter(now);
+    assert_eq!(panel.cursor, Some(Cursor::Item(0)));
+    assert_eq!(panel.prompt.mode, Mode::Normal);
+}
+
+#[test]
+fn mail_keys_do_nothing_and_window_keys_pass() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel
+        .session_mut()
+        .unwrap()
+        .push_user("hi".into(), Vec::new());
+    press(&mut panel, Key::Escape, now);
+    press(&mut panel, text("k"), now);
+    assert_eq!(press(&mut panel, text("e"), now), Outcome::Dropped);
+    assert_eq!(press(&mut panel, text("#"), now), Outcome::Dropped);
+    assert_eq!(press(&mut panel, text("g"), now), Outcome::Pass);
+    assert_eq!(press(&mut panel, text(":"), now), Outcome::Pass);
+    assert_eq!(press(&mut panel, Key::Alt('h'), now), Outcome::Pass);
+    assert_eq!(
+        press(&mut panel, text("u"), now),
+        Outcome::Handled(vec![Effect::Undo])
+    );
+    assert_eq!(
+        press(&mut panel, text("h"), now),
+        Outcome::Handled(vec![Effect::LeaveLeft])
+    );
+}
+
+#[test]
+fn escape_never_enters_insert_mode() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel
+        .session_mut()
+        .unwrap()
+        .push_user("hi".into(), Vec::new());
+    press(&mut panel, Key::Escape, now);
+    press(&mut panel, text("k"), now);
+    press(&mut panel, Key::Escape, now);
+    assert_eq!(panel.cursor, Some(Cursor::Prompt));
+    assert_eq!(panel.prompt.mode, Mode::Normal);
+    press(&mut panel, Key::Escape, now);
+    assert_eq!(panel.prompt.mode, Mode::Normal);
+    press(&mut panel, text("k"), now);
+    press(&mut panel, text("A"), now);
+    assert_eq!(panel.cursor, Some(Cursor::Prompt));
+    assert_eq!(panel.prompt.mode, Mode::Insert);
+}
+
+#[test]
+fn the_grants_block_arms_and_returns_the_cursor() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.toggle_grants(now);
+    assert_eq!(panel.cursor, Some(Cursor::Access { item: None, row: 0 }));
+    assert_eq!(press(&mut panel, enter(), now), Outcome::done());
+    press(&mut panel, text("j"), now);
+    assert_eq!(
+        press(&mut panel, enter(), now + ARMING),
+        Outcome::Handled(vec![Effect::Grant(Control::Triage)])
+    );
+    // Space is the leader, never a toggle.
+    assert_eq!(press(&mut panel, text(" "), now + ARMING), Outcome::Pass);
+    press(&mut panel, Key::Escape, now);
+    assert!(!panel.grants_open);
+    assert_eq!(panel.cursor, Some(Cursor::Prompt));
+}
+
+#[test]
+fn a_new_session_keeps_the_old_transcript_above_a_divider() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel
+        .session_mut()
+        .unwrap()
+        .push_user("old".into(), Vec::new());
+    let session = Session::new(
+        "acct".into(),
+        "claude-code".into(),
+        "Claude Code".into(),
+        never,
+        now,
+    );
+    panel.begin_session(session, now);
+    assert_eq!(panel.sessions.len(), 1);
+    let items = &panel.session().unwrap().items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1], Item::Notice(Notice::NewSession));
+}
+
+#[test]
+fn with_no_harness_the_list_takes_the_cursor_and_there_is_no_prompt() {
+    let now = Instant::now();
+    let mut panel = Panel {
+        account: "acct".into(),
+        ..Panel::default()
+    };
+    panel.open_from_closed(now);
+    assert_eq!(panel.cursor, Some(Cursor::Harness(0)));
+    let context = Context {
+        harnesses: 5,
+        ..Context::default()
+    };
+    panel.key(text("j"), &context, now);
+    assert_eq!(
+        panel.key(enter(), &context, now),
+        Outcome::Handled(vec![Effect::ChooseHarness(1)])
+    );
+    for _ in 0..10 {
+        panel.key(text("j"), &context, now);
+    }
+    assert_eq!(
+        panel.key(enter(), &context, now),
+        Outcome::Handled(vec![Effect::OpenHarnessSettings])
+    );
+    // `i` has no prompt to go to.
+    assert_eq!(panel.key(text("i"), &context, now), Outcome::Pass);
+}

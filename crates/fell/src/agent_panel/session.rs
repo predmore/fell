@@ -1,0 +1,822 @@
+//! One harness session for one account: its state and transcript, built
+//! from the host's events. No GPUI.
+
+use std::time::{Duration, Instant};
+
+use fell_agent::{
+    AuthMethod, ExitInfo, HostError, HostEvent, Mode, ModeId, PermissionId, PermissionKind,
+    PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo, ToolKind, ToolStatus, TurnEndReason,
+    TurnId,
+};
+
+/// How long a harness has to answer before the panel says it hasn't started.
+pub const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// A tool call keeps this much of its output for the expanded view.
+pub const OUTPUT_PREVIEW_BYTES: usize = 64 * 1024;
+
+/// What the panel knows about the harness process.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostState {
+    /// Launched; no session yet.
+    Starting {
+        since: Instant,
+    },
+    /// Launched, and still no session after [`START_TIMEOUT`].
+    NotStarted,
+    Ready,
+    NeedsAuth(Vec<AuthMethod>),
+    Stopped {
+        status: ExitInfo,
+        stderr: String,
+    },
+}
+
+impl HostState {
+    pub fn live(&self) -> bool {
+        matches!(self, Self::Starting { .. } | Self::NotStarted | Self::Ready)
+    }
+}
+
+/// Which context a message carried, as the chip showed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chip {
+    Thread {
+        id: String,
+        subject: String,
+    },
+    Threads {
+        ids: Vec<String>,
+        subjects: Vec<String>,
+    },
+    Draft {
+        id: String,
+        subject: String,
+    },
+}
+
+impl Chip {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Thread { subject, .. } => subject.clone(),
+            Self::Threads { ids, .. } => format!("{} threads", ids.len()),
+            Self::Draft { subject, .. } => format!("Draft · {subject}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolLine {
+    pub call: ToolCallInfo,
+    /// The harness asked, and Fell answered for it: a `fell` call.
+    pub fell: bool,
+}
+
+/// Consecutive calls of one tool, drawn as one line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolGroup {
+    pub calls: Vec<ToolLine>,
+    pub expanded: bool,
+}
+
+impl ToolGroup {
+    /// The group's mark: any failure wins, then anything still running.
+    pub fn status(&self) -> ToolStatus {
+        let statuses = self.calls.iter().map(|line| line.call.status);
+        if statuses.clone().any(|status| status == ToolStatus::Failed) {
+            ToolStatus::Failed
+        } else if statuses
+            .clone()
+            .any(|status| status == ToolStatus::InProgress)
+        {
+            ToolStatus::InProgress
+        } else if statuses.clone().any(|status| status == ToolStatus::Pending) {
+            ToolStatus::Pending
+        } else {
+            ToolStatus::Completed
+        }
+    }
+
+    pub fn failed(&self) -> usize {
+        self.calls
+            .iter()
+            .filter(|line| line.call.status == ToolStatus::Failed)
+            .count()
+    }
+
+    fn key(&self) -> Option<&str> {
+        self.calls.first().map(|line| group_key(&line.call))
+    }
+}
+
+/// Calls group when they are the same tool: the MCP tool if the harness
+/// names one, else the title.
+fn group_key(call: &ToolCallInfo) -> &str {
+    call.mcp_tool
+        .as_ref()
+        .map_or(call.title.as_str(), |(_, tool)| tool.as_str())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermissionCard {
+    pub id: PermissionId,
+    pub call: ToolCallInfo,
+    pub options: Vec<PermissionOption>,
+    /// Set once answered or withdrawn: the card shrinks to one line.
+    pub outcome: Option<CardOutcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CardOutcome {
+    Chosen(String),
+    Cancelled,
+}
+
+impl PermissionCard {
+    pub fn waiting(&self) -> bool {
+        self.outcome.is_none()
+    }
+
+    /// Option rows a key can reach. An "always" option has no letter but is
+    /// still a row.
+    pub fn option(&self, kind: PermissionKind) -> Option<&PermissionOption> {
+        self.options.iter().find(|option| option.kind == kind)
+    }
+
+    /// Every card is a tool outside Fell. Only reading, searching and
+    /// thinking are drawn without the warning colour.
+    pub fn warn(&self) -> bool {
+        !matches!(
+            self.call.kind,
+            ToolKind::Read | ToolKind::Search | ToolKind::Think
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Notice {
+    NewSession,
+    NextHarness(String),
+    TurnCancelled,
+    TurnFailed(String),
+    Stopped { label: String, status: ExitInfo },
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    User {
+        text: String,
+        chips: Vec<Chip>,
+    },
+    Agent {
+        turn: TurnId,
+        text: String,
+    },
+    Thought {
+        turn: TurnId,
+        text: String,
+        started: Instant,
+        ended: Option<Instant>,
+        expanded: bool,
+    },
+    Tools(ToolGroup),
+    Plan(Vec<PlanEntry>),
+    Permission(PermissionCard),
+    Notice(Notice),
+    /// The first-run mail-access rows.
+    Access,
+}
+
+/// Something the panel must do for the session in response to an event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Follow {
+    /// Answer a `fell` permission request: allow once.
+    AllowFell(PermissionId, fell_agent::OptionId),
+    /// A queued message can go now.
+    SendQueue,
+    /// A card is waiting while the window isn't focused.
+    Notify,
+}
+
+/// Whether a permission request's tool call is one of Fell's own. Decided
+/// by the panel from the harness's preset; the session only applies it.
+pub type FellMatcher = fn(&ToolCallInfo) -> bool;
+
+pub struct Session {
+    pub account: String,
+    pub agent_id: String,
+    pub label: String,
+    pub state: HostState,
+    pub items: Vec<Item>,
+    pub turn: Option<TurnId>,
+    pub modes: Vec<Mode>,
+    pub mode: Option<ModeId>,
+    /// Messages typed while a turn ran or the harness started.
+    pub queue: Option<Queued>,
+    /// Bumped on every change the view must redraw.
+    pub revision: u64,
+    matcher: FellMatcher,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Queued {
+    pub text: String,
+    pub chips: Vec<Chip>,
+}
+
+impl Queued {
+    pub fn join(&mut self, text: &str, chips: Vec<Chip>) {
+        if !self.text.is_empty() && !text.is_empty() {
+            self.text.push_str("\n\n");
+        }
+        self.text.push_str(text);
+        for chip in chips {
+            if !self.chips.contains(&chip) {
+                self.chips.push(chip);
+            }
+        }
+    }
+}
+
+impl Session {
+    pub fn new(
+        account: String,
+        agent_id: String,
+        label: String,
+        matcher: FellMatcher,
+        now: Instant,
+    ) -> Self {
+        Self {
+            account,
+            agent_id,
+            label,
+            state: HostState::Starting { since: now },
+            items: Vec::new(),
+            turn: None,
+            modes: Vec::new(),
+            mode: None,
+            queue: None,
+            revision: 0,
+            matcher,
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    /// Permission cards still waiting, oldest first.
+    pub fn waiting_cards(&self) -> impl Iterator<Item = (usize, &PermissionCard)> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| match item {
+                Item::Permission(card) if card.waiting() => Some((index, card)),
+                _ => None,
+            })
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.waiting_cards().next().is_some()
+    }
+
+    /// Start timeout: call once a frame or from a timer.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if let HostState::Starting { since } = self.state
+            && now.duration_since(since) >= START_TIMEOUT
+        {
+            self.state = HostState::NotStarted;
+            self.revision += 1;
+            return true;
+        }
+        false
+    }
+
+    pub fn push_user(&mut self, text: String, chips: Vec<Chip>) {
+        self.items.push(Item::User { text, chips });
+        self.revision += 1;
+    }
+
+    pub fn push_notice(&mut self, notice: Notice) {
+        self.items.push(Item::Notice(notice));
+        self.revision += 1;
+    }
+
+    pub fn queue(&mut self, text: &str, chips: Vec<Chip>) {
+        self.queue
+            .get_or_insert_with(Queued::default)
+            .join(text, chips);
+        self.revision += 1;
+    }
+
+    pub fn mark_answered(&mut self, id: PermissionId, outcome: CardOutcome) {
+        for item in &mut self.items {
+            if let Item::Permission(card) = item
+                && card.id == id
+                && card.outcome.is_none()
+            {
+                card.outcome = Some(outcome);
+                self.revision += 1;
+                return;
+            }
+        }
+    }
+
+    pub fn apply(&mut self, event: HostEvent, now: Instant) -> Vec<Follow> {
+        self.revision += 1;
+        let mut follow = Vec::new();
+        match event {
+            HostEvent::Started {
+                modes,
+                current_mode,
+                ..
+            } => {
+                self.state = HostState::Ready;
+                self.modes = modes;
+                self.mode = current_mode;
+                if self.queue.is_some() {
+                    follow.push(Follow::SendQueue);
+                }
+            }
+            HostEvent::NeedsAuth { methods } => self.state = HostState::NeedsAuth(methods),
+            HostEvent::IgnoredEnvironment { name } => self.push_notice(Notice::Error(format!(
+                "Not passed to {}: {name}",
+                self.label
+            ))),
+            HostEvent::TurnStarted { turn } => self.turn = Some(turn),
+            HostEvent::MessageChunk { turn, text } => self.append_message(turn, &text),
+            HostEvent::ThoughtChunk { turn, text } => self.append_thought(turn, &text, now),
+            HostEvent::ToolCall(call) => {
+                self.end_thought(now);
+                self.add_tool(call, false);
+            }
+            HostEvent::ToolCallUpdate(delta) => self.update_tool(delta),
+            HostEvent::Plan(entries) => {
+                if let Some(Item::Plan(plan)) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|item| matches!(item, Item::Plan(_)))
+                {
+                    *plan = entries;
+                } else {
+                    self.items.push(Item::Plan(entries));
+                }
+            }
+            HostEvent::Permission {
+                id,
+                tool_call,
+                options,
+            } => {
+                if (self.matcher)(&tool_call)
+                    && let Some(allow) = options
+                        .iter()
+                        .find(|option| option.kind == PermissionKind::AllowOnce)
+                {
+                    // Fell's own tool: fell-mcp enforces the scopes and can't
+                    // send. The call shows as a tool line, not a card.
+                    follow.push(Follow::AllowFell(id, allow.id.clone()));
+                    self.add_tool(tool_call, true);
+                } else {
+                    self.end_thought(now);
+                    self.items.push(Item::Permission(PermissionCard {
+                        id,
+                        call: tool_call,
+                        options,
+                        outcome: None,
+                    }));
+                    follow.push(Follow::Notify);
+                }
+            }
+            HostEvent::PermissionWithdrawn { id } => self.mark_answered(id, CardOutcome::Cancelled),
+            HostEvent::ModeChanged { mode } => self.mode = Some(mode),
+            HostEvent::TurnEnded { turn, reason } => {
+                self.end_thought(now);
+                if self.turn == Some(turn) {
+                    self.turn = None;
+                }
+                match reason {
+                    TurnEndReason::EndTurn
+                    | TurnEndReason::MaxTokens
+                    | TurnEndReason::MaxTurnRequests => {}
+                    TurnEndReason::Cancelled => self.push_notice(Notice::TurnCancelled),
+                    TurnEndReason::Refusal => {
+                        self.push_notice(Notice::TurnFailed("The agent declined".into()))
+                    }
+                    TurnEndReason::Crashed => self.push_notice(Notice::TurnFailed(
+                        "Cut short when the agent stopped".into(),
+                    )),
+                    TurnEndReason::Error(error) => self.push_notice(Notice::TurnFailed(error)),
+                }
+                if self.state.live() && self.queue.is_some() {
+                    follow.push(Follow::SendQueue);
+                }
+            }
+            HostEvent::Exited {
+                status,
+                stderr_tail,
+            } => {
+                self.turn = None;
+                for item in &mut self.items {
+                    if let Item::Permission(card) = item
+                        && card.outcome.is_none()
+                    {
+                        card.outcome = Some(CardOutcome::Cancelled);
+                    }
+                }
+                // A harness that asked for sign-in and quit stays on the
+                // sign-in card.
+                if !matches!(self.state, HostState::NeedsAuth(_)) {
+                    self.push_notice(Notice::Stopped {
+                        label: self.label.clone(),
+                        status,
+                    });
+                    self.state = HostState::Stopped {
+                        status,
+                        stderr: stderr_tail,
+                    };
+                }
+            }
+            HostEvent::Error(error) => match error {
+                HostError::NotFound(_) | HostError::NotExecutable(_) => {
+                    self.state = HostState::Stopped {
+                        status: ExitInfo::Unknown,
+                        stderr: error.to_string(),
+                    };
+                }
+                other => self.push_notice(Notice::Error(other.to_string())),
+            },
+        }
+        follow
+    }
+
+    fn append_message(&mut self, turn: TurnId, text: &str) {
+        if let Some(Item::Agent {
+            turn: last,
+            text: body,
+        }) = self.items.last_mut()
+            && *last == turn
+        {
+            body.push_str(text);
+            return;
+        }
+        self.end_thought(Instant::now());
+        self.items.push(Item::Agent {
+            turn,
+            text: text.to_owned(),
+        });
+    }
+
+    fn append_thought(&mut self, turn: TurnId, text: &str, now: Instant) {
+        if let Some(Item::Thought {
+            turn: last,
+            text: body,
+            ended: None,
+            ..
+        }) = self.items.last_mut()
+            && *last == turn
+        {
+            body.push_str(text);
+            return;
+        }
+        self.items.push(Item::Thought {
+            turn,
+            text: text.to_owned(),
+            started: now,
+            ended: None,
+            expanded: false,
+        });
+    }
+
+    fn end_thought(&mut self, now: Instant) {
+        if let Some(Item::Thought { ended, .. }) = self.items.last_mut()
+            && ended.is_none()
+        {
+            *ended = Some(now);
+        }
+    }
+
+    fn add_tool(&mut self, call: ToolCallInfo, fell: bool) {
+        // A harness may announce a call and then ask permission for it; the
+        // second sighting updates the first.
+        if let Some(line) = self.tool_mut(&call.id) {
+            line.call = call;
+            line.fell |= fell;
+            return;
+        }
+        let call = ToolCallInfo {
+            content: cap(call.content),
+            ..call
+        };
+        let key = group_key(&call).to_owned();
+        if let Some(Item::Tools(group)) = self.items.last_mut()
+            && group.key() == Some(key.as_str())
+        {
+            group.calls.push(ToolLine { call, fell });
+            return;
+        }
+        self.items.push(Item::Tools(ToolGroup {
+            calls: vec![ToolLine { call, fell }],
+            expanded: false,
+        }));
+    }
+
+    fn tool_mut(&mut self, id: &str) -> Option<&mut ToolLine> {
+        self.items.iter_mut().rev().find_map(|item| match item {
+            Item::Tools(group) => group.calls.iter_mut().find(|line| line.call.id == id),
+            _ => None,
+        })
+    }
+
+    fn update_tool(&mut self, delta: ToolCallDelta) {
+        let Some(line) = self.tool_mut(&delta.id) else {
+            // Updates for a call the panel never saw (one behind a card):
+            // update the card's call instead.
+            for item in self.items.iter_mut().rev() {
+                if let Item::Permission(card) = item
+                    && card.call.id == delta.id
+                {
+                    patch(&mut card.call, delta);
+                    return;
+                }
+            }
+            return;
+        };
+        patch(&mut line.call, delta);
+    }
+}
+
+fn patch(call: &mut ToolCallInfo, delta: ToolCallDelta) {
+    if let Some(title) = delta.title {
+        call.title = title;
+    }
+    if let Some(kind) = delta.kind {
+        call.kind = kind;
+    }
+    if let Some(status) = delta.status {
+        call.status = status;
+    }
+    if delta.raw_input.is_some() {
+        call.raw_input = delta.raw_input;
+    }
+    if delta.raw_output.is_some() {
+        call.raw_output = delta.raw_output;
+    }
+    if let Some(content) = delta.content {
+        call.content = cap(content);
+    }
+    if delta.mcp_tool.is_some() {
+        call.mcp_tool = delta.mcp_tool;
+    }
+}
+
+fn cap(mut text: String) -> String {
+    if text.len() > OUTPUT_PREVIEW_BYTES {
+        text.truncate(text.floor_char_boundary(OUTPUT_PREVIEW_BYTES));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fell_agent::OptionId;
+
+    fn never(_: &ToolCallInfo) -> bool {
+        false
+    }
+
+    fn fell_tools(call: &ToolCallInfo) -> bool {
+        call.mcp_tool
+            .as_ref()
+            .is_some_and(|(server, _)| server == "fell")
+    }
+
+    fn call(id: &str, tool: &str) -> ToolCallInfo {
+        ToolCallInfo {
+            id: id.into(),
+            title: tool.into(),
+            kind: ToolKind::Search,
+            status: ToolStatus::Pending,
+            raw_input: None,
+            raw_output: None,
+            content: String::new(),
+            mcp_tool: Some(("fell".into(), tool.into())),
+        }
+    }
+
+    fn session(matcher: FellMatcher) -> (Session, Instant) {
+        let now = Instant::now();
+        (
+            Session::new(
+                "acct".into(),
+                "claude-code".into(),
+                "Claude Code".into(),
+                matcher,
+                now,
+            ),
+            now,
+        )
+    }
+
+    fn allow() -> Vec<PermissionOption> {
+        vec![
+            PermissionOption {
+                id: OptionId("once".into()),
+                name: "Allow once".into(),
+                kind: PermissionKind::AllowOnce,
+            },
+            PermissionOption {
+                id: OptionId("always".into()),
+                name: "Always allow".into(),
+                kind: PermissionKind::AllowAlways,
+            },
+            PermissionOption {
+                id: OptionId("no".into()),
+                name: "Deny".into(),
+                kind: PermissionKind::RejectOnce,
+            },
+        ]
+    }
+
+    #[test]
+    fn chunks_stream_into_one_message_per_turn() {
+        let (mut session, now) = session(never);
+        session.apply(HostEvent::TurnStarted { turn: TurnId(1) }, now);
+        for part in ["Hel", "lo"] {
+            session.apply(
+                HostEvent::MessageChunk {
+                    turn: TurnId(1),
+                    text: part.into(),
+                },
+                now,
+            );
+        }
+        assert_eq!(
+            session.items,
+            [Item::Agent {
+                turn: TurnId(1),
+                text: "Hello".into()
+            }]
+        );
+        assert!(session.running());
+        session.apply(
+            HostEvent::TurnEnded {
+                turn: TurnId(1),
+                reason: TurnEndReason::EndTurn,
+            },
+            now,
+        );
+        assert!(!session.running());
+    }
+
+    #[test]
+    fn thoughts_end_when_the_agent_moves_on() {
+        let (mut session, now) = session(never);
+        let later = now + Duration::from_secs(6);
+        session.apply(
+            HostEvent::ThoughtChunk {
+                turn: TurnId(1),
+                text: "hmm".into(),
+            },
+            now,
+        );
+        session.apply(HostEvent::ToolCall(call("1", "search")), later);
+        assert!(matches!(
+            session.items[0],
+            Item::Thought { ended: Some(end), .. } if end == later
+        ));
+    }
+
+    #[test]
+    fn same_tool_calls_group_as_they_arrive_and_failures_show() {
+        let (mut session, now) = session(never);
+        for id in ["1", "2", "3"] {
+            session.apply(HostEvent::ToolCall(call(id, "read_thread")), now);
+        }
+        session.apply(HostEvent::ToolCall(call("4", "search")), now);
+        session.apply(
+            HostEvent::ToolCallUpdate(ToolCallDelta {
+                id: "2".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolStatus::Failed),
+                raw_input: None,
+                raw_output: None,
+                content: None,
+                mcp_tool: None,
+            }),
+            now,
+        );
+        let Item::Tools(group) = &session.items[0] else {
+            panic!("a tool group");
+        };
+        assert_eq!(group.calls.len(), 3);
+        assert_eq!(group.status(), ToolStatus::Failed);
+        assert_eq!(group.failed(), 1);
+        assert_eq!(session.items.len(), 2);
+    }
+
+    #[test]
+    fn fell_calls_are_allowed_once_and_never_carded() {
+        let (mut session, now) = session(fell_tools);
+        let follow = session.apply(
+            HostEvent::Permission {
+                id: PermissionId(7),
+                tool_call: call("1", "archive"),
+                options: allow(),
+            },
+            now,
+        );
+        assert_eq!(
+            follow,
+            [Follow::AllowFell(PermissionId(7), OptionId("once".into()))]
+        );
+        assert!(!session.waiting());
+        assert!(matches!(&session.items[0], Item::Tools(group) if group.calls[0].fell));
+    }
+
+    #[test]
+    fn other_calls_get_a_warning_card_until_answered_or_withdrawn() {
+        let (mut session, now) = session(fell_tools);
+        let mut shell = call("9", "Bash");
+        shell.mcp_tool = None;
+        shell.kind = ToolKind::Execute;
+        let follow = session.apply(
+            HostEvent::Permission {
+                id: PermissionId(1),
+                tool_call: shell,
+                options: allow(),
+            },
+            now,
+        );
+        assert_eq!(follow, [Follow::Notify]);
+        let (_, card) = session.waiting_cards().next().unwrap();
+        assert!(card.warn());
+        session.apply(
+            HostEvent::PermissionWithdrawn {
+                id: PermissionId(1),
+            },
+            now,
+        );
+        assert!(!session.waiting());
+        assert!(matches!(
+            &session.items[0],
+            Item::Permission(card) if card.outcome == Some(CardOutcome::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn a_queue_goes_when_the_session_starts_or_the_turn_ends() {
+        let (mut session, now) = session(never);
+        session.queue("first", Vec::new());
+        session.queue(
+            "second",
+            vec![Chip::Thread {
+                id: "t".into(),
+                subject: "Re: Q3".into(),
+            }],
+        );
+        assert_eq!(session.queue.as_ref().unwrap().text, "first\n\nsecond");
+        let follow = session.apply(
+            HostEvent::Started {
+                agent_name: None,
+                agent_version: None,
+                modes: Vec::new(),
+                current_mode: None,
+            },
+            now,
+        );
+        assert_eq!(follow, [Follow::SendQueue]);
+    }
+
+    #[test]
+    fn a_slow_start_times_out_and_an_exit_keeps_the_transcript() {
+        let (mut session, now) = session(never);
+        assert!(!session.tick(now + Duration::from_secs(9)));
+        assert!(session.tick(now + START_TIMEOUT));
+        assert_eq!(session.state, HostState::NotStarted);
+        session.push_user("hi".into(), Vec::new());
+        session.apply(
+            HostEvent::Exited {
+                status: ExitInfo::Code(1),
+                stderr_tail: "boom".into(),
+            },
+            now,
+        );
+        assert!(matches!(session.state, HostState::Stopped { .. }));
+        assert_eq!(session.items.len(), 2);
+    }
+
+    #[test]
+    fn tool_output_is_capped() {
+        let (mut session, now) = session(never);
+        let mut big = call("1", "read_thread");
+        big.content = "x".repeat(OUTPUT_PREVIEW_BYTES * 2);
+        session.apply(HostEvent::ToolCall(big), now);
+        let Item::Tools(group) = &session.items[0] else {
+            panic!("a tool group");
+        };
+        assert_eq!(group.calls[0].call.content.len(), OUTPUT_PREVIEW_BYTES);
+    }
+}
