@@ -301,7 +301,7 @@ const VISUAL_MODE_KEYS: &[(&str, &str)] = &[
     ("Find on the line", "f  ⇧F  t  ⇧T  ;  ,"),
     ("On screen", "⇧H  ⇧M  ⇧L"),
     ("Pages", "ctrl-d  ctrl-u  ctrl-f  ctrl-b"),
-    ("Objects after i or a", "w  ⇧W  s  p  \"  '  (  [  {  <"),
+    ("Objects after i or a", "w  ⇧W  s  p  \"  '  `  (  [  {  <"),
 ];
 
 fn help_rows(

@@ -268,13 +268,45 @@ impl ReaderSelection {
     }
 
     /// Leave visual mode; the highlight fades out and `gv` can bring it
-    /// back.
+    /// back. The cursor stays at the head.
     pub(crate) fn end_visual(&self) {
         let mut state = self.0.borrow_mut();
+        state.cursor = state.current.as_ref().map(|current| current.head.clone());
         state.remember_visual();
         state.visual = None;
         state.close_menu();
         state.clear();
+    }
+
+    /// After `y`: leave visual mode with the cursor where Vim puts it after
+    /// a yank, at the selection's start (the start of its first line when
+    /// it is whole lines), unless it is already on that first line.
+    pub(crate) fn end_visual_yanked(&self) {
+        self.end_visual();
+        let mut state = self.0.borrow_mut();
+        let Some(last) = state.last_visual.clone() else {
+            return;
+        };
+        let (Some(anchor), Some(head)) = (
+            state.resolve(&last.selection.anchor.0),
+            state.resolve(&last.selection.head),
+        ) else {
+            return;
+        };
+        let lines = last.kind == VisualKind::Line;
+        let start = anchor.min(head);
+        let head_line = state.leaves[head.0].source_line(head.1);
+        let on_first = head.0 == start.0 && head_line.start <= start.1 && start.1 <= head_line.end;
+        let spot = if lines {
+            if on_first {
+                head
+            } else {
+                (start.0, state.leaves[start.0].source_line(start.1).start)
+            }
+        } else {
+            start
+        };
+        state.cursor = Some(state.point(spot.0, spot.1));
     }
 
     /// Move the head `count` times. Returns where the head's line is on
@@ -670,17 +702,32 @@ impl State {
         let Some(&first) = ours.first() else {
             return false;
         };
-        // Where the last selection's end was, as Vim's cursor stays there,
-        // while that line is in this message and in view: `vf(`, `Esc`,
-        // then `vi(`.
-        let cursor = self.last_visual.as_ref().and_then(|last| {
-            let (at, offset) = self.resolve(&last.selection.head)?;
+        // Where the cursor is, as Vim's stays where visual mode, a yank or
+        // a click left it, while that line is in this message and in view:
+        // `vf(`, `Esc`, then `vi(`. Scrolled up past it, the last line in
+        // view, as Vim moves the cursor into the window.
+        let cursor = self.cursor.as_ref().and_then(|cursor| {
+            let (at, offset) = self.resolve(cursor)?;
             let leaf = &self.leaves[at];
             let top = leaf.bounds.top() + leaf.line_height * leaf.line_of(offset).0 as f32;
-            (ours.contains(&at)
-                && top >= viewport.top()
-                && top + leaf.line_height <= viewport.bottom())
-            .then_some((at, offset))
+            if !ours.contains(&at) {
+                return None;
+            }
+            if top >= viewport.top() && top + leaf.line_height <= viewport.bottom() {
+                return Some((at, offset));
+            }
+            if top < viewport.bottom() {
+                return None;
+            }
+            // Below the view: the last whole line of the message in it.
+            ours.iter().rev().find_map(|&at| {
+                let leaf = &self.leaves[at];
+                (0..leaf.line_count()).rev().find_map(|line| {
+                    let top = leaf.bounds.top() + leaf.line_height * line as f32;
+                    (top >= viewport.top() && top + leaf.line_height <= viewport.bottom())
+                        .then(|| (at, leaf.line_range(line).start))
+                })
+            })
         });
         if let Some((at, offset)) = cursor {
             let point = self.point(at, offset);

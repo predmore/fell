@@ -145,6 +145,8 @@ pub(super) fn word_run(text: &str, offset: usize, big: bool) -> Range<usize> {
 pub(super) struct Run {
     pub range: Range<usize>,
     pub blank: bool,
+    /// A line break comes right before it: `aw` takes no blanks across.
+    pub after_break: bool,
 }
 
 /// Add `range` to `runs`, joined to the last run when both are blank.
@@ -156,7 +158,11 @@ fn push_run(runs: &mut Vec<Run>, range: Range<usize>, blank: bool) {
         Some(last) if blank && last.blank && last.range.end == range.start => {
             last.range.end = range.end;
         }
-        _ => runs.push(Run { range, blank }),
+        _ => runs.push(Run {
+            range,
+            blank,
+            after_break: false,
+        }),
     }
 }
 
@@ -166,9 +172,11 @@ fn push_run(runs: &mut Vec<Run>, range: Range<usize>, blank: bool) {
 pub(super) fn word_runs(text: &str, big: bool) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     let mut previous: Option<Class> = None;
+    let mut after_break = false;
     for (at, grapheme) in text.grapheme_indices(true) {
         if grapheme == "\n" || grapheme == "\r\n" {
             previous = None;
+            after_break = true;
             continue;
         }
         let class = class_of(grapheme, big);
@@ -184,6 +192,7 @@ pub(super) fn word_runs(text: &str, big: bool) -> Vec<Run> {
             _ => runs.push(Run {
                 range: at..end,
                 blank: class == Class::Blank,
+                after_break: std::mem::take(&mut after_break),
             }),
         }
         previous = Some(class);
@@ -261,12 +270,19 @@ pub(super) fn run_object(
             runs[(index + 1).saturating_sub(count)].range.start..runs[index].range.end
         });
     }
+    // A run's partner is the next one of the other kind on the same line.
     let partner = |at: usize, next: Option<usize>| {
-        next.filter(|&other| other <= last && runs[other].blank != runs[at].blank)
+        next.filter(|&other| {
+            let (first, second) = (at.min(other), at.max(other));
+            other <= last
+                && runs[other].blank != runs[at].blank
+                && !runs[second].after_break
+                && first < second
+        })
     };
     let (mut start, mut end) = (runs[index].range.start, runs[index].range.end);
     let mut at = index;
-    let mut beyond_blank = false;
+    let mut took_blanks = false;
     for step in 0..count {
         if step > 0 {
             let Some(next) = (if forward {
@@ -287,21 +303,21 @@ pub(super) fn run_object(
         if let Some(other) = partner(at, next) {
             at = other;
         }
-        beyond_blank = runs[at].blank;
+        took_blanks |= runs[at].blank;
         if forward {
             end = runs[at].range.end;
         } else {
             start = runs[at].range.start;
         }
     }
-    // No blanks beyond: take those on the other side.
-    if !runs[index].blank && !beyond_blank {
+    // No blanks taken at all: take those on the other side, on the line.
+    if !runs[index].blank && !took_blanks {
         let other = if forward {
             index.checked_sub(1)
         } else {
             Some(index + 1).filter(|&other| other <= last)
         };
-        if let Some(other) = other.filter(|&other| runs[other].blank) {
+        if let Some(other) = partner(index, other) {
             if forward {
                 start = runs[other].range.start;
             } else {
@@ -379,6 +395,9 @@ fn quote_pair(
     let before = |at: usize, ch: char| text[line.start..at].rfind(ch);
     let after = |at: usize, ch: char| {
         let from = at + text[at..].chars().next().map_or(0, char::len_utf8);
+        if from > line.end {
+            return None;
+        }
         text[from..line.end].find(ch).map(|found| from + found)
     };
     let on = text[offset..line.end].chars().next();

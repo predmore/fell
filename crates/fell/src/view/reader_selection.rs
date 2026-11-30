@@ -575,12 +575,14 @@ impl Inbox {
         }
         // `i` or `a` then the object: `iw`, `a(`, `i"` and the rest.
         if let VisualPending::Object { around } = pending {
+            // The leader takes its key first, even one that names an object.
             let object = typed_char(event)
                 .or(match key {
                     KeyId::Char(ch) => Some(ch),
                     _ => None,
                 })
-                .and_then(SelectionObject::from_key);
+                .and_then(SelectionObject::from_key)
+                .filter(|_| key != self.session.keymap.leader);
             if let Some(object) = object {
                 let count = std::mem::take(&mut self.visual_count).max(1);
                 if let Some(line) = self.reader_selection.visual_object(object, around, count) {
@@ -746,14 +748,14 @@ impl Inbox {
             KeyId::Char('y' | 'Y') if self.reader_selection.pressed() => {}
             KeyId::Char('y') => {
                 self.copy_reader_selection(cx);
-                self.reader_selection.end_visual();
+                self.reader_selection.end_visual_yanked();
             }
             // `Y` copies the selection's whole lines, as Vim's does.
             KeyId::Char('Y') => {
                 let before = self.reader_selection.visual_snapshot();
                 self.reader_selection.set_visual_kind(VisualKind::Line);
                 self.copy_reader_selection(cx);
-                self.reader_selection.end_visual();
+                self.reader_selection.end_visual_yanked();
                 // `gv` brings back the selection as it was, as in Vim.
                 if let Some(before) = before {
                     self.reader_selection.set_last_visual(before);

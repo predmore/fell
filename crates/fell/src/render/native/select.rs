@@ -987,6 +987,9 @@ struct State {
     visual: Option<visual::Visual>,
     /// The selection visual mode last left, for `gv`.
     last_visual: Option<visual::LastVisual>,
+    /// Where Vim's cursor would be outside visual mode: where `v` starts
+    /// while it is in view. Leaving visual mode, a yank or a click sets it.
+    cursor: Option<TextPoint>,
     /// The last `f`, `F`, `t` or `T`, for `;` and `,`.
     last_find: Option<visual::Find>,
     /// `v` before the reader drew: start in this message once it is drawn,
@@ -1201,6 +1204,7 @@ impl ReaderSelection {
         state.menu_leaving = None;
         state.visual = None;
         state.last_visual = None;
+        state.cursor = None;
         state.visual_request = None;
         state.visual_missed = None;
         state.visual_reveal = false;
@@ -1803,9 +1807,15 @@ impl State {
             if self.visual.is_some() && !self.adopt_visual() {
                 self.visual = None;
             }
+            // The cursor goes where the drag ended, as Vim's does.
+            self.cursor = self.current.as_ref().map(|current| current.head.clone());
             return true;
         }
-        // A click leaves visual mode, and `gv` brings its selection back.
+        // A click puts the cursor there, as in Vim. It leaves visual mode,
+        // and `gv` brings its selection back.
+        if press.anchor.is_some() {
+            self.cursor = press.anchor.clone();
+        }
         self.remember_visual();
         self.clear();
         self.visual = None;

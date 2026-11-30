@@ -132,26 +132,50 @@ impl State {
             Object::Quote(quote) => {
                 let leaf = &self.leaves[head.0];
                 let line = leaf.source_line(head.1);
-                let inner = text_motion::quote_object(
+                // Counted: the quotes too, even around nothing.
+                let bare = !around && count > 1;
+                let range = text_motion::quote_object(
                     &leaf.text,
                     line.clone(),
                     head.1,
                     quote,
-                    (around, false),
+                    (around, bare),
                 )?;
-                let mut span = self.range_span(head.0, inner)?;
-                // Counted, or again on the same quotes: the quotes too.
-                if !around && (count > 1 || !single && span == (low, high)) {
+                let mut span = self.range_span(head.0, range)?;
+                // Again on the same quotes: the quotes too.
+                if !around && !bare && !single && span == (low, high) {
                     let range =
                         text_motion::quote_object(&leaf.text, line, head.1, quote, (false, true))?;
                     span = self.range_span(head.0, range)?;
                 }
-                Some(if forward { span } else { (span.1, span.0) })
+                Some(self.keep_anchor(span, single, (low, high), forward))
             }
             Object::Bracket(open, close) => {
                 let span = self.bracket_span((open, close), around, count, (low, high), single)?;
-                Some(if forward { span } else { (span.1, span.0) })
+                Some(self.keep_anchor(span, single, (low, high), forward))
             }
+        }
+    }
+
+    /// A pair's span on a longer selection: the selection stays inside it
+    /// (a quote outside it keeps its anchor, as in Vim), and the head keeps
+    /// its end.
+    fn keep_anchor(
+        &self,
+        (start, last): (Spot, Spot),
+        single: bool,
+        (low, high): (Spot, Spot),
+        forward: bool,
+    ) -> (Spot, Spot) {
+        let (start, last) = if single {
+            (start, last)
+        } else {
+            (start.min(low), last.max(high))
+        };
+        if forward {
+            (start, last)
+        } else {
+            (last, start)
         }
     }
 
@@ -185,7 +209,24 @@ impl State {
         forward: bool,
     ) -> Option<(Spot, Spot)> {
         let mut runs = text_motion::paragraph_runs(&self.leaves[at].text);
-        let first = text_motion::run_object(&runs, offset, around, 1, forward)?;
+        // Nothing here (past an element's last line): the next element's.
+        let first = match text_motion::run_object(&runs, offset, around, 1, forward) {
+            Some(first) => first,
+            None => {
+                at = if forward {
+                    self.next_leaf(at)?
+                } else {
+                    self.prev_leaf(at)?
+                };
+                runs = text_motion::paragraph_runs(&self.leaves[at].text);
+                let edge = if forward {
+                    0
+                } else {
+                    self.leaves[at].text.len()
+                };
+                text_motion::run_object(&runs, edge, around, 1, forward)?
+            }
+        };
         let (mut start, mut end) = ((at, first.start), (at, first.end));
         // Where the walk is: the run at the far end.
         let mut index = runs
@@ -198,45 +239,57 @@ impl State {
                 }
             })
             .unwrap_or(0);
-        for _ in 1..count.max(1) {
-            // The next run, in this element or the next one.
+        // The next run, in this element or the next one.
+        let step = |at: &mut usize, runs: &mut Vec<text_motion::Run>, index: &mut usize| {
             let next = if forward {
-                index + 1
+                Some(*index + 1)
             } else {
-                index.wrapping_sub(1)
+                index.checked_sub(1)
             };
-            if next < runs.len() {
-                index = next;
+            if let Some(next) = next.filter(|&next| next < runs.len()) {
+                *index = next;
+                return true;
+            }
+            let Some(leaf) = (if forward {
+                self.next_leaf(*at)
             } else {
-                let Some(leaf) = (if forward {
-                    self.next_leaf(at)
-                } else {
-                    self.prev_leaf(at)
-                }) else {
-                    break;
-                };
-                at = leaf;
-                runs = text_motion::paragraph_runs(&self.leaves[at].text);
-                let Some(edge) = (if forward {
-                    Some(0)
-                } else {
-                    runs.len().checked_sub(1)
-                }) else {
-                    break;
-                };
-                index = edge;
+                self.prev_leaf(*at)
+            }) else {
+                return false;
+            };
+            *at = leaf;
+            *runs = text_motion::paragraph_runs(&self.leaves[leaf].text);
+            match if forward {
+                Some(0)
+            } else {
+                runs.len().checked_sub(1)
+            } {
+                Some(edge) => {
+                    *index = edge;
+                    true
+                }
+                None => false,
+            }
+        };
+        for _ in 1..count.max(1) {
+            if !step(&mut at, &mut runs, &mut index) {
+                break;
             }
             let mut range = runs[index].range.clone();
-            // `ap` takes a paragraph with its blank lines after it.
-            if around && !runs[index].blank {
+            // `ap` takes a paragraph and its blank lines, or blank lines
+            // and the paragraph after them, the way the count goes.
+            if around {
                 let partner = if forward {
-                    index + 1
+                    Some(index + 1)
                 } else {
-                    index.wrapping_sub(1)
+                    index.checked_sub(1)
                 };
-                if let Some(other) = runs.get(partner).filter(|other| other.blank) {
-                    index = partner;
-                    range = range.start.min(other.range.start)..range.end.max(other.range.end);
+                if let Some(other) = partner
+                    .filter(|&other| other < runs.len() && runs[other].blank != runs[index].blank)
+                {
+                    let other_range = runs[other].range.clone();
+                    index = other;
+                    range = range.start.min(other_range.start)..range.end.max(other_range.end);
                 }
             }
             if forward {
@@ -323,9 +376,14 @@ impl State {
             } else {
                 let start = self.step(open_at, true)?;
                 let last = self.last_before(close_at)?;
-                // An empty pair has nothing inside: no object, as in Vim.
+                // An empty pair has nothing inside: no object, as in Vim,
+                // unless a count asks for a pair further out.
                 if start > last {
-                    return None;
+                    levels += 1;
+                    if levels >= count {
+                        return None;
+                    }
+                    continue;
                 }
                 (start, last)
             };

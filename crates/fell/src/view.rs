@@ -20170,10 +20170,10 @@ mod tests {
         assert_eq!(clipboard_text(&app).as_deref(), Some("bring lanterns"));
         type_reader_keys(&mut app, inbox, "va\"y");
         assert_eq!(clipboard_text(&app).as_deref(), Some("\"bring lanterns\" "));
-        // `v` starts where the last selection ended, as Vim's cursor stays:
-        // on the blank after the quotes.
+        // `v` starts where `y` left the cursor, at the selection's start
+        // as in Vim: on the opening quote.
         type_reader_keys(&mut app, inbox, "v2iwy");
-        assert_eq!(clipboard_text(&app).as_deref(), Some(" now"));
+        assert_eq!(clipboard_text(&app).as_deref(), Some("\"bring"));
         type_reader_keys(&mut app, inbox, "visy");
         assert_eq!(
             clipboard_text(&app).as_deref(),
