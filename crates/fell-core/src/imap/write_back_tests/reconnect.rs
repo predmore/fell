@@ -1,0 +1,555 @@
+//! The in-process server drops authentication while Fell is offline. Each
+//! case reopens the mailbox file before allowing writes to reach the server.
+
+use super::*;
+use std::path::Path;
+
+fn message(id: &str, subject: &str) -> Vec<u8> {
+    raw_message(
+        id,
+        None,
+        subject,
+        "Other Client <other@x>",
+        "Fixture body",
+        "",
+    )
+}
+
+impl Fixture {
+    fn offline_then_restart(mut self, path: &Path) -> Self {
+        let pending: Vec<_> = self
+            .store
+            .outbox(&self.account.id)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.state == OutboxState::Pending)
+            .map(|row| row.id)
+            .collect();
+        assert!(!pending.is_empty());
+
+        self.clear_commands();
+        self.server.writes.lock().unwrap().close_on_login = true;
+        let offline = self.account_config().replay_outbox(&self.store);
+        assert!(offline.is_err() || offline.is_ok_and(|report| report.interrupted.is_some()));
+        let commands = self.commands();
+        assert!(
+            commands
+                .iter()
+                .any(|line| matches!(line.as_str(), "LOGIN" | "LOGIN literal")),
+            "{commands:?}"
+        );
+        assert!(self.mutations().is_empty());
+
+        drop(self.store);
+        self.store = Store::open(path).unwrap();
+        for id in pending {
+            assert_eq!(
+                self.store.outbox_state(&self.account.id, id).unwrap(),
+                Some(OutboxState::Pending)
+            );
+        }
+        self.server.writes.lock().unwrap().close_on_login = false;
+        self.make_due();
+        self.clear_commands();
+        self
+    }
+
+    fn mutations(&self) -> Vec<String> {
+        without_tags(&self.commands())
+            .into_iter()
+            .filter(|command| {
+                [
+                    "UID MOVE ",
+                    "UID COPY ",
+                    "CREATE ",
+                    "UID STORE ",
+                    "UID EXPUNGE ",
+                    "APPEND ",
+                ]
+                .iter()
+                .any(|prefix| command.starts_with(prefix))
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Filing {
+    Archive,
+    Move,
+    Trash,
+    Spam,
+    NotSpam,
+}
+
+impl Filing {
+    const ALL: [Self; 5] = [
+        Self::Archive,
+        Self::Move,
+        Self::Trash,
+        Self::Spam,
+        Self::NotSpam,
+    ];
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::NotSpam => "Bulk",
+            _ => "INBOX",
+        }
+    }
+
+    fn destination(self) -> &'static str {
+        match self {
+            Self::Archive => "Archive",
+            Self::Move => "Work",
+            Self::Trash => "Deleted Items",
+            Self::Spam => "Bulk",
+            Self::NotSpam => "INBOX",
+        }
+    }
+
+    fn fixture(self, path: &Path) -> Fixture {
+        let mut state = state();
+        state.mailboxes.extend([
+            mailbox("Deleted Items", "\\Trash", 50, &[]),
+            mailbox("Bulk", "\\Junk", 60, &[]),
+        ]);
+        if matches!(self, Self::NotSpam) {
+            let alpha = state.mailboxes[0].messages.remove(0);
+            state.mailboxes[4].messages.push(alpha);
+        }
+        Fixture::with(Store::open(path).unwrap(), state)
+    }
+
+    fn queue(self, fixture: &Fixture, thread: &ThreadId) {
+        let store = &fixture.store;
+        let account = &fixture.account.id;
+        let from = self.source();
+        match self {
+            Self::Archive => store.archive_thread(account, thread, from).unwrap(),
+            Self::Move => store
+                .move_thread(account, thread, from, self.destination())
+                .unwrap(),
+            Self::Trash => store.delete_thread(account, thread, from).unwrap(),
+            Self::Spam | Self::NotSpam => store
+                .spam_threads(account, std::slice::from_ref(thread), from)
+                .unwrap(),
+        };
+    }
+}
+
+#[test]
+fn every_filing_route_can_be_undone_before_and_after_an_offline_restart() {
+    for filing in Filing::ALL {
+        let (_dir, path) = write_back_db("filing-reconnect");
+        let fx = filing.fixture(&path);
+        let from = filing.source();
+        let to = filing.destination();
+        let alpha = fx.thread(from, "Alpha");
+
+        filing.queue(&fx, &alpha);
+        fx.store.undo(&fx.account.id).unwrap();
+        fx.clear_commands();
+        assert_eq!(fx.replay_as_window().sent, 0, "{filing:?}");
+        assert!(fx.mutations().is_empty(), "{filing:?}");
+
+        filing.queue(&fx, &alpha);
+        let fx = fx.offline_then_restart(&path);
+        fx.deliver(to, 9, message("concurrent@x", "Concurrent"));
+        assert_eq!(fx.replay_as_window().sent, 1, "{filing:?}");
+        assert_eq!(fx.replay_as_window().sent, 0, "{filing:?}");
+        assert_eq!(fx.mutations(), [format!("UID MOVE 1 \"{to}\"")]);
+        assert!(!fx.on_server(from).iter().any(|(_, title)| title == "Alpha"));
+        assert_eq!(
+            fx.on_server(to)
+                .into_iter()
+                .filter(|(uid, _)| *uid >= 9)
+                .collect::<Vec<_>>(),
+            [(9, "Concurrent".into()), (10, "Alpha".into())]
+        );
+
+        fx.store.undo(&fx.account.id).unwrap();
+        fx.clear_commands();
+        assert_eq!(fx.replay_as_window().sent, 1, "{filing:?}");
+        assert_eq!(fx.mutations(), [format!("UID MOVE 10 \"{from}\"")]);
+        assert!(fx.on_server(from).iter().any(|(_, title)| title == "Alpha"));
+        assert_eq!(
+            fx.on_server(to)
+                .into_iter()
+                .filter(|(uid, _)| *uid >= 9)
+                .collect::<Vec<_>>(),
+            [(9, "Concurrent".into())]
+        );
+    }
+}
+
+#[test]
+fn a_reused_source_uid_invalidates_every_filing_route_after_reconnect() {
+    for filing in Filing::ALL {
+        let (_dir, path) = write_back_db("filing-reset");
+        let fx = filing.fixture(&path);
+        let from = filing.source();
+        filing.queue(&fx, &fx.thread(from, "Alpha"));
+        let fx = fx.offline_then_restart(&path);
+        {
+            let mut server = fx.server.state.lock().unwrap();
+            let source = server
+                .mailboxes
+                .iter_mut()
+                .find(|m| m.name == from)
+                .unwrap();
+            source.uidvalidity += 1;
+            source.messages[0].raw = message("replacement@x", "Replacement");
+        }
+        let report = fx.replay_as_window();
+        assert_eq!(report.sent, 0, "{filing:?}");
+        assert_eq!(report.dropped.len(), 1, "{filing:?}");
+        assert_eq!(
+            report.dropped[0].reason,
+            DropReason::FolderReset,
+            "{filing:?}"
+        );
+        assert!(fx.mutations().is_empty(), "{filing:?}");
+        assert_eq!(fx.on_server(from)[0], (1, "Replacement".into()));
+    }
+}
+
+#[test]
+fn read_unread_star_and_unstar_survive_offline_restart_and_undo() {
+    for (change, flag, was_set) in [
+        (FlagChange::Read, "\\Seen", false),
+        (FlagChange::Unread, "\\Seen", true),
+        (FlagChange::Star, "\\Flagged", false),
+        (FlagChange::Unstar, "\\Flagged", true),
+    ] {
+        let (_dir, path) = write_back_db("flag-reconnect");
+        let mut state = state();
+        state.condstore = true;
+        let message = &mut state.mailboxes[0].messages[0];
+        message.flags.clear();
+        if was_set {
+            message.flags.push(flag.into());
+        }
+        // Bridge projects incoming \Flagged onto the local star on sync.
+        let fx = Fixture::with_server_for_backend(
+            Store::open(&path).unwrap(),
+            TestServer::spawn(state),
+            BackendKind::Bridge,
+        );
+        let alpha = fx.thread("INBOX", "Alpha");
+        let queue = |fixture: &Fixture| {
+            assert!(
+                fixture
+                    .store
+                    .flag_threads(
+                        &fixture.account.id,
+                        std::slice::from_ref(&alpha),
+                        "INBOX",
+                        change,
+                    )
+                    .unwrap()
+                    .is_some(),
+                "{change:?} with local flags {:?}",
+                fixture.local_flags(&alpha)
+            );
+        };
+        queue(&fx);
+        fx.store.undo(&fx.account.id).unwrap();
+        fx.clear_commands();
+        assert!(fx.replay_as_window().dropped.is_empty(), "{change:?}");
+        assert_eq!(
+            fx.flags("INBOX", 1).contains(&flag.into()),
+            was_set,
+            "{change:?}"
+        );
+
+        queue(&fx);
+        let fx = fx.offline_then_restart(&path);
+        {
+            let mut server = fx.server.state.lock().unwrap();
+            let message = &mut server.mailboxes[0].messages[0];
+            message.flags.push("\\Answered".into());
+            message.modseq += 1;
+        }
+        assert_eq!(fx.replay_as_window().sent, 1, "{change:?}");
+        let commands = fx.mutations();
+        assert_eq!(fx.replay_as_window().sent, 0, "{change:?}");
+        assert_eq!(fx.mutations(), commands);
+        let flags = fx.flags("INBOX", 1);
+        assert_eq!(flags.contains(&flag.into()), !was_set, "{change:?}");
+        assert!(flags.contains(&"\\Answered".into()));
+
+        fx.store.undo(&fx.account.id).unwrap();
+        assert_eq!(fx.replay_as_window().sent, 1, "{change:?}");
+        let flags = fx.flags("INBOX", 1);
+        assert_eq!(flags.contains(&flag.into()), was_set, "{change:?}");
+        assert!(flags.contains(&"\\Answered".into()));
+        assert_eq!(fx.flags("INBOX", 2), ["\\Seen"]);
+    }
+}
+
+#[test]
+fn confirmed_trash_purge_only_expunges_its_uid_after_offline_restart() {
+    let (_dir, path) = write_back_db("trash-reconnect");
+    let fx = Fixture::with(
+        Store::open(&path).unwrap(),
+        state_with(vec![
+            mailbox("INBOX", "", 7, &[]),
+            mailbox(SERVER_TRASH, "\\Trash", 50, &[(11, "Alpha"), (12, "Bravo")]),
+        ]),
+    );
+    let alpha = fx.thread(SERVER_TRASH, "Alpha");
+    fx.store
+        .purge_confirmed_threads(&fx.account.id, &[alpha], SERVER_TRASH, true)
+        .unwrap();
+    assert!(fx.store.undo(&fx.account.id).is_err());
+    let fx = fx.offline_then_restart(&path);
+
+    fx.server.state.lock().unwrap().mailboxes[1].messages[1]
+        .flags
+        .push("\\Deleted".into());
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert_eq!(fx.replay_as_window().sent, 0);
+    assert_eq!(
+        fx.mutations(),
+        ["UID STORE 11 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 11"]
+    );
+    assert_eq!(fx.on_server(SERVER_TRASH), [(12, "Bravo".into())]);
+    assert!(fx.flags(SERVER_TRASH, 12).contains(&"\\Deleted".into()));
+}
+
+#[test]
+fn imap_keyword_edits_reconnect_without_clobbering_another_keyword() {
+    for add in [true, false] {
+        let (_dir, path) = write_back_db("keyword-reconnect");
+        let mut state = state();
+        if !add {
+            state.mailboxes[0].messages[0].flags.push("Review".into());
+        }
+        let fx = Fixture::with(Store::open(&path).unwrap(), state);
+        let alpha = fx.thread("INBOX", "Alpha");
+        let edit = if add {
+            crate::LabelChange::Add("Review".into())
+        } else {
+            crate::LabelChange::Remove("Review".into())
+        };
+
+        fx.store
+            .label_thread(&fx.account.id, &alpha, edit.clone())
+            .unwrap();
+        fx.store.undo(&fx.account.id).unwrap();
+        fx.clear_commands();
+        assert!(fx.replay_as_window().dropped.is_empty());
+        assert!(fx.mutations().is_empty());
+
+        fx.store.label_thread(&fx.account.id, &alpha, edit).unwrap();
+        let fx = fx.offline_then_restart(&path);
+        fx.server.state.lock().unwrap().mailboxes[0].messages[0]
+            .flags
+            .push("OtherClient".into());
+        assert!(fx.replay_as_window().dropped.is_empty());
+        let writes = fx.mutations();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(fx.replay_as_window().sent, 0);
+        assert_eq!(fx.mutations(), writes);
+        assert_eq!(fx.flags("INBOX", 1).contains(&"Review".into()), add);
+        assert!(fx.flags("INBOX", 1).contains(&"OtherClient".into()));
+
+        fx.store.undo(&fx.account.id).unwrap();
+        assert!(fx.replay_as_window().dropped.is_empty());
+        assert_eq!(fx.flags("INBOX", 1).contains(&"Review".into()), !add);
+        assert!(fx.flags("INBOX", 1).contains(&"OtherClient".into()));
+        assert_eq!(fx.flags("INBOX", 2), ["\\Seen"]);
+    }
+}
+
+#[test]
+fn confirmed_sent_filing_appends_once_after_reconnect() {
+    let (_dir, path) = write_back_db("sent-reconnect");
+    let fx = Fixture::with(
+        Store::open(&path).unwrap(),
+        state_with(vec![
+            mailbox("INBOX", "", 7, &[(1, "Alpha")]),
+            mailbox("Filed mail", "\\Sent", 65, &[]),
+        ]),
+    );
+    record_reply(&fx, true);
+    assert!(fx.store.undo(&fx.account.id).is_err());
+    let fx = fx.offline_then_restart(&path);
+
+    fx.deliver(
+        "Filed mail",
+        9,
+        message("other-client@x", "Other sent message"),
+    );
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert_eq!(fx.replay_as_window().sent, 0);
+    assert_eq!(fx.mutations(), ["APPEND Filed mail"]);
+    assert_eq!(
+        fx.on_server("Filed mail"),
+        [(9, "Other sent message".into()), (10, "Re: Alpha".into())]
+    );
+    fx.sync();
+    assert_eq!(
+        fx.subjects("Filed mail"),
+        ["Other sent message", "Re: Alpha"]
+    );
+}
+
+#[test]
+fn bridge_label_edits_reconnect_and_undo_without_touching_other_copies() {
+    for add in [true, false] {
+        let (_dir, path) = write_back_db("bridge-label-reconnect");
+        let mut state = state();
+        let existing = if add { &[][..] } else { &[(1, "Alpha")][..] };
+        state
+            .mailboxes
+            .push(mailbox("Labels/Review", "", 80, existing));
+        let fx = Fixture::with_server_for_backend(
+            Store::open(&path).unwrap(),
+            TestServer::spawn(state),
+            BackendKind::Bridge,
+        );
+        let alpha = fx.thread("INBOX", "Alpha");
+        let edit = if add {
+            crate::LabelChange::Add("Review".into())
+        } else {
+            crate::LabelChange::Remove("Review".into())
+        };
+
+        fx.store
+            .label_thread(&fx.account.id, &alpha, edit.clone())
+            .unwrap();
+        fx.store.undo(&fx.account.id).unwrap();
+        fx.clear_commands();
+        assert!(fx.replay_as_window().dropped.is_empty());
+        assert!(fx.mutations().is_empty());
+
+        fx.store.label_thread(&fx.account.id, &alpha, edit).unwrap();
+        let fx = fx.offline_then_restart(&path);
+        fx.deliver("Labels/Review", 9, message("another@x", "Concurrent"));
+        assert!(fx.replay_as_window().dropped.is_empty());
+        let applied = fx.mutations();
+        if add {
+            assert_eq!(applied, ["UID COPY 1 \"Labels/Review\""]);
+        } else {
+            assert_eq!(
+                applied,
+                ["UID STORE 1 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 1"]
+            );
+        }
+        assert!(fx.replay_as_window().dropped.is_empty());
+        assert_eq!(fx.mutations(), applied);
+        assert_eq!(
+            fx.on_server("Labels/Review")
+                .iter()
+                .any(|(_, title)| title == "Alpha"),
+            add
+        );
+
+        fx.store.undo(&fx.account.id).unwrap();
+        assert!(fx.replay_as_window().dropped.is_empty());
+        let labels = fx.on_server("Labels/Review");
+        assert_eq!(labels.iter().any(|(_, title)| title == "Alpha"), !add);
+        assert!(labels.contains(&(9, "Concurrent".into())));
+        assert_eq!(
+            fx.on_server("INBOX"),
+            [(1, "Alpha".into()), (2, "Bravo".into())]
+        );
+    }
+}
+
+#[test]
+fn draft_save_replace_and_discard_reconnect_without_touching_other_drafts() {
+    use crate::compose::{DraftHub, DraftSession};
+
+    let (dir, path) = write_back_db("draft-reconnect");
+    let home = dir.path().join("drafts");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    {
+        let hub = draft_hub(&home, &fx);
+        queue_draft_body(&hub, "Initial draft");
+    }
+
+    let fx = fx.offline_then_restart(&path);
+    fx.deliver(SERVER_DRAFTS, 9, message("another@x", "Concurrent draft"));
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert_eq!(fx.replay_as_window().sent, 0);
+    assert_eq!(fx.mutations(), [format!("APPEND {SERVER_DRAFTS}")]);
+
+    {
+        let mut draft = DraftSession::open_with_store(
+            &home.join("draft-test"),
+            fx.account.id.clone(),
+            &fx.store,
+        )
+        .unwrap();
+        draft.bind_store(&path);
+        let hub = DraftHub::new();
+        hub.on_server_draft_queued(fx.account.id.clone(), || {});
+        hub.insert(draft);
+        queue_draft_body(&hub, "Revised draft");
+    }
+
+    let fx = fx.offline_then_restart(&path);
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert_eq!(fx.replay_as_window().sent, 0);
+    assert_eq!(
+        fx.mutations(),
+        [
+            format!("APPEND {SERVER_DRAFTS}"),
+            "UID STORE 10 +FLAGS.SILENT (\\Deleted)".into(),
+            "UID EXPUNGE 10".into(),
+        ]
+    );
+    {
+        let state = fx.server.state.lock().unwrap();
+        let replaced = &state.mailboxes[1].messages[1];
+        assert_eq!(replaced.uid, 11);
+        assert!(String::from_utf8_lossy(&replaced.raw).contains("Revised draft"));
+    }
+    assert_eq!(
+        fx.on_server(SERVER_DRAFTS),
+        [(9, "Concurrent draft".into()), (11, "Weekly notes".into())]
+    );
+
+    fx.store
+        .discard_compose_drafts(&fx.account.id, &["draft-test".into()])
+        .unwrap();
+    let fx = fx.offline_then_restart(&path);
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert_eq!(fx.replay_as_window().sent, 0);
+    assert_eq!(
+        fx.mutations(),
+        ["UID STORE 11 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 11"]
+    );
+    assert_eq!(
+        fx.on_server(SERVER_DRAFTS),
+        [(9, "Concurrent draft".into())]
+    );
+}
+
+#[test]
+fn loopback_sessions_keep_their_own_selected_mailbox() {
+    use crate::imap::session::WriteSession;
+
+    let server = TestServer::spawn_parallel(
+        state_with(vec![
+            mailbox("INBOX", "", 7, &[(1, "Alpha")]),
+            mailbox("Work", "", 40, &[(1, "Bravo")]),
+        ]),
+        Default::default(),
+    );
+    server.use_patient_reads();
+    let config = config(server.addr.port());
+    let mut first = WriteSession::open(&config).unwrap();
+    let mut second = WriteSession::open(&config).unwrap();
+
+    assert_eq!(first.select("INBOX").unwrap(), 7);
+    assert_eq!(second.select("Work").unwrap(), 40);
+    first
+        .uid_store_flag(1, OutboxKind::Flagged, true, None)
+        .unwrap();
+    assert_eq!(first.keyword(1, "\\Flagged").unwrap(), Some(true));
+    assert_eq!(second.keyword(1, "\\Flagged").unwrap(), Some(false));
+}

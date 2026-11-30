@@ -267,6 +267,11 @@ impl Write for Counted {
     }
 }
 
+struct Selection {
+    mailbox: String,
+    writable: bool,
+}
+
 fn handle(
     stream: TcpStream,
     state: &Arc<Mutex<TestState>>,
@@ -290,7 +295,7 @@ fn handle(
     let mut condstore_enabled = false;
     let mut utf8_enabled = false;
     let mut selected_condstore = false;
-    let mut selected_write = false;
+    let mut selection: Option<Selection> = None;
     let mut qresync_enabled = false;
     while let Some((line, literals)) = read_client_command(&mut read, &mut write) {
         if line.is_empty() {
@@ -318,11 +323,6 @@ fn handle(
             }
         }
         let verb_upper = verb.to_ascii_uppercase();
-        match verb_upper.as_str() {
-            "SELECT" => selected_write = true,
-            "EXAMINE" => selected_write = false,
-            _ => {}
-        }
         if authed && verb_upper == "APPEND" {
             writes::append(&tag, &rest, literals, state, writes, &mut write);
             continue;
@@ -334,7 +334,7 @@ fn handle(
                 &rest,
                 state,
                 writes,
-                selected_write,
+                &mut selection,
                 &mut write,
             )
         {
@@ -462,6 +462,7 @@ fn handle(
                 let _ = write.write_all(format!("{tag} OK LIST\r\n").as_bytes());
             }
             "EXAMINE" => {
+                selection = None;
                 let name = mailbox_name(rest.trim());
                 selected_condstore = rest.to_ascii_uppercase().contains("CONDSTORE");
                 let guard = state.lock().expect("state");
@@ -475,6 +476,10 @@ fn handle(
                     );
                     continue;
                 }
+                selection = Some(Selection {
+                    mailbox: name,
+                    writable: false,
+                });
                 let exists = mailbox.messages.len();
                 let highest = mailbox
                     .messages
@@ -509,14 +514,18 @@ fn handle(
             }
             "UID" if strip_prefix_ignore(rest.trim(), "SEARCH").is_some() => {
                 let mut guard = state.lock().expect("state");
-                let Some(name) = last_examined(&guard.commands) else {
+                let Some(selection) = &selection else {
                     let _ = write.write_all(format!("{tag} BAD no mailbox\r\n").as_bytes());
                     continue;
                 };
                 if std::mem::take(&mut guard.expunge_during_search) {
                     let _ = write.write_all(b"* 1 EXPUNGE\r\n");
                 }
-                let Some(mailbox) = guard.mailboxes.iter().find(|item| item.name == name) else {
+                let Some(mailbox) = guard
+                    .mailboxes
+                    .iter()
+                    .find(|item| item.name == selection.mailbox)
+                else {
                     let _ = write.write_all(format!("{tag} NO no mailbox\r\n").as_bytes());
                     continue;
                 };
@@ -543,11 +552,15 @@ fn handle(
             }
             "FETCH" => {
                 let guard = state.lock().expect("state");
-                let Some(name) = last_examined(&guard.commands) else {
+                let Some(selection) = &selection else {
                     let _ = write.write_all(format!("{tag} BAD no mailbox\r\n").as_bytes());
                     continue;
                 };
-                let Some(mailbox) = guard.mailboxes.iter().find(|item| item.name == name) else {
+                let Some(mailbox) = guard
+                    .mailboxes
+                    .iter()
+                    .find(|item| item.name == selection.mailbox)
+                else {
                     let _ = write.write_all(format!("{tag} NO no mailbox\r\n").as_bytes());
                     continue;
                 };
@@ -592,16 +605,16 @@ fn handle(
                     );
                     continue;
                 }
-                let Some((range, changed_since, mailbox_name)) = parse_uid_fetch(&rest, &guard)
-                else {
+                let Some((range, changed_since)) = parse_uid_fetch(&rest) else {
                     let _ = write.write_all(format!("{tag} BAD uid fetch\r\n").as_bytes());
                     continue;
                 };
-                let Some(mailbox) = guard
-                    .mailboxes
-                    .iter()
-                    .find(|item| item.name == mailbox_name)
-                else {
+                let Some(mailbox) = selection.as_ref().and_then(|selection| {
+                    guard
+                        .mailboxes
+                        .iter()
+                        .find(|item| item.name == selection.mailbox)
+                }) else {
                     let _ = write.write_all(format!("{tag} NO no mailbox\r\n").as_bytes());
                     continue;
                 };
@@ -1107,7 +1120,7 @@ fn multipart_children<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     out
 }
 
-fn parse_uid_fetch(rest: &str, state: &TestState) -> Option<(String, Option<u64>, String)> {
+fn parse_uid_fetch(rest: &str) -> Option<(String, Option<u64>)> {
     let rest = rest.trim();
     let rest = strip_prefix_ignore(rest, "FETCH")?.trim_start();
     let (range, after) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -1125,25 +1138,7 @@ fn parse_uid_fetch(rest: &str, state: &TestState) -> Option<(String, Option<u64>
                 .collect();
             digits.parse().ok()
         });
-    let mailbox = last_examined(&state.commands)?;
-    Some((range.to_string(), changed, mailbox))
-}
-
-/// The mailbox the last EXAMINE or SELECT opened.
-fn last_examined(commands: &[String]) -> Option<String> {
-    for command in commands.iter().rev() {
-        let upper = command.to_ascii_uppercase();
-        let Some(index) = upper.find(" EXAMINE ").or_else(|| upper.find(" SELECT ")) else {
-            continue;
-        };
-        let verb_len = if upper[index..].starts_with(" EXAMINE ") {
-            " EXAMINE ".len()
-        } else {
-            " SELECT ".len()
-        };
-        return Some(mailbox_name(command[index + verb_len..].trim()));
-    }
-    None
+    Some((range.to_string(), changed))
 }
 
 /// RFC 3501: `n:*` includes the mailbox's highest UID even when `n` is greater

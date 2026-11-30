@@ -7,7 +7,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use super::{
-    Counted, FixtureMailbox, FixtureMessage, TestState, mailbox_name, message_id_header,
+    Counted, FixtureMailbox, FixtureMessage, Selection, TestState, mailbox_name, message_id_header,
     strip_prefix_ignore, uid_in_range,
 };
 
@@ -74,11 +74,12 @@ pub(super) fn handle(
     rest: &str,
     state: &Arc<Mutex<TestState>>,
     writes: &Arc<Mutex<WriteFixture>>,
-    selected_write: bool,
+    selection: &mut Option<Selection>,
     out: &mut Counted,
 ) -> bool {
     let reply = match verb {
         "SELECT" => {
+            *selection = None;
             let mailbox = mailbox_name(rest);
             let (hook, nomodseq, read_only, refused) = {
                 let mut writes = writes.lock().expect("writes");
@@ -96,19 +97,28 @@ pub(super) fn handle(
             if refused {
                 format!("{tag} NO SELECT refused\r\n")
             } else {
-                select(
-                    tag,
-                    rest,
-                    &state.lock().expect("state"),
-                    nomodseq,
-                    read_only,
-                )
+                let state = state.lock().expect("state");
+                if let Some(folder) = state.mailboxes.iter().find(|item| item.name == mailbox) {
+                    *selection = Some(Selection {
+                        mailbox,
+                        writable: true,
+                    });
+                    select(tag, folder, state.condstore, nomodseq, read_only)
+                } else {
+                    format!("{tag} NO no such mailbox\r\n")
+                }
             }
         }
         "STATUS" => status(tag, rest, &state.lock().expect("state")),
         "CREATE" => create_label(tag, rest, &mut state.lock().expect("state")),
         "UID" => {
             let rest = rest.trim();
+            let selected = selection
+                .as_ref()
+                .map(|selection| selection.mailbox.as_str());
+            let writable = selection
+                .as_ref()
+                .is_some_and(|selection| selection.writable);
             let mut state = state.lock().expect("state");
             let mut writes = writes.lock().expect("writes");
             let lose = writes
@@ -129,9 +139,9 @@ pub(super) fn handle(
                 {
                     format!("* SEARCH{}\r\n{tag} OK SEARCH\r\n", " 1".repeat(hits))
                 } else {
-                    search_message_id(tag, args, range, &state)
+                    search_message_id(tag, args, range, &state, selected)
                 }
-            } else if selected_write
+            } else if writable
                 && strip_prefix_ignore(rest, "SEARCH UID ").is_some()
                 && let Some(hits) = writes.range_search_hits
             {
@@ -140,16 +150,16 @@ pub(super) fn handle(
                 && args
                     .to_ascii_uppercase()
                     .contains("BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]")
-                && selected_write
+                && writable
             {
-                fetch_message_ids(tag, args, &state, writes.omit_message_id_header)
+                fetch_message_ids(tag, args, &state, selected, writes.omit_message_id_header)
             } else if let Some(args) = strip_prefix_ignore(rest, "STORE ") {
-                if !selected_write {
+                if !writable {
                     format!("{tag} BAD STORE requires SELECT\r\n")
                 } else if writes
                     .read_only_mailbox
                     .as_deref()
-                    .is_some_and(|mailbox| selected(&state).as_deref() == Some(mailbox))
+                    .is_some_and(|mailbox| selected == Some(mailbox))
                 {
                     format!("{tag} NO [READ-ONLY] STORE refused\r\n")
                 } else {
@@ -160,22 +170,22 @@ pub(super) fn handle(
                     if let Some(hook) = writes.before_store.take() {
                         hook();
                     }
-                    store_flag(tag, args, &mut state, &writes)
+                    store_flag(tag, args, &mut state, selected, &writes)
                 }
             } else if let Some(args) = strip_prefix_ignore(rest, "FETCH ")
-                && selected_write
+                && writable
                 && args.to_ascii_uppercase().contains("UID FLAGS")
             {
-                fetch_flag(tag, args, &state, &writes)
+                fetch_flag(tag, args, &state, selected, &writes)
             } else if let Some(args) = strip_prefix_ignore(rest, "MOVE ") {
-                if !writes.moves {
-                    format!("{tag} BAD MOVE not offered\r\n")
+                if !writable || !writes.moves {
+                    format!("{tag} BAD MOVE unavailable\r\n")
                 } else {
                     if std::mem::take(&mut writes.lose_before_move) {
                         let _ = out.stream.shutdown(std::net::Shutdown::Both);
                         return true;
                     }
-                    let reply = place(tag, args, &mut state, &writes, true);
+                    let reply = place(tag, args, &mut state, selected, &writes, true);
                     if let Some(left) = writes.close_after_moves.as_mut() {
                         *left = left.saturating_sub(1);
                         if *left == 0 {
@@ -189,13 +199,13 @@ pub(super) fn handle(
                     reply
                 }
             } else if let Some(args) = strip_prefix_ignore(rest, "COPY ") {
-                if !selected_write {
+                if !writable {
                     format!("{tag} BAD COPY requires SELECT\r\n")
                 } else {
-                    place(tag, args, &mut state, &writes, false)
+                    place(tag, args, &mut state, selected, &writes, false)
                 }
             } else if let Some(args) = strip_prefix_ignore(rest, "EXPUNGE ") {
-                if !selected_write || !writes.uidplus {
+                if !writable || !writes.uidplus {
                     format!("{tag} BAD UID EXPUNGE unavailable\r\n")
                 } else if std::mem::take(&mut writes.lose_before_expunge) {
                     let _ = out.stream.shutdown(std::net::Shutdown::Both);
@@ -203,7 +213,7 @@ pub(super) fn handle(
                 } else if writes.refuse_expunge {
                     format!("{tag} NO UID EXPUNGE refused\r\n")
                 } else {
-                    expunge_uid(tag, args, &mut state)
+                    expunge_uid(tag, args, &mut state, selected)
                 }
             } else {
                 return false;
@@ -221,15 +231,6 @@ pub(super) fn handle(
     let _ = out.write_all(reply.as_bytes());
     let _ = out.flush();
     true
-}
-
-/// The mailbox the last SELECT named.
-fn selected(state: &TestState) -> Option<String> {
-    state.commands.iter().rev().find_map(|command| {
-        let upper = command.to_ascii_uppercase();
-        let index = upper.find(" SELECT ")?;
-        Some(mailbox_name(&command[index + " SELECT ".len()..]))
-    })
 }
 
 pub(super) fn append(
@@ -293,11 +294,13 @@ pub(super) fn append(
     let _ = out.flush();
 }
 
-fn select(tag: &str, rest: &str, state: &TestState, nomodseq: bool, read_only: bool) -> String {
-    let name = mailbox_name(rest);
-    let Some(mailbox) = state.mailboxes.iter().find(|item| item.name == name) else {
-        return format!("{tag} NO no such mailbox\r\n");
-    };
+fn select(
+    tag: &str,
+    mailbox: &FixtureMailbox,
+    condstore: bool,
+    nomodseq: bool,
+    read_only: bool,
+) -> String {
     let highest = mailbox.messages.iter().map(|m| m.uid).max().unwrap_or(0);
     let next = mailbox.uidnext.unwrap_or(highest + 1);
     let next = if mailbox.omit_uidnext {
@@ -305,7 +308,7 @@ fn select(tag: &str, rest: &str, state: &TestState, nomodseq: bool, read_only: b
     } else {
         format!("* OK [UIDNEXT {next}] next\r\n")
     };
-    let revision = if !state.condstore {
+    let revision = if !condstore {
         String::new()
     } else if nomodseq {
         "* OK [NOMODSEQ] no revisions\r\n".into()
@@ -322,7 +325,13 @@ fn select(tag: &str, rest: &str, state: &TestState, nomodseq: bool, read_only: b
     )
 }
 
-fn fetch_flag(tag: &str, args: &str, state: &TestState, writes: &WriteFixture) -> String {
+fn fetch_flag(
+    tag: &str,
+    args: &str,
+    state: &TestState,
+    selected: Option<&str>,
+    writes: &WriteFixture,
+) -> String {
     if writes.refuse_fetch_flags {
         return format!("{tag} NO UID FETCH refused\r\n");
     }
@@ -331,8 +340,7 @@ fn fetch_flag(tag: &str, args: &str, state: &TestState, writes: &WriteFixture) -
         .next()
         .and_then(|value| value.parse::<u32>().ok());
     let mut reply = String::new();
-    if let Some(mailbox) =
-        selected(state).and_then(|name| state.mailboxes.iter().find(|m| m.name == name))
+    if let Some(mailbox) = selected.and_then(|name| state.mailboxes.iter().find(|m| m.name == name))
         && let Some((index, message)) = mailbox
             .messages
             .iter()
@@ -359,7 +367,13 @@ fn fetch_flag(tag: &str, args: &str, state: &TestState, writes: &WriteFixture) -
     reply
 }
 
-fn store_flag(tag: &str, args: &str, state: &mut TestState, writes: &WriteFixture) -> String {
+fn store_flag(
+    tag: &str,
+    args: &str,
+    state: &mut TestState,
+    selected: Option<&str>,
+    writes: &WriteFixture,
+) -> String {
     let Some((uid, rest)) = args.split_once(' ') else {
         return format!("{tag} BAD expected UID\r\n");
     };
@@ -396,7 +410,7 @@ fn store_flag(tag: &str, args: &str, state: &mut TestState, writes: &WriteFixtur
         return format!("{tag} BAD expected one flag\r\n");
     };
     let Some(mailbox) =
-        selected(state).and_then(|name| state.mailboxes.iter_mut().find(|m| m.name == name))
+        selected.and_then(|name| state.mailboxes.iter_mut().find(|m| m.name == name))
     else {
         return format!("{tag} BAD no selected mailbox\r\n");
     };
@@ -459,8 +473,14 @@ fn status(tag: &str, rest: &str, state: &TestState) -> String {
 
 /// `UID FETCH <set> (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])` in the
 /// selected mailbox.
-fn fetch_message_ids(tag: &str, args: &str, state: &TestState, omit_header: Option<u32>) -> String {
-    let Some(name) = selected(state) else {
+fn fetch_message_ids(
+    tag: &str,
+    args: &str,
+    state: &TestState,
+    selected: Option<&str>,
+    omit_header: Option<u32>,
+) -> String {
+    let Some(name) = selected else {
         return format!("{tag} BAD no mailbox selected\r\n");
     };
     let Some(mailbox) = state.mailboxes.iter().find(|item| item.name == name) else {
@@ -494,13 +514,14 @@ fn place(
     tag: &str,
     args: &str,
     state: &mut TestState,
+    selected: Option<&str>,
     writes: &WriteFixture,
     moving: bool,
 ) -> String {
     if let Some(text) = &writes.refuse {
         return format!("{tag} NO {text}\r\n");
     }
-    let Some(source) = selected(state) else {
+    let Some(source) = selected else {
         return format!("{tag} BAD no mailbox selected\r\n");
     };
     let (set, target) = args.trim().split_once(' ').unwrap_or((args, ""));
@@ -611,8 +632,8 @@ fn create_label(tag: &str, rest: &str, state: &mut TestState) -> String {
     format!("{tag} OK CREATE completed\r\n")
 }
 
-fn expunge_uid(tag: &str, args: &str, state: &mut TestState) -> String {
-    let Some(name) = selected(state) else {
+fn expunge_uid(tag: &str, args: &str, state: &mut TestState, selected: Option<&str>) -> String {
+    let Some(name) = selected else {
         return format!("{tag} BAD no mailbox selected\r\n");
     };
     let Some(index) = state
@@ -648,8 +669,14 @@ fn expunge_uid(tag: &str, args: &str, state: &mut TestState) -> String {
 /// `UID SEARCH HEADER Message-ID "<id>"` in the selected mailbox. As RFC
 /// 3501 says, a match is any header value that holds the string, ignoring
 /// case, so replay must check what it finds.
-fn search_message_id(tag: &str, args: &str, range: Option<&str>, state: &TestState) -> String {
-    let Some(source) = selected(state) else {
+fn search_message_id(
+    tag: &str,
+    args: &str,
+    range: Option<&str>,
+    state: &TestState,
+    selected: Option<&str>,
+) -> String {
+    let Some(source) = selected else {
         return format!("{tag} BAD no mailbox selected\r\n");
     };
     let Some(mailbox) = state.mailboxes.iter().find(|item| item.name == source) else {

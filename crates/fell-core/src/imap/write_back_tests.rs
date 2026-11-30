@@ -1,5 +1,7 @@
-//! Write-back against the in-process IMAP server: the outbox rows archive
-//! and move queue, what replay sends for them, and undo.
+//! Write-back against the in-process IMAP server, including durable replay
+//! and undo of the local actions that create outbox rows.
+
+mod reconnect;
 
 use crate::FlagChange;
 use crate::account::{Account, AccountId, BackendKind};
@@ -103,6 +105,14 @@ impl Fixture {
     }
 
     fn with_server(store: Store, server: TestServer) -> Self {
+        Self::with_server_for_backend(store, server, BackendKind::Imap)
+    }
+
+    fn with_server_for_backend(
+        store: Store,
+        server: TestServer,
+        backend_kind: BackendKind,
+    ) -> Self {
         server.use_patient_reads();
         {
             let mut writes = server.writes.lock().unwrap();
@@ -113,7 +123,7 @@ impl Fixture {
             id: AccountId("acct".into()),
             display_name: "Caleb".into(),
             email: "c@x".into(),
-            backend_kind: BackendKind::Imap,
+            backend_kind,
         };
         let backend = ImapBackend {
             account_id: account.id.clone(),
@@ -174,7 +184,7 @@ impl Fixture {
             crate::PasswordSource::Inline("secret".into()),
         );
         config.id = self.account.id.as_str().into();
-        config.backend = BackendKind::Imap;
+        config.backend = self.account.backend_kind;
         config.port = self.server.addr.port();
         config.security = ImapSecurity::Plain;
         config.write_back = true;
