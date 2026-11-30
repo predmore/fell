@@ -529,9 +529,20 @@ impl Shown {
                 .is_some_and(|old| old.same_as(&self.body));
             // A Web raster that arrives before the first one is visible
             // still leaves the same offline text and blocked caption.
+            let was_blocked_handoff = self.blocked_handoff;
             self.blocked_handoff = self.body.is_web()
                 && (self.blocked_web_tag.is_some()
-                    || (self.blocked_handoff && !reversal && incoming == 0.));
+                    || (was_blocked_handoff && !reversal && incoming == 0.));
+            if self.blocked_handoff
+                && !was_blocked_handoff
+                && caption_arrives_blocked(
+                    self.prompt.as_ref(),
+                    self.outgoing_prompts.iter().map(|(prompt, _)| prompt),
+                )
+            {
+                let progress = motion::progress(self.prompt_fade.as_ref(), now);
+                painted.blocked_tile_alpha *= motion::lerp(motion::ARRIVE_FROM, 1., progress);
+            }
             let alpha = if reversal {
                 self.outgoing = Some(previous);
                 [incoming, outgoing]
@@ -948,6 +959,23 @@ impl Shown {
     }
 }
 
+fn caption_arrives_blocked<'a>(
+    incoming: Option<&Prompt>,
+    outgoing: impl Iterator<Item = &'a Prompt>,
+) -> bool {
+    matches!(incoming, Some(Prompt::Blocked { .. }) | None)
+        && outgoing.into_iter().any(|label| {
+            matches!(
+                label,
+                Prompt::Loading { .. }
+                    | Prompt::AllowedOnce { .. }
+                    | Prompt::AllowedSender
+                    | Prompt::NativeUnavailable { .. }
+                    | Prompt::Unavailable { images: true, .. }
+            )
+        })
+}
+
 #[derive(Clone)]
 pub(super) enum Body {
     Placeholder,
@@ -1099,18 +1127,11 @@ impl Frame {
             });
         }
         let progress = self.prompt.as_ref().map_or(images.progress, |prompt| {
-            if matches!(prompt.incoming, Some(Prompt::Blocked { .. }) | None)
-                && prompt.outgoing.iter().any(|(label, _)| {
-                    matches!(
-                        label,
-                        Prompt::Loading { .. }
-                            | Prompt::AllowedOnce { .. }
-                            | Prompt::AllowedSender
-                            | Prompt::NativeUnavailable { .. }
-                            | Prompt::Unavailable { images: true, .. }
-                    )
-                })
-                && !self.image_consent
+            if !self.image_consent
+                && caption_arrives_blocked(
+                    prompt.incoming.as_ref(),
+                    prompt.outgoing.iter().map(|(prompt, _)| prompt),
+                )
             {
                 motion::lerp(motion::ARRIVE_FROM, 1., prompt.progress)
             } else {

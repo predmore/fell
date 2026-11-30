@@ -445,8 +445,7 @@ impl WebMail {
                      :where(:is(p, ul, ol):last-child) {{ margin-block-end: 0; }}
                      :where([data-fell-reader-list-intro], [data-fell-reader-prose]:not(body[data-fell-collapsed] [data-fell-folded]) + :is(ul, ol)) {{ margin-block-start: {paragraph_gap}px; }}
                      :where([data-fell-reader-compact-list]) {{ padding-inline-start: {READER_LIST_INDENT}px; }}
-                     :where(ul[data-fell-reader-bullet] > li) {{ position: relative; }}
-                     :where(ul[data-fell-reader-bullet] > li)::marker {{ content: \"\"; }}
+                     :where(ul[data-fell-reader-bullet] > li) {{ position: relative; list-style-type: none; }}
                      :where(ul[data-fell-reader-bullet] > li)::before {{
                          content: \"•\";
                          position: absolute;
@@ -975,6 +974,31 @@ fn plain_list_element(element: &scraper::node::Element) -> bool {
         .all(|attr| element.attr(attr).is_none())
 }
 
+fn plain_bullet_item(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u32) -> bool {
+    if !node
+        .value()
+        .as_element()
+        .is_some_and(|element| element.name() == "li" && plain_list_element(element))
+    {
+        return false;
+    }
+    let mut line = node
+        .children()
+        .filter(reader_content)
+        .take_while(|child| html::is_inline_node(*child, depth))
+        .peekable();
+    line.peek().is_some()
+        && line.all(|part| {
+            part.descendants()
+                .filter_map(scraper::ElementRef::wrap)
+                .all(|element| {
+                    let element = element.value();
+                    !matches!(element.name(), "font" | "sup" | "sub" | "img")
+                        && element.attr("style").is_none()
+                })
+        })
+}
+
 fn has_inherited_list_style(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
     node.ancestors()
         .filter_map(scraper::ElementRef::wrap)
@@ -1225,11 +1249,10 @@ fn serialize_node(
                     if page.no_author_styles
                         && top_level_reader_list(node)
                         && !has_inherited_list_style(node)
-                        && node.children().filter(reader_content).all(|item| {
-                            item.value().as_element().is_some_and(|element| {
-                                element.name() == "li" && plain_list_element(element)
-                            })
-                        })
+                        && node
+                            .children()
+                            .filter(reader_content)
+                            .all(|item| plain_bullet_item(item, depth + 1))
                     {
                         out.push_str(" data-fell-reader-bullet");
                     }
@@ -2666,6 +2689,8 @@ mod tests {
             "<style>ul { list-style: square }</style><ul><li>One</li></ul>",
             "<div style='list-style-type:square'><ul><li>One</li></ul></div>",
             "<ul><li style='position:absolute'>One</li></ul>",
+            "<ul><li><span style='font-size:28px'>One</span></li></ul>",
+            "<ul><li><h3>Heading</h3></li></ul>",
             "<ul data-fell-reader-bullet style='list-style:square'><li>One</li></ul>",
         ] {
             let page = WebMail::prepare(html).page("dark", |_| None);

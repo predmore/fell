@@ -144,9 +144,11 @@
         }
     });
     const marker = item => {
-        const style = getComputedStyle(item).listStyleType;
-        if (style === 'none') return null;
         const list = item.parentElement;
+        const style = getComputedStyle(item).listStyleType;
+        if (style === 'none') {
+            return list.hasAttribute('data-fell-reader-bullet') ? {style: 'disc', ordinal: null} : null;
+        }
         if (list.tagName !== 'OL' || /^(disc|circle|square)$/.test(style)) return {style, ordinal: null};
         if (!ordinals.has(list)) {
             const items = Array.from(list.children).filter(child => child.tagName === 'LI');
