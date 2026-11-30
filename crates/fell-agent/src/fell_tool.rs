@@ -33,7 +33,9 @@ pub fn fell_tool(preset: &HarnessId, call: &ToolCallInfo) -> Option<&'static str
     if mcp.server != "fell"
         || !matches!(
             (preset, mcp.source),
-            (HarnessId::ClaudeCode, McpSource::Name) | (HarnessId::Gemini, McpSource::Meta)
+            // Gemini CLI reports a trimmed server name, so a user-config
+            // server keyed "fell " would read as Fell's; it gets cards.
+            (HarnessId::ClaudeCode, McpSource::Name)
         )
     {
         return None;

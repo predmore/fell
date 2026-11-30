@@ -29,7 +29,7 @@ Licensing: ACP's Rust crate (`agent-client-protocol`) is Apache-2.0, so it's fin
 |---|---|---|---|
 | Claude Code | `claude-agent-acp` | `npm i -g @agentclientprotocol/claude-agent-acp` | Verified with 0.113.0 |
 | Codex | `codex-acp` | `npm i -g @agentclientprotocol/codex-acp` | Permission cards with 2.12.1 |
-| Gemini CLI | `gemini --acp` | `npm i -g @google/gemini-cli` | Verified with 0.71.1 |
+| Gemini CLI | `gemini --acp` | `npm i -g @google/gemini-cli` | Cards for every call: its adapter trims server names, so Fell can't tell its server from a look-alike |
 | OpenCode | `opencode acp` | `npm i -g opencode-ai` | Permission cards with 1.19.6 |
 | Goose | `goose acp` | Goose's installer | Permission cards with 1.61.1 |
 | Custom | any command and arguments | any ACP speaker | Permission cards |
@@ -141,7 +141,7 @@ Each row has a palette entry. A harness change applies to the next session. A ru
 1. `fell-agent`: the `AgentHost` trait, the ACP client, process lifecycle and presets, tested against a scripted fake ACP agent.
 2. `agents.toml`, the Settings rows and the per-agent scope card logic.
 3. The panel UI: the third pane, focus, transcript, prompt and motion.
-4. Wire the per-session MCP server, `notifications/tools/list_changed` and scope prompts on denied tools. An end-to-end test runs a fake harness through ACP and drives real fell-mcp. Tests pin the permission request shapes for Claude Code and Gemini CLI. All presets remain available. Requests from presets without verified matching get a card labelled "Can't confirm this is Fell".
+4. Wire the per-session MCP server, `notifications/tools/list_changed` and scope prompts on denied tools. An end-to-end test runs a fake harness through ACP and drives real fell-mcp. Tests pin Claude Code's permission request shape, and that Gemini CLI's trimmed server name is never trusted. All presets remain available. Requests from presets without verified matching get a card labelled "Can't confirm this is Fell".
 
 CI can't install the real harnesses, so it uses a scripted fake ACP agent (`cargo test -p fell-agent --all-features`; the fixture binary needs the `test-agent` feature). Manual QA uses whichever real harness installs in the dev VM.
 

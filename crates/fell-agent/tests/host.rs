@@ -238,14 +238,16 @@ fn matches_fell_tools_only_in_verified_permission_shapes() {
                 "title": "fell: search", "status": "pending", "rawInput": {"query": "invoice"},
                 "_meta": {"claudeCode": {"toolName": "mcp__fell__search", "mcpServer": {"name": "fell", "source": "project"}}}
             });
-            // Gemini v0.71.1 supplies the server and tool in its own namespace.
+            // Gemini v0.71.1 supplies the server and tool in its own
+            // namespace, but trims the server name, so a user-config server
+            // keyed "fell " reads as "fell": never trusted.
             let gemini = json!({
                 "toolCallId": "gemini", "title": "archive", "status": "pending",
                 "_meta": {"gemini-cli": {"mcp": {"server_name": "fell", "tool_name": "archive"}}}
             });
             let cases = [
                 (HarnessId::ClaudeCode, claude.clone(), Some("search")),
-                (HarnessId::Gemini, gemini.clone(), Some("archive")),
+                (HarnessId::Gemini, gemini.clone(), None),
                 (HarnessId::ClaudeCode, gemini.clone(), None),
                 (HarnessId::Gemini, claude.clone(), None),
                 (
