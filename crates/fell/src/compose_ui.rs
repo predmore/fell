@@ -448,7 +448,7 @@ fn ends_block(text: &str) -> bool {
 }
 
 fn block_line(line: &str) -> bool {
-    line.starts_with('#')
+    fell_core::compose::is_heading(line)
         || line.starts_with('>')
         || line.starts_with("```")
         || fell_core::compose::list_marker(line).is_some()
@@ -1034,7 +1034,7 @@ impl ComposeView {
             .is_some_and(|html| html.len() > PASTE_INLINE_HTML)
         {
             let text = cx.background_spawn(async move {
-                fell_core::compose::paste_text(plain.as_deref(), html.as_deref(), rich)
+                fell_core::compose::paste(plain.as_deref(), html.as_deref(), rich)
             });
             let generation = self.paste_generation;
             self.paste_pending = Some(generation);
@@ -1059,7 +1059,7 @@ impl ComposeView {
                     if this.draft_revision() != revision || !this.pull_if_stale() {
                         this.status = STALE_PASTE.into();
                     } else if !this.paste_locked() {
-                        this.insert_paste(text, image, put, count, rich);
+                        this.insert_paste(text, image, put, count);
                         this.arm_debounced_flush(cx);
                     }
                     cx.notify();
@@ -1068,8 +1068,8 @@ impl ComposeView {
             .detach();
             return;
         }
-        let text = fell_core::compose::paste_text(plain.as_deref(), html.as_deref(), rich);
-        self.insert_paste(text, image, put, count, rich);
+        let text = fell_core::compose::paste(plain.as_deref(), html.as_deref(), rich);
+        self.insert_paste(text, image, put, count);
         self.arm_debounced_flush(cx);
     }
 
@@ -1099,19 +1099,13 @@ impl ComposeView {
 
     /// Put pasted text in as one undo step (see [`Put`]). In visual mode it
     /// replaces what `d` would delete.
-    fn insert_paste(
-        &mut self,
-        text: Option<String>,
-        image: bool,
-        put: Put,
-        count: usize,
-        rich: bool,
-    ) {
+    /// `text` is the paste and whether it is Markdown converted from HTML.
+    fn insert_paste(&mut self, text: Option<(String, bool)>, image: bool, put: Put, count: usize) {
         let text = match self.field {
             Field::Body => text,
-            field => text.and_then(|text| header_paste(field, &text)),
+            field => text.and_then(|(text, _)| Some((header_paste(field, &text)?, false))),
         };
-        let Some(text) = text else {
+        let Some((text, converted)) = text else {
             self.status = if image {
                 "images can't be pasted yet"
             } else {
@@ -1157,9 +1151,10 @@ impl ComposeView {
             // Converted Markdown that starts or ends with a block (a list,
             // heading, quote or code) keeps it on lines of its own, so it
             // cannot run into the text around the caret.
-            let text = text.repeat(count);
-            let lead = rich && !before.trim().is_empty() && starts_block(&text);
-            let trail = rich && !after.trim().is_empty() && ends_block(&text);
+            let blocks = converted && (starts_block(&text) || ends_block(&text));
+            let text = vec![text.as_str(); count].join(if blocks { "\n" } else { "" });
+            let lead = blocks && !before.trim().is_empty() && starts_block(&text);
+            let trail = blocks && !after.trim().is_empty() && ends_block(&text);
             self.editor
                 .insert_text(&format!("{}{text}", if lead { "\n" } else { "" }));
             if trail {
@@ -1174,9 +1169,12 @@ impl ComposeView {
         }
         self.push_body();
         self.end_insert();
-        if image && rich {
-            self.status = "pasted · images left out".into();
+        self.status = if image && converted {
+            "pasted · images left out"
+        } else {
+            ""
         }
+        .into();
     }
 
     fn insert_str(&mut self, text: &str) {
@@ -2228,8 +2226,9 @@ impl ComposeView {
         }
         match action {
             "from" => self.open_identity_picker(),
-            "paste" => self.paste(Paste::Rich, Put::Caret, cx),
-            "paste plain" => self.paste(Paste::Plain, Put::Caret, cx),
+            // As `p` in normal mode; at the caret while typing.
+            "paste" => self.paste(Paste::Rich, Put::After, cx),
+            "paste plain" => self.paste(Paste::Plain, Put::After, cx),
             "unlock" if locked == Some(SendLock::MaybeSent) => {
                 self.status = "".into();
                 self.send_panel = SendPanel::ConfirmUnlock;
@@ -9972,15 +9971,24 @@ mod tests {
             view.editor.row = 0;
             view.editor.col = 7;
             view.editor.mode = Mode::Insert;
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                "- Revenue\n- Margin".into(),
-            ));
-            key(view, "ctrl-v", cx);
+            // (Converted from HTML; the test clipboard has no HTML.)
+            view.insert_paste(
+                Some(("- Revenue\n- Margin".into(), true)),
+                false,
+                super::Put::Caret,
+                1,
+            );
             assert_eq!(
                 view.editor.lines,
                 ["Notes: ", "- Revenue", "- Margin", "", "world"]
             );
             assert_eq!((view.editor.row, view.editor.col), (2, 8));
+            view.undo();
+            // Plain text that only looks like Markdown stays inline.
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("#526".into()));
+            view.editor.col = 7;
+            key(view, "ctrl-v", cx);
+            assert_eq!(view.editor.lines, ["Notes: #526world"]);
             key(view, "escape", cx);
             view.undo();
             cx.write_to_clipboard(gpui::ClipboardItem::new_string("x\n".into()));

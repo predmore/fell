@@ -917,7 +917,7 @@ fn link_at(text: &str) -> Option<(&str, &str, usize)> {
     ))
 }
 
-fn is_heading(line: &str) -> bool {
+pub fn is_heading(line: &str) -> bool {
     heading_marker_len(line).is_some() && heading_level(line) > 0
 }
 

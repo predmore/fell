@@ -18,31 +18,38 @@ pub const PASTE_HTML_LIMIT: usize = 1 << 20;
 /// `html` is what another app offered next to `plain`. Unless `rich`, the
 /// paste is plain text.
 pub fn paste_text(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<String> {
+    paste(plain, html, rich).map(|(text, _)| text)
+}
+
+/// [`paste_text`], and whether the text is Markdown converted from the
+/// HTML rather than text the person copied.
+pub fn paste(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<(String, bool)> {
+    let copied_text = |text: Option<String>| text.map(|text| (text, false));
     let html = html.filter(|html| html.len() <= PASTE_HTML_LIMIT);
-    let plain = plain
+    let copied = plain
         .map(clean_plain)
         .filter(|text| !text.is_empty())
         // Some sources (`wl-copy --type text/html`) offer the markup itself
         // as text/plain too. That is not the text the person copied.
         .filter(|text| html.is_none_or(|html| clean_plain(html).trim() != text.trim()));
     let Some(html) = html else {
-        return plain;
+        return copied_text(copied);
     };
     if !rich {
-        return plain.or_else(|| {
+        return copied_text(copied.or_else(|| {
             let text = fell_render::html_to_document(html).plain_text();
             (!text.trim().is_empty()).then(|| clean_plain(text.trim_end()))
-        });
+        }));
     }
     let blocks = paste_blocks(fell_render::html_to_document(html).blocks);
-    if plain.is_some() && !blocks.iter().any(block_structured) {
-        return plain;
+    if copied.is_some() && !blocks.iter().any(block_structured) {
+        return copied_text(copied);
     }
     let markdown = super::document_to_markdown(&blocks);
     if markdown.trim().is_empty() {
-        plain
+        copied_text(copied)
     } else {
-        Some(markdown)
+        Some((markdown, true))
     }
 }
 
