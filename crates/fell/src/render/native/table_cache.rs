@@ -113,6 +113,9 @@ impl Sources {
     }
 }
 
+// Arc::make_mut in RemotePictures::insert disassociates this weak pointer
+// even with a single strong owner. A decode changes the key, and the key
+// lets the old raster data go when its last strong owner drops it.
 struct PictureLayout(std::sync::Weak<HashMap<String, RemotePicture>>);
 
 impl PartialEq for PictureLayout {
@@ -578,6 +581,8 @@ impl Element for VisibleRows {
             }
             return;
         }
+        // Div registers focus handles during paint. Interleave the stops for
+        // unbuilt rows with the painted rows to preserve document order.
         let mut rendered = rows.iter_mut().peekable();
         for (index, cached) in self.cached.rows.iter().enumerate() {
             if let Some((_, row)) = rendered.next_if(|(shown, _)| *shown == index) {

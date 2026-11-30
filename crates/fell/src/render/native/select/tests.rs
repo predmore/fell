@@ -6,6 +6,7 @@ use gpui::{
     prelude::*,
 };
 
+use super::super::{RemoteImageFrame, RemotePictures};
 use super::*;
 use crate::render::{ImageGallery, ListMarkerFont, ThemeKind, document_column};
 
@@ -178,6 +179,7 @@ struct Reader {
     scroll: Option<ScrollHandle>,
     links: bool,
     table_fill: Option<u32>,
+    pictures: Option<RemotePictures>,
 }
 
 impl gpui::Render for Reader {
@@ -193,6 +195,14 @@ impl gpui::Render for Reader {
                 (width, width),
                 self.table_fill.unwrap_or(palette.background),
             );
+            let images = self.pictures.as_ref().map(|pictures| RemoteImageFrame {
+                pictures: Some(pictures),
+                prior: None,
+                progress: 1.,
+                caption_opacity: u8::MAX,
+                loading: false,
+                handoff: None,
+            });
             div()
                 .size_full()
                 .id("reader-scroll")
@@ -201,9 +211,11 @@ impl gpui::Render for Reader {
                 .child(super::super::blocks_column_spaced(
                     &self.doc.blocks,
                     &palette,
-                    false,
+                    images.is_some(),
                     &self.gallery,
-                    super::super::BlockColumns::from(layout).with_links(self.links),
+                    super::super::BlockColumns::from(layout)
+                        .with_links(self.links)
+                        .with_remote_images(images),
                     super::super::BLOCK_GAP,
                     &markers,
                 ))
@@ -240,6 +252,7 @@ fn reader_with_scroll(
         scroll,
         links: true,
         table_fill: None,
+        pictures: None,
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
     window.update(|window, cx| window.draw(cx).clear());
@@ -984,6 +997,177 @@ fn a_line_count_keeps_the_column_across_elements() {
     assert_eq!(state.text().as_deref(), Some("one"));
 }
 
+fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        width,
+        height,
+        image::Rgba([30, 80, 200, 255]),
+    ))
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+    png.into_inner()
+}
+
+#[test]
+fn a_partly_offscreen_cached_table_keeps_document_tab_order() {
+    use std::fmt::Write as _;
+
+    use super::super::links::capture_links;
+
+    let mut html = String::from(concat!(
+        "<p><a href='https://example.test/before'>Before</a></p>",
+        "<table><tr><th>Depot</th><th>Route</th></tr>",
+    ));
+    for row in 0..140 {
+        if [0, 1, 64, 65, 139].contains(&row) {
+            write!(
+                html,
+                "<tr><td><a href='https://example.test/{row}'>Depot {row}</a></td>"
+            )
+            .unwrap();
+        } else {
+            write!(html, "<tr><td>Depot {row}</td>").unwrap();
+        }
+        write!(html, "<td>Route {row}</td></tr>").unwrap();
+    }
+    html.push_str("</table><p><a href='https://example.test/after'>After</a></p>");
+
+    let order = ["before", "0", "1", "64", "65", "139", "after"];
+    for cached in [false, true] {
+        let scroll = ScrollHandle::new();
+        let (app, mut window, selection) = reader_with_scroll(&html, Some(scroll.clone()));
+        window.simulate_resize(gpui::size(px(780.), px(470.)));
+        window.update(|window, cx| {
+            if !cached {
+                let reader = window.root::<Reader>().flatten().unwrap();
+                // No prepared sources means render_table uses the full table.
+                reader.update(cx, |reader, _| reader.gallery = ImageGallery::default());
+            }
+            window.draw(cx).clear();
+        });
+        let middle = selection
+            .0
+            .borrow()
+            .leaves
+            .iter()
+            .find(|leaf| leaf.text.as_ref() == "Depot 64")
+            .unwrap()
+            .bounds;
+        scroll.set_offset(point(px(0.), px(100.) - middle.top()));
+        window.update(|window, cx| {
+            let painted = capture_links(|| window.draw(cx).clear());
+            assert_eq!(painted.len(), if cached { 4 } else { order.len() });
+        });
+        {
+            let state = selection.0.borrow();
+            let mut visible: Vec<_> = state
+                .link_hitboxes
+                .iter()
+                .map(|(_, link)| link.as_ref())
+                .collect();
+            visible.dedup();
+            assert_eq!(
+                visible,
+                ["https://example.test/64", "https://example.test/65"]
+            );
+        }
+
+        for backward in [false, true] {
+            window.update(|window, _| window.blur());
+            for (index, &forward_target) in order.iter().enumerate() {
+                let target = if backward {
+                    order[order.len() - 1 - index]
+                } else {
+                    forward_target
+                };
+                window.update(|window, cx| {
+                    if backward {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                    window.draw(cx).clear();
+                });
+                window.simulate_keystrokes("y");
+                assert_eq!(
+                    app.read_from_clipboard().and_then(|item| item.text()),
+                    Some(format!("https://example.test/{target}")),
+                    "cached={cached}, backward={backward}, stop {index}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_settled_cached_table_remeasures_after_an_image_insert_and_replacement() {
+    const IMAGE: &str = "https://example.test/map.png";
+    const LINK: &str = "https://example.test/next-row";
+    let mut html = format!(
+        "<table><tr><th>Depot</th><th>Route</th></tr>\
+         <tr><td><img src='{IMAGE}' alt='Map'></td><td>First route</td></tr>\
+         <tr><td><a href='{LINK}'>Next row</a></td><td>Second route</td></tr>"
+    );
+    html.push_str(&"<tr><td>Other depot</td><td>Other route</td></tr>".repeat(138));
+    html.push_str("</table>");
+
+    let scroll = ScrollHandle::new();
+    let (_app, mut window, selection) = reader_with_scroll(&html, Some(scroll));
+    window.simulate_resize(gpui::size(px(780.), px(600.)));
+    window.update(|window, cx| {
+        let reader = window.root::<Reader>().flatten().unwrap();
+        reader.update(cx, |reader, _| {
+            reader.pictures = Some(RemotePictures::default())
+        });
+        window.draw(cx).clear();
+    });
+    let next_row = |window: &mut VisualTestContext| {
+        window.update(|window, cx| window.draw(cx).clear());
+        let state = selection.0.borrow();
+        let leaf = state
+            .leaves
+            .iter()
+            .find(|leaf| leaf.text.as_ref() == "Next row")
+            .unwrap();
+        let hit = state
+            .link_hitboxes
+            .iter()
+            .find(|(_, target)| target.as_ref() == LINK)
+            .unwrap()
+            .0
+            .bounds;
+        assert_eq!(leaf.bounds.top(), hit.top());
+        hit.top()
+    };
+    let mut previous = next_row(&mut window);
+    for height in [64, 160] {
+        window.update(|window, cx| {
+            let reader = window.root::<Reader>().flatten().unwrap();
+            reader.update(cx, |reader, _| {
+                let pictures = reader.pictures.as_mut().unwrap();
+                assert_eq!(Arc::strong_count(&pictures.decoded), 1);
+                assert!(
+                    Arc::weak_count(&pictures.decoded) > 0,
+                    "the geometry key is warm"
+                );
+                pictures.insert(IMAGE, &png_bytes(64, height)).unwrap();
+            });
+        });
+        let updated = next_row(&mut window);
+        assert!(
+            updated > previous,
+            "the next row moves when the image grows"
+        );
+        assert_eq!(
+            next_row(&mut window),
+            updated,
+            "warm rows use the new geometry"
+        );
+        previous = updated;
+    }
+}
+
 #[test]
 fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
     use base64::Engine as _;
@@ -991,15 +1175,7 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
 
     use super::super::links::{capture_links, tests::OpenedLinks};
 
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-        64,
-        40,
-        image::Rgba([30, 80, 200, 255]),
-    ))
-    .write_to(&mut png, image::ImageFormat::Png)
-    .unwrap();
-    let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    let data = base64::engine::general_purpose::STANDARD.encode(png_bytes(64, 40));
     let mut html = String::from(concat!(
         "<table><tr><th>NorthwesternServicePoint</th>",
         "<th>SoutheasternDeliveryPoint</th></tr>",
