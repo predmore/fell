@@ -15,6 +15,8 @@ pub(super) const NOTICE_HOLD: Duration = Duration::from_millis(2500);
 const NAME_WEIGHT: FontWeight = FontWeight(550.);
 const FROM_GAP: f32 = 8.;
 const NAME_SHARE: f32 = 0.60;
+pub(super) const HEADER_TITLE_WEIGHT: FontWeight = FontWeight(620.);
+pub(super) const HEADER_GAP_REM: f32 = 0.75;
 const PICKER_BORDER: f32 = 1.;
 const PICKER_ROW_MARGIN: f32 = 4.;
 const PICKER_ROW_PADDING: f32 = 10.;
@@ -163,7 +165,7 @@ impl Display {
         &self,
         theme: &theme::Theme,
         window: &Window,
-        width: Pixels,
+        layout: HeaderLayout,
         font_px: f32,
         family: &str,
         can_pick: bool,
@@ -171,7 +173,7 @@ impl Display {
         let shape = sender_shaper(window, family);
         let fit_text = sender_fitter(&shape, font_px);
         let measure = |text: &str| f32::from(shape(text, FontWeight::NORMAL, font_px).width).ceil();
-        let available = header_line_width(width, can_pick, measure);
+        let available = header_line_width(layout.sender_width, can_pick, measure);
         let fit = |sender: &Sender| {
             SenderLine::fit(
                 sender.name.as_deref(),
@@ -201,6 +203,7 @@ impl Display {
         div()
             .flex()
             .justify_end()
+            .when(layout.stacked, |label| label.justify_start())
             .items_center()
             .gap(px(FROM_GAP))
             .min_w_0()
@@ -237,8 +240,69 @@ impl Display {
     }
 }
 
-pub(super) fn header_width(viewport: Pixels, rem: Pixels) -> Pixels {
-    ((viewport - rem * 2.) * 0.70).max(px(0.))
+#[derive(Clone, Copy)]
+pub(super) struct HeaderLayout {
+    pub sender_width: Pixels,
+    pub stacked: bool,
+    title_width: Pixels,
+}
+
+impl HeaderLayout {
+    fn fit(viewport: Pixels, rem: Pixels, title_width: Pixels, sender_min: Pixels) -> Self {
+        let padded = (viewport - rem * 2.).max(px(0.));
+        let beside_title = padded - title_width - rem * HEADER_GAP_REM;
+        let stacked = beside_title < sender_min;
+        let sender_width = if stacked {
+            padded
+        } else {
+            (padded * 0.70).min(beside_title)
+        };
+        Self {
+            sender_width,
+            stacked,
+            title_width: if stacked {
+                padded
+            } else {
+                padded - sender_width - rem * HEADER_GAP_REM
+            },
+        }
+    }
+}
+
+pub(super) fn header_layout(
+    window: &Window,
+    title: &str,
+    attribution: Option<&str>,
+    text_px: f32,
+    family: &str,
+    can_pick: bool,
+) -> (HeaderLayout, Option<SharedString>) {
+    let shape = sender_shaper(window, family);
+    let measure = |text: &str| f32::from(shape(text, FontWeight::NORMAL, text_px).width).ceil();
+    // Keep enough of the address visible to distinguish sending identities.
+    let sender_min = -header_line_width(px(0.), can_pick, measure) + text_px * 8.;
+    let viewport = window.viewport_size().width;
+    let rem = window.rem_size();
+    let padded = (viewport - rem * 2.).max(px(0.));
+    let title_width = shape(title, HEADER_TITLE_WEIGHT, text_px).width.ceil();
+    let attribution_width = attribution.map_or(px(0.), |text| px(measure(text)));
+    let layout = HeaderLayout::fit(
+        viewport,
+        rem,
+        title_width.max(attribution_width.min(padded / 2.)),
+        px(sender_min),
+    );
+    let fit = sender_fitter(&shape, text_px);
+    let attribution = attribution
+        .and_then(|text| {
+            fit(
+                text,
+                f32::from(layout.title_width - px(1.)),
+                FontWeight::NORMAL,
+            )
+        })
+        .map(|(text, _)| text);
+    (layout, attribution)
 }
 
 fn header_line_width(width: Pixels, can_pick: bool, measure: impl Fn(&str) -> f32) -> f32 {
@@ -450,7 +514,7 @@ impl ComposeView {
         });
     }
 
-    fn close_identity_picker(&mut self) {
+    pub(super) fn close_identity_picker(&mut self) {
         if let Some(picker) = self.from_picker.as_mut() {
             picker.closing = true;
             picker.transition = self.motion.start(motion::FADE, Instant::now());
@@ -508,6 +572,11 @@ impl ComposeView {
             _ => {
                 if key == "backspace" {
                     picker.query.pop();
+                } else if key == "ctrl-u" {
+                    picker.query.clear();
+                } else if key == "ctrl-w" {
+                    let end = picker.query.len();
+                    crate::text_field::delete_word_before(&mut picker.query, end);
                 } else if let Some(text) = typed {
                     picker.query.push_str(text);
                 } else {
@@ -543,7 +612,6 @@ impl ComposeView {
         let viewport_width = f32::from(window.viewport_size().width);
         let narrow = viewport_width < 520.;
         let width = picker_width(viewport_width) * motion::lerp(0.96, 1., progress);
-        let height = f32::from(window.viewport_size().height);
         let shape = sender_shaper(window, family);
         let fit_text = sender_fitter(&shape, self.ui_px);
         let marker_width = |text, size| f32::from(shape(text, FontWeight::NORMAL, size).width);
@@ -553,7 +621,7 @@ impl ComposeView {
         let card =
             div()
                 .w(px(width))
-                .max_h(px((height - 92.).clamp(96., 348.)))
+                .max_h_full()
                 .opacity(progress)
                 .flex()
                 .flex_col()
@@ -673,26 +741,21 @@ impl ComposeView {
         Some(
             div()
                 .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .pt(px(44. - 4. * (1. - progress)))
+                .inset_0()
+                .pt(px(1.))
                 .pr(px(if narrow { 0. } else { 16. }))
                 .flex()
                 .when(narrow, |layer| layer.justify_center())
                 .when(!narrow, |layer| layer.justify_end())
                 .items_start()
-                .when(picker.active(), |layer| {
-                    layer.occlude().on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.close_identity_picker();
-                            cx.notify();
-                        }),
-                    )
-                })
-                .child(card),
+                .child(
+                    div()
+                        .relative()
+                        .top(px(-4. * (1. - progress)))
+                        .h_full()
+                        .max_h(px(348.))
+                        .child(card),
+                ),
         )
     }
 }
@@ -726,7 +789,8 @@ mod tests {
             (line.name.unwrap(), line.address.unwrap())
         };
         let header = |viewport| {
-            let available = header_line_width(header_width(px(viewport), px(16.)), true, measure);
+            let layout = HeaderLayout::fit(px(viewport), px(16.), px(65.), px(110.));
+            let available = header_line_width(layout.sender_width, true, measure);
             (available, available * NAME_SHARE)
         };
         let picker = |viewport| {
@@ -748,6 +812,26 @@ mod tests {
         let prefix = shown_name.strip_suffix('…').unwrap();
         assert!(!prefix.is_empty() && name.starts_with(prefix));
         assert!(shown_address.ends_with('…'));
+    }
+
+    #[test]
+    fn header_reserves_the_title_at_narrow_widths() {
+        let rem = px(16.);
+        let narrow = HeaderLayout::fit(px(285.), rem, px(76.), px(160.));
+        assert!(!narrow.stacked);
+        assert_eq!(narrow.sender_width, px(165.));
+
+        let split_display = HeaderLayout::fit(px(245.), rem, px(76.), px(160.));
+        assert!(split_display.stacked);
+        assert_eq!(split_display.sender_width, px(213.));
+
+        let review = HeaderLayout::fit(px(245.), rem, px(142.), px(110.));
+        assert!(review.stacked);
+        assert_eq!(review.sender_width, px(213.));
+
+        let wide = HeaderLayout::fit(px(900.), rem, px(76.), px(110.));
+        assert!(!wide.stacked);
+        assert_eq!(wide.sender_width, px(868.) * 0.70);
     }
 
     #[test]

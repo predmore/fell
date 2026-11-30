@@ -2750,6 +2750,146 @@ fn selected_table_cells_keep_empty_slots_without_copying_unselected_text() {
 }
 
 #[test]
+fn received_receipt_and_full_width_rows_keep_their_grid_columns() {
+    for (html, expected, pairs) in [
+        (
+            "<table><tr><td colspan='2'>Rope</td><td>$15</td></tr><tr><td colspan='2'>Paper</td><td>$8</td></tr></table>",
+            vec!["Rope", "$15", "Paper", "$8"],
+            vec![(0, 2), (1, 3)],
+        ),
+        (
+            concat!(
+                "<table><tr><th>Item</th><th>Qty</th><th>Price</th><th>Notes</th></tr>",
+                "<tr><td colspan='6'>Order summary</td></tr>",
+                "<tr><td colspan='4'>Paid</td></tr><tr><td colspan='4'>Collected</td></tr></table>",
+            ),
+            vec![
+                "Item",
+                "Qty",
+                "Price",
+                "Notes",
+                "Order summary",
+                "Paid",
+                "Collected",
+            ],
+            vec![(0, 4), (0, 5), (0, 6)],
+        ),
+        (
+            concat!(
+                "<table><tr><td colspan='6'>Title</td></tr><tr><td>Item</td><td>Qty</td><td>Price</td></tr>",
+                "<tr><td>Rope</td><td>2</td><td>$15</td></tr></table>",
+            ),
+            vec!["Title", "Item", "Qty", "Price", "Rope", "2", "$15"],
+            vec![(0, 1), (1, 4), (2, 5), (3, 6)],
+        ),
+    ] {
+        let (_app, _window, reader) = reader(html);
+        let state = reader.0.borrow();
+        let actual: Vec<_> = state.leaves.iter().map(|leaf| leaf.text.as_ref()).collect();
+        assert_eq!(actual, expected);
+        for (before, after) in pairs {
+            assert_eq!(
+                state.leaves[before].bounds.left(),
+                state.leaves[after].bounds.left()
+            );
+        }
+    }
+}
+
+#[test]
+fn received_table_positions_follow_row_and_column_spans() {
+    let html = concat!(
+        "<table><tr><th colspan='3'>Receipt</th></tr>",
+        "<tr><th>WorkshopIdentifier</th><th>QuantityRequested</th><th>PriceIncludingTax</th></tr>",
+        "<tr><td rowspan='2'>Workshop</td><td></td><td>$15</td></tr>",
+        "<tr><td>2</td><td>$8</td></tr>",
+        "<tr><td colspan='2'>Total</td><td>$23</td></tr></table>",
+    );
+    let (_app, mut window, state) = reader_with_scroll(html, Some(ScrollHandle::new()));
+    window.simulate_resize(gpui::size(px(980.), px(700.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    let verify = |must_align: bool| {
+        let state = state.0.borrow();
+        let leaf = |text: &str| {
+            state
+                .leaves
+                .iter()
+                .find(|leaf| leaf.text.as_ref() == text)
+                .unwrap()
+        };
+        if must_align {
+            assert_eq!(
+                leaf("2").bounds.left(),
+                leaf("QuantityRequested").bounds.left()
+            );
+            for text in ["$15", "$8", "$23"] {
+                assert_eq!(
+                    leaf(text).bounds.left(),
+                    leaf("PriceIncludingTax").bounds.left()
+                );
+            }
+        }
+        for (text, column) in [
+            ("Workshop", 0),
+            ("2", 1),
+            ("$15", 2),
+            ("$8", 2),
+            ("Total", 0),
+            ("$23", 2),
+        ] {
+            assert_eq!(leaf(text).ctx.cell.unwrap().2, column);
+        }
+        assert!(
+            state
+                .leaves
+                .iter()
+                .any(|leaf| leaf.text.as_ref() == "Receipt")
+        );
+        assert_eq!(
+            state
+                .leaves
+                .iter()
+                .filter(|leaf| leaf.text.as_ref() == "Workshop")
+                .count(),
+            1
+        );
+    };
+    verify(true);
+    window.simulate_resize(gpui::size(px(325.), px(700.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    verify(false);
+}
+
+#[test]
+fn a_received_table_fits_spanned_labels_when_the_pane_has_room() {
+    let html = concat!(
+        "<table><tr><th colspan='3'>Workshop order receipt and payment details</th></tr>",
+        "<tr><th>Item</th><th>Qty</th><th>Price</th></tr>",
+        "<tr><td>Rope</td><td>2</td><td>$15</td></tr>",
+        "<tr><td colspan='2'>Shipping and handling</td><td>$5</td></tr></table>",
+    );
+    let (_app, mut window, state) = reader_with_scroll(html, Some(ScrollHandle::new()));
+    for width in [980., 500.] {
+        window.simulate_resize(gpui::size(px(width), px(700.)));
+        window.update(|window, cx| window.draw(cx).clear());
+        let state = state.0.borrow();
+        let leaf = |text: &str| {
+            state
+                .leaves
+                .iter()
+                .find(|leaf| leaf.text.as_ref() == text)
+                .unwrap()
+        };
+        assert_eq!(
+            leaf("Workshop order receipt and payment details").line_count(),
+            1
+        );
+        assert_eq!(leaf("Shipping and handling").line_count(), 1);
+        assert_eq!(leaf("$5").bounds.left(), leaf("Price").bounds.left());
+    }
+}
+
+#[test]
 fn a_reply_to_a_selected_total_row_keeps_the_amount_under_price() {
     let store = fell_core::Store::open_in_memory().unwrap();
     let account = crate::fixtures::fixture_account();

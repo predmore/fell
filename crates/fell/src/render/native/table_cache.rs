@@ -58,7 +58,11 @@ impl Sources {
                     align,
                     quote,
                 } => {
-                    if rows.len() < MIN_ROWS || quote.as_ref().is_some_and(|quote| quote.preview) {
+                    if rows.len() < MIN_ROWS
+                        || quote
+                            .as_ref()
+                            .is_some_and(|quote| quote.preview || quote.reader.is_some())
+                    {
                         continue;
                     }
                     if std::iter::once(header)
@@ -174,6 +178,7 @@ impl LargeTable {
             rows: Vec::new(),
             align: self.source.align.clone(),
             span_rules: false,
+            title_before_header: false,
             palette: self.palette,
             layout: self.layout,
             alternate: None,

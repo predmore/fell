@@ -405,12 +405,13 @@ fn at_rest_selector(input: &mut Parser<'_, '_>, depth: usize) -> String {
 }
 
 impl Selector {
-    fn parse(input: &mut Parser<'_, '_>) -> Self {
+    fn parse(input: &mut Parser<'_, '_>) -> (Self, u8) {
         let start = input.position();
         let mut atoms = Vec::new();
         let mut compound = true;
         let mut universal = false;
         let mut separated = false;
+        let mut visibility_scope = VisibilityRules::ALL.0;
         while let Ok(token) = input.next_including_whitespace().cloned() {
             match token {
                 Token::WhiteSpace(_) => separated = !atoms.is_empty(),
@@ -446,17 +447,35 @@ impl Selector {
                     let state = input.try_parse(|input| {
                         let pseudo_element = input.try_parse(Parser::expect_colon).is_ok();
                         let name = input.expect_ident()?;
-                        Ok::<_, cssparser::BasicParseError<'_>>(if pseudo_element {
+                        let state = if pseudo_element {
                             name.eq_ignore_ascii_case("selection")
                         } else {
                             inactive_pseudo(name)
-                        })
+                        };
+                        let selects_pseudo = pseudo_element
+                            || ["before", "after", "first-line", "first-letter"]
+                                .iter()
+                                .any(|pseudo| name.eq_ignore_ascii_case(pseudo));
+                        let scope = if !selects_pseudo {
+                            VisibilityRules::ALL.0
+                        } else if ["first-line", "first-letter"]
+                            .iter()
+                            .any(|pseudo| name.eq_ignore_ascii_case(pseudo))
+                        {
+                            VisibilityRules::FONT
+                        } else {
+                            0
+                        };
+                        Ok::<_, cssparser::BasicParseError<'_>>((state, scope))
                     });
-                    if state == Ok(true) {
-                        // The caller delimits this parser at the next top-level
-                        // comma. Consume the rest of just this selector.
-                        while input.next().is_ok() {}
-                        return Self::AtRestInactive;
+                    if let Ok((inactive, scope)) = state {
+                        visibility_scope &= scope;
+                        if inactive {
+                            // The caller delimits this parser at the next top-level
+                            // comma. Consume the rest of just this selector.
+                            while input.next().is_ok() {}
+                            return (Self::AtRestInactive, visibility_scope);
+                        }
                     }
                     if separated {
                         atoms.clear();
@@ -473,7 +492,7 @@ impl Selector {
                 }
             }
         }
-        if compound && (universal || !atoms.is_empty()) {
+        let selector = if compound && (universal || !atoms.is_empty()) {
             Self::Compound(atoms)
         } else {
             let mut source = ParserInput::new(input.slice_from(start).trim());
@@ -487,7 +506,8 @@ impl Selector {
                     })
                     .map_err(|_| atoms),
             )
-        }
+        };
+        (selector, visibility_scope)
     }
 
     fn key(&self) -> Option<&SelectorAtom> {
@@ -689,6 +709,7 @@ struct StyleRule {
     uncertain: bool,
     conditional: bool,
     has_layout: bool,
+    visibility: VisibilityRules,
     order: usize,
 }
 
@@ -697,6 +718,7 @@ pub(crate) struct LayoutStyles {
     indexed: HashMap<SelectorAtom, Vec<StyleRule>>,
     unindexed: Vec<StyleRule>,
     incomplete: bool,
+    truncated: bool,
     breakpoints: Vec<i32>,
     order: usize,
     author_colors: bool,
@@ -747,6 +769,7 @@ impl<'i> AtRuleParser<'i> for LayoutRules<'_> {
     ) -> Result<(), ParseError<'i, ()>> {
         if self.depth == 16 {
             self.styles.incomplete = true;
+            self.styles.truncated = true;
             return Ok(());
         }
         let uncertain = self.uncertain;
@@ -767,7 +790,7 @@ impl<'i> AtRuleParser<'i> for LayoutRules<'_> {
 }
 
 impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
-    type Prelude = Vec<Selector>;
+    type Prelude = Vec<(Selector, u8)>;
     type QualifiedRule = ();
     type Error = ();
 
@@ -802,11 +825,20 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
         let has_layout = declarations
             .as_ref()
             .map_or(true, |rules| rules.iter().any(|rule| !neutral(rule)));
+        let visibility = declarations.as_ref().map_or(VisibilityRules::ALL, |rules| {
+            VisibilityRules(
+                rules
+                    .iter()
+                    .fold(0, |mask, rule| mask | VisibilityRules::property(rule)),
+            )
+        });
+        // A browser keeps the valid declarations of a rule with an error.
+        let broken = declarations.is_err();
         let declarations = declarations.unwrap_or_default();
         let invalid_selector = selectors
             .iter()
-            .any(|selector| matches!(selector, Selector::Complex(Err(_))));
-        for selector in selectors {
+            .any(|(selector, _)| matches!(selector, Selector::Complex(Err(_))));
+        for (selector, visibility_scope) in selectors {
             if matches!(selector, Selector::AtRestInactive) {
                 continue;
             }
@@ -816,8 +848,9 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
                 declarations: declarations.clone(),
                 media: self.media.clone(),
                 uncertain,
-                conditional: self.uncertain || invalid_selector,
+                conditional: self.uncertain || invalid_selector || broken,
                 has_layout,
+                visibility: VisibilityRules(visibility.0 & visibility_scope),
                 order: self.styles.order,
             };
             match key {
@@ -895,6 +928,14 @@ impl LayoutStyles {
         self.cascade(node, None).0
     }
 
+    pub(crate) fn visibility_declarations(
+        &self,
+        node: scraper::ElementRef<'_>,
+    ) -> (Vec<Declaration>, VisibilityRules) {
+        let (declarations, _, uncertain) = self.cascade(node, None);
+        (declarations, uncertain)
+    }
+
     fn has_body_spacing(&self, body: scraper::ElementRef<'_>) -> bool {
         let has_spacing = |declarations: &[Declaration]| {
             declarations.iter().any(|rule| is_body_spacing(&rule.name))
@@ -912,7 +953,7 @@ impl LayoutStyles {
         &self,
         node: scraper::ElementRef<'_>,
         width: Option<(i32, i32)>,
-    ) -> (Vec<Declaration>, bool) {
+    ) -> (Vec<Declaration>, bool, VisibilityRules) {
         let element = node.value();
         let keys = std::iter::once(SelectorAtom::Tag(element.name().into()))
             .chain(element.id().map(|id| SelectorAtom::Id(id.into())))
@@ -927,6 +968,11 @@ impl LayoutStyles {
             .chain(&self.unindexed);
         let mut author = Vec::new();
         let mut incomplete = self.incomplete;
+        let mut visibility_uncertain = if self.truncated {
+            VisibilityRules::ALL
+        } else {
+            VisibilityRules::default()
+        };
         for rule in candidates.filter(|rule| rule.selector.matches(node)) {
             let applies = rule
                 .media
@@ -943,11 +989,11 @@ impl LayoutStyles {
             if applies == Applicability::No {
                 continue;
             }
-            incomplete |= rule.has_layout
-                && (rule.uncertain
-                    || rule.conditional
-                    || applies == Applicability::Uncertain
-                    || matches!(rule.selector, Selector::Complex(Err(_))));
+            let conditional = rule.conditional || applies == Applicability::Uncertain;
+            incomplete |= rule.has_layout && (rule.uncertain || conditional);
+            if conditional {
+                visibility_uncertain.0 |= rule.visibility.0;
+            }
             if applies == Applicability::Yes
                 && matches!(
                     rule.selector,
@@ -976,7 +1022,43 @@ impl LayoutStyles {
         });
         incomplete |= inline.iter().any(|rule| !can_model(rule));
         declarations.extend(inline);
-        (declarations, incomplete)
+        (declarations, incomplete, visibility_uncertain)
+    }
+}
+
+/// A responsive font rule cannot make a display:none preheader visible.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct VisibilityRules(u8);
+
+impl VisibilityRules {
+    pub const DISPLAY: u8 = 1;
+    pub const BOX: u8 = 2;
+    pub const FONT: u8 = 4;
+    pub const VISIBILITY: u8 = 8;
+    const ALL: Self = Self(Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY);
+
+    fn property(declaration: &Declaration) -> u8 {
+        match declaration.name.as_str() {
+            "all" => Self::ALL.0,
+            "display" => Self::DISPLAY | Self::BOX,
+            "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
+            | "max-block-size" | "overflow" | "overflow-x" | "overflow-y" => Self::BOX,
+            "font" | "font-size" => Self::FONT,
+            "visibility" => Self::VISIBILITY,
+            name if name.starts_with("padding")
+                && !declaration
+                    .value
+                    .split_ascii_whitespace()
+                    .all(html::is_zero_length) =>
+            {
+                Self::BOX
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn affects(self, property: u8) -> bool {
+        self.0 & property != 0
     }
 }
 
@@ -1833,7 +1915,7 @@ impl Layout {
         {
             return None;
         }
-        let (style, incomplete) = styles.cascade(scraper::ElementRef::wrap(node)?, width);
+        let (style, incomplete, _) = styles.cascade(scraper::ElementRef::wrap(node)?, width);
         let uncertain = inherited_uncertainty || incomplete;
         let display = html::declared_value(&style, "display");
         if !uncertain

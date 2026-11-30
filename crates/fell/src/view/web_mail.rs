@@ -372,6 +372,9 @@ struct Shown {
     pending_tag: PendingTag,
     image_consent: bool,
     blocked_web_tag: Option<f32>,
+    // Permission and the loading prompt can change while these layers fade.
+    blocked_handoff: bool,
+    reallow_caption: Option<(f32, motion::LayerSwap)>,
     steady_images: bool,
     native_wrapping: Option<NativeWrapping>,
     native_images: Option<native_images::Frame>,
@@ -482,6 +485,8 @@ impl Shown {
             pending_tag: PendingTag::default(),
             image_consent: false,
             blocked_web_tag: None,
+            blocked_handoff: false,
+            reallow_caption: None,
             steady_images: false,
             native_wrapping: None,
             native_images: None,
@@ -526,6 +531,23 @@ impl Shown {
                 .outgoing
                 .as_ref()
                 .is_some_and(|old| old.same_as(&self.body));
+            // A Web raster that arrives before the first one is visible
+            // still leaves the same offline text and blocked caption.
+            let was_blocked_handoff = self.blocked_handoff;
+            self.blocked_handoff = self.body.is_web()
+                && (self.blocked_web_tag.is_some()
+                    || (was_blocked_handoff && !reversal && incoming == 0.))
+                || was_blocked_handoff && reversal && !self.image_consent;
+            if self.blocked_handoff
+                && !was_blocked_handoff
+                && caption_arrives_blocked(
+                    self.prompt.as_ref(),
+                    self.outgoing_prompts.iter().map(|(prompt, _)| prompt),
+                )
+            {
+                let progress = motion::progress(self.prompt_fade.as_ref(), now);
+                painted.blocked_tile_alpha *= motion::lerp(motion::ARRIVE_FROM, 1., progress);
+            }
             let alpha = if reversal {
                 self.outgoing = Some(previous);
                 [incoming, outgoing]
@@ -604,6 +626,7 @@ impl Shown {
     }
 
     fn finish_body_fade(&mut self) {
+        self.blocked_handoff = false;
         self.steady_images = false;
         self.fade = None;
         self.renderer_painted = None;
@@ -628,15 +651,21 @@ impl Shown {
             .unwrap_or_else(|| BodyPaint::settled(&self.body))
             .web_tag;
         self.image_consent = false;
+        self.reallow_caption = None;
         self.native_images = None;
         self.retry_until = None;
         self.snapshot_geometry.set(None);
+        let already_blocked = matches!(self.body, Body::Web(_))
+            && self.picture_key.as_ref().is_some_and(|key| !key.images);
+        if already_blocked && self.blocked_handoff {
+            // A fresh grant may still be waiting. Neither painted layer
+            // carries consented pixels, so both can finish their fade.
+            return;
+        }
         self.finish_body_fade();
         self.blocked_web_tag = None;
 
-        if matches!(self.body, Body::Web(_))
-            && self.picture_key.as_ref().is_some_and(|key| !key.images)
-        {
+        if already_blocked {
             return;
         }
         if let Some((picture, key)) = blocked {
@@ -650,6 +679,27 @@ impl Shown {
                 self.body = Body::Native;
             }
             self.blocked_web_tag = Some(painted_tag);
+        }
+    }
+
+    fn start_native_reallow_caption(&mut self, motion: Motion, now: Instant) {
+        if let Some(swap) = motion::LayerSwap::start(motion, now, RENDERER_EXIT, PROMPT_ENTER) {
+            let painted = self.frame(now);
+            let from = painted
+                .native_image_frame()
+                .map_or(1., |image| image.progress);
+            self.reallow_caption = Some((from, swap));
+        }
+    }
+
+    fn reallow_caption(&self, now: Instant) -> Option<(bool, f32)> {
+        if !matches!(self.body, Body::Native) {
+            return None;
+        }
+        let (from, swap) = self.reallow_caption?;
+        match swap.frame(now)? {
+            motion::SwapFrame::Leaving(alpha) => Some((true, from * alpha)),
+            motion::SwapFrame::Arriving(alpha) => Some((false, alpha)),
         }
     }
 
@@ -700,7 +750,7 @@ impl Shown {
     }
 
     fn replacing_blocked_tile(&self) -> bool {
-        self.blocked_web_tag.is_some()
+        self.blocked_handoff
             && self.native_images.is_some()
             && matches!(
                 (&self.outgoing, &self.body),
@@ -714,8 +764,8 @@ impl Shown {
             && self.outgoing.as_ref().is_some_and(|outgoing| {
                 matches!(outgoing, Body::Placeholder)
                     // Stored plain text and the Web page need not wrap alike.
-                    || (self.blocked_web_tag.is_some() && matches!(outgoing, Body::StoredText))
-                    || (self.blocked_web_tag.is_none()
+                    || (self.blocked_handoff && matches!(outgoing, Body::StoredText))
+                    || (!self.blocked_handoff
                         && outgoing.is_web() != self.body.is_web()
                         && (!self.colorless_change()
                             || self
@@ -910,6 +960,8 @@ impl Shown {
                     .is_some_and(|(_, resize)| resize.running(now)),
             image_consent: self.image_consent,
             blocked_tile_alpha,
+            blocked_native_fade: self.replacing_blocked_tile(),
+            reallow_caption: self.reallow_caption(now),
             steady_images: self.steady_images,
             native_images,
             native_probes,
@@ -956,6 +1008,23 @@ impl Shown {
         self.native_wrapping = Some(wrapping);
         (pending, batch)
     }
+}
+
+fn caption_arrives_blocked<'a>(
+    incoming: Option<&Prompt>,
+    outgoing: impl Iterator<Item = &'a Prompt>,
+) -> bool {
+    matches!(incoming, Some(Prompt::Blocked { .. }) | None)
+        && outgoing.into_iter().any(|label| {
+            matches!(
+                label,
+                Prompt::Loading { .. }
+                    | Prompt::AllowedOnce { .. }
+                    | Prompt::AllowedSender
+                    | Prompt::NativeUnavailable { .. }
+                    | Prompt::Unavailable { images: true, .. }
+            )
+        })
 }
 
 #[derive(Clone)]
@@ -1017,6 +1086,8 @@ pub(super) struct Frame {
     placeholder_resizing: bool,
     pub image_consent: bool,
     blocked_tile_alpha: f32,
+    pub blocked_native_fade: bool,
+    reallow_caption: Option<(bool, f32)>,
     pub steady_images: bool,
     native_images: Option<native_images::Frame>,
     pub native_probes: Option<crate::scroll_anchor::NativeBodyProbes>,
@@ -1078,6 +1149,8 @@ impl Frame {
             && self.placeholder_height == other.placeholder_height
             && self.image_consent == other.image_consent
             && self.blocked_tile_alpha == other.blocked_tile_alpha
+            && self.blocked_native_fade == other.blocked_native_fade
+            && self.reallow_caption == other.reallow_caption
             && pictures(self) == pictures(other)
             && self
                 .prompt
@@ -1095,21 +1168,30 @@ impl Frame {
             .any(|body| matches!(body, Body::Web(picture) if picture.clipped))
     }
 
+    pub(super) fn native_caption_is_blocked(&self) -> bool {
+        self.blocked_native_fade || self.reallow_caption.is_some_and(|(blocked, _)| blocked)
+    }
+
     pub(super) fn native_image_frame(&self) -> Option<crate::render::RemoteImageFrame<'_>> {
         let images = self.native_images.as_ref()?;
+        if self.native_caption_is_blocked() {
+            return Some(crate::render::RemoteImageFrame {
+                pictures: None,
+                prior: None,
+                progress: self
+                    .reallow_caption
+                    .map_or(self.blocked_tile_alpha, |(_, alpha)| alpha),
+                caption_opacity: u8::MAX,
+                loading: false,
+                handoff: None,
+            });
+        }
         let progress = self.prompt.as_ref().map_or(images.progress, |prompt| {
-            if matches!(prompt.incoming, Some(Prompt::Blocked { .. }) | None)
-                && prompt.outgoing.iter().any(|(label, _)| {
-                    matches!(
-                        label,
-                        Prompt::Loading { .. }
-                            | Prompt::AllowedOnce { .. }
-                            | Prompt::AllowedSender
-                            | Prompt::NativeUnavailable { .. }
-                            | Prompt::Unavailable { images: true, .. }
-                    )
-                })
-                && !self.image_consent
+            if !self.image_consent
+                && caption_arrives_blocked(
+                    prompt.incoming.as_ref(),
+                    prompt.outgoing.iter().map(|(prompt, _)| prompt),
+                )
             {
                 motion::lerp(motion::ARRIVE_FROM, 1., prompt.progress)
             } else {
@@ -1125,6 +1207,9 @@ impl Frame {
             pictures: images.pictures.as_deref(),
             prior: images.prior.as_deref(),
             progress,
+            caption_opacity: self
+                .reallow_caption
+                .map_or(u8::MAX, |(_, alpha)| (alpha * 255.).round() as u8),
             loading: images.loading,
             handoff: None,
         })
@@ -1147,9 +1232,11 @@ impl Frame {
     }
 
     fn image_animating(&self) -> bool {
-        self.native_images
-            .as_ref()
-            .is_some_and(|images| images.progress < 1.)
+        self.reallow_caption.is_some()
+            || self
+                .native_images
+                .as_ref()
+                .is_some_and(|images| images.progress < 1.)
     }
 
     pub(super) fn animating(&self) -> bool {
@@ -2259,6 +2346,18 @@ impl Reader {
             {
                 self.continue_at.remove(&message.id);
             }
+            if web
+                && has_native_images
+                && key.images
+                && !shown.image_consent
+                && shown.blocked_web_tag.is_some()
+                && matches!(shown.body, Body::Native)
+            {
+                shown.start_native_reallow_caption(motion, now);
+            }
+            if !web || !motion.enabled() || shown.reallow_caption(now).is_none() {
+                shown.reallow_caption = None;
+            }
             shown.native_images = has_native_images.then(|| {
                 let mut images = self
                     .native_images
@@ -2273,7 +2372,8 @@ impl Reader {
                         .is_some_and(|images| images.loading);
                 images.loading |= waiting_for_web_images
                     && matches!(prompt, Some(Prompt::Loading { .. } | Prompt::Retrying))
-                    || leaving_loading_native;
+                    || leaving_loading_native
+                    || shown.reallow_caption.is_some();
                 images
             });
             // If the blocked raster failed, let the offline text use the
@@ -2358,6 +2458,19 @@ impl Reader {
                 shown.picture_key = None;
                 shown.finish_body_fade();
             }
+            // Finish an already visible offline handoff before swapping
+            // its incoming raster. A fast request can otherwise discard
+            // the still-visible native text underneath the blocked page.
+            let image = image.filter(|(_, key)| {
+                !key.images
+                    || !shown.replacing_blocked_tile()
+                    || !shown
+                        .picture_key
+                        .as_ref()
+                        .is_some_and(|prior| !prior.images)
+                    || (shown.renderer_painted.is_none()
+                        && shown.fade.is_none_or(|fade| !fade.running(now)))
+            });
             let mut image_replacement = false;
             let blocking_web = web && !key.images && !failed && shown.blocked_web_tag.is_some();
             let next = if let Some((image, picture_key)) = image {
@@ -2379,7 +2492,7 @@ impl Reader {
                 // Keep the painted blocked page during an explicit allow.
                 // A cold open waits for a raster with its current permission.
                 shown.body.clone()
-            } else if blocking_web {
+            } else if blocking_web || shown.reallow_caption.is_some() {
                 shown.body.clone()
             } else if (wait || stored) && !matches!(shown.body, Body::Native) {
                 shown.picture_key = None;
@@ -4429,9 +4542,109 @@ mod tests {
             let fading_caption = frames(inbox, cx, ready_at + motion::QUICK / 2);
             assert_eq!(fading_caption["newer"].body_alpha, [1., 0.]);
             assert!((0. ..1.).contains(&fading_caption["newer"].blocked_tile_alpha));
+            let reallow_at = ready_at + motion::QUICK / 2;
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            let reallowed = frames(inbox, cx, reallow_at);
+            let frame = &reallowed["newer"];
+            assert!(frame.image_consent);
+            assert!(frame.blocked_native_fade);
+            assert_eq!(frame.body_alpha, fading_caption["newer"].body_alpha);
+            let caption = frame.native_image_frame().unwrap();
+            assert_eq!(
+                caption.progress,
+                fading_caption["newer"]
+                    .native_image_frame()
+                    .unwrap()
+                    .progress
+            );
+            assert!(!caption.loading);
+            assert!(caption.pictures.is_none());
+            assert!(matches!(
+                frame.prompt.as_ref().unwrap().incoming,
+                Some(Prompt::Loading { .. })
+            ));
             let fading_web = frames(inbox, cx, ready_at + motion::QUICK * 3 / 2);
             assert!(fading_web["newer"].body_alpha[1] > 0.);
             assert_eq!(fading_web["newer"].blocked_tile_alpha, 0.);
+
+            let allowed_key = inbox.web_mail.pending.as_ref().unwrap().key.clone();
+            assert!(allowed_key.images);
+            let allowed = snapshot();
+            inbox.web_mail.cache.push_back(Cached {
+                key: allowed_key,
+                picture: Some(allowed.clone()),
+                overflow: None,
+                image_failure: None,
+            });
+            let before_second_revoke = frames(inbox, cx, ready_at + motion::QUICK * 3 / 2);
+            assert!(matches!(
+                before_second_revoke["newer"].outgoing,
+                Some(Body::Native)
+            ));
+            assert_eq!(
+                before_second_revoke["newer"].body_alpha,
+                fading_web["newer"].body_alpha
+            );
+            assert!(!inbox.web_mail.shown["newer"].holds(&allowed.image));
+            inbox.html_reading_action("newer", Action::BlockSenderImages, cx);
+            let blocked_again = frames(inbox, cx, ready_at + motion::QUICK * 3 / 2);
+            assert_eq!(
+                blocked_again["newer"].body_alpha,
+                fading_web["newer"].body_alpha
+            );
+            assert!(matches!(
+                blocked_again["newer"].outgoing,
+                Some(Body::Native)
+            ));
+            assert!(!inbox.web_mail.shown["newer"].holds(&allowed.image));
+        });
+    }
+
+    #[test]
+    fn reallowing_before_the_blocked_web_raster_preserves_the_native_caption() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            let now = Instant::now();
+            let frames = |inbox: &mut Inbox, cx: &mut Context<Inbox>, at| {
+                inbox.web_mail.frames(
+                    &inbox.session.messages,
+                    (Some(1), &[true, true], &HashSet::new()),
+                    &inbox.theme,
+                    500.,
+                    (Motion::new(true), at, at),
+                    cx,
+                )
+            };
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            frames(inbox, cx, now);
+            inbox.html_reading_action("newer", Action::ToggleWebView, cx);
+            frames(inbox, cx, now + motion::QUICK);
+            inbox.html_reading_action("newer", Action::BlockSenderImages, cx);
+            frames(inbox, cx, now + motion::QUICK);
+            let grant = now + motion::QUICK + RENDERER_EXIT / 2;
+            let before = frames(inbox, cx, grant);
+            let from = before["newer"].native_image_frame().unwrap().progress;
+            assert!((motion::ARRIVE_FROM..1.).contains(&from));
+
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            let start = frames(inbox, cx, grant);
+            let caption = start["newer"].native_image_frame().unwrap();
+            assert!(start["newer"].image_consent);
+            assert!(start["newer"].native_caption_is_blocked());
+            assert_eq!(start["newer"].body_alpha, [0., 1.]);
+            assert_eq!(caption.progress, from);
+            assert!(!caption.loading);
+            assert!(caption.pictures.is_none());
+
+            let leaving = frames(inbox, cx, grant + RENDERER_EXIT / 2);
+            assert!(leaving["newer"].native_caption_is_blocked());
+            assert!(leaving["newer"].native_image_frame().unwrap().progress < from);
+            let arriving = frames(inbox, cx, grant + RENDERER_EXIT + PROMPT_ENTER / 2);
+            let caption = arriving["newer"].native_image_frame().unwrap();
+            assert!(!arriving["newer"].native_caption_is_blocked());
+            assert!(caption.loading);
+            assert!((1..u8::MAX).contains(&caption.caption_opacity));
+            assert!(caption.pictures.is_none());
         });
     }
 
