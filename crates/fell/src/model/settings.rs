@@ -77,7 +77,7 @@ impl Section {
             Self::Keymap => &[Value(WhichKey), EffectiveBindings, EditKeymap],
             Self::Notifications => &[Value(Notifications)],
             Self::Search => &[InstallModel, RemoveModel],
-            Self::Agents => &[ManageAgents],
+            Self::Agents => &[PanelHarness, EditAgentHarnesses, ManageAgents],
         }
     }
 }
@@ -98,6 +98,8 @@ pub enum Row {
     EditKeymap,
     InstallModel,
     RemoveModel,
+    PanelHarness,
+    EditAgentHarnesses,
     ManageAgents,
 }
 
@@ -118,6 +120,8 @@ impl Row {
             Self::EditKeymap => "Settings: Edit keymap.toml",
             Self::InstallModel => "Settings: Install local search model",
             Self::RemoveModel => "Settings: Remove local search model",
+            Self::PanelHarness => "Settings: Panel harness",
+            Self::EditAgentHarnesses => "Settings: Edit agent harnesses",
             Self::ManageAgents => "Settings: Open Agents",
         }
     }
@@ -138,6 +142,9 @@ pub enum Request {
     ToggleIdentityCandidate(usize),
     ImportIdentities,
     EditKeymap,
+    CycleHarness { backwards: bool },
+    EditAgentHarnesses,
+    CheckHarnesses,
     CheckModel,
     Scroll(i32),
     ScrollToEdge { bottom: bool },
@@ -320,7 +327,11 @@ impl Nav {
     pub fn enter_section(&mut self, section: Section) -> Option<Request> {
         self.page = Page::Section(section);
         self.selected = 0;
-        (section == Section::Search).then_some(Request::CheckModel)
+        match section {
+            Section::Search => Some(Request::CheckModel),
+            Section::Agents => Some(Request::CheckHarnesses),
+            _ => None,
+        }
     }
 
     pub fn bindings_scroll_edge(&mut self, key: KeyId) -> Option<Request> {
@@ -468,6 +479,73 @@ mod tests {
                 session.on_key(KeyId::Char('l'), 10).settings,
                 Some(Request::Save(Edit::Cycle(preference, false)))
             );
+        }
+    }
+
+    #[test]
+    fn the_agent_rows_open_and_cycle_like_other_settings() {
+        let mut session = Session::new("", "", SyncKind::LocalOffline, Keymap::default());
+        session.perform(Action::Settings, 10);
+        session.settings_nav.selected = Section::ALL.len() - 1;
+        assert_eq!(
+            session.on_key(KeyId::Enter, 10).settings,
+            Some(Request::CheckHarnesses)
+        );
+        assert_eq!(
+            session
+                .settings_nav
+                .rows(Section::Agents)
+                .collect::<Vec<_>>(),
+            [
+                Row::PanelHarness,
+                Row::EditAgentHarnesses,
+                Row::ManageAgents
+            ]
+        );
+        assert_eq!(session.settings_nav.row(), Some(Row::PanelHarness));
+        for (key, backwards) in [
+            (KeyId::Char('h'), true),
+            (KeyId::Left, true),
+            (KeyId::Char('l'), false),
+            (KeyId::Right, false),
+            (KeyId::Enter, false),
+            (KeyId::Space, false),
+        ] {
+            assert_eq!(
+                session.on_key(key, 10).settings,
+                Some(Request::CycleHarness { backwards }),
+            );
+        }
+        session.on_key(KeyId::Char('j'), 10);
+        assert_eq!(session.settings_nav.row(), Some(Row::EditAgentHarnesses));
+        assert_eq!(session.on_key(KeyId::Char('l'), 10).settings, None);
+        assert_eq!(
+            session.on_key(KeyId::Enter, 10).settings,
+            Some(Request::EditAgentHarnesses),
+        );
+    }
+
+    #[test]
+    fn the_agent_rows_are_reachable_from_the_palette() {
+        for (query, row, request) in [
+            (
+                "settings panel harness",
+                Row::PanelHarness,
+                Request::CheckHarnesses,
+            ),
+            (
+                "settings edit agent harnesses",
+                Row::EditAgentHarnesses,
+                Request::EditAgentHarnesses,
+            ),
+        ] {
+            let mut session = Session::new("", "", SyncKind::LocalOffline, Keymap::default());
+            session.on_key(KeyId::Char(':'), 10);
+            session.palette_query = query.into();
+            assert_eq!(session.on_key(KeyId::Enter, 10).settings, Some(request));
+            assert_eq!(session.overlay, Overlay::Settings);
+            assert_eq!(session.settings_nav.page, Page::Section(Section::Agents));
+            assert_eq!(session.settings_nav.row(), Some(row));
         }
     }
 

@@ -418,6 +418,24 @@ pub fn watch(changed: futures::channel::mpsc::UnboundedSender<()>) -> bool {
     watch_dirs(watched_dirs(), changed)
 }
 
+/// The inbox also follows the harness file, including a linked dotfile's directory.
+pub(crate) fn watch_with_config(
+    path: Option<PathBuf>,
+    changed: futures::channel::mpsc::UnboundedSender<()>,
+) -> bool {
+    let base = watched_dirs();
+    watch_resolving_dirs(
+        move || {
+            let mut dirs = base.clone();
+            if let Some(path) = &path {
+                dirs.extend(crate::settings::watched_dirs(path));
+            }
+            dirs
+        },
+        changed,
+    )
+}
+
 pub fn follow<V: 'static>(
     cx: &mut gpui::Context<V>,
     mut update: impl FnMut(&mut V, Theme, crate::motion::Motion, &mut gpui::Context<V>) + 'static,
@@ -500,7 +518,15 @@ pub(crate) fn watch_dirs(
     dirs: Vec<PathBuf>,
     changed: futures::channel::mpsc::UnboundedSender<()>,
 ) -> bool {
+    watch_resolving_dirs(move || dirs.clone(), changed)
+}
+
+fn watch_resolving_dirs(
+    dirs: impl Fn() -> Vec<PathBuf> + Send + 'static,
+    changed: futures::channel::mpsc::UnboundedSender<()>,
+) -> bool {
     use notify::{RecursiveMode, Watcher};
+    use std::collections::BTreeSet;
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let Ok(mut watcher) =
         notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -511,14 +537,17 @@ pub(crate) fn watch_dirs(
     else {
         return false;
     };
-    let rewatch = move |watcher: &mut notify::RecommendedWatcher| {
-        let mut watched = 0;
-        for dir in &dirs {
-            if dir.is_dir() && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
-                watched += 1;
-            }
+    let mut watched_dirs = BTreeSet::new();
+    let mut rewatch = move |watcher: &mut notify::RecommendedWatcher| {
+        let dirs: BTreeSet<_> = dirs().into_iter().collect();
+        for dir in watched_dirs.difference(&dirs) {
+            let _ = watcher.unwatch(dir);
         }
-        watched
+        watched_dirs = dirs;
+        watched_dirs
+            .iter()
+            .filter(|dir| dir.is_dir() && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok())
+            .count()
     };
     // Out of inotify watches (or nothing to watch): let the caller poll.
     if rewatch(&mut watcher) == 0 {
@@ -551,16 +580,9 @@ pub(crate) fn watch_dirs(
         .is_ok()
 }
 
-/// Events that can change what `load` reads. Opens, reads, and metadata
-/// changes are left out: `load` itself opens these files, so counting them
-/// would wake the watcher again after every reload.
+/// Reload on content or permission changes. Ignore reads from our own reload.
 fn changes_content(kind: &notify::EventKind) -> bool {
-    use notify::EventKind;
-    use notify::event::ModifyKind;
-    !matches!(
-        kind,
-        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
-    )
+    !matches!(kind, notify::EventKind::Access(_))
 }
 
 fn theme_candidates() -> Vec<PathBuf> {
@@ -1218,6 +1240,55 @@ mod tests {
         assert!(light.is_light());
     }
 
+    fn next_change(rx: &mut futures::channel::mpsc::UnboundedReceiver<()>) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if rx.try_recv().is_ok() {
+                return true;
+            }
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn the_watch_follows_a_new_harness_dotfile_and_permission_changes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config/fell");
+        let dotfiles = root.path().join("dotfiles");
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir(&dotfiles).unwrap();
+        let path = config.join("agents.toml");
+        let target = dotfiles.join("harnesses.toml");
+        fs::write(&target, "[panel]\nharness = 'codex'\n").unwrap();
+
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        assert!(watch_resolving_dirs(
+            {
+                let path = path.clone();
+                move || crate::settings::watched_dirs(&path)
+            },
+            tx,
+        ));
+        symlink(&target, &path).unwrap();
+        assert!(next_change(&mut rx), "a new link to the user dotfile");
+        assert_eq!(
+            crate::agent_config::read(&path).unwrap().selected(),
+            Some("codex")
+        );
+
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o622)).unwrap();
+        assert!(next_change(&mut rx), "the new target's permissions changed");
+        assert!(matches!(
+            crate::agent_config::read(&path),
+            Err(crate::agent_config::Problem::Unsafe(_))
+        ));
+    }
+
     #[test]
     fn the_watch_sees_a_rewritten_and_a_replaced_theme_folder() {
         let temp = tempfile::tempdir().unwrap();
@@ -1227,31 +1298,19 @@ mod tests {
         fs::write(theme.join("colors.toml"), "background = \"#000000\"\n").unwrap();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         assert!(watch_dirs(vec![theme.clone(), root.join("current")], tx));
-        let next = |rx: &mut futures::channel::mpsc::UnboundedReceiver<()>| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                if rx.try_recv().is_ok() {
-                    return true;
-                }
-                if std::time::Instant::now() > deadline {
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        };
         fs::write(theme.join("colors.toml"), "background = \"#111111\"\n").unwrap();
-        assert!(next(&mut rx), "a rewritten colors.toml");
+        assert!(next_change(&mut rx), "a rewritten colors.toml");
         // Replace the folder the way a theme switch can.
         let staged = root.join("current/theme.new");
         fs::create_dir_all(&staged).unwrap();
         fs::write(staged.join("colors.toml"), "background = \"#222222\"\n").unwrap();
         fs::remove_dir_all(&theme).unwrap();
         fs::rename(&staged, &theme).unwrap();
-        assert!(next(&mut rx), "a replaced theme folder");
+        assert!(next_change(&mut rx), "a replaced theme folder");
         std::thread::sleep(std::time::Duration::from_millis(300));
         while rx.try_recv().is_ok() {}
         fs::write(theme.join("colors.toml"), "background = \"#333333\"\n").unwrap();
-        assert!(next(&mut rx), "the new folder is watched too");
+        assert!(next_change(&mut rx), "the new folder is watched too");
         // Reading the files, as a reload does, must not signal again.
         std::thread::sleep(std::time::Duration::from_millis(300));
         while rx.try_recv().is_ok() {}

@@ -5,6 +5,7 @@
 
 pub mod render;
 
+pub mod agent_config;
 mod attachments;
 pub mod compose_launch;
 mod compose_ui;
