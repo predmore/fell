@@ -1573,7 +1573,9 @@ fn render_item(
                     .child(div().text_color(rgb(theme.dimmed)).child(mark))
                     .child(entry.content.clone())
             })),
-        Item::Permission(card) => permission_card(theme, card, ix, cursor, arrived, entity, rest),
+        Item::Permission(card) => {
+            permission_card(theme, card, ix, cursor, arrived, entity, rest, measure)
+        }
         Item::Notice(notice) => notice_line(theme, notice, label),
         Item::Access => access_rows(theme, Some(ix), cursor, arrived, grant, label, entity, rest),
     };
@@ -1603,6 +1605,7 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
     };
     let first = &group.calls[0].call;
     let title = describe(first, group.calls.len());
+    let detail_room = measure - (title.chars().count() + 4) as f32 * theme.ui_px * 0.56 - 24.;
     let detail = if group.failed() > 0 && group.calls.len() > 1 {
         Some(format!("· {} failed", group.failed()))
     } else {
@@ -1635,7 +1638,7 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                         .ml(px(-4.))
                         .truncate()
                         .text_color(rgb(theme.dimmed))
-                        .child(detail)
+                        .child(fit(theme, &detail, detail_room))
                 })),
         )
         .when(group.expanded, |line| {
@@ -1704,6 +1707,7 @@ fn detail(call: &ToolCallInfo) -> Option<String> {
         .map(|value| value.chars().take(120).collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn permission_card(
     theme: &Theme,
     card: &agent_panel::session::PermissionCard,
@@ -1712,6 +1716,7 @@ fn permission_card(
     arrived: Option<Instant>,
     entity: &Entity<Inbox>,
     rest: &Rest,
+    measure: f32,
 ) -> gpui::Div {
     let rest_key = format!("card:{}", card.id.0);
     if let Some(outcome) = &card.outcome {
@@ -1731,7 +1736,7 @@ fn permission_card(
             .flex_row()
             .gap(px(8.))
             .child(div().flex_none().text_color(rgb(color)).child(mark))
-            .child(div().flex_none().whitespace_nowrap().child(word))
+            .child(div().flex_none().whitespace_nowrap().child(word.clone()))
             .child(
                 div()
                     .flex_none()
@@ -1747,7 +1752,11 @@ fn permission_card(
                     .ml(px(-4.))
                     .truncate()
                     .text_color(rgb(theme.dimmed))
-                    .child(card.call.title.clone()),
+                    .child(fit(
+                        theme,
+                        &card.call.title,
+                        measure - (word.chars().count() + 18) as f32 * theme.ui_px * 0.56 - 30.,
+                    )),
             );
     }
     let warn = card.warn();
@@ -1883,6 +1892,20 @@ fn looks_like_fell(call: &ToolCallInfo) -> bool {
         .is_some_and(|mcp| mcp.server == "fell")
         || call.title.starts_with("mcp__fell__")
         || call.title.to_lowercase().starts_with("fell")
+}
+
+/// `text` cut to about `room` px of UI text with a trailing "…" (GPUI only
+/// draws the ellipsis for text that knows its width; these lines share a
+/// row with other parts).
+fn fit(theme: &Theme, text: &str, room: f32) -> String {
+    let max = (room / (theme.ui_px * 0.56)).floor().max(4.0) as usize;
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
 }
 
 /// A permission request's input in one bounded line: the command or path
