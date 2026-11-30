@@ -432,7 +432,8 @@ impl Snapshot {
         let Some(path) = path else {
             return Self::parse(&DocumentMut::new(), defaults);
         };
-        match file::read(path).and_then(|text| parse_document(text.as_deref().unwrap_or_default()))
+        match file::read(path, file::WriteAccess::Any)
+            .and_then(|text| parse_document(text.as_deref().unwrap_or_default()))
         {
             Ok(document) => Self::parse(&document, defaults),
             Err(error) => Self {
@@ -486,7 +487,7 @@ pub enum Edit {
 }
 
 pub fn save(path: &Path, defaults: Values, edit: Edit) -> io::Result<Snapshot> {
-    let file = file::LockedFile::open(path)?;
+    let file = file::LockedFile::open(path, file::WriteAccess::Any)?;
     let mut document = parse_document(file.text()?.unwrap_or_default())?;
     let (preference, mut value) = match edit {
         Edit::Cycle(preference, backwards) => (
@@ -543,7 +544,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]
     fn reading_defaults_validate_and_persist_independently() {
@@ -649,6 +650,25 @@ mod tests {
         save(&path, defaults, Edit::Cycle(Preference::FontSize, false)).unwrap();
         assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn reads_and_edits_owned_settings_with_group_or_other_write_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let defaults = Values::default();
+        for mode in [0o664, 0o606] {
+            fs::write(&path, "read_dwell_ms = 500\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let snapshot = Snapshot::read(Some(&path), defaults);
+            assert!(snapshot.notice().is_none());
+            assert_eq!(snapshot.values.read_dwell_ms, 500);
+
+            let saved = save(&path, defaults, Edit::Cycle(Preference::FontSize, false)).unwrap();
+            assert_eq!(saved.values.font_size, Some(12));
+            assert_eq!(saved.values.read_dwell_ms, 500);
+            assert_eq!(Snapshot::read(Some(&path), defaults), saved);
+        }
     }
 
     #[test]

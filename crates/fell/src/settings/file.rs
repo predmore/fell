@@ -63,13 +63,25 @@ fn stamp(meta: &fs::Metadata) -> (i64, i64) {
     (meta.mtime(), meta.mtime_nsec())
 }
 
-fn safe(meta: &fs::Metadata) -> bool {
-    // SAFETY: geteuid has no arguments and returns the current effective user.
-    let user = unsafe { libc::geteuid() };
-    meta.is_file() && meta.uid() == user && meta.mode() & 0o022 == 0
+#[derive(Clone, Copy)]
+pub(crate) enum WriteAccess {
+    Any,
+    OwnerOnly,
 }
 
-fn read_source(target: &Path, path: &Path) -> io::Result<Option<Source>> {
+fn safe(meta: &fs::Metadata, write_access: WriteAccess) -> bool {
+    // SAFETY: geteuid has no arguments and returns the current effective user.
+    let user = unsafe { libc::geteuid() };
+    meta.is_file()
+        && meta.uid() == user
+        && (matches!(write_access, WriteAccess::Any) || meta.mode() & 0o022 == 0)
+}
+
+fn read_source(
+    target: &Path,
+    path: &Path,
+    write_access: WriteAccess,
+) -> io::Result<Option<Source>> {
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -80,17 +92,20 @@ fn read_source(target: &Path, path: &Path) -> io::Result<Option<Source>> {
         Err(error) => return Err(error),
     };
     let before = file.metadata()?;
-    if !safe(&before)
+    if !safe(&before, write_access)
         || account_files(path).any(|account| {
             fs::metadata(account).is_ok_and(|meta| identity(&before) == identity(&meta))
         })
     {
+        let requirements = match write_access {
+            WriteAccess::Any => "a regular file owned by you and separate from account files",
+            WriteAccess::OwnerOnly => {
+                "a regular file you own, writable only by you and separate from account files"
+            }
+        };
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "{} must be a regular file you own, writable only by you and separate from account files",
-                name(path)
-            ),
+            format!("{} must be {requirements}", name(path)),
         ));
     }
     let mut bytes = Vec::new();
@@ -105,7 +120,9 @@ fn read_source(target: &Path, path: &Path) -> io::Result<Option<Source>> {
         || [&before, &between, &after, &observed]
             .into_iter()
             .any(|meta| {
-                !safe(meta) || meta.len() != bytes.len() as u64 || stamp(meta) != stamp(&before)
+                !safe(meta, write_access)
+                    || meta.len() != bytes.len() as u64
+                    || stamp(meta) != stamp(&before)
             })
         || identity(&before) != identity(&observed)
         || resolve(path)? != target
@@ -148,9 +165,9 @@ pub(crate) fn line_number(text: &str, span: Option<Range<usize>>) -> usize {
         .count()
 }
 
-pub(crate) fn read(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read(path: &Path, write_access: WriteAccess) -> io::Result<Option<String>> {
     let target = resolve(path)?;
-    read_source(&target, path)?
+    read_source(&target, path, write_access)?
         .map(|source| utf8(&source.bytes).map(str::to_owned))
         .transpose()
 }
@@ -159,11 +176,12 @@ pub(crate) struct LockedFile<'a> {
     path: &'a Path,
     target: PathBuf,
     before: Option<Source>,
+    write_access: WriteAccess,
     _lock: File,
 }
 
 impl<'a> LockedFile<'a> {
-    pub(crate) fn open(path: &'a Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &'a Path, write_access: WriteAccess) -> io::Result<Self> {
         let config = path.parent().expect("configuration file has a parent");
         let config_dir = mailbox::private_config_dir(config)?;
         let target = resolve(path)?;
@@ -177,11 +195,12 @@ impl<'a> LockedFile<'a> {
         if resolve(path)? != target {
             return Err(changed(path));
         }
-        let before = read_source(&target, path)?;
+        let before = read_source(&target, path, write_access)?;
         Ok(Self {
             path,
             target,
             before,
+            write_access,
             _lock: lock,
         })
     }
@@ -205,7 +224,9 @@ impl<'a> LockedFile<'a> {
         file.write_all(text.as_bytes())?;
         file.as_file().sync_all()?;
         if resolve(self.path)? != self.target
-            || read_source(&self.target, self.path).map_err(|_| changed(self.path))? != self.before
+            || read_source(&self.target, self.path, self.write_access)
+                .map_err(|_| changed(self.path))?
+                != self.before
         {
             return Err(changed(self.path));
         }

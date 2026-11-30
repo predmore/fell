@@ -44,6 +44,14 @@ impl Config {
             .find(|(name, _)| name == id)
             .map(|(_, harness)| harness)
     }
+
+    fn has_harness(&self, id: &str) -> bool {
+        preset(id).is_some() || self.harness(id).is_some()
+    }
+
+    fn dangling_selection(&self) -> Option<&str> {
+        self.selected().filter(|id| !self.has_harness(id))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,13 +109,22 @@ pub fn path() -> Option<PathBuf> {
 
 /// A missing file is an unconfigured panel. An unsafe or invalid file fails closed.
 pub fn read(path: &Path) -> Result<Config, Problem> {
-    let text = file::read(path)?;
+    let text = file::read(path, file::WriteAccess::OwnerOnly)?;
     parse(text.as_deref().unwrap_or_default())
 }
 
 pub fn parse(text: &str) -> Result<Config, Problem> {
     let document = document(text)?;
-    parse_config(&document)
+    let config = parse_config(&document)?;
+    if let Some(id) = config.dangling_selection() {
+        let span = document
+            .get("panel")
+            .and_then(Item::as_table_like)
+            .and_then(|panel| panel.get("harness"))
+            .and_then(Item::span);
+        return Err(invalid(text, span, format_args!("No harness named {id}")));
+    }
+    Ok(config)
 }
 
 fn document(text: &str) -> Result<Document<&str>, Problem> {
@@ -145,7 +162,6 @@ fn valid_env_name(name: &str) -> bool {
 fn parse_config(document: &Document<&str>) -> Result<Config, Problem> {
     let text = document.raw();
     let mut config = Config::default();
-    let mut selection_span = None;
     for (name, item) in document.iter() {
         let table = item
             .as_table_like()
@@ -164,7 +180,6 @@ fn parse_config(document: &Document<&str>) -> Result<Config, Problem> {
                         invalid(text, value.span(), "panel.harness must be a harness ID")
                     })?;
                     config.selected = Some(id.to_owned());
-                    selection_span = value.span();
                 }
             }
             "harness" => {
@@ -189,16 +204,6 @@ fn parse_config(document: &Document<&str>) -> Result<Config, Problem> {
                 ));
             }
         }
-    }
-    if let Some(id) = config.selected()
-        && preset(id).is_none()
-        && config.harness(id).is_none()
-    {
-        return Err(invalid(
-            text,
-            selection_span,
-            format_args!("No harness named {id}"),
-        ));
     }
     Ok(config)
 }
@@ -338,7 +343,7 @@ pub fn choices(config: &Config) -> Vec<Choice> {
 
 /// Create the commented template if absent and return the path to open in the editor.
 pub fn ensure_file(path: &Path) -> Result<PathBuf, Problem> {
-    let file = file::LockedFile::open(path)?;
+    let file = file::LockedFile::open(path, file::WriteAccess::OwnerOnly)?;
     if !file.exists() {
         file.write(TEMPLATE)?;
     }
@@ -371,11 +376,14 @@ fn edit_choice<T>(
     path: &Path,
     choose: impl FnOnce(&Config) -> (String, T),
 ) -> Result<(Config, T), Problem> {
-    let file = file::LockedFile::open(path)?;
+    let file = file::LockedFile::open(path, file::WriteAccess::OwnerOnly)?;
     let document = document(file.text()?.unwrap_or_default())?;
     let mut config = parse_config(&document)?;
+    if config.dangling_selection().is_some() {
+        config.selected = None;
+    }
     let (id, extra) = choose(&config);
-    if preset(&id).is_none() && config.harness(&id).is_none() {
+    if !config.has_harness(&id) {
         return Err(Problem::Invalid(format!("No harness named {id}")));
     }
     if config.selected.as_ref() != Some(&id) {
@@ -539,6 +547,8 @@ args = ["--acp", "one argument with spaces"]
                 save_choice(&path, "goose"),
                 Err(Problem::Unsafe(_))
             ));
+            assert!(matches!(ensure_file(&path), Err(Problem::Unsafe(_))));
+            assert_eq!(fs::read_to_string(&path).unwrap(), SETTINGS);
         }
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
@@ -589,6 +599,59 @@ args = ["--acp", "one argument with spaces"]
             fs::read_to_string(&dotfile).unwrap(),
             inline.replace("codex", "goose")
         );
+    }
+
+    #[test]
+    fn choice_edits_repair_a_dangling_selection() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("agents.toml");
+        let dangling = SETTINGS.replacen("\"claude-code\"", "\"old-agent\"", 1);
+        fs::write(&path, &dangling).unwrap();
+
+        assert_eq!(
+            read(&path),
+            Err(Problem::Invalid(
+                "line 3 · No harness named old-agent".into()
+            ))
+        );
+        let config = parse_config(&document(&dangling).unwrap()).unwrap();
+        assert_eq!(
+            resolve(&config, None).unwrap_err(),
+            Problem::Invalid("No harness named old-agent".into())
+        );
+
+        assert_eq!(
+            save_choice(&path, "my-agent").unwrap().selected(),
+            Some("my-agent")
+        );
+        assert_eq!(read(&path).unwrap().selected(), Some("my-agent"));
+
+        for backwards in [false, true] {
+            fs::write(&path, &dangling).unwrap();
+            let (config, choices) = cycle_choice(&path, backwards).unwrap();
+            let expected = if backwards {
+                choices.last().unwrap()
+            } else {
+                &choices[0]
+            };
+            assert_eq!(config.selected(), Some(expected.id.as_str()));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                dangling.replacen("old-agent", &expected.id, 1)
+            );
+        }
+
+        let invalid = format!("{dangling}typo = true\n");
+        fs::write(&path, &invalid).unwrap();
+        assert!(matches!(
+            cycle_choice(&path, false),
+            Err(Problem::Invalid(message)) if message.contains("Unknown setting")
+        ));
+        assert!(matches!(
+            save_choice(&path, "goose"),
+            Err(Problem::Invalid(message)) if message.contains("Unknown setting")
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
     }
 
     #[test]
