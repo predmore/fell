@@ -20368,7 +20368,9 @@ mod tests {
         press(&mut app, "escape", false);
         assert_eq!(state(&mut app), (Pane::Conversation, "", true, ships));
         // A key that isn't a pane move drops it and acts as usual: `e`
-        // moves the head, it isn't swallowed.
+        // moves the head, it isn't swallowed. A count before `Ctrl-w`
+        // doesn't carry over to it.
+        press(&mut app, "2", false);
         press(&mut app, "w", true);
         press(&mut app, "e", false);
         let ships_on = Some("Ships on".to_owned());

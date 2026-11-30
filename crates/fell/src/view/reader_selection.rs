@@ -587,7 +587,11 @@ impl Inbox {
             if let SeqMatch::Action(action) =
                 keymap::match_seq(&self.session.keymap, &[KeyId::Ctrl('w'), key])
             {
-                self.visual_count = 0;
+                // The mouse has the selection until it lets go.
+                if self.reader_selection.pressed() {
+                    cx.notify();
+                    return true;
+                }
                 let before = self.before_step();
                 let step = self.session.perform(action, self.page_rows());
                 self.apply_step(step, before, cx);
@@ -660,6 +664,10 @@ impl Inbox {
         // and `Ctrl-w` starts no chord the next key would finish.
         if let Some(prefix) = prefix {
             if !self.reader_selection.pressed() {
+                // A count before `Ctrl-w` picks no pane here: it goes.
+                if prefix == VisualPending::Window {
+                    self.visual_count = 0;
+                }
                 self.visual_pending = prefix;
                 cx.notify();
                 return true;
