@@ -360,7 +360,7 @@ impl Inbox {
         }
         let text = if key_from(stroke) == Some(KeyId::Ctrl('v')) {
             cx.read_from_clipboard().and_then(|item| item.text())
-        } else if !stroke.modifiers.control && !stroke.modifiers.platform {
+        } else if !stroke.modifiers.control && !stroke.modifiers.platform && !stroke.modifiers.alt {
             stroke
                 .key_char
                 .clone()

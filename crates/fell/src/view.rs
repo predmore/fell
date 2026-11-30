@@ -5838,6 +5838,11 @@ impl Inbox {
         {
             self.queue_link_focus(false);
         }
+        // Focus on a message's files takes the keys from visual mode at
+        // once; the selection stays.
+        if self.session.focused_attachment().is_some() && self.reader_selection.visual().is_some() {
+            self.reader_selection.leave_visual();
+        }
         let visual_start = match step.action {
             Some(Action::ReaderVisual) => Some(crate::render::VisualStart::Char),
             Some(Action::ReaderVisualLine) => Some(crate::render::VisualStart::Line),

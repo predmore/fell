@@ -47,7 +47,9 @@ impl Inbox {
             return self.reader_visual_key(event, window, cx);
         }
         // Esc in the list lets go of a selection kept in the reader first;
-        // the next Esc acts in the list, one layer at a time.
+        // the next Esc acts in the list, one layer at a time. With one pane
+        // at a time the reader is out of sight, so the same Esc acts on the
+        // list too.
         if stroke.key == "escape"
             && !modifiers.modified()
             && self.session.pane == Pane::List
@@ -55,7 +57,7 @@ impl Inbox {
         {
             self.reader_selection.clear();
             cx.notify();
-            return true;
+            return f32::from(window.viewport_size().width) >= crate::present::NARROW_WIDTH;
         }
         // Esc lets go of a selection while the reader has the keys.
         if stroke.key == "escape"

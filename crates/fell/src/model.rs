@@ -3110,7 +3110,6 @@ impl Session {
                     | Action::Back
                     | Action::FocusPaneLeft
                     | Action::FocusPaneUp
-                    | Action::FocusPaneDown
                     | Action::Inbox
                     | Action::Sent
                     | Action::Drafts
@@ -3152,6 +3151,7 @@ impl Session {
                     | Action::First
                     | Action::Last
                     | Action::FocusAttachments
+                    | Action::FocusPaneDown
                     | Action::OpenAttachment
                     | Action::SaveAttachment
                     | Action::SaveAllAttachments
