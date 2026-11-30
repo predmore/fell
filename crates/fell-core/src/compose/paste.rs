@@ -51,17 +51,20 @@ pub fn paste(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<Past
     let Some(html) = html else {
         return copied_text(copied);
     };
+    let document = fell_render::html_to_document(html);
+    // A browser's "Copy image" offers just an <img>: that is an image to
+    // paste, not its description.
+    if only_images(&document.blocks) {
+        return copied_text(copied);
+    }
     if !rich {
         return copied_text(copied.or_else(|| {
-            let text = fell_render::html_to_document(html).plain_text();
+            let text = document.plain_text();
             (!text.trim().is_empty()).then(|| clean_plain(text.trim_end()))
         }));
     }
     let mut images_left_out = false;
-    let blocks = paste_blocks(
-        fell_render::html_to_document(html).blocks,
-        &mut images_left_out,
-    );
+    let blocks = paste_blocks(document.blocks, &mut images_left_out);
     if copied.is_some() && !blocks.iter().any(block_structured) {
         return copied_text(copied);
     }
@@ -176,13 +179,34 @@ fn paste_inlines(inlines: Vec<Inline>, left_out: &mut bool) -> Vec<Inline> {
                     out.push(Inline::Text(alt.to_string()));
                 }
             }
-            // Keep the copied line: Markdown joins it when it renders, as
-            // the editor shows.
+            // Keep the copied line break; the sent HTML keeps it as <br>.
             Inline::LineBreak => out.push(Inline::Text("\n".into())),
             inline @ (Inline::Text(_) | Inline::Code(_)) => out.push(inline),
         }
     }
     out
+}
+
+/// Whether the document holds images and nothing else.
+fn only_images(blocks: &[Block]) -> bool {
+    let mut any = false;
+    for block in blocks {
+        match block {
+            Block::Image { .. } => any = true,
+            Block::Paragraph { inlines } => {
+                for inline in inlines {
+                    match inline {
+                        Inline::Image { .. } => any = true,
+                        Inline::Text(text) if text.trim().is_empty() => {}
+                        Inline::LineBreak => {}
+                        _ => return false,
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    any
 }
 
 fn has_text(inline: &Inline) -> bool {
@@ -282,6 +306,14 @@ mod tests {
                 "{doc:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_copied_image_alone_is_not_its_description() {
+        // Chromium's "Copy image": HTML with one <img>, no text/plain.
+        let html = "<meta charset=\"utf-8\"><img src=\"https://x.example/c.png\" alt=\"Chart\"/>";
+        assert_eq!(paste(None, Some(html), true), None);
+        assert_eq!(paste_text(None, Some(html), false), None);
     }
 
     #[test]
