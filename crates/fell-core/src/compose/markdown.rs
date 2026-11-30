@@ -116,30 +116,11 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                         } else {
                             "- ".into()
                         };
-                        // The editor has one list level: an item's text
-                        // stays on its line and a nested list's items follow
-                        // as sibling lines, in source order.
-                        let mut lines = Vec::new();
-                        let mut text = Vec::new();
-                        let flush = |text: &mut Vec<Block>, lines: &mut Vec<String>| {
-                            let body = document_to_markdown(&std::mem::take(text));
-                            let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
-                            if lines.is_empty() {
-                                lines.push(format!("{prefix}{body}"));
-                            } else if !body.is_empty() {
-                                lines.push(body);
-                            }
-                        };
-                        for block in &item.blocks {
-                            if matches!(block, Block::List { .. }) {
-                                flush(&mut text, &mut lines);
-                                lines.push(document_to_markdown(std::slice::from_ref(block)));
-                            } else {
-                                text.push(block.clone());
-                            }
-                        }
-                        flush(&mut text, &mut lines);
-                        lines.join("\n")
+                        let body = document_to_markdown(&item.blocks);
+                        format!(
+                            "{prefix}{}",
+                            body.split_whitespace().collect::<Vec<_>>().join(" ")
+                        )
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),

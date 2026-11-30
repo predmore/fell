@@ -98,10 +98,91 @@ fn clean_plain(text: &str) -> String {
 }
 
 fn paste_blocks(blocks: Vec<Block>, left_out: &mut bool) -> Vec<Block> {
-    blocks
-        .into_iter()
-        .filter_map(|block| paste_block(block, left_out))
-        .collect()
+    let mut out: Vec<Block> = Vec::new();
+    for block in blocks {
+        let blocks = match block {
+            Block::List {
+                ordered,
+                start,
+                items,
+                ..
+            } => paste_list(ordered, start, items, left_out),
+            block => paste_block(block, left_out).into_iter().collect(),
+        };
+        for block in blocks {
+            // Bullets that follow bullets are one list.
+            if let (
+                Some(Block::List {
+                    ordered: false,
+                    items: before,
+                    ..
+                }),
+                Block::List {
+                    ordered: false,
+                    items,
+                    ..
+                },
+            ) = (out.last_mut(), &block)
+            {
+                before.extend(items.iter().cloned());
+                continue;
+            }
+            out.push(block);
+        }
+    }
+    out
+}
+
+/// The draft has one list level. A pasted list with lists inside its items
+/// becomes a run of lists: the outer items keep their numbers (`start`),
+/// nested items become bullets between them, and text after a nested list
+/// becomes its own paragraph. A lettered or Roman list becomes numbered.
+fn paste_list(ordered: bool, start: u64, items: Vec<ListItem>, left_out: &mut bool) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut current = Vec::new();
+    let mut first = start;
+    let mut number = start;
+    let flush = |current: &mut Vec<ListItem>, out: &mut Vec<Block>, first: u64| {
+        if !current.is_empty() {
+            out.push(Block::List {
+                ordered,
+                start: first,
+                style: fell_render::ListLabelStyle::Decimal,
+                items: std::mem::take(current),
+            });
+        }
+    };
+    for item in items {
+        let at = item
+            .blocks
+            .iter()
+            .position(|block| matches!(block, Block::List { .. }));
+        let mut head = item.blocks;
+        let rest = at.map(|at| head.split_off(at)).unwrap_or_default();
+        let head = paste_blocks(head, left_out);
+        if !head.is_empty() || rest.is_empty() {
+            current.push(ListItem { blocks: head });
+            number = number.saturating_add(1);
+        }
+        if rest.is_empty() {
+            continue;
+        }
+        flush(&mut current, &mut out, first);
+        first = number;
+        for block in paste_blocks(rest, left_out) {
+            out.push(match block {
+                Block::List { start, items, .. } => Block::List {
+                    ordered: false,
+                    start,
+                    style: fell_render::ListLabelStyle::Decimal,
+                    items,
+                },
+                block => block,
+            });
+        }
+    }
+    flush(&mut current, &mut out, first);
+    out
 }
 
 fn paste_block(block: Block, left_out: &mut bool) -> Option<Block> {
@@ -118,27 +199,8 @@ fn paste_block(block: Block, left_out: &mut bool) -> Option<Block> {
             }
             Block::Paragraph { inlines }
         }
-        Block::List {
-            ordered,
-            start,
-            style: _,
-            items,
-        } => Block::List {
-            ordered,
-            start,
-            // The editor knows only numbered lists: a lettered or Roman
-            // list keeps its order as numbers.
-            style: fell_render::ListLabelStyle::Decimal,
-            items: items
-                .into_iter()
-                .map(|item| ListItem {
-                    blocks: paste_blocks(item.blocks, left_out)
-                        .into_iter()
-                        .map(bullets)
-                        .collect(),
-                })
-                .collect(),
-        },
+        // `paste_blocks` lays lists out.
+        list @ Block::List { .. } => list,
         Block::Quote { blocks } => Block::Quote {
             blocks: paste_blocks(blocks, left_out),
         },
@@ -204,25 +266,6 @@ fn paste_inlines(inlines: Vec<Inline>, left_out: &mut bool) -> Vec<Inline> {
         }
     }
     out
-}
-
-/// A list nested in a pasted item becomes bullets: the draft has one list
-/// level, and numbers there would read as the outer list's.
-fn bullets(block: Block) -> Block {
-    match block {
-        Block::List { start, items, .. } => Block::List {
-            ordered: false,
-            start,
-            style: fell_render::ListLabelStyle::Decimal,
-            items: items
-                .into_iter()
-                .map(|item| ListItem {
-                    blocks: item.blocks.into_iter().map(bullets).collect(),
-                })
-                .collect(),
-        },
-        block => block,
-    }
 }
 
 /// Whether the document holds images and nothing else.
@@ -324,7 +367,7 @@ mod tests {
         // sent HTML; nested items, numbered or not, become bullets.
         let html = "<ol><li>One<ol><li>a</li><li>b</li></ol></li><li>Two</li></ol>";
         let text = rich(html);
-        assert_eq!(text, "1. One\n- a\n- b\n2. Two");
+        assert_eq!(text, "1. One\n\n- a\n- b\n\n2. Two");
         let sent = crate::compose::doc_to_html(&crate::compose::markdown_to_doc(&text));
         assert!(sent.contains("<ol start=\"2\""), "{sent}");
     }
@@ -361,9 +404,21 @@ mod tests {
         let doc = fell_render::html_to_document(
             "<ol start=\"4\"><li>Before<ol type=\"i\" start=\"4\"><li>Child</li></ol>After</li></ol>",
         );
+        // Draft recovery keeps main's one line per item.
         assert_eq!(
             crate::compose::document_to_markdown(&doc.blocks),
-            "4. Before\niv. Child\nAfter"
+            "4. Before iv. Child After"
+        );
+        // Paste lays it out: the item, its nested items as bullets, then
+        // the text after them.
+        let text = rich(
+            "<ol start=\"4\"><li>Before<ol type=\"i\"><li>Child</li></ol>After</li><li>Next</li></ol>",
+        );
+        assert_eq!(text, "4. Before\n\n- Child\n\nAfter\n\n5. Next");
+        // An item that is only a nested list adds no empty bullet.
+        assert_eq!(
+            rich("<ul><li><ul><li>child</li></ul></li><li>Next</li></ul>"),
+            "- child\n- Next"
         );
     }
 
