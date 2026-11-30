@@ -19935,8 +19935,9 @@ mod tests {
         assert_eq!(kind(&mut app), Some(VisualKind::Char));
         type_reader_keys(&mut app, inbox, "^vV");
         assert_eq!(kind(&mut app), Some(VisualKind::Line));
+        // In a block, `Y` copies the block, as Vim 9.1's does.
         type_reader_keys(&mut app, inbox, "^vY");
-        assert_eq!(clipboard_text(&app).as_deref(), Some("aaaaa\naaaaa\naaaaa"));
+        assert_eq!(clipboard_text(&app).as_deref(), Some("aaa\naaa\naaa"));
         type_reader_keys(&mut app, inbox, "gv");
         assert_eq!(kind(&mut app), Some(VisualKind::Block));
         type_reader_keys(&mut app, inbox, "iw");

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use super::*;
 
@@ -60,7 +60,6 @@ impl LeafGeometry {
 
 struct BlockLine {
     at: usize,
-    start: usize,
     left: Pixels,
     ranges: Vec<Range<usize>>,
 }
@@ -167,7 +166,6 @@ impl Block {
                     bounds.top() + leaf.line_height * row as f32,
                     BlockLine {
                         at,
-                        start: range.start,
                         left: piece_left,
                         ranges: selected,
                     },
@@ -256,39 +254,6 @@ impl Block {
                 text,
             }
         })
-    }
-
-    pub(super) fn source_text(&self, leaves: &[Leaf]) -> String {
-        // A source line can appear on several screen rows. Take it once.
-        let mut extents = BTreeMap::<_, (usize, usize)>::new();
-        for line in self.rows.iter().flat_map(|row| &row.lines) {
-            extents
-                .entry(line.at)
-                .and_modify(|(_, last)| *last = line.start)
-                .or_insert((line.start, line.start));
-        }
-        let pieces: Vec<_> = extents
-            .into_iter()
-            .map(|(at, (first, last))| {
-                let leaf = &leaves[at];
-                let last = leaf.source_line(last);
-                let mut range = leaf.source_line(first).start..last.end;
-                if last.is_empty() {
-                    if range.end < leaf.text.len() {
-                        range.end += 1;
-                    } else if range.is_empty() {
-                        range.start = range.start.saturating_sub(1);
-                    }
-                }
-                Piece {
-                    text: &leaf.text,
-                    range,
-                    ctx: leaf.ctx,
-                    skip: &leaf.skip,
-                }
-            })
-            .collect();
-        plain_text(&pieces)
     }
 }
 

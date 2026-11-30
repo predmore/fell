@@ -942,16 +942,13 @@ impl Inbox {
         match key {
             // The mouse has the selection until it lets go.
             KeyId::Char('y' | 'Y') if self.reader_selection.pressed() => {}
-            KeyId::Char('y') => {
+            // In a block, `Y` copies the block too, as Vim 9.1's does.
+            KeyId::Char('y') | KeyId::Char('Y')
+                if key == KeyId::Char('y')
+                    || self.reader_selection.visual() == Some(VisualKind::Block) =>
+            {
                 self.reader_selection.refresh_block(window);
                 self.copy_reader_selection(cx);
-                self.reader_selection.end_visual_yanked();
-            }
-            KeyId::Char('Y') if self.reader_selection.visual() == Some(VisualKind::Block) => {
-                self.reader_selection.refresh_block(window);
-                if let Some(text) = self.reader_selection.block_source_lines() {
-                    self.copy_reader_text(text, cx);
-                }
                 self.reader_selection.end_visual_yanked();
             }
             // `Y` copies the selection's whole lines, as Vim's does.

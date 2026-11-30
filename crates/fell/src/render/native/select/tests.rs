@@ -727,10 +727,6 @@ fn visual_block_copies_screen_rows_and_trims_trailing_blanks() {
     window.update(|window, cx| window.draw(cx).clear());
     // Vim 9.1 yanks "DEF", three blanks, "d  ", and "XYZ".
     assert_eq!(state.text().as_deref(), Some("DEF\n\nd\nXYZ"));
-    assert_eq!(
-        state.block_source_lines().as_deref(),
-        Some("ABCDEF\nx\nABCd  q\nUVWXYZ")
-    );
 
     let ranges = state.0.borrow().current_block.as_ref().unwrap().ranges[&0].clone();
     window.update(|window, cx| window.draw(cx).clear());

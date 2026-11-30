@@ -1085,14 +1085,6 @@ impl ReaderSelection {
         .flatten()
     }
 
-    pub(crate) fn block_source_lines(&self) -> Option<String> {
-        let state = self.0.borrow();
-        state
-            .block_now()
-            .map(|block| block.source_text(&state.leaves))
-            .filter(|text| !text.is_empty())
-    }
-
     /// Use the reading-order span or the block's screen rows.
     fn with_pieces<R>(
         &self,
