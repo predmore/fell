@@ -35,9 +35,9 @@ No CRDT now. There is one live buffer in one process. Yrs, Automerge, and Loro a
 
 Zed's `action_log` is GPL. Reimplement the idea; don't copy it. `similar` and `imara-diff` (Apache-2.0) are fine for diffs.
 
-### Panel (after v1)
+### Panel
 
-An ACP client that passes `fell-mcp` per session, using the Codex app-server or the Claude SDK only where ACP falls short. It passes the system prompt in append mode with Fell's rules, and supports steering or queueing and Stop.
+An ACP client that passes `fell-mcp` per session, using the Codex app-server or the Claude SDK only where ACP falls short. See [agents.md](agents.md#the-agent-panel). A panel session keeps its own folder as `cwd` for its life. When it co-edits a draft, it uses the draft tools and the path `get_compose_context` returns, not a new `cwd`. It passes the system prompt in append mode with Fell's rules, and supports steering or queueing and Stop.
 
 ## Draft workspace folder
 
