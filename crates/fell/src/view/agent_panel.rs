@@ -812,7 +812,7 @@ impl Inbox {
         let cursor = if focused { panel.cursor } else { None };
         let content = (width - 2. * PAD_PX - SPLITTER_PX - 10.).max(120.);
         let measure = crate::render::reading_measure(theme.ui_px).min(content);
-        let header = self.panel_header(theme, cx);
+        let header = self.panel_header(theme, width, cx);
         let grant = self.agent_grant().unwrap_or(AgentGrant::DISABLED);
         let body: AnyElement = match panel.session() {
             None => harness_list(theme, &self.agent.choices, cursor, &entity).into_any_element(),
@@ -907,7 +907,7 @@ impl Inbox {
             .into_any_element()
     }
 
-    fn panel_header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn panel_header(&self, theme: &Theme, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let panel = &self.session.agent_panel;
         let label = panel
             .session()
@@ -923,19 +923,28 @@ impl Inbox {
             HostState::Ready if session.waiting() => Some("Waiting on you"),
             HostState::Ready => None,
         });
+        // When it doesn't fit, the mode goes first, then scopes shorten to
+        // letters (docs/agents.md, "Header").
+        let roomy = width >= 480.;
+        let short = width < 420.;
         let scopes = panel.session().and(self.agent_grant()).map(|grant| {
             let on: Vec<&str> = Control::SCOPES
                 .iter()
                 .filter(|control| control.scope(grant) == Some(true))
                 .map(|control| control.label())
                 .collect();
-            if on.is_empty() {
-                "No mail access".to_owned()
-            } else {
-                on.join(" · ")
+            match (on.is_empty(), short) {
+                (true, false) => "No mail access".to_owned(),
+                (true, true) => "No access".to_owned(),
+                (false, false) => on.join(" · "),
+                (false, true) => on
+                    .iter()
+                    .map(|label| &label[..1])
+                    .collect::<Vec<_>>()
+                    .join(" · "),
             }
         });
-        let mode = panel.session().and_then(|session| {
+        let mode = panel.session().filter(|_| roomy).and_then(|session| {
             let id = session.mode.as_ref()?;
             session
                 .modes
@@ -1614,10 +1623,8 @@ fn access_rows(
                         .child(div().w(px(76.)).flex_none().child(control.label()))
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
                                 .text_color(rgb(theme.dimmed))
                                 .child(control.description()),
                         )
