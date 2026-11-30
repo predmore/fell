@@ -232,18 +232,21 @@ fn matches_fell_tools_only_in_verified_permission_shapes() {
         "matches_fell_tools_only_in_verified_permission_shapes",
         true,
         |root| {
-            // Claude v0.113.0 repeats the raw tool name in the permission call.
+            // Claude v0.113.0 repeats the raw tool name in the permission
+            // call. Servers are named per session, as Fell names them.
+            const SERVER: &str = "fell_0123456789abcdef";
+            const OTHER: &str = "fell_fedcba9876543210";
             let claude = json!({
-                "toolCallId": "claude", "name": "mcp__fell__search", "kind": "other",
+                "toolCallId": "claude", "name": format!("mcp__{SERVER}__search"), "kind": "other",
                 "title": "fell: search", "status": "pending", "rawInput": {"query": "invoice"},
-                "_meta": {"claudeCode": {"toolName": "mcp__fell__search", "mcpServer": {"name": "fell", "source": "project"}}}
+                "_meta": {"claudeCode": {"toolName": format!("mcp__{SERVER}__search"), "mcpServer": {"name": SERVER, "source": "project"}}}
             });
             // Gemini v0.71.1 supplies the server and tool in its own
             // namespace, but trims the server name, so a user-config server
             // keyed "fell " reads as "fell": never trusted.
             let gemini = json!({
                 "toolCallId": "gemini", "title": "archive", "status": "pending",
-                "_meta": {"gemini-cli": {"mcp": {"server_name": "fell", "tool_name": "archive"}}}
+                "_meta": {"gemini-cli": {"mcp": {"server_name": SERVER, "tool_name": "archive"}}}
             });
             let cases = [
                 (HarnessId::ClaudeCode, claude.clone(), Some("search")),
@@ -252,17 +255,17 @@ fn matches_fell_tools_only_in_verified_permission_shapes() {
                 (HarnessId::Gemini, claude.clone(), None),
                 (
                     HarnessId::ClaudeCode,
-                    json!({"toolCallId": "title", "title": "mcp__fell__search"}),
+                    json!({"toolCallId": "title", "title": format!("mcp__{SERVER}__search")}),
                     None,
                 ),
                 (
                     HarnessId::ClaudeCode,
-                    json!({"toolCallId": "prefix", "name": "mcp__fell-other__search"}),
+                    json!({"toolCallId": "prefix", "name": format!("mcp__{SERVER}-other__search")}),
                     None,
                 ),
                 (
                     HarnessId::ClaudeCode,
-                    json!({"toolCallId": "unknown", "name": "mcp__fell__send"}),
+                    json!({"toolCallId": "unknown", "name": format!("mcp__{SERVER}__send")}),
                     None,
                 ),
                 (
@@ -304,15 +307,13 @@ fn matches_fell_tools_only_in_verified_permission_shapes() {
                 };
                 assert_eq!(tool_call.id, call["toolCallId"].as_str().unwrap());
                 assert_eq!(
-                    fell_tool(&preset, "fell", &tool_call),
+                    fell_tool(&preset, SERVER, &tool_call),
                     expected,
                     "{preset:?}: {call}"
                 );
-                // Another session's server name never matches.
-                assert_eq!(
-                    fell_tool(&preset, "fell_0123456789abcdef", &tool_call),
-                    None
-                );
+                // Another session's server, or plain `fell`, never matches.
+                assert_eq!(fell_tool(&preset, OTHER, &tool_call), None);
+                assert_eq!(fell_tool(&preset, "fell", &tool_call), None);
                 host.answer_permission(id, Some(OptionId("deny".into())));
             }
             turn_ended(&mut events, turn, TurnEndReason::EndTurn);

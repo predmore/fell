@@ -908,6 +908,30 @@ mod tests {
     }
 
     #[test]
+    fn tools_list_records_the_grant_it_served() {
+        let (mut session, _) = session_with(AgentGrant::DISABLED, "bot");
+        init(&mut session);
+        let read = AgentGrant::enabled(true, false, false);
+        session
+            .store
+            .set_agent_grant(&session.account_id, "bot", read)
+            .unwrap();
+        // The client lists tools before the watcher polls: that list already
+        // told it about Read, so the poll has nothing new to announce.
+        assert!(!tool_names(&mut session).is_empty());
+        assert!(!session.grant_changed());
+        // Read on and off again between polls: what the client was last
+        // told (Read) differs, so the revocation is announced.
+        assert!(!tool_names(&mut session).is_empty());
+        session
+            .store
+            .set_agent_grant(&session.account_id, "bot", AgentGrant::DISABLED)
+            .unwrap();
+        assert!(session.grant_changed());
+        assert!(!session.grant_changed());
+    }
+
+    #[test]
     fn triage_and_drafts_round_trip_without_sending() {
         if crate::isolated_draft_paths().is_none() {
             return;
