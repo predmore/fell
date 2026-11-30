@@ -173,19 +173,43 @@ pub(crate) fn parse_html(html: &str) -> Html {
 /// Whether importing this HTML into the draft editor would silently lose
 /// formatting the editor cannot round-trip.
 pub fn html_has_uneditable_draft_formatting(html: &str) -> bool {
-    parse_html(html).tree.nodes().any(|node| {
-        let Some(element) = node.value().as_element() else {
-            return false;
-        };
-        matches!(element.name(), "s" | "del" | "strike" | "table")
-            || is_strike(element)
-            || (element.name() == "img"
-                && element.attr("src").is_some_and(|src| {
-                    src.trim()
-                        .get(..5)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
-                }))
-    })
+    parse_html(html)
+        .tree
+        .nodes()
+        .any(|node| uneditable_draft_markup(node.value()))
+}
+
+/// Check a reply draft's editable markup before opening its plain part.
+/// The quote marker identifies a subtree for this check only.
+pub fn html_has_uneditable_draft_formatting_outside_quote(html: &str) -> bool {
+    let mut dom = parse_html(html);
+    let marker = scraper::Selector::parse("body > blockquote[data-fell-structured-quote]")
+        .expect("valid structured quote selector");
+    let quote = dom.select(&marker).next().map(|quote| quote.id());
+    if let Some(quote) = quote {
+        dom.tree
+            .get_mut(quote)
+            .expect("selected quote exists")
+            .detach();
+    }
+    dom.tree
+        .root()
+        .descendants()
+        .any(|node| uneditable_draft_markup(node.value()))
+}
+
+fn uneditable_draft_markup(node: &Node) -> bool {
+    let Some(element) = node.as_element() else {
+        return false;
+    };
+    matches!(element.name(), "s" | "del" | "strike" | "table")
+        || is_strike(element)
+        || (element.name() == "img"
+            && element.attr("src").is_some_and(|src| {
+                src.trim()
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+            }))
 }
 
 pub fn html_to_document(html: &str) -> StyledDocument {

@@ -32,7 +32,8 @@ pub use history::{
 };
 pub use html::html_to_quote_document;
 pub use html::{
-    document_from_body, html_has_uneditable_draft_formatting, html_to_document, is_invisible,
+    document_from_body, html_has_uneditable_draft_formatting,
+    html_has_uneditable_draft_formatting_outside_quote, html_to_document, is_invisible,
     looks_like_html, plain_to_document,
 };
 pub use markdown::markdown_to_document;

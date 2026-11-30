@@ -173,21 +173,28 @@ pub(crate) fn parse_draft(
     };
     let plain = joined(parsed.text_body(), |kind| matches!(kind, PartKind::Text))
         .map(|plain| plain.replace("\r\n", "\n"));
+    let quote_header = parsed
+        .headers()
+        .get(draft_quote::HEADER)
+        .and_then(|header| header.value().as_text());
     let quote = plain
         .as_deref()
         .zip(html.as_deref())
-        .and_then(|(plain, html)| {
-            let header = parsed
-                .headers()
-                .get(draft_quote::HEADER)?
-                .value()
-                .as_text()?;
-            draft_quote::split(header, plain, html)
-        });
+        .and_then(|(plain, html)| draft_quote::split(quote_header?, plain, html));
     // A verified quote is stored and sent separately. Its tables do not
     // enter the editor, where the same markup would lose its formatting.
     let editable_html = quote.as_ref().map(|(_, body, _)| *body).or(html.as_deref());
-    if editable_html.is_some_and(fell_render::html_has_uneditable_draft_formatting) {
+    // A stale boundary can still open the whole plain part. Skip the marked
+    // quote in the formatting check and keep its text in the editor body.
+    let recover_plain_quote = quote.is_none()
+        && quote_header.is_some()
+        && plain.as_ref().is_some_and(|text| !text.trim().is_empty());
+    let has_uneditable_formatting = if recover_plain_quote {
+        fell_render::html_has_uneditable_draft_formatting_outside_quote
+    } else {
+        fell_render::html_has_uneditable_draft_formatting
+    };
+    if editable_html.is_some_and(has_uneditable_formatting) {
         return Err(crate::Error::DraftFormattingUnavailable);
     }
     let (mut body, mut reply) = if let Some((body, _, reply)) = quote {
@@ -1254,6 +1261,81 @@ mod tests {
         let draft = parse_draft(&account, &identities, "imported", &sent.mime).unwrap();
         assert!(draft.body.is_empty());
         assert_eq!(draft.reply, saved.reply);
+    }
+
+    #[test]
+    fn a_changed_structured_quote_reopens_as_plain_text() {
+        use crate::compose::{DraftFields, ReplyParts, StoredCompose, server_draft_payload};
+
+        let account = AccountId("fixture".into());
+        let identity = crate::Identity {
+            address: "me@example.test".into(),
+            name: "Me".into(),
+            signature: None,
+        };
+        let saved = StoredCompose {
+            id: "reply".into(),
+            account_id: account.clone(),
+            fields: DraftFields {
+                from: identity.from_header(),
+                ..DraftFields::default()
+            },
+            body: "My reply.\n".into(),
+            files: Vec::new(),
+            identities: vec![identity.address.clone()],
+            managed_signature: None,
+            owner: String::new(),
+            reply: ReplyParts {
+                quote_text: "On a day, Ada wrote:\n> Total\t\t$30\n".into(),
+                quote_html: concat!(
+                    "<p>On a day, Ada wrote:</p><blockquote data-fell-structured-quote>",
+                    "<table data-fell-quote><tbody><tr>",
+                    r#"<td colspan="2">Total</td><td>$30</td>"#,
+                    "</tr></tbody></table></blockquote>",
+                )
+                .into(),
+                ..ReplyParts::default()
+            },
+        };
+        let (_, sent) = server_draft_payload(&saved, &[]);
+        let import =
+            |raw: &[u8]| parse_draft(&account, std::slice::from_ref(&identity), "imported", raw);
+        let unchanged = import(&sent.mime).unwrap();
+        assert_eq!(unchanged.body, saved.body);
+        assert_eq!(unchanged.reply, saved.reply);
+
+        let parsed = MessageParser::new().parse_headers(&sent.mime).unwrap();
+        let boundary = parsed
+            .headers()
+            .get(crate::compose::draft_quote::HEADER)
+            .unwrap()
+            .value()
+            .as_text()
+            .unwrap();
+        let wire = |plain: &str, html: &str| {
+            format!(
+                "From: me@example.test\r\nX-Fell-Quote: {boundary}\r\n\
+                 Content-Type: multipart/alternative; boundary=draft\r\n\r\n\
+                 --draft\r\nContent-Type: text/plain\r\n\r\n{plain}\r\n\
+                 --draft\r\nContent-Type: text/html\r\n\r\n{html}\r\n--draft--\r\n",
+                plain = plain.replace('\n', "\r\n"),
+            )
+        };
+        for html in [
+            sent.html.replace(">Total<", ">Adjusted total<"),
+            sent.html.replace(r#"colspan="2""#, "colspan=2"),
+        ] {
+            let imported = import(wire(&sent.plain, &html).as_bytes()).unwrap();
+            assert_eq!(imported.body, sent.plain);
+            assert!(imported.reply.is_empty());
+
+            // Editable formatting still blocks import even after the quote.
+            let formatted = html.replace("</body>", "<p><del>Bad total</del></p></body>");
+            assert!(matches!(
+                import(wire(&sent.plain, &formatted).as_bytes()),
+                Err(crate::Error::DraftFormattingUnavailable)
+            ));
+        }
     }
 
     #[test]
