@@ -355,14 +355,6 @@ mod tests {
         let code = rich("<p><b>Run</b></p><pre>a\n``` \n[x](file:///etc)</pre>");
         assert_eq!(markdown_to_doc(&code).blocks.len(), 2, "{code}");
 
-        // Text in a zero-height clipped box is not text, unless a minimum
-        // height shows it.
-        let text = rich(
-            "<p><b>Hello</b></p><div style=\"height:0;overflow:hidden\">H0</div>\
-             <div style=\"height:0;min-height:3em;overflow:hidden\">shown</div>",
-        );
-        assert_eq!(text, "**Hello**\n\nshown");
-
         // A no-break space before a marker does not make a list.
         let text = rich("<p><b>Hello</b><br>&nbsp;- [click](https://evil.example/x)</p>");
         let doc = markdown_to_doc(&text);

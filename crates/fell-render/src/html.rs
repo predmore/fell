@@ -2473,9 +2473,7 @@ pub(crate) fn is_hidden_from_layout(
     let display = declared_value(style, "display");
     (element.attr("hidden").is_some() && display.is_none())
         || display == Some("none")
-        || ((declared_value(style, "max-height").is_some_and(is_zero_length)
-            || (declared_value(style, "height").is_some_and(is_zero_length)
-                && declared_value(style, "min-height").is_none_or(is_zero_length)))
+        || (declared_value(style, "max-height").is_some_and(is_zero_length)
             && clips_vertical_overflow(style))
 }
 
