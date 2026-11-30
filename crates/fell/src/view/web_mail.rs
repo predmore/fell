@@ -484,17 +484,15 @@ impl Shown {
             } else if incoming == 0. && self.outgoing.is_some() {
                 [outgoing, 0.]
             } else {
-                self.outgoing = Some(previous);
-                [incoming, 0.]
-            };
-            // Decide at the handoff. An image arriving mid-fade keeps its
-            // original entrance. Reversals retain the painted underlay.
-            if !reversal {
-                self.steady_images = alpha == [1., 0.]
+                // Decide when the outgoing body changes. Reversals and
+                // unpainted snapshot replacements keep the existing underlay.
+                self.steady_images = incoming == 1.
                     && self.native_images.as_ref().is_some_and(|images| {
                         images.pictures.is_some() && images.at(now).progress == 1.
                     });
-            }
+                self.outgoing = Some(previous);
+                [incoming, 0.]
+            };
             self.body_start = BodyPaint { alpha, ..painted };
             self.body_painted = motion.enabled().then(Rc::default);
             self.from_height = self.height.get();
@@ -4993,6 +4991,15 @@ mod tests {
         settled.native_images = Some(ready);
         settled.update(web, None, true, motion, now);
         assert!(settled.frame(now).steady_images);
+        settled.body_painted.as_ref().unwrap().set(Some(BodyPaint {
+            alpha: [0.6, 0.],
+            ..settled.body_start
+        }));
+        let recaptured = now + Duration::from_millis(30);
+        settled.update(Body::Web(snapshot()), None, true, motion, recaptured);
+        let frame = settled.frame(recaptured);
+        assert_eq!(frame.body_alpha, [0.6, 0.]);
+        assert!(frame.steady_images);
         settled.body_painted.as_ref().unwrap().set(Some(BodyPaint {
             alpha: [0., 0.6],
             ..settled.body_start
