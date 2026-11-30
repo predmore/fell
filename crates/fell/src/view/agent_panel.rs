@@ -245,6 +245,37 @@ fn rest_probe(rest: &Rest, key: String) -> impl IntoElement {
     .size_full()
 }
 
+/// How armed a card or block is, 0 to 1: it arms once the cursor has been
+/// on it, or the pointer has rested on it, for [`agent_panel::ARMING`], then
+/// fades to full over `QUICK`.
+fn arming(rest: &Rest, key: &str, here: bool, arrived: Option<Instant>) -> f32 {
+    let now = Instant::now();
+    let fade = |since: Instant| {
+        let armed_at = since + agent_panel::ARMING;
+        if now < armed_at {
+            0.0
+        } else {
+            motion::ease_out(
+                (now.duration_since(armed_at).as_secs_f32() / motion::QUICK.as_secs_f32()).min(1.0),
+            )
+        }
+    };
+    let keys = arrived.filter(|_| here).map_or(0.0, fade);
+    let clicks = rest
+        .borrow()
+        .get(key)
+        .map_or(0.0, |(_, since)| fade(*since));
+    keys.max(clicks)
+}
+
+/// The arming fade still has frames to draw.
+fn arming_pending(rest: &Rest) -> bool {
+    let span = agent_panel::ARMING + motion::QUICK;
+    rest.borrow()
+        .values()
+        .any(|(_, since)| since.elapsed() < span)
+}
+
 fn rested(rest: &Rest, key: &str) -> bool {
     rest.borrow()
         .get(key)
@@ -809,10 +840,10 @@ impl Inbox {
                 Follow::Notify => {
                     // Only when the panel can't show it: closed, unfocused,
                     // or the window in the background.
-                    let seen = self.window_active
-                        && self.session.agent_panel.open
-                        && self.session.agent_focused;
-                    if !seen {
+                    // The panel shows the card itself; the notice is for when
+                    // it's closed. (Background windows: a desktop
+                    // notification, #650.)
+                    if !self.session.agent_panel.open {
                         self.session
                             .show_toast("The agent is waiting on you · Space a p", false);
                     }
@@ -860,8 +891,10 @@ impl Inbox {
         match &self.agent.shift {
             // Leaving the pair: out to the right by the list's slot.
             Some((transition, from)) if *from < 0.0 => -from * transition.progress(now),
-            // Arriving, it stays put and fades in on its own.
-            _ => 0.0,
+            // Arriving, it rides in beside the conversation as that slides
+            // left, so the two never overlap.
+            Some((transition, from)) => from * (1.0 - transition.progress(now)),
+            None => 0.0,
         }
     }
 
@@ -923,7 +956,8 @@ impl Inbox {
                 .session
                 .agent_panel
                 .arming_since()
-                .is_some_and(|since| now.duration_since(since) < agent_panel::ARMING)
+                .is_some_and(|since| since.elapsed() < agent_panel::ARMING + motion::QUICK)
+            || arming_pending(&self.agent.rest)
     }
 
     /// The panel and the width of its slot, for this frame.
@@ -965,7 +999,7 @@ impl Inbox {
                 .min(window_width)
         };
         let theme = self.theme.clone();
-        Some((width, self.panel(&theme, width, fade, now, window, cx)))
+        Some((width, self.panel(&theme, width, fade, window, cx)))
     }
 
     fn sync_list(&mut self) {
@@ -1009,7 +1043,6 @@ impl Inbox {
         theme: &Theme,
         width: f32,
         fade: f32,
-        now: Instant,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1017,7 +1050,7 @@ impl Inbox {
         let entity = cx.entity();
         let focused = self.session.agent_focused;
         let panel = &self.session.agent_panel;
-        let armed = panel.armed(now);
+        let arrived = panel.arming_since();
         let cursor = if focused { panel.cursor } else { None };
         let content = (width - 2. * PAD_PX - SPLITTER_PX - 10.).max(120.);
         let measure = crate::render::reading_measure(theme.ui_px).min(content);
@@ -1034,13 +1067,12 @@ impl Inbox {
                 let docs = self.agent.docs.clone();
                 list(self.agent.list.clone(), move |ix, window, cx| {
                     render_item(
-                        &theme, &items, ix, cursor, armed, measure, &label, grant, &entity, &rest,
-                        &docs, window, cx,
+                        &theme, &items, ix, cursor, arrived, measure, &label, grant, &entity,
+                        &rest, &docs, window, cx,
                     )
                 })
                 .flex_1()
                 .min_h_0()
-                .px(px(PAD_PX))
                 .into_any_element()
             }
         };
@@ -1114,8 +1146,13 @@ impl Inbox {
                             theme,
                             None,
                             cursor,
-                            armed,
+                            arrived,
                             grant,
+                            &self
+                                .agent
+                                .harness
+                                .as_ref()
+                                .map_or_else(|| "This agent".into(), |h| h.label.clone()),
                             &entity,
                             &self.agent.rest,
                         ))
@@ -1143,10 +1180,29 @@ impl Inbox {
             HostState::Ready if session.waiting() => Some("Waiting on you"),
             HostState::Ready => None,
         });
-        // When it doesn't fit, the mode goes first, then scopes shorten to
-        // letters (docs/agents.md, "Header").
-        let roomy = width >= 480.;
-        let short = width < 420.;
+        // When it doesn't fit, the mode goes first, then the scopes shorten
+        // to letters, then the full-width button (docs/agents.md, "Header").
+        // Widths are estimated from the UI font; nothing is ever clipped.
+        let char_px = theme.ui_px * 0.58;
+        let text_px = |text: &str| text.chars().count() as f32 * char_px;
+        let room = width - SPLITTER_PX - 2. * PAD_PX - 3. * 22.;
+        let label_px = text_px(&label) + 10.;
+        let state_px = state.map_or(0., |state| text_px(state) + 10.);
+        let mode_name = panel.session().and_then(|session| {
+            let id = session.mode.as_ref()?;
+            session
+                .modes
+                .iter()
+                .find(|mode| &mode.id == id)
+                .map(|mode| mode.name.clone())
+        });
+        let mode_px = mode_name.as_deref().map_or(0., |mode| text_px(mode) + 10.);
+        let full_scopes_px =
+            text_px("Read · Triage · Draft · Annotate").min(text_px("No mail access")) + 10.;
+        let fixed = label_px + state_px;
+        let roomy = fixed + mode_px + full_scopes_px <= room;
+        let short = fixed + full_scopes_px > room;
+        let full_button = fixed + text_px("R · T · D · A") + 32. <= room;
         let scopes = panel.session().and(self.agent_grant()).map(|grant| {
             let on: Vec<&str> = Control::SCOPES
                 .iter()
@@ -1164,14 +1220,7 @@ impl Inbox {
                     .join(" · "),
             }
         });
-        let mode = panel.session().filter(|_| roomy).and_then(|session| {
-            let id = session.mode.as_ref()?;
-            session
-                .modes
-                .iter()
-                .find(|mode| &mode.id == id)
-                .map(|mode| mode.name.clone())
-        });
+        let mode = mode_name.filter(|_| roomy);
         div()
             .h(px(HEADER_PX))
             .flex_none()
@@ -1180,8 +1229,7 @@ impl Inbox {
             .flex_row()
             .items_center()
             .gap(px(10.))
-            .border_b_1()
-            .border_color(rgb(theme.border))
+            .overflow_hidden()
             .child(
                 div()
                     .flex_none()
@@ -1199,20 +1247,16 @@ impl Inbox {
             .child(div().flex_1().min_w_0())
             .children(mode.map(|mode| {
                 div()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .flex_none()
                     .whitespace_nowrap()
-                    .text_ellipsis()
                     .text_color(rgb(theme.dimmed))
                     .child(mode)
             }))
             .children(scopes.map(|scopes| {
                 div()
                     .id("agent-scopes")
-                    .min_w_0()
-                    .overflow_hidden()
+                    .flex_none()
                     .whitespace_nowrap()
-                    .text_ellipsis()
                     .text_color(rgb(theme.dimmed))
                     .cursor_pointer()
                     .hover(|style| style.text_color(rgb(theme.foreground)))
@@ -1227,9 +1271,11 @@ impl Inbox {
                     )
                     .child(scopes)
             }))
-            .child(header_button(theme, "agent-full", "⤢", cx, |inbox, _| {
-                inbox.session.agent_full = !inbox.session.agent_full;
-            }))
+            .when(full_button, |header| {
+                header.child(header_button(theme, "agent-full", "⤢", cx, |inbox, _| {
+                    inbox.session.agent_full = !inbox.session.agent_full;
+                }))
+            })
             .child(header_button(theme, "agent-new", "+", cx, |inbox, cx| {
                 inbox.apply_agent_effects(vec![Effect::NewSession], cx);
             }))
@@ -1261,6 +1307,10 @@ impl Inbox {
         div()
             .id("agent-mark")
             .flex_none()
+            .h(px(44.))
+            .bg(rgb(theme.surface))
+            .border_b(px(1.))
+            .border_color(rgb(theme.border))
             .flex()
             .flex_row()
             .items_center()
@@ -1347,15 +1397,15 @@ fn context_refs(account: &str, chip: &Chip) -> Vec<ContextRef> {
     }
 }
 
-/// The cursor's mark: a 2 px accent bar at the item's left edge.
+/// The cursor's mark: a 2 px accent bar in the gutter left of the item, so
+/// every item, the header and the prompt share one left edge.
 fn with_cursor_bar(theme: &Theme, on: bool, element: gpui::Div) -> gpui::Div {
     div()
         .relative()
-        .pl(px(10.))
         .child(
             div()
                 .absolute()
-                .left_0()
+                .left(px(-8.))
                 .top(px(2.))
                 .bottom(px(2.))
                 .w(px(2.))
@@ -1371,7 +1421,7 @@ fn render_item(
     items: &[Rc<Item>],
     ix: usize,
     cursor: Option<Cursor>,
-    armed: bool,
+    arrived: Option<Instant>,
     measure: f32,
     label: &str,
     grant: AgentGrant,
@@ -1487,13 +1537,14 @@ fn render_item(
                     .child(div().text_color(rgb(theme.dimmed)).child(mark))
                     .child(entry.content.clone())
             })),
-        Item::Permission(card) => permission_card(theme, card, ix, cursor, armed, entity, rest),
+        Item::Permission(card) => permission_card(theme, card, ix, cursor, arrived, entity, rest),
         Item::Notice(notice) => notice_line(theme, notice, label),
-        Item::Access => access_rows(theme, Some(ix), cursor, armed, grant, entity, rest),
+        Item::Access => access_rows(theme, Some(ix), cursor, arrived, grant, label, entity, rest),
     };
     let entity = entity.clone();
     div()
         .id(("agent-item", ix))
+        .px(px(PAD_PX))
         .pt(px(if ix == 0 { PAD_PX } else { ITEM_GAP_PX }))
         .when(ix + 1 == items.len(), |item| item.pb(px(PAD_PX)))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -1517,9 +1568,9 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
     let first = &group.calls[0].call;
     let title = describe(first, group.calls.len());
     let detail = if group.failed() > 0 && group.calls.len() > 1 {
-        Some(format!("{} failed", group.failed()))
+        Some(format!("· {} failed", group.failed()))
     } else {
-        detail(first)
+        detail(first).map(|detail| format!("· {detail}"))
     };
     div()
         .flex()
@@ -1613,17 +1664,40 @@ fn permission_card(
     card: &agent_panel::session::PermissionCard,
     ix: usize,
     cursor: Option<Cursor>,
-    armed: bool,
+    arrived: Option<Instant>,
     entity: &Entity<Inbox>,
     rest: &Rest,
 ) -> gpui::Div {
     let rest_key = format!("card:{}", card.id.0);
     if let Some(outcome) = &card.outcome {
-        let line = match outcome {
-            CardOutcome::Chosen(name) => format!("{} · {name}", card.call.title),
-            CardOutcome::Cancelled => format!("{} · Cancelled", card.call.title),
+        // Answered: one tool line, with its mark.
+        let (mark, color, word) = match outcome {
+            CardOutcome::Chosen(name) if name.to_lowercase().contains("allow") => {
+                ("✓", theme.success, name.as_str())
+            }
+            CardOutcome::Chosen(name) => ("✗", theme.dimmed, name.as_str()),
+            CardOutcome::Cancelled => ("✗", theme.dimmed, "Cancelled"),
         };
-        return div().text_color(rgb(theme.dimmed)).child(line);
+        return div()
+            .flex()
+            .flex_row()
+            .gap(px(8.))
+            .child(div().flex_none().text_color(rgb(color)).child(mark))
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child(card.call.title.chars().take(80).collect::<String>()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgb(theme.dimmed))
+                    .child(format!("· {word} · Outside Fell")),
+            );
     }
     let warn = card.warn();
     let tone = if warn {
@@ -1634,15 +1708,23 @@ fn permission_card(
     let on_header = matches!(cursor, Some(Cursor::Item(item)) if item == ix);
     let row_on = |row: usize| matches!(cursor, Some(Cursor::Choice { item, row: on }) if item == ix && on == row);
     let here = on_header || (0..card.options.len()).any(row_on);
-    let waiting = here && !armed;
-    div()
+    let armed = arming(rest, &rest_key, here, arrived);
+    // One rule: the warning edge always shows for a non-read kind, and
+    // focus is a separate accent ring around the card.
+    let edge = if warn {
+        theme.draft_pending_mark
+    } else {
+        theme.border
+    };
+    let body = div()
         .flex()
         .flex_col()
         .gap(px(6.))
         .p(px(10.))
         .rounded(px(4.))
         .border_1()
-        .border_color(rgb(if here { theme.accent } else { tone }))
+        .border_color(rgb(edge))
+        .when(warn, |card| card.border_l(px(3.)))
         .child(
             div()
                 .flex()
@@ -1679,7 +1761,7 @@ fn permission_card(
                 .relative()
                 .flex()
                 .flex_col()
-                .opacity(if waiting { 0.45 } else { 1.0 })
+                .opacity(motion::lerp(0.45, 1.0, armed))
                 .child(rest_probe(rest, rest_key.clone()))
                 .children(card.options.iter().enumerate().map(|(row, option)| {
                     let key = match option.kind {
@@ -1723,7 +1805,7 @@ fn permission_card(
                         .child(option.name.clone())
                         .children(key.map(|key| div().text_color(rgb(theme.dimmed)).child(key)))
                 }))
-                .when(waiting, |rows| {
+                .when(armed < 0.5, |rows| {
                     rows.child(
                         div()
                             .pt(px(2.))
@@ -1731,7 +1813,13 @@ fn permission_card(
                             .child("Read the request first"),
                     )
                 }),
-        )
+        );
+    div()
+        .p(px(2.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(if here { theme.accent } else { theme.background }))
+        .child(body)
 }
 
 /// A call that presents itself as one of Fell's tools.
@@ -1800,18 +1888,20 @@ fn notice_line(theme: &Theme, notice: &Notice, label: &str) -> gpui::Div {
     div().text_color(rgb(theme.dimmed)).child(text)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn access_rows(
     theme: &Theme,
     item: Option<usize>,
     cursor: Option<Cursor>,
-    armed: bool,
+    arrived: Option<Instant>,
     grant: AgentGrant,
+    label: &str,
     entity: &Entity<Inbox>,
     rest: &Rest,
 ) -> gpui::Div {
     let rest_key = format!("access:{item:?}");
     let here = |row: usize| matches!(cursor, Some(Cursor::Access { item: at, row: on }) if at == item && on == row);
-    let waiting = !armed && (0..ACCESS_ROWS.len()).any(here);
+    let armed = arming(rest, &rest_key, (0..ACCESS_ROWS.len()).any(here), arrived);
     div()
         .flex()
         .flex_col()
@@ -1825,14 +1915,18 @@ fn access_rows(
                 .border_color(rgb(theme.border))
         })
         .when(item.is_some(), |block| {
-            block.child(div().pb(px(4.)).child("This agent can't see your mail"))
+            block.child(
+                div()
+                    .pb(px(4.))
+                    .child(format!("{label} can't see your mail")),
+            )
         })
         .child(
             div()
                 .relative()
                 .flex()
                 .flex_col()
-                .opacity(if waiting { 0.45 } else { 1.0 })
+                .opacity(motion::lerp(0.45, 1.0, armed))
                 .child(rest_probe(rest, rest_key.clone()))
                 .children(ACCESS_ROWS.iter().enumerate().map(|(row, control)| {
                     let on = control.scope(grant) == Some(true);
@@ -1870,7 +1964,7 @@ fn access_rows(
                                 .w(px(16.))
                                 .flex_none()
                                 .text_color(rgb(if on { theme.accent } else { theme.dimmed }))
-                                .child(if on { "●" } else { "○" }),
+                                .child(if on { "☑" } else { "☐" }),
                         )
                         .child(div().w(px(76.)).flex_none().child(control.label()))
                         .child(
@@ -1890,7 +1984,7 @@ fn access_rows(
                     .child("You can still chat without them."),
             )
         })
-        .when(waiting, |block| {
+        .when(armed < 0.5, |block| {
             block.child(
                 div()
                     .text_color(rgb(theme.dimmed))
