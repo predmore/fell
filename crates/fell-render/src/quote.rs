@@ -6,9 +6,10 @@ use ego_tree::NodeRef;
 use scraper::node::Node;
 
 use crate::html::{
-    MAX_HTML_DEPTH, image_length_px, parse_html, prune_hidden, row_cell_nodes,
-    source_table_is_data, table_row_nodes,
+    MAX_HTML_DEPTH, parse_html, prune_hidden, row_cell_nodes, source_table_is_data, style_value,
+    table_row_nodes,
 };
+use crate::quote_table::ColumnEvidence;
 use crate::{QuoteCellPosition, QuoteTable, QuoteTableSlot};
 
 /// Marks a quoted data table, whose empty columns have meaning in the reader.
@@ -78,46 +79,75 @@ pub(crate) fn source_grid<'a>(
     rows: &[NodeRef<'a, Node>],
     drop_spacers: bool,
 ) -> Option<QuoteTable<NodeRef<'a, Node>>> {
-    let rows = rows
-        .chunk_by(|left, right| left.parent() == right.parent())
-        .flat_map(|group| group.iter().zip((1..=group.len()).rev()))
-        .map(|(&row, remaining)| {
-            row_cell_nodes(row)
-                .map(|cell| {
-                    let el = cell.value().as_element().expect("table cell");
-                    let span = |name| {
-                        el.attr(name)
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                    };
-                    let colspan = span("colspan").unwrap_or(1).clamp(1, 1_000);
-                    let rowspan = match span("rowspan").unwrap_or(1) {
-                        0 => remaining.min(65_534),
-                        span => span.min(65_534).min(remaining),
-                    };
-                    (colspan, rowspan, cell)
-                })
-                .collect()
-        })
-        .collect();
-    let mut grid = QuoteTable::from_source(rows, drop_spacers)?;
+    let mut source = Vec::new();
+    for group in rows.chunk_by(|left, right| left.parent() == right.parent()) {
+        let live: Vec<_> = group
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !drop_spacers || row_cell_nodes(**row).next().is_some())
+            .map(|(index, _)| index)
+            .collect();
+        for (row, &source_row) in live.iter().enumerate() {
+            source.push(
+                row_cell_nodes(group[source_row])
+                    .map(|cell| {
+                        let el = cell.value().as_element().expect("table cell");
+                        let span = |name| {
+                            el.attr(name)
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        };
+                        let colspan = span("colspan").unwrap_or(1).clamp(1, 1_000);
+                        let remaining = group.len() - source_row;
+                        let raw_rowspan = match span("rowspan").unwrap_or(1) {
+                            0 => remaining.min(65_534),
+                            span => span.min(65_534).min(remaining),
+                        };
+                        let rowspan =
+                            live.partition_point(|&index| index < source_row + raw_rowspan) - row;
+                        (colspan, rowspan, cell)
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let mut grid = QuoteTable::from_source(source, drop_spacers)?;
     if drop_spacers {
-        grid.drop_spacers(|cell| spacer_cell(*cell));
+        grid.drop_spacers(|cell| column_evidence(*cell));
     }
     Some(grid)
 }
 
-fn spacer_cell(cell: NodeRef<'_, Node>) -> bool {
+fn column_evidence(cell: NodeRef<'_, Node>) -> ColumnEvidence {
     let el = cell.value().as_element().expect("table cell");
-    el.name() == "td"
-        && image_length_px(el, "width").is_some_and(|width| (0.0..=16.0).contains(&width))
-        && cell.descendants().all(|node| match node.value() {
-            Node::Text(text) => text.text.trim().is_empty(),
-            Node::Element(element) if element.name() == "hr" => false,
+    let mut image = false;
+    for node in cell.descendants() {
+        match node.value() {
+            Node::Text(text) if !text.text.trim().is_empty() => return ColumnEvidence::Data,
+            Node::Element(element) if element.name() == "hr" => return ColumnEvidence::Data,
             Node::Element(element) if element.name() == "img" => {
-                element.attr("alt").is_none_or(|alt| alt.trim().is_empty())
+                if element
+                    .attr("alt")
+                    .is_some_and(|alt| !alt.trim().is_empty())
+                {
+                    return ColumnEvidence::Data;
+                }
+                image = true;
             }
-            _ => true,
-        })
+            _ => {}
+        }
+    }
+    let width = style_value(el, "width").or_else(|| el.attr("width").map(str::to_owned));
+    let narrow = width
+        .as_deref()
+        .and_then(|width| width.trim().trim_end_matches("px").parse::<f32>().ok())
+        .is_some_and(|width| (0.0..=16.0).contains(&width));
+    if el.name() == "td" && (narrow || image) {
+        ColumnEvidence::Spacer
+    } else if width.is_some() {
+        ColumnEvidence::Data
+    } else {
+        ColumnEvidence::Empty
+    }
 }
 
 fn ordinal(value: &str) -> Option<u64> {
@@ -289,7 +319,7 @@ fn append_table(
                     write!(html, "</{tag}>").unwrap();
                 }
                 QuoteTableSlot::Empty => html.push_str(empty),
-                QuoteTableSlot::Covered => {}
+                QuoteTableSlot::Covered(_) => {}
             }
         }
         html.push_str("</tr>");
@@ -387,6 +417,48 @@ mod tests {
         };
         assert_eq!(rows[0].len(), 4);
         assert!(rows[0][1].is_empty() && rows[0][3].is_empty());
+    }
+
+    #[test]
+    fn blank_source_rows_do_not_add_rows_or_displace_the_header() {
+        let quote = quote_source_html(concat!(
+            "<table><tr></tr><tr><th>Area</th><th>Price</th></tr>",
+            "<tr><td rowspan='3'>Workshop</td><td>$15</td></tr>",
+            "<tr></tr><tr><td>$8</td></tr></table>",
+        ))
+        .unwrap();
+        assert_eq!(quote.matches("<tr>").count(), 3);
+        assert!(quote.contains(r#"<td rowspan="2">Workshop</td>"#));
+        let document = html_to_quote_document(&quote);
+        let [
+            Block::Table {
+                header,
+                rows,
+                quote: Some(layout),
+                ..
+            },
+        ] = document.blocks.as_slice()
+        else {
+            panic!("expected a table with spanning cells");
+        };
+        assert_eq!(StyledDocument::blocks_text(&header[0]), "Area");
+        assert_eq!(StyledDocument::blocks_text(&rows[1][1]), "$8");
+        assert!(layout.preview);
+        assert_eq!(layout.rows[1][0], layout.rows[2][0]);
+    }
+
+    #[test]
+    fn empty_alt_thumbnails_and_a_width_set_once_identify_spacer_columns() {
+        let quote = quote_source_html(concat!(
+            "<table><tr><td>Item</td><td width='8'>&nbsp;</td><td></td><td>Price</td><td></td></tr>",
+            "<tr><td>Rope</td><td></td><td width='64'><img alt='' src='https://example.test/photo'></td>",
+            "<td>$15</td><td></td></tr>",
+            "<tr><td>Paper</td><td></td><td><img src='https://example.test/thumb'></td>",
+            "<td>$8</td><td></td></tr></table>",
+        )).unwrap();
+        assert!(quote.contains("<tr><td>Item</td><td>Price</td><td></td></tr>"));
+        assert!(quote.contains("<tr><td>Rope</td><td>$15</td><td></td></tr>"));
+        assert!(!quote.contains("example.test"));
     }
 
     #[test]

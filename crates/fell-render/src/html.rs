@@ -1514,7 +1514,7 @@ fn table_blocks(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Block> {
         }
         grid.columns()
     });
-    data_table(rows, false, Some(quote_columns))
+    data_table(rows, false, Some((quote_columns, false)))
 }
 
 pub(crate) fn table_row_nodes(
@@ -1557,20 +1557,30 @@ pub(crate) fn source_table_is_data(
 }
 
 fn quoted_table(grid: crate::QuoteTable<ego_tree::NodeRef<'_, Node>>, depth: u32) -> Vec<Block> {
+    use crate::QuoteTableSlot::{Cell as Anchor, Covered, Empty};
+    let columns = grid.columns();
+    let has_rowspan = grid.cells().any(|cell| cell.position.rowspan() > 1);
     let rows = grid
         .slots()
         .into_iter()
         .map(|row| {
             let header = row.iter().all(|slot| match slot {
-                crate::QuoteTableSlot::Cell(cell) => {
-                    cell.value.value().as_element().unwrap().name() == "th"
-                }
+                Anchor(cell) => cell.value.value().as_element().unwrap().name() == "th",
                 _ => true,
             });
             row.into_iter()
                 .map(|slot| match slot {
-                    crate::QuoteTableSlot::Cell(cell) => parse_cell(cell.value, depth + 1),
-                    _ => Cell {
+                    Anchor(cell) => Cell {
+                        quote_position: Some(cell.position),
+                        ..parse_cell(cell.value, depth + 1)
+                    },
+                    Covered(cell) => Cell {
+                        blocks: Vec::new(),
+                        align: None,
+                        header,
+                        quote_position: Some(cell.position),
+                    },
+                    Empty => Cell {
                         blocks: Vec::new(),
                         align: None,
                         header,
@@ -1580,7 +1590,7 @@ fn quoted_table(grid: crate::QuoteTable<ego_tree::NodeRef<'_, Node>>, depth: u32
                 .collect()
         })
         .collect();
-    data_table(rows, true, None)
+    data_table(rows, true, has_rowspan.then_some((columns, true)))
 }
 
 /// Columns with something in them. A one-column table (an Outlook
@@ -1713,7 +1723,7 @@ fn one_line_cell(blocks: &[Block]) -> bool {
 fn data_table(
     rows: Vec<Vec<Cell>>,
     keep_empty_columns: bool,
-    quote_columns: Option<usize>,
+    quote_layout: Option<(usize, bool)>,
 ) -> Vec<Block> {
     let mut header: Vec<Cell> = Vec::new();
     let mut body: Vec<Vec<Cell>> = Vec::new();
@@ -1750,7 +1760,8 @@ fn data_table(
     };
     let has_header = filled.iter().take(header.len()).any(|&filled| filled);
     let source_rows = has_header.then_some(&header).into_iter().chain(&body);
-    let quote = quote_columns.map(|columns| crate::QuoteTableLayout {
+    let quote = quote_layout.map(|(columns, preview)| crate::QuoteTableLayout {
+        preview,
         columns,
         rows: source_rows
             .map(|row| {
@@ -2547,7 +2558,7 @@ fn is_fine_print(element: &scraper::node::Element) -> bool {
     font_px(element).is_some_and(|size| size > 0.0 && size <= 12.0)
 }
 
-fn style_value(element: &scraper::node::Element, property: &str) -> Option<String> {
+pub(crate) fn style_value(element: &scraper::node::Element, property: &str) -> Option<String> {
     declared_value(&style_declarations(element), property).map(str::to_owned)
 }
 
@@ -2610,7 +2621,7 @@ fn is_tracking_pixel(element: &scraper::node::Element) -> bool {
         .any(|name| image_length_px(element, name).is_some_and(|value| value <= 2.))
 }
 
-pub(crate) fn image_length_px(element: &scraper::node::Element, name: &str) -> Option<f32> {
+fn image_length_px(element: &scraper::node::Element, name: &str) -> Option<f32> {
     element
         .attr(name)
         .and_then(|value| value.trim().trim_end_matches("px").parse().ok())

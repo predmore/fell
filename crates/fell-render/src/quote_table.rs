@@ -43,6 +43,8 @@ impl QuoteCellPosition {
 pub struct QuoteTableLayout {
     pub columns: usize,
     pub rows: Vec<Vec<Option<QuoteCellPosition>>>,
+    /// The native quote preview uses coverage for its rules and stacked rows.
+    pub preview: bool,
 }
 
 #[derive(Debug)]
@@ -59,8 +61,14 @@ pub struct QuoteTableCell<T> {
 
 pub enum QuoteTableSlot<'a, T> {
     Cell(&'a QuoteTableCell<T>),
-    Covered,
+    Covered(&'a QuoteTableCell<T>),
     Empty,
+}
+
+pub(crate) enum ColumnEvidence {
+    Spacer,
+    Empty,
+    Data,
 }
 
 impl<T> QuoteTable<T> {
@@ -153,17 +161,19 @@ impl<T> QuoteTable<T> {
         self.columns
     }
 
-    /// Remove columns with a presentation signal on every single-column
-    /// cell. A larger spanning cell can cross those columns and shrink.
-    pub(crate) fn drop_spacers(&mut self, is_spacer: impl Fn(&T) -> bool) {
+    /// Drop a column with spacer evidence and no data of its own. A
+    /// spanning cell can cross the dropped column and shrink.
+    pub(crate) fn drop_spacers(&mut self, evidence: impl Fn(&T) -> ColumnEvidence) {
         let mut proven = vec![false; self.columns];
         let mut keep = vec![false; self.columns];
         for cell in self.cells() {
             let at = cell.position;
             if at.colspan() == 1 {
-                let spacer = is_spacer(&cell.value);
-                proven[at.column()] |= spacer;
-                keep[at.column()] |= !spacer;
+                match evidence(&cell.value) {
+                    ColumnEvidence::Spacer => proven[at.column()] = true,
+                    ColumnEvidence::Data => keep[at.column()] = true,
+                    ColumnEvidence::Empty => {}
+                }
             }
         }
         for (keep, proven) in keep.iter_mut().zip(proven) {
@@ -203,7 +213,7 @@ impl<T> QuoteTable<T> {
         for cell in self.cells() {
             let at = cell.position;
             for row in &mut slots[at.row()..at.row() + at.rowspan()] {
-                row[at.column()..at.column() + at.colspan()].fill_with(|| Covered);
+                row[at.column()..at.column() + at.colspan()].fill_with(|| Covered(cell));
             }
             slots[at.row()][at.column()] = Cell(cell);
         }

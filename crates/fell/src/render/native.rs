@@ -1400,12 +1400,22 @@ fn render_table(
     let table = (rows.as_ptr() as usize ^ header.as_ptr() as usize) as u32;
     // Geometry reserves row zero for the header. Source positions follow painted rows.
     let row_offset = usize::from(header.is_empty());
+    let preview = quote.as_ref().is_some_and(|quote| quote.preview);
+    let quote_source = quote.as_ref().filter(|quote| !quote.preview);
+    let origin_blocks = |at: fell_render::QuoteCellPosition| {
+        if row_offset == 0 && at.row() == 0 {
+            header.get(at.column())
+        } else {
+            rows.get(at.row() + row_offset - 1)?.get(at.column())
+        }
+    };
     let make = |layout: BlockColumn, probes: Option<&NativeElementProbes<'_>>| {
         let row = |row: usize, cells: &[Vec<Block>]| {
             let row_probes = probes.map(|probes| probes.child(row));
-            let source_row = row
-                .checked_sub(row_offset)
-                .and_then(|index| quote.as_ref()?.rows.get(index));
+            let source_index = row.saturating_sub(row_offset);
+            let source_row = quote
+                .as_ref()
+                .and_then(|quote| quote.rows.get(source_index));
             cells
                 .iter()
                 .enumerate()
@@ -1415,38 +1425,50 @@ fn render_table(
                     push_cell_lines(blocks, &mut lines);
                     // Cells copy tab-separated, a row to a line. Each knows
                     // its place, so empty cells keep their tabs and rows.
-                    let quote_cell = source_row.and_then(|row| row.get(index)).copied().flatten();
+                    let placement = source_row.and_then(|row| row.get(index)).copied().flatten();
+                    let quote_cell = placement.filter(|_| !preview);
                     let column = BlockColumn {
                         links: layout.links,
                         remote_images: layout.remote_images,
                         in_table_cell: true,
                         select: TextCtx {
                             cell: Some((table, row as u32, index as u32)),
-                            table_columns: match (quote, quote_cell) {
+                            table_columns: match (quote_source, quote_cell) {
                                 (Some(quote), Some(_)) => quote.columns,
                                 (Some(_), None) => 0,
                                 (None, _) => cells.len(),
                             },
                             quote_cell,
-                            omit_from_quote: quote.as_ref().is_some_and(|quote| quote.columns != 0)
+                            omit_from_quote: quote_source.is_some_and(|quote| quote.columns != 0)
                                 && quote_cell.is_none(),
                             ..layout.select
                         },
                         ..BlockColumn::full(layout.width)
                     };
-                    let content = div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(render_child_blocks(
+                    let content = table_cell_content(blocks, context, column, cell_probes.as_ref());
+                    let continued = placement
+                        .filter(|at| preview && at.row() < source_index && at.column() == index);
+                    let stacked_continuation = continued.and_then(origin_blocks).map(|blocks| {
+                        let palette = Palette {
+                            foreground: context.palette.dimmed,
+                            ..*context.palette
+                        };
+                        table_cell_content(
                             blocks,
-                            context,
-                            column,
-                            cell_probes.as_ref(),
-                        ))
-                        .into_any_element();
+                            BlockPaint {
+                                palette: &palette,
+                                ..context
+                            },
+                            column.with_links(false),
+                            None,
+                        )
+                    });
                     TableCell {
                         content,
+                        stacked_continuation,
+                        continues_below: preview
+                            && placement
+                                .is_some_and(|at| at.row() + at.rowspan() > source_index + 1),
                         probe: cell_probes
                             .as_ref()
                             .map(NativeElementProbes::table_cell_slot),
@@ -1464,6 +1486,7 @@ fn render_table(
                 .map(|(index, cells)| row(index + 1, cells))
                 .collect(),
             align: align.to_vec(),
+            span_rules: preview,
             palette: *context.palette,
             layout: BlockColumn {
                 width: layout.width,
@@ -1493,8 +1516,24 @@ fn render_table(
     .into_any_element()
 }
 
+fn table_cell_content(
+    blocks: &[Block],
+    context: BlockPaint,
+    column: BlockColumn,
+    probes: Option<&NativeElementProbes<'_>>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(render_child_blocks(blocks, context, column, probes))
+        .into_any_element()
+}
+
 struct TableCell {
     content: AnyElement,
+    stacked_continuation: Option<AnyElement>,
+    continues_below: bool,
     probe: Option<crate::scroll_anchor::LayoutSlot>,
     lines: Vec<String>,
     bold: bool,
@@ -1505,6 +1544,7 @@ struct TableElement {
     header: Vec<TableCell>,
     rows: Vec<Vec<TableCell>>,
     align: Vec<Align>,
+    span_rules: bool,
     palette: Palette,
     layout: BlockColumn<'static>,
     alternate: Option<(Box<TableElement>, crate::motion::ReadingReflow)>,
@@ -1774,7 +1814,12 @@ impl TableElement {
                 continue;
             }
             let mut cells = row.into_iter();
-            let mut line = self.row().w_full();
+            let mut line = if self.span_rules {
+                div().flex()
+            } else {
+                self.row()
+            }
+            .w_full();
             if index == 0 {
                 line = line
                     .font_weight(FontWeight::BOLD)
@@ -1782,6 +1827,7 @@ impl TableElement {
             }
             for (column, width) in widths.iter().enumerate() {
                 let basis = bases.as_ref().map_or(width.basis, |bases| bases[column]);
+                let cell = cells.next();
                 let mut slot = div()
                     .flex_basis(px(basis))
                     .min_w(px(0.))
@@ -1796,7 +1842,17 @@ impl TableElement {
                     Align::Center => slot.text_align(TextAlign::Center),
                     Align::End => slot.text_align(TextAlign::Right),
                 };
-                line = line.child(slot.children(cells.next().map(|cell| {
+                if self.span_rules {
+                    // Reserve the same separator height across the whole
+                    // row, including under a cell that continues below.
+                    let color = if cell.as_ref().is_some_and(|cell| cell.continues_below) {
+                        gpui::rgba(0)
+                    } else {
+                        paint(self.palette.border)
+                    };
+                    slot = slot.border_b(px(1.)).border_color(color);
+                }
+                line = line.child(slot.children(cell.map(|cell| {
                     match cell.probe {
                         Some(probe) => crate::scroll_anchor::LayoutProbe {
                             inner: cell.content,
@@ -1854,7 +1910,11 @@ impl TableElement {
                         .flex()
                         .flex_col()
                         .when(beside, |value| value.flex_1())
-                        .children(cells.next().map(|cell| cell.content));
+                        .children(
+                            cells
+                                .next()
+                                .map(|cell| cell.stacked_continuation.unwrap_or(cell.content)),
+                        );
                     div()
                         .flex()
                         .when_else(

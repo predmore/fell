@@ -756,7 +756,7 @@ fn write_excerpt_blocks(blocks: &[QuoteBlock], out: &mut String) {
                                 .unwrap();
                             }
                             QuoteTableSlot::Empty => write!(out, "<{tag}></{tag}>").unwrap(),
-                            QuoteTableSlot::Covered => {}
+                            QuoteTableSlot::Covered(_) => {}
                         }
                     }
                     out.push_str("</tr>");
