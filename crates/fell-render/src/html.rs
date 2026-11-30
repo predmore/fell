@@ -2433,9 +2433,11 @@ pub(crate) fn is_zero_length(value: &str) -> bool {
 /// and the depth fallback. Zero font size hides inherited text but can
 /// leave images and explicitly sized descendants visible.
 pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutStyles) {
-    let mut todo = vec![(*dom.root_element(), false, false)];
+    let mut todo = vec![(*dom.root_element(), false, None)];
     let mut remove = Vec::new();
-    while let Some((node, inherited_zero, inherited_hidden)) = todo.pop() {
+    // Subtrees made invisible, and those a descendant makes visible again.
+    let (mut concealed, mut revealed) = (Vec::new(), std::collections::HashSet::new());
+    while let Some((node, inherited_zero, hidden_root)) = todo.pop() {
         match node.value() {
             Node::Element(element) => {
                 let (style, uncertain) =
@@ -2445,7 +2447,7 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
                     && declared_value(&style, "all").is_none()
                     && match declared_value(&style, "visibility") {
                         Some("hidden") => true,
-                        None | Some("inherit" | "unset") => inherited_hidden,
+                        None | Some("inherit" | "unset") => hidden_root.is_some(),
                         Some(_) => false,
                     };
                 let removed = !uncertain
@@ -2453,24 +2455,44 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
                         || zero_clipped_box(element, &style)
                         || (zero || hidden) && element.name() == "br"
                         || hidden && matches!(element.name(), "img" | "hr" | "iframe"));
-                if removed {
-                    if matches!(element.name(), "td" | "th") {
-                        // The table reader keeps an empty slot for hidden cells.
-                        remove.extend(node.children().map(|child| child.id()));
-                    } else {
-                        remove.push(node.id());
+                let root = match (hidden, hidden_root) {
+                    (true, None) => {
+                        concealed.push(node);
+                        Some(node.id())
                     }
+                    (true, root) => root,
+                    (false, root) => {
+                        revealed.extend(root);
+                        None
+                    }
+                };
+                if removed {
+                    remove_node(node, &mut remove);
                 } else if element.name() != "iframe" {
                     // Visibility is inherited, but a child can make itself visible.
-                    todo.extend(node.children().map(|child| (child, zero, hidden)));
+                    todo.extend(node.children().map(|child| (child, zero, root)));
                 }
             }
-            Node::Text(_) if inherited_zero || inherited_hidden => remove.push(node.id()),
+            Node::Text(_) if inherited_zero || hidden_root.is_some() => remove.push(node.id()),
             _ => {}
+        }
+    }
+    for node in concealed {
+        if !revealed.contains(&node.id()) {
+            remove_node(node, &mut remove);
         }
     }
     for id in remove {
         dom.tree.get_mut(id).unwrap().detach();
+    }
+}
+
+fn remove_node(node: ego_tree::NodeRef<'_, Node>, remove: &mut Vec<ego_tree::NodeId>) {
+    if matches!(node.value(), Node::Element(e) if matches!(e.name(), "td" | "th")) {
+        // The table reader keeps an empty slot for hidden cells.
+        remove.extend(node.children().map(|child| child.id()));
+    } else {
+        remove.push(node.id());
     }
 }
 
@@ -2485,6 +2507,11 @@ fn hidden_display(element: &scraper::node::Element, style: &[Declaration]) -> bo
 fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> bool {
     if !clips_vertical_overflow(style)
         || declared_value(style, "min-height").is_some_and(|value| !is_zero_length(value))
+        // Padding stays visible, as in responsive aspect-ratio wrappers.
+        || style.iter().any(|declaration| {
+            declaration.name.starts_with("padding")
+                && !declaration.value.split_ascii_whitespace().all(is_zero_length)
+        })
         || declared_value(style, "all").is_some()
     {
         return false;

@@ -698,6 +698,7 @@ pub(crate) struct LayoutStyles {
     indexed: HashMap<SelectorAtom, Vec<StyleRule>>,
     unindexed: Vec<StyleRule>,
     incomplete: bool,
+    truncated: bool,
     breakpoints: Vec<i32>,
     order: usize,
     author_colors: bool,
@@ -748,6 +749,7 @@ impl<'i> AtRuleParser<'i> for LayoutRules<'_> {
     ) -> Result<(), ParseError<'i, ()>> {
         if self.depth == 16 {
             self.styles.incomplete = true;
+            self.styles.truncated = true;
             return Ok(());
         }
         let uncertain = self.uncertain;
@@ -806,6 +808,8 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
         let affects_visibility = declarations
             .as_ref()
             .map_or(true, |rules| rules.iter().any(affects_visibility));
+        // A browser keeps the valid declarations of a rule with an error.
+        let broken = declarations.is_err();
         let declarations = declarations.unwrap_or_default();
         let invalid_selector = selectors
             .iter()
@@ -820,7 +824,7 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
                 declarations: declarations.clone(),
                 media: self.media.clone(),
                 uncertain,
-                conditional: self.uncertain || invalid_selector,
+                conditional: self.uncertain || invalid_selector || broken,
                 has_layout,
                 affects_visibility,
                 order: self.styles.order,
@@ -940,7 +944,7 @@ impl LayoutStyles {
             .chain(&self.unindexed);
         let mut author = Vec::new();
         let mut incomplete = self.incomplete;
-        let mut visibility_uncertain = self.incomplete;
+        let mut visibility_uncertain = self.truncated;
         for rule in candidates.filter(|rule| rule.selector.matches(node)) {
             let applies = rule
                 .media
@@ -982,7 +986,6 @@ impl LayoutStyles {
                 Ok(inline) => inline,
                 Err(_) => {
                     incomplete = true;
-                    visibility_uncertain = true;
                     html::style_declarations(element)
                 }
             }
