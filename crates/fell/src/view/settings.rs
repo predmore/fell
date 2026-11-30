@@ -705,6 +705,7 @@ impl Inbox {
                     Some(ConfigRequest::Preference(edit)) => Some(edit),
                     _ => None,
                 };
+                let cycling = matches!(edit, Some(ConfigRequest::CycleHarness { .. }));
                 let (settings, harnesses, save_error) = cx
                     .background_executor()
                     .spawn(async move {
@@ -722,10 +723,18 @@ impl Inbox {
                                         }),
                                         None,
                                     ),
-                                    Err(error) => (
-                                        Some(HarnessSettings::read(agents_path)),
-                                        Some(format!("Could not save panel harness · {error}")),
-                                    ),
+                                    Err(error) => {
+                                        // A broken file is the problem to show, with its
+                                        // line, not a failed save.
+                                        let current = HarnessSettings::read(agents_path);
+                                        let message = match &current.config {
+                                            Err(problem) => problem.to_string(),
+                                            Ok(_) => {
+                                                format!("Could not save panel harness · {error}")
+                                            }
+                                        };
+                                        (Some(current), Some(message))
+                                    }
                                 }
                             }
                             Some(ConfigRequest::CheckHarnesses) | None => {
@@ -775,6 +784,17 @@ impl Inbox {
                         }
                         if let Some(error) = save_error {
                             inbox.settings_notice(error, true, cx);
+                            // A broken file's notice clears once the file is fixed.
+                            if cycling
+                                && inbox
+                                    .settings_view
+                                    .harnesses
+                                    .as_ref()
+                                    .is_some_and(|harnesses| harnesses.config.is_err())
+                            {
+                                inbox.settings_view.harness_notice_generation =
+                                    Some(inbox.session.toast_generation());
+                            }
                         }
                     })
                     .is_err()
@@ -2929,6 +2949,9 @@ fn value_column_width(
     px((text_width.ceil() + 2. * CHEVRON_WIDTH + 2.).clamp(56., 142.))
 }
 
+/// Room under a two-line harness value.
+const DETAIL_PAD_PX: f32 = 4.0;
+
 fn harness_value(
     theme: &theme::Theme,
     label: &str,
@@ -2942,8 +2965,13 @@ fn harness_value(
     } else {
         theme.dimmed
     };
+    // The detail line's glyphs sit high in their line, so two lines get
+    // room below to sit as far from the outline as from the top.
     div()
-        .h(px((VALUE_TEXT_SIZE * 1.35).ceil() + NOTE_LINE_HEIGHT))
+        .h(px((VALUE_TEXT_SIZE * 1.35).ceil()
+            + NOTE_LINE_HEIGHT
+            + DETAIL_PAD_PX))
+        .when(detail.is_some(), |value| value.pb(px(DETAIL_PAD_PX)))
         .flex()
         .flex_col()
         .justify_center()
