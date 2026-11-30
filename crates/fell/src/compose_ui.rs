@@ -1,6 +1,7 @@
 //! Compose window. The buffer is plain markdown. Styling is a view of that
 //! text, through the same document model the conversation renderer uses.
 
+mod body_list;
 mod identity;
 mod recipient_rows;
 mod recipients;
@@ -282,6 +283,13 @@ impl Editor {
         let mut text = self.lines.join("\n");
         text.push('\n');
         text
+    }
+
+    fn matches_body(&self, body: &str) -> bool {
+        body.strip_suffix('\n')
+            .unwrap_or(body)
+            .split('\n')
+            .eq(self.lines.iter().map(String::as_str))
     }
 
     fn clamp(&mut self) {
@@ -615,6 +623,7 @@ pub struct ComposeView {
     recipient_selection: Option<Range<usize>>,
     recipient_heights: [recipient_rows::RowHeight; 3],
     styled_cache: Option<(StyledBodyKey, gpui::Entity<CachedStyledBody>)>,
+    body_list: body_list::BodyList,
     frames: Option<crate::frame_log::SharedFrameLog>,
     theme: ThemeKind,
     /// The Omarchy theme this window follows, live. `None` uses the
@@ -709,7 +718,7 @@ struct CachedStyledBody {
 }
 
 impl Render for CachedStyledBody {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.compose
             .update(cx, |compose, cx| {
                 let snap = compose
@@ -717,7 +726,7 @@ impl Render for CachedStyledBody {
                     .with_session(compose.draft_id.as_ref(), |session| session.snapshot());
                 snap.map(|snap| {
                     compose
-                        .body_area(&snap, self.colors, window, &self.family, cx)
+                        .body_area(&snap, self.colors, &self.family, cx)
                         .into_any_element()
                 })
                 .unwrap_or_else(|| div().into_any_element())
@@ -771,6 +780,7 @@ impl ComposeView {
             recipient_selection: None,
             recipient_heights: Default::default(),
             styled_cache: None,
+            body_list: body_list::BodyList::default(),
             frames: crate::frame_log::FrameLog::from_env(),
             theme: ThemeKind::Dark,
             look: None,
@@ -1415,12 +1425,8 @@ impl ComposeView {
     /// An agent edit that arrives while the window is open gets the same
     /// focus as one the window opened on, and says so; the person's cursor
     /// stays where they were typing.
-    fn focus_new_edits(&mut self) {
-        let id = self.draft_id.to_string();
-        let Some(snap) = self.hub.with_session(&id, |session| session.snapshot()) else {
-            return;
-        };
-        let order = ordered_hunks(&snap);
+    fn focus_new_edits(&mut self, snap: &Snapshot) {
+        let order = ordered_hunks(snap);
         let new: Vec<u64> = order
             .iter()
             .map(|(hunk, _)| *hunk)
@@ -1462,7 +1468,7 @@ impl ComposeView {
         // happened.
         let what = match (
             new.len(),
-            order_hunk(&snap, &order, at).map(|hunk| hunk.kind),
+            order_hunk(snap, &order, at).map(|hunk| hunk.kind),
         ) {
             (1, Some(HunkKind::Recipients)) => "changed the recipients".to_string(),
             (1, Some(HunkKind::Subject)) => "changed the subject".to_string(),
@@ -1593,18 +1599,17 @@ impl ComposeView {
             return;
         }
         self.follow_focus();
-        if self
+        let Some(snapshot) = self
             .hub
-            .with_session(self.draft_id.as_ref(), |_| ())
-            .is_none()
-        {
+            .with_session(self.draft_id.as_ref(), |session| session.snapshot())
+        else {
             self.closing = true;
             return;
-        }
-        if !self.pull_unpainted() {
+        };
+        if !self.apply_snapshot(&snapshot) {
             self.mark_painted();
         }
-        self.focus_new_edits();
+        self.focus_new_edits(&snapshot);
         self.hub.note_shown(self.draft_id.as_ref());
     }
 
@@ -1685,16 +1690,24 @@ impl ComposeView {
         let Some(snap) = self.hub.with_session(&id, |session| session.snapshot()) else {
             return false;
         };
+        self.apply_snapshot(&snap)
+    }
+
+    fn apply_snapshot(&mut self, snap: &Snapshot) -> bool {
         let mut changed = false;
-        if canonical_body(&snap.body) != canonical_body(&self.editor.text()) {
+        if !self.editor.matches_body(&snap.body) {
             let row = self.editor.row;
             let col = self.editor.col;
             let mode = self.editor.mode;
+            let old_line = self.editor.lines.get(row).cloned();
             self.editor = Editor::from_body(&snap.body);
             self.editor.row = row;
             self.editor.col = col;
             self.editor.mode = mode;
             self.editor.clamp();
+            if let Some(old_line) = old_line {
+                self.editor.follow_line(&old_line);
+            }
             // Text from outside starts a new undo step for the next keystroke.
             self.end_insert();
             changed = true;
@@ -1735,7 +1748,7 @@ impl ComposeView {
             }
         }
         if self.field != Field::Subject && self.subject_line != snap.subject {
-            self.subject_line = snap.subject;
+            self.subject_line.clone_from(&snap.subject);
             changed = true;
         }
         self.applied_revision = snap.revision;
@@ -1745,7 +1758,7 @@ impl ComposeView {
     fn mark_painted(&mut self) {
         let id = self.draft_id.to_string();
         let _ = self.hub.with_session(&id, |session| {
-            if canonical_body(session.body()) == canonical_body(&self.editor.text()) {
+            if self.editor.matches_body(session.body()) {
                 session.mark_seen();
             }
         });
@@ -2130,10 +2143,20 @@ impl ComposeView {
         cx: &mut Context<Self>,
     ) -> bool {
         self.cancel_pending_paste();
-        if self.field != Field::Body
-            || self.preview
+        if self.preview
             || self.palette.is_some()
             || self.leader.is_some()
+            || self.send_panel != SendPanel::Summary
+            || self.closing
+            || self.discarding
+            || self
+                .from_picker
+                .as_ref()
+                .is_some_and(identity::Picker::active)
+            || self.hub.with_session(self.draft_id.as_ref(), |session| {
+                session.send_lock().is_none()
+            }) != Some(true)
+            || !self.move_focus_for_paste(Field::Body, cx)
             || !self.pull_if_stale()
             || self.editor.lines.get(row).map(String::as_str) != Some(line)
         {
@@ -2875,7 +2898,8 @@ impl Render for ComposeView {
                 Instant::now(),
                 self.recipients.animating()
                     || self.quote_glide.is_some()
-                    || self.quote_reveal.is_some(),
+                    || self.quote_reveal.is_some()
+                    || self.body_list.animating(),
             );
         }
         self.sync_from_hub();
@@ -3099,7 +3123,7 @@ impl Render for ComposeView {
         let feedback = feedback.map(|feedback| {
             send_feedback_view(feedback, self.send_panel, &self.send_detail_scroll, colors)
         });
-        let body = self.body_view(&snap, colors, window, &ui_family, cx);
+        let body = self.body_view(&snap, colors, &ui_family, cx);
         div()
             .id("compose")
             .track_focus(&self.focus)
@@ -3463,7 +3487,6 @@ impl ComposeView {
         &mut self,
         snap: &Snapshot,
         colors: Palette,
-        window: &Window,
         family: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -3497,8 +3520,7 @@ impl ComposeView {
                     .into_any_element()
             } else {
                 self.styled_cache = None;
-                self.body_area(snap, colors, window, family, cx)
-                    .into_any_element()
+                self.body_area(snap, colors, family, cx).into_any_element()
             };
         let mut column = div()
             .flex()
@@ -3536,30 +3558,14 @@ impl ComposeView {
         &self,
         snap: &Snapshot,
         colors: Palette,
-        window: &Window,
         family: &str,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        // Room for an agent edit's "was" text: the body, less its padding,
-        // the "was" label and its gap, and a margin for the shaped width
-        // running under the painted.
-        let measure = |text: &str| text_px(window, text, self.ui_px, family);
-        let was_room = f32::from(window.viewport_size().width) - 40.0 - measure("was") - 8.0 - 8.0;
-        let was_lines = |text: &str| break_lines(text, was_room, &measure);
-        let paint = SourcePaint {
-            colors,
-            text_px: self.ui_px,
-            font: gpui::font(if self.raw { "monospace" } else { family }.to_owned()),
-            view: cx.weak_entity(),
-            row: self.editor.row,
-            window,
-            list_prefix: ("", 0.),
-            signature_swap: self.identity_display.footer(),
-        };
+        let list = self
+            .body_list
+            .render(self, snap, family, colors, cx.weak_entity());
         div()
             .id("compose-body")
-            // Middle-click in the body pastes at its caret; on the cursor's
-            // line, at the pointer (`clickable_source_line`).
             .on_mouse_down(
                 gpui::MouseButton::Middle,
                 cx.listener(|this, _, _, cx| {
@@ -3569,24 +3575,12 @@ impl ComposeView {
                 }),
             )
             .text_size(px(self.ui_px))
+            .flex()
+            .flex_col()
             .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
+            .min_h_0()
             .px_5()
-            .py_2()
-            .child(if self.raw {
-                raw_body(&self.editor, &paint)
-            } else {
-                styled_body(
-                    &self.editor,
-                    &self.folder,
-                    &body_edit_ranges(snap),
-                    self.focused_hunk,
-                    draft_links(snap),
-                    &paint,
-                    &was_lines,
-                )
-            })
+            .child(list)
     }
 
     /// The quoted part stored on the draft. Absent when nothing is quoted.
@@ -4854,6 +4848,7 @@ fn body_edit_ranges(snap: &Snapshot) -> Vec<(usize, usize, String, u64)> {
         .collect()
 }
 
+#[cfg(test)]
 fn styled_body(
     editor: &Editor,
     folder: &Path,
@@ -4937,6 +4932,7 @@ fn styled_body(
 }
 
 /// One row of the styled body, top to bottom.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyItem {
     /// The cursor line when no block covers it, such as a blank line.
@@ -4947,6 +4943,7 @@ enum BodyItem {
     Block { index: usize, raw: bool },
 }
 
+#[cfg(test)]
 fn body_layout(
     text: &str,
     caret: Option<(usize, usize)>,
@@ -5001,6 +4998,7 @@ fn body_layout(
 /// A block's source range runs up to the first byte of the next line, so its
 /// end is exclusive: the cursor there belongs to the next line. The end byte
 /// counts only at the end of the buffer, where no next line exists.
+#[cfg(test)]
 fn block_holds_cursor((start, end): (usize, usize), cursor: usize, len: usize) -> bool {
     cursor >= start && (cursor < end || cursor == end && end == len)
 }
@@ -5013,6 +5011,7 @@ fn joins_previous(previous: Option<&BlockBody>, next: Option<&BlockBody>) -> boo
     )
 }
 
+#[cfg(test)]
 fn cursor_line_covered(text: &str, row: usize, doc: &StyledDoc) -> bool {
     let start = cursor_byte(text, row, 0);
     let line = text.split_inclusive('\n').nth(row).unwrap_or("");
@@ -5027,6 +5026,7 @@ fn cursor_line_covered(text: &str, row: usize, doc: &StyledDoc) -> bool {
     })
 }
 
+#[cfg(test)]
 fn cursor_line_row(editor: &Editor, paint: &SourcePaint) -> gpui::Div {
     let line = editor
         .lines
@@ -5041,26 +5041,6 @@ fn cursor_line_row(editor: &Editor, paint: &SourcePaint) -> gpui::Div {
         false,
         paint,
     )
-}
-
-fn raw_body(editor: &Editor, paint: &SourcePaint) -> gpui::Div {
-    let mut column = div().flex().flex_col().font_family("monospace");
-    let signature = signature_start(editor);
-    for (index, line) in editor.lines[..signature.unwrap_or(editor.lines.len())]
-        .iter()
-        .enumerate()
-    {
-        let cursor = !editor.caret_hidden && index == editor.row;
-        column = column.child(raw_line(
-            line,
-            cursor.then_some(editor.col),
-            Urls::Source,
-            editor.mode,
-            false,
-            paint,
-        ));
-    }
-    column.children(signature_view(editor, signature, None, paint))
 }
 
 fn signature_start(editor: &Editor) -> Option<usize> {
@@ -5098,13 +5078,20 @@ fn signature_view(
                 (None, Some(links)) => Urls::Fold(links),
                 _ => Urls::Source,
             };
+            let line_paint = SourcePaint {
+                font: footer_paint.font.clone(),
+                view: footer_paint.view.clone(),
+                row: start.map_or(footer_paint.row, |start| start + offset),
+                interactive: footer_paint.interactive && start.is_some(),
+                ..footer_paint
+            };
             footer = footer.child(raw_line(
                 line,
                 cursor,
                 urls,
                 editor.mode,
                 false,
-                &footer_paint,
+                &line_paint,
             ));
         }
         footer
@@ -5141,6 +5128,7 @@ fn signature_view(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn raw_source_block(
     block: &fell_core::compose::Block,
     text: &str,
@@ -5151,8 +5139,39 @@ fn raw_source_block(
     paint: &SourcePaint,
     was_lines: &dyn Fn(&str) -> Vec<String>,
 ) -> gpui::Div {
+    let (start, end) = block.source.unwrap_or_default();
+    let rows = SourceRows {
+        start,
+        end,
+        row: text[..start].bytes().filter(|&b| b == b'\n').count(),
+        first_item: 0,
+    };
+    raw_source_block_at(
+        block, text, rows, editor, edits, focused, links, paint, was_lines,
+    )
+}
+
+struct SourceRows {
+    start: usize,
+    end: usize,
+    row: usize,
+    first_item: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raw_source_block_at(
+    block: &fell_core::compose::Block,
+    text: &str,
+    rows: SourceRows,
+    editor: &Editor,
+    edits: &[&(usize, usize, String, u64)],
+    focused: Option<u64>,
+    links: Links,
+    paint: &SourcePaint,
+    was_lines: &dyn Fn(&str) -> Vec<String>,
+) -> gpui::Div {
     let colors = paint.colors;
-    let Some((start, end)) = block.source else {
+    let Some((block_start, block_end)) = block.source else {
         return render_block(
             block,
             Path::new(""),
@@ -5160,17 +5179,45 @@ fn raw_source_block(
             colors,
         );
     };
+    let SourceRows {
+        start,
+        end,
+        row: base_line,
+        first_item,
+    } = rows;
     let slice = &text[start.min(text.len())..end.min(text.len())];
     let mut column = div().flex().flex_col();
-    let base_line = text[..start].chars().filter(|ch| *ch == '\n').count();
     let mut line_start = start;
     let mut announced = Vec::new();
-    let verbatim = matches!(block.body, BlockBody::Verbatim { .. });
+    let verbatim = matches!(block.body, BlockBody::Verbatim { .. })
+        || (paint.interactive && matches!(block.body, BlockBody::Code { .. }));
     // The agent edit being painted: its lines and what they replaced share
     // one tinted block, so no seam of page colour shows between them.
     let mut tint: Option<(gpui::Div, bool)> = None;
-    for (offset, line) in slice.trim_end_matches('\n').split('\n').enumerate() {
+    let partial = start > block_start || end < block_end;
+    let source = if partial {
+        slice.strip_suffix('\n').unwrap_or(slice)
+    } else {
+        slice.trim_end_matches('\n')
+    };
+    for (offset, line) in source.split('\n').enumerate() {
         let row = base_line + offset;
+        let mut paint = SourcePaint {
+            row,
+            font: paint.font.clone(),
+            view: paint.view.clone(),
+            ..*paint
+        };
+        if paint.interactive {
+            if let BlockBody::Heading { level, .. } = &block.body {
+                paint.text_px *= if *level <= 1 { 1.75 } else { 1.375 };
+                paint.font.weight = FontWeight(680.);
+            }
+            if verbatim {
+                paint.font.family = "monospace".into();
+            }
+        }
+        let paint = &paint;
         let line_end = line_start + line.len();
         let cursor = (!editor.caret_hidden && row == editor.row).then_some(editor.col);
         // Only the lines an agent changed carry the tint, with what they
@@ -5186,7 +5233,12 @@ fn raw_source_block(
         // Markers fold off the cursor line. A link's URL does too, except
         // on a line an agent changed: a new destination must be seen.
         let tinted = !touching.is_empty();
-        if verbatim && (offset == 0 || line_end + 1 >= end) && cursor.is_none() && !tinted {
+        if verbatim
+            && line.starts_with("```")
+            && (line_start == block_start || line_end + 1 >= block_end)
+            && cursor.is_none()
+            && !tinted
+        {
             line_start = line_end + 1;
             continue;
         }
@@ -5196,15 +5248,16 @@ fn raw_source_block(
             (false, None, true) => Urls::Bare,
             (false, None, false) => Urls::Fold(links),
         };
+        let item_index = first_item + offset;
         let painted = if let BlockBody::List {
             ordered,
             start,
             items,
         } = &block.body
-            && offset < items.len()
+            && item_index < items.len()
             && let Some(marker_end) = fell_core::compose::list_marker(line)
         {
-            let label = list_label(*ordered, *start, offset);
+            let label = list_label(*ordered, *start, item_index);
             let marker = list_bullet(&label, paint.text_px, colors);
             let measure = |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
             let label_width = measure(&label, paint.text_px * 1.125);
@@ -5267,6 +5320,9 @@ fn raw_source_block(
             list_row(marker, content).line_height(paint.line_height())
         } else {
             raw_line(line, cursor, urls, editor.mode, tinted, paint)
+                .when(paint.interactive && verbatim, |row| {
+                    row.bg(rgb(colors.panel)).px_2()
+                })
         };
         if !tinted {
             if let Some((block, _)) = tint.take() {
@@ -5299,6 +5355,9 @@ fn raw_source_block(
                 continue;
             }
             announced.push(*index);
+            if first_item > 0 && edits[*index].0 < start {
+                continue;
+            }
             let previous = plain_markdown(&edits[*index].2);
             if !previous.is_empty() {
                 block = block.child(
@@ -5409,6 +5468,9 @@ struct SourcePaint<'a> {
     /// The text and width already drawn in a list marker's own column.
     list_prefix: (&'a str, f32),
     signature_swap: Option<identity::FooterFade<'a>>,
+    line_styles: Option<&'a body_list::LineStyles>,
+    interactive: bool,
+    follow_caret: bool,
 }
 
 impl SourcePaint<'_> {
@@ -5432,22 +5494,34 @@ fn raw_line(
     paint: &SourcePaint,
 ) -> gpui::Div {
     let prefix = paint.list_prefix.0;
-    if !prefix.is_empty() || (urls != Urls::Verbatim && cursor.is_some() && line.contains("](")) {
+    let styles: std::rc::Rc<[StyleSpan]> = if urls == Urls::Verbatim {
+        verbatim_styles(line).into()
+    } else if let Some(cache) = paint.line_styles {
+        cache.get(line)
+    } else {
+        line_styles(line).into()
+    };
+    if paint.interactive
+        || !prefix.is_empty()
+        || (urls != Urls::Verbatim && cursor.is_some() && line.contains("]("))
+    {
+        let list_styles;
         let styles = if prefix.is_empty() {
-            line_styles(line)
+            &*styles
         } else {
-            list_item_styles(line, prefix.len())
+            list_styles = list_content_styles(styles.to_vec(), prefix.len());
+            &list_styles
         };
         let content = &line[prefix.len()..];
-        let source_link = urls == Urls::Source && has_source_link(content, &styles);
-        if !prefix.is_empty() || source_link {
+        let source_link = urls == Urls::Source && has_source_link(content, styles);
+        if paint.interactive || !prefix.is_empty() || source_link {
             let cursor = cursor.and_then(|col| col.checked_sub(prefix.chars().count()));
             let source = Source {
                 line: content,
                 cursor: source_cursor_byte(content, cursor, mode),
                 mode,
             };
-            return clickable_source_line(source, &styles, urls, tinted, paint, source_link);
+            return clickable_source_line(source, styles, urls, tinted, paint, source_link);
         }
     }
     let row = div()
@@ -5458,7 +5532,7 @@ fn raw_line(
         .min_h(paint.line_height())
         .items_center();
     let colors = paint.colors;
-    source_pieces(
+    source_pieces_with_styles(
         line,
         cursor,
         urls == Urls::Source,
@@ -5466,14 +5540,19 @@ fn raw_line(
         mode,
         tinted,
         colors,
+        &styles,
     )
     .into_row(row, colors)
 }
 
+#[cfg(test)]
 fn list_item_styles(line: &str, marker_end: usize) -> Vec<StyleSpan> {
+    list_content_styles(line_styles(line), marker_end)
+}
+
+fn list_content_styles(mut styles: Vec<StyleSpan>, marker_end: usize) -> Vec<StyleSpan> {
     // Recognize the list marker at the start of the source line. A quote,
     // heading or number at the start of the item itself is literal text.
-    let mut styles = line_styles(line);
     styles.retain_mut(|span| {
         if span.start < marker_end {
             return false;
@@ -5532,6 +5611,19 @@ fn clickable_source_text(
         let folded = folds(span.kind, urls == Urls::Source, urls);
         if folded {
             folds_at.push((text.len(), slice.len()));
+            if span.start == 0 && span.kind == StyleKind::Marker && line.starts_with('>') {
+                let start = text.len();
+                text.push_str("│ ");
+                notes.push(start..text.len());
+                runs.push(gpui::TextRun {
+                    len: text.len() - start,
+                    font: font.clone(),
+                    color: rgb(colors.dim).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
         } else {
             text.push_str(slice);
         }
@@ -5748,16 +5840,42 @@ fn clickable_source_line(
         }
         _ => (text, runs, Vec::new()),
     };
+    let empty = text.is_empty();
     let text = gpui::StyledText::new(text).with_runs(runs);
     let layout = text.layout().clone();
     let click_layout = layout.clone();
+    let scroll_layout = layout.clone();
+    let scroll_to_caret = caret.filter(|_| paint.follow_caret).map(|at| {
+        gpui::canvas(
+            move |bounds, window, _| {
+                let line_height = scroll_layout.line_height().max(px(1.));
+                let mut origin = scroll_layout
+                    .position_for_index(at)
+                    .unwrap_or(bounds.origin);
+                if !flat_wrap
+                    && let Some(line) = scroll_layout.line_layout_for_index(at)
+                    && line
+                        .wrap_boundaries()
+                        .iter()
+                        .any(|wrap| line.runs()[wrap.run_ix].glyphs[wrap.glyph_ix].index == at)
+                {
+                    origin.y += line_height;
+                }
+                window
+                    .request_autoscroll(gpui::Bounds::new(origin, gpui::size(px(2.), line_height)));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    });
     let view = paint.view.clone();
     let row = paint.row;
     let line = line.to_owned();
     let expected = format!("{prefix}{line}");
     let prefix_len = prefix.chars().count();
     let colors = paint.colors;
-    let block_caret = caret.filter(|_| mode != Mode::Insert).map(|at| {
+    let block_caret = caret.filter(|_| mode != Mode::Insert && !empty).map(|at| {
         let start = newlines
             .iter()
             .rev()
@@ -5783,21 +5901,19 @@ fn clickable_source_line(
             } else {
                 0
             };
-            let Some(shaped) = click_layout.line_layout_for_index(row_start) else {
-                return;
-            };
-            let index = if mode == Mode::Insert {
-                shaped.closest_index_for_position(position, height)
-            } else {
-                shaped.index_for_position(position, height)
-            };
-            let byte = row_start + index.unwrap_or_else(|end| end);
+            let byte = click_layout
+                .line_layout_for_index(row_start)
+                .map_or(0, |shaped| {
+                    let index = if mode == Mode::Insert {
+                        shaped.closest_index_for_position(position, height)
+                    } else {
+                        shaped.index_for_position(position, height)
+                    };
+                    row_start + index.unwrap_or_else(|end| end)
+                });
             let byte = byte - newlines.partition_point(|newline| *newline < byte);
             let col = source_col(&line, &notes, &folds, byte);
             let _ = view.update(cx, |this, cx| {
-                if middle && !this.move_focus_for_paste(Field::Body, cx) {
-                    return;
-                }
                 if this.place_source_cursor(row, &expected, prefix_len + col, cx) && middle {
                     this.paste_primary(cx);
                 }
@@ -5811,6 +5927,8 @@ fn clickable_source_line(
         .w_full()
         .min_w(px(0.))
         .min_h(paint.line_height())
+        .text_size(px(paint.text_px))
+        .line_height(paint.line_height())
         .cursor_text()
         .when(flat_wrap, |row| row.whitespace_nowrap())
         .on_mouse_down(gpui::MouseButton::Left, {
@@ -5823,8 +5941,18 @@ fn clickable_source_line(
             click(event, true, cx)
         })
         .child(text)
+        .children(scroll_to_caret)
         .children(block_caret)
-        .children(caret.filter(|_| mode == Mode::Insert).map(|at| {
+        .when(empty && caret.is_some(), |row| {
+            row.child(
+                self::caret(colors, mode)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .h(paint.line_height()),
+            )
+        })
+        .children(caret.filter(|_| mode == Mode::Insert && !empty).map(|at| {
             gpui::canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
@@ -5990,7 +6118,19 @@ fn source_color(kind: StyleKind, quiet: u32, colors: Palette) -> u32 {
     }
 }
 
-/// What a source line shows, piece by piece.
+fn verbatim_styles(line: &str) -> Vec<StyleSpan> {
+    if line.is_empty() {
+        Vec::new()
+    } else {
+        vec![StyleSpan {
+            start: 0,
+            end: line.len(),
+            kind: StyleKind::Plain,
+        }]
+    }
+}
+
+#[cfg(test)]
 fn source_pieces(
     line: &str,
     cursor: Option<usize>,
@@ -6000,16 +6140,36 @@ fn source_pieces(
     tinted: bool,
     colors: Palette,
 ) -> Pieces {
-    let quiet = if tinted { colors.fg } else { colors.muted };
-    let styles = if urls == Urls::Verbatim && !line.is_empty() {
-        vec![StyleSpan {
-            start: 0,
-            end: line.len(),
-            kind: StyleKind::Plain,
-        }]
+    let styles = if urls == Urls::Verbatim {
+        verbatim_styles(line)
     } else {
         line_styles(line)
     };
+    source_pieces_with_styles(
+        line,
+        cursor,
+        show_markers,
+        urls,
+        mode,
+        tinted,
+        colors,
+        &styles,
+    )
+}
+
+/// What a source line shows, piece by piece.
+#[allow(clippy::too_many_arguments)]
+fn source_pieces_with_styles(
+    line: &str,
+    cursor: Option<usize>,
+    show_markers: bool,
+    urls: Urls,
+    mode: Mode,
+    tinted: bool,
+    colors: Palette,
+    styles: &[StyleSpan],
+) -> Pieces {
+    let quiet = if tinted { colors.fg } else { colors.muted };
     if styles.is_empty() {
         let mut pieces = Pieces::default();
         if cursor.is_some() {
@@ -8363,6 +8523,7 @@ fn place_mismatch(
     })
 }
 
+#[cfg(test)]
 fn canonical_body(body: &str) -> String {
     if body.is_empty() || body == "\n" {
         return "\n".to_string();
@@ -9160,6 +9321,9 @@ mod tests {
                     window,
                     list_prefix: ("", 0.),
                     signature_swap: None,
+                    line_styles: None,
+                    interactive: false,
+                    follow_caret: false,
                 };
                 styled_body(
                     &editor,
