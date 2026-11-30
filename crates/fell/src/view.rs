@@ -8543,8 +8543,16 @@ fn shell(
         )
         .children(recipient_popup)
         .children(selection_menu)
-        .child(
-            div()
+        .child({
+            // The panel beside the mail panes lives in their row; a panel
+            // lying over them (alone, fading out, sliding off as the pair
+            // ends) lives outside it, so the row's slide doesn't clip it.
+            let (beside_panel, over_panel) = match agent_panel {
+                Some((true, panel)) => (None, Some(panel)),
+                Some((false, panel)) => (Some(panel), None),
+                None => (None, None),
+            };
+            let row = div()
                 .relative()
                 .flex_1()
                 .min_h(px(0.))
@@ -8686,30 +8694,46 @@ fn shell(
                 // The mail panes slide as the panel's pair changes; the
                 // panel itself stays where it is.
                 .when(mail_shift != 0.0, |row| row.left(px(mail_shift)))
-                .when_some(agent_panel, |row, (over, panel)| {
-                    let panel = div()
-                        .relative()
-                        .h_full()
-                        .flex_none()
-                        .flex()
-                        .left(px(panel_dx - mail_shift))
-                        .child(panel);
-                    if over {
-                        row.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
-                                .flex()
-                                .flex_row()
-                                .child(panel),
-                        )
-                    } else {
-                        row.child(panel)
-                    }
-                }),
-        )
+                .when_some(beside_panel, |row, panel| {
+                    // Held in place while the row around it slides.
+                    row.child(
+                        div()
+                            .relative()
+                            .h_full()
+                            .flex_none()
+                            .flex()
+                            .left(px(-mail_shift))
+                            .child(panel),
+                    )
+                });
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .overflow_hidden()
+                .child(row)
+                .when_some(over_panel, |frame, panel| {
+                    frame.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .flex()
+                            .flex_row()
+                            .left_auto()
+                            .child(
+                                div()
+                                    .relative()
+                                    .h_full()
+                                    .flex()
+                                    .left(px(panel_dx))
+                                    .child(panel),
+                            ),
+                    )
+                })
+        })
         .child(
             status_bar(
                 &theme,

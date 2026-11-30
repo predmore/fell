@@ -77,11 +77,6 @@ fn claude_fell_tool(call: &ToolCallInfo) -> bool {
     fell_tool_from(call, McpSource::Name)
 }
 
-/// Gemini CLI: `_meta['gemini-cli'].mcp`.
-fn gemini_fell_tool(call: &ToolCallInfo) -> bool {
-    fell_tool_from(call, McpSource::Meta)
-}
-
 fn never_fell(_: &ToolCallInfo) -> bool {
     false
 }
@@ -764,7 +759,8 @@ impl Inbox {
         let matcher: agent_panel::session::FellMatcher = match harness.id.as_str() {
             _ if harness.custom => never_fell,
             "claude-code" => claude_fell_tool,
-            "gemini" => gemini_fell_tool,
+            // Gemini CLI trims server names, so a look-alike server can't be
+            // told apart: its calls get cards, as other presets' do.
             _ => never_fell,
         };
         Session::new(
@@ -2212,9 +2208,13 @@ mod tests {
         assert!(claude_fell_tool(&call("fell", "archive")));
         assert!(!claude_fell_tool(&call("fell", "Bash")));
         assert!(!claude_fell_tool(&call("felll", "archive")));
-        // Claude's adapter names tools in `name`; `_meta` would be another
+        // Claude's adapter names tools in `name`; `_meta` is another
         // adapter's field, and the title never counts.
-        assert!(!gemini_fell_tool(&call("fell", "archive")));
+        let mut meta = call("fell", "archive");
+        if let Some(mcp) = meta.mcp_tool.as_mut() {
+            mcp.source = McpSource::Meta;
+        }
+        assert!(!claude_fell_tool(&meta));
         let mut titled = call("fell", "archive");
         titled.mcp_tool = None;
         assert!(!claude_fell_tool(&titled));
