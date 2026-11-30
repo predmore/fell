@@ -1765,7 +1765,26 @@ impl Element for TableElement {
                 )
             })
             .collect();
-        let widths = column_widths(&lines, measure);
+        let mut widths = column_widths(&lines, measure);
+        if self.span_rules {
+            for (row, cells) in std::iter::once(&self.header).chain(&self.rows).enumerate() {
+                for (column, cell) in cells.iter().enumerate() {
+                    if cell.colspan <= 1 || cell.lines.is_empty() {
+                        continue;
+                    }
+                    let (word, line) =
+                        cell_text_widths(&cell.lines, row == 0 || cell.bold, &measure);
+                    let padding = TABLE_CELL_PAD_PX + TABLE_CELL_SLACK_PX;
+                    let span = &mut widths[column..column + cell.colspan];
+                    let min = span.iter().map(|width| width.min).sum::<f32>();
+                    let max = span.iter().map(|width| width.max).sum::<f32>();
+                    let last = span.last_mut().expect("a cell spans at least two columns");
+                    last.min += (word.min(TABLE_MAX_MIN_PX) + padding - min).max(0.);
+                    last.basis = last.basis.max(last.min);
+                    last.max = (last.max + (line + padding - max).max(0.)).max(last.basis);
+                }
+            }
+        }
         let intrinsic = widths.iter().map(|column| column.max).sum::<f32>() + 2. * TABLE_BORDER_PX;
         let mut layout = self.layout.table(intrinsic, &widths);
         let mut alternate = self.alternate.take().map(|(table, frame)| {
@@ -2255,6 +2274,23 @@ const TABLE_MAX_MIN_PX: f32 = 180.;
 /// A column whose body cells all fit in this keeps them on one line.
 const TABLE_SHORT_PX: f32 = 140.;
 
+fn cell_text_widths(
+    lines: &[String],
+    bold: bool,
+    measure: &impl Fn(&str, bool) -> f32,
+) -> (f32, f32) {
+    let word = lines
+        .iter()
+        .flat_map(|line| line.split_whitespace())
+        .map(|word| measure(word, bold))
+        .fold(0., f32::max);
+    let line = lines
+        .iter()
+        .map(|line| measure(line.trim(), bold))
+        .fold(0., f32::max);
+    (word, line)
+}
+
 /// Each column's widths from its cells' lines (`rows` holds whether each
 /// row is the header, then each cell's lines and whether it is set bold;
 /// `measure` takes text and that flag). Grid sizing distributes available
@@ -2269,15 +2305,7 @@ fn column_widths(
     let mut body_max = vec![0f32; columns];
     for (header, cells) in rows {
         for (column, (lines, bold)) in cells.iter().enumerate() {
-            let word = lines
-                .iter()
-                .flat_map(|line| line.split_whitespace())
-                .map(|word| measure(word, *bold))
-                .fold(0.0, f32::max);
-            let line = lines
-                .iter()
-                .map(|line| measure(line.trim(), *bold))
-                .fold(0.0, f32::max);
+            let (word, line) = cell_text_widths(lines, *bold, &measure);
             min[column] = min[column].max(word.min(TABLE_MAX_MIN_PX));
             max[column] = max[column].max(line);
             if !header {
