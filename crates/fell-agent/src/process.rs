@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::ffi::{CString, c_char};
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::pin::pin;
@@ -24,9 +23,9 @@ use rustix::process::{
 
 use crate::acp::{self, Commands, ConnectionOutcome, ConnectionState};
 use crate::events::EventSender;
-use crate::harness::{Environment, child_environment, pin_program};
+use crate::harness::{Environment, child_environment};
+use crate::launch_path::{require_absolute, validate_program};
 use crate::supervisor::{PreparedSupervisor, errno};
-use crate::trusted_path::fd_path;
 use crate::workspace::Workspace;
 use crate::{ExitInfo, HostError, HostEvent, LaunchSpec, SessionSpec, TurnEndReason};
 
@@ -63,8 +62,7 @@ pub(crate) async fn run(
     mut stop: oneshot::Receiver<()>,
     tail: &StderrTail,
 ) -> Result<(), HostError> {
-    require_absolute("the harness", &launch.program)?;
-    let program = pin_program(&launch.program)?;
+    validate_program(&launch.program)?;
     require_absolute("fell-mcp", &session.fell_mcp)?;
     let supervisor = session
         .supervisor
@@ -90,8 +88,7 @@ pub(crate) async fn run(
         commands.finish(events, TurnEndReason::Cancelled).await;
         return Ok(());
     }
-    let mut process =
-        ChildProcess::spawn(&launch, &workspace.spawn_dir(), env, program, supervisor)?;
+    let mut process = ChildProcess::spawn(&launch, &workspace.path, env, supervisor)?;
     let stdin = pipe(process.child.stdin.take().expect("piped stdin"))?;
     let stdout = pipe(process.child.stdout.take().expect("piped stdout"))?;
     let stderr = pipe(process.child.stderr.take().expect("piped stderr"))?;
@@ -161,17 +158,6 @@ pub(crate) async fn run(
         stderr_tail: tail.snapshot(),
     });
     Ok(())
-}
-
-fn require_absolute(component: &'static str, path: &Path) -> Result<(), HostError> {
-    if path.is_absolute() {
-        Ok(())
-    } else {
-        Err(HostError::InvalidPath {
-            component,
-            path: path.to_owned(),
-        })
-    }
 }
 
 fn pipe(fd: impl Into<OwnedFd>) -> Result<Async<File>, HostError> {
@@ -260,7 +246,7 @@ struct ChildProcess {
 struct ExecVector {
     // The strings stay alive across fork and exec. Addresses are used to
     // carry the null-terminated vector through Command's Send + Sync hook.
-    _strings: Vec<CString>,
+    strings: Vec<CString>,
     addresses: Vec<usize>,
 }
 
@@ -271,10 +257,7 @@ impl ExecVector {
             .map(|string| string.as_ptr().expose_provenance())
             .chain(std::iter::once(0))
             .collect();
-        Self {
-            _strings: strings,
-            addresses,
-        }
+        Self { strings, addresses }
     }
 
     fn as_ptr(&self) -> *const *const c_char {
@@ -288,7 +271,6 @@ impl ChildProcess {
         launch: &LaunchSpec,
         cwd: &Path,
         env: Environment,
-        pinned: OwnedFd,
         supervisor: Option<PreparedSupervisor>,
     ) -> Result<Self, HostError> {
         let mut command = ProcessCommand::new(&launch.program);
@@ -303,8 +285,6 @@ impl ChildProcess {
             .stderr(Stdio::piped());
 
         let bad_nul = |_| HostError::Spawn(io::ErrorKind::InvalidInput.into());
-        let pinned_path = CString::new(fd_path(&pinned).as_os_str().as_encoded_bytes())
-            .expect("proc fd paths contain no NUL");
         let argv = std::iter::once(command.get_program())
             .chain(command.get_args())
             .map(|arg| CString::new(arg.as_encoded_bytes()))
@@ -340,25 +320,9 @@ impl ChildProcess {
                     supervisor.start()?;
                 }
 
-                // The pinned descriptor selects the checked inode and is
-                // closed by exec. A shebang interpreter needs the script path
-                // after exec and gets ENOENT with an AT_EMPTY_PATH CLOEXEC fd.
-                libc::syscall(
-                    libc::SYS_execveat,
-                    pinned.as_raw_fd(),
-                    c"".as_ptr(),
-                    argv.as_ptr(),
-                    envp.as_ptr(),
-                    libc::AT_EMPTY_PATH,
-                );
-                let error = errno();
-                if error != libc::ENOENT {
-                    return Err(io::Error::from_raw_os_error(error));
-                }
-                if libc::fcntl(pinned.as_raw_fd(), libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::from_raw_os_error(errno()));
-                }
-                libc::execve(pinned_path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                // Invoke the resolved path directly, including for shebang
+                // scripts. Returning ENOEXEC here avoids the execvp shell fallback.
+                libc::execve(argv.strings[0].as_ptr(), argv.as_ptr(), envp.as_ptr());
                 Err(io::Error::from_raw_os_error(errno()))
             });
         }
@@ -446,9 +410,6 @@ impl Drop for ChildProcess {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     #[test]
@@ -473,27 +434,5 @@ mod tests {
             async_io::block_on(process.shutdown()).unwrap().code(),
             Some(1)
         );
-    }
-
-    #[test]
-    fn executes_the_pinned_script_after_the_original_path_is_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("script");
-        fs::write(&script, "#!/bin/sh\nexit 17\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let pinned = pin_program(&script).unwrap();
-        fs::remove_file(&script).unwrap();
-        fs::write(&script, "#!/bin/sh\nexit 29\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-
-        let launch = LaunchSpec {
-            program: script,
-            args: Vec::new(),
-            cwd: None,
-            pass_env: Vec::new(),
-        };
-        let mut child =
-            ChildProcess::spawn(&launch, dir.path(), Environment::new(), pinned, None).unwrap();
-        assert_eq!(child.reap().unwrap().code(), Some(17));
     }
 }

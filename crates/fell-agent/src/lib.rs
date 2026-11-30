@@ -5,9 +5,9 @@
 mod acp;
 mod events;
 mod harness;
+mod launch_path;
 mod process;
 mod supervisor;
-mod trusted_path;
 mod workspace;
 
 use std::io;
@@ -20,7 +20,8 @@ use futures::channel::{mpsc as async_mpsc, oneshot};
 use serde_json::Value;
 
 pub use events::HostEvents;
-pub use harness::{HarnessId, HarnessPreset, LaunchSpec, resolve_program};
+pub use harness::{HarnessId, HarnessPreset, LaunchSpec};
+pub use launch_path::resolve_program;
 pub use supervisor::{SupervisorSpec, supervisor_main};
 
 /// Configuration for a single ACP session and its Fell MCP server.

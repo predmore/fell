@@ -1,14 +1,10 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fd::OwnedFd;
-use rustix::fs::{Access, AtFlags, CWD, FileType, Mode, accessat, fstat, openat, readlinkat};
-
 use crate::HostError;
-use crate::trusted_path::{NOFOLLOW, TrustedPath, fd_path};
+use crate::launch_path::{resolve_program, validate_program};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessId {
@@ -101,17 +97,21 @@ impl HarnessId {
 
     pub fn resolve(&self) -> Result<LaunchSpec, HostError> {
         let (program, args) = match self {
-            Self::Custom { program, args, .. } => (program.as_str(), args.clone()),
+            Self::Custom { program, args, .. } => {
+                let program = PathBuf::from(program);
+                validate_program(&program)?;
+                (program, args.clone())
+            }
             _ => {
                 let preset = self.preset().expect("built-in harness");
                 (
-                    preset.program,
+                    resolve_program(preset.program)?,
                     preset.args.iter().map(|arg| (*arg).into()).collect(),
                 )
             }
         };
         Ok(LaunchSpec {
-            program: resolve_program(program)?,
+            program,
             args,
             cwd: None,
             pass_env: Vec::new(),
@@ -124,115 +124,11 @@ pub struct LaunchSpec {
     /// Absolute path to a regular executable file.
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// An explicit workspace owned by the current user or root, without
-    /// symlink components, with write access limited to the owner and their
-    /// private group.
-    /// Fell leaves its files untouched.
+    /// An absolute directory owned by the current user or root and without
+    /// world-write permission. Fell follows symlinks and leaves its files untouched.
     pub cwd: Option<PathBuf>,
     /// Additional environment names to copy from Fell at start.
     pub pass_env: Vec<String>,
-}
-
-/// Search PATH followed by common install directories, without shell expansion.
-pub fn resolve_program(name: impl AsRef<Path>) -> Result<PathBuf, HostError> {
-    let name = name.as_ref();
-    if name.as_os_str().as_encoded_bytes().contains(&b'/') {
-        let path = std::path::absolute(name).map_err(HostError::Spawn)?;
-        pin_program(&path)?;
-        return Ok(path);
-    }
-    if name.file_name().is_none() {
-        return Err(HostError::NotFound(name.to_owned()));
-    }
-
-    let mut paths: Vec<_> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        let home = PathBuf::from(home);
-        paths.extend(
-            [".local/bin", ".npm-global/bin", ".bun/bin", ".cargo/bin"].map(|dir| home.join(dir)),
-        );
-    }
-    paths.push(PathBuf::from("/usr/local/bin"));
-
-    let mut refused = None;
-    let trust = TrustedPath::new();
-    for dir in paths {
-        let Ok(directory) = trust.open_directory(&dir, false) else {
-            continue;
-        };
-        let candidate = dir.join(name);
-        match pin_from_dir(&trust, &candidate, directory) {
-            Ok(_) => return Ok(candidate),
-            Err(HostError::NotFound(_)) => {}
-            Err(error) => {
-                refused.get_or_insert(error);
-            }
-        }
-    }
-    Err(refused.unwrap_or_else(|| HostError::NotFound(name.to_owned())))
-}
-
-pub(crate) fn pin_program(path: &Path) -> Result<OwnedFd, HostError> {
-    let trust = TrustedPath::new();
-    let parent = path
-        .parent()
-        .ok_or_else(|| HostError::NotExecutable(path.to_owned()))?;
-    let dir = trust
-        .open_directory(parent, true)
-        .map_err(|error| classify_program_error(path, error))?;
-    pin_from_dir(&trust, path, dir)
-}
-
-fn classify_program_error(path: &Path, error: io::Error) -> HostError {
-    match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
-            HostError::NotFound(path.to_owned())
-        }
-        io::ErrorKind::PermissionDenied => HostError::NotExecutable(path.to_owned()),
-        _ => HostError::Spawn(error),
-    }
-}
-
-fn pin_from_dir(trust: &TrustedPath, path: &Path, mut dir: OwnedFd) -> Result<OwnedFd, HostError> {
-    let mut target = path.to_owned();
-    let classify = |error| classify_program_error(path, error);
-    let refused = || HostError::NotExecutable(path.to_owned());
-    for _ in 0..=40 {
-        let bytes = target.as_os_str().as_encoded_bytes();
-        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
-            return Err(HostError::NotFound(path.to_owned()));
-        }
-        let name = target.file_name().ok_or_else(refused)?;
-        let file =
-            openat(&dir, name, NOFOLLOW, Mode::empty()).map_err(|error| classify(error.into()))?;
-        let stat = fstat(&file).map_err(|error| classify(error.into()))?;
-        if !trust.owns(&stat) {
-            return Err(refused());
-        }
-        match FileType::from_raw_mode(stat.st_mode) {
-            FileType::RegularFile if trust.check_mode(&stat, false) => {
-                // Check execute permission on the inode selected by openat.
-                accessat(CWD, fd_path(&file), Access::EXEC_OK, AtFlags::EACCESS)
-                    .map_err(|error| classify(error.into()))?;
-                return Ok(file);
-            }
-            FileType::Symlink => {
-                // npm and other installers link the program in their bin
-                // directory. Read the pinned link and walk its target's
-                // directories before opening the next inode.
-                let link =
-                    readlinkat(&file, "", Vec::new()).map_err(|error| classify(error.into()))?;
-                let parent = target.parent().ok_or_else(refused)?;
-                target = parent.join(OsStr::from_bytes(link.to_bytes()));
-                let parent = target.parent().ok_or_else(refused)?;
-                dir = trust.open_directory(parent, true).map_err(classify)?;
-            }
-            _ => return Err(refused()),
-        }
-    }
-    Err(refused())
 }
 
 pub(crate) type Environment = BTreeMap<OsString, OsString>;
@@ -256,30 +152,12 @@ pub(crate) fn child_environment(
         }
     }
 
-    let trust = TrustedPath::new();
-    let mut paths: Vec<_> = env
+    let paths = env
         .get(OsStr::new("PATH"))
         .into_iter()
         .flat_map(std::env::split_paths)
-        .filter(|path| trust.open_directory(path, false).is_ok())
-        .collect();
-    // Keep an existing system directory in its original position. Move a
-    // user-owned program directory behind the other PATH entries.
-    if let Ok(dir) = trust.open_directory(program_dir, false) {
-        if fstat(&dir)?.st_uid != 0 {
-            paths.retain(|path| path != program_dir);
-        }
-        if !paths.iter().any(|path| path == program_dir) {
-            paths.push(program_dir.to_owned());
-        }
-    }
-    // An empty PATH searches the current directory. Use a checked system
-    // directory when neither PATH nor the program supplied a safe entry.
-    if paths.is_empty() {
-        let system = PathBuf::from("/usr/bin");
-        trust.open_directory(&system, false)?;
-        paths.push(system);
-    }
+        .filter(|path| path.is_absolute())
+        .chain(std::iter::once(program_dir.to_owned()));
     let path = std::env::join_paths(paths).map_err(io::Error::other)?;
     env.insert("PATH".into(), path);
     Ok((env, ignored))
@@ -389,19 +267,28 @@ mod tests {
     }
 
     #[test]
-    fn filters_path_without_moving_existing_system_directories() {
+    fn drops_only_relative_path_entries_and_appends_the_program_directory() {
         let dir = tempfile::tempdir().unwrap();
         let link = dir.path().join("bin");
         std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+        let missing = dir.path().join("missing");
         let path = std::env::join_paths(
             ["", ".", "relative", "/usr/bin"]
                 .map(Path::new)
                 .into_iter()
-                .chain([link.as_path()]),
+                .chain([link.as_path(), missing.as_path()]),
         )
         .unwrap();
         let parent = [("PATH".into(), path)].into();
         let (env, _) = child_environment(&parent, Path::new("/usr/bin"), &[]).unwrap();
-        assert_eq!(env[OsStr::new("PATH")], "/usr/bin");
+        assert_eq!(
+            std::env::split_paths(&env[OsStr::new("PATH")]).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/usr/bin"),
+                link,
+                missing,
+                PathBuf::from("/usr/bin")
+            ]
+        );
     }
 }

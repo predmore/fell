@@ -62,15 +62,15 @@ fn isolated(name: &str, runtime: bool, test: impl FnOnce(&Path)) {
     } else {
         command.env_remove("XDG_RUNTIME_DIR");
     }
-    if name == "skips_unsafe_search_paths" {
+    if name == "resolves_from_a_symlinked_absolute_search_path" {
         command.current_dir(root.path()).env("HOME", "home").env(
             "PATH",
             std::env::join_paths([
                 PathBuf::new(),
                 PathBuf::from("."),
                 PathBuf::from("relative"),
-                root.path().join("writable/nested"),
-                root.path().join("redirect"),
+                root.path().join("world-writable"),
+                root.path().join("profile/bin"),
                 PathBuf::from("/usr/bin"),
                 root.path().join("safe"),
             ])
@@ -893,72 +893,139 @@ fn dropping_host_cleans_up_if_the_leader_exits_first() {
 #[test]
 fn kills_harness_when_parent_is_sigkilled() {
     isolated("kills_harness_when_parent_is_sigkilled", true, |root| {
-        set_child_subreaper(Some(getpid())).unwrap();
-        let fixture = Fixture::new(
-            root,
-            json!({"ignore_term_and_eof": true, "grandchild": true}),
-        );
-        let mut parent = Command::new(fake_agent())
-            .arg("--parent")
-            .arg(&fixture.script)
-            .arg(&fixture.report)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let fd = OwnedFd::from(parent.stdout.take().unwrap());
-        let mut stdout = BufReader::new(Async::new(fs::File::from(fd)).unwrap());
-        let mut ready = String::new();
-        let arrived = matches!(
-            block_on(select(pin!(stdout.read_line(&mut ready)), Timer::after(GUARD))),
-            Either::Left((Ok(bytes), _)) if bytes != 0
-        );
-        let supervisor = arrived.then(|| {
-            let harness = ready.trim();
-            let grandchild = fixture.boot()["grandchild"].as_u64().unwrap().to_string();
-            let children = fs::read_to_string(format!("/proc/{harness}/task/{harness}/children"))?;
-            let supervisor = children
-                .split_whitespace()
-                .find(|child| *child != grandchild)
-                .ok_or(io::ErrorKind::NotFound)?;
-            Ok::<_, io::Error>((
-                supervisor.parse::<i32>().unwrap(),
-                fs::read(format!("/proc/{supervisor}/cmdline"))?,
-                fs::read(format!("/proc/{supervisor}/environ"))?,
-                fs::read_dir(format!("/proc/{supervisor}/fd"))?
-                    .map(|entry| entry.map(|entry| entry.file_name()))
-                    .collect::<io::Result<Vec<_>>>()?,
-            ))
+        check_parent_death(root, false);
+    });
+}
+
+#[test]
+fn supervisor_survives_main_thread_exit_until_harness_death() {
+    isolated(
+        "supervisor_survives_main_thread_exit_until_harness_death",
+        true,
+        |root| check_parent_death(root, true),
+    );
+}
+
+fn check_parent_death(root: &Path, exit_main_thread: bool) {
+    set_child_subreaper(Some(getpid())).unwrap();
+    let fixture = Fixture::new(
+        root,
+        json!({
+            "ignore_term_and_eof": true,
+            "grandchild": true,
+            "exit_main_thread": exit_main_thread,
+        }),
+    );
+    let mut parent = Command::new(fake_agent())
+        .arg("--parent")
+        .arg(&fixture.script)
+        .arg(&fixture.report)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let fd = OwnedFd::from(parent.stdout.take().unwrap());
+    let mut stdout = BufReader::new(Async::new(fs::File::from(fd)).unwrap());
+    let mut ready = String::new();
+    let arrived = matches!(
+        block_on(select(pin!(stdout.read_line(&mut ready)), Timer::after(GUARD))),
+        Either::Left((Ok(bytes), _)) if bytes != 0
+    );
+    let observation = arrived.then(|| -> io::Result<_> {
+        let harness = ready.trim();
+        let grandchild = fixture.boot()["grandchild"].as_u64().unwrap().to_string();
+        let children = fs::read_to_string(format!("/proc/{harness}/task/{harness}/children"))?;
+        let supervisor = children
+            .split_whitespace()
+            .find(|child| *child != grandchild)
+            .ok_or(io::ErrorKind::NotFound)?;
+        let argv = fs::read(format!("/proc/{supervisor}/cmdline"))?;
+        let environ = fs::read(format!("/proc/{supervisor}/environ"));
+        let fds = fs::read_dir(format!("/proc/{supervisor}/fd")).and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()
         });
-        let kill = parent.kill();
-        parent.wait().unwrap();
-        assert!(arrived, "parent fixture failed to start the harness");
-        kill.unwrap();
-        let harness = Pid::from_raw(ready.trim().parse().unwrap()).unwrap();
-        let grandchild = pid(&fixture.boot()["grandchild"]);
-        let (supervisor, argv, env, fds) = supervisor.unwrap().unwrap();
-        assert!(
-            argv.split(|byte| *byte == 0)
-                .any(|arg| arg == b"--supervisor")
-        );
-        assert!(env.is_empty());
-        assert!(
+        let survived = if exit_main_thread {
+            fs::write(fixture.script.with_extension("exit-main-thread"), "")?;
+            matches!(
+                block_on(select(
+                    pin!(wait_for_supervisor_after_thread_exit(harness, supervisor)),
+                    Timer::after(GUARD),
+                )),
+                Either::Left((Ok(true), _))
+            )
+        } else {
+            true
+        };
+        Ok((
+            supervisor.parse::<i32>().unwrap(),
+            argv,
+            environ,
+            fds,
+            survived,
+        ))
+    });
+    let kill = parent.kill();
+    parent.wait().unwrap();
+    assert!(arrived, "parent fixture failed to start the harness");
+    kill.unwrap();
+    let harness = Pid::from_raw(ready.trim().parse().unwrap()).unwrap();
+    let grandchild = pid(&fixture.boot()["grandchild"]);
+    let (supervisor, argv, environ, fds, survived) = observation.unwrap().unwrap();
+    let supervisor = Pid::from_raw(supervisor).unwrap();
+    let statuses = [harness, grandchild, supervisor].map(wait_for_adopted);
+
+    assert!(
+        survived,
+        "the supervisor did not wait past main thread exit"
+    );
+    let mut argv = argv.split(|byte| *byte == 0);
+    assert_eq!(argv.next(), Some(b"/proc/self/exe".as_slice()));
+    assert_eq!(argv.next(), Some(b"--supervisor".as_slice()));
+    // Reading these proc files requires ptrace access to a non-dumpable
+    // process. Privileged runners can also inspect the environment and fds.
+    match environ {
+        Ok(env) => assert!(env.is_empty()),
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+    }
+    match fds {
+        Ok(fds) => assert!(
             fds.iter()
                 .all(|fd| ["0", "1", "2"].iter().any(|n| fd == *n)),
             "{fds:?}"
-        );
-        assert_eq!(
-            wait_for_adopted(harness).terminating_signal(),
-            Some(Signal::KILL.as_raw())
-        );
-        assert_eq!(
-            wait_for_adopted(grandchild).terminating_signal(),
-            Some(Signal::KILL.as_raw())
-        );
-        assert_eq!(
-            wait_for_adopted(Pid::from_raw(supervisor).unwrap()).terminating_signal(),
-            Some(Signal::KILL.as_raw())
-        );
-    });
+        ),
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+    }
+    assert_eq!(
+        statuses.map(|status| status.terminating_signal()),
+        [Some(Signal::KILL.as_raw()); 3]
+    );
+}
+
+async fn wait_for_supervisor_after_thread_exit(
+    harness: &str,
+    supervisor: &str,
+) -> io::Result<bool> {
+    let leader_status = format!("/proc/{harness}/task/{harness}/status");
+    let supervisor_status = format!("/proc/{supervisor}/status");
+    let parent_death_signal = 1u64 << (Signal::USR1.as_raw() - 1);
+    loop {
+        let leader = fs::read_to_string(&leader_status)?;
+        let supervisor = fs::read_to_string(&supervisor_status)?;
+        if supervisor.contains("State:\tZ") {
+            return Ok(false);
+        }
+        let pending = supervisor
+            .lines()
+            .filter_map(|line| line.strip_prefix("ShdPnd:\t"))
+            .any(|mask| u64::from_str_radix(mask, 16).unwrap() & parent_death_signal != 0);
+        // The main thread is a zombie only after the kernel reparented the
+        // supervisor and sent PDEATHSIG. The supervisor must consume it and sleep again.
+        if leader.contains("State:\tZ") && supervisor.contains("State:\tS") && !pending {
+            return Ok(true);
+        }
+        Timer::after(Duration::from_millis(10)).await;
+    }
 }
 
 #[test]
@@ -995,9 +1062,9 @@ fn reports_missing_and_non_executable_programs() {
 }
 
 #[test]
-fn rejects_writable_executables_and_symlink_targets() {
+fn rejects_world_writable_executables_and_symlink_targets() {
     isolated(
-        "rejects_writable_executables_and_symlink_targets",
+        "rejects_world_writable_executables_and_symlink_targets",
         true,
         |root| {
             let fixture = Fixture::new(root, json!({}));
@@ -1006,11 +1073,11 @@ fn rejects_writable_executables_and_symlink_targets() {
             fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
             symlink(&program, &link).unwrap();
 
-            for (candidate, mode) in [(&program, 0o777), (&link, 0o777), (&program, 0o1700)] {
-                fs::set_permissions(&program, fs::Permissions::from_mode(mode)).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).unwrap();
+            for candidate in [&program, &link] {
                 assert!(
                     matches!(resolve_program(candidate), Err(HostError::NotExecutable(path)) if path == *candidate),
-                    "accepted {} with mode {mode:o}",
+                    "accepted world-writable {}",
                     candidate.display()
                 );
 
@@ -1019,7 +1086,7 @@ fn rejects_writable_executables_and_symlink_targets() {
                 let (_host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
                 assert!(
                     matches!(next(&mut events), HostEvent::Error(HostError::NotExecutable(path)) if path == *candidate),
-                    "launched {} with mode {mode:o}",
+                    "launched world-writable {}",
                     candidate.display()
                 );
             }
@@ -1050,54 +1117,94 @@ fn resolves_a_preset_from_home_then_uses_its_executable_link() {
 }
 
 #[test]
-fn skips_unsafe_search_paths() {
-    isolated("skips_unsafe_search_paths", true, |root| {
-        for dir in ["relative", "writable/nested", "safe", "home/.local/bin"] {
-            fs::create_dir_all(root.join(dir)).unwrap();
-            symlink(fake_agent(), root.join(dir).join("codex-acp")).unwrap();
-        }
-        fs::set_permissions(root.join("writable"), fs::Permissions::from_mode(0o777)).unwrap();
-        symlink(root.join("safe"), root.join("redirect")).unwrap();
-        symlink(fake_agent(), root.join("codex-acp")).unwrap();
-        let safe = root.join("safe/codex-acp");
-        assert_eq!(resolve_program("codex-acp").unwrap(), safe);
+fn resolves_from_a_symlinked_absolute_search_path() {
+    isolated(
+        "resolves_from_a_symlinked_absolute_search_path",
+        true,
+        |root| {
+            for dir in ["relative", "world-writable", "install/bin"] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            symlink(fake_agent(), root.join("codex-acp")).unwrap();
+            symlink(fake_agent(), root.join("relative/codex-acp")).unwrap();
+            let writable = root.join("world-writable/codex-acp");
+            fs::write(&writable, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+            symlink(root.join("install"), root.join("profile")).unwrap();
+            let installed = root.join("profile/bin/codex-acp");
+            symlink(fake_agent(), &installed).unwrap();
 
-        let fixture = Fixture::new(root, json!({}));
-        let mut launch = fixture.launch();
-        let indirect = root.join("safe/indirect");
-        symlink("../writable/nested/codex-acp", &indirect).unwrap();
-        for program in [
-            root.join("writable/nested/codex-acp"),
-            root.join("redirect/codex-acp"),
-            indirect,
-        ] {
-            launch.program = program;
-            let (_host, mut events) = AcpHost::start(launch.clone(), fixture.session()).unwrap();
+            assert_eq!(resolve_program("codex-acp").unwrap(), installed);
+            fs::remove_file(&installed).unwrap();
+            fs::remove_file(&writable).unwrap();
             assert!(
-                matches!(next(&mut events), HostEvent::Error(HostError::NotExecutable(path)) if path == launch.program)
+                matches!(resolve_program("codex-acp"), Err(HostError::NotFound(path)) if path == Path::new("codex-acp"))
             );
-        }
-        // Exercise the descriptor-backed shebang fallback with the filtered PATH.
-        let script = root.join("safe/wrapper");
-        fs::write(&script, "#!/bin/sh\nexec \"$@\"\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        launch.program = script;
-        launch
-            .args
-            .insert(0, fake_agent().into_os_string().into_string().unwrap());
-        let (mut host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
-        started(&mut events);
-        let boot = fixture.boot();
-        let path = boot["environment"]["path"].as_str().unwrap();
-        assert_eq!(
-            std::env::split_paths(path).collect::<Vec<_>>(),
-            [PathBuf::from("/usr/bin"), root.join("safe")]
-        );
-        clean_exit(&mut host, &mut events);
+        },
+    );
+}
 
-        fs::remove_file(safe).unwrap();
+#[test]
+fn launches_group_writable_binary_and_shim_with_its_real_path() {
+    isolated(
+        "launches_group_writable_binary_and_shim_with_its_real_path",
+        true,
+        |root| {
+            let bin = root.join("agent bin");
+            fs::create_dir(&bin).unwrap();
+            let program = bin.join("agent");
+            fs::copy(fake_agent(), &program).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o775)).unwrap();
+            let shim = bin.join("shim");
+            fs::write(
+                &shim,
+                "#!/bin/sh\nexec \"$(dirname \"$0\")/agent\" \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o775)).unwrap();
+
+            let fixture = Fixture::new(root, json!({}));
+            for candidate in [program, shim] {
+                let mut launch = fixture.launch();
+                launch.program = resolve_program(&candidate).unwrap();
+                let (mut host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
+                started(&mut events);
+                let boot = fixture.boot();
+                let path = boot["environment"]["path"].as_str().unwrap();
+                assert_eq!(
+                    std::env::split_paths(path).collect::<Vec<_>>(),
+                    [
+                        PathBuf::from("/usr/bin"),
+                        PathBuf::from("/bin"),
+                        bin.clone()
+                    ]
+                );
+                clean_exit(&mut host, &mut events);
+            }
+        },
+    );
+}
+
+#[test]
+fn rejects_an_executable_owned_by_another_uid() {
+    if !rustix::process::geteuid().is_root() {
+        return;
+    }
+    isolated("rejects_an_executable_owned_by_another_uid", true, |root| {
+        let fixture = Fixture::new(root, json!({}));
+        let program = root.join("other-agent");
+        fs::copy(fake_agent(), &program).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::chown(&program, Some(65_534), None).unwrap();
+
         assert!(
-            matches!(resolve_program("codex-acp"), Err(HostError::NotFound(path)) if path == Path::new("codex-acp"))
+            matches!(resolve_program(&program), Err(HostError::NotExecutable(path)) if path == program)
+        );
+        let mut launch = fixture.launch();
+        launch.program = program.clone();
+        let (_host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
+        assert!(
+            matches!(next(&mut events), HostEvent::Error(HostError::NotExecutable(path)) if path == program)
         );
     });
 }
@@ -1345,20 +1452,19 @@ fn refuses_symlinked_runtime_directories() {
 fn refuses_unsafe_configured_workspaces() {
     isolated("refuses_unsafe_configured_workspaces", true, |root| {
         let fixture = Fixture::new(root, json!({}));
-        let actual = root.join("actual");
-        let linked = root.join("linked");
         let writable = root.join("writable");
         let sticky = root.join("sticky");
-        fs::create_dir_all(actual.join("nested")).unwrap();
-        symlink(&actual, &linked).unwrap();
+        let file = root.join("file");
+        fs::write(&file, "").unwrap();
         for (dir, mode) in [(&writable, 0o777), (&sticky, 0o1777)] {
             fs::create_dir(dir).unwrap();
             fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
         }
 
         for (cwd, reason) in [
-            (linked.join("nested"), "is a symlink"),
-            (linked, "is a symlink"),
+            (PathBuf::from("."), "must be an absolute path"),
+            (root.join("missing"), "No such file or directory"),
+            (file, "not a directory"),
             (writable, "must not be world-writable"),
             (sticky, "must not be world-writable"),
         ] {
@@ -1384,20 +1490,22 @@ fn refuses_unsafe_configured_workspaces() {
 fn configured_workspaces_keep_their_contents() {
     isolated("configured_workspaces_keep_their_contents", true, |root| {
         let fixture = Fixture::new(root, json!({}));
-        for mode in [0o700, 0o755] {
-            let cwd = root.join(format!("work-{mode:o}"));
-            fs::create_dir(&cwd).unwrap();
-            fs::set_permissions(&cwd, fs::Permissions::from_mode(mode)).unwrap();
+        let actual = root.join("actual");
+        let linked = root.join("linked");
+        fs::create_dir(&actual).unwrap();
+        fs::set_permissions(&actual, fs::Permissions::from_mode(0o775)).unwrap();
+        symlink(&actual, &linked).unwrap();
+        let contents = actual.join("AGENTS.md");
+        fs::write(&contents, "my instructions").unwrap();
 
-            let mut launch = fixture.launch();
-            launch.cwd = Some(cwd.clone());
-            let (mut host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
-            started(&mut events);
-            assert_eq!(fixture.boot()["cwd"], json!(cwd));
-            assert_eq!(fixture.records("new").last().unwrap()["cwd"], json!(cwd));
-            assert!(fs::read_dir(&cwd).unwrap().next().is_none());
-            clean_exit(&mut host, &mut events);
-            assert!(fs::read_dir(&cwd).unwrap().next().is_none());
-        }
+        let mut launch = fixture.launch();
+        launch.cwd = Some(linked.clone());
+        let (mut host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
+        started(&mut events);
+        assert_eq!(fixture.boot()["cwd"], json!(actual));
+        assert_eq!(fixture.records("new").last().unwrap()["cwd"], json!(linked));
+        clean_exit(&mut host, &mut events);
+        assert_eq!(fs::read_to_string(contents).unwrap(), "my instructions");
+        assert_eq!(fs::read_dir(actual).unwrap().count(), 1);
     });
 }

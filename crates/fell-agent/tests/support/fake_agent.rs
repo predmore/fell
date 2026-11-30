@@ -1,6 +1,6 @@
 //! Scripted ACP fixture. Build with --features test-agent for integration tests.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -34,6 +34,7 @@ struct Script {
     startup_stderr: usize,
     ignore_term_and_eof: bool,
     grandchild: bool,
+    exit_main_thread: bool,
     turns: Vec<Vec<Action>>,
 }
 
@@ -109,7 +110,7 @@ fn main() -> sdk::Result<()> {
     let report = Report::open(args.next().expect("report path"));
     let script_path = PathBuf::from(first);
     let script: Script = serde_json::from_reader(File::open(&script_path).unwrap()).unwrap();
-    let _signals = script.ignore_term_and_eof.then(ignore_term);
+    let signals = script.ignore_term_and_eof.then(ignore_term);
     let grandchild = script.grandchild.then(start_grandchild);
     report.log(
         "boot",
@@ -127,6 +128,21 @@ fn main() -> sdk::Result<()> {
         }),
     );
 
+    if script.exit_main_thread {
+        let gate = script_path.with_extension("exit-main-thread");
+        std::thread::spawn(move || run(script, report, script_path, signals));
+        async_io::block_on(wait_for_gate(&gate));
+        exit_current_thread();
+    }
+    run(script, report, script_path, signals)
+}
+
+fn run(
+    script: Script,
+    report: Report,
+    script_path: PathBuf,
+    _signals: Option<async_signal::Signals>,
+) -> sdk::Result<()> {
     let ignore_eof = script.ignore_term_and_eof;
     if script.startup_stderr != 0 {
         write_stderr(script.startup_stderr);
@@ -136,6 +152,15 @@ fn main() -> sdk::Result<()> {
         park_forever();
     }
     result
+}
+
+#[allow(unsafe_code)]
+fn exit_current_thread() -> ! {
+    // SAFETY: The Linux exit syscall terminates only this thread. The worker
+    // owns the ACP state. Using the syscall avoids unwinding Rust frames
+    // through pthread_exit and still delivers the kernel's parent-death signal.
+    unsafe { libc::syscall(libc::SYS_exit, 0) };
+    unreachable!("the thread exit syscall returned")
 }
 
 fn ignore_term() -> async_signal::Signals {
@@ -184,7 +209,6 @@ fn parent_mode(script: String, report: String) -> sdk::Result<()> {
             store: None,
             rules: "rules".into(),
             supervisor: Some(SupervisorSpec {
-                program: "/proc/self/exe".into(),
                 subcommand: Some("--supervisor".into()),
             }),
         },

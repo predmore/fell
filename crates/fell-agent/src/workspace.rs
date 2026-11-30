@@ -1,7 +1,7 @@
-use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -11,7 +11,7 @@ use rustix::process::geteuid;
 use tempfile::TempDir;
 
 use crate::harness::Environment;
-use crate::trusted_path::{TrustedPath, fd_path};
+use crate::launch_path::check_owner_and_mode;
 
 const DIRECTORY: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
@@ -21,16 +21,13 @@ const PRIVATE: Mode = Mode::from_raw_mode(0o700);
 
 pub(crate) struct Workspace {
     pub(crate) path: PathBuf,
-    directory: WorkspaceDirectory,
+    private: Option<PrivateWorkspace>,
 }
 
-enum WorkspaceDirectory {
-    Configured(OwnedFd),
-    Private {
-        // TempDir resolves its path through the open parent. Drop it before the FD.
-        folder: TempDir,
-        _parent: OwnedFd,
-    },
+struct PrivateWorkspace {
+    // TempDir resolves its path through the open parent. Drop it before the FD.
+    folder: TempDir,
+    _parent: OwnedFd,
 }
 
 impl Workspace {
@@ -59,16 +56,22 @@ impl Workspace {
             ),
         };
 
-        if anchor.components().any(|part| part == Component::ParentDir) {
+        if !anchor.is_absolute() || anchor.components().any(|part| part == Component::ParentDir) {
             return Err(refuse(&anchor));
         }
         let is_runtime_dir = variable(environment, "XDG_RUNTIME_DIR").is_some();
-        let anchor_fd = TrustedPath::new().open_directory(&anchor, !is_runtime_dir)?;
+        let anchor_fd = sys::open(&anchor, DIRECTORY, Mode::empty())?;
+        let stat = sys::fstat(&anchor_fd)?;
         if is_runtime_dir {
-            let stat = sys::fstat(&anchor_fd)?;
             if stat.st_uid != uid || stat.st_mode & 0o022 != 0 {
                 return Err(refuse(&anchor));
             }
+        } else if (stat.st_uid != 0 && stat.st_uid != uid)
+            || (stat.st_mode & 0o022 != 0 && stat.st_mode & 0o1000 == 0)
+        {
+            // A shared temporary directory needs the sticky bit to protect
+            // the user-owned Fell directory from replacement.
+            return Err(refuse(&anchor));
         }
 
         let fell = private_child(&anchor_fd, &name, uid)?;
@@ -93,37 +96,42 @@ impl Workspace {
         let path = anchor.join(name).join("agent").join(session_name);
         Ok(Self {
             path,
-            directory: WorkspaceDirectory::Private {
+            private: Some(PrivateWorkspace {
                 folder,
                 _parent: agent,
-            },
+            }),
         })
     }
 
     fn configured(cwd: &Path) -> io::Result<Self> {
-        let path = std::path::absolute(cwd)?;
-        let dir = TrustedPath::new().open_directory(&path, false)?;
-        sys::accessat(CWD, fd_path(&dir), Access::EXEC_OK, AtFlags::EACCESS)?;
+        if !cwd.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "must be an absolute path",
+            ));
+        }
+        let metadata = fs::metadata(cwd)?;
+        if !metadata.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        check_owner_and_mode(&metadata)?;
+        sys::accessat(CWD, cwd, Access::EXEC_OK, AtFlags::EACCESS)?;
         Ok(Self {
-            path,
-            directory: WorkspaceDirectory::Configured(dir),
+            path: cwd.to_owned(),
+            private: None,
         })
     }
 
-    pub(crate) fn spawn_dir(&self) -> Cow<'_, Path> {
-        match &self.directory {
-            // Command changes directory before exec closes the descriptor.
-            WorkspaceDirectory::Configured(dir) => Cow::Owned(fd_path(dir)),
-            WorkspaceDirectory::Private { .. } => Cow::Borrowed(&self.path),
-        }
-    }
-
     pub(crate) fn close(self) -> io::Result<()> {
-        if let WorkspaceDirectory::Private { folder, _parent } = self.directory {
+        if let Some(PrivateWorkspace { folder, _parent }) = self.private {
             folder.close()?;
         }
         Ok(())
     }
+}
+
+fn fd_path(fd: &OwnedFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
 
 fn variable<'a>(environment: &'a Environment, name: &str) -> Option<&'a Path> {

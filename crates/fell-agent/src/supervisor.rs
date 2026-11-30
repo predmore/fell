@@ -1,36 +1,25 @@
 use std::ffi::{CString, OsStr};
 use std::io;
-use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use rustix::process::{Pid, Signal, getppid, kill_process_group, set_parent_process_death_signal};
 
 const READY: libc::c_int = 3;
 
-/// A trusted host executable implementing [supervisor_main]. The host may
-/// select it with an optional subcommand, such as `fell agent-supervisor`.
+/// Run [supervisor_main] in a new instance of the current host executable.
 #[derive(Debug, Clone)]
 pub struct SupervisorSpec {
-    /// Absolute path to the supervisor executable.
-    pub program: PathBuf,
+    /// The host's dispatch argument, such as `agent-supervisor`.
     pub subcommand: Option<String>,
 }
 
 pub(crate) struct PreparedSupervisor {
-    program: CString,
     subcommand: Option<CString>,
 }
 
 impl PreparedSupervisor {
     pub(crate) fn new(spec: &SupervisorSpec) -> io::Result<Self> {
-        if !spec.program.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the agent supervisor needs an absolute path",
-            ));
-        }
         Ok(Self {
-            program: CString::new(spec.program.as_os_str().as_encoded_bytes())?,
             subcommand: spec
                 .subcommand
                 .as_ref()
@@ -92,7 +81,8 @@ impl PreparedSupervisor {
             number /= 10;
         }
         let pid = digits[start..].as_ptr().cast();
-        let mut argv = [self.program.as_ptr(), pid, null(), null()];
+        let program = c"/proc/self/exe";
+        let mut argv = [program.as_ptr(), pid, null(), null()];
         if let Some(subcommand) = &self.subcommand {
             argv[1] = subcommand.as_ptr();
             argv[2] = pid;
@@ -110,7 +100,7 @@ impl PreparedSupervisor {
             if moved < 0 || !close_inherited_fds() {
                 libc::_exit(1);
             }
-            libc::execve(self.program.as_ptr(), argv.as_ptr(), env.as_ptr());
+            libc::execve(program.as_ptr(), argv.as_ptr(), env.as_ptr());
             libc::_exit(1);
         }
     }
@@ -127,14 +117,11 @@ fn close_inherited_fds() -> bool {
         if libc::syscall(libc::SYS_close_range, (READY + 1) as u32, u32::MAX, 0u32) == 0 {
             return true;
         }
-        if errno() != libc::ENOSYS {
-            return false;
-        }
         let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
         if libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) < 0 {
             return false;
         }
-        let end = limit.assume_init().rlim_max.min(libc::c_int::MAX as _) as libc::c_int;
+        let end = limit.assume_init().rlim_cur.min(65_536) as libc::c_int;
         for fd in READY + 1..end {
             libc::close(fd);
         }
@@ -179,6 +166,7 @@ pub fn supervisor_main(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> ! {
         if libc::sigprocmask(libc::SIG_BLOCK, &signals, null_mut()) < 0
             || libc::sigaction(libc::SIGUSR1, &action, null_mut()) < 0
             || set_parent_process_death_signal(Some(Signal::USR1)).is_err()
+            || libc::prctl(libc::PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) < 0
         {
             libc::_exit(1);
         }
@@ -189,9 +177,15 @@ pub fn supervisor_main(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> ! {
             let byte = 1u8;
             let count = libc::write(READY, (&byte as *const u8).cast(), 1);
             libc::close(READY);
-            if count == 1 {
-                while libc::sigwaitinfo(&signals, null_mut()) < 0 && errno() == libc::EINTR {}
-            } else if getppid() == Some(leader) {
+            if count != 1 && getppid() == Some(leader) {
+                libc::_exit(1);
+            }
+        }
+        // Linux sends PDEATHSIG when the parent thread exits, even if another
+        // thread in the harness still lives. In that case the parent PID stays
+        // the same and Linux will notify us again when the process dies.
+        while getppid() == Some(leader) {
+            if libc::sigwaitinfo(&signals, null_mut()) < 0 && errno() != libc::EINTR {
                 libc::_exit(1);
             }
         }
