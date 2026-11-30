@@ -722,3 +722,47 @@ fn a_launch_error_before_start_means_it_cant_start() {
         HostState::Failed(_)
     ));
 }
+
+#[test]
+fn up_takes_a_queued_message_back_with_its_chips() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    let ada = Chip::Thread {
+        id: "t1".into(),
+        subject: "Q3 numbers".into(),
+    };
+    let on_ada = Context {
+        chip: Some(ada.clone()),
+        ..Context::default()
+    };
+    panel.key(text("and Bo"), &on_ada, now);
+    panel.key(enter(), &on_ada, now);
+    assert!(panel.session().unwrap().queue.is_some());
+    // Moved to another thread, then took the message back to edit.
+    let on_other = Context {
+        chip: Some(Chip::Thread {
+            id: "t2".into(),
+            subject: "Lunch".into(),
+        }),
+        ..Context::default()
+    };
+    panel.key(Key::Up, &on_other, now);
+    assert_eq!(panel.prompt.text(), "and Bo");
+    assert_eq!(panel.chips(&on_other), [ada]);
+}
+
+#[test]
+fn an_answered_card_says_what_was_decided() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    shell_card(&mut panel, now);
+    press(&mut panel, Key::Escape, now);
+    press(&mut panel, text("k"), now);
+    let armed = now + ARMING;
+    press(&mut panel, text("y"), armed);
+    assert!(panel.session().unwrap().items.iter().any(|item| matches!(
+        item,
+        Item::Permission(card) if card.outcome == Some(CardOutcome::Chosen("Allowed once".into()))
+    )));
+}

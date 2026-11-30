@@ -1177,6 +1177,7 @@ impl Inbox {
                 .into_any_element()
             }
         };
+        let has_prompt = panel.has_prompt();
         let state_card = panel.session().and_then(|session| {
             state_card(
                 theme,
@@ -1184,9 +1185,17 @@ impl Inbox {
                 cursor,
                 self.agent.stderr_open,
                 self.agent.hosts.get(&session.account),
-                !self.agent.items.is_empty(),
+                // A rule only between the card and a transcript above it.
+                has_prompt && !self.agent.items.is_empty(),
             )
         });
+        // With no prompt below to anchor it, a state card sits at the top,
+        // where the harness list it came from was.
+        let (top_card, bottom_card) = if has_prompt {
+            (None, state_card)
+        } else {
+            (state_card, None)
+        };
         let chip = panel.chip(&self.agent_context());
         let prompt = panel
             .session()
@@ -1270,8 +1279,11 @@ impl Inbox {
                             &entity,
                         ))
                     })
+                    // With no prompt below to anchor it, a state card sits at
+                    // the top, where the harness list it came from was.
+                    .children(top_card)
                     .child(body)
-                    .children(state_card)
+                    .children(bottom_card)
                     .children(prompt),
             )
             .into_any_element();
@@ -1312,7 +1324,9 @@ impl Inbox {
         // Widths are estimated from the UI font; nothing is ever clipped.
         let char_px = theme.ui_px * 0.58;
         let text_px = |text: &str| text.chars().count() as f32 * char_px + 10.;
-        const BUTTON_PX: f32 = 24.;
+        // A button and the header's 10 px gap before it. Each text part's
+        // estimate already carries its own gap.
+        const BUTTON_PX: f32 = 24. + 10.;
         let avail = width - SPLITTER_PX - 2. * PAD_PX;
         let current_mode = panel.session().and_then(|session| {
             let id = session.mode.as_ref()?;
@@ -1329,7 +1343,8 @@ impl Inbox {
         // in the warning colour: Fell can only gate what the harness asks.
         // The name, its state, `+` and × always stay; a bypassing mode
         // stays too, shortened to the room they leave.
-        let fixed = text_px(&label) + state.map_or(0., text_px) + 2. * BUTTON_PX;
+        // The spacer's gap counts too.
+        let fixed = text_px(&label) + state.map_or(0., text_px) + 2. * BUTTON_PX + 10.;
         let bypass = current_mode
             .filter(|mode| skips_prompts(mode))
             // `fit` counts narrower glyphs than the header's estimate, so
@@ -1337,8 +1352,10 @@ impl Inbox {
             .map(|mode| {
                 // The whole name, else its first word ("Bypass"), never a
                 // word cut in half.
-                let room = avail - fixed - 10.;
-                if text_px(&mode.name) <= room {
+                // A tenth spare on top of the estimate: the marker is the
+                // one part that must never clip.
+                let room = avail - fixed;
+                if text_px(&format!("{} ·", mode.name)) * 1.1 <= room {
                     mode.name.clone()
                 } else {
                     mode.name
@@ -1348,7 +1365,10 @@ impl Inbox {
                         .to_owned()
                 }
             });
-        let fixed = fixed + bypass.as_deref().map_or(0., text_px);
+        let fixed = fixed
+            + bypass
+                .as_deref()
+                .map_or(0., |name| text_px(&format!("{name} ·")) * 1.1);
         let mode_name = current_mode
             .filter(|_| bypass.is_none())
             .map(|mode| mode.name.clone());
@@ -1421,13 +1441,17 @@ impl Inbox {
             .children(bypass.map(|mode| {
                 let tone =
                     crate::theme::ensure_all(theme.draft_pending_mark, &[theme.background], 4.5);
+                // Separated from the scopes as the mode is ("Default mode ·").
+                let text = if scopes.is_some() {
+                    format!("{mode} ·")
+                } else {
+                    mode
+                };
                 div()
-                    .flex_shrink()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .flex_none()
                     .whitespace_nowrap()
                     .text_color(rgb(tone))
-                    .child(mode)
+                    .child(text)
             }))
             .children(mode.map(|mode| {
                 div()
@@ -1624,7 +1648,10 @@ fn render_item(
     let Some(item) = items.get(ix).map(|item| &**item) else {
         return div().into_any_element();
     };
-    let on = matches!(cursor, Some(Cursor::Item(at)) if at == ix);
+    // A waiting permission card shows focus with its own ring; one marker
+    // per state, so no cursor bar beside it too.
+    let on = matches!(cursor, Some(Cursor::Item(at)) if at == ix)
+        && !matches!(item, Item::Permission(card) if card.waiting());
     let body = match item {
         Item::User { text, chips } => div()
             .flex()
@@ -1896,7 +1923,9 @@ fn permission_card(
         // The decision first; the command is what shortens.
         let (mark, color, word) = match outcome {
             // A decision, not a result: a quiet mark, not a tool's green ✓.
-            CardOutcome::Chosen(name) if name.to_lowercase().contains("allow") => {
+            CardOutcome::Chosen(name)
+                if name.starts_with("Allowed") || name == "Always allowed" =>
+            {
                 ("✓", theme.dimmed, name.clone())
             }
             CardOutcome::Chosen(name) => ("✗", theme.dimmed, name.clone()),
@@ -2076,6 +2105,9 @@ fn fit(theme: &Theme, text: &str, room: f32) -> String {
         text.to_owned()
     } else {
         let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+        // "q3." + "…" would read as four dots.
+        let kept = cut.trim_end_matches(['.', ' ']).len();
+        cut.truncate(kept);
         cut.push('…');
         cut
     }
@@ -2387,18 +2419,19 @@ fn skips_prompts(mode: &fell_agent::Mode) -> bool {
 /// "r checks again" and the next phrase rather than inside one.
 fn keys_line(theme: &Theme, keys: &str) -> gpui::Div {
     let phrases: Vec<&str> = keys.split(" · ").collect();
-    let last = phrases.len().saturating_sub(1);
     div()
         .flex()
         .flex_row()
         .flex_wrap()
         .gap_x(px(4.))
         .text_color(rgb(theme.dimmed))
+        // The dot leads each later phrase, so a wrapped line starts with
+        // "· r checks again" rather than one ending in a dangling dot.
         .children(phrases.into_iter().enumerate().map(|(ix, phrase)| {
-            div().child(if ix < last {
-                format!("{phrase} ·")
-            } else {
+            div().child(if ix == 0 {
                 phrase.to_owned()
+            } else {
+                format!("· {phrase}")
             })
         }))
 }
@@ -2549,7 +2582,7 @@ fn prompt_area(
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
                             drop_chip.update(cx, |inbox, cx| {
-                                inbox.session.agent_panel.chip_dropped = true;
+                                inbox.session.agent_panel.drop_chip();
                                 cx.notify();
                             });
                         })

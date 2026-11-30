@@ -158,6 +158,9 @@ pub struct Panel {
     arrived: Option<Instant>,
     /// The chip was removed for the next message.
     pub chip_dropped: bool,
+    /// Chips taken back with a queued message (`Up`): they were captured
+    /// when it was first sent, so they stay with it.
+    held_chips: Option<Vec<Chip>>,
     /// Where the cursor was before a pinned block took it.
     before_grants: Option<Cursor>,
 }
@@ -378,21 +381,34 @@ impl Panel {
         self.place(back.unwrap_or(Cursor::Prompt), now);
     }
 
-    /// The chip for the next message, unless the user removed it.
-    pub fn chip(&self, context: &Context) -> Option<Chip> {
-        if self.chip_dropped {
-            None
-        } else {
-            context.chip.clone()
+    /// The chips for the next message: those taken back with a queued
+    /// message, else the live one unless the user removed it.
+    pub fn chips(&self, context: &Context) -> Vec<Chip> {
+        match &self.held_chips {
+            Some(held) => held.clone(),
+            None if self.chip_dropped => Vec::new(),
+            None => context.chip.clone().into_iter().collect(),
         }
+    }
+
+    /// The chip shown above the prompt.
+    pub fn chip(&self, context: &Context) -> Option<Chip> {
+        self.chips(context).into_iter().next()
+    }
+
+    /// The chip's ×, or `Backspace` at the start of an empty prompt.
+    pub fn drop_chip(&mut self) {
+        self.chip_dropped = true;
+        self.held_chips = None;
     }
 
     /// Send what the prompt holds: now, or queued behind a running turn or
     /// a starting harness.
     fn send(&mut self, context: &Context, steer: bool) -> Vec<Effect> {
-        let chips: Vec<Chip> = self.chip(context).into_iter().collect();
+        let chips = self.chips(context);
         let text = self.prompt.take();
         self.chip_dropped = false;
+        self.held_chips = None;
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
@@ -547,8 +563,11 @@ impl Panel {
                 self.prompt.normal_mode();
             }
             Key::Backspace => {
-                if !self.prompt.backspace() && self.prompt.is_empty() && context.chip.is_some() {
-                    self.chip_dropped = true;
+                if !self.prompt.backspace()
+                    && self.prompt.is_empty()
+                    && !self.chips(context).is_empty()
+                {
+                    self.drop_chip();
                 }
             }
             Key::Ctrl('w') => self.prompt.delete_word(),
@@ -561,6 +580,7 @@ impl Panel {
                         self.session_mut().and_then(|session| session.queue.take())
                 {
                     self.prompt.restore(&queued.text);
+                    self.held_chips = Some(queued.chips);
                 } else if !self.prompt.vertical(false) {
                     return self.up_from_prompt(now);
                 }
@@ -808,7 +828,15 @@ impl Panel {
                     .options
                     .iter()
                     .find(|choice| Some(&choice.id) == option.as_ref())
-                    .map(|choice| choice.name.clone()),
+                    // What was decided, in the past tense: the harness's
+                    // option label reads like a button once answered.
+                    .map(|choice| match choice.kind {
+                        PermissionKind::AllowOnce => "Allowed once".to_owned(),
+                        PermissionKind::AllowAlways => "Always allowed".to_owned(),
+                        PermissionKind::RejectOnce => "Denied".to_owned(),
+                        PermissionKind::RejectAlways => "Always denied".to_owned(),
+                        PermissionKind::Other => choice.name.clone(),
+                    }),
                 _ => None,
             })
         });
