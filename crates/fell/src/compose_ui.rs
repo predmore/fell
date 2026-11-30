@@ -308,15 +308,30 @@ struct QuoteReveal {
     to: f32,
     duration: Duration,
     transition: Transition,
+    /// Opening a quote that has not been laid out yet: it holds at `from`
+    /// until a frame has measured it, and starts on the next.
+    waiting: bool,
 }
 
 impl QuoteReveal {
     fn running(self, now: Instant) -> bool {
-        self.transition.running(now)
+        self.waiting || self.transition.running(now)
     }
 
+    /// The panel's share of its natural height, eased out.
     fn fraction(self, now: Instant) -> f32 {
+        if self.waiting {
+            return self.from;
+        }
         motion::lerp(self.from, self.to, self.transition.progress(now))
+    }
+
+    /// The content's opacity: closing fades on the gentler exit curve.
+    fn opacity(self, now: Instant) -> f32 {
+        if self.waiting || self.to > self.from {
+            return self.fraction(now);
+        }
+        self.from * motion::fade_out(self.transition.linear(now))
     }
 }
 
@@ -430,6 +445,9 @@ pub struct ComposeView {
     /// How far open the quote panel was last drawn, so a toggle mid-way
     /// reverses from what is on screen.
     quote_drawn: std::cell::Cell<f32>,
+    /// Motion time for the quote reveal: a late frame moves it at most
+    /// [`motion::MAX_STEP`], so it never lands most of the way in one step.
+    quote_clock: motion::Clock,
     focus: FocusHandle,
     leader: Option<LeaderGroup>,
     which_timer: Option<gpui::Task<()>>,
@@ -569,6 +587,7 @@ impl ComposeView {
             quote_reveal: None,
             quote_height: std::rc::Rc::default(),
             quote_drawn: std::cell::Cell::new(0.),
+            quote_clock: motion::Clock::default(),
             focus: cx.focus_handle(),
             leader: None,
             keymap: crate::keymap::Keymap::default(),
@@ -2450,18 +2469,9 @@ impl Render for ComposeView {
             .and_then(|theme| theme.ui_family.clone())
             .unwrap_or_else(|| "Liberation Sans".into());
         let wide = window.viewport_size().width > px(640.);
-        let now = Instant::now();
-        if let Some(reveal) = &mut self.quote_reveal
-            && self.quote_height.get() < 0.
-        {
-            // Not measured yet: this frame lays the quote out unseen, and
-            // the reveal starts from the next.
-            reveal.transition = Transition::new(now, reveal.duration);
-        }
-        if self.quote_reveal.is_some_and(|reveal| reveal.running(now)) {
+        let now = self.advance_quote_reveal(Instant::now());
+        if self.quote_reveal.is_some() {
             window.request_animation_frame();
-        } else {
-            self.quote_reveal = None;
         }
         // A closing panel keeps its open layout while it eases shut.
         self.quote_capped = (self.quote_open || self.quote_reveal.is_some())
@@ -2661,7 +2671,7 @@ impl Render for ComposeView {
                     )
                     .child(body)
                     .children(
-                        self.quote_view(&snap, colors, window, cx)
+                        self.quote_view(&snap, colors, window, now, cx)
                             .map(|quote| quote.flex_shrink_0()),
                     )
                     .children(
@@ -3073,6 +3083,7 @@ impl ComposeView {
         snap: &Snapshot,
         colors: Palette,
         window: &Window,
+        now: Instant,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let html = stored_quote(snap)?;
@@ -3098,7 +3109,6 @@ impl ComposeView {
             .border_t_1()
             .border_color(rgb(colors.rule))
             .child(label);
-        let now = Instant::now();
         let revealing = self.quote_reveal.filter(|reveal| reveal.running(now));
         if self.quote_open || revealing.is_some() {
             let mut paint = Paint::compose(Links::Target, self.ui_px);
@@ -3158,7 +3168,7 @@ impl ComposeView {
                         .flex_col()
                         .overflow_hidden()
                         .h(px(self.quote_height.get().max(0.) * fraction))
-                        .opacity(fraction)
+                        .opacity(reveal.opacity(now))
                         .child(content)
                 }
                 None => content,
@@ -3187,6 +3197,26 @@ impl ComposeView {
         }
     }
 
+    /// Motion time for this frame. A reveal waiting on its first
+    /// measurement starts on the first frame that has one; one that has
+    /// finished ends.
+    fn advance_quote_reveal(&mut self, real: Instant) -> Instant {
+        let Some(reveal) = &mut self.quote_reveal else {
+            self.quote_clock.idle();
+            return real;
+        };
+        let now = self.quote_clock.frame(real);
+        if reveal.waiting && self.quote_height.get() >= 0. {
+            reveal.waiting = false;
+            reveal.transition = Transition::new(now, reveal.duration);
+        }
+        if !reveal.running(now) {
+            self.quote_reveal = None;
+            self.quote_clock.idle();
+        }
+        now
+    }
+
     /// How far the quote panel is open: 0 shut, 1 open.
     #[cfg(test)]
     fn quote_fraction(&self, now: Instant) -> f32 {
@@ -3204,7 +3234,7 @@ impl ComposeView {
             .unwrap_or(false);
         self.quote_glide = None;
         if quoted {
-            let now = Instant::now();
+            let now = self.quote_clock.now();
             let from = if self.quote_reveal.is_some_and(|reveal| reveal.running(now)) {
                 self.quote_drawn.get()
             } else {
@@ -3221,6 +3251,7 @@ impl ComposeView {
             } else {
                 (0., motion::FADE)
             };
+            let waiting = self.quote_open && self.quote_height.get() < 0.;
             self.quote_reveal = self
                 .motion
                 .start(duration, now)
@@ -3229,6 +3260,7 @@ impl ComposeView {
                     to,
                     duration,
                     transition,
+                    waiting,
                 });
             self.status = if self.quote_open {
                 "quote shown"
@@ -9890,8 +9922,14 @@ Original detail
             view.motion = super::Motion::new(true);
             view.toggle_quote();
             assert!(view.quote_open);
+            // Unmeasured: it holds shut until a frame has laid the quote
+            // out; then it starts.
+            let held = view.advance_quote_reveal(Instant::now());
+            assert_eq!(view.quote_fraction(held), 0.);
+            view.quote_height.set(200.);
+            let start = view.advance_quote_reveal(Instant::now());
             let reveal = view.quote_reveal.expect("opening eases");
-            let start = Instant::now();
+            assert!(!reveal.waiting);
             assert!(view.quote_fraction(start) < 0.05);
             let mid = start + super::motion::SLIDE / 2;
             let part = view.quote_fraction(mid);
@@ -9917,6 +9955,9 @@ Original detail
                 closing.from
             );
             assert_eq!(closing.to, 0.);
+            // Leaving, the content fades on the gentler exit curve.
+            let at = view.quote_clock.now() + super::motion::FADE / 2;
+            assert!(closing.opacity(at) > closing.fraction(at));
 
             // Reduced motion: the panel is simply open or shut.
             view.motion = super::Motion::new(false);
