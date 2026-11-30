@@ -422,7 +422,6 @@ fn queue_delete_for(
 
 pub(crate) struct Pending {
     pub current: Option<Copy>,
-    pub current_message_id: Option<String>,
     pub placed: Option<Copy>,
     pub can_append: bool,
     pub supersedes_uncertain: bool,
@@ -435,11 +434,6 @@ pub(crate) fn pending(store: &Store, entry: &OutboxEntry) -> Result<Option<Pendi
                         AND d.id = o.draft_id AND d.discarded_action_id IS NULL)
                 AND NOT EXISTS (SELECT 1 FROM compose_send s WHERE s.account_id = o.account_id
                         AND s.draft_id = o.draft_id AND s.state = 'sent'),
-                coalesce(c.message_id, (SELECT p.message_id FROM server_outbox p
-                    WHERE p.account_id = o.account_id AND p.draft_id = o.draft_id
-                      AND p.kind = 'append_draft' AND p.target_mailbox = c.mailbox
-                      AND p.placed_uidvalidity = c.uidvalidity AND p.placed_uid = c.uid
-                    ORDER BY p.id DESC LIMIT 1)),
                 coalesce((SELECT p.state = 'dropped' AND p.append_checks > 0
                     FROM server_outbox p
                     WHERE p.account_id = o.account_id AND p.draft_id = o.draft_id
@@ -459,10 +453,9 @@ pub(crate) fn pending(store: &Store, entry: &OutboxEntry) -> Result<Option<Pendi
             };
             Ok(Pending {
                 current: copy(0)?,
-                current_message_id: row.get(7)?,
                 placed: copy(3)?,
                 can_append: row.get(6)?,
-                supersedes_uncertain: row.get(8)?,
+                supersedes_uncertain: row.get(7)?,
             })
         },
     ).optional()?)

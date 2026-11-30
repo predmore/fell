@@ -4891,7 +4891,7 @@ fn sent_append_waits_for_uidnext_then_retries_an_interrupted_append() {
 }
 
 #[test]
-fn sent_append_rechecks_the_new_range_and_records_a_fresh_bound() {
+fn sent_append_leaves_new_arrivals_when_it_cannot_prove_absence() {
     let fixture = sent_fixture();
     lose_sent_append(&fixture);
     fixture.deliver(
@@ -4899,43 +4899,55 @@ fn sent_append_rechecks_the_new_range_and_records_a_fresh_bound() {
         3,
         b"Subject: Unrelated\r\nMessage-ID: <other@x>\r\n\r\n".to_vec(),
     );
-    fixture.server.writes.lock().unwrap().lose_reply_to = Some("APPEND");
-    assert!(fixture.replay().interrupted.is_some());
-    let row = &fixture.store.outbox(&fixture.account.id).unwrap()[0];
-    fixture.make_due();
-    let pending = crate::outbox::pending_append(&fixture.store, row)
-        .unwrap()
-        .unwrap();
-    assert_eq!((pending.validity, pending.next, pending.checks), (65, 4, 0));
+    assert_unconfirmed_append_drops(&fixture);
+    assert_eq!(fixture.on_server("Filed mail"), [(3, "Unrelated".into())]);
+}
+
+#[test]
+fn sent_append_does_not_recreate_a_copy_deleted_after_a_lost_reply() {
+    let (_dir, path) = write_back_db("sent-remote-delete");
+    let mut fx = Fixture::with(
+        Store::open(&path).unwrap(),
+        state_with(vec![
+            mailbox("INBOX", "", 7, &[(1, "Alpha")]),
+            mailbox("Filed mail", "\\Sent", 65, &[]),
+        ]),
+    );
+    let thread = record_reply(&fx, true);
+    fx.server.writes.lock().unwrap().lose_reply_to = Some("APPEND");
+    assert!(fx.replay().interrupted.is_some());
+    {
+        let mut state = fx.server.state.lock().unwrap();
+        let sent = &mut state.mailboxes[1];
+        assert_eq!(sent.messages[0].uid, 1);
+        sent.messages.clear();
+        sent.uidnext = Some(2);
+    }
+
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert_unconfirmed_append_drops(&fx);
+    assert!(fx.on_server("Filed mail").is_empty());
     assert_eq!(
-        fixture.on_server("Filed mail"),
-        [(3, "Unrelated".into()), (4, "Re: Alpha".into())]
-    );
-    let commands = without_tags(&fixture.commands());
-    assert!(
-        commands
-            .iter()
-            .any(|command| command == "UID SEARCH UID 1:3")
-    );
-    assert!(
-        commands
-            .iter()
-            .any(|command| command.starts_with("UID FETCH 3 "))
-    );
-    assert_eq!(fixture.replay().sent, 1);
-    assert_eq!(
-        fixture.on_server("Filed mail"),
-        [(3, "Unrelated".into()), (4, "Re: Alpha".into())]
+        fx.store
+            .thread_messages(&fx.account.id, &thread)
+            .unwrap()
+            .len(),
+        2
     );
 }
 
 #[test]
-fn sent_append_is_reissued_after_a_uidvalidity_reset() {
+fn a_sent_mailbox_reset_drops_the_uncertain_append_with_a_notice() {
     let fixture = sent_fixture();
     lose_sent_append(&fixture);
     fixture.server.state.lock().unwrap().mailboxes[1].uidvalidity += 1;
-    assert_eq!(fixture.replay().sent, 1);
-    assert_eq!(fixture.on_server("Filed mail").len(), 1);
+    let report = fixture.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (0, 0));
+    assert_eq!(report.dropped[0].kind, OutboxKind::AppendSent);
+    assert_eq!(report.dropped[0].reason, DropReason::FolderReset);
+    assert!(fixture.on_server("Filed mail").is_empty());
+    assert_eq!(fixture.subjects("Filed mail"), ["Re: Alpha"]);
 }
 
 #[test]
@@ -5659,17 +5671,23 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
     fx.deliver(SERVER_DRAFTS, 50, REPLY_MIME.to_vec());
     fx.server.state.lock().unwrap().mailboxes[1].uidnext = Some(51);
     queue("Updated");
-    assert_eq!(fx.replay().sent, 1);
+    let report = fx.replay_as_window();
+    assert_eq!(report.dropped[0].reason, DropReason::DraftCleanup);
+    assert!(report.draft_copy_placed);
     assert_eq!(fx.on_server(SERVER_DRAFTS).len(), 3);
     assert!(
-        fx.flags(SERVER_DRAFTS, 1)
+        !fx.flags(SERVER_DRAFTS, 1)
             .contains(&"\\Deleted".to_string())
     );
     assert!(
         !fx.flags(SERVER_DRAFTS, 50)
             .contains(&"\\Deleted".to_string())
     );
-    assert!(!fx.commands().iter().any(|cmd| cmd.contains(" EXPUNGE")));
+    assert!(
+        !fx.commands()
+            .iter()
+            .any(|line| { line.contains(" UID STORE ") || line.contains(" EXPUNGE") })
+    );
 }
 
 #[test]
@@ -6112,7 +6130,7 @@ fn server_draft_rescan_keeps_the_floor_after_an_interrupted_mailbox_walk() {
 }
 
 #[test]
-fn server_draft_cleanup_after_uidvalidity_reset_requires_an_exact_message_id() {
+fn server_draft_cleanup_never_targets_a_header_match_after_uidvalidity_reset() {
     let dir = tempfile::tempdir().unwrap();
     let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
     let hub = draft_hub(&dir.path().join("drafts"), &fx);
@@ -6130,12 +6148,17 @@ fn server_draft_cleanup_after_uidvalidity_reset_requires_an_exact_message_id() {
     fx.store
         .discard_compose_drafts(&fx.account.id, &["draft-test".into()])
         .unwrap();
-    assert_eq!(fx.replay().sent, 1);
-    assert_eq!(fx.on_server(SERVER_DRAFTS), [(1, "Unrelated".into())]);
+    let report = fx.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (0, 0));
+    assert_eq!(report.dropped[0].reason, DropReason::DraftCleanup);
+    assert_eq!(
+        fx.on_server(SERVER_DRAFTS),
+        [(1, "Unrelated".into()), (9, "Weekly notes".into())]
+    );
     assert!(
-        fx.commands()
+        !fx.commands()
             .iter()
-            .any(|cmd| cmd.contains("UID EXPUNGE 9"))
+            .any(|line| { line.contains(" UID STORE ") || line.contains(" UID EXPUNGE ") })
     );
 }
 
@@ -6717,7 +6740,7 @@ fn server_draft_close_uses_the_durable_failure_and_leaves_unchanged_edits_local(
 }
 
 #[test]
-fn server_draft_cleanup_settles_an_empty_message_id_search_after_uidvalidity_reset() {
+fn server_draft_replacement_keeps_its_own_copy_when_the_old_epoch_resets() {
     let dir = tempfile::tempdir().unwrap();
     let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
     let hub = draft_hub(&dir.path().join("drafts"), &fx);
@@ -6731,48 +6754,13 @@ fn server_draft_cleanup_settles_an_empty_message_id_search_after_uidvalidity_res
 
     queue_draft_body(&hub, "Replacement");
     let report = fx.replay();
-    assert_eq!(report.sent, 1);
-    assert!(report.dropped.is_empty());
+    assert_eq!(report.dropped[0].reason, DropReason::DraftCleanup);
+    assert!(report.draft_copy_placed);
     assert_eq!(fx.on_server(SERVER_DRAFTS), [(2, "Weekly notes".into())]);
 
     queue_draft_body(&hub, "Later revision");
     assert_eq!(fx.replay().sent, 1);
     assert_eq!(fx.on_server(SERVER_DRAFTS), [(3, "Weekly notes".into())]);
-}
-
-#[test]
-fn server_draft_refused_or_incomplete_search_after_uidvalidity_reset_uses_the_budget() {
-    for refused in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
-        let hub = draft_hub(&dir.path().join("drafts"), &fx);
-        queue_draft_body(&hub, "Original");
-        assert_eq!(fx.replay().sent, 1);
-        fx.server.state.lock().unwrap().mailboxes[1].uidvalidity += 1;
-        {
-            let mut writes = fx.server.writes.lock().unwrap();
-            writes.refuse_search = refused;
-            writes.omit_message_id_header = (!refused).then_some(1);
-        }
-
-        queue_draft_body(&hub, "Replacement");
-        assert_eq!(fx.replay().sent, 0);
-        queue_draft_body(&hub, "Later revision");
-        for _ in 1..super::write_back::MAX_ATTEMPTS - 1 {
-            fx.make_due();
-            assert!(fx.replay().dropped.is_empty());
-            assert_eq!(draft_appends(&fx), 2);
-        }
-        fx.make_due();
-        let report = fx.replay();
-        assert_eq!(report.dropped.len(), 1);
-        assert_eq!(report.dropped[0].reason, DropReason::DraftCleanup);
-        assert_eq!(report.sent, 1);
-        assert_eq!(
-            fx.on_server(SERVER_DRAFTS),
-            [(1, "Weekly notes".into()), (3, "Weekly notes".into())]
-        );
-    }
 }
 
 #[test]
@@ -7030,7 +7018,7 @@ fn server_draft_fetch_limits_partial_and_unsolicited_whole_messages() {
 }
 
 #[test]
-fn server_draft_undo_replaces_copy_after_empty_search_settles_discard() {
+fn server_draft_undo_after_stale_cleanup_restores_the_local_draft() {
     let dir = tempfile::tempdir().unwrap();
     let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
     let hub = draft_hub(&dir.path().join("drafts"), &fx);
@@ -7044,10 +7032,20 @@ fn server_draft_undo_replaces_copy_after_empty_search_settles_discard() {
         state.mailboxes[1].uidvalidity += 1;
         state.mailboxes[1].messages.clear();
     }
-    assert_eq!(fx.replay().sent, 1);
+    assert_eq!(
+        fx.replay_as_window().dropped[0].reason,
+        DropReason::DraftCleanup
+    );
     fx.store.undo(&fx.account.id).unwrap();
-    assert_eq!(fx.replay().sent, 1);
-    assert_eq!(fx.on_server(SERVER_DRAFTS), [(2, "Weekly notes".into())]);
+    assert_eq!(
+        fx.store
+            .unsent_compose_drafts(&fx.account.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(fx.replay().sent, 0);
+    assert!(fx.on_server(SERVER_DRAFTS).is_empty());
 }
 
 #[test]
