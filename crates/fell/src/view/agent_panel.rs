@@ -1901,7 +1901,15 @@ fn access_rows(
 ) -> gpui::Div {
     let rest_key = format!("access:{item:?}");
     let here = |row: usize| matches!(cursor, Some(Cursor::Access { item: at, row: on }) if at == item && on == row);
-    let armed = arming(rest, &rest_key, (0..ACCESS_ROWS.len()).any(here), arrived);
+    // The rows dim only while the keyboard cursor waits on them; clicks
+    // still need a resting pointer (checked on click), but a block that
+    // moved as the transcript grew shouldn't look disabled.
+    let keys_here = (0..ACCESS_ROWS.len()).any(here);
+    let armed = if keys_here {
+        arming(&Rest::default(), "", true, arrived)
+    } else {
+        1.0
+    };
     div()
         .flex()
         .flex_col()
@@ -1982,13 +1990,6 @@ fn access_rows(
                     .pt(px(4.))
                     .text_color(rgb(theme.dimmed))
                     .child("You can still chat without them."),
-            )
-        })
-        .when(armed < 0.5, |block| {
-            block.child(
-                div()
-                    .text_color(rgb(theme.dimmed))
-                    .child("Read the request first"),
             )
         })
 }
