@@ -12255,57 +12255,60 @@ fn conversation(
         )
     };
     let padding = frame.tail_padding.as_ref().filter(|_| scroll.is_some());
-    let split_key = (leaving.is_none() && session.pane == Pane::Conversation)
-        .then(|| keymap::binding_text(&session.keymap, Action::SplitThread));
     let regroup = frame.regroup.as_ref().filter(|_| leaving.is_none());
-    let mut draw_message =
-        |slot, message: &ConvMessage, cursor, split_key: Option<&str>, live: Live| {
-            let marker = message.grouping_marker(split_key);
-            let previous = regroup.and_then(|frame| {
-                frame
-                    .previous_markers
-                    .get(&message.id)
-                    .map(|text| (text, frame.progress))
-            });
-            let previous_text = previous.and_then(|(text, _)| text.as_ref()).map(|text| {
-                split_key.map_or_else(|| text.clone(), |key| format!("{text} · {key}"))
-            });
-            let marker = GroupingMarker {
-                current: marker.as_deref(),
-                previous: previous_text.as_deref(),
-                progress: previous.map_or(1., |(_, progress)| progress),
-            };
-            if message.expanded {
-                let fill = expanded_card_fill(theme, cursor);
-                expanded_message(
-                    theme,
-                    session,
-                    message,
-                    slot,
-                    (cursor, fill, marker),
-                    columns,
-                    live,
-                    frame,
-                    chip_probe.as_ref().filter(|_| live.0),
-                    window,
-                    cx,
-                )
-            } else {
-                collapsed_message(
-                    theme,
-                    message,
-                    slot,
-                    (cursor, marker),
-                    columns,
-                    collapsed_rows
-                        .get_or_init(|| CollapsedRows::new(window, theme, columns.card.width)),
-                    frame,
-                    live,
-                    window,
-                    cx,
-                )
-            }
+    let split_hint = (regroup.is_some()
+        || shown
+            .iter()
+            .any(|message| message.joined_by_subject || message.merged_by_you))
+    .then(|| keymap::binding_text(&session.keymap, Action::SplitThread))
+    .filter(|key| !key.is_empty())
+    .map(|key| format!(" · {key}"));
+    let mut draw_message = |slot, message: &ConvMessage, cursor, live: Live| {
+        let marker = message.grouping_marker();
+        let previous = regroup.and_then(|frame| {
+            frame
+                .previous_markers
+                .get(&message.id)
+                .map(|text| (text, frame.progress))
+        });
+        let marker = GroupingMarker {
+            current: marker.as_deref(),
+            previous: previous.and_then(|(text, _)| text.as_deref()),
+            progress: previous.map_or(1., |(_, progress)| progress),
+            hint: split_hint.as_deref(),
+            hint_alpha: cursor,
         };
+        if message.expanded {
+            let fill = expanded_card_fill(theme, cursor);
+            expanded_message(
+                theme,
+                session,
+                message,
+                slot,
+                (cursor, fill, marker),
+                columns,
+                live,
+                frame,
+                chip_probe.as_ref().filter(|_| live.0),
+                window,
+                cx,
+            )
+        } else {
+            collapsed_message(
+                theme,
+                message,
+                slot,
+                (cursor, marker),
+                columns,
+                collapsed_rows
+                    .get_or_init(|| CollapsedRows::new(window, theme, columns.card.width)),
+                frame,
+                live,
+                window,
+                cx,
+            )
+        }
+    };
     let cards = frame
         .warm_card
         .map_or(0..=shown.len(), |(index, _)| index..=index);
@@ -12330,7 +12333,6 @@ fn conversation(
                                     (ElementId::named_usize("regroup-message", index), index),
                                     &card.message,
                                     0.,
-                                    None,
                                     Live(false),
                                 )
                             }))
@@ -12342,13 +12344,7 @@ fn conversation(
             let cursor = if focused { focus } else { 0. };
             // Retain link focus when regrouping shifts the card's position.
             let id = ElementId::from((ElementId::from("message"), message.id.clone()));
-            let block = draw_message(
-                (id, index),
-                message,
-                cursor,
-                split_key.as_deref().filter(|_| focused),
-                live,
-            );
+            let block = draw_message((id, index), message, cursor, live);
             let block = if index == 0 {
                 div()
                     .pt(px(CONVERSATION_TOP_PX))
@@ -12752,25 +12748,44 @@ struct GroupingMarker<'a> {
     current: Option<&'a str>,
     previous: Option<&'a str>,
     progress: f32,
+    hint: Option<&'a str>,
+    hint_alpha: f32,
 }
 
 impl GroupingMarker<'_> {
-    fn render<E: IntoElement>(
+    fn render(
         &self,
-        shape: impl Fn(&str) -> Option<gpui::ShapedLine>,
-        paint: impl Fn(gpui::ShapedLine) -> E,
+        room: f32,
+        shape_label: impl Fn(&str) -> Option<gpui::ShapedLine>,
+        shape_hint: impl Fn(&str) -> Option<gpui::ShapedLine>,
+        line_height: gpui::Pixels,
     ) -> Option<(gpui::Div, f32)> {
-        self.render_layers(|text| {
-            let line = shape(text)?;
+        if self.current.is_none() && self.previous.is_none() {
+            return None;
+        }
+        let hint = self.hint.and_then(shape_hint);
+        let fit = |text| {
+            let line = shape_label(text)?;
             let width = f32::from(line.width).ceil();
-            Some((paint(line).into_any_element(), width))
-        })
-    }
-
-    fn render_layers(
-        &self,
-        fit: impl Fn(&str) -> Option<(gpui::AnyElement, f32)>,
-    ) -> Option<(gpui::Div, f32)> {
+            if width > room {
+                return None;
+            }
+            let hint = hint
+                .as_ref()
+                .filter(|hint| (line.width + hint.width).ceil() <= px(room));
+            let slot = hint.map_or(width, |hint| f32::from(line.width + hint.width).ceil());
+            let label = div()
+                .flex()
+                .child(paint_shaped_text(line, line_height, false))
+                .children(hint.filter(|_| self.hint_alpha > 0.).map(|hint| {
+                    div().opacity(self.hint_alpha).child(paint_shaped_text(
+                        hint.clone(),
+                        line_height,
+                        false,
+                    ))
+                }));
+            Some((label, slot))
+        };
         let current = self.current.and_then(&fit);
         let previous = self.previous.filter(|_| self.progress < 1.).and_then(&fit);
         let slot = motion::lerp(
@@ -12874,14 +12889,21 @@ fn collapsed_message(
             .as_ref()
             .map_or(0., |line| f32::from(line.width).ceil())
     };
+    let marker_room = (remaining - sender_w).max(0.);
     let marker = marker.render(
-        |text| clip(text, (remaining - sender_w).max(0.), FontWeight::NORMAL),
-        |line| {
-            div()
-                .whitespace_nowrap()
-                .text_color(rgb(dimmed))
-                .child(line.text)
+        marker_room,
+        |text| {
+            clip_shaped(
+                window,
+                &rows.style,
+                text,
+                marker_room,
+                FontWeight::NORMAL,
+                Some(dimmed),
+            )
         },
+        |text| shape_ui_line(window, &rows.style, text, FontWeight::NORMAL, Some(dimmed)),
+        rows.style.line_height_in_pixels(window.rem_size()),
     );
     let mark_w = marker.as_ref().map_or(0., |(_, width)| width + rows.gap);
     let snippet_w = (remaining - sender_w - mark_w).max(0.);
@@ -13147,25 +13169,6 @@ struct WebHeaderAction {
     inbox: gpui::WeakEntity<Inbox>,
 }
 
-fn fit_header_grouping(
-    text: &str,
-    room: f32,
-    line_height: gpui::Pixels,
-    shape: impl Fn(&str) -> Option<gpui::ShapedLine>,
-) -> Option<(gpui::AnyElement, f32)> {
-    let fit = |text| {
-        let line = shape(text)?;
-        let width = f32::from(line.width).ceil();
-        (width <= room).then(|| {
-            (
-                paint_shaped_text(line, line_height, false).into_any_element(),
-                width,
-            )
-        })
-    };
-    fit(text).or_else(|| fit(text.split_once(" · ")?.0))
-}
-
 fn expanded_message_header(
     theme: &Theme,
     (message, snoozed_folder): (&ConvMessage, bool),
@@ -13309,11 +13312,9 @@ fn expanded_message_header(
         - widths.iter().sum::<f32>()
         - expanded_header_gaps(widths)
         - MESSAGE_HEADER_GAP_PX;
-    let marker = marker.render_layers(|text| {
-        fit_header_grouping(text, marker_room, line_height, |text| {
-            shape_ui_line(window, &style, text, FontWeight::NORMAL, Some(theme.dimmed))
-        })
-    });
+    let shape_marker =
+        |text: &str| shape_ui_line(window, &style, text, FontWeight::NORMAL, Some(theme.dimmed));
+    let marker = marker.render(marker_room, shape_marker, shape_marker, line_height);
     if let Some((_, width)) = &marker {
         widths[3] += width + MESSAGE_HEADER_GAP_PX;
     }
@@ -22184,21 +22185,33 @@ mod tests {
                 let shape = |text: &str| {
                     super::shape_ui_line(window, &style, text, gpui::FontWeight::NORMAL, None)
                 };
-                let full = "joined by subject · space c s";
-                let full_width = f32::from(shape(full).unwrap().width).ceil();
-                let short_width = f32::from(shape("joined by subject").unwrap().width).ceil();
-                for (room, expected) in [
-                    (full_width, full_width),
-                    (full_width - 1., short_width),
-                    (short_width, short_width),
-                ] {
-                    let (_, width) =
-                        super::fit_header_grouping(full, room, px(20.), shape).unwrap();
-                    assert_eq!(width, expected);
+                let text = "joined by subject";
+                let hint = " · space c s";
+                let text_width = shape(text).unwrap().width;
+                let short_width = f32::from(text_width).ceil();
+                let full_width = f32::from(text_width + shape(hint).unwrap().width).ceil();
+                for hint_alpha in [0., 0.5, 1.] {
+                    let marker = super::GroupingMarker {
+                        current: Some(text),
+                        progress: 1.,
+                        hint: Some(hint),
+                        hint_alpha,
+                        ..Default::default()
+                    };
+                    for (room, expected) in [
+                        (full_width, full_width),
+                        (full_width - 1., short_width),
+                        (short_width, short_width),
+                    ] {
+                        let (_, width) = marker.render(room, shape, shape, px(20.)).unwrap();
+                        assert_eq!(width, expected);
+                    }
+                    assert!(
+                        marker
+                            .render(short_width - 1., shape, shape, px(20.))
+                            .is_none()
+                    );
                 }
-                assert!(
-                    super::fit_header_grouping(full, short_width - 1., px(20.), shape).is_none()
-                );
                 div()
             },
         );
