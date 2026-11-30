@@ -293,19 +293,26 @@ impl Block {
             if top >= self.bounds.bottom() || row.bounds.bottom() + offset.y <= self.bounds.top() {
                 continue;
             }
-            table_lines.entry(row.id).or_insert_with(|| TableLine {
-                top,
-                quote: row.quote,
-                depth: None,
-                fields: row
-                    .cells
-                    .iter()
-                    .map(|cell| {
-                        let left = cell.left() + offset.x;
-                        (left < self.bounds.right() && cell.right() + offset.x > self.bounds.left())
-                            .then(|| (left, String::new()))
-                    })
-                    .collect(),
+            let left = row.bounds.left() + offset.x;
+            table_lines.entry(row.id).or_insert_with(|| {
+                (
+                    left,
+                    TableLine {
+                        top,
+                        quote: row.quote,
+                        depth: None,
+                        fields: row
+                            .cells
+                            .iter()
+                            .map(|cell| {
+                                let left = cell.left() + offset.x;
+                                (left < self.bounds.right()
+                                    && cell.right() + offset.x > self.bounds.left())
+                                .then(|| (left, String::new()))
+                            })
+                            .collect(),
+                    },
+                )
             });
         }
 
@@ -317,7 +324,7 @@ impl Block {
             for line in &row.lines {
                 let leaf = &state.leaves[line.at];
                 if let Some((table, index, column)) = leaf.ctx.cell
-                    && let Some(table_row) = table_lines.get_mut(&(table, index))
+                    && let Some((_, table_row)) = table_lines.get_mut(&(table, index))
                 {
                     if !line.ranges.is_empty() && !(quoting && leaf.ctx.omit_from_quote) {
                         let piece: String = line
@@ -352,7 +359,15 @@ impl Block {
                 ));
             }
         }
-        lines.extend(table_lines.into_values().map(TableLine::finish));
+        // Rows side by side (nested tables in one outer row) share a top:
+        // left to right, the same on every copy. The sort below is stable.
+        let mut tables: Vec<_> = table_lines.into_values().collect();
+        tables.sort_by(|a, b| {
+            f32::from(a.1.top)
+                .total_cmp(&f32::from(b.1.top))
+                .then(f32::from(a.0).total_cmp(&f32::from(b.0)))
+        });
+        lines.extend(tables.into_iter().map(|(_, line)| line.finish()));
         lines.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
         lines.into_iter().map(|(_, line)| line).collect()
     }
