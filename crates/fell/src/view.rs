@@ -16882,6 +16882,20 @@ pub(crate) fn key_from(stroke: &Keystroke) -> Option<KeyId> {
     {
         return Some(KeyId::Ctrl(ch));
     }
+    // Alt with a plain letter is a chord. A layout that composes another
+    // character with it (AltGr) is typing that character instead.
+    if stroke.modifiers.alt
+        && !stroke.modifiers.control
+        && !stroke.modifiers.platform
+        && !stroke.modifiers.shift
+        && let Some(ch) = physical_letter(&stroke.key)
+        && stroke
+            .key_char
+            .as_deref()
+            .is_none_or(|typed| typed.eq_ignore_ascii_case(&stroke.key))
+    {
+        return Some(KeyId::Alt(ch.to_ascii_lowercase()));
+    }
     if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
         return None;
     }
@@ -20146,6 +20160,78 @@ mod tests {
     }
 
     #[test]
+    fn alt_h_from_visual_mode_focuses_the_list_and_keeps_the_selection() {
+        use super::{BodyBlock, Pane, Rich};
+
+        let (mut app, inbox) = pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        let id = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = Rich::Plain;
+                message.body.blocks =
+                    vec![BodyBlock::Text("Ships on Monday from the harbour.".into())];
+                let id = message.id.clone();
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                cx.notify();
+                id
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, window, _| {
+                let everywhere = gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(10_000.), gpui::px(10_000.)),
+                };
+                assert!(inbox.reader_selection.start_visual(&id, everywhere));
+                inbox.reader_selection.visual_move(
+                    crate::render::SelectionMove::WordEnd,
+                    1,
+                    window,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                inbox.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers {
+                                alt: true,
+                                ..Modifiers::default()
+                            },
+                            key: "h".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.pane, Pane::List);
+                assert_eq!(inbox.reader_selection.visual(), None);
+                assert_eq!(inbox.reader_selection.text().as_deref(), Some("Ships"));
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn a_reply_quotes_selected_text_only_from_its_own_message() {
         use super::{BodyBlock, Pane, Rich};
 
@@ -22258,6 +22344,23 @@ mod tests {
             key: key.into(),
             key_char: None,
         }
+    }
+
+    #[test]
+    fn alt_with_a_plain_letter_is_a_chord_but_altgr_text_is_typed() {
+        let alt = |key: &str, typed: Option<&str>| Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            key: key.into(),
+            key_char: typed.map(str::to_string),
+        };
+        assert_eq!(key_from(&alt("h", None)), Some(KeyId::Alt('h')));
+        assert_eq!(key_from(&alt("l", Some("l"))), Some(KeyId::Alt('l')));
+        // A layout composing another character with it is typing that.
+        assert_eq!(key_from(&alt("l", Some("ł"))), None);
+        assert_eq!(key_from(&alt("down", None)), None);
     }
 
     #[test]

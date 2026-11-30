@@ -2177,10 +2177,14 @@ impl ComposeView {
         let id = self.draft_id.to_string();
         let palette_shortcut =
             key == "p" && event.keystroke.modifiers.control && event.keystroke.modifiers.shift;
-        let typed =
-            event.keystroke.key_char.as_deref().filter(|_| {
-                !event.keystroke.modifiers.control && !event.keystroke.modifiers.platform
-            });
+        // An Alt chord (a pane move in the main window) types nothing.
+        let alt_chord = matches!(
+            crate::view::key_from(&event.keystroke),
+            Some(crate::keymap::KeyId::Alt(_))
+        );
+        let typed = event.keystroke.key_char.as_deref().filter(|_| {
+            !event.keystroke.modifiers.control && !event.keystroke.modifiers.platform && !alt_chord
+        });
         if self
             .from_picker
             .as_ref()

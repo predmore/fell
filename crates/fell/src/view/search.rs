@@ -341,6 +341,10 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> bool {
         let stroke = &event.keystroke;
+        // Alt chords move between panes, even from the field.
+        if matches!(key_from(stroke), Some(KeyId::Alt(_))) {
+            return false;
+        }
         if self.session.overlay == Overlay::None
             && let Some(key) = key_from(stroke)
             && self.correspondent_key(key)

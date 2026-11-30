@@ -2222,6 +2222,14 @@ impl Session {
         if self.overlay != Overlay::None {
             return self.overlay_key(key, page_rows);
         }
+        // An Alt chord (a pane move) leaves the search field as Enter
+        // does, keeping the query, and then acts.
+        if self.search_editing() && matches!(key, KeyId::Alt(_)) {
+            if let Some(search) = self.search.as_mut() {
+                search.editing = false;
+            }
+            self.remember_search();
+        }
         if self.search_editing() && key != KeyId::CtrlShiftP {
             return self.search_key(key);
         }
@@ -3024,11 +3032,19 @@ impl Session {
         }
         let mut step = Step::default();
         if !self.search_results_current()
-            && !(action == Action::Open && self.pane == Pane::List && self.can_open_selection())
+            && !(matches!(
+                action,
+                Action::Open | Action::FocusPaneRight | Action::FocusPaneOther
+            ) && self.pane == Pane::List
+                && self.can_open_selection())
+            && !(action == Action::FocusPaneOther && self.pane == Pane::Conversation)
             && !matches!(
                 action,
                 Action::Search
                     | Action::Back
+                    | Action::FocusPaneLeft
+                    | Action::FocusPaneUp
+                    | Action::FocusPaneDown
                     | Action::Inbox
                     | Action::Sent
                     | Action::Drafts
@@ -3154,6 +3170,29 @@ impl Session {
                     step.message_disclosure_changed = true;
                 }
             }
+            // A pane move changes focus only: marks and a range stay, and
+            // there is nothing above or below the two panes.
+            Action::FocusPaneLeft | Action::FocusPaneRight | Action::FocusPaneOther => {
+                self.count.clear();
+                let to_list = match action {
+                    Action::FocusPaneLeft => true,
+                    Action::FocusPaneRight => false,
+                    _ => self.pane == Pane::Conversation,
+                };
+                if to_list && self.pane == Pane::Conversation {
+                    self.leave_attachments();
+                    self.pane = Pane::List;
+                } else if !to_list
+                    && self.pane == Pane::List
+                    && !self.in_drafts()
+                    && self.cursor_id.is_some()
+                    && self.cursor_draft().is_none()
+                {
+                    self.pane = Pane::Conversation;
+                    self.opened(&mut step);
+                }
+            }
+            Action::FocusPaneUp | Action::FocusPaneDown => self.count.clear(),
             Action::Back => {
                 self.count.clear();
                 if self.focused_attachment().is_some() {
@@ -4501,6 +4540,58 @@ mod tests {
             Session::new("Caleb", "me@x", SyncKind::FixtureOffline, Keymap::default());
         session.set_threads(vec![row("a"), row("b"), row("c"), row("d"), row("e")]);
         session
+    }
+
+    #[test]
+    fn alt_and_ctrl_w_move_between_panes_and_keep_marks() {
+        let mut session = session();
+        session.cursor_id = Some("b".into());
+        session.on_key(KeyId::Char('x'), 10);
+        assert_eq!(session.picked.len(), 1);
+        session.on_key(KeyId::Alt('l'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        // Nothing above or below the panes: quietly nothing.
+        session.on_key(KeyId::Alt('j'), 10);
+        session.on_key(KeyId::Alt('k'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        assert!(session.status_notice().is_none());
+        session.on_key(KeyId::Alt('h'), 10);
+        assert_eq!(session.pane, Pane::List);
+        assert_eq!(session.picked.len(), 1, "a pane move keeps the marks");
+        // Vim's Ctrl-w forms, and Ctrl-w w to the other pane and back.
+        session.on_key(KeyId::Ctrl('w'), 10);
+        session.on_key(KeyId::Char('l'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        session.on_key(KeyId::Ctrl('w'), 10);
+        session.on_key(KeyId::Char('w'), 10);
+        assert_eq!(session.pane, Pane::List);
+        session.on_key(KeyId::Ctrl('w'), 10);
+        session.on_key(KeyId::Char('p'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        // Left from the list, and right from the reader, stay put.
+        session.on_key(KeyId::Alt('l'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        session.on_key(KeyId::Alt('h'), 10);
+        session.on_key(KeyId::Alt('h'), 10);
+        assert_eq!(session.pane, Pane::List);
+        // The palette has the moves.
+        let step = session.perform(Action::FocusPaneRight, 10);
+        assert!(step.action.is_none() || step.action == Some(Action::FocusPaneRight));
+        assert_eq!(session.pane, Pane::Conversation);
+    }
+
+    #[test]
+    fn an_alt_pane_move_leaves_the_search_field_with_its_query() {
+        let mut session = session();
+        session.on_key(KeyId::Char('/'), 10);
+        assert!(session.search_editing());
+        type_picker(&mut session, "rope");
+        session.on_key(KeyId::Alt('l'), 10);
+        assert!(!session.search_editing());
+        assert_eq!(
+            session.search.as_ref().map(|search| search.query.as_str()),
+            Some("rope")
+        );
     }
 
     fn type_picker(session: &mut Session, text: &str) {

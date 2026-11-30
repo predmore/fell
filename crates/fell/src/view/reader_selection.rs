@@ -421,8 +421,10 @@ impl Inbox {
         }
         let reader_has_keys =
             self.session.pane == Pane::Conversation && self.session.overlay == Overlay::None;
+        // Focus moving to another pane leaves visual mode but keeps the
+        // selection, to copy or quote later.
         if self.session.pane != Pane::Conversation && self.reader_selection.visual().is_some() {
-            self.reader_selection.end_visual();
+            self.reader_selection.leave_visual();
             cx.notify();
         }
         let Some((thread, start)) = self.pending_visual.clone() else {
@@ -729,6 +731,7 @@ impl Inbox {
             // Replies, the palette, the leader and paging act as usual.
             KeyId::Char('r' | 'R' | ':')
             | KeyId::Ctrl(_)
+            | KeyId::Alt(_)
             | KeyId::CtrlShiftP
             | KeyId::Space
             | KeyId::Leader => return false,

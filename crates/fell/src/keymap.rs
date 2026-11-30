@@ -18,6 +18,9 @@ pub enum KeyId {
     /// The configured leader, after it has been recognized.
     Leader,
     Ctrl(char),
+    /// Alt (Option) with a letter, as a chord: not a character a layout
+    /// composes with AltGr.
+    Alt(char),
     CtrlShiftP,
     Escape,
     Backspace,
@@ -40,6 +43,13 @@ pub enum Action {
     Last,
     Open,
     Back,
+    /// Focus the pane to the left, right, above or below, as Vim's
+    /// `Ctrl-w h/l/k/j`; or the other pane (`Ctrl-w w`, `Ctrl-w p`).
+    FocusPaneLeft,
+    FocusPaneRight,
+    FocusPaneUp,
+    FocusPaneDown,
+    FocusPaneOther,
     PageDown,
     PageUp,
     Inbox,
@@ -132,6 +142,11 @@ impl Action {
             Self::Last => "Last",
             Self::Open => "Open conversation",
             Self::Back => "Back to list",
+            Self::FocusPaneLeft => "Focus pane left",
+            Self::FocusPaneRight => "Focus pane right",
+            Self::FocusPaneUp => "Focus pane up",
+            Self::FocusPaneDown => "Focus pane down",
+            Self::FocusPaneOther => "Focus the other pane",
             Self::PageDown => "Page down",
             Self::PageUp => "Page up",
             Self::Inbox => "Go to Inbox",
@@ -237,6 +252,11 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::Last,
             Action::Open,
             Action::Back,
+            Action::FocusPaneLeft,
+            Action::FocusPaneRight,
+            Action::FocusPaneUp,
+            Action::FocusPaneDown,
+            Action::FocusPaneOther,
             Action::Inbox,
             Action::Sent,
             Action::Drafts,
@@ -503,6 +523,27 @@ fn default_bindings() -> Vec<Binding> {
         None,
     );
     bind(&[KeyId::Ctrl('c')], Action::CopySelection, None);
+    // Panes, as Vim moves between windows: Alt-h/j/k/l, and Vim's own
+    // Ctrl-w h/j/k/l, Ctrl-w w and Ctrl-w p.
+    for (key, action) in [
+        ('h', Action::FocusPaneLeft),
+        ('j', Action::FocusPaneDown),
+        ('k', Action::FocusPaneUp),
+        ('l', Action::FocusPaneRight),
+    ] {
+        bind(&[KeyId::Alt(key)], action, None);
+        bind(&[KeyId::Ctrl('w'), KeyId::Char(key)], action, None);
+    }
+    bind(
+        &[KeyId::Ctrl('w'), KeyId::Char('w')],
+        Action::FocusPaneOther,
+        None,
+    );
+    bind(
+        &[KeyId::Ctrl('w'), KeyId::Char('p')],
+        Action::FocusPaneOther,
+        None,
+    );
     bind(&[KeyId::Left], Action::PanWebLeft, None);
     bind(&[KeyId::Right], Action::PanWebRight, None);
     bind(&[KeyId::Char('a')], Action::FocusAttachments, None);
@@ -978,6 +1019,7 @@ pub fn key_label(key: KeyId, leader_name: &str) -> String {
         KeyId::Space => "space".into(),
         KeyId::Leader => leader_name.to_string(),
         KeyId::Ctrl(ch) => format!("ctrl-{ch}"),
+        KeyId::Alt(ch) => format!("alt-{ch}"),
         KeyId::CtrlShiftP => "ctrl-shift-p".into(),
         KeyId::Escape => "esc".into(),
         KeyId::Backspace => "backspace".into(),
