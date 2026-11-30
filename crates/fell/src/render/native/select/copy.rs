@@ -163,6 +163,9 @@ pub(super) struct CopyButtons {
     /// The pointer left the window. The last hit test still names what it
     /// was over until it moves again.
     outside: bool,
+    /// A wanted row with no place for its button (gone, or its line under
+    /// the pinned title): nothing is pending for it.
+    parked: Option<SharedString>,
 }
 
 impl CopyButtons {
@@ -366,6 +369,10 @@ impl CopyButtons {
         {
             self.shown = None;
         }
+        self.parked = match (&self.wanted, &self.shown) {
+            (Some(key), None) => Some(key.clone()),
+            _ => None,
+        };
         // The wheel still scrolls the reader under the button.
         self.hitbox = self.shown.as_ref().and_then(|button| {
             let rect = button.rect?.intersect(&button.clip);
@@ -381,7 +388,14 @@ impl CopyButtons {
                 .shown
                 .as_ref()
                 .is_some_and(|button| button.running(now))
-            || self.wanted.as_ref() != self.shown.as_ref().map(|button| &button.key)
+            || match (&self.wanted, &self.shown) {
+                (Some(key), Some(button)) => {
+                    &button.key != key && self.parked.as_ref() != Some(key)
+                }
+                (Some(key), None) => self.parked.as_ref() != Some(key),
+                (None, Some(_)) => true,
+                (None, None) => false,
+            }
     }
 
     /// A press on the shown button. Returns whether it took the press; only

@@ -1175,6 +1175,9 @@ impl ReaderSelection {
         if !state.scoped {
             state.menu = None;
             state.menu_leaving = None;
+            // Copy buttons belong to drawn text, and a hidden reader must
+            // not keep frames coming for them.
+            state.copy.reset();
         }
         state.scoped = false;
     }
