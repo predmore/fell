@@ -175,6 +175,7 @@ struct Reader {
     doc: StyledDocument,
     state: ReaderSelection,
     gallery: ImageGallery,
+    scroll: Option<ScrollHandle>,
 }
 
 impl gpui::Render for Reader {
@@ -182,18 +183,50 @@ impl gpui::Render for Reader {
         let palette = ThemeKind::Light.palette();
         let markers = ListMarkerFont::new(window, window.text_style(), None);
         let width = f32::from(window.viewport_size().width) - 40.;
-        let body = document_column(&self.doc, &palette, false, &self.gallery, width, &markers);
+        let body = if let Some(scroll) = &self.scroll {
+            let layout = super::super::BlockColumn::reading(
+                (width, 0.),
+                (width, 0., width),
+                (width, 0.),
+                (width, width),
+                palette.background,
+            );
+            div()
+                .size_full()
+                .id("reader-scroll")
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .child(super::super::blocks_column_spaced(
+                    &self.doc.blocks,
+                    &palette,
+                    false,
+                    &self.gallery,
+                    layout,
+                    super::super::BLOCK_GAP,
+                    &markers,
+                ))
+        } else {
+            document_column(&self.doc, &palette, false, &self.gallery, width, &markers)
+                .id("reader-body")
+        };
         div().size_full().p(gpui::px(20.)).child(Scope::new(
             self.state.clone(),
             group("message", body.into_any_element()).into_any_element(),
             (Instant::now(), Motion::new(false)),
             0x99bbff,
-            None,
+            self.scroll.clone(),
         ))
     }
 }
 
 fn reader(html: &str) -> (TestAppContext, VisualTestContext, ReaderSelection) {
+    reader_with_scroll(html, None)
+}
+
+fn reader_with_scroll(
+    html: &str,
+    scroll: Option<ScrollHandle>,
+) -> (TestAppContext, VisualTestContext, ReaderSelection) {
     let mut app = TestAppContext::single();
     let state = ReaderSelection::default();
     let shared = state.clone();
@@ -202,6 +235,7 @@ fn reader(html: &str) -> (TestAppContext, VisualTestContext, ReaderSelection) {
         gallery: ImageGallery::from_document(&doc),
         doc,
         state: shared,
+        scroll,
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
     window.update(|window, cx| window.draw(cx).clear());
@@ -733,7 +767,23 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
         }
     }
     html.push_str("</tbody></table>");
-    let (_app, mut window, selection) = reader(&html);
+    let scroll = ScrollHandle::new();
+    let (_app, mut window, selection) = reader_with_scroll(&html, Some(scroll.clone()));
+    let assert_warm = |window: &mut VisualTestContext| {
+        let cold = leaf_bounds(&selection);
+        window.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(leaf_bounds(&selection), cold);
+        let state = selection.0.borrow();
+        assert!(
+            state
+                .leaves
+                .iter()
+                .filter(|leaf| leaf.hitbox.is_some())
+                .count()
+                < 300
+        );
+        assert!(state.leaves.iter().any(|leaf| leaf.hitbox.is_some()));
+    };
     let head = || {
         let state = selection.0.borrow();
         let (at, _) = state
@@ -758,6 +808,7 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     };
     window.simulate_resize(gpui::size(px(980.), px(700.)));
     window.update(|window, cx| window.draw(cx).clear());
+    assert_warm(&mut window);
     start(&mut window);
     moved(&mut window, &selection, Move::Down, 1);
     assert_eq!(head().1, 0);
@@ -766,11 +817,18 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     // The rest of each split first cell and the lower rows take priority;
     // at the bottom, no further left cell can keep the head in its column.
     assert_eq!(head().0 as usize, ROWS);
+    let bottom = *leaf_bounds(&selection).last().unwrap();
+    scroll.set_offset(point(px(0.), -bottom.top()));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(selection.0.borrow().leaves.last().unwrap().hitbox.is_some());
+    assert!(selection.text().unwrap().contains("Depot 1997"));
     moved(&mut window, &selection, Move::Up, 9_999);
+    scroll.set_offset(point(px(0.), px(0.)));
     assert_eq!(head().0, 0);
 
     window.simulate_resize(gpui::size(px(255.), px(700.)));
     window.update(|window, cx| window.draw(cx).clear());
+    assert_warm(&mut window);
     start(&mut window);
     moved(&mut window, &selection, Move::Down, 9_999);
     assert_eq!(head().0 as usize, ROWS);
