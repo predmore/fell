@@ -18,3 +18,9 @@ Each directory includes a keyboard recording, sampled frame strip, stills and HT
 The separate deep-scroll fixture removes the map’s explicit size and adds paragraphs below it. Revoking in settled Web advances the first visible paragraph from Waypoint 023 to Waypoint 027 on both builds. [Main before and after revoke](deep-scroll/before/) · [Updated branch before and after revoke](deep-scroll/after/) · [#564](https://github.com/predmore/fell/issues/564)
 
 The second UX review scored the revised handoff 9/10 after the initial 8/10. It flagged a brief double edge on list bullets, tracked in [#566](https://github.com/predmore/fell/issues/566).
+
+### Revoke during a cold Web open
+
+These runs seed sender consent and hold the first map response for four seconds. Pressing `Space t B` while Fell shows stored text cancels the consented capture. The former handoff drew the stored text and the blocked HTML at once. The updated handoff fades between them in sequence, with text visible through the change. Independent UX review scored this case 9/10.
+
+[Before frames](cold/before/frames.png) · [After frames](cold/after/frames.png) · [After keyboard recording](cold/after/flow.mp4)
