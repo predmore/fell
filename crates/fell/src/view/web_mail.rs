@@ -377,6 +377,7 @@ struct Shown {
     native_images: Option<native_images::Frame>,
     native_position: Option<crate::scroll_anchor::NativeBodyPosition>,
     web_position: Option<crate::scroll_anchor::WebBodyPosition>,
+    revoke_scroll: Option<crate::scroll_anchor::RevokeScroll>,
     raster_limit: Option<Key>,
 }
 
@@ -486,6 +487,7 @@ impl Shown {
             native_images: None,
             native_position: None,
             web_position: None,
+            revoke_scroll: None,
             raster_limit: None,
         }
     }
@@ -611,6 +613,14 @@ impl Shown {
     }
 
     fn revoke_images(&mut self, blocked: Option<(Snapshot, Key)>) {
+        if matches!(self.body, Body::Web(_))
+            && self.picture_key.as_ref().is_some_and(|key| key.images)
+        {
+            self.revoke_scroll = self
+                .web_position
+                .as_ref()
+                .and_then(|position| position.revoke());
+        }
         let painted_tag = self
             .body_painted
             .as_ref()
@@ -821,13 +831,18 @@ impl Shown {
                 return None;
             }
             let images = native_images.as_ref()?;
-            position.frame(
-                (
-                    images.pictures.as_ref().map(Arc::downgrade),
-                    images.progress,
-                ),
-                !self.image_consent || images.loading || images.progress < 1.,
-            )
+            position
+                .frame(
+                    (
+                        images.pictures.as_ref().map(Arc::downgrade),
+                        images.progress,
+                    ),
+                    self.revoke_scroll.is_some()
+                        || !self.image_consent
+                        || images.loading
+                        || images.progress < 1.,
+                )
+                .map(|probes| probes.with_revocation(self.revoke_scroll.clone()))
         });
         Frame {
             body: self.body.clone(),
@@ -2257,7 +2272,13 @@ impl Reader {
                 images
             });
             // The reader may find the column before allowing the image.
-            if body.has_unsized_remote_images && (key.images || body.track_blocked_table_position) {
+            if !web {
+                shown.revoke_scroll = None;
+            }
+            if shown.revoke_scroll.is_some()
+                || body.has_unsized_remote_images
+                    && (key.images || body.track_blocked_table_position)
+            {
                 shown.native_position.get_or_insert_with(|| {
                     let column = if body.track_blocked_table_position {
                         self.native_columns
@@ -2398,16 +2419,23 @@ impl Reader {
             if let Body::Web(picture) = &frame.body {
                 if key.mail.has_remote_images() {
                     let position = shown.web_position.get_or_insert_with(Default::default);
-                    frame.web_probes = Some(position.frame(
-                        picture,
-                        frame.outgoing.as_ref().and_then(|body| match body {
-                            Body::Web(picture) => Some(picture),
-                            _ => None,
-                        }),
-                        card_width,
-                        image_replacement,
-                        frame.height_progress,
-                    ));
+                    frame.web_probes = Some(
+                        position
+                            .frame(
+                                picture,
+                                frame.outgoing.as_ref().and_then(|body| match body {
+                                    Body::Web(picture) => Some(picture),
+                                    _ => None,
+                                }),
+                                card_width,
+                                image_replacement,
+                                frame.height_progress,
+                            )
+                            .with_revocation(shown.revoke_scroll.clone()),
+                    );
+                    if frame.height_progress >= 1. {
+                        shown.revoke_scroll = None;
+                    }
                 }
             } else if let Some(position) = &shown.web_position {
                 position.clear();

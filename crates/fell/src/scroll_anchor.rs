@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::{Arc, Weak},
     time::Instant,
@@ -400,6 +401,7 @@ pub(super) struct NativeBodyPosition {
 
 type ImageLayout = (Option<Weak<crate::render::RemotePictures>>, f32);
 type NativeElementPath = smallvec::SmallVec<[usize; 4]>;
+type ParagraphSlots = Rc<RefCell<Vec<(u64, LayoutSlot)>>>;
 
 /// A path to the native elements in this part of the document.
 pub(super) struct NativeElementProbes<'a> {
@@ -431,8 +433,23 @@ impl NativeElementProbes<'_> {
         }
     }
 
-    pub fn element(&self, index: usize, inner: AnyElement) -> AnyElement {
+    pub fn element(
+        &self,
+        index: usize,
+        block: Option<&fell_render::Block>,
+        inner: AnyElement,
+    ) -> AnyElement {
         let slot = LayoutSlot::default();
+        if let Some(text) = &self.body.revoke_paragraphs
+            && let Some(
+                block @ (fell_render::Block::Paragraph { .. } | fell_render::Block::Heading { .. }),
+            ) = block
+            && let Some(key) = paragraph_key(&fell_render::StyledDocument::blocks_text(
+                std::slice::from_ref(block),
+            ))
+        {
+            text.borrow_mut().push((key, slot.clone()));
+        }
         self.body
             .elements
             .borrow_mut()
@@ -553,6 +570,8 @@ pub(super) struct NativeBodyProbes {
     table_cells: Rc<RefCell<Vec<(NativeElementPath, LayoutSlot)>>>,
     images: ImageLayout,
     keep: bool,
+    revoked: Option<RevokeScroll>,
+    revoke_paragraphs: Option<ParagraphSlots>,
 }
 
 impl NativeBodyPosition {
@@ -585,6 +604,8 @@ impl NativeBodyPosition {
             table_cells: Rc::default(),
             images,
             keep,
+            revoked: None,
+            revoke_paragraphs: None,
         })
     }
 
@@ -594,6 +615,12 @@ impl NativeBodyPosition {
 }
 
 impl NativeBodyProbes {
+    pub fn with_revocation(mut self, revoked: Option<RevokeScroll>) -> Self {
+        self.revoke_paragraphs = revoked.as_ref().map(|_| Rc::default());
+        self.revoked = revoked;
+        self
+    }
+
     pub fn section(&self, first: usize) -> NativeElementProbes<'_> {
         NativeElementProbes {
             body: self,
@@ -635,6 +662,31 @@ impl NativeBodyProbes {
             elements: measure(&self.elements),
             table_cells: measure(&self.table_cells),
         };
+        let revoked = self
+            .revoked
+            .as_ref()
+            .zip(self.revoke_paragraphs.as_ref())
+            .and_then(|(revoked, paragraphs)| {
+                let paragraphs = paragraphs
+                    .borrow()
+                    .iter()
+                    .filter_map(|(key, slot)| {
+                        let block = window.layout_bounds(slot.get()?);
+                        Some(ReadingParagraph {
+                            key: *key,
+                            top: block.top() - root.top(),
+                            bottom: block.bottom() - root.top(),
+                        })
+                    })
+                    .collect();
+                revoked.native(
+                    view.size.width,
+                    layout.body,
+                    paragraphs,
+                    offset,
+                    keep_position,
+                )
+            });
         let mut reading_column = self.previous.column.0.borrow_mut();
         if keep_position
             && reading_column
@@ -681,7 +733,7 @@ impl NativeBodyProbes {
             }
             *previous = Some(layout);
         }
-        adjustment
+        revoked.or(adjustment)
     }
 }
 
@@ -699,6 +751,7 @@ struct WebBodyLayout {
 struct WebRasterGeometry {
     image: Weak<gpui::RenderImage>,
     anchors: Arc<[crate::render::webview::WebAnchor]>,
+    text: Option<Arc<crate::render::webview::SnapshotText>>,
     scale: f32,
     height: Pixels,
 }
@@ -732,6 +785,7 @@ pub(super) struct WebBodyProbes {
     outgoing: Option<Rc<WebRasterGeometry>>,
     replacement: bool,
     progress: f32,
+    revoked: Option<RevokeScroll>,
     pub layer_offsets: Rc<Cell<[Pixels; 2]>>,
 }
 
@@ -751,6 +805,7 @@ impl WebBodyPosition {
             outgoing: outgoing.map(|picture| Rc::new(WebRasterGeometry::new(picture, card))),
             replacement,
             progress,
+            revoked: None,
             layer_offsets: Rc::default(),
         }
     }
@@ -758,9 +813,21 @@ impl WebBodyPosition {
     pub fn clear(&self) {
         self.0.borrow_mut().take();
     }
+
+    pub fn revoke(&self) -> Option<RevokeScroll> {
+        let layout = self.0.borrow_mut().take()?;
+        Some(RevokeScroll(Rc::new(RefCell::new(RevokeLayout::Web(
+            layout,
+        )))))
+    }
 }
 
 impl WebBodyProbes {
+    pub fn with_revocation(mut self, revoked: Option<RevokeScroll>) -> Self {
+        self.revoked = revoked;
+        self
+    }
+
     fn update(
         &self,
         view: Bounds<Pixels>,
@@ -789,73 +856,77 @@ impl WebBodyProbes {
         let bounds = (body.top() - view.top(), body.bottom() - view.top());
         let top = -offset;
         let mut active = None;
-        let adjustment = old.and_then(|old| {
-            let same_raster = Weak::ptr_eq(&old.raster.image, &self.raster.image);
-            let resized = old.width != view.size.width
-                || (same_raster && old.raster.scale != self.raster.scale);
-            let local = (top > old.bounds.0 && top < old.bounds.1).then(|| top - old.bounds.0);
-            let interrupted = old
-                .active
-                .as_ref()
-                .filter(|_| (same_raster && resized) || self.replacement);
-            let mut shift = if let Some(before) = interrupted {
-                let from = self.outgoing.as_ref().unwrap_or(&self.raster).clone();
-                let (painted, layer_offset) = if Weak::ptr_eq(&from.image, &before.from.image) {
-                    (&before.from, before.applied)
+        let adjustment = if let Some(revoked) = &self.revoked {
+            revoked.web(view.size.width, bounds, offset, keep, self)
+        } else {
+            old.and_then(|old| {
+                let same_raster = Weak::ptr_eq(&old.raster.image, &self.raster.image);
+                let resized = old.width != view.size.width
+                    || (same_raster && old.raster.scale != self.raster.scale);
+                let local = (top > old.bounds.0 && top < old.bounds.1).then(|| top - old.bounds.0);
+                let interrupted = old
+                    .active
+                    .as_ref()
+                    .filter(|_| (same_raster && resized) || self.replacement);
+                let mut shift = if let Some(before) = interrupted {
+                    let from = self.outgoing.as_ref().unwrap_or(&self.raster).clone();
+                    let (painted, layer_offset) = if Weak::ptr_eq(&from.image, &before.from.image) {
+                        (&before.from, before.applied)
+                    } else {
+                        (&old.raster, before.applied - before.distance)
+                    };
+                    // Rebase from the layer that actually survives the
+                    // interruption, including the translation it was painted at.
+                    let anchor = local
+                        .filter(|_| keep)
+                        .map(|y| y - layer_offset)
+                        .or_else(|| before.top.map(|y| y + before.applied - layer_offset))
+                        .unwrap_or_default();
+                    let translation = painted.distance(&from, anchor);
+                    let anchor = anchor + translation;
+                    WebBodyShift {
+                        distance: from.distance(&self.raster, anchor),
+                        from,
+                        top: Some(anchor),
+                        applied: layer_offset - translation,
+                    }
+                } else if resized {
+                    return None;
+                } else if same_raster {
+                    old.active?
+                } else if keep && self.replacement {
+                    WebBodyShift {
+                        from: old.raster,
+                        top: None,
+                        distance: px(0.),
+                        applied: px(0.),
+                    }
                 } else {
-                    (&old.raster, before.applied - before.distance)
+                    return None;
                 };
-                // Rebase from the layer that actually survives the
-                // interruption, including the translation it was painted at.
-                let anchor = local
-                    .filter(|_| keep)
-                    .map(|y| y - layer_offset)
-                    .or_else(|| before.top.map(|y| y + before.applied - layer_offset))
-                    .unwrap_or_default();
-                let translation = painted.distance(&from, anchor);
-                let anchor = anchor + translation;
-                WebBodyShift {
-                    distance: from.distance(&self.raster, anchor),
-                    from,
-                    top: Some(anchor),
-                    applied: layer_offset - translation,
+                if keep {
+                    // Track where the viewport is in the outgoing raster so a
+                    // scroll during the fade can choose the newly visible text.
+                    shift.follow(local.map(|y| y - shift.applied), &self.raster);
                 }
-            } else if resized {
-                return None;
-            } else if same_raster {
-                old.active?
-            } else if keep && self.replacement {
-                WebBodyShift {
-                    from: old.raster,
-                    top: None,
-                    distance: px(0.),
-                    applied: px(0.),
+                let applied = shift.distance * self.progress;
+                // As the scroll moves, move each raster by its share of the
+                // same distance. The text stays aligned during the crossfade.
+                self.layer_offsets.set([applied, applied - shift.distance]);
+                let delta = old.bounds.0 - bounds.0 + shift.applied - applied;
+                if self.progress < 1. {
+                    active = Some(WebBodyShift { applied, ..shift });
                 }
-            } else {
-                return None;
-            };
-            if keep {
-                // Track where the viewport is in the outgoing raster so a
-                // scroll during the fade can choose the newly visible text.
-                shift.follow(local.map(|y| y - shift.applied), &self.raster);
-            }
-            let applied = shift.distance * self.progress;
-            // As the scroll moves, move each raster by its share of the
-            // same distance. The text stays aligned during the crossfade.
-            self.layer_offsets.set([applied, applied - shift.distance]);
-            let delta = old.bounds.0 - bounds.0 + shift.applied - applied;
-            if self.progress < 1. {
-                active = Some(WebBodyShift { applied, ..shift });
-            }
-            if !keep || top <= old.bounds.0 {
-                return None;
-            }
-            if top >= old.bounds.1 {
-                let delta = old.bounds.1 - old.bounds.0 - body.size.height;
-                return (delta != px(0.)).then_some(BodyShift::Above(delta));
-            }
-            (delta != px(0.)).then_some(BodyShift::Within(delta))
-        });
+                if !keep || top <= old.bounds.0 {
+                    return None;
+                }
+                if top >= old.bounds.1 {
+                    let delta = old.bounds.1 - old.bounds.0 - body.size.height;
+                    return (delta != px(0.)).then_some(BodyShift::Above(delta));
+                }
+                (delta != px(0.)).then_some(BodyShift::Within(delta))
+            })
+        };
         *previous = Some(WebBodyLayout {
             width: view.size.width,
             bounds,
@@ -871,6 +942,7 @@ impl WebRasterGeometry {
         Self {
             image: Arc::downgrade(&picture.image),
             anchors: picture.scroll_anchors.clone(),
+            text: picture.text.clone(),
             scale: picture.display_width(card) / picture.width,
             height: px(picture.display_height(card)),
         }
@@ -932,6 +1004,198 @@ impl WebRasterGeometry {
             .map(|(_, delta)| delta)
             .or_else(|| edge.map(|(_, delta)| delta))
             .unwrap_or_default())
+    }
+}
+
+/// Carries text geometry across revocation. Web layouts keep only a weak
+/// reference to the retired raster, so the image pixels can go immediately.
+#[derive(Clone)]
+pub(super) struct RevokeScroll(Rc<RefCell<RevokeLayout>>);
+
+enum RevokeLayout {
+    Web(WebBodyLayout),
+    Native {
+        width: Pixels,
+        bounds: (Pixels, Pixels),
+        paragraphs: Vec<ReadingParagraph>,
+    },
+    Shifting {
+        bounds: (Pixels, Pixels),
+        distance: Pixels,
+        applied: Pixels,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct ReadingParagraph {
+    key: u64,
+    top: Pixels,
+    bottom: Pixels,
+}
+
+fn paragraph_key(text: &str) -> Option<u64> {
+    let mut hash = DefaultHasher::new();
+    let mut any = false;
+    for character in text.chars().filter(|character| !character.is_whitespace()) {
+        character.hash(&mut hash);
+        any = true;
+    }
+    any.then(|| hash.finish())
+}
+
+fn paragraph_distance(
+    before: impl IntoIterator<Item = ReadingParagraph>,
+    after: impl IntoIterator<Item = ReadingParagraph>,
+    top: Pixels,
+    old_height: Pixels,
+    new_height: Pixels,
+) -> Option<Pixels> {
+    let paragraph = before
+        .into_iter()
+        .filter(|paragraph| paragraph.bottom > top)
+        .min_by(|a, b| {
+            let rank = |paragraph: &ReadingParagraph| {
+                if paragraph.top <= top {
+                    top - paragraph.top
+                } else {
+                    paragraph.top - top
+                }
+            };
+            // Prefer the paragraph already crossing the viewport edge.
+            (a.top > top)
+                .cmp(&(b.top > top))
+                .then_with(|| f32::from(rank(a)).total_cmp(&f32::from(rank(b))))
+        })?;
+    let approximate = paragraph.top * (f32::from(new_height) / f32::from(old_height).max(1.));
+    let matched = after
+        .into_iter()
+        .filter(|candidate| candidate.key == paragraph.key)
+        .min_by(|a, b| {
+            f32::from((a.top - approximate).abs())
+                .total_cmp(&f32::from((b.top - approximate).abs()))
+        })?;
+    Some(matched.top - paragraph.top)
+}
+
+impl WebRasterGeometry {
+    fn paragraphs(&self) -> impl Iterator<Item = ReadingParagraph> + '_ {
+        self.text.iter().flat_map(|text| {
+            text.blocks.iter().filter_map(|block| {
+                let key = paragraph_key(&text.text[block.range.clone()])?;
+                let [top, bottom] = block.vertical.map(|y| px(y * self.scale));
+                Some(ReadingParagraph { key, top, bottom })
+            })
+        })
+    }
+}
+
+impl RevokeScroll {
+    fn native(
+        &self,
+        width: Pixels,
+        bounds: (Pixels, Pixels),
+        paragraphs: Vec<ReadingParagraph>,
+        offset: Pixels,
+        keep: bool,
+    ) -> Option<BodyShift> {
+        let before = self.0.replace(RevokeLayout::Native {
+            width,
+            bounds,
+            paragraphs,
+        });
+        let RevokeLayout::Web(web) = before else {
+            return None;
+        };
+        if !keep || width != web.width || -offset <= web.bounds.0 {
+            return None;
+        }
+        let old_height = web.bounds.1 - web.bounds.0;
+        let height = bounds.1 - bounds.0;
+        if -offset >= web.bounds.1 {
+            return Some(BodyShift::Above(old_height - height));
+        }
+        let RevokeLayout::Native { paragraphs, .. } = &*self.0.borrow() else {
+            unreachable!()
+        };
+        let translation = web
+            .active
+            .as_ref()
+            .map_or(px(0.), |shift| shift.applied - shift.distance);
+        let local = -offset - web.bounds.0 - translation;
+        let distance = paragraph_distance(
+            web.raster.paragraphs(),
+            paragraphs.iter().copied(),
+            local,
+            old_height,
+            height,
+        )?;
+        Some(BodyShift::Within(
+            web.bounds.0 + translation - bounds.0 - distance,
+        ))
+    }
+
+    fn web(
+        &self,
+        width: Pixels,
+        bounds: (Pixels, Pixels),
+        offset: Pixels,
+        keep: bool,
+        frame: &WebBodyProbes,
+    ) -> Option<BodyShift> {
+        let mut position = self.0.borrow_mut();
+        let top = -offset;
+        let (old, distance, applied) = match &*position {
+            RevokeLayout::Web(old) if width == old.width => {
+                let translation = old
+                    .active
+                    .as_ref()
+                    .map_or(px(0.), |shift| shift.applied - shift.distance);
+                let local = top - old.bounds.0 - translation;
+                (
+                    old.bounds,
+                    old.raster.distance(&frame.raster, local) - translation,
+                    px(0.),
+                )
+            }
+            RevokeLayout::Native {
+                width: old_width,
+                bounds: old,
+                paragraphs,
+            } if width == *old_width => (
+                *old,
+                paragraph_distance(
+                    paragraphs.iter().copied(),
+                    frame.raster.paragraphs(),
+                    top - old.0,
+                    old.1 - old.0,
+                    frame.raster.height,
+                )
+                .unwrap_or_default(),
+                px(0.),
+            ),
+            RevokeLayout::Shifting {
+                bounds,
+                distance,
+                applied,
+            } => (*bounds, *distance, *applied),
+            _ => return None,
+        };
+        let next = distance * frame.progress;
+        frame.layer_offsets.set([next, next - distance]);
+        *position = RevokeLayout::Shifting {
+            bounds,
+            distance,
+            applied: next,
+        };
+        if !keep || top <= old.0 {
+            return None;
+        }
+        if top >= old.1 {
+            let delta = old.1 - old.0 - (bounds.1 - bounds.0);
+            return (delta != px(0.)).then_some(BodyShift::Above(delta));
+        }
+        let delta = old.0 - bounds.0 + applied - next;
+        (delta != px(0.)).then_some(BodyShift::Within(delta))
     }
 }
 
@@ -1410,6 +1674,68 @@ mod tests {
     }
 
     #[test]
+    fn revoking_reanchors_the_paragraph_across_native_and_blocked_web() {
+        use crate::render::webview::SnapshotText;
+
+        let make_raster = |y| {
+            let mut image = web_raster(y);
+            image.text = Some(Arc::new(SnapshotText::fixture(&format!(
+                r#"[{{"quote":0,"list":0,"line":false,"cell":null,"marker":null,"runs":[{{"before":"","text":"Waypoint 023.","rects":[[20,{y},200,20]],"rtl":false}}]}}]"#,
+            ))));
+            image
+        };
+        let view = Bounds::new(point(px(0.), px(0.)), size(px(600.), px(600.)));
+        let body = Bounds::new(point(px(0.), px(200.)), size(px(600.), px(1500.)));
+        let position = WebBodyPosition::default();
+        let before = make_raster(495.);
+        let blocked = make_raster(305.);
+        let offset = px(-700.);
+        position
+            .frame(&before, None, 600., false, 1.)
+            .update_layout(view, offset, true, Some(body));
+        let revoked = position.revoke().unwrap();
+        let adjustment = revoked.native(
+            px(600.),
+            (px(200.), px(1450.)),
+            vec![ReadingParagraph {
+                key: paragraph_key("Waypoint 023.").unwrap(),
+                top: px(310.),
+                bottom: px(330.),
+            }],
+            offset,
+            true,
+        );
+        assert!(matches!(adjustment, Some(BodyShift::Within(delta)) if delta == px(185.)));
+        let offset = offset + px(185.);
+        let outgoing = body;
+        let half = position
+            .frame(&blocked, None, 600., false, 0.5)
+            .with_revocation(Some(revoked.clone()));
+        let adjustment = half.update_layout(view, offset, true, Some(outgoing));
+        assert!(matches!(adjustment, Some(BodyShift::Within(delta)) if delta == px(2.5)));
+        assert_eq!(half.layer_offsets.get(), [px(-2.5), px(2.5)]);
+        let final_frame = position
+            .frame(&blocked, None, 600., false, 1.)
+            .with_revocation(Some(revoked));
+        assert!(matches!(
+            final_frame.update_layout(view, offset + px(2.5), true, Some(outgoing)),
+            Some(BodyShift::Within(delta)) if delta == px(2.5)
+        ));
+
+        position
+            .frame(&before, None, 600., false, 1.)
+            .update_layout(view, px(-700.), true, Some(body));
+        let revoked = position.revoke().unwrap();
+        let cached = position
+            .frame(&blocked, None, 600., false, 1.)
+            .with_revocation(Some(revoked));
+        assert!(matches!(
+            cached.update_layout(view, px(-700.), true, Some(body)),
+            Some(BodyShift::Within(delta)) if delta == px(190.)
+        ));
+    }
+
+    #[test]
     fn a_second_web_raster_keeps_the_held_line_through_the_fade() {
         check_interrupted_web_fade(false, false);
         check_interrupted_web_fade(false, true);
@@ -1503,6 +1829,7 @@ mod tests {
                 text: true,
                 lines: vec![[line, line + 20.]],
             }]),
+            text: None,
             scale: 1.,
             height: px(height),
         };
@@ -1520,6 +1847,7 @@ mod tests {
                 text: true,
                 lines: vec![[20., 40.], [line, line + 20.]],
             }]),
+            text: None,
             scale: 1.,
             height: px(height),
         };
@@ -1822,12 +2150,15 @@ mod tests {
                     .flex_col()
                     .pt(px(56.))
                     .gap(px(8.))
-                    .child(
-                        children.element(0, div().h(px(160. * self.progress)).into_any_element()),
-                    )
+                    .child(children.element(
+                        0,
+                        None,
+                        div().h(px(160. * self.progress)).into_any_element(),
+                    ))
                     .child(
                         children.element(
                             1,
+                            None,
                             div()
                                 .h(px(40.))
                                 .child("Paragraph above the gap")
@@ -1837,6 +2168,7 @@ mod tests {
                     .child(
                         children.element(
                             2,
+                            None,
                             div()
                                 .h(px(300.))
                                 .child("Paragraph below the gap")
@@ -1844,7 +2176,7 @@ mod tests {
                         ),
                     );
                 let native = LayoutProbe {
-                    inner: blocks.element(0, group.into_any_element()),
+                    inner: blocks.element(0, None, group.into_any_element()),
                     slot: probes.root.clone(),
                 };
                 let body = LayoutProbe {
@@ -1930,18 +2262,18 @@ mod tests {
                     )
                     .unwrap();
                 let blocks = probes.section(0);
-                let native =
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(blocks.element(
-                            0,
-                            div().h(px(20. + 160. * self.progress)).into_any_element(),
-                        ))
-                        .children((1..5).map(|index| {
-                            blocks.element(index, div().h(px(100.)).into_any_element())
-                        }))
-                        .into_any_element();
+                let native = div()
+                    .flex()
+                    .flex_col()
+                    .child(blocks.element(
+                        0,
+                        None,
+                        div().h(px(20. + 160. * self.progress)).into_any_element(),
+                    ))
+                    .children((1..5).map(|index| {
+                        blocks.element(index, None, div().h(px(100.)).into_any_element())
+                    }))
+                    .into_any_element();
                 let native = LayoutProbe {
                     inner: native,
                     slot: probes.root.clone(),

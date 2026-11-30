@@ -984,7 +984,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
         };
         let child = match probes {
             Some(probes) if run.len() == 1 || fixed_probes.is_none() => {
-                probes.element(start, child)
+                probes.element(start, Some(&blocks[start]), child)
             }
             _ => child,
         };
@@ -1108,7 +1108,7 @@ fn render_block_at(
     let descendants = position.map(|(probes, index)| probes.child(index));
     let element = render_block(block, context, layout, descendants.as_ref());
     match position {
-        Some((probes, index)) => probes.element(index, element),
+        Some((probes, index)) => probes.element(index, Some(block), element),
         None => element,
     }
 }
@@ -2345,7 +2345,7 @@ fn render_inlines(
         return out
             .into_iter()
             .enumerate()
-            .map(|(index, element)| probes.element(index, element))
+            .map(|(index, element)| probes.element(index, None, element))
             .collect();
     }
     out
