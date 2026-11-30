@@ -440,6 +440,7 @@ pub(crate) async fn connect(
                         auth_methods: auth_methods.clone(),
                     },
                 );
+                let rules = config.spec.rules.clone();
                 let request = session_request(
                     cwd,
                     config,
@@ -483,7 +484,7 @@ pub(crate) async fn connect(
                         },
                     );
                 }
-                run_turns(cx, session.session_id, commands, state).await?;
+                run_turns(cx, session.session_id, commands, state, rules).await?;
                 Ok(ConnectionOutcome::Closed)
             },
         );
@@ -549,7 +550,9 @@ async fn run_turns(
     session_id: wire::SessionId,
     commands: &mut Commands,
     state: ConnectionState,
+    rules: String,
 ) -> sdk::Result<()> {
+    let mut first_prompt_rules = Some(rules);
     let mut prompt_call: PendingCall<wire::PromptResponse> = Fuse::terminated();
     let mut mode_call: PendingCall<ModeId> = Fuse::terminated();
     let mut closed = pin!(cx.incoming_closed().fuse());
@@ -568,7 +571,10 @@ async fn run_turns(
             }
             if let Some((turn, prompt)) = commands.prompts.pop_front() {
                 state.start_turn(turn);
-                let request = wire::PromptRequest::new(session_id.clone(), prompt_blocks(prompt));
+                let request = wire::PromptRequest::new(
+                    session_id.clone(),
+                    prompt_blocks(prompt, first_prompt_rules.take()),
+                );
                 prompt_call = cx.send_request(request).block_task().boxed().fuse();
             }
         }
@@ -627,8 +633,12 @@ fn apply_command(
     Ok(())
 }
 
-fn prompt_blocks(prompt: Prompt) -> Vec<wire::ContentBlock> {
-    let mut blocks = vec![prompt.text.into()];
+fn prompt_blocks(prompt: Prompt, rules: Option<String>) -> Vec<wire::ContentBlock> {
+    let mut blocks = Vec::new();
+    if let Some(rules) = rules {
+        blocks.push(rules.into());
+    }
+    blocks.push(prompt.text.into());
     for context in prompt.context {
         let text = match context {
             ContextRef::Thread {

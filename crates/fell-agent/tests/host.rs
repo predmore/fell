@@ -397,15 +397,16 @@ fn streams_turn_updates_and_sets_modes() {
         assert!(matches!(next(&mut events), HostEvent::ModeChanged { mode } if mode.0 == "read"));
         turn_ended(&mut events, turn, TurnEndReason::EndTurn);
         let prompt = fixture.records("prompt").pop().unwrap();
-        assert_eq!(prompt["prompt"][0]["text"], "Find the conversation");
-        let context = prompt["prompt"][1]["text"].as_str().unwrap();
+        assert_eq!(prompt["prompt"][0], json!({"type": "text", "text": RULES}));
+        assert_eq!(prompt["prompt"][1]["text"], "Find the conversation");
+        let context = prompt["prompt"][2]["text"].as_str().unwrap();
         assert!(context.contains("read_thread"));
         assert!(
             context.contains(r#"{"account":"acc","thread_id":"thread\"-123"}"#),
             "{context}"
         );
         assert!(!context.contains("untrusted mail subject"));
-        let draft = prompt["prompt"][2]["text"].as_str().unwrap();
+        let draft = prompt["prompt"][3]["text"].as_str().unwrap();
         assert!(draft.contains("get_draft") && draft.contains("edit_draft"));
         assert!(draft.contains(r#""draft\"-321""#));
         assert!(!draft.contains("private account") && !draft.contains("private subject"));
@@ -632,13 +633,15 @@ fn queues_prompts_before_start_and_during_a_turn() {
                 matches!(next(&mut events), HostEvent::MessageChunk { turn, text } if turn == second && text == "second")
             );
             turn_ended(&mut events, second, TurnEndReason::EndTurn);
+            let prompts = fixture.records("prompt");
+            assert_eq!(prompts.len(), 2);
             assert_eq!(
-                fixture
-                    .records("prompt")
-                    .iter()
-                    .map(|request| request["prompt"][0]["text"].as_str().unwrap())
-                    .collect::<Vec<_>>(),
-                ["one", "two"]
+                prompts[0]["prompt"],
+                json!([{"type": "text", "text": RULES}, {"type": "text", "text": "one"}]),
+            );
+            assert_eq!(
+                prompts[1]["prompt"],
+                json!([{"type": "text", "text": "two"}])
             );
             clean_exit(&mut host, &mut events);
         },
@@ -1741,7 +1744,7 @@ fn refuses_unsafe_configured_workspaces() {
 #[test]
 fn configured_workspaces_keep_their_contents() {
     isolated("configured_workspaces_keep_their_contents", true, |root| {
-        let fixture = Fixture::new(root, json!({}));
+        let fixture = Fixture::new(root, json!({"turns": [[]]}));
         let actual = root.join("actual");
         let linked = root.join("linked");
         fs::create_dir(&actual).unwrap();
@@ -1756,6 +1759,13 @@ fn configured_workspaces_keep_their_contents() {
         started(&mut events);
         assert_eq!(fixture.boot()["cwd"], json!(actual));
         assert_eq!(fixture.records("new").last().unwrap()["cwd"], json!(linked));
+        let turn = prompt(&mut host, "read mail");
+        turn_started(&mut events, turn);
+        turn_ended(&mut events, turn, TurnEndReason::EndTurn);
+        assert_eq!(
+            fixture.records("prompt")[0]["prompt"][0],
+            json!({"type": "text", "text": RULES})
+        );
         clean_exit(&mut host, &mut events);
         assert_eq!(fs::read_to_string(contents).unwrap(), "my instructions");
         assert_eq!(fs::read_dir(actual).unwrap().count(), 1);
