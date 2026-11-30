@@ -19,7 +19,9 @@ pointer-initiated selections.
 
 Also (#526): `App::read_html_from_clipboard(limit)` returns the
 `text/html` another app offers on the Wayland clipboard, so compose can
-paste rich text as Markdown. It reads at most `limit` bytes, decodes UTF-8
-or BOM-marked UTF-16, and ignores the app's own selections. Other platforms
+paste rich text as Markdown. It reads at most `limit` bytes within 250 ms
+(a slow owner gets the plain text instead), decodes UTF-8 or BOM-marked
+UTF-16, and ignores the app's own selections. Text reads also accept a
+bare `text/plain` offer, after the UTF-8 types. Other platforms
 return None (`src/app.rs`, `src/platform.rs`, `src/platform/linux/platform.rs`,
 `src/platform/linux/wayland/client.rs` and `clipboard.rs`).

@@ -23,7 +23,7 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 /// Fell patch: rich text another app offers.
 const HTML_MIME_TYPE: &str = "text/html";
 /// Fell patch: how long a paste waits for the HTML before using plain text.
-const HTML_READ_DEADLINE: Duration = Duration::from_millis(500);
+const HTML_READ_DEADLINE: Duration = Duration::from_millis(250);
 
 /// Browsers write UTF-8, sometimes UTF-16 with a byte-order mark.
 fn decode_html(bytes: Vec<u8>) -> Option<String> {

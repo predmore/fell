@@ -495,7 +495,7 @@ pub(super) fn value_view(
     motion: Motion,
     now: Instant,
     window: &mut Window,
-    on_cursor: impl Fn(usize, &mut App) + 'static,
+    on_cursor: impl Fn(usize, bool, &mut App) + 'static,
 ) -> gpui::Div {
     let narrow = !wide;
     let metrics = RowMetrics::new(ui_px, narrow);
@@ -829,6 +829,33 @@ pub(super) fn value_view(
     let underline_layer = (!underlines.is_empty()).then(|| mark_layer(false));
     let offsets = shown.source_offsets;
     let scroll = row.scroll.clone();
+    let click = std::rc::Rc::new(
+        move |event: &gpui::MouseDownEvent, middle: bool, cx: &mut App| {
+            let mut position = event.position - origin.get();
+            let mut start = 0;
+            for line in lines.iter() {
+                let line_height = line.size(pitch).height;
+                if position.y < line_height {
+                    position.x -= metrics.inset(&indented_notes, start, position.y);
+                    let index = line
+                        .closest_index_for_position(position, pitch)
+                        .unwrap_or_else(|bound| bound);
+                    let at = start + index;
+                    let source = offsets.partition_point(|(display, _)| *display <= at);
+                    on_cursor(
+                        offsets
+                            .get(source.saturating_sub(1))
+                            .map_or(0, |(_, byte)| *byte),
+                        middle,
+                        cx,
+                    );
+                    return;
+                }
+                position.y -= line_height;
+                start += line.len() + 1;
+            }
+        },
+    );
     div()
         .relative()
         .children(selection_layer)
@@ -841,29 +868,14 @@ pub(super) fn value_view(
                 })
                 .when(!active, |row_view| row_view.overflow_hidden())
                 .cursor_text()
-                .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                    let mut position = event.position - origin.get();
-                    let mut start = 0;
-                    for line in lines.iter() {
-                        let line_height = line.size(pitch).height;
-                        if position.y < line_height {
-                            position.x -= metrics.inset(&indented_notes, start, position.y);
-                            let index = line
-                                .closest_index_for_position(position, pitch)
-                                .unwrap_or_else(|bound| bound);
-                            let at = start + index;
-                            let source = offsets.partition_point(|(display, _)| *display <= at);
-                            on_cursor(
-                                offsets
-                                    .get(source.saturating_sub(1))
-                                    .map_or(0, |(_, byte)| *byte),
-                                cx,
-                            );
-                            return;
-                        }
-                        position.y -= line_height;
-                        start += line.len() + 1;
-                    }
+                .on_mouse_down(MouseButton::Left, {
+                    let click = click.clone();
+                    move |event, _, cx| click(event, false, cx)
+                })
+                // Middle-click pastes the primary selection at the pointer.
+                .on_mouse_down(MouseButton::Middle, move |event, _, cx| {
+                    cx.stop_propagation();
+                    click(event, true, cx)
                 })
                 .child(painted),
         )
@@ -943,7 +955,7 @@ mod tests {
                     Motion::new(false),
                     Instant::now(),
                     window,
-                    |_, _| {},
+                    |_, _, _| {},
                 );
                 assert_eq!(row.hidden_fresh, 1);
                 gpui::div()
