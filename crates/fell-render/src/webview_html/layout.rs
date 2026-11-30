@@ -405,13 +405,13 @@ fn at_rest_selector(input: &mut Parser<'_, '_>, depth: usize) -> String {
 }
 
 impl Selector {
-    fn parse(input: &mut Parser<'_, '_>) -> (Self, bool) {
+    fn parse(input: &mut Parser<'_, '_>) -> (Self, u8) {
         let start = input.position();
         let mut atoms = Vec::new();
         let mut compound = true;
         let mut universal = false;
         let mut separated = false;
-        let mut pseudo_subject = false;
+        let mut visibility_scope = VisibilityRules::ALL.0;
         while let Ok(token) = input.next_including_whitespace().cloned() {
             match token {
                 Token::WhiteSpace(_) => separated = !atoms.is_empty(),
@@ -456,15 +456,25 @@ impl Selector {
                             || ["before", "after", "first-line", "first-letter"]
                                 .iter()
                                 .any(|pseudo| name.eq_ignore_ascii_case(pseudo));
-                        Ok::<_, cssparser::BasicParseError<'_>>((state, selects_pseudo))
+                        let scope = if !selects_pseudo {
+                            VisibilityRules::ALL.0
+                        } else if ["first-line", "first-letter"]
+                            .iter()
+                            .any(|pseudo| name.eq_ignore_ascii_case(pseudo))
+                        {
+                            VisibilityRules::FONT
+                        } else {
+                            0
+                        };
+                        Ok::<_, cssparser::BasicParseError<'_>>((state, scope))
                     });
-                    if let Ok((inactive, selects_pseudo)) = state {
-                        pseudo_subject |= selects_pseudo;
+                    if let Ok((inactive, scope)) = state {
+                        visibility_scope &= scope;
                         if inactive {
                             // The caller delimits this parser at the next top-level
                             // comma. Consume the rest of just this selector.
                             while input.next().is_ok() {}
-                            return (Self::AtRestInactive, pseudo_subject);
+                            return (Self::AtRestInactive, visibility_scope);
                         }
                     }
                     if separated {
@@ -497,7 +507,7 @@ impl Selector {
                     .map_err(|_| atoms),
             )
         };
-        (selector, pseudo_subject)
+        (selector, visibility_scope)
     }
 
     fn key(&self) -> Option<&SelectorAtom> {
@@ -780,7 +790,7 @@ impl<'i> AtRuleParser<'i> for LayoutRules<'_> {
 }
 
 impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
-    type Prelude = Vec<(Selector, bool)>;
+    type Prelude = Vec<(Selector, u8)>;
     type QualifiedRule = ();
     type Error = ();
 
@@ -819,7 +829,7 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
             VisibilityRules(
                 rules
                     .iter()
-                    .fold(0, |mask, rule| mask | VisibilityRules::property(&rule.name)),
+                    .fold(0, |mask, rule| mask | VisibilityRules::property(rule)),
             )
         });
         // A browser keeps the valid declarations of a rule with an error.
@@ -828,7 +838,7 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
         let invalid_selector = selectors
             .iter()
             .any(|(selector, _)| matches!(selector, Selector::Complex(Err(_))));
-        for (selector, pseudo_subject) in selectors {
+        for (selector, visibility_scope) in selectors {
             if matches!(selector, Selector::AtRestInactive) {
                 continue;
             }
@@ -840,11 +850,7 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
                 uncertain,
                 conditional: self.uncertain || invalid_selector || broken,
                 has_layout,
-                visibility: if pseudo_subject {
-                    VisibilityRules::default()
-                } else {
-                    visibility
-                },
+                visibility: VisibilityRules(visibility.0 & visibility_scope),
                 order: self.styles.order,
             };
             match key {
@@ -1031,15 +1037,22 @@ impl VisibilityRules {
     pub const VISIBILITY: u8 = 8;
     const ALL: Self = Self(Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY);
 
-    fn property(name: &str) -> u8 {
-        match name {
+    fn property(declaration: &Declaration) -> u8 {
+        match declaration.name.as_str() {
             "all" => Self::ALL.0,
             "display" => Self::DISPLAY | Self::BOX,
             "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
             | "max-block-size" | "overflow" | "overflow-x" | "overflow-y" => Self::BOX,
             "font" | "font-size" => Self::FONT,
             "visibility" => Self::VISIBILITY,
-            _ if name.starts_with("padding") => Self::BOX,
+            name if name.starts_with("padding")
+                && !declaration
+                    .value
+                    .split_ascii_whitespace()
+                    .all(html::is_zero_length) =>
+            {
+                Self::BOX
+            }
             _ => 0,
         }
     }

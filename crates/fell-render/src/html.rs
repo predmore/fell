@@ -2510,7 +2510,9 @@ fn hidden_display(element: &scraper::node::Element, style: &[Declaration]) -> bo
 
 fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> bool {
     if !clips_vertical_overflow(style)
-        || declared_value(style, "min-height").is_some_and(|value| !is_zero_length(value))
+        || ["min-height", "min-block-size"]
+            .into_iter()
+            .any(|name| declared_value(style, name).is_some_and(|value| !is_zero_length(value)))
         // Padding stays visible, as in responsive aspect-ratio wrappers.
         || style.iter().any(|declaration| {
             declaration.name.starts_with("padding")
@@ -2953,11 +2955,15 @@ mod tests {
             "@media (max-width:620px) {table.body span {font-size:16px !important}",
             ".padded {padding-bottom:56%}}",
             ".padded {height:0;overflow:hidden}",
-            ".inline {max-height:0;overflow:hidden}</style>",
+            ".inline {max-height:0;overflow:hidden}",
+            ".small {font-size:0}.small::first-line {font-size:14px}",
+            ".clip {max-height:0;overflow:hidden}",
+            "@media (max-width:480px) {.clip{padding:0 !important}}</style>",
             "<table class=body><tr><td><span class=preheader>Hide one</span>",
             "<span style='display:none'>Hide two</span>Keep body</td></tr></table>",
             "<p class=padded>Keep conditional padding</p>",
             "<span class=inline>Keep inline height</span>",
+            "<p class=small>Keep resized first line</p><div class=clip>Hide clipped</div>",
         );
         let plain = html_to_document(source).plain_text();
         let quoted = crate::quote::quote_source_html(source).unwrap();
@@ -2967,6 +2973,7 @@ mod tests {
                 "Keep body",
                 "Keep conditional padding",
                 "Keep inline height",
+                "Keep resized first line",
             ] {
                 assert!(output.contains(label), "{output}");
             }
