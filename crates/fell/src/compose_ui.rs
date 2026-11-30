@@ -1722,7 +1722,11 @@ impl ComposeView {
             self.editor = Editor::from_body(&snap.body);
             self.editor.row = row;
             self.editor.col = col;
-            self.editor.mode = mode;
+            self.editor.mode = match mode {
+                Mode::Visual => Mode::Normal,
+                mode => mode,
+            };
+            self.registers.cancel_keys();
             self.editor.clamp();
             if let Some(old_line) = old_line {
                 self.editor.follow_line(&old_line);
@@ -2802,6 +2806,9 @@ impl ComposeView {
         cx: &mut Context<Self>,
     ) {
         use registers::{Register, Source};
+        if matches!(source, Source::BlackHole | Source::Unsupported) {
+            return;
+        }
         if matches!(source, Source::Clipboard | Source::Primary) {
             let text = match &value {
                 Register::Characterwise(text) => text.clone(),
@@ -2811,7 +2818,7 @@ impl ComposeView {
             match source {
                 Source::Clipboard => cx.write_to_clipboard(item),
                 Source::Primary => cx.write_to_primary(item),
-                Source::Default | Source::Unnamed => {}
+                Source::Default | Source::Unnamed | Source::BlackHole | Source::Unsupported => {}
             }
         }
         self.registers.clipboard_at_write = cx.read_from_clipboard();
@@ -2823,9 +2830,13 @@ impl ComposeView {
         selection: registers::Selection,
         operator: registers::Operator,
         source: registers::Source,
+        motion: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        use registers::Operator;
+        use registers::{Operator, Selection, Source};
+        if source == Source::Unsupported {
+            return;
+        }
         let value = selection.yank(&self.editor.lines);
         if matches!(&value, registers::Register::Characterwise(text) if text.is_empty()) {
             self.editor.mode = Mode::Normal;
@@ -2838,8 +2849,22 @@ impl ComposeView {
             selection.delete(&mut self.editor);
             self.push_body();
             self.end_insert();
-        } else if self.editor.anchor.take().is_some() {
-            (self.editor.row, self.editor.col) = selection.start();
+        } else {
+            let anchor_row = self.editor.anchor.take().map(|(row, _)| row);
+            let (row, col) = match selection {
+                Selection::Characters { start, .. } => start,
+                Selection::Lines { first, .. } => {
+                    let col = if anchor_row == Some(first) {
+                        0
+                    } else if matches!(motion, Some("gg" | "G")) && first < self.editor.row {
+                        registers::first_nonblank(&self.editor.lines[first])
+                    } else {
+                        self.editor.col
+                    };
+                    (first, col)
+                }
+            };
+            (self.editor.row, self.editor.col) = (row, col);
             registers::clamp_normal(&mut self.editor);
             self.editor.preferred = self.editor.col;
             self.editor.mode = Mode::Normal;
@@ -2882,10 +2907,11 @@ impl ComposeView {
         }
         let paste = match repeat.source {
             Source::Default => Paste::Rich,
-            Source::Unnamed => {
+            Source::Unnamed | Source::BlackHole => {
                 self.status = "nothing to put".into();
                 return;
             }
+            Source::Unsupported => return,
             Source::Clipboard => Paste::Plain,
             Source::Primary => Paste::Primary,
         };
@@ -2897,13 +2923,21 @@ impl ComposeView {
         if self.editor.mode == Mode::Insert {
             return false;
         }
+        if std::mem::take(&mut self.registers.goto) {
+            let count = std::mem::take(&mut self.editor.count);
+            if key == "g" {
+                self.go_to_body_row(registers::go_to_row(count, 0));
+            }
+            return true;
+        }
         if self.registers.naming {
             self.registers.naming = false;
             self.registers.source = match key {
                 "+" => Some(Source::Clipboard),
                 "*" => Some(Source::Primary),
                 "\"" => Some(Source::Unnamed),
-                _ => None,
+                "_" => Some(Source::BlackHole),
+                _ => Some(Source::Unsupported),
             };
             return true;
         }
@@ -2925,14 +2959,25 @@ impl ComposeView {
                 self.registers.pending = Some(pending);
                 return true;
             }
-            let count = pending.count.saturating_mul(self.editor.take_count());
+            let motion_count = std::mem::take(&mut self.editor.count);
+            let count = if pending.count == 0 && motion_count == 0 {
+                0
+            } else {
+                pending.count.max(1).saturating_mul(motion_count.max(1))
+            };
             let motion = if pending.g && key == "g" { "gg" } else { key };
             if !pending.g || key == "g" {
                 registers::clamp_normal(&mut self.editor);
                 if let Some(selection) =
                     registers::operator_selection(&self.editor, pending.operator, motion, count)
                 {
-                    self.register_operator(selection, pending.operator, pending.source, cx);
+                    self.register_operator(
+                        selection,
+                        pending.operator,
+                        pending.source,
+                        Some(motion),
+                        cx,
+                    );
                 }
             }
             return true;
@@ -2950,6 +2995,7 @@ impl ComposeView {
                     cx,
                 );
             }
+            "g" => self.registers.goto = true,
             "." if self.editor.mode == Mode::Normal => {
                 let count = self.editor.count;
                 self.editor.count = 0;
@@ -2962,7 +3008,13 @@ impl ComposeView {
                         self.push_body();
                         self.end_insert();
                     } else {
-                        self.register_operator(selection, Operator::Delete, Source::Default, cx);
+                        self.register_operator(
+                            selection,
+                            Operator::Delete,
+                            Source::Default,
+                            None,
+                            cx,
+                        );
                     }
                     self.registers.last_visual_put = Some(visual);
                 } else if let Some(repeat) = self.registers.last_put {
@@ -2981,15 +3033,15 @@ impl ComposeView {
                 } else {
                     Operator::Delete
                 };
-                let count = self.editor.take_count();
+                let count = std::mem::take(&mut self.editor.count);
                 if let Some(selection) = Selection::visual(&self.editor) {
-                    self.register_operator(selection, operator, source, cx);
+                    self.register_operator(selection, operator, source, None, cx);
                 } else if key == "x" {
                     registers::clamp_normal(&mut self.editor);
                     if let Some(selection) =
                         registers::operator_selection(&self.editor, operator, key, count)
                     {
-                        self.register_operator(selection, operator, source, cx);
+                        self.register_operator(selection, operator, source, Some(key), cx);
                     }
                 } else {
                     self.registers.pending = Some(Pending {
@@ -3038,6 +3090,8 @@ impl ComposeView {
             self.editor.count = self.editor.count.saturating_mul(10).saturating_add(digit);
             return;
         }
+        let requested_count = std::mem::take(&mut self.editor.count);
+        let count = requested_count.max(1);
         match key {
             ":" => self.palette = Some(String::new()),
             "i" => {
@@ -3060,31 +3114,31 @@ impl ComposeView {
                 self.editor.mode = Mode::Insert;
                 self.push_body();
             }
-            "h" | "left" => self.move_col(-1),
-            "l" | "right" => self.move_col(1),
-            "j" | "down" => self.move_row(1),
-            "k" | "up" => self.move_row(-1),
+            "h" | "left" => self.move_col(count, false),
+            "l" | "right" => self.move_col(count, true),
+            "j" | "down" => self.move_row(count, true),
+            "k" | "up" => self.move_row(count, false),
             "0" => {
                 self.editor.col = 0;
                 self.editor.preferred = 0;
             }
+            "^" => self.go_to_body_row(self.editor.row),
             "$" => {
-                self.editor.clamp();
-                self.editor.col = self.editor.lines[self.editor.row].chars().count();
+                self.editor.row = self
+                    .editor
+                    .row
+                    .saturating_add(count - 1)
+                    .min(self.editor.lines.len() - 1);
+                let end = self.editor.lines[self.editor.row].chars().count();
+                self.editor.col = end.saturating_sub(usize::from(self.editor.mode == Mode::Normal));
                 self.editor.preferred = self.editor.col;
             }
-            "w" => self.word(true),
-            "b" => self.word(false),
-            "g" => {
-                self.editor.row = 0;
-                self.editor.col = 0;
-                self.editor.preferred = 0;
-            }
-            "G" => {
-                self.editor.row = self.editor.lines.len().saturating_sub(1);
-                self.editor.col = 0;
-                self.editor.preferred = 0;
-            }
+            "w" => self.word(count, true),
+            "b" => self.word(count, false),
+            "G" => self.go_to_body_row(registers::go_to_row(
+                requested_count,
+                self.editor.lines.len() - 1,
+            )),
             "u" => self.undo(),
             "tab" => {
                 self.focus_header(Field::To);
@@ -3099,40 +3153,45 @@ impl ComposeView {
     fn visual_key(&mut self, key: &str) {
         match key {
             "h" | "l" | "j" | "k" | "left" | "right" | "up" | "down" | "0" | "w" | "b" | "g"
-            | "G" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+            | "G" | "^" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                 self.normal_key(key, None);
                 registers::clamp_normal(&mut self.editor);
             }
-            "$" => {
-                self.editor.col = self.editor.lines[self.editor.row].chars().count();
-                self.editor.preferred = self.editor.col;
-            }
+            "$" => self.normal_key(key, None),
             _ => {}
         }
     }
 
-    fn move_col(&mut self, delta: isize) {
-        let count = self.editor.take_count() as isize;
-        self.editor.clamp();
-        let next = self.editor.col as isize + delta * count;
-        self.editor.col = next.max(0) as usize;
-        self.editor.clamp();
+    fn go_to_body_row(&mut self, row: usize) {
+        self.editor.row = row.min(self.editor.lines.len() - 1);
+        self.editor.col = registers::first_nonblank(&self.editor.lines[self.editor.row]);
         self.editor.preferred = self.editor.col;
     }
 
-    fn move_row(&mut self, delta: isize) {
-        let count = self.editor.take_count() as isize;
-        self.editor.clamp();
-        let next = self.editor.row as isize + delta * count;
-        self.editor.row = next.max(0) as usize;
-        self.editor.col = self.editor.preferred;
-        self.editor.clamp();
+    fn move_col(&mut self, count: usize, right: bool) {
+        self.editor.col = if right {
+            self.editor.col.saturating_add(count)
+        } else {
+            self.editor.col.saturating_sub(count)
+        };
+        registers::clamp_normal(&mut self.editor);
+        self.editor.preferred = self.editor.col;
     }
 
-    fn word(&mut self, forward: bool) {
+    fn move_row(&mut self, count: usize, down: bool) {
+        self.editor.row = if down {
+            self.editor.row.saturating_add(count)
+        } else {
+            self.editor.row.saturating_sub(count)
+        };
+        self.editor.col = self.editor.preferred;
+        registers::clamp_normal(&mut self.editor);
+    }
+
+    fn word(&mut self, count: usize, forward: bool) {
         registers::clamp_normal(&mut self.editor);
         let mut position = (self.editor.row, self.editor.col);
-        for _ in 0..self.editor.take_count() {
+        for _ in 0..count {
             let next = registers::word(&self.editor.lines, position, forward);
             if next == position {
                 break;
@@ -11123,6 +11182,34 @@ mod tests {
                 view.registers.unnamed,
                 Some(Register::Linewise(vec!["aaaa".into()]))
             );
+        });
+    }
+
+    #[test]
+    fn counted_jumps_do_not_leak_into_delete_and_black_hole_keeps_the_register() {
+        use super::registers::Register;
+
+        let (_root, folder, hub) = compose_review_fixture("aaa\nbbb\nccc\nddd\neee\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.field = super::Field::Body;
+            view
+        });
+        view.update(cx, |view, cx| {
+            for stroke in ["2", "g", "g", "y", "y", "3", "G", "\"", "_", "d", "d"] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(view.editor.lines, ["aaa", "bbb", "ddd", "eee"]);
+            assert_eq!(
+                view.registers.unnamed,
+                Some(Register::Linewise(vec!["bbb".into()]))
+            );
+
+            for stroke in ["p", "2", "g", "g", "d", "d"] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(view.editor.lines, ["aaa", "ddd", "bbb", "eee"]);
         });
     }
 

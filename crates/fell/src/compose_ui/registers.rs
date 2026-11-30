@@ -205,6 +205,8 @@ pub(super) enum Source {
     Unnamed,
     Clipboard,
     Primary,
+    BlackHole,
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +236,7 @@ pub(super) struct Registers {
     pub clipboard_at_write: Option<gpui::ClipboardItem>,
     pub pending: Option<Pending>,
     pub naming: bool,
+    pub goto: bool,
     pub source: Option<Source>,
     pub last_put: Option<Repeat>,
     pub last_visual_put: Option<VisualRepeat>,
@@ -243,6 +246,7 @@ impl Registers {
     pub fn cancel_keys(&mut self) {
         self.pending = None;
         self.naming = false;
+        self.goto = false;
         self.source = None;
     }
 
@@ -271,12 +275,17 @@ impl Registers {
     }
 }
 
+pub(super) fn go_to_row(count: usize, default: usize) -> usize {
+    count.checked_sub(1).unwrap_or(default)
+}
+
 pub(super) fn operator_selection(
     editor: &Editor,
     operator: Operator,
     motion: &str,
-    count: usize,
+    requested_count: usize,
 ) -> Option<Selection> {
+    let count = requested_count.max(1);
     let start = (editor.row, editor.col);
     let len = editor.lines[editor.row].chars().count();
     let last = editor.lines.len() - 1;
@@ -285,8 +294,8 @@ pub(super) fn operator_selection(
         "d" if operator == Operator::Delete => Some(editor.row.saturating_add(count - 1)),
         "j" | "down" => Some(editor.row.saturating_add(count)),
         "k" | "up" => Some(editor.row.saturating_sub(count)),
-        "G" => Some(last),
-        "gg" => Some(count - 1),
+        "G" => Some(go_to_row(requested_count, last)),
+        "gg" => Some(go_to_row(requested_count, 0)),
         _ => None,
     };
     if let Some(row) = row {
@@ -309,28 +318,33 @@ pub(super) fn operator_selection(
             (row, editor.lines[row].chars().count())
         }
         "w" | "b" => {
+            let forward = motion == "w";
             let mut end = start;
-            for _ in 0..count {
-                let next = word(&editor.lines, end, motion == "w");
+            for step in 1..=count {
+                let next = word(&editor.lines, end, forward);
                 if next == end {
+                    break;
+                }
+                // An operator's final w stops at the previous line's end
+                // when the standalone motion would cross a line break.
+                if forward && step == count && next.0 > end.0 {
+                    if (step == 1 && len == 0)
+                        || (step > 1
+                            && next.0 == end.0 + 1
+                            && operator == Operator::Delete
+                            && start.1 <= first_nonblank(&editor.lines[start.0]))
+                    {
+                        return Some(Selection::Lines {
+                            first: start.0,
+                            last: end.0,
+                        });
+                    }
+                    end.1 = editor.lines[end.0].chars().count();
                     break;
                 }
                 end = next;
             }
-            if motion == "w" && end.0 > start.0 && end.1 == 0 {
-                if count == 1 {
-                    (start.0, len)
-                } else if start.1 <= first_nonblank(&editor.lines[start.0]) {
-                    return Some(Selection::Lines {
-                        first: start.0,
-                        last: end.0 - 1,
-                    });
-                } else {
-                    (end.0 - 1, editor.lines[end.0 - 1].chars().count())
-                }
-            } else {
-                end
-            }
+            end
         }
         _ => return None,
     };
@@ -382,7 +396,15 @@ pub(super) fn word(lines: &[String], (row, col): Position, forward: bool) -> Pos
         let mut current = row;
         let mut next = col.min(line.len());
         let mut line = line;
-        while next == 0 {
+        loop {
+            if let Some(last) = line[..next].iter().rposition(|class| *class != 0) {
+                let at = line[last];
+                let start = line[..last]
+                    .iter()
+                    .rposition(|class| *class != at)
+                    .map_or(0, |col| col + 1);
+                return (current, start);
+            }
             if current == 0 {
                 return (0, 0);
             }
@@ -393,15 +415,6 @@ pub(super) fn word(lines: &[String], (row, col): Position, forward: bool) -> Pos
                 return (current, 0);
             }
         }
-        next -= 1;
-        while next > 0 && line[next] == 0 {
-            next -= 1;
-        }
-        let at = line[next];
-        while next > 0 && line[next - 1] == at {
-            next -= 1;
-        }
-        (current, next)
     }
 }
 
@@ -442,16 +455,18 @@ impl VisualRepeat {
         } else {
             let len = editor.lines[row].chars().count();
             let col = if self.rows == 0 {
-                editor.col.saturating_add(self.last_col).min(len)
+                editor.col.saturating_add(self.last_col)
             } else if row - editor.row < self.rows {
                 len
             } else {
-                self.last_col.min(len)
+                self.last_col
             };
-            Selection::Characters {
-                start,
-                end: (row, col),
-            }
+            let end = if col > len && row < last {
+                (row + 1, 0)
+            } else {
+                (row, col.min(len))
+            };
+            Selection::Characters { start, end }
         }
     }
 }
@@ -501,6 +516,51 @@ mod tests {
         assert_eq!(register, Register::Linewise(vec!["whole draft".into()]));
         put(&mut editor, &register, Put::After, 1, None);
         assert_eq!(editor.lines, ["", "whole draft"]);
+    }
+
+    #[test]
+    fn word_operators_respect_line_ends_and_keep_yanks_characterwise() {
+        let mut editor = Editor::from_body("foo bar\n  - item\n");
+        editor.col = 4;
+        let selection = operator_selection(&editor, Operator::Delete, "w", 0).unwrap();
+        assert_eq!(
+            selection.yank(&editor.lines),
+            Register::Characterwise("bar".into())
+        );
+        selection.delete(&mut editor);
+        assert_eq!(editor.lines, ["foo ", "  - item"]);
+
+        let mut editor = Editor::from_body("abcd\n  efgh\n  ijkl\n");
+        let yank = operator_selection(&editor, Operator::Yank, "w", 2).unwrap();
+        assert_eq!(
+            yank.yank(&editor.lines),
+            Register::Characterwise("abcd\n  efgh".into())
+        );
+        let delete = operator_selection(&editor, Operator::Delete, "w", 2).unwrap();
+        assert_eq!(delete, Selection::Lines { first: 0, last: 1 });
+        let delete_to_row = operator_selection(&editor, Operator::Delete, "G", 2).unwrap();
+        assert_eq!(delete_to_row, delete);
+        editor.row = 1;
+        editor.col = 2;
+        assert_eq!(word(&editor.lines, (1, 2), false), (0, 0));
+    }
+
+    #[test]
+    fn a_visual_put_repeat_on_a_shorter_row_includes_its_line_break() {
+        let mut editor = Editor::from_body("abcd\nd\nefgh\n");
+        let repeat = VisualRepeat::new(
+            Selection::Characters {
+                start: (0, 1),
+                end: (0, 3),
+            },
+            Put::After,
+        );
+        editor.row = 1;
+
+        assert_eq!(
+            repeat.selection(&editor).yank(&editor.lines),
+            Register::Characterwise("d\n".into())
+        );
     }
 
     #[test]
