@@ -1800,11 +1800,11 @@ fn a_table_excerpt_keeps_independent_empty_columns_and_clips_rowspans() {
     );
     let (_app, mut window, state) = reader(html);
     let leaves = leaf_bounds(&state);
-    let (first, last) = (leaves[4], leaves[8]);
+    let (first, last) = (leaves[4], leaves[9]);
     drag(
         &mut window,
         point(first.left(), first.top() + px(1.)),
-        point(last.right(), last.bottom() - px(2.)),
+        point(last.left(), last.bottom() - px(2.)),
     );
     let (lines, blocks) = state.reply_excerpt().unwrap();
     let [QuoteBlock::Table { grid, .. }] = blocks.as_slice() else {

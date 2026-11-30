@@ -420,6 +420,18 @@ mod tests {
     }
 
     #[test]
+    fn the_title_spans_columns_made_by_a_rowspan() {
+        let quote = quote_source_html(concat!(
+            "<table><tr><td colspan='8'>October expenses</td></tr>",
+            "<tr><td rowspan='2' colspan='3'>East workshop</td></tr>",
+            "<tr><td>Paper</td><td>$8</td></tr></table>",
+        ))
+        .unwrap();
+        assert!(quote.contains(r#"<tr><td colspan="5">October expenses</td></tr>"#));
+        assert!(quote.contains(r#"<td colspan="3" rowspan="2">East workshop</td>"#));
+    }
+
+    #[test]
     fn blank_source_rows_do_not_add_rows_or_displace_the_header() {
         let quote = quote_source_html(concat!(
             "<table><tr></tr><tr><th>Area</th><th>Price</th></tr>",

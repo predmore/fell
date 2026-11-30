@@ -1053,11 +1053,12 @@ impl ReaderSelection {
 
     pub(crate) fn reply_excerpt(&self) -> Option<(Vec<QuoteLine>, Vec<QuoteBlock>)> {
         self.with_pieces(|pieces| {
+            let quoted = |piece: &Piece<'_>| !piece.ctx.omit_from_quote && !piece.range.is_empty();
             let filtered;
-            let pieces = if pieces.iter().any(|piece| piece.ctx.omit_from_quote) {
+            let pieces = if pieces.iter().any(|piece| !quoted(piece)) {
                 filtered = pieces
                     .iter()
-                    .filter(|piece| !piece.ctx.omit_from_quote)
+                    .filter(|piece| quoted(piece))
                     .cloned()
                     .collect::<Vec<_>>();
                 &filtered

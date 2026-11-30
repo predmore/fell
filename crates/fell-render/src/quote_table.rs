@@ -79,12 +79,7 @@ impl<T> QuoteTable<T> {
     ) -> Option<Self> {
         let row_count = rows.len();
         let width_limit = MAX_COLUMNS.min(MAX_SLOTS.checked_div(row_count)?);
-        // A single title cell may name a wider span than the data columns.
-        let data_width = rows
-            .iter()
-            .filter(|row| row.len() > 1)
-            .map(|row| row.iter().map(|cell| cell.0).sum::<usize>())
-            .max();
+        let mut titles = Vec::new();
         let mut occupied = vec![0; width_limit];
         let mut columns = 0;
         let mut placed = Vec::with_capacity(row_count);
@@ -95,10 +90,14 @@ impl<T> QuoteTable<T> {
             for (mut colspan, rowspan, value) in cells {
                 if limit_title_span
                     && only_cell
+                    && colspan > 1
                     && rowspan == 1
-                    && let Some(data_width) = data_width
+                    && occupied.iter().all(|&until| until <= row)
                 {
-                    colspan = colspan.min(data_width);
+                    // A standalone title doesn't position any other cell.
+                    // Its final span comes from the placed data rows.
+                    titles.push((row, colspan));
+                    colspan = 1;
                 }
                 let column = end
                     + occupied
@@ -114,6 +113,9 @@ impl<T> QuoteTable<T> {
                 });
             }
             placed.push(placed_row);
+        }
+        for (row, colspan) in titles {
+            placed[row][0].position.colspan = colspan.min(columns) as u16;
         }
         Some(Self {
             rows: placed,

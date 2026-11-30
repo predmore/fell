@@ -692,13 +692,18 @@ fn excerpt_with_tables(blocks: &[QuoteBlock]) -> Vec<QuoteLine> {
             })),
             QuoteBlock::Table { grid, .. } => {
                 for row in grid.slots() {
-                    let mut fields: Vec<_> = row
+                    use std::borrow::Cow;
+                    let values: Vec<_> = row
                         .into_iter()
                         .map(|slot| match slot {
-                            QuoteTableSlot::Cell(cell) => cell.value.split('\n'),
-                            _ => "".split('\n'),
+                            QuoteTableSlot::Cell(cell) if cell.position.rowspan() > 1 => {
+                                Cow::Owned(cell.value.replace('\n', " "))
+                            }
+                            QuoteTableSlot::Cell(cell) => Cow::Borrowed(cell.value.as_str()),
+                            _ => Cow::Borrowed(""),
                         })
                         .collect();
+                    let mut fields: Vec<_> = values.iter().map(|value| value.split('\n')).collect();
                     loop {
                         let mut more = false;
                         let mut text = String::new();
@@ -1636,6 +1641,46 @@ mod tests {
             "<{QUOTE_WRAPPED}>Cost\t12\t<br>\t\t<br>Route\t\t<br>End</p>"
         )));
         assert!(!html.contains("<pre"));
+    }
+
+    #[test]
+    fn a_multiline_rowspan_keeps_the_next_plain_row_in_its_grid_slot() {
+        use fell_render::{QuoteCellPosition, QuoteTableCell};
+
+        let grid = QuoteTable::excerpt(
+            0..2,
+            0..2,
+            [
+                (0, 0, 2, "Workshop\nEast"),
+                (0, 1, 1, "$15"),
+                (1, 1, 1, "$8"),
+            ]
+            .map(|(row, column, rowspan, text)| QuoteTableCell {
+                position: QuoteCellPosition::new(row, column, rowspan, 1),
+                value: text.to_owned(),
+            }),
+        )
+        .unwrap();
+        let blocks = [QuoteBlock::Table {
+            depth: 0,
+            header: false,
+            grid,
+        }];
+        let lines = excerpt_with_tables(&blocks);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Workshop East\t$15", "\t$8"]
+        );
+        let mut html = String::new();
+        write_excerpt_blocks(&blocks, &mut html);
+        assert!(
+            html.contains(
+                r#"<td rowspan="2">Workshop<br>East</td><td>$15</td></tr><tr><td>$8</td>"#
+            )
+        );
     }
 
     #[test]

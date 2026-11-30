@@ -1446,8 +1446,12 @@ fn render_table(
                         ..BlockColumn::full(layout.width)
                     };
                     let content = table_cell_content(blocks, context, column, cell_probes.as_ref());
-                    let continued = placement
-                        .filter(|at| preview && at.row() < source_index && at.column() == index);
+                    let continued = placement.filter(|at| {
+                        preview
+                            && at.row() < source_index
+                            && at.row() + row_offset != 0
+                            && at.column() == index
+                    });
                     let stacked_continuation = continued.and_then(origin_blocks).map(|blocks| {
                         let palette = Palette {
                             foreground: context.palette.dimmed,
