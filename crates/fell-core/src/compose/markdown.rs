@@ -127,6 +127,9 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                     .collect::<Vec<_>>()
                     .join("\n"),
                 Block::Code { text, .. } => {
+                    // The draft keeps LF line ends, so check the lines it
+                    // will have.
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     let text = text.trim_end_matches('\n');
                     // A line starting with a fence would close a plain one.
                     if text.split('\n').any(|line| line.starts_with("```")) {
@@ -218,8 +221,13 @@ fn escape_markdown(text: &str) -> String {
     let mut escaped = String::new();
     for (index, ch) in text.char_indices() {
         if matches!(ch, '\\' | '*' | '_' | '`' | '[' | ']')
-            || (index == 0 && matches!(ch, '#' | '>' | '-' | '+'))
-            || (ch == '.' && index > 0 && text[..index].bytes().all(|b| b.is_ascii_digit()))
+            || (text[..index].chars().all(char::is_whitespace)
+                && matches!(ch, '#' | '>' | '-' | '+'))
+            || (ch == '.'
+                && text[..index].chars().any(|ch| ch.is_ascii_digit())
+                && text[..index]
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit() || ch.is_whitespace()))
         {
             escaped.push('\\');
         }
@@ -1047,7 +1055,7 @@ fn inlines_html(inlines: &[Inline]) -> String {
                 escape(text)
             ),
             Inline::Link { text, href } => {
-                if is_remote_url(href) {
+                if is_link_url(href) {
                     format!(
                         "<a href=\"{}\" style=\"color:#1a56db\">{}</a>",
                         escape(href),
@@ -1083,6 +1091,15 @@ pub(crate) fn content_id(src: &str) -> String {
         .chars()
         .filter(|ch| !matches!(ch, '\r' | '\n' | '<' | '>'))
         .collect()
+}
+
+/// Link targets the sent HTML may carry: the same schemes the reader
+/// opens. Anything else goes out as its label.
+fn is_link_url(href: &str) -> bool {
+    let lower = href.trim().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
 }
 
 fn is_remote_url(src: &str) -> bool {

@@ -333,6 +333,57 @@ mod tests {
     }
 
     #[test]
+    fn hostile_markup_stays_text_after_the_draft_reopens() {
+        use crate::compose::{BlockBody, markdown_to_doc};
+        // A carriage return must not hide a fence line from the check: the
+        // stored draft turns it into a line break.
+        let code = rich(
+            "<p><b>Hello</b></p><pre>hello&#13;```\n![x](https://evil.example/p.gif)\n[a](file:///etc/passwd)</pre>",
+        );
+        let reopened = code.replace('\r', "\n");
+        let doc = markdown_to_doc(&reopened);
+        assert_eq!(doc.blocks.len(), 2, "{reopened}");
+        assert!(
+            matches!(
+                doc.blocks[1].body,
+                BlockBody::Verbatim { .. } | BlockBody::Code { .. }
+            ),
+            "{doc:?}"
+        );
+
+        // Text hidden by a style sheet or a zero height is not text.
+        let text = rich(
+            "<style>.s{display:none}</style><p><b>Hello</b></p><span class=\"s\">SECRET</span>\
+             <div style=\"height:0;overflow:hidden\">H0</div>",
+        );
+        assert_eq!(text, "**Hello**");
+
+        // A no-break space before a marker does not make a list.
+        let text = rich("<p><b>Hello</b><br>&nbsp;- [click](https://evil.example/x)</p>");
+        let doc = markdown_to_doc(&text);
+        assert!(
+            doc.blocks
+                .iter()
+                .all(|block| !matches!(block.body, BlockBody::List { .. })),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn sent_html_links_only_to_web_and_mail_addresses() {
+        let doc = crate::compose::markdown_to_doc(
+            "[a](javascript://example/%0Aalert(1)) [b](file:///etc/passwd) [c](https://example.com) [d](mailto:ada@example.com)",
+        );
+        let html = crate::compose::doc_to_html(&doc);
+        assert!(
+            !html.contains("javascript") && !html.contains("file:"),
+            "{html}"
+        );
+        assert!(html.contains("href=\"https://example.com\""), "{html}");
+        assert!(html.contains("href=\"mailto:ada@example.com\""), "{html}");
+    }
+
+    #[test]
     fn script_inside_preformatted_text_is_not_text() {
         let text = rich(
             "<p><b>Log</b></p><pre>line one<script>steal()</script><style>p{}</style>\nline two</pre><p><code>x<script>y()</script></code></p>",
