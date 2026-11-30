@@ -298,6 +298,180 @@ impl Editor {
         self.count = 0;
         count
     }
+
+    /// Visual `d`: remove the text from the selection's start up to its
+    /// end, across lines, leave visual mode, and put the cursor where it
+    /// began. False outside visual mode.
+    fn delete_visual(&mut self) -> bool {
+        let Some(anchor) = self.anchor.take() else {
+            return false;
+        };
+        self.clamp();
+        let last = self.lines.len() - 1;
+        let anchor = (anchor.0.min(last), anchor.1);
+        let (start, end) = if anchor <= (self.row, self.col) {
+            (anchor, (self.row, self.col))
+        } else {
+            ((self.row, self.col), anchor)
+        };
+        let head = &self.lines[start.0];
+        let head = head[..byte_index(head, start.1)].to_string();
+        // Inclusive, as in Vim: the character under the far end goes too.
+        let tail = &self.lines[end.0];
+        let tail = tail[byte_index(tail, end.1 + 1)..].to_string();
+        self.lines
+            .splice(start.0..=end.0, std::iter::once(head.clone() + &tail));
+        self.row = start.0;
+        self.col = head.chars().count();
+        self.mode = Mode::Normal;
+        true
+    }
+
+    /// Insert whole lines below the cursor's line, or above it, and put the
+    /// cursor at the start of the first.
+    fn insert_lines(&mut self, text: &str, below: bool) {
+        self.clamp();
+        let at = self.row + usize::from(below);
+        let lines = text.split('\n').map(str::to_string);
+        self.lines.splice(at..at, lines);
+        self.row = at;
+        self.col = 0;
+        self.preferred = 0;
+    }
+
+    /// Insert `text`, which may span lines, at the cursor. The cursor ends
+    /// after it.
+    fn insert_text(&mut self, text: &str) {
+        self.clamp();
+        let line = std::mem::take(&mut self.lines[self.row]);
+        let (before, after) = line.split_at(byte_index(&line, self.col));
+        let mut pieces: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let added = pieces.len() - 1;
+        let last = pieces.last_mut().expect("split yields a piece");
+        let col = last.chars().count() + if added == 0 { self.col } else { 0 };
+        last.push_str(after);
+        pieces[0].insert_str(0, before);
+        self.lines.splice(self.row..=self.row, pieces);
+        self.row += added;
+        self.col = col;
+        self.preferred = col;
+    }
+}
+
+/// Where a paste reads from. Only the clipboard's `Rich` paste converts
+/// another app's HTML; the primary selection is always plain text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Paste {
+    Rich,
+    Plain,
+    Primary,
+}
+
+impl Paste {
+    fn from_key(key: &str, modifiers: &gpui::Modifiers) -> Option<Self> {
+        let gpui::Modifiers {
+            control,
+            shift,
+            alt,
+            platform,
+            ..
+        } = *modifiers;
+        match key {
+            "v" if control && !alt && !platform => {
+                Some(if shift { Self::Plain } else { Self::Rich })
+            }
+            "insert" if shift && !control && !alt && !platform => Some(Self::Rich),
+            _ => None,
+        }
+    }
+
+    /// What the clipboard or primary selection holds: its plain text, for
+    /// the clipboard any HTML another app offered beside it, and whether it
+    /// holds an image.
+    fn read(self, cx: &gpui::App) -> (Option<String>, Option<String>, bool) {
+        let item = match self {
+            Self::Primary => cx.read_from_primary(),
+            Self::Rich | Self::Plain => cx.read_from_clipboard(),
+        };
+        let image = item.as_ref().is_some_and(|item| {
+            item.entries()
+                .iter()
+                .any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))
+        });
+        let plain = item.and_then(|item| item.text());
+        // A plain paste needs the HTML only to tell markup offered as text
+        // from real text.
+        let html = match self {
+            Self::Primary => None,
+            Self::Plain
+                if !plain
+                    .as_deref()
+                    .is_some_and(|text| text.trim_start().starts_with('<')) =>
+            {
+                None
+            }
+            Self::Rich | Self::Plain => {
+                cx.read_html_from_clipboard(fell_core::compose::PASTE_HTML_LIMIT)
+            }
+        };
+        let image = image || html.as_deref().is_some_and(|html| html.contains("<img"));
+        (plain, html, image)
+    }
+}
+
+/// Where a paste goes in the body. `p` and `P` put whole lines below or
+/// above the cursor's line when the text ends in a line break, as in Vim;
+/// every other paste goes in at the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Put {
+    Caret,
+    After,
+    Before,
+}
+
+/// HTML up to this size converts on the key frame (a few ms); a larger
+/// paste converts in the background and lands when it is ready.
+const PASTE_INLINE_HTML: usize = 64 * 1024;
+
+/// Why a paste did not go in: the draft moved under the cursor.
+const STALE_PASTE: &str = "the draft changed; paste not applied";
+
+/// Whether pasted Markdown begins with a block that needs its own line.
+fn starts_block(text: &str) -> bool {
+    text.lines().next().is_some_and(block_line)
+}
+
+/// Whether pasted Markdown ends inside a block that would take in text
+/// typed after it.
+fn ends_block(text: &str) -> bool {
+    text.lines().next_back().is_some_and(block_line)
+}
+
+fn block_line(line: &str) -> bool {
+    fell_core::compose::is_heading(line)
+        || line.starts_with('>')
+        || line.starts_with("```")
+        || fell_core::compose::list_marker(line).is_some()
+}
+
+/// The most a counted put (`3p`) inserts.
+const PASTE_MAX_BYTES: usize = 4 << 20;
+
+/// A paste as a header field takes it: one line. A pasted address list
+/// keeps one recipient per copied line.
+fn header_paste(field: Field, text: &str) -> Option<String> {
+    let separator = if field.recipient_index().is_some() {
+        ", "
+    } else {
+        " "
+    };
+    let line = text
+        .split(['\n', '\t'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(separator);
+    (!line.is_empty()).then_some(line)
 }
 
 /// The quote panel's height and opacity easing between `from` and `to`
@@ -403,7 +577,7 @@ impl LeaderGroup {
                 ("q", "quote"),
                 ("t", "theme"),
             ],
-            Self::Compose => &[("f", "from")],
+            Self::Compose => &[("f", "from"), ("p", "paste"), ("P", "paste plain")],
             Self::Agent => &[("k", "keep"), ("x", "reject")],
             Self::Help => &[("l", "diagnostic log")],
         }
@@ -466,6 +640,11 @@ pub struct ComposeView {
     /// Motion time for the quote reveal: a late frame moves it at most
     /// [`motion::MAX_STEP`], so it never lands most of the way in one step.
     quote_clock: motion::Clock,
+    /// Counts pastes, so a background conversion lands only while it is
+    /// still the latest paste, in the same draft and field.
+    paste_generation: u64,
+    /// The background paste still converting, if any.
+    paste_pending: Option<u64>,
     focus: FocusHandle,
     leader: Option<LeaderGroup>,
     which_timer: Option<gpui::Task<()>>,
@@ -607,6 +786,8 @@ impl ComposeView {
             quote_drawn: std::cell::Cell::new(0.),
             quote_drawn_opacity: std::cell::Cell::new(0.),
             quote_clock: motion::Clock::default(),
+            paste_generation: 0,
+            paste_pending: None,
             focus: cx.focus_handle(),
             leader: None,
             keymap: crate::keymap::Keymap::default(),
@@ -841,6 +1022,272 @@ impl ComposeView {
             });
         })
         .detach();
+    }
+
+    /// Before a middle-click paste, focus the field under the pointer as a
+    /// click would. False when the field being left keeps focus (an
+    /// invalid address) or the window takes no pointer input now.
+    fn move_focus_for_paste(&mut self, field: Field, cx: &mut Context<Self>) -> bool {
+        self.cancel_pending_paste();
+        if self.field == field {
+            return true;
+        }
+        if self.preview
+            || self.palette.is_some()
+            || self.send_panel != SendPanel::Summary
+            || self.closing
+            || self.discarding
+        {
+            return false;
+        }
+        if self.field == Field::Body {
+            self.end_insert();
+        } else if !self.commit_field(self.field) {
+            cx.notify();
+            return false;
+        }
+        if field == Field::Body {
+            self.field = Field::Body;
+            self.recipient_selection = None;
+            self.editor.anchor = None;
+            self.editor.mode = Mode::Insert;
+            self.status = "insert".into();
+        } else {
+            self.focus_header(field);
+        }
+        true
+    }
+
+    /// Middle-click: the primary selection goes in at the focused field's
+    /// caret, as a key paste would put it.
+    fn paste_primary(&mut self, cx: &mut Context<Self>) {
+        if self.discarding
+            || self.closing
+            || self.preview
+            || self.palette.is_some()
+            || self.leader.is_some()
+            || self.send_panel != SendPanel::Summary
+            || self
+                .from_picker
+                .as_ref()
+                .is_some_and(identity::Picker::active)
+        {
+            return;
+        }
+        self.touched = true;
+        self.identity_display.settle();
+        if self.field == Field::Body && !self.pull_if_stale() {
+            self.status = STALE_PASTE.into();
+        } else {
+            self.paste(Paste::Primary, Put::Caret, cx);
+            self.update_recipient_completion(cx);
+            self.arm_debounced_flush(cx);
+        }
+        cx.notify();
+    }
+
+    /// Paste into the focused field at its caret. In the body's normal
+    /// mode `after` puts the text after the cursor, as Vim's `p`, and the
+    /// cursor ends on its last character; either way it is one undo step.
+    fn paste(&mut self, paste: Paste, put: Put, cx: &mut Context<Self>) {
+        self.cancel_pending_paste();
+        if self.paste_locked() {
+            return;
+        }
+        let count = self.editor.take_count();
+        let (plain, html, image) = paste.read(cx);
+        let rich = paste == Paste::Rich && self.field == Field::Body;
+        self.paste_generation += 1;
+        if html
+            .as_ref()
+            .is_some_and(|html| html.len() > PASTE_INLINE_HTML)
+        {
+            let text = cx.background_spawn(async move {
+                fell_core::compose::paste(plain.as_deref(), html.as_deref(), rich)
+            });
+            let generation = self.paste_generation;
+            self.paste_pending = Some(generation);
+            // Any key or click before it lands cancels it, so it lands
+            // exactly where it was asked for.
+            self.status = "pasting…".into();
+            let draft = self.draft_id.clone();
+            let revision = self.draft_revision();
+            cx.spawn(async move |this, cx| {
+                let text = text.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.paste_pending != Some(generation)
+                        || this.draft_id != draft
+                        || this.discarding
+                        || this.closing
+                    {
+                        return;
+                    }
+                    this.paste_pending = None;
+                    this.status = "".into();
+                    // An agent edit that landed meanwhile moved the target.
+                    if this.draft_revision() != revision || !this.pull_if_stale() {
+                        this.status = STALE_PASTE.into();
+                    } else if !this.paste_locked() {
+                        this.insert_paste(text, image, put, count);
+                        this.arm_debounced_flush(cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let text = fell_core::compose::paste(plain.as_deref(), html.as_deref(), rich);
+        self.insert_paste(text, image, put, count);
+        self.arm_debounced_flush(cx);
+    }
+
+    fn draft_revision(&self) -> Option<u64> {
+        self.hub
+            .with_session(self.draft_id.as_ref(), |session| session.revision())
+    }
+
+    /// A key or click while a paste converts cancels it.
+    fn cancel_pending_paste(&mut self) {
+        if self.paste_pending.take().is_some() {
+            self.status = "paste canceled".into();
+        }
+    }
+
+    /// A send in flight or done keeps the draft as it went out.
+    fn paste_locked(&mut self) -> bool {
+        let lock = self
+            .hub
+            .with_session(self.draft_id.as_ref(), |session| session.send_lock())
+            .flatten();
+        if let Some(lock) = lock {
+            self.status = lock.reason().into();
+        }
+        lock.is_some()
+    }
+
+    /// Put pasted text in as one undo step (see [`Put`]). In visual mode it
+    /// replaces what `d` would delete.
+    /// `image`: the clipboard holds an image, for when nothing else pastes.
+    fn insert_paste(
+        &mut self,
+        pasted: Option<fell_core::compose::Pasted>,
+        image: bool,
+        put: Put,
+        count: usize,
+    ) {
+        let pasted = match self.field {
+            Field::Body => pasted,
+            field => pasted.and_then(|pasted| {
+                Some(fell_core::compose::Pasted {
+                    text: header_paste(field, &pasted.text)?,
+                    ..pasted
+                })
+            }),
+        };
+        let Some(fell_core::compose::Pasted {
+            text,
+            converted,
+            images_left_out,
+        }) = pasted
+        else {
+            self.status = if image {
+                "images can't be pasted yet"
+            } else {
+                "nothing to paste"
+            }
+            .into();
+            return;
+        };
+        if self.field != Field::Body {
+            // One undo step, apart from the typing around it.
+            self.end_insert();
+            self.field_key("paste", Some(&text));
+            self.end_insert();
+            // The pasted text replaces what an older notice was about.
+            self.status = "".into();
+            return;
+        }
+        let count = count.clamp(1, (PASTE_MAX_BYTES / text.len().max(1)).max(1));
+        self.end_insert();
+        let visual = self.editor.delete_visual();
+        let normal = self.editor.mode != Mode::Insert;
+        self.editor.mode = if normal { Mode::Normal } else { Mode::Insert };
+        self.editor.clamp();
+        if let Some(lines) = text
+            .strip_suffix('\n')
+            .filter(|_| normal && !visual && put != Put::Caret)
+        {
+            self.editor
+                .insert_lines(&vec![lines; count].join("\n"), put == Put::After);
+        } else {
+            if normal
+                && put == Put::After
+                && !visual
+                && !self.editor.lines[self.editor.row].is_empty()
+            {
+                self.editor.col += 1;
+            }
+            let line = &self.editor.lines[self.editor.row];
+            let at = byte_index(line, self.editor.col);
+            let (before, after) = line.split_at(at);
+            // Converted Markdown that starts or ends with a block (a list,
+            // heading, quote or code) keeps it on lines of its own, so it
+            // cannot run into the text around the caret.
+            let blocks = converted && (starts_block(&text) || ends_block(&text));
+            // Copies of a block stay apart, so numbered copies do not run on.
+            let text = vec![text.as_str(); count].join(if blocks { "\n\n" } else { "" });
+            // A pasted list next to a list already in the draft would join
+            // it and take its numbering: a blank line keeps them apart.
+            let is_list = |line: Option<&str>| {
+                line.is_some_and(|line| fell_core::compose::list_marker(line).is_some())
+            };
+            let row = self.editor.row;
+            let lead = blocks
+                && starts_block(&text)
+                && (!before.trim().is_empty()
+                    || (is_list(text.lines().next())
+                        && is_list(
+                            row.checked_sub(1)
+                                .and_then(|row| self.editor.lines.get(row).map(String::as_str)),
+                        )));
+            let trail = blocks
+                && ends_block(&text)
+                && (!after.trim().is_empty()
+                    || (is_list(text.lines().next_back())
+                        && is_list(self.editor.lines.get(row + 1).map(String::as_str))));
+            let trail_break = if after.trim().is_empty() {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            if lead {
+                // The line the block leaves keeps no trailing space.
+                let kept = before.trim_end().to_string();
+                let rest = after.to_string();
+                self.editor.col = kept.chars().count();
+                self.editor.lines[self.editor.row] = kept + &rest;
+            }
+            self.editor
+                .insert_text(&format!("{}{text}", if lead { "\n" } else { "" }));
+            if trail {
+                let (row, col) = (self.editor.row, self.editor.col);
+                self.editor.insert_text(trail_break);
+                (self.editor.row, self.editor.col) = (row, col);
+            }
+            if normal {
+                self.editor.col = self.editor.col.saturating_sub(1);
+            }
+            self.editor.preferred = self.editor.col;
+        }
+        self.push_body();
+        self.end_insert();
+        self.status = if images_left_out {
+            "pasted · images left out"
+        } else {
+            ""
+        }
+        .into();
     }
 
     fn insert_str(&mut self, text: &str) {
@@ -1673,7 +2120,16 @@ impl ComposeView {
         }
     }
 
-    fn place_source_cursor(&mut self, row: usize, line: &str, col: usize, cx: &mut Context<Self>) {
+    /// Put the caret where the pointer is on the cursor's source line.
+    /// False when the line under the pointer is no longer that line.
+    fn place_source_cursor(
+        &mut self,
+        row: usize,
+        line: &str,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cancel_pending_paste();
         if self.field != Field::Body
             || self.preview
             || self.palette.is_some()
@@ -1681,7 +2137,7 @@ impl ComposeView {
             || !self.pull_if_stale()
             || self.editor.lines.get(row).map(String::as_str) != Some(line)
         {
-            return;
+            return false;
         }
         self.editor.row = row;
         self.editor.col = col.min(line.chars().count());
@@ -1691,6 +2147,7 @@ impl ComposeView {
         self.touched = true;
         self.identity_display.settle();
         cx.notify();
+        true
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -1698,6 +2155,7 @@ impl ComposeView {
         if self.discarding || self.closing {
             return;
         }
+        self.cancel_pending_paste();
         self.touched = true;
         if self.agent_edit_notice.take().as_ref() == Some(&self.status) {
             self.status = "".into();
@@ -1799,6 +2257,8 @@ impl ComposeView {
                 self.open_identity_picker();
             } else if palette_shortcut {
                 self.palette = Some(String::new());
+            } else if let Some(paste) = Paste::from_key(key, &event.keystroke.modifiers) {
+                self.paste(paste, Put::Caret, cx);
             } else if !self.recipient_key(key, &event.keystroke.modifiers) {
                 self.field_key(key, typed);
             }
@@ -1808,10 +2268,20 @@ impl ComposeView {
         if event.keystroke.modifiers.control && key == "enter" {
             return;
         }
-        match self.editor.mode {
-            Mode::Insert => self.insert_key(key, typed),
-            Mode::Normal if palette_shortcut => self.palette = Some(String::new()),
-            Mode::Normal
+        let paste = Paste::from_key(key, &event.keystroke.modifiers);
+        match (self.editor.mode, paste) {
+            (_, Some(paste)) => self.paste(paste, Put::Caret, cx),
+            (Mode::Insert, None) => self.insert_key(key, typed),
+            (Mode::Normal, None) if palette_shortcut => self.palette = Some(String::new()),
+            (Mode::Normal, None) if self.bracket.is_none() && matches!(typed, Some("p" | "P")) => {
+                let put = if typed == Some("p") {
+                    Put::After
+                } else {
+                    Put::Before
+                };
+                self.paste(Paste::Rich, put, cx);
+            }
+            (Mode::Normal, None)
                 if self.quote_capped
                     && !self.preview
                     && self.quote_open
@@ -1822,9 +2292,12 @@ impl ComposeView {
                 self.bracket = None;
                 self.page_quote(key == "d");
             }
-            Mode::Normal if leader => self.set_leader(Some(LeaderGroup::Root), cx),
-            Mode::Normal => self.normal_key(key, typed),
-            Mode::Visual => self.visual_key(key),
+            (Mode::Normal, None) if leader => self.set_leader(Some(LeaderGroup::Root), cx),
+            (Mode::Normal, None) => self.normal_key(key, typed),
+            (Mode::Visual, None) if matches!(typed, Some("p" | "P")) => {
+                self.paste(Paste::Rich, Put::Caret, cx);
+            }
+            (Mode::Visual, None) => self.visual_key(key),
         }
         if self.flush_pending {
             self.arm_debounced_flush(cx);
@@ -1872,6 +2345,9 @@ impl ComposeView {
         }
         match action {
             "from" => self.open_identity_picker(),
+            // As `p` in normal mode; at the caret while typing.
+            "paste" => self.paste(Paste::Rich, Put::After, cx),
+            "paste plain" => self.paste(Paste::Plain, Put::After, cx),
             "unlock" if locked == Some(SendLock::MaybeSent) => {
                 self.status = "".into();
                 self.send_panel = SendPanel::ConfirmUnlock;
@@ -2097,6 +2573,7 @@ impl ComposeView {
     }
 
     fn place_recipient_cursor(&mut self, field: Field, at: usize, cx: &mut Context<Self>) {
+        self.cancel_pending_paste();
         if self.preview
             || self.palette.is_some()
             || self.send_panel != SendPanel::Summary
@@ -2250,7 +2727,7 @@ impl ComposeView {
             self.bracket = typed.or(Some(key)).and_then(|text| text.chars().next());
             return;
         }
-        if key != "0"
+        if (key != "0" || self.editor.count > 0)
             && key.chars().all(|ch| ch.is_ascii_digit())
             && let Ok(digit) = key.parse::<usize>()
         {
@@ -2333,25 +2810,7 @@ impl ComposeView {
                 self.editor.anchor = None;
             }
             "h" | "l" | "j" | "k" => self.normal_key(key, None),
-            "d" | "x" => {
-                if let Some((row, col)) = self.editor.anchor {
-                    let start = (row.min(self.editor.row), col.min(self.editor.col));
-                    let end = (row.max(self.editor.row), col.max(self.editor.col));
-                    if start.0 == end.0 {
-                        let line = &mut self.editor.lines[start.0];
-                        let from = byte_index(line, start.1);
-                        let to = byte_index(line, end.1);
-                        if from < to && to <= line.len() {
-                            line.replace_range(from..to, "");
-                        }
-                    }
-                    self.editor.row = start.0;
-                    self.editor.col = start.1;
-                    self.editor.mode = Mode::Normal;
-                    self.editor.anchor = None;
-                    self.push_body();
-                }
-            }
+            "d" | "x" if self.editor.delete_visual() => self.push_body(),
             _ => {}
         }
     }
@@ -2543,10 +3002,10 @@ impl Render for ComposeView {
             (Some(_), _) => "q close",
             (None, true) if attempt.is_some() => "details · dismiss · send · q close",
             (None, true) => {
-                "details · send · preview · raw · quote · theme · keep · reject · undo · diagnostic log"
+                "details · send · preview · raw · quote · theme · keep · reject · undo · paste · paste plain · diagnostic log"
             }
             (None, false) => {
-                "send · preview · raw · quote · theme · keep · reject · undo · diagnostic log"
+                "send · preview · raw · quote · theme · keep · reject · undo · paste · paste plain · diagnostic log"
             }
         };
         let mode = match self.editor.mode {
@@ -2885,9 +3344,12 @@ impl ComposeView {
                 motion,
                 now,
                 window,
-                move |at, cx| {
+                move |at, middle, cx| {
                     let _ = view.update(cx, |compose, cx| {
-                        compose.place_recipient_cursor(field, at, cx)
+                        compose.place_recipient_cursor(field, at, cx);
+                        if middle && compose.field == field {
+                            compose.paste_primary(cx);
+                        }
                     });
                 },
             );
@@ -2926,11 +3388,20 @@ impl ComposeView {
             })
         };
         column
-            .child(subject_row(
-                &self.subject_line,
-                self.field == Field::Subject,
-                colors,
-            ))
+            .child(
+                subject_row(&self.subject_line, self.field == Field::Subject, colors)
+                    .on_mouse_down(gpui::MouseButton::Middle, {
+                        let view = view.clone();
+                        move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = view.update(cx, |compose, cx| {
+                                if compose.move_focus_for_paste(Field::Subject, cx) {
+                                    compose.paste_primary(cx);
+                                }
+                            });
+                        }
+                    }),
+            )
             // A new message of the person's own has nothing to reply to;
             // an agent's draft always says what it answers, even nothing.
             .when(
@@ -3079,6 +3550,16 @@ impl ComposeView {
         };
         div()
             .id("compose-body")
+            // Middle-click in the body pastes at its caret; on the cursor's
+            // line, at the pointer (`clickable_source_line`).
+            .on_mouse_down(
+                gpui::MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    if this.move_focus_for_paste(Field::Body, cx) {
+                        this.paste_primary(cx);
+                    }
+                }),
+            )
             .text_size(px(self.ui_px))
             .flex_1()
             .min_h(px(0.))
@@ -4707,11 +5188,15 @@ fn raw_source_block(
             (false, None, true) => Urls::Bare,
             (false, None, false) => Urls::Fold(links),
         };
-        let painted = if let BlockBody::List { ordered, items } = &block.body
+        let painted = if let BlockBody::List {
+            ordered,
+            start,
+            items,
+        } = &block.body
             && offset < items.len()
             && let Some(marker_end) = fell_core::compose::list_marker(line)
         {
-            let label = list_label(*ordered, offset);
+            let label = list_label(*ordered, *start, offset);
             let marker = list_bullet(&label, paint.text_px, colors);
             let measure = |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
             let label_width = measure(&label, paint.text_px * 1.125);
@@ -5272,16 +5757,8 @@ fn clickable_source_line(
             .map_or(0, |newline| newline + 1);
         source_block_caret(layout.clone(), start, at - start, colors)
     });
-    div()
-        .relative()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w(px(0.))
-        .min_h(paint.line_height())
-        .cursor_text()
-        .when(flat_wrap, |row| row.whitespace_nowrap())
-        .on_mouse_down(gpui::MouseButton::Left, move |event, _, cx| {
+    let click = std::rc::Rc::new(
+        move |event: &gpui::MouseDownEvent, middle: bool, cx: &mut gpui::App| {
             let mut position = event.position - click_layout.bounds().origin;
             let height = click_layout.line_height();
             let row_start = if flat_wrap {
@@ -5310,8 +5787,32 @@ fn clickable_source_line(
             let byte = byte - newlines.partition_point(|newline| *newline < byte);
             let col = source_col(&line, &notes, &folds, byte);
             let _ = view.update(cx, |this, cx| {
-                this.place_source_cursor(row, &expected, prefix_len + col, cx)
+                if middle && !this.move_focus_for_paste(Field::Body, cx) {
+                    return;
+                }
+                if this.place_source_cursor(row, &expected, prefix_len + col, cx) && middle {
+                    this.paste_primary(cx);
+                }
             });
+        },
+    );
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(paint.line_height())
+        .cursor_text()
+        .when(flat_wrap, |row| row.whitespace_nowrap())
+        .on_mouse_down(gpui::MouseButton::Left, {
+            let click = click.clone();
+            move |event, _, cx| click(event, false, cx)
+        })
+        // Middle-click pastes the primary selection at the pointer.
+        .on_mouse_down(gpui::MouseButton::Middle, move |event, _, cx| {
+            cx.stop_propagation();
+            click(event, true, cx)
         })
         .child(text)
         .children(block_caret)
@@ -5955,8 +6456,13 @@ fn safe_doc(doc: &StyledDoc) -> StyledDoc {
             BlockBody::Paragraph { inlines: items } => BlockBody::Paragraph {
                 inlines: inlines(items),
             },
-            BlockBody::List { ordered, items } => BlockBody::List {
+            BlockBody::List {
+                ordered,
+                start,
+                items,
+            } => BlockBody::List {
                 ordered: *ordered,
+                start: *start,
                 items: items.iter().map(|item| inlines(item)).collect(),
             },
             BlockBody::Quote { blocks } => BlockBody::Quote {
@@ -6166,7 +6672,11 @@ fn render_block(
                 }),
             None => div().child(render_inlines(inlines, links, colors)),
         },
-        BlockBody::List { ordered, items } => {
+        BlockBody::List {
+            ordered,
+            start,
+            items,
+        } => {
             let mut list = div()
                 .flex()
                 .flex_col()
@@ -6176,7 +6686,7 @@ fn render_block(
                 });
             for (index, item) in items.iter().enumerate() {
                 list = list.child(list_row(
-                    list_bullet(&list_label(*ordered, index), paint.text_px, colors),
+                    list_bullet(&list_label(*ordered, *start, index), paint.text_px, colors),
                     render_inlines(item, links, colors),
                 ));
             }
@@ -6247,9 +6757,9 @@ fn body_line_height(text_px: f32) -> gpui::Pixels {
     px((text_px * 1.6).round())
 }
 
-fn list_label(ordered: bool, index: usize) -> String {
+fn list_label(ordered: bool, start: u64, index: usize) -> String {
     if ordered {
-        format!("{}.", index + 1)
+        format!("{}.", start.saturating_add(index as u64))
     } else {
         "•".into()
     }
@@ -7893,6 +8403,10 @@ fn palette_action(query: &str) -> Option<&'static str> {
         "complete recipient" | "complete" => return Some("complete recipient"),
         "details" => return Some("details"),
         "choose from" => return Some("from"),
+        "paste as plain text" => return Some("paste plain"),
+        query if query.len() > "paste ".len() && "paste plain".starts_with(query) => {
+            return Some("paste plain");
+        }
         "dismiss" => return Some("dismiss"),
         "diagnostic log" | "open diagnostic log" => return Some("diagnostic log"),
         _ => {}
@@ -7900,6 +8414,7 @@ fn palette_action(query: &str) -> Option<&'static str> {
     let mut found = None;
     for name in [
         "send", "preview", "raw", "quote", "theme", "keep", "reject", "undo", "close", "from",
+        "paste",
     ] {
         if name.starts_with(&query) {
             if found.is_some() {
@@ -9582,6 +10097,239 @@ mod tests {
         );
         assert_eq!(super::fit_status(status, 19., &measure), "kept the edit");
         assert_eq!(super::fit_status(status, 10., &measure), "kept the…");
+    }
+
+    /// A key as the window delivers it: what it types, when it types.
+    fn key(
+        view: &mut super::ComposeView,
+        stroke: &str,
+        cx: &mut gpui::Context<super::ComposeView>,
+    ) {
+        let (stroke, typed) = match stroke {
+            "P" => ("shift-p", Some("P")),
+            stroke if stroke.chars().count() == 1 => (stroke, Some(stroke)),
+            stroke => (stroke, None),
+        };
+        let mut keystroke = gpui::Keystroke::parse(stroke).unwrap();
+        keystroke.key_char = typed.map(str::to_string);
+        view.on_key(
+            &gpui::KeyDownEvent {
+                keystroke,
+                is_held: false,
+            },
+            cx,
+        );
+    }
+
+    #[test]
+    fn paste_keys_insert_the_clipboard_as_one_undo_step() {
+        use super::Mode;
+        let (_root, folder, hub) = compose_review_fixture("Hello world\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub, "draft", folder, cx));
+        view.update(cx, |view, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("big\r\nnew".into()));
+            view.field = super::Field::Body;
+            view.editor.row = 0;
+            view.editor.col = 5;
+            view.editor.mode = Mode::Insert;
+            key(view, "x", cx);
+            key(view, "ctrl-v", cx);
+            assert_eq!(view.editor.lines, ["Helloxbig", "new world"]);
+            assert_eq!((view.editor.row, view.editor.col), (1, 3));
+            assert!(view.editor.mode == Mode::Insert);
+            key(view, "escape", cx);
+            view.undo();
+            assert_eq!(view.editor.lines, ["Hellox world"]);
+
+            // Normal mode: `p` puts after the cursor, `P` and Ctrl-v before
+            // it, with a count, and the cursor ends on the last character.
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("ab".into()));
+            view.editor.col = 0;
+            key(view, "p", cx);
+            assert_eq!(view.editor.lines[0], "Habellox world");
+            assert_eq!(view.editor.col, 2);
+            key(view, "2", cx);
+            key(view, "P", cx);
+            assert_eq!(view.editor.lines[0], "Haababbellox world");
+            assert_eq!(view.editor.col, 5);
+            assert!(view.editor.mode == Mode::Normal);
+
+            // A count with a zero in it is a count, not the `0` motion.
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("z".into()));
+            view.editor.col = 0;
+            key(view, "1", cx);
+            key(view, "0", cx);
+            key(view, "P", cx);
+            assert_eq!(view.editor.lines[0], "zzzzzzzzzzHaababbellox world");
+            assert_eq!(view.editor.col, 9);
+            view.undo();
+
+            // Whole lines go in as lines: `p` below, `P` above.
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("one\ntwo\n".into()));
+            view.editor.col = 3;
+            key(view, "p", cx);
+            assert_eq!(view.editor.lines, ["Haababbellox world", "one", "two"]);
+            assert_eq!((view.editor.row, view.editor.col), (1, 0));
+            key(view, "P", cx);
+            assert_eq!(view.editor.lines[1..3], ["one", "two"]);
+            assert_eq!(view.editor.lines.len(), 5);
+            view.undo();
+            view.undo();
+
+            // Visual mode: the paste replaces what `d` would delete.
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("NEW".into()));
+            view.editor.row = 0;
+            view.editor.col = 2;
+            key(view, "v", cx);
+            key(view, "l", cx);
+            key(view, "l", cx);
+            key(view, "p", cx);
+            assert_eq!(view.editor.lines[0], "HaNEWbbellox world");
+            assert!(view.editor.mode == Mode::Normal);
+            view.undo();
+            assert_eq!(view.editor.lines[0], "Haababbellox world");
+
+            // Across lines too, and only `p`/`P` put whole lines: Ctrl-v
+            // in normal mode goes in at the caret.
+            view.editor.lines = vec!["one two".into(), "three four".into()];
+            view.push_body();
+            view.editor.row = 0;
+            view.editor.col = 4;
+            view.editor.preferred = 4;
+            key(view, "v", cx);
+            key(view, "j", cx);
+            key(view, "p", cx);
+            assert_eq!(view.editor.lines, ["one NEW four"]);
+            view.undo();
+            // Pasted blocks keep lines of their own: a list after typed
+            // text starts on a new line, and text after it stays out.
+            view.editor.lines = vec!["Notes: world".into()];
+            view.push_body();
+            view.editor.row = 0;
+            view.editor.col = 7;
+            view.editor.mode = Mode::Insert;
+            // (Converted from HTML; the test clipboard has no HTML.)
+            view.insert_paste(
+                Some(fell_core::compose::Pasted {
+                    text: "- Revenue\n- Margin".into(),
+                    converted: true,
+                    images_left_out: false,
+                }),
+                false,
+                super::Put::Caret,
+                1,
+            );
+            assert_eq!(
+                view.editor.lines,
+                ["Notes:", "- Revenue", "- Margin", "", "world"]
+            );
+            assert_eq!((view.editor.row, view.editor.col), (2, 8));
+            view.undo();
+            // A pasted numbered list keeps apart from a list already there,
+            // so neither takes the other's numbering.
+            view.editor.lines = vec!["".into(), "20. Existing".into()];
+            view.push_body();
+            view.editor.row = 0;
+            view.editor.col = 0;
+            view.insert_paste(
+                Some(fell_core::compose::Pasted {
+                    text: "7. A\n8. B".into(),
+                    converted: true,
+                    images_left_out: false,
+                }),
+                false,
+                super::Put::Caret,
+                1,
+            );
+            assert_eq!(view.editor.lines, ["7. A", "8. B", "", "20. Existing"]);
+            view.undo();
+            view.editor.lines = vec!["Notes: world".into()];
+            view.push_body();
+            view.editor.row = 0;
+            // Plain text that only looks like Markdown stays inline.
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("#526".into()));
+            view.editor.col = 7;
+            key(view, "ctrl-v", cx);
+            assert_eq!(view.editor.lines, ["Notes: #526world"]);
+            key(view, "escape", cx);
+            view.undo();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("x\n".into()));
+            view.editor.row = 0;
+            view.editor.col = 0;
+            key(view, "ctrl-v", cx);
+            assert_eq!(view.editor.lines[..2], ["x", "Notes: world"]);
+            view.undo();
+
+            // An image on the clipboard says so; an edit cancels a paste
+            // still converting.
+            cx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                vec![1, 2, 3],
+            )));
+            key(view, "p", cx);
+            assert_eq!(view.status.as_ref(), "images can't be pasted yet");
+            view.paste_pending = Some(view.paste_generation);
+            key(view, "x", cx);
+            assert_eq!(view.status.as_ref(), "paste canceled");
+            assert!(view.paste_pending.is_none());
+        });
+    }
+
+    #[test]
+    fn header_paste_is_one_line_and_middle_click_uses_the_primary_selection() {
+        let (_root, folder, hub) = compose_review_fixture("Hello\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub, "draft", folder, cx));
+        view.update(cx, |view, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "Ada <ada@example.com>\n\nbob@example.com\n".into(),
+            ));
+            view.focus_header(super::Field::To);
+            key(view, "ctrl-shift-v", cx);
+            assert_eq!(view.to_line, "Ada <ada@example.com>, bob@example.com");
+
+            cx.write_to_primary(gpui::ClipboardItem::new_string("Q3\nnumbers".into()));
+            view.focus_header(super::Field::Subject);
+            key(view, "R", cx);
+            key(view, "e", cx);
+            view.paste_primary(cx);
+            assert_eq!(view.subject_line, "ReQ3 numbers");
+            // Undo takes the paste back and keeps what was typed.
+            view.undo();
+            assert_eq!(view.subject_line, "Re");
+
+            view.field = super::Field::Body;
+            view.editor.mode = super::Mode::Insert;
+            view.editor.row = 0;
+            view.editor.col = 5;
+            view.paste_primary(cx);
+            assert_eq!(view.editor.lines[0], "HelloQ3");
+            assert_eq!(view.editor.lines[1], "numbers");
+        });
+    }
+
+    #[test]
+    fn paste_keys_are_recognized() {
+        use super::Paste;
+        let paste = |stroke: &str| {
+            let stroke = gpui::Keystroke::parse(stroke).unwrap();
+            Paste::from_key(&stroke.key, &stroke.modifiers)
+        };
+        assert_eq!(paste("ctrl-v"), Some(Paste::Rich));
+        assert_eq!(paste("ctrl-shift-v"), Some(Paste::Plain));
+        assert_eq!(paste("shift-insert"), Some(Paste::Rich));
+        assert_eq!(paste("v"), None);
+        assert_eq!(paste("ctrl-alt-v"), None);
+        assert_eq!(super::palette_action("paste"), Some("paste"));
+        assert_eq!(super::palette_action("pa"), Some("paste"));
+        assert_eq!(super::palette_action("paste plain"), Some("paste plain"));
+        assert_eq!(super::palette_action("paste p"), Some("paste plain"));
+        assert_eq!(super::palette_action("paste "), Some("paste"));
+        assert_eq!(super::palette_action("p"), None);
+        assert_eq!(super::palette_action("pr"), Some("preview"));
     }
 
     fn compose_review_fixture(

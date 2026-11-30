@@ -1054,6 +1054,13 @@ impl App {
         self.platform.read_from_clipboard()
     }
 
+    /// Fell patch: the `text/html` another app offers on the clipboard, up
+    /// to `limit` bytes. None when there is none, it is larger, or it comes
+    /// from this app. Only implemented on Wayland.
+    pub fn read_html_from_clipboard(&self, limit: usize) -> Option<String> {
+        self.platform.read_html_from_clipboard(limit)
+    }
+
     /// Writes credentials to the platform keychain.
     pub fn write_credentials(
         &self,

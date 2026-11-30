@@ -1,11 +1,12 @@
 use std::{
     fs::File,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    time::{Duration, Instant},
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{POLLIN, Pipe, poll, pollfd};
 use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
@@ -19,9 +20,36 @@ use crate::{
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+/// Fell patch: rich text another app offers.
+const HTML_MIME_TYPE: &str = "text/html";
+/// Fell patch: how long a paste waits for the HTML before using plain text.
+const HTML_READ_DEADLINE: Duration = Duration::from_millis(250);
+
+/// Browsers write UTF-8, sometimes UTF-16 with a byte-order mark.
+fn decode_html(bytes: Vec<u8>) -> Option<String> {
+    let utf16 = |bytes: &[u8], read: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| read([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+        // UTF-16 without a mark: markup starts with an ASCII character
+        // beside a zero byte.
+        [first, 0, ..] if first.is_ascii() && *first != 0 => utf16(&bytes, u16::from_le_bytes),
+        [0, second, ..] if second.is_ascii() && *second != 0 => utf16(&bytes, u16::from_be_bytes),
+        _ => String::from_utf8(bytes).ok(),
+    }
+}
 
 /// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+/// Fell patch: bare `text/plain` last, for apps that offer only that.
+pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] =
+    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -97,12 +125,59 @@ impl<T: ReceiveData> DataOffer<T> {
         }
     }
 
+    /// Fell patch: the offer's `text/html`, read up to `limit` bytes.
+    fn read_html(&self, connection: &Connection, limit: usize) -> Option<String> {
+        if !self.has_mime_type(HTML_MIME_TYPE) {
+            return None;
+        }
+        let pipe = Pipe::new().ok()?;
+        self.inner.receive_data(HTML_MIME_TYPE.to_string(), unsafe {
+            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+        });
+        let mut fd = pipe.read;
+        drop(pipe.write);
+        connection.flush().ok()?;
+        fd.set_non_blocking(true).ok()?;
+        // A paste must not hang on a slow or stuck clipboard owner.
+        let deadline = Instant::now() + HTML_READ_DEADLINE;
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 16 * 1024];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                log::warn!("clipboard html read timed out");
+                return None;
+            }
+            let mut ready = [pollfd {
+                fd: fd.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            }];
+            poll(&mut ready, Some(remaining)).ok()?;
+            match fd.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    bytes.extend_from_slice(&chunk[..read]);
+                    if bytes.len() > limit {
+                        return None;
+                    }
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(err) => {
+                    log::error!("error reading clipboard html: {err:?}");
+                    return None;
+                }
+            }
+        }
+        decode_html(bytes)
+    }
+
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|&allowed| allowed == mime_type)
-        })?;
+        // Fell patch: in our order of preference, so bare `text/plain` is
+        // read only when the source offers nothing better.
+        let mime_type = ALLOWED_TEXT_MIME_TYPES
+            .iter()
+            .find(|allowed| self.has_mime_type(allowed))?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
@@ -211,6 +286,16 @@ impl Clipboard {
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    /// Fell patch: `text/html` from another app's clipboard offer. Not
+    /// cached: only an explicit paste asks for it.
+    pub fn read_html(&self, limit: usize) -> Option<String> {
+        let offer = self.current_offer.as_ref()?;
+        if offer.has_mime_type(&self.self_mime) {
+            return None;
+        }
+        offer.read_html(&self.connection, limit)
     }
 
     pub fn read_primary(&mut self) -> Option<ClipboardItem> {

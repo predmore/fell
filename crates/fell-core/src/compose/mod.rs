@@ -10,6 +10,7 @@ mod hub;
 mod markdown;
 mod merge;
 mod mime;
+mod paste;
 mod persist;
 mod reply;
 mod review;
@@ -31,10 +32,11 @@ pub(crate) use markdown::content_id as draft_content_id;
 pub(crate) use markdown::document_to_markdown;
 pub use markdown::{
     Block, BlockBody, Inline, StyleKind, StyleSpan, StyledDoc, doc_to_html, html_to_doc,
-    line_styles, list_marker, markdown_to_doc, verbatim_markdown,
+    is_heading, line_styles, list_marker, markdown_to_doc, verbatim_markdown,
 };
 pub use merge::HunkKind;
 pub use mime::{Outgoing, ResolvedFile};
+pub use paste::{PASTE_HTML_LIMIT, Pasted, paste, paste_text};
 pub use persist::{
     DraftSummary, StoredCompose, ensure_draft_folder, mailbox_db_path, open_owned_draft,
     remember_compose_store, remembered_store_path, stored_compose_account, stored_compose_owner,
