@@ -265,6 +265,12 @@ pub(crate) trait Platform: 'static {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+    fn clipboard_checkpoint(&self) -> ClipboardCheckpoint {
+        ClipboardCheckpoint::ready(None, self.read_from_clipboard())
+    }
+    fn clipboard_matches(&self, checkpoint: &ClipboardCheckpoint) -> bool {
+        checkpoint.matches_item(&self.read_from_clipboard())
+    }
     /// Fell patch: see `App::read_html_from_clipboard`.
     fn read_html_from_clipboard(&self, _limit: usize) -> Option<String> {
         None
@@ -1500,6 +1506,47 @@ pub enum CursorStyle {
 impl Default for CursorStyle {
     fn default() -> Self {
         Self::Arrow
+    }
+}
+
+/// The system selection when an editor last updated its internal register.
+#[derive(Clone)]
+pub struct ClipboardCheckpoint {
+    generation: Option<u64>,
+    item: Arc<std::sync::OnceLock<Option<ClipboardItem>>>,
+}
+
+impl ClipboardCheckpoint {
+    pub(crate) fn ready(generation: Option<u64>, item: Option<ClipboardItem>) -> Self {
+        Self {
+            generation,
+            item: Arc::new(item.into()),
+        }
+    }
+
+    pub(crate) fn deferred(
+        generation: Option<u64>,
+        executor: &BackgroundExecutor,
+        read: impl FnOnce() -> Option<Option<ClipboardItem>> + Send + 'static,
+    ) -> Self {
+        let item = Arc::new(std::sync::OnceLock::new());
+        let result = item.clone();
+        executor
+            .spawn(async move {
+                if let Some(value) = read() {
+                    let _ = result.set(value);
+                }
+            })
+            .detach();
+        Self { generation, item }
+    }
+
+    pub(crate) fn matches_generation(&self, generation: u64) -> bool {
+        self.generation == Some(generation)
+    }
+
+    pub(crate) fn matches_item(&self, item: &Option<ClipboardItem>) -> bool {
+        self.item.get() == Some(item)
     }
 }
 

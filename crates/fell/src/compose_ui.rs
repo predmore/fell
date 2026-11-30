@@ -2816,12 +2816,18 @@ impl ComposeView {
             };
             let item = gpui::ClipboardItem::new_string(text);
             match source {
-                Source::Clipboard => cx.write_to_clipboard(item),
-                Source::Primary => cx.write_to_primary(item),
+                Source::Clipboard => {
+                    cx.write_to_clipboard(item);
+                    self.registers.clipboard = Some((cx.clipboard_checkpoint(), value.clone()));
+                }
+                Source::Primary => {
+                    cx.write_to_primary(item.clone());
+                    self.registers.primary = Some((item, value.clone()));
+                }
                 Source::Default | Source::Unnamed | Source::BlackHole | Source::Unsupported => {}
             }
         }
-        self.registers.clipboard_at_write = cx.read_from_clipboard();
+        self.registers.clipboard_at_write = Some(cx.clipboard_checkpoint());
         self.registers.unnamed = Some(value);
     }
 
@@ -2878,12 +2884,7 @@ impl ComposeView {
             return;
         }
         let selected = Selection::visual(&self.editor);
-        let clipboard = if repeat.source == Source::Default && self.registers.unnamed.is_some() {
-            cx.read_from_clipboard()
-        } else {
-            None
-        };
-        let value = self.registers.internal(repeat.source, &clipboard).cloned();
+        let value = self.registers.internal(repeat.source, cx).cloned();
         if let Some(value) = value {
             let count = match &value {
                 Register::Characterwise(text) => text.len(),
@@ -11183,6 +11184,27 @@ mod tests {
                 Some(Register::Linewise(vec!["aaaa".into()]))
             );
         });
+    }
+
+    #[test]
+    fn explicit_selection_put_preserves_a_characterwise_yank_ending_in_a_break() {
+        for register in ["+", "*"] {
+            let (_root, folder, hub) = compose_review_fixture("abc\ndef\nghi\n");
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+                view.field = super::Field::Body;
+                view
+            });
+            view.update(cx, |view, cx| {
+                for stroke in [
+                    "0", "l", "v", "$", "\"", register, "y", "j", "\"", register, "p",
+                ] {
+                    key(view, stroke, cx);
+                }
+                assert_eq!(view.editor.lines, ["abc", "debc", "f", "ghi"]);
+            });
+        }
     }
 
     #[test]

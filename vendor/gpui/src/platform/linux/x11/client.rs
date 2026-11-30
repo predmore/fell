@@ -1592,6 +1592,20 @@ impl LinuxClient for X11Client {
             .log_with_level(log::Level::Debug)
     }
 
+    fn clipboard_checkpoint(&self) -> crate::ClipboardCheckpoint {
+        let state = self.0.borrow();
+        if state
+            .clipboard
+            .is_owner(clipboard::ClipboardKind::Clipboard)
+        {
+            return crate::ClipboardCheckpoint::ready(None, state.clipboard_item.clone());
+        }
+        let clipboard = state.clipboard.clone();
+        crate::ClipboardCheckpoint::deferred(None, &state.common.background_executor, move || {
+            Some(clipboard.get_any(clipboard::ClipboardKind::Clipboard).ok())
+        })
+    }
+
     fn run(&self) {
         let Some(mut event_loop) = self
             .0

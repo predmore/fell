@@ -31,3 +31,9 @@ items via `ListState::new_with_estimated_item_height` in
 `src/elements/list.rs`. Without an estimate, wheel scrolling after a
 distant caret jump can skip the intervening source rows because they
 have zero height until measured.
+
+Also (#573): `App::clipboard_checkpoint` and `clipboard_matches` let
+compose record its unnamed register without waiting on an external
+clipboard owner. Wayland uses the offer generation and a bounded
+background copy to handle reoffered selections on focus changes. X11
+reads the external selection on its background executor.

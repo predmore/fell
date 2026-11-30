@@ -233,7 +233,9 @@ pub(super) struct Repeat {
 #[derive(Default)]
 pub(super) struct Registers {
     pub unnamed: Option<Register>,
-    pub clipboard_at_write: Option<gpui::ClipboardItem>,
+    pub clipboard_at_write: Option<gpui::ClipboardCheckpoint>,
+    pub clipboard: Option<(gpui::ClipboardCheckpoint, Register)>,
+    pub primary: Option<(gpui::ClipboardItem, Register)>,
     pub pending: Option<Pending>,
     pub naming: bool,
     pub goto: bool,
@@ -260,17 +262,25 @@ impl Registers {
         self.last_visual_put = None;
     }
 
-    pub fn internal(
-        &self,
-        source: Source,
-        clipboard: &Option<gpui::ClipboardItem>,
-    ) -> Option<&Register> {
-        if source == Source::Unnamed
-            || (source == Source::Default && self.clipboard_at_write == *clipboard)
-        {
-            self.unnamed.as_ref()
-        } else {
-            None
+    pub fn internal(&self, source: Source, cx: &gpui::App) -> Option<&Register> {
+        match source {
+            Source::Default => self.unnamed.as_ref().filter(|_| {
+                self.clipboard_at_write
+                    .as_ref()
+                    .is_none_or(|checkpoint| cx.clipboard_matches(checkpoint))
+            }),
+            Source::Unnamed => self.unnamed.as_ref(),
+            Source::Clipboard => self
+                .clipboard
+                .as_ref()
+                .filter(|(checkpoint, _)| cx.clipboard_matches(checkpoint))
+                .map(|(_, value)| value),
+            Source::Primary => self
+                .primary
+                .as_ref()
+                .filter(|(item, _)| cx.read_from_primary().as_ref() == Some(item))
+                .map(|(_, value)| value),
+            Source::BlackHole | Source::Unsupported => None,
         }
     }
 }
@@ -328,12 +338,7 @@ pub(super) fn operator_selection(
                 // An operator's final w stops at the previous line's end
                 // when the standalone motion would cross a line break.
                 if forward && step == count && next.0 > end.0 {
-                    if (step == 1 && len == 0)
-                        || (step > 1
-                            && next.0 == end.0 + 1
-                            && operator == Operator::Delete
-                            && start.1 <= first_nonblank(&editor.lines[start.0]))
-                    {
+                    if step == 1 && len == 0 {
                         return Some(Selection::Lines {
                             first: start.0,
                             last: end.0,
@@ -348,10 +353,31 @@ pub(super) fn operator_selection(
         }
         _ => return None,
     };
-    (start != end).then(|| Selection::Characters {
-        start: start.min(end),
-        end: start.max(end),
-    })
+    let (start, mut end) = (start.min(end), start.max(end));
+    let starts_in_indent = start.1 <= first_nonblank(&editor.lines[start.0]);
+    if motion != "$" && end.0 > start.0 && end.1 == 0 {
+        end.0 -= 1;
+        if starts_in_indent {
+            return Some(Selection::Lines {
+                first: start.0,
+                last: end.0,
+            });
+        }
+        end.1 = editor.lines[end.0].chars().count();
+    }
+    if operator == Operator::Delete && end.0 > start.0 && starts_in_indent {
+        let tail = &editor.lines[end.0];
+        if tail[byte_index(tail, end.1)..]
+            .chars()
+            .all(|ch| matches!(ch, ' ' | '\t'))
+        {
+            return Some(Selection::Lines {
+                first: start.0,
+                last: end.0,
+            });
+        }
+    }
+    (start != end).then_some(Selection::Characters { start, end })
 }
 
 /// Vim's small-word motions use runs of keyword characters or punctuation.
@@ -543,6 +569,40 @@ mod tests {
         editor.row = 1;
         editor.col = 2;
         assert_eq!(word(&editor.lines, (1, 2), false), (0, 0));
+    }
+
+    #[test]
+    fn delete_only_becomes_linewise_when_it_covers_the_last_line() {
+        let editor = Editor::from_body("foo bar\nbaz\n");
+        let delete = operator_selection(&editor, Operator::Delete, "w", 2).unwrap();
+        assert_eq!(
+            delete.yank(&editor.lines),
+            Register::Characterwise("foo bar".into())
+        );
+
+        let editor = Editor::from_body("abcd\n  efgh\n   \nx\n");
+        for motion in ["w", "$"] {
+            let delete = operator_selection(&editor, Operator::Delete, motion, 2).unwrap();
+            assert_eq!(delete, Selection::Lines { first: 0, last: 1 });
+        }
+    }
+
+    #[test]
+    fn a_backward_motion_to_column_zero_does_not_take_the_line_break() {
+        let mut editor = Editor::from_body("foo bar\n   \nabcd\n");
+        editor.row = 2;
+        for operator in [Operator::Delete, Operator::Yank] {
+            let selected = operator_selection(&editor, operator, "b", 0).unwrap();
+            assert_eq!(
+                selected.yank(&editor.lines),
+                Register::Characterwise("bar\n   ".into())
+            );
+        }
+
+        let mut editor = Editor::from_body("  foo\nbar\n");
+        editor.row = 1;
+        let selected = operator_selection(&editor, Operator::Delete, "b", 0).unwrap();
+        assert_eq!(selected, Selection::Lines { first: 0, last: 0 });
     }
 
     #[test]
