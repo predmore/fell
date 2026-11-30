@@ -5401,12 +5401,17 @@ fn a_reply_draft_keeps_its_quote_when_imported_into_a_fresh_mailbox() {
         &[crate::compose::QuoteBlock::Table {
             depth: 0,
             header: false,
-            colspans: Vec::new(),
-            rows: vec![vec![
-                "Plans for café & lunch".into(),
-                String::new(),
-                "Noon".into(),
-            ]],
+            grid: fell_render::QuoteTable::excerpt(
+                0..1,
+                0..3,
+                [(0, "Plans for café & lunch"), (2, "Noon")].map(|(column, text)| {
+                    fell_render::QuoteTableCell {
+                        position: fell_render::QuoteCellPosition::new(0, column, 1, 1),
+                        value: text.into(),
+                    }
+                }),
+            )
+            .unwrap(),
         }],
     );
     let folder = DraftSession::start_reply_in(

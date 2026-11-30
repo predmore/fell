@@ -1465,7 +1465,7 @@ struct Cell {
     blocks: Vec<Block>,
     align: Option<Align>,
     header: bool,
-    colspan: usize,
+    quote_position: Option<crate::QuoteCellPosition>,
 }
 
 /// A data table stays a table. A layout table (`role="presentation"`, or
@@ -1473,34 +1473,66 @@ struct Cell {
 /// one with no tables inside and at least two rows of two or more short
 /// cells (a receipt's items and prices) reads as the data it is.
 fn table_blocks(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Block> {
-    let rows = table_cells(node, depth);
-    if rows.is_empty() {
-        return children_of(node, depth);
-    }
+    let source = table_row_nodes(node, depth);
     // Only the composer parses quote fragments. In received HTML, table
     // attributes do not opt ordinary mail into quote layout.
-    if node
+    let is_quote = node
         .value()
         .as_element()
         .is_some_and(|element| element.attr("data-fell-quote").is_some())
         && node
             .ancestors()
             .last()
-            .is_some_and(|root| matches!(root.value(), Node::Fragment))
-    {
-        return quoted_table_with_spans(rows);
+            .is_some_and(|root| matches!(root.value(), Node::Fragment));
+    let mut rows = table_cells(&source, depth);
+    if rows.is_empty() {
+        return children_of(node, depth);
+    }
+    if is_quote {
+        return crate::quote::source_grid(&source, false).map_or_else(
+            || merge_image_runs(linearize(rows)),
+            |grid| quoted_table(grid, depth),
+        );
     }
     if !table_is_data(node, depth, &rows) {
         return merge_image_runs(linearize(rows));
     }
-    data_table(rows, false)
+    let quote_columns = crate::quote::source_grid(&source, true).map_or(0, |grid| {
+        let positions: std::collections::HashMap<_, _> = grid
+            .cells()
+            .map(|cell| (cell.value.id(), cell.position))
+            .collect();
+        let source_cells = source
+            .iter()
+            .copied()
+            .map(row_cell_nodes)
+            .filter(|cells| cells.clone().next().is_some());
+        for (row, source_cells) in rows.iter_mut().zip(source_cells) {
+            for (cell, node) in row.iter_mut().zip(source_cells) {
+                cell.quote_position = positions.get(&node.id()).copied();
+            }
+        }
+        grid.columns()
+    });
+    data_table(rows, false, Some(quote_columns))
 }
 
-fn table_cells(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Vec<Cell>> {
-    let mut trs = Vec::new();
-    table_rows(node, true, depth, &mut trs);
-    trs.into_iter()
-        .map(|tr| row_cells(tr, depth + 1))
+pub(crate) fn table_row_nodes(
+    node: ego_tree::NodeRef<'_, Node>,
+    depth: u32,
+) -> Vec<ego_tree::NodeRef<'_, Node>> {
+    let mut rows = Vec::new();
+    table_rows(node, true, depth, &mut rows);
+    rows
+}
+
+fn table_cells(rows: &[ego_tree::NodeRef<'_, Node>], depth: u32) -> Vec<Vec<Cell>> {
+    rows.iter()
+        .map(|&row| {
+            row_cell_nodes(row)
+                .map(|cell| parse_cell(cell, depth + 1))
+                .collect::<Vec<_>>()
+        })
         .filter(|row| !row.is_empty())
         .collect()
 }
@@ -1516,52 +1548,39 @@ fn table_is_data(node: ego_tree::NodeRef<'_, Node>, depth: u32, rows: &[Vec<Cell
         && (!presentation || reads_as_data(rows))
 }
 
-pub(crate) fn source_table_is_data(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> bool {
-    if table_count(node, depth) != 1 {
-        return false;
-    }
-    let rows = table_cells(node, depth);
-    table_is_data(node, depth, &rows)
+pub(crate) fn source_table_is_data(
+    node: ego_tree::NodeRef<'_, Node>,
+    rows: &[ego_tree::NodeRef<'_, Node>],
+    depth: u32,
+) -> bool {
+    table_is_data(node, depth, &table_cells(rows, depth))
 }
 
-fn quoted_table_with_spans(mut rows: Vec<Vec<Cell>>) -> Vec<Block> {
-    let columns = rows.iter().map(Vec::len).max().unwrap_or_default();
-    // A title cell can span the whole table even when its colspan is larger.
-    for cell in rows.iter_mut().flatten() {
-        cell.colspan = cell.colspan.min(columns);
-    }
-    let cells: usize = rows.iter().map(Vec::len).sum();
-    let slots = |row: &[Cell]| row.iter().map(|cell| cell.colspan).sum::<usize>();
-    if rows.iter().any(|row| slots(row) > columns)
-        || rows.iter().map(|row| slots(row)).sum::<usize>() > cells.saturating_mul(2)
-    {
-        // Keep the rows readable when the native grid has no unspanned
-        // row establishing the columns, or spans would inflate the grid.
-        return merge_image_runs(linearize(rows));
-    }
-    for row in &mut rows {
-        if row.iter().any(|cell| cell.colspan > 1) {
-            *row = std::mem::take(row)
-                .into_iter()
-                .flat_map(|mut cell| {
-                    let Cell {
-                        colspan,
-                        align,
-                        header,
-                        ..
-                    } = cell;
-                    cell.colspan = 1;
-                    std::iter::once(cell).chain((1..colspan).map(move |_| Cell {
+fn quoted_table(grid: crate::QuoteTable<ego_tree::NodeRef<'_, Node>>, depth: u32) -> Vec<Block> {
+    let rows = grid
+        .slots()
+        .into_iter()
+        .map(|row| {
+            let header = row.iter().all(|slot| match slot {
+                crate::QuoteTableSlot::Cell(cell) => {
+                    cell.value.value().as_element().unwrap().name() == "th"
+                }
+                _ => true,
+            });
+            row.into_iter()
+                .map(|slot| match slot {
+                    crate::QuoteTableSlot::Cell(cell) => parse_cell(cell.value, depth + 1),
+                    _ => Cell {
                         blocks: Vec::new(),
-                        align,
+                        align: None,
                         header,
-                        colspan: 1,
-                    }))
+                        quote_position: None,
+                    },
                 })
-                .collect();
-        }
-    }
-    data_table(rows, true)
+                .collect()
+        })
+        .collect();
+    data_table(rows, true, None)
 }
 
 /// Columns with something in them. A one-column table (an Outlook
@@ -1691,7 +1710,11 @@ fn one_line_cell(blocks: &[Block]) -> bool {
 
 /// Rows as a table. Each column takes the first alignment a cell in it
 /// sets, and a column with nothing in any row is dropped.
-fn data_table(rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
+fn data_table(
+    rows: Vec<Vec<Cell>>,
+    keep_empty_columns: bool,
+    quote_columns: Option<usize>,
+) -> Vec<Block> {
     let mut header: Vec<Cell> = Vec::new();
     let mut body: Vec<Vec<Cell>> = Vec::new();
     for row in rows {
@@ -1727,19 +1750,18 @@ fn data_table(rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
     };
     let has_header = filled.iter().take(header.len()).any(|&filled| filled);
     let source_rows = has_header.then_some(&header).into_iter().chain(&body);
-    let colspans = if source_rows.clone().flatten().any(|cell| cell.colspan > 1) {
-        source_rows
+    let quote = quote_columns.map(|columns| crate::QuoteTableLayout {
+        columns,
+        rows: source_rows
             .map(|row| {
                 row.iter()
                     .zip(&filled)
                     .filter(|(_, filled)| **filled)
-                    .map(|(cell, _)| cell.colspan)
+                    .map(|(cell, _)| cell.quote_position)
                     .collect()
             })
-            .collect()
-    } else {
-        Vec::new()
-    };
+            .collect(),
+    });
     let align = align
         .into_iter()
         .zip(&filled)
@@ -1755,7 +1777,7 @@ fn data_table(rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
         header,
         rows,
         align,
-        colspans,
+        quote,
     }]
 }
 
@@ -1774,26 +1796,24 @@ fn cell_align(element: &scraper::node::Element) -> Option<Align> {
     }
 }
 
-fn row_cells(row: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Cell> {
-    row.children()
-        .filter_map(|cell| {
-            let element = cell.value().as_element()?;
-            let name = element.name();
-            if name != "td" && name != "th" {
-                return None;
-            }
-            let blocks = styled_blocks(cell, element, cell_blocks(cell, depth));
-            Some(Cell {
-                blocks,
-                align: cell_align(element),
-                header: name == "th",
-                colspan: element
-                    .attr("colspan")
-                    .and_then(crate::quote::column_span)
-                    .unwrap_or(1),
-            })
-        })
-        .collect()
+pub(crate) fn row_cell_nodes(
+    row: ego_tree::NodeRef<'_, Node>,
+) -> impl Iterator<Item = ego_tree::NodeRef<'_, Node>> + Clone {
+    row.children().filter(|cell| {
+        cell.value()
+            .as_element()
+            .is_some_and(|element| matches!(element.name(), "td" | "th"))
+    })
+}
+
+fn parse_cell(cell: ego_tree::NodeRef<'_, Node>, depth: u32) -> Cell {
+    let element = cell.value().as_element().expect("table cell");
+    Cell {
+        blocks: styled_blocks(cell, element, cell_blocks(cell, depth)),
+        align: cell_align(element),
+        header: element.name() == "th",
+        quote_position: None,
+    }
 }
 
 /// A cell keeps its paragraphs, lists, and quotes. Inlines are only for a cell
@@ -2590,7 +2610,7 @@ fn is_tracking_pixel(element: &scraper::node::Element) -> bool {
         .any(|name| image_length_px(element, name).is_some_and(|value| value <= 2.))
 }
 
-fn image_length_px(element: &scraper::node::Element, name: &str) -> Option<f32> {
+pub(crate) fn image_length_px(element: &scraper::node::Element, name: &str) -> Option<f32> {
     element
         .attr(name)
         .and_then(|value| value.trim().trim_end_matches("px").parse().ok())
@@ -2842,7 +2862,7 @@ mod tests {
             Block::Table {
                 rows: receipt,
                 align: receipt_align,
-                colspans: receipt_spans,
+                quote: Some(receipt_quote),
                 ..
             },
             Block::Table {
@@ -2857,7 +2877,8 @@ mod tests {
         };
         let cells = |row: &[Vec<Block>]| row.iter().map(|cell| cell_text(cell)).collect::<Vec<_>>();
         assert_eq!(receipt_align.len(), 2);
-        assert_eq!(receipt_spans, &[vec![2, 1], vec![2, 1]]);
+        assert_eq!(receipt_quote.columns, 3);
+        assert_eq!(receipt_quote.rows[0][0].unwrap().colspan(), 2);
         assert_eq!(
             receipt.iter().map(|row| cells(row)).collect::<Vec<_>>(),
             [vec!["Rope", "$15"], vec!["Paper", "$8"]]
@@ -2867,6 +2888,29 @@ mod tests {
         assert_eq!(
             full_width.iter().map(|row| cells(row)).collect::<Vec<_>>(),
             [vec!["Order summary"], vec!["Paid"], vec!["Collected"]]
+        );
+    }
+
+    #[test]
+    fn quote_spans_leave_received_title_and_total_rows_in_their_original_cells() {
+        let doc = html_to_document(concat!(
+            "<table data-fell-quote><tr><td colspan='6'>Title</td></tr>",
+            "<tr><td>Item</td><td>Qty</td><td>Price</td></tr>",
+            "<tr><td colspan='2'>Total</td><td>$30</td></tr></table>",
+        ));
+        let [Block::Table { rows, align, .. }] = doc.blocks.as_slice() else {
+            panic!("expected a native table, got {:?}", doc.blocks);
+        };
+        assert_eq!(align.len(), 3);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.iter().map(|cell| cell_text(cell)).collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            [
+                vec!["Title"],
+                vec!["Item", "Qty", "Price"],
+                vec!["Total", "$30"]
+            ]
         );
     }
 

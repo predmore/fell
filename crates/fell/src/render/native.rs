@@ -914,7 +914,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
                 header,
                 rows,
                 align,
-                colspans,
+                quote,
             },
         ] = run
         {
@@ -922,7 +922,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
                 header,
                 rows,
                 align,
-                colspans,
+                quote,
                 context,
                 layout,
                 descendants.as_ref(),
@@ -1268,16 +1268,8 @@ fn render_block(
             header,
             rows,
             align,
-            colspans,
-        } => render_table(
-            header,
-            rows,
-            align,
-            colspans,
-            context,
-            layout.into(),
-            probes,
-        ),
+            quote,
+        } => render_table(header, rows, align, quote, context, layout.into(), probes),
         Block::Image { source, alt } => {
             image_el(source, alt, palette, allow_remote, gallery, layout)
         }
@@ -1399,21 +1391,21 @@ fn render_table(
     header: &[Vec<Block>],
     rows: &[Vec<Vec<Block>>],
     align: &[Align],
-    colspans: &[Vec<usize>],
+    quote: &Option<fell_render::QuoteTableLayout>,
     context: BlockPaint,
     columns: BlockColumns,
     probes: Option<&NativeElementProbes<'_>>,
 ) -> AnyElement {
     // Tells adjacent tables apart when a copy joins their cells.
     let table = (rows.as_ptr() as usize ^ header.as_ptr() as usize) as u32;
-    // Geometry reserves row zero for the header. Spans only cover painted rows.
-    let span_row_offset = usize::from(header.is_empty());
+    // Geometry reserves row zero for the header. Source positions follow painted rows.
+    let row_offset = usize::from(header.is_empty());
     let make = |layout: BlockColumn, probes: Option<&NativeElementProbes<'_>>| {
         let row = |row: usize, cells: &[Vec<Block>]| {
             let row_probes = probes.map(|probes| probes.child(row));
-            let spans = row
-                .checked_sub(span_row_offset)
-                .and_then(|index| colspans.get(index));
+            let source_row = row
+                .checked_sub(row_offset)
+                .and_then(|index| quote.as_ref()?.rows.get(index));
             cells
                 .iter()
                 .enumerate()
@@ -1423,14 +1415,21 @@ fn render_table(
                     push_cell_lines(blocks, &mut lines);
                     // Cells copy tab-separated, a row to a line. Each knows
                     // its place, so empty cells keep their tabs and rows.
+                    let quote_cell = source_row.and_then(|row| row.get(index)).copied().flatten();
                     let column = BlockColumn {
                         links: layout.links,
                         remote_images: layout.remote_images,
                         in_table_cell: true,
                         select: TextCtx {
                             cell: Some((table, row as u32, index as u32)),
-                            table_columns: cells.len(),
-                            table_colspan: spans.and_then(|row| row.get(index)).copied(),
+                            table_columns: match (quote, quote_cell) {
+                                (Some(quote), Some(_)) => quote.columns,
+                                (Some(_), None) => 0,
+                                (None, _) => cells.len(),
+                            },
+                            quote_cell,
+                            omit_from_quote: quote.as_ref().is_some_and(|quote| quote.columns != 0)
+                                && quote_cell.is_none(),
                             ..layout.select
                         },
                         ..BlockColumn::full(layout.width)
@@ -5480,7 +5479,7 @@ mod decode_tests {
                         &[],
                         &rows,
                         &[],
-                        &[],
+                        &None,
                         BlockPaint {
                             palette: &palette,
                             allow_remote,

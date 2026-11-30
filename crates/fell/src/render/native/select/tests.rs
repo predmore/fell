@@ -1697,6 +1697,20 @@ fn a_reply_keeps_literal_quote_markers_as_text() {
     ));
 }
 
+fn quote_grid_text(grid: &QuoteTable<String>) -> Vec<Vec<&str>> {
+    grid.slots()
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|slot| match slot {
+                    fell_render::QuoteTableSlot::Cell(cell) => cell.value.as_str(),
+                    _ => "",
+                })
+                .collect()
+        })
+        .collect()
+}
+
 #[test]
 fn selected_table_cells_keep_empty_slots_without_copying_unselected_text() {
     let cell = |row, column| TextCtx {
@@ -1715,19 +1729,18 @@ fn selected_table_cells_keep_empty_slots_without_copying_unselected_text() {
         QuoteBlock::Table {
             depth: 0,
             header: true,
-            rows,
-            ..
+            grid,
         },
     ] = blocks.as_slice()
     else {
         panic!("expected one selected table");
     };
     assert_eq!(
-        rows,
-        &[
+        quote_grid_text(grid),
+        [
             vec!["Name", "", "Qty"],
             vec!["ope", "", ""],
-            vec![],
+            vec!["", "", ""],
             vec!["Nails", "", ""],
         ]
     );
@@ -1758,19 +1771,77 @@ fn a_reply_to_a_selected_total_row_keeps_the_amount_under_price() {
         let (lines, blocks) = state.reply_excerpt().unwrap();
         assert!(matches!(
             blocks.as_slice(),
-            [QuoteBlock::Table { header, rows, colspans, .. }]
+            [QuoteBlock::Table { header, grid, .. }]
                 if *header == has_header
-                    && rows == &[vec!["Item", "Qty", "Price"], vec!["Total", "$30"]]
-                    && colspans == &[vec![], vec![2]]
+                    && quote_grid_text(grid) == [vec!["Item", "Qty", "Price"], vec!["Total", "", "$30"]]
         ));
         let mut reply = fell_core::compose::ReplyParts::default();
         reply.set_quote_excerpt(&parent, 0, &lines, &blocks);
+        assert!(
+            reply
+                .quote_text
+                .ends_with("> Item\tQty\tPrice\n> Total\t\t$30\n")
+        );
         assert!(
             reply
                 .quote_html
                 .contains(r#"<tr><td colspan="2">Total</td><td>$30</td></tr>"#)
         );
     }
+}
+
+#[test]
+fn a_table_excerpt_keeps_independent_empty_columns_and_clips_rowspans() {
+    let html = concat!(
+        "<table><tr><th>Area</th><td width='8'>&nbsp;</td><th>Item</th><th>Qty</th><th>Price</th><th></th></tr>",
+        "<tr><td rowspan='999'>Workshop</td><td width='8'>&nbsp;</td><td>Rope</td><td></td><td>$15</td><td></td></tr>",
+        "<tr><td width='8'>&nbsp;</td><td>Paper</td><td></td><td>$20</td><td></td></tr>",
+        "<tr><td width='8'>&nbsp;</td><td>Nails</td><td></td><td>$30</td><td></td></tr></table>",
+    );
+    let (_app, mut window, state) = reader(html);
+    let leaves = leaf_bounds(&state);
+    let (first, last) = (leaves[4], leaves[8]);
+    drag(
+        &mut window,
+        point(first.left(), first.top() + px(1.)),
+        point(last.right(), last.bottom() - px(2.)),
+    );
+    let (lines, blocks) = state.reply_excerpt().unwrap();
+    let [QuoteBlock::Table { grid, .. }] = blocks.as_slice() else {
+        panic!("expected one table");
+    };
+    assert_eq!(
+        quote_grid_text(grid),
+        [
+            vec!["Workshop", "Rope", "", "$15", ""],
+            vec!["", "Paper", "", "$20", ""],
+        ]
+    );
+    let store = fell_core::Store::open_in_memory().unwrap();
+    let account = crate::fixtures::fixture_account();
+    crate::fixtures::seed_if_empty(&store, &account).unwrap();
+    let parent = store
+        .message(&account.id, &fell_core::MessageId::new("rows@fell.test"))
+        .unwrap()
+        .unwrap();
+    let mut reply = fell_core::compose::ReplyParts::default();
+    reply.set_quote_excerpt(&parent, 0, &lines, &blocks);
+    assert!(
+        reply
+            .quote_text
+            .ends_with("> Workshop\tRope\t\t$15\t\n> \tPaper\t\t$20\t\n")
+    );
+    assert!(
+        reply
+            .quote_html
+            .contains(r#"<td rowspan="2">Workshop</td>"#)
+    );
+    assert!(
+        reply
+            .quote_html
+            .contains("<tr><td>Paper</td><td></td><td>$20</td><td></td></tr>")
+    );
+    assert!(!reply.quote_html.contains("Nails"));
 }
 
 #[test]
@@ -1823,7 +1894,7 @@ fn selected_cells_keep_list_markers_and_join_leaves_like_plain_text() {
     assert_eq!(plain_text(&pieces), "1. Apple pie\t2");
     assert!(matches!(
         selection_blocks(&pieces).as_slice(),
-        [QuoteBlock::Table { rows, .. }] if rows == &[vec!["1. Apple pie", "2"]]
+        [QuoteBlock::Table { grid, .. }] if quote_grid_text(grid) == [vec!["1. Apple pie", "2"]]
     ));
 }
 
