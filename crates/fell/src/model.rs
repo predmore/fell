@@ -4670,6 +4670,21 @@ mod tests {
             session.search.as_ref().map(|search| search.query.as_str()),
             Some("alpha\u{a0}")
         );
+        // An ideographic space, and an emoji word with a skin tone.
+        for (typed, left) in [
+            ("東京\u{3000}駅", "東京\u{3000}"),
+            ("rope 👋🏽wave", "rope "),
+            ("knot\u{3000}\u{3000}", ""),
+        ] {
+            session.on_key(KeyId::Ctrl('u'), 10);
+            session.type_search(typed);
+            session.on_key(KeyId::Ctrl('w'), 10);
+            assert_eq!(
+                session.search.as_ref().map(|search| search.query.as_str()),
+                Some(left),
+                "{typed:?}"
+            );
+        }
         session.on_key(KeyId::Escape, 10);
         // From the palette, the move leaves the field too.
         session.on_key(KeyId::Char('/'), 10);
