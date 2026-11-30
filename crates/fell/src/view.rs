@@ -891,7 +891,7 @@ struct Inbox {
     pending_visual: Option<(String, crate::render::VisualStart)>,
     /// Keys typed while a visual start waits for its text, replayed in
     /// visual mode once it starts, as Vim would have read them (#576).
-    queued_visual_keys: Vec<KeyDownEvent>,
+    held_visual_keys: reader_selection::HeldKeys,
     /// A prefix typed in visual mode, such as the `g` of `gg`, waiting for
     /// the key that completes it.
     visual_pending: reader_selection::VisualPending,
@@ -1199,7 +1199,7 @@ impl Inbox {
             reader_selection: crate::render::ReaderSelection::default(),
             visual_count: 0,
             pending_visual: None,
-            queued_visual_keys: Vec::new(),
+            held_visual_keys: Default::default(),
             visual_pending: Default::default(),
             preview_padding: false,
             preview_laid_out: false,
@@ -7381,10 +7381,21 @@ impl Render for Inbox {
         self.update_reader_visual(window, cx);
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
         status_labels.image_failure = image_failure;
-        status_labels.reader_visual = self.reader_selection.visual().map(|kind| match kind {
-            crate::render::VisualKind::Char => "visual",
-            crate::render::VisualKind::Line => "visual line",
-        });
+        // A start waiting for its text says so at once, as Vim shows
+        // `-- VISUAL --` on `v`: the keys typed meanwhile are held for it.
+        status_labels.reader_visual = self
+            .reader_selection
+            .visual()
+            .map(|kind| match kind {
+                crate::render::VisualKind::Char => "visual",
+                crate::render::VisualKind::Line => "visual line",
+            })
+            .or_else(|| {
+                self.visual_start_waiting().map(|start| match start {
+                    crate::render::VisualStart::Line => "visual line",
+                    _ => "visual",
+                })
+            });
         status_labels.visual_count = self.visual_count;
         status_labels.visual_prefix = self.visual_pending.label();
         status_labels.pan_focused = self.session.pane == Pane::Conversation
@@ -19968,16 +19979,19 @@ mod tests {
                 inbox.open_thread.take()
             })
             .unwrap();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            app.run_until_parked();
+        };
         let reopen = |app: &mut gpui::TestAppContext| {
             inbox
                 .update(app, |inbox, _, _| inbox.open_thread.clone_from(&open))
                 .unwrap();
-            let handle: gpui::AnyWindowHandle = inbox.into();
-            for _ in 0..3 {
-                handle
-                    .update(app, |_, window, cx| window.draw(cx).clear())
-                    .unwrap();
-                app.run_until_parked();
+            for _ in 0..8 {
+                draw(app);
             }
         };
         // `vjiwy`, typed before the text lands: `j`, `iw` and `y` wait for
@@ -19986,15 +20000,17 @@ mod tests {
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert!(inbox.pending_visual.is_some(), "the start waits");
-                assert_eq!(inbox.queued_visual_keys.len(), 4);
+                assert_eq!(inbox.held_visual_keys.keys.len(), 4);
                 assert_eq!(inbox.reader_selection.visual(), None);
             })
             .unwrap();
+        // The start lands, and the held keys are typed one a frame after
+        // it, each with the layout the one before left.
         reopen(&mut app);
         assert_eq!(clipboard_text(&app).as_deref(), Some("One\nTwo"));
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert!(inbox.queued_visual_keys.is_empty());
+                assert!(inbox.held_visual_keys.keys.is_empty());
                 assert_eq!(inbox.reader_selection.visual(), None, "y left visual mode");
             })
             .unwrap();
@@ -20007,13 +20023,45 @@ mod tests {
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert!(inbox.pending_visual.is_none());
-                assert!(inbox.queued_visual_keys.is_empty());
+                assert!(inbox.held_visual_keys.keys.is_empty());
             })
             .unwrap();
         reopen(&mut app);
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert_eq!(inbox.reader_selection.visual(), None);
+            })
+            .unwrap();
+        // The wait shows as visual mode at once, and a pane move leaves it
+        // and moves.
+        inbox
+            .update(&mut app, |inbox, _, _| inbox.open_thread = None)
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "V");
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                assert_eq!(
+                    inbox.visual_start_waiting(),
+                    Some(crate::render::VisualStart::Line)
+                );
+                inbox.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers {
+                                alt: true,
+                                ..Modifiers::default()
+                            },
+                            key: "h".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(inbox.session.pane, super::Pane::List);
+                assert!(inbox.pending_visual.is_none());
+                assert!(inbox.held_visual_keys.keys.is_empty());
             })
             .unwrap();
     }
@@ -20104,8 +20152,9 @@ mod tests {
         assert_eq!(last, "l");
     }
 
-    #[test]
-    fn ctrl_f_pages_past_an_image_taller_than_the_page() {
+    /// An inbox reading an HTML message with a 4 × 2400 inline image, taller
+    /// than the page, between paragraphs.
+    fn tall_image_reader() -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
         use super::{Pane, Rich};
 
         let (mut app, inbox) = pending_inbox();
@@ -20135,29 +20184,45 @@ mod tests {
         handle
             .update(&mut app, |_, window, cx| window.draw(cx).clear())
             .unwrap();
-        let offset = |app: &mut gpui::TestAppContext| {
-            inbox
-                .update(app, |inbox, _, _| f32::from(inbox.conv_scroll.offset().y))
-                .unwrap()
-        };
+        (app, inbox)
+    }
+
+    fn reader_offset(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+    ) -> f32 {
+        inbox
+            .update(app, |inbox, _, _| f32::from(inbox.conv_scroll.offset().y))
+            .unwrap()
+    }
+
+    #[test]
+    fn ctrl_f_pages_past_an_image_taller_than_the_page() {
+        let (mut app, inbox) = tall_image_reader();
         type_reader_keys(&mut app, inbox, "v");
-        let start = offset(&mut app);
+        let start = reader_offset(&mut app, inbox);
         // The next page is all image: it scrolls anyway.
         type_reader_keys(&mut app, inbox, "^f");
-        let paged = offset(&mut app);
+        let paged = reader_offset(&mut app, inbox);
         assert!(
             paged < start,
             "the page scrolls over the image: {start} to {paged}"
         );
+        type_reader_keys(&mut app, inbox, "^f");
+        let typed = reader_offset(&mut app, inbox);
         // Paging on reaches the text after the image, and the head with it.
         for _ in 0..12 {
             type_reader_keys(&mut app, inbox, "^f");
         }
         type_reader_keys(&mut app, inbox, "y");
-        let copied = clipboard_text(&app).unwrap();
         // On the first character of the line after the image, as Vim's
         // `startofline` puts it.
-        assert_eq!(copied, "Before the map.\n\nA");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("Before the map.\n\nA")
+        );
+
+        assert!(typed < paged, "a second page scrolls on");
     }
 
     #[test]

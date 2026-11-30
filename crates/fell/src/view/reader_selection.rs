@@ -404,6 +404,17 @@ impl VisualPending {
 /// How many keys typed during a visual start's wait are kept for it.
 const QUEUED_VISUAL_KEYS: usize = 16;
 
+/// Keys typed while a visual start waits for its text (#576).
+#[derive(Default)]
+pub(super) struct HeldKeys {
+    pub(super) keys: std::collections::VecDeque<KeyDownEvent>,
+    /// The start landed: the keys are being typed into visual mode, one a
+    /// frame, and new keys wait behind them.
+    landed: bool,
+    /// A held key is being typed now: it goes through the usual dispatch.
+    replaying: bool,
+}
+
 impl Inbox {
     /// `v`, `V` or `gv`: select text in the focused message from the
     /// keyboard.
@@ -446,66 +457,115 @@ impl Inbox {
         cx.notify();
     }
 
-    /// Whether a `v`, `V` or `gv` waits for its message's text: the reader
-    /// is still opening the thread, or has not drawn the message yet.
-    fn visual_start_waiting(&self) -> bool {
-        self.pending_visual.is_some() || self.reader_selection.visual_requested()
+    /// The `v`, `V` or `gv` that waits for its message's text while the
+    /// reader has the keys: the reader is still opening the thread, or has
+    /// not drawn the message yet.
+    pub(super) fn visual_start_waiting(&self) -> Option<VisualStart> {
+        if self.session.pane != Pane::Conversation || self.session.overlay != Overlay::None {
+            return None;
+        }
+        self.pending_visual
+            .as_ref()
+            .map(|(_, start)| *start)
+            .or_else(|| self.reader_selection.visual_requested())
+    }
+
+    /// Forget a waiting start, at both of its stages, and the keys held
+    /// for it.
+    fn cancel_visual_start(&mut self) {
+        self.pending_visual = None;
+        self.reader_selection.cancel_visual_request();
+        self.held_visual_keys = HeldKeys::default();
     }
 
     /// A key typed while a visual start waits: hold it for visual mode, as
     /// Vim reads keys typed after `v` (#576), so a fast `vj`, `vgg` or
     /// `viw` from the list selects once the text lands instead of acting on
-    /// the list. `Esc` and `Ctrl-[` cancel the start. Returns whether the
-    /// key was taken.
+    /// the list. `Esc` and `Ctrl-[` cancel the start, and a pane move
+    /// cancels it and moves. While held keys are still being typed into
+    /// visual mode, a new key waits behind them. Returns whether the key
+    /// was taken.
     pub(super) fn queue_visual_key(
         &mut self,
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.visual_start_waiting() {
-            self.queued_visual_keys.clear();
+        if self.held_visual_keys.replaying {
             return false;
+        }
+        if self.visual_start_waiting().is_none() {
+            if self.held_visual_keys.keys.is_empty() {
+                return false;
+            }
+            // The start may have landed in the draw just before this key:
+            // the held keys go first. One that missed drops them.
+            if !self.held_visual_keys.landed {
+                if self.reader_selection.visual().is_none() {
+                    self.held_visual_keys = HeldKeys::default();
+                    return false;
+                }
+                self.held_visual_keys.landed = true;
+            }
+            self.held_visual_keys.keys.push_back(event.clone());
+            cx.notify();
+            return true;
         }
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
-        let escape = key_from(stroke) == Some(KeyId::Escape)
+        let key = key_from(stroke);
+        let escape = key == Some(KeyId::Escape)
             || (stroke.key == "[" && modifiers.control && !modifiers.alt && !modifiers.platform);
+        if key.is_some_and(|key| self.session.pane_move_key(key)) {
+            self.cancel_visual_start();
+            return false;
+        }
         if escape {
-            self.pending_visual = None;
-            self.reader_selection.cancel_visual_request();
-            self.queued_visual_keys.clear();
-        } else if self.queued_visual_keys.len() < QUEUED_VISUAL_KEYS {
-            self.queued_visual_keys.push(event.clone());
+            self.cancel_visual_start();
+        } else if self.held_visual_keys.keys.len() < QUEUED_VISUAL_KEYS {
+            self.held_visual_keys.keys.push_back(event.clone());
         }
         cx.notify();
         true
     }
 
-    /// Once a waiting start has landed, type what was held into visual
-    /// mode. A start that missed, or was dropped, drops the keys with it.
-    fn replay_visual_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.queued_visual_keys.is_empty() || self.visual_start_waiting() {
+    /// Type the next held key, through the usual dispatch, with this
+    /// frame's layout, as if it had just been typed.
+    fn replay_visual_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visual_start_waiting().is_some() || !self.held_visual_keys.landed {
             return;
         }
-        let keys = std::mem::take(&mut self.queued_visual_keys);
-        if self.reader_selection.visual().is_none() {
+        let Some(key) = self.held_visual_keys.keys.pop_front() else {
             return;
+        };
+        self.held_visual_keys.replaying = true;
+        self.on_key_down(&key, window, cx);
+        self.held_visual_keys.replaying = false;
+        if self.held_visual_keys.keys.is_empty() && self.visual_start_waiting().is_none() {
+            self.held_visual_keys.landed = false;
         }
-        // After this draw: the keys go through the usual dispatch, which
-        // has visual mode now.
-        cx.defer_in(window, move |inbox, window, cx| {
-            for key in &keys {
-                inbox.on_key_down(key, window, cx);
-            }
-            cx.notify();
-        });
+        cx.notify();
     }
 
     /// After a draw: start a `v` that waited for the reader to open, or
     /// leave visual mode once the conversation no longer has the keys.
+    /// Once the start has landed, the held keys are typed one a frame, so
+    /// each sees the layout the one before it left.
     pub(super) fn update_reader_visual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_pending_visual(cx);
-        self.replay_visual_keys(window, cx);
+        if self.held_visual_keys.keys.is_empty() || self.visual_start_waiting().is_some() {
+            return;
+        }
+        if !self.held_visual_keys.landed {
+            // A start that missed, or was dropped, drops its keys.
+            if self.reader_selection.visual().is_none() {
+                self.held_visual_keys = HeldKeys::default();
+                return;
+            }
+            self.held_visual_keys.landed = true;
+        }
+        cx.defer_in(window, |inbox, window, cx| {
+            inbox.replay_visual_key(window, cx)
+        });
     }
 
     fn update_pending_visual(&mut self, cx: &mut Context<Self>) {
@@ -529,11 +589,17 @@ impl Inbox {
             self.session.visual = false;
             cx.notify();
         }
+        // A start waits only while the reader has the keys: a click on
+        // the list, or another thread, drops it at both stages.
+        if !reader_has_keys {
+            self.cancel_visual_start();
+            return;
+        }
         let Some((thread, start)) = self.pending_visual.clone() else {
             return;
         };
-        if !reader_has_keys || Some(&thread) != self.session.cursor_id.as_ref() {
-            self.pending_visual = None;
+        if Some(&thread) != self.session.cursor_id.as_ref() {
+            self.cancel_visual_start();
             return;
         }
         let ready = self.open_thread.as_ref() == Some(&thread)
@@ -956,16 +1022,17 @@ impl Inbox {
                 SelectionOnScreen::Bottom
             };
             // No line of the message on the new page. When an image or
-            // another block without text fills it, page anyway and keep the
-            // head, as Vim pages past a line taller than the window (#594):
-            // a later page that shows text takes the head there. When the
-            // page cannot move (the message was scrolled away), bring the
-            // head back into view instead.
+            // another block without text in the head's message fills it,
+            // page anyway and keep the head, as Vim pages past a line taller
+            // than the window (#594): a later page that shows text takes the
+            // head there. When the page cannot move, or lies outside the
+            // message (it was scrolled away), bring the head back instead.
+            let in_message = shown.top() <= last_top && shown.bottom() > first_top;
             if self
                 .reader_selection
                 .visual_on_screen(place, 1, shown)
                 .is_none()
-                && target == offset
+                && (target == offset || !in_message)
             {
                 self.reveal_reader_line(head);
                 return;
