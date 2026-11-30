@@ -1701,7 +1701,8 @@ fn data_table(rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
             .map(|(_, cell)| cell.blocks)
             .collect()
     };
-    let source_rows = std::iter::once(&header).chain(&body);
+    let has_header = filled.iter().take(header.len()).any(|&filled| filled);
+    let source_rows = has_header.then_some(&header).into_iter().chain(&body);
     let colspans = if source_rows.clone().flatten().any(|cell| cell.colspan > 1) {
         source_rows
             .map(|row| {
@@ -2817,6 +2818,7 @@ mod tests {
             Block::Table {
                 rows: receipt,
                 align: receipt_align,
+                colspans: receipt_spans,
                 ..
             },
             Block::Table {
@@ -2831,6 +2833,7 @@ mod tests {
         };
         let cells = |row: &[Vec<Block>]| row.iter().map(|cell| cell_text(cell)).collect::<Vec<_>>();
         assert_eq!(receipt_align.len(), 2);
+        assert_eq!(receipt_spans, &[vec![2, 1], vec![2, 1]]);
         assert_eq!(
             receipt.iter().map(|row| cells(row)).collect::<Vec<_>>(),
             [vec!["Rope", "$15"], vec!["Paper", "$8"]]

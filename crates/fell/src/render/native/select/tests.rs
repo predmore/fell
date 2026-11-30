@@ -1735,24 +1735,6 @@ fn selected_table_cells_keep_empty_slots_without_copying_unselected_text() {
 
 #[test]
 fn a_reply_to_a_selected_total_row_keeps_the_amount_under_price() {
-    let (_app, mut window, state) = reader(concat!(
-        "<table><tr><th>Item</th><th>Qty</th><th>Price</th></tr>",
-        "<tr><td colspan='2'>Total</td><td>$30</td></tr></table>",
-    ));
-    let leaves = leaf_bounds(&state);
-    let (first, last) = (leaves[0], *leaves.last().unwrap());
-    drag(
-        &mut window,
-        point(first.left(), first.top() + px(1.)),
-        point(last.right(), last.bottom() - px(2.)),
-    );
-    let (lines, blocks) = state.reply_excerpt().unwrap();
-    assert!(matches!(
-        blocks.as_slice(),
-        [QuoteBlock::Table { header: true, rows, colspans, .. }]
-            if rows == &[vec!["Item", "Qty", "Price"], vec!["Total", "$30"]]
-                && colspans == &[vec![], vec![2]]
-    ));
     let store = fell_core::Store::open_in_memory().unwrap();
     let account = crate::fixtures::fixture_account();
     crate::fixtures::seed_if_empty(&store, &account).unwrap();
@@ -1760,13 +1742,35 @@ fn a_reply_to_a_selected_total_row_keeps_the_amount_under_price() {
         .message(&account.id, &fell_core::MessageId::new("rows@fell.test"))
         .unwrap()
         .unwrap();
-    let mut reply = fell_core::compose::ReplyParts::default();
-    reply.set_quote_excerpt(&parent, 0, &lines, &blocks);
-    assert!(
-        reply
-            .quote_html
-            .contains(r#"<tr><td colspan="2">Total</td><td>$30</td></tr>"#)
-    );
+    for (tag, has_header) in [("th", true), ("td", false)] {
+        let html = format!(
+            "<table><tr><{tag}>Item</{tag}><{tag}>Qty</{tag}><{tag}>Price</{tag}></tr>\
+             <tr><td colspan='2'>Total</td><td>$30</td></tr></table>"
+        );
+        let (_app, mut window, state) = reader(&html);
+        let leaves = leaf_bounds(&state);
+        let (first, last) = (leaves[0], *leaves.last().unwrap());
+        drag(
+            &mut window,
+            point(first.left(), first.top() + px(1.)),
+            point(last.right(), last.bottom() - px(2.)),
+        );
+        let (lines, blocks) = state.reply_excerpt().unwrap();
+        assert!(matches!(
+            blocks.as_slice(),
+            [QuoteBlock::Table { header, rows, colspans, .. }]
+                if *header == has_header
+                    && rows == &[vec!["Item", "Qty", "Price"], vec!["Total", "$30"]]
+                    && colspans == &[vec![], vec![2]]
+        ));
+        let mut reply = fell_core::compose::ReplyParts::default();
+        reply.set_quote_excerpt(&parent, 0, &lines, &blocks);
+        assert!(
+            reply
+                .quote_html
+                .contains(r#"<tr><td colspan="2">Total</td><td>$30</td></tr>"#)
+        );
+    }
 }
 
 #[test]

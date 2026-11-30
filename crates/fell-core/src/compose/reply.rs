@@ -734,15 +734,17 @@ fn quoted_paragraphs<'a>(
             blank_lines.push(text);
             continue;
         }
+        let follows_tab_row =
+            level == *depth && paragraph.last().is_some_and(|line| line.contains('\t'));
         let tab_row = whitespace
             && text.contains('\t')
-            && ((level == *depth && paragraph.last().is_some_and(|line| line.contains('\t')))
+            && (follows_tab_row
                 || lines
                     .peek()
                     .is_some_and(|(next_level, line)| *next_level == level && line.contains('\t')));
         let blank = whitespace && !tab_row;
         let indented = !tab_row && (text.starts_with("    ") || text.starts_with('\t'));
-        if level != *depth || blank || indented != preformatted {
+        if level != *depth || blank || indented != preformatted || (tab_row && !follows_tab_row) {
             render_quote_paragraph(out, &paragraph, preformatted);
             paragraph.clear();
             blank_lines.clear();
@@ -1574,6 +1576,17 @@ mod tests {
             "<{QUOTE_WRAPPED}>Cost\t12\t<br>\t\t<br>Route\t\t<br>End</p>"
         )));
         assert!(!html.contains("<pre"));
+    }
+
+    #[test]
+    fn an_empty_tab_row_separates_prose_from_the_table_in_a_quote() {
+        let (_, html) = quote_body(
+            "On a day, Ada wrote:",
+            "Please see the totals.\n\t\nItem\tPrice",
+        );
+        assert!(html.contains(&format!(
+            "<p>Please see the totals.</p><{QUOTE_WRAPPED}>\t<br>Item\tPrice</p>"
+        )));
     }
 
     #[test]

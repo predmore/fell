@@ -1406,9 +1406,14 @@ fn render_table(
 ) -> AnyElement {
     // Tells adjacent tables apart when a copy joins their cells.
     let table = (rows.as_ptr() as usize ^ header.as_ptr() as usize) as u32;
+    // Geometry reserves row zero for the header. Spans only cover painted rows.
+    let span_row_offset = usize::from(header.is_empty());
     let make = |layout: BlockColumn, probes: Option<&NativeElementProbes<'_>>| {
         let row = |row: usize, cells: &[Vec<Block>]| {
             let row_probes = probes.map(|probes| probes.child(row));
+            let spans = row
+                .checked_sub(span_row_offset)
+                .and_then(|index| colspans.get(index));
             cells
                 .iter()
                 .enumerate()
@@ -1425,10 +1430,7 @@ fn render_table(
                         select: TextCtx {
                             cell: Some((table, row as u32, index as u32)),
                             table_columns: cells.len(),
-                            table_colspan: colspans
-                                .get(row)
-                                .and_then(|row| row.get(index))
-                                .copied(),
+                            table_colspan: spans.and_then(|row| row.get(index)).copied(),
                             ..layout.select
                         },
                         ..BlockColumn::full(layout.width)
