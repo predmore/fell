@@ -386,18 +386,24 @@ async fn native_page_with(
         if pictures.contains(url) || !seen.insert(url) {
             continue;
         }
-        let result = cache.raster(url, deadline, job, agent, &mut 0, |(_, bytes)| {
-            if active() {
-                pictures.insert(url, bytes)
-            } else {
+        let mut decoded = Ok(());
+        let raster = cache.raster(url, deadline, job, agent, &mut 0, |(_, bytes)| {
+            if !active() {
                 // The other renderer can still use an image already fetched.
-                Ok(())
+                return Ok(());
+            }
+            decoded = pictures.insert(url, bytes);
+            // An exhausted native decode budget leaves the compressed image
+            // available for Web. Only a damaged body should fail the download.
+            match decoded {
+                Err(Failure::Damaged) => Err(Failure::Damaged),
+                _ => Ok(()),
             }
         });
         if !active() {
             break;
         }
-        match result {
+        match raster.and(decoded) {
             Err(Failure::PageLimit) if std::mem::replace(&mut limited, true) => {}
             Err(error) => UnavailableImages::record(&mut unavailable, error),
             Ok(_) => {}
@@ -765,8 +771,12 @@ mod tests {
     }
 
     fn png_fixture() -> Vec<u8> {
+        png_fixture_with_size(2, 2)
+    }
+
+    fn png_fixture_with_size(width: u32, height: u32) -> Vec<u8> {
         let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgba8(2, 2)
+        image::DynamicImage::new_rgba8(width, height)
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         png.into_inner()
@@ -857,6 +867,57 @@ mod tests {
                 ..
             })
         ));
+        no_request(&listener);
+    }
+
+    #[test]
+    fn a_raster_over_the_native_decode_budget_is_still_available_to_web() {
+        use futures::executor::block_on;
+
+        let (listener, client) = image_server();
+        let port = listener.local_addr().unwrap().port();
+        let map = format!("http://{HOST}:{port}/map.png");
+        let mail = fell_render::WebMail::prepare(&format!(r#"<img src="{map}">"#));
+        let job = Arc::new(Download::default()).job();
+        let png = png_fixture();
+        let mut pictures = super::super::native::RemotePictures::default();
+        pictures
+            .insert("first", &png_fixture_with_size(4096, 2048))
+            .unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| respond(accept(&listener), "/map.png", PNG_OK, &png));
+            let (pictures, failure) = block_on(native_page_with(
+                std::slice::from_ref(&map),
+                pictures,
+                &job,
+                || true,
+                &client,
+            ));
+            assert!(!pictures.contains(&map));
+            assert!(matches!(
+                failure,
+                Some(UnavailableImages {
+                    first: Failure::Limit,
+                    count: 1,
+                    ..
+                })
+            ));
+        });
+
+        let (html, result) = block_on(inline_page_using(
+            &mail,
+            "light",
+            None,
+            &job,
+            || true,
+            &client,
+        ));
+        assert!(result.is_ok());
+        assert!(html.contains("data:image/png"));
+        let cache = block_on(job.cache());
+        assert_eq!(cache.encoded_bytes, encoded_len("image/png", &png));
+        assert_eq!(cache.failed_bytes, 0);
         no_request(&listener);
     }
 
