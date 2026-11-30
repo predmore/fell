@@ -2194,11 +2194,15 @@ impl ComposeView {
             .as_ref()
             .is_some_and(identity::Picker::active)
         {
-            let key = match (key, event.keystroke.modifiers.control) {
-                ("p", true) => "up",
-                ("n", true) => "down",
-                ("u", true) => "ctrl-u",
-                ("w", true) => "ctrl-w",
+            let key = match (
+                crate::view::key_from(&event.keystroke),
+                key,
+                event.keystroke.modifiers.control,
+            ) {
+                (Some(crate::keymap::KeyId::Ctrl('u')), ..) => "ctrl-u",
+                (Some(crate::keymap::KeyId::Ctrl('w')), ..) => "ctrl-w",
+                (_, "p", true) => "up",
+                (_, "n", true) => "down",
                 _ => key,
             };
             self.identity_key(key, typed, cx);
@@ -2210,7 +2214,7 @@ impl ComposeView {
             // Still a window: `:` and its commands work, so `:q` closes
             // it; `run_action` refuses the ones that would change the draft.
             if self.palette.is_some() {
-                self.palette_key(key, event.keystroke.modifiers.control, typed, cx);
+                self.palette_key(key, crate::view::key_from(&event.keystroke), typed, cx);
             } else if key == ":" || palette_shortcut {
                 self.palette = Some(String::new());
             } else if self.leader.is_some() {
@@ -2225,7 +2229,7 @@ impl ComposeView {
             return;
         }
         if self.palette.is_some() {
-            self.palette_key(key, event.keystroke.modifiers.control, typed, cx);
+            self.palette_key(key, crate::view::key_from(&event.keystroke), typed, cx);
             return;
         }
         if self.leader.is_some() {
@@ -2317,13 +2321,23 @@ impl ComposeView {
     fn palette_key(
         &mut self,
         key: &str,
-        control: bool,
+        id: Option<crate::keymap::KeyId>,
         typed: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         let Some(query) = self.palette.as_mut() else {
             return;
         };
+        // As in the inbox's palette: Control alone, no Alt or Super.
+        match id {
+            Some(crate::keymap::KeyId::Ctrl('u')) => return query.clear(),
+            Some(crate::keymap::KeyId::Ctrl('w')) => {
+                let end = query.len();
+                crate::text_field::delete_word_before(query, end);
+                return;
+            }
+            _ => {}
+        }
         match key {
             "escape" => self.palette = None,
             "enter" => {
@@ -2333,11 +2347,6 @@ impl ComposeView {
             }
             "backspace" => {
                 query.pop();
-            }
-            "u" if control => query.clear(),
-            "w" if control => {
-                let end = query.len();
-                crate::text_field::delete_word_before(query, end);
             }
             _ => {
                 if let Some(ch) = typed {

@@ -4672,13 +4672,14 @@ mod tests {
         let mut session = session();
         session.on_key(KeyId::Char(':'), 10);
         assert_eq!(session.overlay, Overlay::Palette);
-        type_picker(&mut session, "go to  inbox");
-        session.on_key(KeyId::Down, 10);
+        type_picker(&mut session, "go to sent");
         session.on_key(KeyId::Ctrl('w'), 10);
-        assert_eq!(session.palette_query, "go to  ");
-        assert_eq!(session.palette_index, 0, "the first match is highlighted");
+        assert_eq!(session.palette_query, "go to ");
+        session.on_key(KeyId::Down, 10);
+        assert_eq!(session.palette_index, 1);
         session.on_key(KeyId::Ctrl('w'), 10);
         assert_eq!(session.palette_query, "go ");
+        assert_eq!(session.palette_index, 0, "the first match is highlighted");
         assert_eq!(session.overlay, Overlay::Palette, "Ctrl-w starts no chord");
         session.on_key(KeyId::Ctrl('u'), 10);
         assert_eq!(session.palette_query, "");
