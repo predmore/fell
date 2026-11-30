@@ -830,17 +830,22 @@ impl Shown {
                 position.clear();
                 return None;
             }
-            let images = native_images.as_ref()?;
+            let images = native_images.as_ref();
+            if images.is_none() && self.revoke_scroll.is_none() {
+                return None;
+            }
+            let geometry = images.map_or((None, 1.), |images| {
+                (
+                    images.pictures.as_ref().map(Arc::downgrade),
+                    images.progress,
+                )
+            });
             position
                 .frame(
-                    (
-                        images.pictures.as_ref().map(Arc::downgrade),
-                        images.progress,
-                    ),
+                    geometry,
                     self.revoke_scroll.is_some()
                         || !self.image_consent
-                        || images.loading
-                        || images.progress < 1.,
+                        || images.is_some_and(|images| images.loading || images.progress < 1.),
                 )
                 .map(|probes| probes.with_revocation(self.revoke_scroll.clone()))
         });
@@ -2272,7 +2277,7 @@ impl Reader {
                 images
             });
             // The reader may find the column before allowing the image.
-            if !web {
+            if !web || failed {
                 shown.revoke_scroll = None;
             }
             if shown.revoke_scroll.is_some()
@@ -2431,6 +2436,11 @@ impl Reader {
                                 image_replacement,
                                 frame.height_progress,
                             )
+                            .with_reader_line(key.text.as_ref().map(|text| {
+                                px(fell_render::reader_line_height(text.size)
+                                    * picture.display_width(card_width)
+                                    / picture.css_width)
+                            }))
                             .with_revocation(shown.revoke_scroll.clone()),
                     );
                     if frame.height_progress >= 1. {

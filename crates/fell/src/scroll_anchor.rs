@@ -752,6 +752,7 @@ struct WebRasterGeometry {
     image: Weak<gpui::RenderImage>,
     anchors: Arc<[crate::render::webview::WebAnchor]>,
     text: Option<Arc<crate::render::webview::SnapshotText>>,
+    reader_line: Option<Pixels>,
     scale: f32,
     height: Pixels,
 }
@@ -825,6 +826,13 @@ impl WebBodyPosition {
 impl WebBodyProbes {
     pub fn with_revocation(mut self, revoked: Option<RevokeScroll>) -> Self {
         self.revoked = revoked;
+        self
+    }
+
+    pub fn with_reader_line(mut self, height: Option<Pixels>) -> Self {
+        Rc::get_mut(&mut self.raster)
+            .expect("new raster geometry")
+            .reader_line = height;
         self
     }
 
@@ -943,6 +951,7 @@ impl WebRasterGeometry {
             image: Arc::downgrade(&picture.image),
             anchors: picture.scroll_anchors.clone(),
             text: picture.text.clone(),
+            reader_line: None,
             scale: picture.display_width(card) / picture.width,
             height: px(picture.display_height(card)),
         }
@@ -1082,7 +1091,13 @@ impl WebRasterGeometry {
         self.text.iter().flat_map(|text| {
             text.blocks.iter().filter_map(|block| {
                 let key = paragraph_key(&text.text[block.range.clone()])?;
-                let [top, bottom] = block.vertical.map(|y| px(y * self.scale));
+                let [mut top, bottom] = block.vertical.map(|y| px(y * self.scale));
+                if let Some(line) = self.reader_line {
+                    // WebKit measures the font box. The native probe starts
+                    // at the line box, which includes half the leading.
+                    let font_box = px(block.first_line_height * self.scale);
+                    top -= ((line - font_box) * 0.5).max(px(0.));
+                }
                 Some(ReadingParagraph { key, top, bottom })
             })
         })
@@ -1830,6 +1845,7 @@ mod tests {
                 lines: vec![[line, line + 20.]],
             }]),
             text: None,
+            reader_line: None,
             scale: 1.,
             height: px(height),
         };
@@ -1848,6 +1864,7 @@ mod tests {
                 lines: vec![[20., 40.], [line, line + 20.]],
             }]),
             text: None,
+            reader_line: None,
             scale: 1.,
             height: px(height),
         };
