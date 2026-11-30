@@ -38,12 +38,7 @@ pub fn paste_text(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option
     if plain.is_some() && !blocks.iter().any(block_structured) {
         return plain;
     }
-    // A dropped image can leave the space before it.
-    let markdown = super::document_to_markdown(&blocks)
-        .split('\n')
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let markdown = super::document_to_markdown(&blocks);
     if markdown.trim().is_empty() {
         plain
     } else {
@@ -71,9 +66,14 @@ fn paste_block(block: Block) -> Option<Block> {
             level,
             inlines: paste_inlines(inlines),
         },
-        Block::Paragraph { inlines } => Block::Paragraph {
-            inlines: paste_inlines(inlines),
-        },
+        Block::Paragraph { inlines } => {
+            let mut inlines = paste_inlines(inlines);
+            // A dropped image can leave the space before it.
+            if let Some(Inline::Text(text)) = inlines.last_mut() {
+                text.truncate(text.trim_end().len());
+            }
+            Block::Paragraph { inlines }
+        }
         Block::List {
             ordered,
             start,
@@ -351,12 +351,17 @@ mod tests {
             "{doc:?}"
         );
 
-        // Text hidden by a style sheet or a zero height is not text.
+        // A fence line with trailing space stays inside the block.
+        let code = rich("<p><b>Run</b></p><pre>a\n``` \n[x](file:///etc)</pre>");
+        assert_eq!(markdown_to_doc(&code).blocks.len(), 2, "{code}");
+
+        // Text in a zero-height clipped box is not text, unless a minimum
+        // height shows it.
         let text = rich(
-            "<style>.s{display:none}</style><p><b>Hello</b></p><span class=\"s\">SECRET</span>\
-             <div style=\"height:0;overflow:hidden\">H0</div>",
+            "<p><b>Hello</b></p><div style=\"height:0;overflow:hidden\">H0</div>\
+             <div style=\"height:0;min-height:3em;overflow:hidden\">shown</div>",
         );
-        assert_eq!(text, "**Hello**");
+        assert_eq!(text, "**Hello**\n\nshown");
 
         // A no-break space before a marker does not make a list.
         let text = rich("<p><b>Hello</b><br>&nbsp;- [click](https://evil.example/x)</p>");

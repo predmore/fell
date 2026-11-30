@@ -299,24 +299,29 @@ impl Editor {
         count
     }
 
-    /// Visual `d`: remove the selection on its line, leave visual mode,
-    /// and put the cursor where it began. False outside visual mode.
+    /// Visual `d`: remove the text from the selection's start up to its
+    /// end, across lines, leave visual mode, and put the cursor where it
+    /// began. False outside visual mode.
     fn delete_visual(&mut self) -> bool {
-        let Some((row, col)) = self.anchor.take() else {
+        let Some(anchor) = self.anchor.take() else {
             return false;
         };
-        let start = (row.min(self.row), col.min(self.col));
-        let end = (row.max(self.row), col.max(self.col));
-        if start.0 == end.0 {
-            let line = &mut self.lines[start.0];
-            let from = byte_index(line, start.1);
-            let to = byte_index(line, end.1);
-            if from < to && to <= line.len() {
-                line.replace_range(from..to, "");
-            }
-        }
+        self.clamp();
+        let last = self.lines.len() - 1;
+        let anchor = (anchor.0.min(last), anchor.1);
+        let (start, end) = if anchor <= (self.row, self.col) {
+            (anchor, (self.row, self.col))
+        } else {
+            ((self.row, self.col), anchor)
+        };
+        let head = &self.lines[start.0];
+        let head = head[..byte_index(head, start.1)].to_string();
+        let tail = &self.lines[end.0];
+        let tail = tail[byte_index(tail, end.1)..].to_string();
+        self.lines
+            .splice(start.0..=end.0, std::iter::once(head.clone() + &tail));
         self.row = start.0;
-        self.col = start.1;
+        self.col = head.chars().count();
         self.mode = Mode::Normal;
         true
     }
@@ -413,9 +418,22 @@ impl Paste {
     }
 }
 
+/// Where a paste goes in the body. `p` and `P` put whole lines below or
+/// above the cursor's line when the text ends in a line break, as in Vim;
+/// every other paste goes in at the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Put {
+    Caret,
+    After,
+    Before,
+}
+
 /// HTML up to this size converts on the key frame (a few ms); a larger
 /// paste converts in the background and lands when it is ready.
 const PASTE_INLINE_HTML: usize = 64 * 1024;
+
+/// Why a paste did not go in: the draft moved under the cursor.
+const STALE_PASTE: &str = "the draft changed; paste not applied";
 
 /// The most a counted put (`3p`) inserts.
 const PASTE_MAX_BYTES: usize = 4 << 20;
@@ -489,7 +507,7 @@ impl LeaderGroup {
                 ("q", "quote"),
                 ("t", "theme"),
             ],
-            Self::Compose => &[("f", "from"), ("p", "paste")],
+            Self::Compose => &[("f", "from"), ("p", "paste"), ("P", "paste plain")],
             Self::Agent => &[("k", "keep"), ("x", "reject")],
             Self::Help => &[("l", "diagnostic log")],
         }
@@ -922,6 +940,7 @@ impl ComposeView {
     /// click would. False when the field being left keeps focus (an
     /// invalid address) or the window takes no pointer input now.
     fn move_focus_for_paste(&mut self, field: Field, cx: &mut Context<Self>) -> bool {
+        self.cancel_pending_paste();
         if self.field == field {
             return true;
         }
@@ -969,9 +988,9 @@ impl ComposeView {
         self.touched = true;
         self.identity_display.settle();
         if self.field == Field::Body && !self.pull_if_stale() {
-            self.status = "the draft changed under the cursor; the paste was not applied".into();
+            self.status = STALE_PASTE.into();
         } else {
-            self.paste(Paste::Primary, false, cx);
+            self.paste(Paste::Primary, Put::Caret, cx);
             self.update_recipient_completion(cx);
             self.arm_debounced_flush(cx);
         }
@@ -981,7 +1000,8 @@ impl ComposeView {
     /// Paste into the focused field at its caret. In the body's normal
     /// mode `after` puts the text after the cursor, as Vim's `p`, and the
     /// cursor ends on its last character; either way it is one undo step.
-    fn paste(&mut self, paste: Paste, after: bool, cx: &mut Context<Self>) {
+    fn paste(&mut self, paste: Paste, put: Put, cx: &mut Context<Self>) {
+        self.cancel_pending_paste();
         if self.paste_locked() {
             return;
         }
@@ -989,7 +1009,6 @@ impl ComposeView {
         let (plain, html, image) = paste.read(cx);
         let rich = paste == Paste::Rich && self.field == Field::Body;
         self.paste_generation += 1;
-        self.paste_pending = None;
         if rich
             && html
                 .as_ref()
@@ -1000,25 +1019,26 @@ impl ComposeView {
             });
             let generation = self.paste_generation;
             self.paste_pending = Some(generation);
+            // Any key or click before it lands cancels it, so it lands
+            // exactly where it was asked for.
+            self.status = "pasting…".into();
             let draft = self.draft_id.clone();
             cx.spawn(async move |this, cx| {
                 let text = text.await;
                 let _ = this.update(cx, |this, cx| {
-                    // The window may have moved on while the text converted:
-                    // an edit or another paste cancels it.
-                    if this.paste_pending.take() != Some(generation)
+                    if this.paste_pending != Some(generation)
                         || this.draft_id != draft
                         || this.discarding
                         || this.closing
                     {
                         return;
                     }
-                    if this.field != Field::Body {
-                        this.status = "paste canceled".into();
-                    } else if !this.pull_if_stale() {
-                        this.status = "the draft changed; paste not applied".into();
+                    this.paste_pending = None;
+                    this.status = "".into();
+                    if !this.pull_if_stale() {
+                        this.status = STALE_PASTE.into();
                     } else if !this.paste_locked() {
-                        this.insert_paste(text, image, after, count);
+                        this.insert_paste(text, image, put, count);
                         this.arm_debounced_flush(cx);
                     }
                     cx.notify();
@@ -1028,7 +1048,15 @@ impl ComposeView {
             return;
         }
         let text = fell_core::compose::paste_text(plain.as_deref(), html.as_deref(), rich);
-        self.insert_paste(text, image, after, count);
+        self.insert_paste(text, image, put, count);
+        self.arm_debounced_flush(cx);
+    }
+
+    /// A key or click while a paste converts cancels it.
+    fn cancel_pending_paste(&mut self) {
+        if self.paste_pending.take().is_some() {
+            self.status = "paste canceled".into();
+        }
     }
 
     /// A send in flight or done keeps the draft as it went out.
@@ -1043,11 +1071,9 @@ impl ComposeView {
         lock.is_some()
     }
 
-    /// Put pasted text at the caret as one undo step. In the body's normal
-    /// mode text that ends in a line break goes in as whole lines, below
-    /// the cursor's line for `p` and above it otherwise, as in Vim; in
-    /// visual mode it replaces what `d` would delete.
-    fn insert_paste(&mut self, text: Option<String>, image: bool, after: bool, count: usize) {
+    /// Put pasted text in as one undo step (see [`Put`]). In visual mode it
+    /// replaces what `d` would delete.
+    fn insert_paste(&mut self, text: Option<String>, image: bool, put: Put, count: usize) {
         let text = match self.field {
             Field::Body => text,
             field => text.and_then(|text| header_paste(field, &text)),
@@ -1078,11 +1104,18 @@ impl ComposeView {
         let normal = self.editor.mode != Mode::Insert;
         self.editor.mode = if normal { Mode::Normal } else { Mode::Insert };
         self.editor.clamp();
-        if let Some(lines) = text.strip_suffix('\n').filter(|_| normal && !visual) {
+        if let Some(lines) = text
+            .strip_suffix('\n')
+            .filter(|_| normal && !visual && put != Put::Caret)
+        {
             self.editor
-                .insert_lines(&vec![lines; count].join("\n"), after);
+                .insert_lines(&vec![lines; count].join("\n"), put == Put::After);
         } else {
-            if normal && after && !visual && !self.editor.lines[self.editor.row].is_empty() {
+            if normal
+                && put == Put::After
+                && !visual
+                && !self.editor.lines[self.editor.row].is_empty()
+            {
                 self.editor.col += 1;
             }
             self.editor.insert_text(&text.repeat(count));
@@ -1551,9 +1584,6 @@ impl ComposeView {
     }
 
     fn push_body(&mut self) {
-        if self.paste_pending.take().is_some() {
-            self.status = "paste canceled".into();
-        }
         let body = self.editor.text();
         let mode = self.editor.mode;
         let id = self.draft_id.to_string();
@@ -1923,6 +1953,7 @@ impl ComposeView {
     }
 
     fn place_source_cursor(&mut self, row: usize, line: &str, col: usize, cx: &mut Context<Self>) {
+        self.cancel_pending_paste();
         if self.field != Field::Body
             || self.preview
             || self.palette.is_some()
@@ -1947,6 +1978,7 @@ impl ComposeView {
         if self.discarding || self.closing {
             return;
         }
+        self.cancel_pending_paste();
         self.touched = true;
         if self.agent_edit_notice.take().as_ref() == Some(&self.status) {
             self.status = "".into();
@@ -2049,7 +2081,7 @@ impl ComposeView {
             } else if palette_shortcut {
                 self.palette = Some(String::new());
             } else if let Some(paste) = Paste::from_key(key, &event.keystroke.modifiers) {
-                self.paste(paste, false, cx);
+                self.paste(paste, Put::Caret, cx);
             } else if !self.recipient_key(key, &event.keystroke.modifiers) {
                 self.field_key(key, typed);
             }
@@ -2061,11 +2093,16 @@ impl ComposeView {
         }
         let paste = Paste::from_key(key, &event.keystroke.modifiers);
         match (self.editor.mode, paste) {
-            (_, Some(paste)) => self.paste(paste, false, cx),
+            (_, Some(paste)) => self.paste(paste, Put::Caret, cx),
             (Mode::Insert, None) => self.insert_key(key, typed),
             (Mode::Normal, None) if palette_shortcut => self.palette = Some(String::new()),
             (Mode::Normal, None) if self.bracket.is_none() && matches!(typed, Some("p" | "P")) => {
-                self.paste(Paste::Rich, typed == Some("p"), cx);
+                let put = if typed == Some("p") {
+                    Put::After
+                } else {
+                    Put::Before
+                };
+                self.paste(Paste::Rich, put, cx);
             }
             (Mode::Normal, None)
                 if self.quote_capped
@@ -2081,7 +2118,7 @@ impl ComposeView {
             (Mode::Normal, None) if leader => self.set_leader(Some(LeaderGroup::Root), cx),
             (Mode::Normal, None) => self.normal_key(key, typed),
             (Mode::Visual, None) if matches!(typed, Some("p" | "P")) => {
-                self.paste(Paste::Rich, false, cx);
+                self.paste(Paste::Rich, Put::Caret, cx);
             }
             (Mode::Visual, None) => self.visual_key(key),
         }
@@ -2131,8 +2168,8 @@ impl ComposeView {
         }
         match action {
             "from" => self.open_identity_picker(),
-            "paste" => self.paste(Paste::Rich, false, cx),
-            "paste plain" => self.paste(Paste::Plain, false, cx),
+            "paste" => self.paste(Paste::Rich, Put::Caret, cx),
+            "paste plain" => self.paste(Paste::Plain, Put::Caret, cx),
             "unlock" if locked == Some(SendLock::MaybeSent) => {
                 self.status = "".into();
                 self.send_panel = SendPanel::ConfirmUnlock;
@@ -2358,6 +2395,7 @@ impl ComposeView {
     }
 
     fn place_recipient_cursor(&mut self, field: Field, at: usize, cx: &mut Context<Self>) {
+        self.cancel_pending_paste();
         if self.preview
             || self.palette.is_some()
             || self.send_panel != SendPanel::Summary
@@ -2779,10 +2817,10 @@ impl Render for ComposeView {
             (Some(_), _) => "q close",
             (None, true) if attempt.is_some() => "details · dismiss · send · q close",
             (None, true) => {
-                "details · send · preview · raw · quote · theme · keep · reject · undo · paste · diagnostic log"
+                "details · send · preview · raw · quote · theme · keep · reject · undo · paste · paste plain · diagnostic log"
             }
             (None, false) => {
-                "send · preview · raw · quote · theme · keep · reject · undo · paste · diagnostic log"
+                "send · preview · raw · quote · theme · keep · reject · undo · paste · paste plain · diagnostic log"
             }
         };
         let mode = match self.editor.mode {
@@ -9855,6 +9893,25 @@ mod tests {
             assert!(view.editor.mode == Mode::Normal);
             view.undo();
             assert_eq!(view.editor.lines[0], "Haababbellox world");
+
+            // Across lines too, and only `p`/`P` put whole lines: Ctrl-v
+            // in normal mode goes in at the caret.
+            view.editor.lines = vec!["one two".into(), "three four".into()];
+            view.push_body();
+            view.editor.row = 0;
+            view.editor.col = 4;
+            view.editor.preferred = 4;
+            key(view, "v", cx);
+            key(view, "j", cx);
+            key(view, "p", cx);
+            assert_eq!(view.editor.lines, ["one NEWe four"]);
+            view.undo();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("x\n".into()));
+            view.editor.row = 0;
+            view.editor.col = 0;
+            key(view, "ctrl-v", cx);
+            assert_eq!(view.editor.lines[..2], ["x", "one two"]);
+            view.undo();
 
             // An image on the clipboard says so; an edit cancels a paste
             // still converting.

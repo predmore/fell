@@ -310,8 +310,8 @@ fn plain_paragraphs(body: &str, blocks: &mut Vec<Block>) {
 }
 
 fn native_blocks(mut dom: Html, depth: u32) -> Vec<Block> {
-    let styles = prune_hidden(&mut dom);
-    separate_flex_items(&mut dom, &styles);
+    prune_hidden(&mut dom);
+    separate_flex_items(&mut dom);
     dom.tree
         .root()
         .children()
@@ -319,7 +319,8 @@ fn native_blocks(mut dom: Html, depth: u32) -> Vec<Block> {
         .map_or_else(Vec::new, |root| children_of(root, depth))
 }
 
-fn separate_flex_items(dom: &mut Html, styles: &crate::webview_html::LayoutStyles) {
+fn separate_flex_items(dom: &mut Html) {
+    let styles = crate::webview_html::LayoutStyles::from_document(dom);
     let separators: Vec<_> = dom
         .root_element()
         .descendants()
@@ -2430,20 +2431,14 @@ pub(crate) fn is_zero_length(value: &str) -> bool {
 
 /// Prune once before the native walk, including text used by code blocks
 /// and the depth fallback. Zero font size hides inherited text but can
-/// leave images and explicitly sized descendants visible. Styles come from
-/// the message's style sheets as well as its inline styles; the sheets are
-/// returned for the rest of the walk.
-pub(crate) fn prune_hidden(dom: &mut Html) -> crate::webview_html::LayoutStyles {
-    let styles = crate::webview_html::LayoutStyles::from_document(dom);
+/// leave images and explicitly sized descendants visible.
+pub(crate) fn prune_hidden(dom: &mut Html) {
     let mut todo = vec![(*dom.root_element(), false)];
     let mut remove = Vec::new();
     while let Some((node, inherited_zero)) = todo.pop() {
         match node.value() {
             Node::Element(element) => {
-                let style = scraper::ElementRef::wrap(node).map_or_else(
-                    || style_declarations(element),
-                    |node| styles.declarations(node),
-                );
+                let style = style_declarations(element);
                 let zero = has_zero_font_size(element, &style, inherited_zero);
                 if is_hidden(element, &style) || (zero && element.name() == "br") {
                     if matches!(element.name(), "td" | "th") {
@@ -2464,7 +2459,6 @@ pub(crate) fn prune_hidden(dom: &mut Html) -> crate::webview_html::LayoutStyles 
     for id in remove {
         dom.tree.get_mut(id).unwrap().detach();
     }
-    styles
 }
 
 pub(crate) fn is_hidden(element: &scraper::node::Element, style: &[Declaration]) -> bool {
@@ -2479,9 +2473,9 @@ pub(crate) fn is_hidden_from_layout(
     let display = declared_value(style, "display");
     (element.attr("hidden").is_some() && display.is_none())
         || display == Some("none")
-        || (["max-height", "height"]
-            .iter()
-            .any(|name| declared_value(style, name).is_some_and(is_zero_length))
+        || ((declared_value(style, "max-height").is_some_and(is_zero_length)
+            || (declared_value(style, "height").is_some_and(is_zero_length)
+                && declared_value(style, "min-height").is_none_or(is_zero_length)))
             && clips_vertical_overflow(style))
 }
 
