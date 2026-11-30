@@ -1737,6 +1737,34 @@ fn quote_and_bracket_objects_match_vim_9_1() {
             "at {offset}, around {around}"
         );
     }
+    // After an apostrophe, Vim's count from the line's start pairs it.
+    let line = "it's 'hi' now.";
+    let quote =
+        |offset| text_motion::quote_object(line, 0..line.len(), offset, '\'', (false, false));
+    assert_eq!(quote(line.find(" '").unwrap() + 1), Some(3..5));
+    assert_eq!(quote(line.find("' ").unwrap()), None);
+    assert_eq!(quote(line.find('h').unwrap()), Some(6..8));
+    // Curly quotes, which Vim lacks: an opener and the next closer.
+    let line = "say “one” and “two”";
+    let at = |needle: &str| line.find(needle).unwrap();
+    let curly =
+        |offset| text_motion::quote_object(line, 0..line.len(), offset, '"', (false, false));
+    let two = at("two")..at("two") + 3;
+    assert_eq!(curly(at("and")), Some(two.clone()));
+    assert_eq!(curly(at("”")), Some(at("one")..at("one") + 3));
+    assert_eq!(curly(at("“two")), Some(two.clone()));
+    assert_eq!(curly(0), Some(at("one")..at("one") + 3));
+    assert_eq!(curly(line.len() - "”".len()), Some(two));
+    // A closer between letters is an apostrophe.
+    let line = "say ‘it’s fine’ now";
+    let inside = text_motion::quote_object(
+        line,
+        0..line.len(),
+        line.find("fine").unwrap(),
+        '\'',
+        (false, false),
+    );
+    assert_eq!(inside.map(|range| &line[range]), Some("it’s fine"));
     // Brackets: inside, or else the first pair after the head on its line.
     let text = "x (a) y (b) z";
     let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));

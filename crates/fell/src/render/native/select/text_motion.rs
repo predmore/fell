@@ -381,10 +381,10 @@ fn quote_pairs(quote: char) -> &'static [(char, char)] {
     }
 }
 
-/// The pair of quotes `open`…`close` for `offset` on `line`, as Vim finds
-/// it: on a straight quote, the pair it opens or closes, counting from the
-/// line's start; between quotes, the nearest on either side; before any,
-/// the first pair after it.
+/// The pair of quotes `open`…`close` for `offset` on `line`. Straight
+/// quotes follow Vim: on one, the pair it opens or closes, counting from
+/// the line's start; between quotes, the nearest on either side; before
+/// any, the first pair after it.
 fn quote_pair(
     text: &str,
     line: Range<usize>,
@@ -411,18 +411,39 @@ fn quote_pair(
             Some((line.start + before(offset, open)?, offset))
         };
     }
-    if on == Some(open) {
-        return Some((offset, after(offset, close)?));
-    }
-    if on == Some(close) {
-        return Some((line.start + before(offset, open)?, offset));
+    if open != close {
+        // Curly quotes, which Vim lacks: each opener pairs with the next
+        // closer that isn't an apostrophe between letters; the pair
+        // holding the offset, else the first after it.
+        let apostrophe = |at: usize| {
+            let prev = text[line.start..at].chars().next_back();
+            let next = text[at + close.len_utf8()..line.end].chars().next();
+            prev.zip(next)
+                .is_some_and(|(prev, next)| prev.is_alphanumeric() && next.is_alphanumeric())
+        };
+        let closer = |mut at: usize| loop {
+            at = after(at, close)?;
+            if !apostrophe(at) {
+                return Some(at);
+            }
+        };
+        let mut from = line.start;
+        while let Some(found) = text[from..line.end].find(open) {
+            let start = from + found;
+            let end = closer(start)?;
+            if offset <= end {
+                return Some((start, end));
+            }
+            from = end + close.len_utf8();
+        }
+        return None;
     }
     match before(offset, open) {
         Some(start) if after(offset, close).is_some() => {
             Some((line.start + start, after(offset, close)?))
         }
         _ => {
-            let start = after(offset, open).or_else(|| (on == Some(open)).then_some(offset))?;
+            let start = after(offset, open)?;
             Some((start, after(start, close)?))
         }
     }
