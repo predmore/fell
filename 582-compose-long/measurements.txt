@@ -1,0 +1,14 @@
+before-final.jsonl 23 key frames
+  cpu_ms      median  558.978 p95  710.682 max  744.406
+  key_ms      median  560.432 p95  718.018 max  752.891
+  build_ms    median   38.285 p95   54.145 max   54.222
+  layout_ms   median  404.816 p95  528.875 max  559.405
+  prepaint_ms median   49.158 p95   64.850 max   69.637
+  paint_ms    median   55.568 p95   82.089 max   95.926
+after-final.jsonl 24 key frames
+  cpu_ms      median    6.939 p95   14.429 max   15.189
+  key_ms      median    9.415 p95   17.350 max   25.035
+  build_ms    median    2.448 p95    5.294 max    6.335
+  layout_ms   median    0.964 p95    1.819 max    2.695
+  prepaint_ms median    2.553 p95    4.798 max    5.577
+  paint_ms    median    0.933 p95    1.551 max    2.267
