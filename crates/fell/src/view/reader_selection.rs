@@ -475,7 +475,12 @@ impl Inbox {
     fn cancel_visual_start(&mut self) {
         self.pending_visual = None;
         self.reader_selection.cancel_visual_request();
-        self.held_visual_keys = HeldKeys::default();
+        // Keys of a start that landed are being typed already, and go on
+        // even when one of them leaves the reader (`:` opens the palette,
+        // and the rest is its query).
+        if !self.held_visual_keys.landed {
+            self.held_visual_keys = HeldKeys::default();
+        }
     }
 
     /// A key typed while a visual start waits: hold it for visual mode, as
@@ -515,7 +520,11 @@ impl Inbox {
         let key = key_from(stroke);
         let escape = key == Some(KeyId::Escape)
             || (stroke.key == "[" && modifiers.control && !modifiers.alt && !modifiers.platform);
-        if key.is_some_and(|key| self.session.pane_move_key(key)) {
+        // A pane move, `Alt-h` or Vim's `Ctrl-w h`, leaves the wait and
+        // moves; the usual dispatch finishes the `Ctrl-w` chord.
+        let window_prefix = key == Some(KeyId::Ctrl('w'))
+            && keymap::match_seq(&self.session.keymap, &[KeyId::Ctrl('w')]) == SeqMatch::Prefix;
+        if window_prefix || key.is_some_and(|key| self.session.pane_move_key(key)) {
             self.cancel_visual_start();
             return false;
         }
@@ -991,7 +1000,12 @@ impl Inbox {
         let step = (view.size.height - head.size.height * 2.).max(view.size.height / 2.);
         // The offset goes on from where a glide is headed; positions are as
         // the last frame drew them, partway along it.
-        let offset = f32::from(self.conv_scroll.offset().y);
+        // A glide under way is drawn partway: page on from where it goes.
+        let offset = self
+            .motion
+            .conv_glide
+            .as_ref()
+            .map_or(f32::from(self.conv_scroll.offset().y), |glide| glide.to);
         let drawn = self
             .motion
             .conv_glide

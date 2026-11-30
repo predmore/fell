@@ -252,6 +252,11 @@ impl ReaderSelection {
         })
     }
 
+    /// The kind of selection `gv` would bring back.
+    pub(crate) fn last_visual_kind(&self) -> Option<VisualKind> {
+        self.0.borrow().last_visual.as_ref().map(|last| last.kind)
+    }
+
     /// What `gv` brings back next.
     pub(crate) fn set_last_visual(&self, last: LastVisual) {
         self.0.borrow_mut().last_visual = Some(last);
