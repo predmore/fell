@@ -6855,6 +6855,12 @@ impl Render for Inbox {
         self.observe_agent_panel(now, cx);
         let agent_arrangement =
             self.agent_arrangement(window_width, list_width(window_width, self.split));
+        self.sync_agent_pair(
+            agent_arrangement,
+            list_width(window_width, self.split) + SPLITTER_PX,
+            now,
+        );
+        let mail_shift = self.agent_mail_shift(now);
         let agent_panel =
             self.agent_panel_element(agent_arrangement, window_width, now, window, cx);
         // Beside the mail panes the panel takes its slot; alone, or while it
@@ -7870,6 +7876,7 @@ impl Render for Inbox {
             (
                 agent_panel.map(|(_, element)| (!agent_beside, element)),
                 agent_mark,
+                mail_shift,
             ),
             window,
             cx,
@@ -8287,7 +8294,11 @@ fn shell(
     focus: FocusHandle,
     // The agent panel, and whether it lies over the mail panes (alone, or
     // fading out) instead of beside them.
-    (agent_panel, agent_mark): (Option<(bool, gpui::AnyElement)>, gpui::AnyElement),
+    (agent_panel, agent_mark, mail_shift): (
+        Option<(bool, gpui::AnyElement)>,
+        gpui::AnyElement,
+        f32,
+    ),
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -8657,7 +8668,17 @@ fn shell(
                             )),
                     )
                 })
+                // The mail panes slide as the panel's pair changes; the
+                // panel itself stays where it is.
+                .when(mail_shift != 0.0, |row| row.left(px(mail_shift)))
                 .when_some(agent_panel, |row, (over, panel)| {
+                    let panel = div()
+                        .relative()
+                        .h_full()
+                        .flex_none()
+                        .flex()
+                        .left(px(-mail_shift))
+                        .child(panel);
                     if over {
                         row.child(
                             div()

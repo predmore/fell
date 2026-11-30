@@ -163,6 +163,10 @@ pub(super) struct AgentView {
     grants: HashMap<(String, String), AgentGrant>,
     /// Where each waiting card was drawn and since when, for click arming.
     card_rest: HashMap<u64, (f32, Instant)>,
+    /// The panel set `full_width` for the conversation-and-panel pair.
+    hid_list: bool,
+    /// The mail panes sliding as the pair changes: where they start, in px.
+    shift: Option<(Transition, f32)>,
 }
 
 impl Default for AgentView {
@@ -183,6 +187,8 @@ impl Default for AgentView {
             stderr_open: false,
             grants: HashMap::new(),
             card_rest: HashMap::new(),
+            hid_list: false,
+            shift: None,
         }
     }
 }
@@ -680,13 +686,64 @@ impl Inbox {
                     }
                 }
                 Follow::Notify => {
-                    if !self.window_active {
+                    // Only when the panel can't show it: closed, unfocused,
+                    // or the window in the background.
+                    let seen = self.window_active
+                        && self.session.agent_panel.open
+                        && self.session.agent_focused;
+                    if !seen {
                         self.session
                             .show_toast("The agent is waiting on you · Space a p", false);
                     }
                 }
             }
         }
+    }
+
+    /// In the conversation-and-panel pair the conversation shows alone in
+    /// the mail region, as it does full width: the panel raises the
+    /// session's `full_width` for as long as the pair shows.
+    /// The change slides the mail panes by the list's slot, so the
+    /// conversation starts where it was drawn and moves to its new place.
+    pub(super) fn sync_agent_pair(
+        &mut self,
+        arrangement: Arrangement,
+        list_slot: f32,
+        now: Instant,
+    ) {
+        let pair = matches!(arrangement, Arrangement::ConversationAgent { .. })
+            && self.session.pane == crate::present::Pane::Conversation;
+        let slide = |inbox: &mut Self, from: f32| {
+            inbox.agent.shift = inbox
+                .motion
+                .motion
+                .start(motion::PANE, now)
+                .map(|transition| (transition, from));
+        };
+        if pair && !self.agent.hid_list && !self.session.full_width {
+            self.session.full_width = true;
+            self.agent.hid_list = true;
+            slide(self, list_slot);
+        } else if !pair && self.agent.hid_list {
+            self.agent.hid_list = false;
+            self.session.full_width = false;
+            slide(self, -list_slot);
+        }
+        if self
+            .agent
+            .shift
+            .as_ref()
+            .is_some_and(|(transition, _)| !transition.running(now))
+        {
+            self.agent.shift = None;
+        }
+    }
+
+    /// How far the mail panes are drawn from their place this frame.
+    pub(super) fn agent_mail_shift(&self, now: Instant) -> f32 {
+        self.agent.shift.as_ref().map_or(0.0, |(transition, from)| {
+            from * (1.0 - transition.progress(now))
+        })
     }
 
     /// Opening or closing changed: start the fade and, on a first open, the
@@ -725,6 +782,11 @@ impl Inbox {
             .fade
             .as_ref()
             .is_some_and(|(transition, _)| transition.running(now))
+            || self
+                .agent
+                .shift
+                .as_ref()
+                .is_some_and(|(transition, _)| transition.running(now))
             || self
                 .session
                 .agent_panel
@@ -842,9 +904,10 @@ impl Inbox {
                 self.agent.hosts.get(&session.account),
             )
         });
+        let chip = panel.chip(&self.agent_context());
         let prompt = panel
             .session()
-            .map(|session| prompt_area(theme, panel, session, cursor, focused, &entity));
+            .map(|session| prompt_area(theme, panel, session, chip, cursor, focused, &entity));
         let enter = motion::lerp(motion::PANE_SLIDE_PX, 0., fade);
         let _ = window;
         div()
@@ -1775,6 +1838,7 @@ fn prompt_area(
     theme: &Theme,
     panel: &agent_panel::Panel,
     session: &Session,
+    chip: Option<Chip>,
     cursor: Option<Cursor>,
     focused: bool,
     entity: &Entity<Inbox>,
@@ -1813,8 +1877,7 @@ fn prompt_area(
         }
         row_el
     });
-    let chip = panel.chip(&PanelContext::default());
-    let _ = chip;
+    let drop_chip = entity.clone();
     div()
         .flex_none()
         .px(px(PAD_PX))
@@ -1823,6 +1886,37 @@ fn prompt_area(
         .flex()
         .flex_col()
         .gap(px(4.))
+        .children(chip.map(|chip| {
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.))
+                .text_color(rgb(theme.dimmed))
+                .text_size(px(theme.ui_px * 0.9))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(chip.label()),
+                )
+                .child(
+                    div()
+                        .id("agent-chip-drop")
+                        .flex_none()
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgb(theme.foreground)))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            drop_chip.update(cx, |inbox, cx| {
+                                inbox.session.agent_panel.chip_dropped = true;
+                                cx.notify();
+                            });
+                        })
+                        .child("×"),
+                )
+        }))
         .children(session.queue.as_ref().map(|queued| {
             div()
                 .text_color(rgb(theme.dimmed))
