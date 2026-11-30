@@ -1860,6 +1860,7 @@ impl Reader {
         }
         let mut frames = HashMap::new();
         let mut native_requests = Vec::new();
+        let mut consented = HashSet::new();
         let idle = self
             .last_key
             .is_none_or(|key| real.saturating_duration_since(key) >= WRAP_INPUT_GRACE);
@@ -1873,6 +1874,9 @@ impl Reader {
             };
             let open = folds_open.contains(&message.id);
             let key = self.key(message, body, theme, width, open);
+            if key.images {
+                consented.insert(message.id.as_str());
+            }
             let web = Self::can_snapshot(body, open)
                 && self.prefers_web(&key.id, key.sender.as_deref(), body);
             let grouped = self
@@ -2233,11 +2237,10 @@ impl Reader {
             }
         }
         self.image_downloads.cancel_unshown(|message| {
-            self.shown.get(&message.id).is_some_and(|shown| {
-                shown.image_consent
-                    && shown.sender == message.sender
-                    && Weak::ptr_eq(&shown.mail, &message.mail)
-            })
+            consented.contains(message.id.as_str())
+                && self.shown.get(&message.id).is_some_and(|shown| {
+                    shown.sender == message.sender && Weak::ptr_eq(&shown.mail, &message.mail)
+                })
         });
         self.image_downloads.prune();
         self.native_images.prune(cx);
@@ -4872,7 +4875,8 @@ mod tests {
             split_view(inbox);
             inbox.session.pane = Pane::Conversation;
             inbox.session.message_cursor = 1;
-            let source = "<p>Harbour almanac</p>".repeat(CONTINUATION_BATCH * 2 + 3);
+            let source = "<p>Harbour almanac</p>".repeat(CONTINUATION_BATCH * 2 + 3)
+                + "<img src='https://example.test/map' alt='Map'>";
             let body = Arc::new(crate::mail_body::prepare_html(&source, &[]));
             let message = &mut inbox.session.messages[1];
             message.rich = Rich::Html(body.clone());
@@ -4912,9 +4916,17 @@ mod tests {
             inbox.click_html_action(&id, Action::ToggleWebView, cx);
             assert_eq!(inbox.web_mail.continue_at[&id].requested, requested);
             assert!(inbox.web_mail.continue_at[&id].acknowledged);
+            inbox.html_reading_key_action(Action::AllowMessageImages, cx);
+            let consent =
+                inbox
+                    .web_mail
+                    .key(&inbox.session.messages[1], &body, &inbox.theme, 440, false);
+            let download = inbox.web_mail.image_downloads.job(&consent).unwrap();
             let loading_at = requested + CONTINUATION_FEEDBACK;
             let loading = render(inbox, cx, loading_at);
             assert!(loading.preparing_continuation);
+            assert!(inbox.web_mail.native_images.pending_for(&consent));
+            assert!(download.active());
             inbox.html_reading_key_action(Action::ToggleWebView, cx);
             assert_eq!(inbox.web_mail.continue_at[&id].requested, requested);
             let mut warmed = 0;
