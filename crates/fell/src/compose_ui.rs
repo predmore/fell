@@ -3081,23 +3081,8 @@ impl ComposeView {
                             }))
                             .child(quote),
                     )
-                    .child(
-                        gpui::canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                if scroll.max_offset().height + scroll.offset().y > px(1.) {
-                                    window.paint_quad(gpui::fill(
-                                        bounds,
-                                        crate::theme::scroll_fade(colors.bg, false),
-                                    ));
-                                }
-                            },
-                        )
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(24.)),
+                    .children(
+                        [true, false].map(|top| quote_scroll_fade(scroll.clone(), colors.bg, top)),
                     )
             } else {
                 quote
@@ -5834,6 +5819,32 @@ fn render_doc(doc: &StyledDoc, folder: &Path, paint: Paint<'_>, colors: Palette)
     render_blocks(div(), &doc.blocks, folder, paint, colors)
 }
 
+fn quote_scroll_fade(scroll: gpui::ScrollHandle, background: u32, top: bool) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let offset = scroll.offset().y;
+            let hidden = if top {
+                -offset
+            } else {
+                scroll.max_offset().height + offset
+            };
+            if hidden > px(1.) {
+                window.paint_quad(gpui::fill(
+                    bounds,
+                    crate::theme::scroll_fade(background, top),
+                ));
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .right_0()
+    .when(top, |fade| fade.top_0())
+    .when(!top, |fade| fade.bottom_0())
+    .h(px(24.))
+}
+
 fn render_structured_quote(
     doc: &fell_render::StyledDocument,
     window: &Window,
@@ -5842,6 +5853,7 @@ fn render_structured_quote(
 ) -> gpui::Div {
     use crate::render::{
         BlockColumn, BlockColumns, ImageGallery, ListMarkerFont, blocks_column_spaced,
+        reading_measure,
     };
 
     let palette = crate::render::Palette {
@@ -5849,23 +5861,30 @@ fn render_structured_quote(
         foreground: colors.fg,
         dimmed: colors.dim,
         accent: colors.accent,
-        quote: colors.dim,
+        quote: motion::mix(colors.bg, colors.fg, 0.42),
         code_bg: colors.code,
-        border: colors.rule,
+        border: motion::mix(colors.bg, colors.fg, 0.2),
         surface: colors.panel,
     };
     let mut style = window.text_style();
     style.font_size = px(paint.text_px).into();
     let markers = ListMarkerFont::new(window, style, paint.mono_family);
     let width = (f32::from(window.viewport_size().width) - 44.0).max(1.0);
-    let column = BlockColumns::from(BlockColumn::full(width)).with_links(false);
+    let measure = width.min(reading_measure(paint.text_px));
+    let column = BlockColumn::reading(
+        (width, 0.0),
+        (measure, 0.0, measure),
+        (width, 0.0),
+        (width, width),
+        colors.bg,
+    );
     blocks_column_spaced(
         &doc.blocks,
         &palette,
         false,
         &ImageGallery::default(),
-        column,
-        8.0,
+        BlockColumns::from(column).with_links(false),
+        12.0,
         &markers,
     )
     .text_size(px(paint.text_px))

@@ -1442,6 +1442,7 @@ struct Cell {
     blocks: Vec<Block>,
     align: Option<Align>,
     header: bool,
+    colspan: usize,
 }
 
 /// A data table stays a table. A layout table (`role="presentation"`, or
@@ -1453,27 +1454,80 @@ fn table_blocks(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Block> {
         .value()
         .as_element()
         .is_some_and(|element| element.attr("data-fell-quote").is_some());
+    let rows = table_cells(node, depth, quoted);
+    if rows.is_empty() {
+        return children_of(node, depth);
+    }
+    if quoted {
+        return quoted_data_table(rows);
+    }
+    if !table_is_data(node, depth, &rows) {
+        return merge_image_runs(linearize(rows));
+    }
+    data_table(rows, false)
+}
+
+fn table_cells(node: ego_tree::NodeRef<'_, Node>, depth: u32, quoted: bool) -> Vec<Vec<Cell>> {
+    let mut trs = Vec::new();
+    table_rows(node, true, depth, &mut trs);
+    trs.into_iter()
+        .map(|tr| row_cells(tr, depth + 1, quoted))
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+fn table_is_data(node: ego_tree::NodeRef<'_, Node>, depth: u32, rows: &[Vec<Cell>]) -> bool {
     let presentation = node.value().as_element().is_some_and(|element| {
         element.attr("role").is_some_and(|role| {
             role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none")
         })
     });
-    let nested = table_count(node, depth) > 1;
-    let mut trs = Vec::new();
-    table_rows(node, true, depth, &mut trs);
-    let rows: Vec<Vec<Cell>> = trs
-        .into_iter()
-        .map(|tr| row_cells(tr, depth + 1))
-        .filter(|row| !row.is_empty())
-        .collect();
-    if rows.is_empty() {
-        return children_of(node, depth);
+    filled_columns(rows) >= 2
+        && table_count(node, depth) == 1
+        && (!presentation || reads_as_data(rows))
+}
+
+pub(crate) fn source_table_is_data(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> bool {
+    if table_count(node, depth) != 1 {
+        return false;
     }
-    let columns = filled_columns(&rows);
-    if !quoted && (columns < 2 || ((presentation || nested) && (nested || !reads_as_data(&rows)))) {
+    let rows = table_cells(node, depth, false);
+    table_is_data(node, depth, &rows)
+}
+
+fn quoted_data_table(mut rows: Vec<Vec<Cell>>) -> Vec<Block> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or_default();
+    let cells: usize = rows.iter().map(Vec::len).sum();
+    let slots = |row: &[Cell]| row.iter().map(|cell| cell.colspan).sum::<usize>();
+    if rows.iter().any(|row| slots(row) > columns)
+        || rows.iter().map(|row| slots(row)).sum::<usize>() > cells.saturating_mul(2)
+    {
+        // Keep the rows readable when the native grid has no unspanned
+        // row establishing the columns, or spans would inflate the grid.
         return merge_image_runs(linearize(rows));
     }
-    data_table(rows, quoted)
+    for row in &mut rows {
+        if row.iter().any(|cell| cell.colspan > 1) {
+            *row = std::mem::take(row)
+                .into_iter()
+                .flat_map(|cell| {
+                    let Cell {
+                        colspan,
+                        align,
+                        header,
+                        ..
+                    } = cell;
+                    std::iter::once(cell).chain((1..colspan).map(move |_| Cell {
+                        blocks: Vec::new(),
+                        align,
+                        header,
+                        colspan: 1,
+                    }))
+                })
+                .collect();
+        }
+    }
+    data_table(rows, true)
 }
 
 /// Columns with something in them. A one-column table (an Outlook
@@ -1670,7 +1724,7 @@ fn cell_align(element: &scraper::node::Element) -> Option<Align> {
     }
 }
 
-fn row_cells(row: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Cell> {
+fn row_cells(row: ego_tree::NodeRef<'_, Node>, depth: u32, quoted: bool) -> Vec<Cell> {
     row.children()
         .filter_map(|cell| {
             let element = cell.value().as_element()?;
@@ -1683,6 +1737,14 @@ fn row_cells(row: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Cell> {
                 blocks,
                 align: cell_align(element),
                 header: name == "th",
+                colspan: if quoted {
+                    element
+                        .attr("colspan")
+                        .and_then(crate::quote::column_span)
+                        .unwrap_or(1)
+                } else {
+                    1
+                },
             })
         })
         .collect()

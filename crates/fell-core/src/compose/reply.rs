@@ -680,17 +680,24 @@ fn quoted_paragraphs<'a>(
     depth: &mut usize,
     out: &mut String,
 ) {
-    let mut paragraph = Vec::new();
+    let mut paragraph: Vec<&str> = Vec::new();
     let mut blank_lines = Vec::new();
     let mut preformatted = false;
-    for (level, text) in lines {
-        let tab_row = !text.is_empty() && text.bytes().all(|byte| byte == b'\t');
-        let blank = text.trim().is_empty() && !tab_row;
-        if preformatted && blank && level == *depth {
+    let mut lines = lines.peekable();
+    while let Some((level, text)) = lines.next() {
+        let whitespace = text.trim().is_empty();
+        if preformatted && whitespace && level == *depth {
             // Keep blank lines between indented lines at this depth.
             blank_lines.push(text);
             continue;
         }
+        let tab_row = whitespace
+            && text.contains('\t')
+            && ((level == *depth && paragraph.last().is_some_and(|line| line.contains('\t')))
+                || lines
+                    .peek()
+                    .is_some_and(|(next_level, line)| *next_level == level && line.contains('\t')));
+        let blank = whitespace && !tab_row;
         let indented = !tab_row && (text.starts_with("    ") || text.starts_with('\t'));
         if level != *depth || blank || indented != preformatted {
             render_quote_paragraph(out, &paragraph, preformatted);
@@ -1513,7 +1520,7 @@ mod tests {
 
     #[test]
     fn normal_sentence_spacing_and_blank_lines_stay_prose() {
-        let (_, html) = quote_body("On a day, Ada wrote:", "Thanks.  See you at 5.  \n  \nAda");
+        let (_, html) = quote_body("On a day, Ada wrote:", "Thanks.  See you at 5.  \n\t\nAda");
         assert!(html.contains("<blockquote><p>Thanks.  See you at 5.</p><p>Ada</p></blockquote>"));
     }
 
