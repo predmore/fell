@@ -1360,8 +1360,10 @@ impl Inbox {
             .map(|mode| {
                 // The whole name, else its first word ("Bypass"), never a
                 // word cut in half.
+                // Measured without its " ·", which shows only when the scopes
+                // fit after it (they carry that width below).
                 let room = avail - fixed;
-                if text_px(&format!("{} ·", mode.name)) <= room {
+                if text_px(&mode.name) <= room {
                     mode.name.clone()
                 } else {
                     mode.name
@@ -1371,10 +1373,9 @@ impl Inbox {
                         .to_owned()
                 }
             });
-        let fixed = fixed
-            + bypass
-                .as_deref()
-                .map_or(0., |name| text_px(&format!("{name} ·")));
+        let fixed = fixed + bypass.as_deref().map_or(0., text_px);
+        // The " ·" after a bypass marker goes with the scopes it separates.
+        let dot = if bypass.is_some() { 8. } else { 0. };
         let mode_name = current_mode
             .filter(|_| bypass.is_none())
             .map(|mode| mode.name.clone());
@@ -1408,11 +1409,11 @@ impl Inbox {
         // What doesn't fit goes in order: the mode, then the scopes shorten
         // to letters, then the scopes and the full-width button together.
         let (mode, scopes, full_button) =
-            if fixed + width_of(&full_scopes) + BUTTON_PX + mode_px <= avail {
+            if fixed + dot + width_of(&full_scopes) + BUTTON_PX + mode_px <= avail {
                 (mode_name, full_scopes, true)
-            } else if fixed + width_of(&full_scopes) + BUTTON_PX <= avail {
+            } else if fixed + dot + width_of(&full_scopes) + BUTTON_PX <= avail {
                 (None, full_scopes, true)
-            } else if fixed + width_of(&short_scopes) + BUTTON_PX <= avail {
+            } else if fixed + dot + width_of(&short_scopes) + BUTTON_PX <= avail {
                 (None, short_scopes, true)
             } else {
                 (None, None, false)
@@ -1453,9 +1454,12 @@ impl Inbox {
                 } else {
                     mode
                 };
+                let dotted = scopes.is_some();
                 div()
                     .flex_none()
                     .whitespace_nowrap()
+                    // The header's 10 px gap, trimmed to a space after the dot.
+                    .when(dotted, |marker| marker.mr(px(-6.)))
                     .text_color(rgb(tone))
                     .child(text)
             }))
@@ -1463,6 +1467,7 @@ impl Inbox {
                 div()
                     .flex_none()
                     .whitespace_nowrap()
+                    .mr(px(-6.))
                     .text_color(rgb(theme.dimmed))
                     .child(mode_label(&mode))
             }))
@@ -2310,8 +2315,12 @@ fn harness_list(
                         cx.notify();
                     });
                 })
-                .child(label)
-                .when(!installed, |row| row.child("· not installed"))
+                // One text, so the dot is spaced as "fixture · offline" is.
+                .child(if installed {
+                    label
+                } else {
+                    format!("{label} · not installed")
+                })
         }))
 }
 
