@@ -70,6 +70,8 @@ pub(crate) struct Carets {
 pub(crate) struct TextBlock {
     pub range: Range<usize>,
     pub ctx: TextCtx,
+    pub vertical: [f32; 2],
+    pub first_line_height: f32,
 }
 
 pub(crate) struct Fragment {
@@ -109,6 +111,8 @@ impl SnapshotText {
         let mut hash = DefaultHasher::new();
         for block in blocks {
             let mut start = text.len();
+            let mut vertical = [f32::INFINITY, f32::NEG_INFINITY];
+            let mut first_line_height = 0.;
             for run in block.runs {
                 if run.text.is_empty() {
                     continue;
@@ -124,6 +128,13 @@ impl SnapshotText {
                     }
                 } else {
                     text.push_str(&run.before);
+                }
+                for rect in &rects {
+                    if rect[1] < vertical[0] {
+                        vertical[0] = rect[1];
+                        first_line_height = rect[3];
+                    }
+                    vertical[1] = vertical[1].max(rect[1] + rect[3]);
                 }
                 let from = text.len();
                 text.push_str(&run.text);
@@ -146,6 +157,8 @@ impl SnapshotText {
                 range.hash(&mut hash);
                 paragraphs.push(TextBlock {
                     range,
+                    vertical,
+                    first_line_height,
                     ctx: TextCtx {
                         quote: block.quote,
                         list: block.list,
