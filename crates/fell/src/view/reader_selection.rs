@@ -537,6 +537,14 @@ impl Inbox {
         true
     }
 
+    /// Drop the keys still held for a visual start; the start itself
+    /// still lands.
+    pub(super) fn drop_held_visual_keys(&mut self) {
+        if !self.held_visual_keys.keys.is_empty() {
+            self.held_visual_keys = HeldKeys::default();
+        }
+    }
+
     /// Type the next held key, through the usual dispatch, with this
     /// frame's layout, as if it had just been typed.
     fn replay_visual_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1000,12 +1008,14 @@ impl Inbox {
         let step = (view.size.height - head.size.height * 2.).max(view.size.height / 2.);
         // The offset goes on from where a glide is headed; positions are as
         // the last frame drew them, partway along it.
-        // A glide under way is drawn partway: page on from where it goes.
+        // A glide under way is drawn partway: page on from where it goes,
+        // and glide on from where it is drawn.
+        let seen = f32::from(self.conv_scroll.offset().y);
         let offset = self
             .motion
             .conv_glide
             .as_ref()
-            .map_or(f32::from(self.conv_scroll.offset().y), |glide| glide.to);
+            .map_or(seen, |glide| glide.to);
         let drawn = self
             .motion
             .conv_glide
@@ -1054,7 +1064,7 @@ impl Inbox {
         }
         if target != offset {
             self.release_landing();
-            self.glide_conversation(offset, target);
+            self.glide_conversation(seen, target);
         }
     }
 

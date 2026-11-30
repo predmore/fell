@@ -41,10 +41,10 @@ use futures::StreamExt;
 use gpui::{
     App, Application, AvailableSpace, Bounds, Context, ElementId, FocusHandle, FontWeight,
     HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, TextStyle, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb,
-    rgba, size, uniform_list,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledText, TextStyle,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, point,
+    prelude::*, px, rgb, rgba, size, uniform_list,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -5562,6 +5562,12 @@ impl Inbox {
             self.reader_took_over(false);
             cx.notify();
         }
+        // Keys held for a visual start go first, even into a field one of
+        // them opened.
+        if self.queue_visual_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.session.search_editing() && self.search_edit_key(event, started, cx) {
             if let Some(trace) = cx.try_global::<UiTrace>() {
                 trace.key(started, "Edit search");
@@ -5573,7 +5579,7 @@ impl Inbox {
             window.defer(cx, |window, cx| window.draw(cx).clear());
             return;
         }
-        if self.queue_visual_key(event, cx) || self.reader_selection_key(event, window, cx) {
+        if self.reader_selection_key(event, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -7395,9 +7401,13 @@ impl Render for Inbox {
                     let line = match start {
                         crate::render::VisualStart::Line => true,
                         crate::render::VisualStart::Char => false,
+                        // The last selection is this thread's only once
+                        // the reader shows it.
                         crate::render::VisualStart::Reselect => {
-                            self.reader_selection.last_visual_kind()
-                                == Some(crate::render::VisualKind::Line)
+                            self.open_thread.is_some()
+                                && self.open_thread == self.session.cursor_id
+                                && self.reader_selection.last_visual_kind()
+                                    == Some(crate::render::VisualKind::Line)
                         }
                     };
                     if line { "visual line" } else { "visual" }
@@ -8284,6 +8294,11 @@ fn shell(
         // The left button's release ends a divider drag: in the capture
         // phase, so a child that stops the event cannot keep it alive, and
         // outside the window. Other buttons never end it.
+        // A press anywhere drops keys still being typed for a visual start
+        // (#576): what they were typed for may be clicked away.
+        .capture_any_mouse_down(cx.listener(|inbox, _: &MouseDownEvent, _, _| {
+            inbox.drop_held_visual_keys();
+        }))
         .capture_any_mouse_up(cx.listener(|inbox, event: &MouseUpEvent, _, cx| {
             if inbox.dragging && event.button == MouseButton::Left {
                 inbox.end_divider_drag(cx);
