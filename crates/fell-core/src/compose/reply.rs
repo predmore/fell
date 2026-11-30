@@ -578,12 +578,41 @@ fn reply_quote(parent: &Message, offset: i64) -> (String, String) {
         .parts
         .as_ref()
         .and_then(|parts| parts.html.as_deref())
-        .and_then(fell_render::quote_source_html)
+        .and_then(|html| complete_source_quote(html, &body))
     {
         let html = structured_quote(&escape(&intro), |out| out.push_str(&source));
         return (quote_text(&intro, &body), html);
     }
     quote_body(&intro, &body)
+}
+
+fn complete_source_quote(source: &str, plain: &str) -> Option<String> {
+    let html = fell_render::quote_source_html(source)?;
+    // These tags come from the quote serializer. Literal angle brackets in
+    // the source text have already been escaped.
+    if !["<table ", "<pre ", "<code>", "<ul>", "<ol>", "<ol "]
+        .iter()
+        .any(|tag| html.contains(tag))
+    {
+        return None;
+    }
+
+    // A multipart message can have more text in its plain alternative.
+    // Only use the HTML when it contains the plain body's words in order,
+    // ignoring punctuation such as plain-text table and quote markers.
+    fn words(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+    }
+    let visible = fell_render::html_to_quote_document(&html).plain_text();
+    let mut visible_words = words(&visible);
+    let mut plain_words = words(plain).peekable();
+    let complete = if plain_words.peek().is_some() {
+        plain_words.all(|word| visible_words.any(|visible| word.eq_ignore_ascii_case(visible)))
+    } else {
+        plain.trim().is_empty()
+    };
+    complete.then_some(html)
 }
 
 /// `intro`, then `body` with `> ` before each line, as text and as HTML.
@@ -1536,6 +1565,7 @@ mod tests {
     #[test]
     fn html_replies_quote_source_tables_and_code_with_the_same_plain_part() {
         let mut message = parent();
+        message.body_text = Some("Keep <this>\nOne\t\tThree\n> a & b\n  next".into());
         let (plain, _) = reply_quote(&message, 0);
         message.parts = Some(crate::MessageParts {
             html: Some(concat!(
@@ -1573,6 +1603,44 @@ mod tests {
         let wrapped = format!("<body>{html}</body></html>");
         let (_, _, reopened) = super::super::draft_quote::split(&header, &text, &wrapped).unwrap();
         assert_eq!(reopened.quote_html, html);
+    }
+
+    #[test]
+    fn a_promo_quotes_the_plain_announcement_when_html_is_images_and_a_link() {
+        let mut message = parent();
+        message.body_text =
+            Some("Our river ferry opens on Saturday. The first boat leaves at nine.".into());
+        let plain_quote = reply_quote(&message, 0);
+        message.parts = Some(crate::MessageParts {
+            html: Some(
+                concat!(
+                    r#"<img src="https://test.invalid/ferry.png" alt="River Ferry">"#,
+                    r#"<a href="https://test.invalid/announcement">View in browser</a>"#,
+                )
+                .into(),
+            ),
+            ..crate::MessageParts::default()
+        });
+        assert_eq!(reply_quote(&message, 0), plain_quote);
+    }
+
+    #[test]
+    fn a_structured_html_fragment_does_not_replace_a_longer_plain_quote() {
+        let mut message = parent();
+        message.body_text = Some(
+            concat!(
+                "Confirm the departure time.\n",
+                "Tell the other crews about the dock closure and use the west landing.\n",
+                "Bring the printed passenger list and call Ada before boarding.",
+            )
+            .into(),
+        );
+        let plain_quote = reply_quote(&message, 0);
+        message.parts = Some(crate::MessageParts {
+            html: Some("<ol><li>Confirm the departure time.</li></ol>".into()),
+            ..crate::MessageParts::default()
+        });
+        assert_eq!(reply_quote(&message, 0), plain_quote);
     }
 
     #[test]
