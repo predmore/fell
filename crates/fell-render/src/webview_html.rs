@@ -445,6 +445,14 @@ impl WebMail {
                      :where(:is(p, ul, ol):last-child) {{ margin-block-end: 0; }}
                      :where([data-fell-reader-list-intro], [data-fell-reader-prose]:not(body[data-fell-collapsed] [data-fell-folded]) + :is(ul, ol)) {{ margin-block-start: {paragraph_gap}px; }}
                      :where([data-fell-reader-compact-list]) {{ padding-inline-start: {READER_LIST_INDENT}px; }}
+                     :where(ul[data-fell-reader-bullet] > li) {{ position: relative; }}
+                     :where(ul[data-fell-reader-bullet] > li)::marker {{ content: \"\"; }}
+                     :where(ul[data-fell-reader-bullet] > li)::before {{
+                         content: \"•\";
+                         position: absolute;
+                         inset-inline-end: calc(100% + {READER_MARKER_GAP}px);
+                         top: 0;
+                     }}
                      :where(img[data-fell-reader-image]) {{ vertical-align: top; }}
                      :where(span[data-fell-reader-image]) {{ --fell-reader-image-align: top; }}
                      span[data-fell-image-tile][data-fell-reader-image-line] {{
@@ -967,22 +975,25 @@ fn plain_list_element(element: &scraper::node::Element) -> bool {
         .all(|attr| element.attr(attr).is_none())
 }
 
+fn has_inherited_list_style(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
+    node.ancestors()
+        .filter_map(scraper::ElementRef::wrap)
+        .any(|ancestor| {
+            let element = ancestor.value();
+            element.attr("hidden").is_some()
+                || html::style_declarations(element)
+                    .iter()
+                    .any(|rule| rule.name == "list-style" || rule.name.starts_with("list-style-"))
+        })
+}
+
 fn decimal_list_digits(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> Option<u32> {
     let element = node.value().as_element()?;
     if element.name() != "ol"
         || !plain_list_element(element)
         || element.attr("reversed").is_some()
         || in_table(node)
-        || node
-            .ancestors()
-            .filter_map(scraper::ElementRef::wrap)
-            .any(|ancestor| {
-                let element = ancestor.value();
-                element.attr("hidden").is_some()
-                    || html::style_declarations(element).iter().any(|rule| {
-                        rule.name == "list-style" || rule.name.starts_with("list-style-")
-                    })
-            })
+        || has_inherited_list_style(node)
     {
         return None;
     }
@@ -1211,6 +1222,17 @@ fn serialize_node(
                     .flatten();
                 if bullets {
                     out.push_str(" data-fell-reader-compact-list");
+                    if page.no_author_styles
+                        && top_level_reader_list(node)
+                        && !has_inherited_list_style(node)
+                        && node.children().filter(reader_content).all(|item| {
+                            item.value().as_element().is_some_and(|element| {
+                                element.name() == "li" && plain_list_element(element)
+                            })
+                        })
+                    {
+                        out.push_str(" data-fell-reader-bullet");
+                    }
                 }
                 if let Some(digits) = digits {
                     write!(out, " data-fell-reader-decimal=\"{digits}\"").unwrap();
@@ -1248,6 +1270,7 @@ fn serialize_node(
                         | "data-fell-reader-extra-break"
                         | "data-fell-reader-prose"
                         | "data-fell-reader-compact-list"
+                        | "data-fell-reader-bullet"
                         | "data-fell-reader-list-intro"
                         | "data-fell-reader-decimal"
                         | "data-fell-reader-root-list"
@@ -2631,6 +2654,23 @@ mod tests {
             estimate(&intro) - estimate(&reset),
             24. + layout::READER_BOTTOM_PAD
         );
+    }
+
+    #[test]
+    fn simple_root_list_bullets_use_the_reader_marker_without_overriding_author_styles() {
+        let html = "<ul><li>One<ul><li>Nested</li></ul></li></ul>";
+        let page = WebMail::prepare(html).page("dark", |_| None);
+        assert_eq!(page.matches(" data-fell-reader-bullet").count(), 1);
+        assert!(page.contains("<ul data-fell-reader-compact-list data-fell-reader-bullet"));
+        for html in [
+            "<style>ul { list-style: square }</style><ul><li>One</li></ul>",
+            "<div style='list-style-type:square'><ul><li>One</li></ul></div>",
+            "<ul><li style='position:absolute'>One</li></ul>",
+            "<ul data-fell-reader-bullet style='list-style:square'><li>One</li></ul>",
+        ] {
+            let page = WebMail::prepare(html).page("dark", |_| None);
+            assert!(!page.contains(" data-fell-reader-bullet"), "{page}");
+        }
     }
 
     #[test]

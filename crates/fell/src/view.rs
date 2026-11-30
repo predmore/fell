@@ -13992,7 +13992,11 @@ fn web_message_body(
                         images.handoff = handoff.as_ref();
                         images
                     }),
-                    FoldView { live, ..folds },
+                    FoldView {
+                        live,
+                        image_consent: folds.image_consent && !web.blocked_native_fade,
+                        ..folds
+                    },
                     reveal,
                     markers,
                     cx,

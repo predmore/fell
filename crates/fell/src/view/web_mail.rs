@@ -372,6 +372,8 @@ struct Shown {
     pending_tag: PendingTag,
     image_consent: bool,
     blocked_web_tag: Option<f32>,
+    // Permission and the loading prompt can change while these layers fade.
+    blocked_handoff: bool,
     steady_images: bool,
     native_wrapping: Option<NativeWrapping>,
     native_images: Option<native_images::Frame>,
@@ -481,6 +483,7 @@ impl Shown {
             pending_tag: PendingTag::default(),
             image_consent: false,
             blocked_web_tag: None,
+            blocked_handoff: false,
             steady_images: false,
             native_wrapping: None,
             native_images: None,
@@ -524,6 +527,11 @@ impl Shown {
                 .outgoing
                 .as_ref()
                 .is_some_and(|old| old.same_as(&self.body));
+            // A Web raster that arrives before the first one is visible
+            // still leaves the same offline text and blocked caption.
+            self.blocked_handoff = self.body.is_web()
+                && (self.blocked_web_tag.is_some()
+                    || (self.blocked_handoff && !reversal && incoming == 0.));
             let alpha = if reversal {
                 self.outgoing = Some(previous);
                 [incoming, outgoing]
@@ -602,6 +610,7 @@ impl Shown {
     }
 
     fn finish_body_fade(&mut self) {
+        self.blocked_handoff = false;
         self.steady_images = false;
         self.fade = None;
         self.renderer_painted = None;
@@ -690,7 +699,7 @@ impl Shown {
     }
 
     fn replacing_blocked_tile(&self) -> bool {
-        self.blocked_web_tag.is_some()
+        self.blocked_handoff
             && self.native_images.is_some()
             && matches!(
                 (&self.outgoing, &self.body),
@@ -704,8 +713,8 @@ impl Shown {
             && self.outgoing.as_ref().is_some_and(|outgoing| {
                 matches!(outgoing, Body::Placeholder)
                     // Stored plain text and the Web page need not wrap alike.
-                    || (self.blocked_web_tag.is_some() && matches!(outgoing, Body::StoredText))
-                    || (self.blocked_web_tag.is_none()
+                    || (self.blocked_handoff && matches!(outgoing, Body::StoredText))
+                    || (!self.blocked_handoff
                         && outgoing.is_web() != self.body.is_web()
                         && (!self.colorless_change()
                             || self
@@ -890,6 +899,7 @@ impl Shown {
                     .is_some_and(|(_, resize)| resize.running(now)),
             image_consent: self.image_consent,
             blocked_tile_alpha,
+            blocked_native_fade: self.replacing_blocked_tile(),
             steady_images: self.steady_images,
             native_images,
             native_probes,
@@ -997,6 +1007,7 @@ pub(super) struct Frame {
     placeholder_resizing: bool,
     pub image_consent: bool,
     blocked_tile_alpha: f32,
+    pub blocked_native_fade: bool,
     pub steady_images: bool,
     native_images: Option<native_images::Frame>,
     pub native_probes: Option<crate::scroll_anchor::NativeBodyProbes>,
@@ -1058,6 +1069,7 @@ impl Frame {
             && self.placeholder_height == other.placeholder_height
             && self.image_consent == other.image_consent
             && self.blocked_tile_alpha == other.blocked_tile_alpha
+            && self.blocked_native_fade == other.blocked_native_fade
             && pictures(self) == pictures(other)
             && self
                 .prompt
@@ -1077,6 +1089,15 @@ impl Frame {
 
     pub(super) fn native_image_frame(&self) -> Option<crate::render::RemoteImageFrame<'_>> {
         let images = self.native_images.as_ref()?;
+        if self.blocked_native_fade {
+            return Some(crate::render::RemoteImageFrame {
+                pictures: None,
+                prior: None,
+                progress: self.blocked_tile_alpha,
+                loading: false,
+                handoff: None,
+            });
+        }
         let progress = self.prompt.as_ref().map_or(images.progress, |prompt| {
             if matches!(prompt.incoming, Some(Prompt::Blocked { .. }) | None)
                 && prompt.outgoing.iter().any(|(label, _)| {
@@ -4383,6 +4404,27 @@ mod tests {
             let fading_caption = frames(inbox, cx, ready_at + motion::QUICK / 2);
             assert_eq!(fading_caption["newer"].body_alpha, [1., 0.]);
             assert!((0. ..1.).contains(&fading_caption["newer"].blocked_tile_alpha));
+            let reallow_at = ready_at + motion::QUICK / 2;
+            inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
+            let reallowed = frames(inbox, cx, reallow_at);
+            let frame = &reallowed["newer"];
+            assert!(frame.image_consent);
+            assert!(frame.blocked_native_fade);
+            assert_eq!(frame.body_alpha, fading_caption["newer"].body_alpha);
+            let caption = frame.native_image_frame().unwrap();
+            assert_eq!(
+                caption.progress,
+                fading_caption["newer"]
+                    .native_image_frame()
+                    .unwrap()
+                    .progress
+            );
+            assert!(!caption.loading);
+            assert!(caption.pictures.is_none());
+            assert!(matches!(
+                frame.prompt.as_ref().unwrap().incoming,
+                Some(Prompt::Loading { .. })
+            ));
             let fading_web = frames(inbox, cx, ready_at + motion::QUICK * 3 / 2);
             assert!(fading_web["newer"].body_alpha[1] > 0.);
             assert_eq!(fading_web["newer"].blocked_tile_alpha, 0.);
