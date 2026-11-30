@@ -532,7 +532,8 @@ impl Shown {
             let was_blocked_handoff = self.blocked_handoff;
             self.blocked_handoff = self.body.is_web()
                 && (self.blocked_web_tag.is_some()
-                    || (was_blocked_handoff && !reversal && incoming == 0.));
+                    || (was_blocked_handoff && !reversal && incoming == 0.))
+                || was_blocked_handoff && reversal && !self.image_consent;
             if self.blocked_handoff
                 && !was_blocked_handoff
                 && caption_arrives_blocked(
@@ -641,12 +642,17 @@ impl Shown {
         self.native_images = None;
         self.retry_until = None;
         self.snapshot_geometry.set(None);
+        let already_blocked = matches!(self.body, Body::Web(_))
+            && self.picture_key.as_ref().is_some_and(|key| !key.images);
+        if already_blocked && self.blocked_handoff {
+            // A fresh grant may still be waiting. Neither painted layer
+            // carries consented pixels, so both can finish their fade.
+            return;
+        }
         self.finish_body_fade();
         self.blocked_web_tag = None;
 
-        if matches!(self.body, Body::Web(_))
-            && self.picture_key.as_ref().is_some_and(|key| !key.images)
-        {
+        if already_blocked {
             return;
         }
         if let Some((picture, key)) = blocked {
@@ -2366,6 +2372,19 @@ impl Reader {
                 shown.picture_key = None;
                 shown.finish_body_fade();
             }
+            // Finish an already visible offline handoff before swapping
+            // its incoming raster. A fast request can otherwise discard
+            // the still-visible native text underneath the blocked page.
+            let image = image.filter(|(_, key)| {
+                !key.images
+                    || !shown.replacing_blocked_tile()
+                    || !shown
+                        .picture_key
+                        .as_ref()
+                        .is_some_and(|prior| !prior.images)
+                    || (shown.renderer_painted.is_none()
+                        && shown.fade.is_none_or(|fade| !fade.running(now)))
+            });
             let mut image_replacement = false;
             let blocking_web = web && !key.images && !failed && shown.blocked_web_tag.is_some();
             let next = if let Some((image, picture_key)) = image {
@@ -4449,6 +4468,37 @@ mod tests {
             let fading_web = frames(inbox, cx, ready_at + motion::QUICK * 3 / 2);
             assert!(fading_web["newer"].body_alpha[1] > 0.);
             assert_eq!(fading_web["newer"].blocked_tile_alpha, 0.);
+
+            let allowed_key = inbox.web_mail.pending.as_ref().unwrap().key.clone();
+            assert!(allowed_key.images);
+            let allowed = snapshot();
+            inbox.web_mail.cache.push_back(Cached {
+                key: allowed_key,
+                picture: Some(allowed.clone()),
+                overflow: None,
+                image_failure: None,
+            });
+            let before_second_revoke = frames(inbox, cx, ready_at + motion::QUICK * 3 / 2);
+            assert!(matches!(
+                before_second_revoke["newer"].outgoing,
+                Some(Body::Native)
+            ));
+            assert_eq!(
+                before_second_revoke["newer"].body_alpha,
+                fading_web["newer"].body_alpha
+            );
+            assert!(!inbox.web_mail.shown["newer"].holds(&allowed.image));
+            inbox.html_reading_action("newer", Action::BlockSenderImages, cx);
+            let blocked_again = frames(inbox, cx, ready_at + motion::QUICK * 3 / 2);
+            assert_eq!(
+                blocked_again["newer"].body_alpha,
+                fading_web["newer"].body_alpha
+            );
+            assert!(matches!(
+                blocked_again["newer"].outgoing,
+                Some(Body::Native)
+            ));
+            assert!(!inbox.web_mail.shown["newer"].holds(&allowed.image));
         });
     }
 
