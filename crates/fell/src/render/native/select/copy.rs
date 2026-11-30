@@ -160,11 +160,10 @@ pub(super) struct CopyButtons {
     hitbox: Option<Hitbox>,
     hovered: bool,
     pressed: bool,
-    /// The pointer left the window. The last hit test still names what it
-    /// was over until it moves again, or the window is hovered again after
-    /// it was seen not to be (Wayland re-enters without a move).
+    /// The pointer left the window. The last hit test still names where it
+    /// was, so buttons wait for its first move back in: GPUI learns a
+    /// window is hovered again (Wayland's enter) without learning where.
     outside: bool,
-    seen_away: bool,
     /// A wanted row with no place for its button (gone, or its line under
     /// the pinned title): nothing is pending for it.
     parked: Option<SharedString>,
@@ -247,7 +246,6 @@ impl CopyButtons {
         self.wanted = None;
         self.hovered = false;
         self.outside = true;
-        self.seen_away = false;
         if !left_held {
             self.pressed = false;
         }
@@ -282,12 +280,6 @@ impl CopyButtons {
         }
         if moved {
             self.outside = false;
-        } else if self.outside {
-            if !window.is_window_hovered() {
-                self.seen_away = true;
-            } else if self.seen_away {
-                self.outside = false;
-            }
         }
         let wanted = if self.outside || pressing && !self.pressed {
             // Outside the window, or a drag across the header: no buttons.
