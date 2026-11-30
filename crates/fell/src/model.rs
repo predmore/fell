@@ -2760,6 +2760,12 @@ impl Session {
                 self.palette_index = 0;
                 Step::default()
             }
+            KeyId::Ctrl('w') => {
+                let end = self.palette_query.len();
+                crate::text_field::delete_word_before(&mut self.palette_query, end);
+                self.palette_index = 0;
+                Step::default()
+            }
             KeyId::Char(ch) => {
                 self.palette_query.push(ch);
                 self.palette_index = 0;
@@ -2805,6 +2811,17 @@ impl Session {
             KeyId::Enter => self.confirm_folder(),
             KeyId::Backspace => {
                 self.folder_query.pop();
+                self.reset_folder_index();
+                self.merge_query_changed()
+            }
+            KeyId::Ctrl('u') => {
+                self.folder_query.clear();
+                self.reset_folder_index();
+                self.merge_query_changed()
+            }
+            KeyId::Ctrl('w') => {
+                let end = self.folder_query.len();
+                crate::text_field::delete_word_before(&mut self.folder_query, end);
                 self.reset_folder_index();
                 self.merge_query_changed()
             }
@@ -4651,6 +4668,51 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_w_and_ctrl_u_edit_the_palette_and_picker_queries() {
+        let mut session = session();
+        session.on_key(KeyId::Char(':'), 10);
+        assert_eq!(session.overlay, Overlay::Palette);
+        type_picker(&mut session, "go to sent");
+        session.on_key(KeyId::Ctrl('w'), 10);
+        assert_eq!(session.palette_query, "go to ");
+        session.on_key(KeyId::Down, 10);
+        assert_eq!(session.palette_index, 1);
+        session.on_key(KeyId::Ctrl('w'), 10);
+        assert_eq!(session.palette_query, "go ");
+        assert_eq!(session.palette_index, 0, "the first match is highlighted");
+        assert_eq!(session.overlay, Overlay::Palette, "Ctrl-w starts no chord");
+        session.on_key(KeyId::Ctrl('u'), 10);
+        assert_eq!(session.palette_query, "");
+        // A no-break space, an ideographic space and an emoji.
+        session.palette_query = "a\u{a0}b\u{3000}受信 👩\u{200d}💻".into();
+        for left in ["a\u{a0}b\u{3000}受信 ", "a\u{a0}b\u{3000}", "a\u{a0}", ""] {
+            session.on_key(KeyId::Ctrl('w'), 10);
+            assert_eq!(session.palette_query, left);
+        }
+        session.on_key(KeyId::Escape, 10);
+
+        // The move picker; the others share its keys.
+        session.on_key(KeyId::Char('m'), 10);
+        assert_eq!(session.overlay, Overlay::Folders);
+        type_picker(&mut session, "arch ive");
+        session.on_key(KeyId::Ctrl('w'), 10);
+        assert_eq!(session.folder_query, "arch ");
+        session.on_key(KeyId::Ctrl('u'), 10);
+        assert_eq!(session.folder_query, "");
+        assert_eq!(session.overlay, Overlay::Folders);
+        session.on_key(KeyId::Escape, 10);
+
+        session.on_key(KeyId::Char('b'), 10);
+        assert_eq!(session.overlay, Overlay::Snooze);
+        type_picker(&mut session, "mon 9am");
+        session.on_key(KeyId::Ctrl('w'), 10);
+        assert_eq!(session.snooze.query, "mon ");
+        session.on_key(KeyId::Ctrl('u'), 10);
+        assert_eq!(session.snooze.query, "");
+        assert_eq!(session.overlay, Overlay::Snooze);
+    }
+
+    #[test]
     fn an_alt_pane_move_leaves_the_search_field_with_its_query() {
         let mut session = session();
         session.on_key(KeyId::Char('/'), 10);
@@ -6375,7 +6437,7 @@ mod tests {
         assert!(
             items
                 .iter()
-                .all(|item| item.action != Action::Inbox || item.binding.contains("g i"))
+                .all(|item| item.action != Action::Inbox || item.binding.contains("gi"))
         );
         session.overlay = Overlay::None;
         session.on_key(KeyId::CtrlShiftP, 4);

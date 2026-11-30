@@ -2194,9 +2194,15 @@ impl ComposeView {
             .as_ref()
             .is_some_and(identity::Picker::active)
         {
-            let key = match (key, event.keystroke.modifiers.control) {
-                ("p", true) => "up",
-                ("n", true) => "down",
+            let key = match (
+                crate::view::key_from(&event.keystroke),
+                key,
+                event.keystroke.modifiers.control,
+            ) {
+                (Some(crate::keymap::KeyId::Ctrl('u')), ..) => "ctrl-u",
+                (Some(crate::keymap::KeyId::Ctrl('w')), ..) => "ctrl-w",
+                (_, "p", true) => "up",
+                (_, "n", true) => "down",
                 _ => key,
             };
             self.identity_key(key, typed, cx);
@@ -2208,7 +2214,7 @@ impl ComposeView {
             // Still a window: `:` and its commands work, so `:q` closes
             // it; `run_action` refuses the ones that would change the draft.
             if self.palette.is_some() {
-                self.palette_key(key, typed, cx);
+                self.palette_key(key, crate::view::key_from(&event.keystroke), typed, cx);
             } else if key == ":" || palette_shortcut {
                 self.palette = Some(String::new());
             } else if self.leader.is_some() {
@@ -2223,7 +2229,7 @@ impl ComposeView {
             return;
         }
         if self.palette.is_some() {
-            self.palette_key(key, typed, cx);
+            self.palette_key(key, crate::view::key_from(&event.keystroke), typed, cx);
             return;
         }
         if self.leader.is_some() {
@@ -2312,10 +2318,26 @@ impl ComposeView {
         }
     }
 
-    fn palette_key(&mut self, key: &str, typed: Option<&str>, cx: &mut Context<Self>) {
+    fn palette_key(
+        &mut self,
+        key: &str,
+        id: Option<crate::keymap::KeyId>,
+        typed: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(query) = self.palette.as_mut() else {
             return;
         };
+        // As in the inbox's palette: Control alone, no Alt or Super.
+        match id {
+            Some(crate::keymap::KeyId::Ctrl('u')) => return query.clear(),
+            Some(crate::keymap::KeyId::Ctrl('w')) => {
+                let end = query.len();
+                crate::text_field::delete_word_before(query, end);
+                return;
+            }
+            _ => {}
+        }
         match key {
             "escape" => self.palette = None,
             "enter" => {
@@ -7364,7 +7386,7 @@ fn send_feedback_view(
         ),
         (SendFeedback::Uncertain(detail), _) => (
             "Delivery uncertain",
-            "Close with :q, open Sent with g s, then sync with Space s.",
+            "Close with :q, open Sent with gs, then sync with Space s.",
             Some("A matching copy confirms the send. Until then, delivery is unknown."),
             if detail.is_some() {
                 ":details  ·  :unlock"
@@ -7374,7 +7396,7 @@ fn send_feedback_view(
         ),
         (SendFeedback::Confirmed, _) => (
             "Send confirmed",
-            "This draft is read-only. Open Sent with g s in the inbox.",
+            "This draft is read-only. Open Sent with gs in the inbox.",
             None,
             ":q close",
         ),
