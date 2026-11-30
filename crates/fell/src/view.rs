@@ -7391,9 +7391,16 @@ impl Render for Inbox {
                 crate::render::VisualKind::Line => "visual line",
             })
             .or_else(|| {
-                self.visual_start_waiting().map(|start| match start {
-                    crate::render::VisualStart::Line => "visual line",
-                    _ => "visual",
+                self.visual_start_waiting().map(|start| {
+                    let line = match start {
+                        crate::render::VisualStart::Line => true,
+                        crate::render::VisualStart::Char => false,
+                        crate::render::VisualStart::Reselect => {
+                            self.reader_selection.last_visual_kind()
+                                == Some(crate::render::VisualKind::Line)
+                        }
+                    };
+                    if line { "visual line" } else { "visual" }
                 })
             });
         status_labels.visual_count = self.visual_count;
@@ -20061,6 +20068,35 @@ mod tests {
                 assert_eq!(inbox.session.pane, super::Pane::List);
                 assert!(inbox.pending_visual.is_none());
                 assert!(inbox.held_visual_keys.keys.is_empty());
+            })
+            .unwrap();
+        // So does Vim's `Ctrl-w h`: the chord finishes as usual.
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.pane = super::Pane::Conversation;
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "v^wh");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.pane, super::Pane::List);
+                assert!(inbox.pending_visual.is_none());
+                assert!(inbox.held_visual_keys.keys.is_empty());
+            })
+            .unwrap();
+        // A held `:` opens the palette, and the keys after it are its
+        // query.
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.pane = super::Pane::Conversation;
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "v:ar");
+        reopen(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.overlay, super::Overlay::Palette);
+                assert_eq!(inbox.session.palette_query, "ar");
             })
             .unwrap();
     }
