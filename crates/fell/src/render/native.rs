@@ -21,6 +21,7 @@ use super::theme::{Palette, ink, paint};
 mod image_description;
 mod links;
 mod select;
+mod table_cache;
 pub(crate) use links::SnapshotOverlay;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
 pub(super) use select::Marker;
@@ -44,6 +45,7 @@ struct CachedImage {
 pub struct ImageGallery {
     decoded: HashMap<usize, CachedImage>,
     held: Vec<Arc<RenderImage>>,
+    tables: table_cache::Sources,
 }
 
 impl ImageGallery {
@@ -84,6 +86,7 @@ impl ImageGallery {
             );
         };
         walk_sources(&document.blocks, &mut visit);
+        gallery.tables.prepare(&document.blocks);
         gallery
     }
 
@@ -177,6 +180,7 @@ impl RemotePictures {
 pub(crate) struct RemoteImageFrame<'a> {
     pub pictures: Option<&'a RemotePictures>,
     pub prior: Option<&'a RemotePictures>,
+    /// Fade of the loaded image, or of the blocked tile after revocation.
     pub progress: f32,
     pub loading: bool,
     pub handoff: Option<&'a super::ImageHandoff>,
@@ -339,7 +343,7 @@ pub(crate) struct BlockColumn<'a> {
     select: TextCtx,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct ReaderTable {
     measure: f32,
     reading_wide: f32,
@@ -392,6 +396,21 @@ impl BlockColumn<'_> {
             remote_images: None,
             in_table_cell: false,
             select: TextCtx::default(),
+        }
+    }
+
+    fn without_images(self) -> BlockColumn<'static> {
+        BlockColumn {
+            width: self.width,
+            prose: self.prose,
+            wide_inset: self.wide_inset,
+            reader: self.reader,
+            quote_color: self.quote_color,
+            list_depth: self.list_depth,
+            links: self.links,
+            remote_images: None,
+            in_table_cell: self.in_table_cell,
+            select: self.select,
         }
     }
 
@@ -914,7 +933,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
                 header,
                 rows,
                 align,
-                colspans,
+                quote,
             },
         ] = run
         {
@@ -922,7 +941,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
                 header,
                 rows,
                 align,
-                colspans,
+                quote,
                 context,
                 layout,
                 descendants.as_ref(),
@@ -1268,16 +1287,8 @@ fn render_block(
             header,
             rows,
             align,
-            colspans,
-        } => render_table(
-            header,
-            rows,
-            align,
-            colspans,
-            context,
-            layout.into(),
-            probes,
-        ),
+            quote,
+        } => render_table(header, rows, align, quote, context, layout.into(), probes),
         Block::Image { source, alt } => {
             image_el(source, alt, palette, allow_remote, gallery, layout)
         }
@@ -1399,90 +1410,33 @@ fn render_table(
     header: &[Vec<Block>],
     rows: &[Vec<Vec<Block>>],
     align: &[Align],
-    colspans: &[Vec<usize>],
+    quote: &Option<fell_render::QuoteTableLayout>,
     context: BlockPaint,
     columns: BlockColumns,
     probes: Option<&NativeElementProbes<'_>>,
 ) -> AnyElement {
-    // Tells adjacent tables apart when a copy joins their cells.
-    let table = (rows.as_ptr() as usize ^ header.as_ptr() as usize) as u32;
-    // Geometry reserves row zero for the header. Spans only cover painted rows.
-    let span_row_offset = usize::from(header.is_empty());
-    let make = |layout: BlockColumn, probes: Option<&NativeElementProbes<'_>>| {
-        let row = |row: usize, cells: &[Vec<Block>]| {
-            let row_probes = probes.map(|probes| probes.child(row));
-            let spans = row
-                .checked_sub(span_row_offset)
-                .and_then(|index| colspans.get(index));
-            cells
-                .iter()
-                .enumerate()
-                .map(|(index, blocks)| {
-                    let cell_probes = row_probes.as_ref().map(|probes| probes.child(index));
-                    let mut lines = Vec::new();
-                    push_cell_lines(blocks, &mut lines);
-                    // Cells copy tab-separated, a row to a line. Each knows
-                    // its place, so empty cells keep their tabs and rows.
-                    let column = BlockColumn {
-                        links: layout.links,
-                        remote_images: layout.remote_images,
-                        in_table_cell: true,
-                        select: TextCtx {
-                            cell: Some((table, row as u32, index as u32)),
-                            table_columns: cells.len(),
-                            table_colspan: spans.and_then(|row| row.get(index)).copied(),
-                            ..layout.select
-                        },
-                        ..BlockColumn::full(layout.width)
-                    };
-                    let content = div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(render_child_blocks(
-                            blocks,
-                            context,
-                            column,
-                            cell_probes.as_ref(),
-                        ))
-                        .into_any_element();
-                    TableCell {
-                        content,
-                        probe: cell_probes
-                            .as_ref()
-                            .map(NativeElementProbes::table_cell_slot),
-                        lines,
-                        bold: blocks_are_bold(blocks),
-                    }
-                })
-                .collect()
-        };
-        TableElement {
-            header: row(0, header),
-            rows: rows
-                .iter()
-                .enumerate()
-                .map(|(index, cells)| row(index + 1, cells))
-                .collect(),
-            align: align.to_vec(),
-            palette: *context.palette,
-            layout: BlockColumn {
-                width: layout.width,
-                prose: layout.prose,
-                wide_inset: layout.wide_inset,
-                reader: layout.reader,
-                quote_color: layout.quote_color,
-                list_depth: layout.list_depth,
-                links: layout.links,
-                remote_images: None,
-                in_table_cell: layout.in_table_cell,
-                select: layout.select,
-            },
-            alternate: None,
-            ink_alpha: 1.0,
-            inner: None,
-        }
+    let source = context.gallery.tables.get(rows);
+    if let Some(source) = source
+        && let BlockColumns::Fixed(layout) = columns
+        && layout.reader.is_some()
+        && layout.links
+        && layout.remote_images.is_none()
+        && probes.is_none()
+    {
+        return table_cache::LargeTable::new(source.clone(), layout.without_images(), context)
+            .into_any_element();
+    }
+    // Reflow and the cached layout borrow the same blocks so text leaf
+    // IDs survive switching between grid and stacked rows.
+    let cells = TableCells {
+        header,
+        rows,
+        quote: quote.as_ref(),
     };
+    let (cells, align) = source.map_or((cells, align), |source| {
+        (source.cells(), source.align.as_slice())
+    });
+    let make = |layout, probes| make_table(cells, align, context, layout, probes);
     match columns {
         BlockColumns::Fixed(layout) => make(layout, probes),
         BlockColumns::Reflow([split, reading], frame) => {
@@ -1494,11 +1448,163 @@ fn render_table(
     .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+struct TableCells<'a> {
+    header: &'a [Vec<Block>],
+    rows: &'a [Vec<Vec<Block>>],
+    quote: Option<&'a fell_render::QuoteTableLayout>,
+}
+
+impl TableCells<'_> {
+    fn row(&self, index: usize) -> &[Vec<Block>] {
+        match index {
+            0 => self.header,
+            index => self.rows.get(index - 1).map_or(&[], Vec::as_slice),
+        }
+    }
+
+    fn preview(&self) -> bool {
+        self.quote.is_some_and(|quote| quote.preview)
+    }
+
+    fn render_row(
+        &self,
+        row: usize,
+        context: BlockPaint,
+        layout: BlockColumn,
+        probes: Option<&NativeElementProbes<'_>>,
+        measure: bool,
+    ) -> Vec<TableCell> {
+        let cells = self.row(row);
+        let table = (self.rows.as_ptr() as usize ^ self.header.as_ptr() as usize) as u32;
+        let row_probes = probes.map(|probes| probes.child(row));
+        let row_offset = usize::from(self.header.is_empty());
+        let source_index = row.saturating_sub(row_offset);
+        let positions = self.quote.and_then(|quote| quote.rows.get(source_index));
+        let preview = self.preview();
+        let source = self.quote.filter(|quote| !quote.preview);
+        cells
+            .iter()
+            .enumerate()
+            .map(|(index, blocks)| {
+                let cell_probes = row_probes.as_ref().map(|probes| probes.child(index));
+                let mut lines = Vec::new();
+                if measure {
+                    push_cell_lines(blocks, &mut lines);
+                }
+                // Copy uses the reader's cell numbering. Reply quotations use
+                // the actual source placement, even where those differ.
+                let placement = positions.and_then(|row| row.get(index)).copied().flatten();
+                let quote_cell = placement.filter(|_| !preview);
+                let column = BlockColumn {
+                    links: layout.links,
+                    remote_images: layout.remote_images,
+                    in_table_cell: true,
+                    select: TextCtx {
+                        cell: Some((table, row as u32, index as u32)),
+                        table_columns: match (source, quote_cell) {
+                            (Some(quote), Some(_)) => quote.columns,
+                            (Some(_), None) => 0,
+                            (None, _) => cells.len(),
+                        },
+                        quote_cell,
+                        omit_from_quote: source.is_some_and(|quote| quote.columns != 0)
+                            && quote_cell.is_none(),
+                        ..layout.select
+                    },
+                    ..BlockColumn::full(layout.width)
+                };
+                let content = table_cell_content(blocks, context, column, cell_probes.as_ref());
+                let continued = placement.filter(|at| {
+                    preview
+                        && at.row() < source_index
+                        && at.row() + row_offset != 0
+                        && at.column() == index
+                });
+                let stacked_continuation = continued
+                    .and_then(|at| self.row(at.row() + row_offset).get(at.column()))
+                    .map(|blocks| {
+                        let palette = Palette {
+                            foreground: context.palette.dimmed,
+                            ..*context.palette
+                        };
+                        table_cell_content(
+                            blocks,
+                            BlockPaint {
+                                palette: &palette,
+                                ..context
+                            },
+                            column.with_links(false),
+                            None,
+                        )
+                    });
+                TableCell {
+                    content,
+                    stacked_continuation,
+                    continues_below: preview
+                        && placement.is_some_and(|at| at.row() + at.rowspan() > source_index + 1),
+                    probe: cell_probes
+                        .as_ref()
+                        .map(NativeElementProbes::table_cell_slot),
+                    lines,
+                    bold: measure && blocks_are_bold(blocks),
+                }
+            })
+            .collect()
+    }
+}
+
+fn make_table(
+    cells: TableCells<'_>,
+    align: &[Align],
+    context: BlockPaint,
+    layout: BlockColumn,
+    probes: Option<&NativeElementProbes<'_>>,
+) -> TableElement {
+    let row = |index| cells.render_row(index, context, layout, probes, true);
+    TableElement {
+        header: row(0),
+        rows: (1..=cells.rows.len()).map(row).collect(),
+        align: align.to_vec(),
+        span_rules: cells.preview(),
+        palette: *context.palette,
+        layout: layout.without_images(),
+        alternate: None,
+        ink_alpha: 1.0,
+        inner: None,
+        measure: None,
+        capture: None,
+    }
+}
+
+fn table_cell_content(
+    blocks: &[Block],
+    context: BlockPaint,
+    column: BlockColumn,
+    probes: Option<&NativeElementProbes<'_>>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(render_child_blocks(blocks, context, column, probes))
+        .into_any_element()
+}
+
 struct TableCell {
     content: AnyElement,
+    stacked_continuation: Option<AnyElement>,
+    continues_below: bool,
     probe: Option<crate::scroll_anchor::LayoutSlot>,
     lines: Vec<String>,
     bold: bool,
+}
+
+struct TableMeasure {
+    layout: TableLayout,
+    widths: Vec<ColumnWidth>,
+    labels: Vec<String>,
+    label_width: f32,
 }
 
 /// Measure with the inherited body face before laying out the rows.
@@ -1506,11 +1612,14 @@ struct TableElement {
     header: Vec<TableCell>,
     rows: Vec<Vec<TableCell>>,
     align: Vec<Align>,
+    span_rules: bool,
     palette: Palette,
     layout: BlockColumn<'static>,
     alternate: Option<(Box<TableElement>, crate::motion::ReadingReflow)>,
     ink_alpha: f32,
     inner: Option<AnyElement>,
+    measure: Option<TableMeasure>,
+    capture: Option<table_cache::RowCapture>,
 }
 
 impl IntoElement for TableElement {
@@ -1636,57 +1745,28 @@ impl Element for TableElement {
         if let Some((_, frame, _)) = &alternate {
             self.ink_alpha = frame.alpha[0];
         }
-        let width = layout.width;
-        let palette = self.palette;
-        let table = div()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .border(px(TABLE_BORDER_PX))
-            .border_color(paint(
-                self.layout.quote_color.map_or(palette.border, |quote| {
-                    crate::motion::mix(palette.border, quote, 0.65)
-                }),
-            ))
-            .rounded(px(4.))
-            .opacity(self.ink_alpha)
-            .when_some(self.layout.reader, |table, reader| {
-                table.bg(paint(reader.fill))
-            });
+        let measure = TableMeasure {
+            layout,
+            widths,
+            labels,
+            label_width,
+        };
         let header = std::mem::take(&mut self.header);
         let rows = std::mem::take(&mut self.rows);
+        let table = self.table_box();
         let table = if layout.grid {
-            self.grid(table, header, rows, &widths, width)
+            self.grid(table, header, rows, &measure)
         } else {
-            self.stacked(table, header, rows, &widths, width, (&labels, label_width))
+            self.stacked(table, header, rows, &measure)
         };
-        let table = if let Some(reader) = self.layout.reader {
-            let wide_grid = layout.grid && width > reader.measure;
-            let table = table.when(wide_grid || layout.right > reader.card_right, |table| {
-                let backing = div()
-                    .when(self.ink_alpha < 1.0, |backing| {
-                        backing.rounded(px(4.)).bg(paint(reader.fill))
-                    })
-                    .child(table);
-                backing.when_some(
-                    self.layout.quote_color.filter(|_| wide_grid),
-                    |backing, color| {
-                        quote_rule(
-                            backing,
-                            Some(0.0),
-                            TABLE_QUOTE_RULE_PX,
-                            TABLE_QUOTE_RULE_PX,
-                            color,
-                            false,
-                        )
-                    },
-                )
-            });
-            crate::view::disclosure::clip_column(layout.inset, width, layout.right, table)
+        let table = if let Some(capture) = &self.capture {
+            self.measure = Some(measure);
+            let capture = capture.clone();
+            table.on_children_prepainted(move |bounds, _, _| *capture.borrow_mut() = bounds)
         } else {
             table
         };
-        let table = table.into_any_element();
+        let table = self.place_box(table, layout).into_any_element();
         let mut inner = match alternate {
             // Once the visible table owns its natural height, paint it
             // directly. The remaining opacity can settle in the same
@@ -1756,61 +1836,137 @@ impl Element for TableElement {
 }
 
 impl TableElement {
+    fn table_box(&self) -> gpui::Div {
+        let palette = self.palette;
+        div()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .border(px(TABLE_BORDER_PX))
+            .border_color(paint(
+                self.layout.quote_color.map_or(palette.border, |quote| {
+                    crate::motion::mix(palette.border, quote, 0.65)
+                }),
+            ))
+            .rounded(px(4.))
+            .opacity(self.ink_alpha)
+            .when_some(self.layout.reader, |table, reader| {
+                table.bg(paint(reader.fill))
+            })
+    }
+
+    fn place_box(&self, table: gpui::Div, layout: TableLayout) -> gpui::Div {
+        let Some(reader) = self.layout.reader else {
+            return table;
+        };
+        let width = layout.width;
+        let wide_grid = layout.grid && width > reader.measure;
+        let table = table.when(wide_grid || layout.right > reader.card_right, |table| {
+            let backing = div()
+                .when(self.ink_alpha < 1.0, |backing| {
+                    backing.rounded(px(4.)).bg(paint(reader.fill))
+                })
+                .child(table);
+            backing.when_some(
+                self.layout.quote_color.filter(|_| wide_grid),
+                |backing, color| {
+                    quote_rule(
+                        backing,
+                        Some(0.0),
+                        TABLE_QUOTE_RULE_PX,
+                        TABLE_QUOTE_RULE_PX,
+                        color,
+                        false,
+                    )
+                },
+            )
+        });
+        crate::view::disclosure::clip_column(layout.inset, width, layout.right, table)
+    }
+
+    fn grid_bases(&self, measure: &TableMeasure) -> Option<Vec<f32>> {
+        // A table in a nested cell takes its width from the flex parent.
+        self.layout.reader.and_then(|_| {
+            grid_column_bases(&measure.widths, measure.layout.width - 2. * TABLE_BORDER_PX)
+        })
+    }
+
     fn grid(
         &self,
-        mut table: gpui::Div,
+        table: gpui::Div,
         header: Vec<TableCell>,
         rows: Vec<Vec<TableCell>>,
-        widths: &[ColumnWidth],
-        table_width: f32,
+        measure: &TableMeasure,
     ) -> gpui::Div {
-        // In a nested table cell the flex parent supplies the actual width.
-        // Only pre-size columns when the reader sets the table's width.
-        let bases = self
-            .layout
-            .reader
-            .and_then(|_| grid_column_bases(widths, table_width - 2. * TABLE_BORDER_PX));
-        for (index, row) in std::iter::once(header).chain(rows).enumerate() {
-            if index == 0 && row.is_empty() {
-                continue;
-            }
-            let mut cells = row.into_iter();
-            let mut line = self.row().w_full();
-            if index == 0 {
-                line = line
-                    .font_weight(FontWeight::BOLD)
-                    .bg(paint(self.palette.surface));
-            }
-            for (column, width) in widths.iter().enumerate() {
-                let basis = bases.as_ref().map_or(width.basis, |bases| bases[column]);
-                let mut slot = div()
-                    .flex_basis(px(basis))
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .px(px(TABLE_CELL_PAD_PX / 2.))
-                    .py_2()
-                    .flex()
-                    .flex_col();
-                slot.style().flex_grow = Some(width.max - width.basis + 1.0);
-                slot = match self.align.get(column).copied().unwrap_or_default() {
-                    Align::Start => slot,
-                    Align::Center => slot.text_align(TextAlign::Center),
-                    Align::End => slot.text_align(TextAlign::Right),
-                };
-                line = line.child(slot.children(cells.next().map(|cell| {
-                    match cell.probe {
-                        Some(probe) => crate::scroll_anchor::LayoutProbe {
-                            inner: cell.content,
-                            slot: probe,
-                        }
-                        .into_any_element(),
-                        None => cell.content,
-                    }
-                })));
-            }
-            table = table.child(line);
+        let bases = self.grid_bases(measure);
+        let has_header = !header.is_empty();
+        table.children(
+            std::iter::once(header)
+                .chain(rows)
+                .enumerate()
+                .skip(usize::from(!has_header))
+                .map(|(index, row)| self.grid_row(index, row, &measure.widths, bases.as_deref())),
+        )
+    }
+
+    fn grid_row(
+        &self,
+        index: usize,
+        cells: Vec<TableCell>,
+        widths: &[ColumnWidth],
+        bases: Option<&[f32]>,
+    ) -> gpui::Div {
+        let mut cells = cells.into_iter();
+        let mut line = if self.span_rules {
+            div().flex()
+        } else {
+            self.row()
         }
-        table
+        .w_full();
+        if index == 0 {
+            line = line
+                .font_weight(FontWeight::BOLD)
+                .bg(paint(self.palette.surface));
+        }
+        for (column, width) in widths.iter().enumerate() {
+            let basis = bases.map_or(width.basis, |bases| bases[column]);
+            let cell = cells.next();
+            let mut slot = div()
+                .flex_basis(px(basis))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .px(px(TABLE_CELL_PAD_PX / 2.))
+                .py_2()
+                .flex()
+                .flex_col();
+            slot.style().flex_grow = Some(width.max - width.basis + 1.0);
+            slot = match self.align.get(column).copied().unwrap_or_default() {
+                Align::Start => slot,
+                Align::Center => slot.text_align(TextAlign::Center),
+                Align::End => slot.text_align(TextAlign::Right),
+            };
+            if self.span_rules {
+                // Reserve the same separator height across the row, even
+                // where the cell spans past the boundary.
+                let color = if cell.as_ref().is_some_and(|cell| cell.continues_below) {
+                    gpui::rgba(0)
+                } else {
+                    paint(self.palette.border)
+                };
+                slot = slot.border_b(px(1.)).border_color(color);
+            }
+            line = line.child(slot.children(cell.map(|cell| {
+                match cell.probe {
+                    Some(probe) => crate::scroll_anchor::LayoutProbe {
+                        inner: cell.content,
+                        slot: probe,
+                    }
+                    .into_any_element(),
+                    None => cell.content,
+                }
+            })));
+        }
+        line
     }
 
     fn stacked(
@@ -1818,9 +1974,7 @@ impl TableElement {
         table: gpui::Div,
         header: Vec<TableCell>,
         rows: Vec<Vec<TableCell>>,
-        widths: &[ColumnWidth],
-        width: f32,
-        (labels, label_width): (&[String], f32),
+        measure: &TableMeasure,
     ) -> gpui::Div {
         if rows.is_empty() {
             return table.child(
@@ -1832,41 +1986,51 @@ impl TableElement {
                     .children(header.into_iter().map(|cell| cell.content)),
             );
         }
-        let room = (width - 2. * TABLE_BORDER_PX - TABLE_CELL_PAD_PX).max(0.);
-        // Share a label column across rows while it leaves room for the
-        // values. At very small widths a label sits over its own value.
-        let value_basis = widths.iter().map(|width| width.basis).fold(0., f32::max);
+        table.children(rows.into_iter().map(|row| self.stacked_row(row, measure)))
+    }
+
+    fn stacked_row(&self, row: Vec<TableCell>, measure: &TableMeasure) -> gpui::Div {
+        let room = (measure.layout.width - 2. * TABLE_BORDER_PX - TABLE_CELL_PAD_PX).max(0.);
+        // Share a label column across rows while it leaves room for the values.
+        let value_basis = measure
+            .widths
+            .iter()
+            .map(|width| width.basis)
+            .fold(0., f32::max);
+        let label_width = measure.label_width;
         let beside = label_width + TABLE_CELL_PAD_PX + value_basis <= room;
-        table.children(rows.into_iter().map(|row| {
-            let mut cells = row.into_iter();
-            self.row()
-                .flex_col()
-                .gap(px(4.))
-                .px(px(TABLE_CELL_PAD_PX / 2.))
-                .py_2()
-                .children(labels.iter().map(|label| {
-                    let label = div()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(paint(self.palette.dimmed))
-                        .child(label.clone())
-                        .when(beside, |label| label.w(px(label_width)).flex_none());
-                    let value = div()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .when(beside, |value| value.flex_1())
-                        .children(cells.next().map(|cell| cell.content));
-                    div()
-                        .flex()
-                        .when_else(
-                            beside,
-                            |field| field.gap(px(TABLE_CELL_PAD_PX)),
-                            |field| field.flex_col(),
-                        )
-                        .child(label)
-                        .child(value)
-                }))
-        }))
+        let mut cells = row.into_iter();
+        self.row()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(TABLE_CELL_PAD_PX / 2.))
+            .py_2()
+            .children(measure.labels.iter().map(|label| {
+                let label = div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(paint(self.palette.dimmed))
+                    .child(label.clone())
+                    .when(beside, |label| label.w(px(label_width)).flex_none());
+                let value = div()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .when(beside, |value| value.flex_1())
+                    .children(
+                        cells
+                            .next()
+                            .map(|cell| cell.stacked_continuation.unwrap_or(cell.content)),
+                    );
+                div()
+                    .flex()
+                    .when_else(
+                        beside,
+                        |field| field.gap(px(TABLE_CELL_PAD_PX)),
+                        |field| field.flex_col(),
+                    )
+                    .child(label)
+                    .child(value)
+            }))
     }
 
     fn row(&self) -> gpui::Div {
@@ -2122,10 +2286,11 @@ fn render_inlines(
         allow_remote,
         ..
     } = context;
+    let blocked_alpha = || layout.remote_images.map_or(1., |images| images.progress);
     if let Some(line) = blocked_image_line(inlines, allow_remote) {
         return vec![
             layout
-                .prose(div().child(dimmed_line(line, palette)))
+                .prose(div().child(dimmed_line(line, palette).opacity(blocked_alpha())))
                 .into_any_element(),
         ];
     }
@@ -2144,7 +2309,11 @@ fn render_inlines(
             flush_text(&mut text, &mut ranges, context, layout, source, &mut out);
             out.push(
                 layout
-                    .prose(div().child(blocked_label(&alts, palette)))
+                    .prose(
+                        div().child(
+                            dimmed_line(blocked_text(&alts), palette).opacity(blocked_alpha()),
+                        ),
+                    )
                     .into_any_element(),
             );
             at = end;
@@ -3260,17 +3429,13 @@ fn wrap_measured_mail(
     WrappedMail { lines, width }
 }
 
-fn dimmed_line(line: String, palette: &Palette) -> AnyElement {
+fn dimmed_line(line: String, palette: &Palette) -> gpui::Div {
     let mut label = div()
         .text_sm()
         .text_color(paint(palette.dimmed))
         .child(line);
     label.style().align_self = Some(gpui::AlignItems::FlexStart);
-    label.into_any_element()
-}
-
-fn blocked_label(alts: &[&str], palette: &Palette) -> AnyElement {
-    dimmed_line(blocked_text(alts), palette)
+    label
 }
 
 fn blocked_text(alts: &[&str]) -> String {
@@ -3893,9 +4058,11 @@ fn remote_image_el(
     layout: BlockColumn,
     state: RemoteImageFrame<'_>,
 ) -> AnyElement {
-    let picture = state
-        .pictures
+    let picture = allowed
+        .then_some(state.pictures)
+        .flatten()
         .and_then(|pictures| pictures.decoded.get(url));
+    let blocked_alpha = if allowed { 1. } else { state.progress };
     let progress = if state.prior.is_some_and(|prior| prior.contains(url)) {
         1.
     } else {
@@ -3956,7 +4123,9 @@ fn remote_image_el(
             .zip(height)
             .is_some_and(|(width, height)| summarizes_sized_image(width, height))
     {
-        return layout.prose(describe(caption(), 0., 0.)).into_any_element();
+        return layout
+            .prose(describe(caption().opacity(blocked_alpha), 0., 0.))
+            .into_any_element();
     }
 
     // A full declaration reserves the exact rectangle. One dimension
@@ -3973,7 +4142,9 @@ fn remote_image_el(
         .map(|p| size_from_ratio(p.width / p.height).unwrap_or((p.width, p.height)))
         .or(reserved);
     let Some((width, height)) = size else {
-        return layout.prose(describe(caption(), 0., 0.)).into_any_element();
+        return layout
+            .prose(describe(caption().opacity(blocked_alpha), 0., 0.))
+            .into_any_element();
     };
     let wide = layout.reader.is_some_and(|reader| width > reader.measure);
     let (limit, inset) = if wide {
@@ -4001,7 +4172,13 @@ fn remote_image_el(
         0.
     };
     let tile_height = drawn_height - caption_height;
-    let placeholder_alpha = if picture.is_some() { 1. - progress } else { 1. };
+    let placeholder_alpha = if !allowed {
+        blocked_alpha
+    } else if picture.is_some() {
+        1. - progress
+    } else {
+        1.
+    };
     let mut caption = (drawn_height >= REMOTE_CAPTION_HEIGHT as f32 && placeholder_alpha > 0.)
         .then(|| {
             caption()
@@ -5480,7 +5657,7 @@ mod decode_tests {
                         &[],
                         &rows,
                         &[],
-                        &[],
+                        &None,
                         BlockPaint {
                             palette: &palette,
                             allow_remote,

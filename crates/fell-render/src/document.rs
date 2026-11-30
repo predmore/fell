@@ -44,10 +44,8 @@ pub enum Block {
         /// How each column's cells line up. Start unless the mail says
         /// otherwise with `align` or `text-align`.
         align: Vec<Align>,
-        /// Source spans for reply selections in paint order, including the
-        /// header only when it has cells.
-        /// The reader lays out the original cells at their usual positions.
-        colspans: Vec<Vec<usize>>,
+        /// Quote positions for painted cells. The reader uses its own grid.
+        quote: Option<crate::QuoteTableLayout>,
     },
     Image {
         source: ImageSource,

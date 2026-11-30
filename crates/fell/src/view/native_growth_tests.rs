@@ -225,7 +225,7 @@ fn holds_text_in_a_table_row_below_an_image() {
                 }))
                 .collect(),
             align: vec![Align::Start],
-            colspans: Vec::new(),
+            quote: None,
         },
         None,
     );
@@ -247,7 +247,7 @@ fn holds_text_beside_a_growing_image_in_a_table_row() {
                 }],
             ]],
             align: vec![Align::Start; 2],
-            colspans: Vec::new(),
+            quote: None,
         },
         None,
         |_| vec![(px(100.), true)],
@@ -283,7 +283,7 @@ fn holds_the_right_column_after_scrolling(stop_in_gap: bool, leave_message: bool
                 paragraphs().collect(),
             ]],
             align: vec![Align::Start; 2],
-            colspans: Vec::new(),
+            quote: None,
         },
         None,
         |position| {
@@ -330,7 +330,7 @@ fn gliding_past_a_gap_cannot_claim_the_other_column() {
                 (1..=24).map(|_| paragraph("Reader", 3)).collect(),
             ]],
             align: vec![Align::Start; 2],
-            colspans: Vec::new(),
+            quote: None,
         },
         None,
         |position| {

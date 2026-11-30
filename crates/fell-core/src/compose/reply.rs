@@ -9,7 +9,7 @@ use std::{collections::HashSet, fmt::Write as _};
 use crate::{FolderRole, FolderRoles};
 
 use crate::message::{Address, Message, MessageId};
-use fell_render::QUOTE_PRE;
+use fell_render::{QUOTE_PRE, QuoteTable, QuoteTableSlot, write_quote_cell_span};
 
 use super::frontmatter::DraftFields;
 use super::markdown::{Block, BlockBody, Inline, escape, html_to_doc};
@@ -31,8 +31,8 @@ pub struct QuoteLine {
     pub text: String,
 }
 
-/// Structure the reader can supply for a selection. Its plain-text lines
-/// are carried separately so the two MIME parts use the same selected text.
+/// Structure the reader can supply for a selection, including the shared
+/// grid for the two MIME representations of a table.
 pub enum QuoteBlock {
     Lines(Vec<QuoteLine>),
     Code {
@@ -42,8 +42,7 @@ pub enum QuoteBlock {
     Table {
         depth: u8,
         header: bool,
-        rows: Vec<Vec<String>>,
-        colspans: Vec<Vec<usize>>,
+        grid: QuoteTable<String>,
     },
 }
 
@@ -87,6 +86,16 @@ impl ReplyParts {
         excerpt: &[QuoteLine],
         blocks: &[QuoteBlock],
     ) {
+        let table_excerpt;
+        let excerpt = if blocks
+            .iter()
+            .any(|block| matches!(block, QuoteBlock::Table { .. }))
+        {
+            table_excerpt = excerpt_with_tables(blocks);
+            &table_excerpt
+        } else {
+            excerpt
+        };
         let Some(first) = excerpt.iter().position(|line| !line.text.trim().is_empty()) else {
             return;
         };
@@ -659,6 +668,66 @@ fn excerpt_depths(lines: &[QuoteLine]) -> impl Iterator<Item = (usize, &str)> {
         .map(|line| (usize::from(line.depth), line.text.as_str()))
 }
 
+fn excerpt_with_tables(blocks: &[QuoteBlock]) -> Vec<QuoteLine> {
+    let mut lines = Vec::new();
+    for block in blocks {
+        let depth = match block {
+            QuoteBlock::Lines(lines) => lines.first().map_or(0, |line| line.depth),
+            QuoteBlock::Code { depth, .. } | QuoteBlock::Table { depth, .. } => *depth,
+        };
+        if let Some(previous) = lines
+            .last()
+            .filter(|line: &&QuoteLine| !line.text.is_empty())
+        {
+            lines.push(QuoteLine {
+                depth: depth.min(previous.depth),
+                text: String::new(),
+            });
+        }
+        match block {
+            QuoteBlock::Lines(group) => lines.extend(group.iter().cloned()),
+            QuoteBlock::Code { text, .. } => lines.extend(text.split('\n').map(|text| QuoteLine {
+                depth,
+                text: text.to_owned(),
+            })),
+            QuoteBlock::Table { grid, .. } => {
+                for row in grid.slots() {
+                    use std::borrow::Cow;
+                    let values: Vec<_> = row
+                        .into_iter()
+                        .map(|slot| match slot {
+                            QuoteTableSlot::Cell(cell) if cell.position.rowspan() > 1 => {
+                                Cow::Owned(cell.value.replace('\n', " "))
+                            }
+                            QuoteTableSlot::Cell(cell) => Cow::Borrowed(cell.value.as_str()),
+                            _ => Cow::Borrowed(""),
+                        })
+                        .collect();
+                    let mut fields: Vec<_> = values.iter().map(|value| value.split('\n')).collect();
+                    loop {
+                        let mut more = false;
+                        let mut text = String::new();
+                        for (column, field) in fields.iter_mut().enumerate() {
+                            if column > 0 {
+                                text.push('\t');
+                            }
+                            if let Some(value) = field.next() {
+                                text.push_str(&value.replace('\t', " "));
+                            }
+                            more |= field.clone().next().is_some();
+                        }
+                        lines.push(QuoteLine { depth, text });
+                        if !more {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    lines
+}
+
 fn write_excerpt_blocks(blocks: &[QuoteBlock], out: &mut String) {
     let mut depth = 0;
     for block in blocks {
@@ -672,32 +741,28 @@ fn write_excerpt_blocks(blocks: &[QuoteBlock], out: &mut String) {
             QuoteBlock::Table {
                 depth: level,
                 header,
-                rows,
-                colspans,
+                grid,
             } => {
                 change_quote_depth(out, &mut depth, usize::from(*level));
                 write!(out, "<{}><tbody>", fell_render::QUOTE_TABLE).unwrap();
-                let max_span = rows
-                    .iter()
-                    .map(Vec::len)
-                    .max()
-                    .unwrap_or_default()
-                    .min(1000);
-                for (index, row) in rows.iter().enumerate() {
+                for (index, row) in grid.slots().into_iter().enumerate() {
                     out.push_str("<tr>");
                     let tag = if index == 0 && *header { "th" } else { "td" };
-                    if row.is_empty() {
-                        out.push_str("<td></td>");
-                    }
-                    let spans = colspans.get(index).map_or(&[][..], Vec::as_slice);
-                    for (column, cell) in row.iter().enumerate() {
-                        write!(out, "<{tag}").unwrap();
-                        if let Some(span) = spans.get(column).map(|span| (*span).min(max_span))
-                            && span > 1
-                        {
-                            write!(out, " colspan=\"{span}\"").unwrap();
+                    for slot in row {
+                        match slot {
+                            QuoteTableSlot::Cell(cell) => {
+                                write!(out, "<{tag}").unwrap();
+                                write_quote_cell_span(out, cell.position);
+                                write!(
+                                    out,
+                                    ">{}</{tag}>",
+                                    escape(&cell.value).replace('\n', "<br>")
+                                )
+                                .unwrap();
+                            }
+                            QuoteTableSlot::Empty => write!(out, "<{tag}></{tag}>").unwrap(),
+                            QuoteTableSlot::Covered(_) => {}
                         }
-                        write!(out, ">{}</{tag}>", escape(cell).replace('\n', "<br>")).unwrap();
                     }
                     out.push_str("</tr>");
                 }
@@ -1576,6 +1641,46 @@ mod tests {
             "<{QUOTE_WRAPPED}>Cost\t12\t<br>\t\t<br>Route\t\t<br>End</p>"
         )));
         assert!(!html.contains("<pre"));
+    }
+
+    #[test]
+    fn a_multiline_rowspan_keeps_the_next_plain_row_in_its_grid_slot() {
+        use fell_render::{QuoteCellPosition, QuoteTableCell};
+
+        let grid = QuoteTable::excerpt(
+            0..2,
+            0..2,
+            [
+                (0, 0, 2, "Workshop\nEast"),
+                (0, 1, 1, "$15"),
+                (1, 1, 1, "$8"),
+            ]
+            .map(|(row, column, rowspan, text)| QuoteTableCell {
+                position: QuoteCellPosition::new(row, column, rowspan, 1),
+                value: text.to_owned(),
+            }),
+        )
+        .unwrap();
+        let blocks = [QuoteBlock::Table {
+            depth: 0,
+            header: false,
+            grid,
+        }];
+        let lines = excerpt_with_tables(&blocks);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Workshop East\t$15", "\t$8"]
+        );
+        let mut html = String::new();
+        write_excerpt_blocks(&blocks, &mut html);
+        assert!(
+            html.contains(
+                r#"<td rowspan="2">Workshop<br>East</td><td>$15</td></tr><tr><td>$8</td>"#
+            )
+        );
     }
 
     #[test]
