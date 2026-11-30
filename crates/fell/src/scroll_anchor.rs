@@ -1202,11 +1202,17 @@ impl RevokeScroll {
         // Land the incoming raster at its final position on first paint.
         // Moving scroll and layer offsets separately can round to different
         // pixels while their fractional corrections cancel each other out.
-        frame.layer_offsets.set([distance, px(0.)]);
+        let within = keep && old.0 < top && top < old.1;
+        let next = if within {
+            distance
+        } else {
+            distance * frame.progress
+        };
+        frame.layer_offsets.set([next, next - distance]);
         *position = RevokeLayout::Shifting {
             bounds,
             distance,
-            applied: distance,
+            applied: next,
         };
         if !keep || top <= old.0 {
             return None;
@@ -1215,7 +1221,7 @@ impl RevokeScroll {
             let delta = old.1 - old.0 - (bounds.1 - bounds.0);
             return (delta != px(0.)).then_some(BodyShift::Above(delta));
         }
-        let delta = old.0 - bounds.0 + applied - distance;
+        let delta = old.0 - bounds.0 + applied - next;
         (delta != px(0.)).then_some(BodyShift::Within(delta))
     }
 }
@@ -1743,6 +1749,35 @@ mod tests {
                 .update_layout(view, offset + px(5.), true, Some(outgoing))
                 .is_none()
         );
+
+        position
+            .frame(&before, None, 600., false, 1.)
+            .update_layout(view, px(-700.), true, Some(body));
+        let revoked = position.revoke().unwrap();
+        assert!(
+            revoked
+                .native(
+                    px(600.),
+                    (px(200.), px(1450.)),
+                    vec![ReadingParagraph {
+                        key: paragraph_key("Waypoint 023.").unwrap(),
+                        top: px(310.),
+                        bottom: px(330.),
+                    }],
+                    px(0.),
+                    true,
+                )
+                .is_none()
+        );
+        let near_top = position
+            .frame(&blocked, None, 600., false, 0.5)
+            .with_revocation(Some(revoked.clone()));
+        assert!(
+            near_top
+                .update_layout(view, px(0.), true, Some(body))
+                .is_none()
+        );
+        assert_eq!(near_top.layer_offsets.get(), [px(-2.5), px(2.5)]);
 
         position
             .frame(&before, None, 600., false, 1.)
