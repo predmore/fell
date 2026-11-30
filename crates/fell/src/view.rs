@@ -5904,7 +5904,9 @@ impl Inbox {
         }
         match step.action {
             Some(Action::CopySelection) => {
-                self.copy_reader_selection(cx);
+                if !self.copy_reader_selection(cx) {
+                    self.nothing_selected(cx);
+                }
             }
             Some(Action::CopySenderAddress) => self.copy_sender_address(cx),
             Some(Action::CopyRecipients) => self.copy_recipients(cx),
@@ -10357,7 +10359,56 @@ fn thread_row(
 }
 
 const THREAD_LINE_GAP: f32 = 8.0;
+/// The room the attachment mark takes: what this glyph would. The mark
+/// itself is a drawn paperclip, so it never looks like the reader's copy
+/// button (two sheets) and needs no font to have the glyph.
 const THREAD_ATTACHMENT_MARK: &str = "⧉";
+
+/// A paperclip, drawn in `color` and centred in a `width`-wide slot of the
+/// line.
+fn attachment_mark(color: u32, width: f32) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            // A clip in an 8 × 14 box: the inner leg, a bend over the
+            // top, the long right leg, a bend under the bottom, and the
+            // outer leg back up. It leans 40°, as paperclips are drawn,
+            // and the leaning box fits the slot.
+            let (sin, cos) = 40f32.to_radians().sin_cos();
+            let unit = (f32::from(bounds.size.width) / (8. * cos + 14. * sin))
+                .min(f32::from(bounds.size.height) / (8. * sin + 14. * cos));
+            let center = bounds.center();
+            let at = |x: f32, y: f32| {
+                let (x, y) = ((x - 4.) * unit, (y - 7.) * unit);
+                center + gpui::point(px(x * cos - y * sin), px(x * sin + y * cos))
+            };
+            let mut path = gpui::PathBuilder::stroke(px((1.2 * unit).max(1.)));
+            path.move_to(at(2.5, 10.));
+            path.line_to(at(2.5, 3.5));
+            path.arc_to(
+                gpui::point(px(1.75 * unit), px(1.75 * unit)),
+                px(0.),
+                false,
+                true,
+                at(6., 3.5),
+            );
+            path.line_to(at(6., 11.));
+            path.arc_to(
+                gpui::point(px(2.5 * unit), px(2.5 * unit)),
+                px(0.),
+                false,
+                true,
+                at(1., 11.),
+            );
+            path.line_to(at(1., 4.));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, gpui::rgb(color));
+            }
+        },
+    )
+    .w(px(width.max(0.)))
+    .h(px(15.))
+}
 const DRAFT_MARKER_SIZE: f32 = 7.0;
 const DRAFT_MARKER_GAP: f32 = 6.0;
 
@@ -10492,9 +10543,8 @@ fn thread_line_one(
                     line.child(
                         div()
                             .flex_none()
-                            .text_color(rgb(dim))
                             .opacity(look.attachment_alpha)
-                            .child(THREAD_ATTACHMENT_MARK),
+                            .child(attachment_mark(dim, attachment_width - THREAD_LINE_GAP)),
                     )
                 })
                 .when(row.muted, |line| {
@@ -20243,6 +20293,9 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
+        // Nothing selected: say so, with the key that selects.
+        dispatch_reader_keys(&mut app, inbox, "space y y");
+        assert_reader_copy(&mut app, inbox, None, "No text selected · v");
         dispatch_reader_keys(&mut app, inbox, "space y r");
         assert_reader_copy(
             &mut app,

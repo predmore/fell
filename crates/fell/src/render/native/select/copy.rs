@@ -14,13 +14,13 @@ use gpui::{BorderStyle, Corners, Edges, Hsla, PathBuilder, quad};
 
 /// The button's side, and its gap from the end of the text.
 const BUTTON_PX: f32 = 16.;
-const GAP_PX: f32 = 0.;
+const GAP_PX: f32 = 1.;
 
 /// The room a list of people keeps after each person for their button, so
 /// it never covers the next one.
 /// The button sits close to its own person, and the next person keeps the
 /// gap people had before.
-pub(crate) const COPY_SLOT_PX: f32 = GAP_PX + BUTTON_PX + 9.;
+pub(crate) const COPY_SLOT_PX: f32 = GAP_PX + BUTTON_PX + 8.;
 
 /// What a copy region copies whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,7 +127,15 @@ struct Button {
     rect: Option<Bounds<Pixels>>,
     clip: Bounds<Pixels>,
     fill: u32,
+    /// How far the button leans to its hover look (0 at rest, `HOVER` under
+    /// the pointer, `PRESS` pressed), easing between them. A leaving button
+    /// keeps the look it had and fades with it.
+    look: (f32, f32, Option<Transition>),
 }
+
+/// The hover fill's share of the button under the pointer, and pressed.
+const HOVER: f32 = 0.45;
+const PRESS: f32 = 0.7;
 
 impl Button {
     fn new(region: &CopyRegion, now: Instant, motion: Motion) -> Self {
@@ -141,7 +149,27 @@ impl Button {
             rect: None,
             clip: region.clip,
             fill: region.fill,
+            look: (0., 0., None),
         }
+    }
+
+    fn look(&self, now: Instant) -> f32 {
+        let (from, to, fade) = self.look;
+        motion::lerp(from, to, motion::progress(fade.as_ref(), now))
+    }
+
+    /// Ease toward `to`: quickly in, and over `FADE` out, from where it is
+    /// drawn now.
+    fn lean(&mut self, to: f32, now: Instant, motion: Motion) {
+        if self.look.1 == to {
+            return;
+        }
+        let duration = if to > self.look(now) {
+            motion::QUICK
+        } else {
+            motion::FADE
+        };
+        self.look = (self.look(now), to, motion.start(duration, now));
     }
 
     fn alpha(&self, now: Instant) -> f32 {
@@ -162,6 +190,7 @@ impl Button {
     fn running(&self, now: Instant) -> bool {
         self.fade.is_some_and(|fade| fade.running(now))
             || self.copied.flatten().is_some_and(|fade| fade.running(now))
+            || self.look.2.is_some_and(|fade| fade.running(now))
     }
 }
 
@@ -405,6 +434,14 @@ impl CopyButtons {
             (Some(key), None) => Some(key.clone()),
             _ => None,
         };
+        let look = match (self.hovered, self.pressed) {
+            (true, true) => PRESS,
+            (true, false) => HOVER,
+            (false, _) => 0.,
+        };
+        if let Some(button) = self.shown.as_mut() {
+            button.lean(look, now, motion);
+        }
         // The wheel still scrolls the reader under the button.
         self.hitbox = self.shown.as_ref().and_then(|button| {
             let rect = button.rect?.intersect(&button.clip);
@@ -476,11 +513,8 @@ impl CopyButtons {
         if let Some(hitbox) = &self.hitbox {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
-        if let Some(button) = &self.leaving {
-            paint_button(button, colors, (false, false), now, window);
-        }
-        if let Some(button) = &self.shown {
-            paint_button(button, colors, (self.hovered, self.pressed), now, window);
+        for button in [&self.leaving, &self.shown].into_iter().flatten() {
+            paint_button(button, colors, now, window);
         }
     }
 }
@@ -523,13 +557,7 @@ fn place(
     (rect.bottom() > limit.top() && rect.top() < limit.bottom()).then_some(rect)
 }
 
-fn paint_button(
-    button: &Button,
-    colors: CopyColors,
-    (hovered, pressed): (bool, bool),
-    now: Instant,
-    window: &mut Window,
-) {
+fn paint_button(button: &Button, colors: CopyColors, now: Instant, window: &mut Window) {
     let alpha = button.alpha(now);
     let Some(rect) = button.rect.filter(|_| alpha > 0.) else {
         return;
@@ -539,14 +567,7 @@ fn paint_button(
             bounds: button.clip,
         }),
         |window| {
-            paint_button_at(
-                rect,
-                button,
-                colors,
-                (hovered, pressed),
-                (alpha, now),
-                window,
-            );
+            paint_button_at(rect, button, colors, (alpha, now), window);
         },
     );
 }
@@ -555,18 +576,13 @@ fn paint_button_at(
     rect: Bounds<Pixels>,
     button: &Button,
     colors: CopyColors,
-    (hovered, pressed): (bool, bool),
     (alpha, now): (f32, Instant),
     window: &mut Window,
 ) {
     let color = |rgb: u32, opacity: f32| Hsla::from(gpui::rgb(rgb)).opacity(opacity * alpha);
     // The button covers what it sits on, so the icon reads cleanly.
-    let fill = if hovered {
-        let mix = if pressed { 0.7 } else { 0.45 };
-        crate::motion::mix(button.fill, colors.hover_fill, mix)
-    } else {
-        button.fill
-    };
+    let look = button.look(now);
+    let fill = motion::mix(button.fill, colors.hover_fill, look);
     window.paint_quad(quad(
         rect,
         Corners::all(px(4.)),
@@ -578,11 +594,7 @@ fn paint_button_at(
     let done = button
         .copied
         .map_or(0., |fade| motion::progress(fade.as_ref(), now));
-    let icon = if hovered {
-        colors.hover_icon
-    } else {
-        colors.icon
-    };
+    let icon = motion::mix(colors.icon, colors.hover_icon, (look / HOVER).min(1.));
     if done < 1. {
         paint_sheets(rect, color(icon, 1. - done), color(fill, 1.), window);
     }

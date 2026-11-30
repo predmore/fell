@@ -109,6 +109,24 @@ impl Inbox {
         cx.notify();
     }
 
+    /// `Space y y` or `Ctrl-c` with nothing selected: say so, with the key
+    /// that starts a selection.
+    pub(super) fn nothing_selected(&mut self, cx: &mut Context<Self>) {
+        let keymap = &self.session.keymap;
+        let key = keymap
+            .bindings_for(Action::ReaderVisual)
+            .into_iter()
+            .find_map(|binding| match binding.keys.as_slice() {
+                [key] => Some(keymap::key_label(*key, &keymap.leader_name)),
+                _ => None,
+            });
+        let notice = match key {
+            Some(key) => format!("No text selected · {key}"),
+            None => "No text selected".to_owned(),
+        };
+        self.nothing_to_copy(notice, cx);
+    }
+
     /// Say why a copy command found nothing to copy.
     pub(super) fn nothing_to_copy(&mut self, notice: impl Into<String>, cx: &mut Context<Self>) {
         self.session.show_toast(notice, false);
