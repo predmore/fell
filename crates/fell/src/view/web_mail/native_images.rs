@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use fell_render::WebMail;
 use gpui::{AppContext, Context};
 
+use super::image_downloads::Message;
 use super::{Inbox, Key, Prompt, remote_images};
 use crate::motion::{self, Transition};
 
@@ -17,27 +17,6 @@ const CACHE_SIZE: usize = 6;
 pub(super) struct Downloads {
     pending: Option<Pending>,
     cached: VecDeque<Loaded>,
-}
-
-#[derive(Clone)]
-struct Message {
-    id: String,
-    sender: Option<String>,
-    mail: Weak<WebMail>,
-}
-
-impl Message {
-    fn new(key: &Key) -> Self {
-        Self {
-            id: key.id.clone(),
-            sender: key.sender.clone(),
-            mail: Arc::downgrade(&key.mail),
-        }
-    }
-
-    fn matches(&self, key: &Key) -> bool {
-        self.id == key.id && Weak::ptr_eq(&self.mail, &Arc::downgrade(&key.mail))
-    }
 }
 
 struct Pending {
@@ -55,7 +34,6 @@ impl Drop for Pending {
 struct Loaded {
     message: Message,
     pictures: Arc<crate::render::RemotePictures>,
-    rasters: Arc<remote_images::RasterCache>,
     prior: Option<Arc<crate::render::RemotePictures>>,
     failure: Option<remote_images::UnavailableImages>,
     fade: Option<Transition>,
@@ -91,7 +69,6 @@ impl Downloads {
         self.cached.push_back(Loaded {
             message: Message::new(key),
             pictures: Arc::new(pictures),
-            rasters: Arc::default(),
             prior: None,
             failure: None,
             fade: None,
@@ -104,13 +81,6 @@ impl Downloads {
         self.cached
             .iter()
             .find(|cached| cached.message.matches(key))
-    }
-
-    pub(super) fn rasters_for(&self, key: &Key) -> Option<Arc<remote_images::RasterCache>> {
-        if !key.images {
-            return None;
-        }
-        self.get(key).map(|loaded| Arc::clone(&loaded.rasters))
     }
 
     pub(super) fn frame(&self, key: &Key, loading: bool) -> Frame {
@@ -177,10 +147,15 @@ impl Downloads {
         }
     }
 
-    pub(super) fn request(&mut self, key: &Key, urls: &[String], cx: &mut Context<Inbox>) {
+    pub(super) fn request(
+        &mut self,
+        key: &Key,
+        urls: &[String],
+        download: remote_images::DownloadJob,
+        cx: &mut Context<Inbox>,
+    ) {
         debug_assert!(self.pending.is_none());
         let previous = self.get(key).map(|loaded| Arc::clone(&loaded.pictures));
-        let rasters = self.rasters_for(key);
         let urls = urls.to_vec();
         let allowed = Arc::new(AtomicBool::new(true));
         let permission = Arc::clone(&allowed);
@@ -189,13 +164,13 @@ impl Downloads {
         let install = message.clone();
         let task = cx.spawn(async move |this, cx| {
             let native = previous.clone();
-            let (pictures, rasters, failure) = cx
+            let (pictures, failure) = cx
                 .background_spawn(async move {
-                    let reuse = (
-                        native.as_deref().cloned().unwrap_or_default(),
-                        rasters.as_deref().cloned().unwrap_or_default(),
-                    );
-                    remote_images::native_page(&urls, reuse, || permission.load(Ordering::Acquire))
+                    let pictures = native.as_deref().cloned().unwrap_or_default();
+                    remote_images::native_page(&urls, pictures, &download, || {
+                        permission.load(Ordering::Acquire)
+                    })
+                    .await
                 })
                 .await;
             let _ = this.update(cx, |inbox, cx| {
@@ -216,7 +191,6 @@ impl Downloads {
                     retried: previous.is_some(),
                     message: install,
                     pictures: Arc::new(pictures),
-                    rasters: Arc::new(rasters),
                     prior: previous,
                     failure,
                     fade: inbox

@@ -2209,6 +2209,15 @@ fn with_active<R>(
     result
 }
 
+/// Lay out a renderer's hidden layer for its image probes without exposing
+/// any of its text or link regions to the reader selection.
+pub(crate) fn without_selection_scope<R>(f: impl FnOnce() -> R) -> R {
+    let previous = ACTIVE.replace(None);
+    let result = f();
+    ACTIVE.set(previous);
+    result
+}
+
 /// Share the drawn link fragments with the reader's context menu.
 pub(super) fn register_link(
     target: &Arc<str>,

@@ -1395,6 +1395,7 @@ mod tests {
             links: Arc::default(),
             text: None,
             fallback_links: Arc::default(),
+            remote_rasters: Arc::default(),
             scroll_anchors: Arc::new([
                 WebAnchor {
                     text: true,

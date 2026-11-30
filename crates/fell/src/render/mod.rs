@@ -2,6 +2,8 @@
 //! preview. The inbox owns received-mail preferences and the keymap.
 
 mod body;
+mod image_handoff;
+pub(crate) use image_handoff::ImageHandoff;
 mod native;
 #[cfg(target_os = "linux")]
 mod proxy;
@@ -18,7 +20,7 @@ pub use native::{
 pub(crate) use native::{
     BlockColumn, BlockColumns, PreText, ReaderSelection, SelectionMove, SelectionScope, TextCtx,
     VisualKind, blocks_column_spaced, blocks_column_with_headings, plain_text, reading_measure,
-    selection_group, selection_release,
+    selection_group, selection_release, without_selection_scope,
 };
 pub(crate) use native::{RemoteImageFrame, RemotePictures, remote_image_sources};
 pub use theme::{Palette, ThemeKind};
@@ -43,7 +45,7 @@ pub struct Reader {
     web_key: Option<(i32, &'static str, bool)>,
     web_image: Option<webview::Snapshot>,
     web_job: Option<gpui::Task<()>>,
-    web_allowed: Arc<std::sync::atomic::AtomicBool>,
+    web_download: Option<Arc<remote_images::Download>>,
     web_failed: bool,
     web_too_wide: bool,
     gallery: ImageGallery,
@@ -64,8 +66,9 @@ impl Reader {
         let gallery = ImageGallery::from_document(opened.model.document());
         let web_mail = Arc::new(WebMail::prepare(opened.model.source_html()));
         let release = cx.on_release(|this, app| {
-            this.web_allowed
-                .store(false, std::sync::atomic::Ordering::Release);
+            if let Some(download) = this.web_download.take() {
+                download.cancel();
+            }
             this.gallery.release(app);
             if let Some(image) = this.web_image.take() {
                 app.drop_image(image.image, None);
@@ -83,7 +86,7 @@ impl Reader {
             web_key: None,
             web_image: None,
             web_job: None,
-            web_allowed: Default::default(),
+            web_download: None,
             web_failed: false,
             web_too_wide: false,
             gallery,
@@ -92,7 +95,6 @@ impl Reader {
     }
 
     fn sync_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use std::sync::atomic::Ordering;
         let web = self.model.mode() == RenderMode::Web;
         let width = f32::from(window.viewport_size().width)
             .round()
@@ -116,8 +118,10 @@ impl Reader {
             return;
         }
         self.web_key = key;
+        if let Some(download) = self.web_download.take() {
+            download.cancel();
+        }
         self.web_job = None;
-        self.web_allowed.store(false, Ordering::Release);
         if let Some(old) = self.web_image.take() {
             cx.drop_image(old.image, Some(window));
         }
@@ -126,17 +130,16 @@ impl Reader {
         let Some((width, scheme, allowed)) = key else {
             return;
         };
-        self.web_allowed = Arc::new(std::sync::atomic::AtomicBool::new(allowed));
-        let permission = Arc::clone(&self.web_allowed);
+        self.web_download = allowed.then(Arc::default);
+        let download = self.web_download.as_ref().map(|download| download.job());
         let mail = Arc::clone(&self.web_mail);
         self.web_job = Some(cx.spawn(async move |this, cx| {
             let html = cx
                 .background_spawn(async move {
-                    if allowed {
-                        remote_images::inline_page(&mail, scheme, Some(&text), None, || {
-                            permission.load(Ordering::Acquire)
-                        })
-                        .0
+                    if let Some(download) = download {
+                        remote_images::inline_page(&mail, scheme, Some(&text), &download, || true)
+                            .await
+                            .0
                     } else {
                         mail.page_with_style(scheme, Some(&text), |_| None)
                     }

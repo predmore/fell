@@ -26,7 +26,7 @@ use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
 pub(super) use select::Marker;
 pub(crate) use select::{
     Lead, Move as SelectionMove, ReaderSelection, Scope as SelectionScope, TextCtx, VisualKind,
-    group as selection_group, release as selection_release,
+    group as selection_group, release as selection_release, without_selection_scope,
 };
 
 /// Decoded inline images for one message.
@@ -119,8 +119,16 @@ impl ImageGallery {
 /// Rasters fetched for one message, held only while that consent is valid.
 #[derive(Clone, Default)]
 pub(crate) struct RemotePictures {
-    decoded: HashMap<String, (Arc<RenderImage>, f32, f32)>,
+    decoded: HashMap<String, RemotePicture>,
     bytes: u64,
+}
+
+#[derive(Clone)]
+struct RemotePicture {
+    image: Arc<RenderImage>,
+    width: f32,
+    height: f32,
+    opaque_source: Option<Arc<str>>,
 }
 
 impl RemotePictures {
@@ -136,10 +144,22 @@ impl RemotePictures {
         }
         let rgba = decode_rgba(bytes).ok_or(Failure::Damaged)?;
         let (width, height) = rgba.dimensions();
+        let opaque_source =
+            if !bytes.starts_with(b"GIF") && rgba.pixels().all(|pixel| pixel[3] == 255) {
+                fell_render::remote_image_url(url)
+                    .map(|source| Arc::from(fell_render::remote_image_key(&source)))
+            } else {
+                None
+            };
         self.bytes += size;
         self.decoded.insert(
             url.to_owned(),
-            (render_frame(rgba), width as f32, height as f32),
+            RemotePicture {
+                image: render_frame(rgba),
+                width: width as f32,
+                height: height as f32,
+                opaque_source,
+            },
         );
         Ok(())
     }
@@ -149,7 +169,7 @@ impl RemotePictures {
     }
 
     pub(crate) fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
-        self.decoded.values().map(|(image, _, _)| image)
+        self.decoded.values().map(|picture| &picture.image)
     }
 }
 
@@ -159,6 +179,7 @@ pub(crate) struct RemoteImageFrame<'a> {
     pub prior: Option<&'a RemotePictures>,
     pub progress: f32,
     pub loading: bool,
+    pub handoff: Option<&'a super::ImageHandoff>,
 }
 
 /// Collect fetchable references once, as part of document preparation.
@@ -1860,9 +1881,12 @@ fn grid_column_bases(columns: &[ColumnWidth], available: f32) -> Option<Vec<f32>
         .max_by(|(_, a), (_, b)| capacity(a).total_cmp(&capacity(b)))?;
     let total_capacity = columns.iter().map(capacity).sum::<f32>();
     let flexible_capacity = capacity(column);
-    let absorbed = if flexible_capacity > total_capacity / 2. {
-        let shared_slack = TABLE_CELL_SLACK_PX * total_capacity / flexible_capacity;
-        (deficit - shared_slack).clamp(0., flexible_capacity)
+    let absorbed = if flexible_capacity > (total_capacity / 2.).max(TABLE_CELL_SLACK_PX) {
+        let shared_fraction = TABLE_CELL_SLACK_PX / flexible_capacity;
+        // The shared fraction applies to the capacity left after the solo
+        // squeeze: deficit = absorbed + shared_fraction * (total - absorbed).
+        ((deficit - shared_fraction * total_capacity) / (1. - shared_fraction))
+            .clamp(0., flexible_capacity)
     } else {
         0.
     };
@@ -3921,7 +3945,7 @@ fn remote_image_el(
     };
     let reserved = size_from_ratio(1.5);
     let size = picture
-        .map(|(_, w, h)| size_from_ratio(w / h).unwrap_or((*w, *h)))
+        .map(|p| size_from_ratio(p.width / p.height).unwrap_or((p.width, p.height)))
         .or(reserved);
     let Some((width, height)) = size else {
         return layout.prose(describe(caption(), 0., 0.)).into_any_element();
@@ -3983,20 +4007,34 @@ fn remote_image_el(
     if !layout.in_table_cell {
         tile = tile.children(caption.take());
     }
-    if let Some((image, _, _)) = picture {
-        tile = tile.child(
-            img(image.clone())
-                .absolute()
-                .top_0()
-                .left_0()
-                .when_else(
+    if let Some(picture) = picture {
+        let probe = state
+            .handoff
+            .filter(|_| progress == 1.)
+            .and_then(|handoff| {
+                handoff.native_probe(picture.opaque_source.as_ref()?, &picture.image)
+            });
+        tile = tile
+            .child(
+                img(picture.image.clone())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .when_else(
+                        layout.in_table_cell,
+                        |image| image.w_full().h_full(),
+                        |image| image.w(px(shown_width)).h(px(shown_height)),
+                    )
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .opacity(progress),
+            )
+            .children(probe.map(|probe| {
+                probe.absolute().top_0().left_0().when_else(
                     layout.in_table_cell,
-                    |image| image.w_full().h_full(),
-                    |image| image.w(px(shown_width)).h(px(shown_height)),
+                    |probe| probe.w_full().h_full(),
+                    |probe| probe.w(px(shown_width)).h(px(shown_height)),
                 )
-                .object_fit(gpui::ObjectFit::Contain)
-                .opacity(progress),
-        );
+            }));
     }
     tile.style().align_self = Some(gpui::AlignItems::FlexStart);
     let tile = describe(
@@ -5070,6 +5108,25 @@ mod decode_tests {
     }
 
     #[test]
+    fn a_near_fit_pair_keeps_the_shorter_column_inside_rounding_slack() {
+        let columns = [
+            ColumnWidth {
+                min: 100.,
+                basis: 100.,
+                max: 130.,
+            },
+            ColumnWidth {
+                min: 100.,
+                basis: 100.,
+                max: 125.,
+            },
+        ];
+        let squeezed = super::grid_column_bases(&columns, 235.).unwrap();
+        assert!(squeezed[1] >= 125. - TABLE_CELL_SLACK_PX);
+        assert!((squeezed.iter().sum::<f32>() - 235.).abs() < 0.01);
+    }
+
+    #[test]
     fn a_grid_keeps_its_measure_when_the_reading_card_is_narrower() {
         use super::BlockColumn;
 
@@ -5322,6 +5379,7 @@ mod decode_tests {
                                     prior: None,
                                     progress,
                                     loading: false,
+                                    handoff: None,
                                 },
                             )
                         }),
@@ -5337,11 +5395,12 @@ mod decode_tests {
             let mut pictures = RemotePictures::default();
             pictures.decoded.insert(
                 "https://images.example.test/figure.png".into(),
-                (
-                    render_frame(image::RgbaImage::new(width, height)),
-                    width as f32,
-                    height as f32,
-                ),
+                RemotePicture {
+                    image: render_frame(image::RgbaImage::new(width, height)),
+                    width: width as f32,
+                    height: height as f32,
+                    opaque_source: None,
+                },
             );
             let heights = Rc::new(Cell::new([px(0.); 3]));
             let (_, cx) = app.add_window_view(|_, _| ShortImage {
@@ -5408,6 +5467,7 @@ mod decode_tests {
                                 prior: None,
                                 progress,
                                 loading: false,
+                                handoff: None,
                             },
                         )),
                         None,
@@ -5422,7 +5482,12 @@ mod decode_tests {
         let mut pictures = RemotePictures::default();
         pictures.decoded.insert(
             URL.into(),
-            (render_frame(image::RgbaImage::new(600, 400)), 600., 400.),
+            RemotePicture {
+                image: render_frame(image::RgbaImage::new(600, 400)),
+                width: 600.,
+                height: 400.,
+                opaque_source: None,
+            },
         );
         let geometry = Rc::new(Cell::new((px(0.), px(0.))));
         let (view, cx) = app.add_window_view(|_, _| Receipt {

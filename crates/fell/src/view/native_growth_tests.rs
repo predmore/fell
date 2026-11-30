@@ -63,6 +63,7 @@ impl Render for Reader {
                 prior: None,
                 progress,
                 loading: pictures.is_none(),
+                handoff: None,
             },
         ));
         let theme = crate::theme::load();
