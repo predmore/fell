@@ -5740,6 +5740,11 @@ impl Inbox {
         };
         self.session
             .dismiss_key_notice(previous_notice, step.undo || self.undo_in_progress());
+        if step.action == Some(Action::CopySelection)
+            || matches!(step.reply, Some(ReplyKind::Reply | ReplyKind::ReplyAll))
+        {
+            self.reader_selection.refresh_block(window);
+        }
         if let Some(trace) = trace {
             trace.key(started, step.action.map_or("Inbox input", Action::label));
         }
@@ -5864,6 +5869,7 @@ impl Inbox {
         let visual_start = match step.action {
             Some(Action::ReaderVisual) => Some(crate::render::VisualStart::Char),
             Some(Action::ReaderVisualLine) => Some(crate::render::VisualStart::Line),
+            Some(Action::ReaderVisualBlock) => Some(crate::render::VisualStart::Block),
             Some(Action::ReselectText) => Some(crate::render::VisualStart::Reselect),
             _ => None,
         };
@@ -7399,25 +7405,26 @@ impl Render for Inbox {
         status_labels.reader_visual = self
             .reader_selection
             .visual()
-            .map(|kind| match kind {
-                crate::render::VisualKind::Char => "visual",
-                crate::render::VisualKind::Line => "visual line",
-            })
+            .map(crate::render::VisualKind::label)
             .or_else(|| {
                 self.visual_start_waiting().map(|start| {
-                    let line = match start {
-                        crate::render::VisualStart::Line => true,
-                        crate::render::VisualStart::Char => false,
+                    use crate::render::{VisualKind, VisualStart};
+                    match start {
+                        VisualStart::Char => VisualKind::Char,
+                        VisualStart::Line => VisualKind::Line,
+                        VisualStart::Block => VisualKind::Block,
                         // The last selection is this thread's only once
                         // the reader shows it.
-                        crate::render::VisualStart::Reselect => {
-                            self.open_thread.is_some()
-                                && self.open_thread == self.session.cursor_id
-                                && self.reader_selection.last_visual_kind()
-                                    == Some(crate::render::VisualKind::Line)
-                        }
-                    };
-                    if line { "visual line" } else { "visual" }
+                        VisualStart::Reselect => self
+                            .reader_selection
+                            .last_visual_kind()
+                            .filter(|_| {
+                                self.open_thread.is_some()
+                                    && self.open_thread == self.session.cursor_id
+                            })
+                            .unwrap_or(VisualKind::Char),
+                    }
+                    .label()
                 })
             });
         status_labels.visual_count = self.visual_count;
@@ -19834,7 +19841,7 @@ mod tests {
     }
 
     /// Type `keys`, one keystroke per character, drawing after each as the
-    /// app does. `^[` is `Ctrl-[`, and `^f` is `Ctrl-f`.
+    /// app does. `^[`, `^f` and `^v` are Control keys.
     fn type_reader_keys(
         app: &mut gpui::TestAppContext,
         inbox: gpui::WindowHandle<super::Inbox>,
@@ -19900,6 +19907,41 @@ mod tests {
     fn clipboard_text(app: &gpui::TestAppContext) -> Option<String> {
         app.read_from_clipboard()
             .and_then(|clipboard| clipboard.text())
+    }
+
+    #[test]
+    fn reader_visual_block_keys_yank_switch_and_reselect() {
+        use crate::render::VisualKind;
+
+        let (mut app, inbox, _) = visual_reader(&["aaaaa\naaaaa\naaaaa"]);
+        let kind = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| inbox.reader_selection.visual())
+                .unwrap()
+        };
+        type_reader_keys(&mut app, inbox, "^vjjll^c");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("aaa\naaa\naaa"));
+        assert_eq!(kind(&mut app), Some(VisualKind::Block));
+        type_reader_keys(&mut app, inbox, "^v");
+        assert_eq!(kind(&mut app), None);
+        type_reader_keys(&mut app, inbox, "gvOy");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("aaa\naaa\naaa"));
+        assert_eq!(kind(&mut app), None);
+
+        forget_reader_cursor(&mut app, inbox);
+        type_reader_keys(&mut app, inbox, "^vjjlly");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("aaa\naaa\naaa"));
+        type_reader_keys(&mut app, inbox, "gvv");
+        assert_eq!(kind(&mut app), Some(VisualKind::Char));
+        type_reader_keys(&mut app, inbox, "^vV");
+        assert_eq!(kind(&mut app), Some(VisualKind::Line));
+        // In a block, `Y` copies the block, as Vim 9.1's does.
+        type_reader_keys(&mut app, inbox, "^vY");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("aaa\naaa\naaa"));
+        type_reader_keys(&mut app, inbox, "gv");
+        assert_eq!(kind(&mut app), Some(VisualKind::Block));
+        type_reader_keys(&mut app, inbox, "iw");
+        assert_eq!(kind(&mut app), Some(VisualKind::Char));
     }
 
     #[test]

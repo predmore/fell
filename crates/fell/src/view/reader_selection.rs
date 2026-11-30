@@ -42,6 +42,7 @@ impl Inbox {
             self.visual_pending = VisualPending::None;
             self.visual_count = 0;
             cx.notify();
+            self.reader_selection.refresh_block(window);
             return self.copy_reader_selection(cx);
         }
         if self.reader_selection.visual().is_some() && self.session.pane == Pane::Conversation {
@@ -85,12 +86,16 @@ impl Inbox {
         let Some(text) = self.reader_selection.text() else {
             return false;
         };
+        self.copy_reader_text(text, cx);
+        true
+    }
+
+    fn copy_reader_text(&mut self, text: String, cx: &mut Context<Self>) {
         cx.write_to_primary(ClipboardItem::new_string(text.clone()));
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.session.show_toast("Copied", false);
         self.expire_action_notice(cx);
         cx.notify();
-        true
     }
 
     /// Copy the address of the message being read (or the thread's
@@ -241,10 +246,13 @@ impl Inbox {
                             cx.notify();
                         }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |inbox, _, _, cx| {
-                            inbox.menu_item(&item, cx);
-                            cx.stop_propagation();
-                        }))
+                        .on_click(cx.listener(
+                            move |inbox, _, window, cx| {
+                                inbox.reader_selection.refresh_block(window);
+                                inbox.menu_item(&item, cx);
+                                cx.stop_propagation();
+                            },
+                        ))
                     })
             })
             .collect::<Vec<_>>();
@@ -920,6 +928,7 @@ impl Inbox {
             KeyId::Char('}') => Some(Move::ParagraphNext),
             KeyId::Char('{') => Some(Move::ParagraphBack),
             KeyId::Char('o') => Some(Move::SwapEnds),
+            KeyId::Char('O') => Some(Move::SwapCorners),
             KeyId::Char('G') if counted.is_some() => Some(Move::ToLine),
             KeyId::Char('G') => Some(Move::MessageEnd),
             _ => None,
@@ -933,7 +942,12 @@ impl Inbox {
         match key {
             // The mouse has the selection until it lets go.
             KeyId::Char('y' | 'Y') if self.reader_selection.pressed() => {}
-            KeyId::Char('y') => {
+            // In a block, `Y` copies the block too, as Vim 9.1's does.
+            KeyId::Char('y') | KeyId::Char('Y')
+                if key == KeyId::Char('y')
+                    || self.reader_selection.visual() == Some(VisualKind::Block) =>
+            {
+                self.reader_selection.refresh_block(window);
                 self.copy_reader_selection(cx);
                 self.reader_selection.end_visual_yanked();
             }
@@ -956,6 +970,10 @@ impl Inbox {
             KeyId::Char('V') => match self.reader_selection.visual() {
                 Some(VisualKind::Line) => self.reader_selection.end_visual(),
                 _ => self.reader_selection.set_visual_kind(VisualKind::Line),
+            },
+            KeyId::Ctrl('v') => match self.reader_selection.visual() {
+                Some(VisualKind::Block) => self.reader_selection.end_visual(),
+                _ => self.reader_selection.set_visual_kind(VisualKind::Block),
             },
             // Replies, the palette, the leader and paging act as usual.
             KeyId::Char('r' | 'R' | ':')

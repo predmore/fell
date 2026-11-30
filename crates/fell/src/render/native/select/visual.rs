@@ -15,11 +15,22 @@ pub(crate) use objects::Object;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Characters or whole source lines.
+/// Characters, whole source lines, or a block of screen lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VisualKind {
     Char,
     Line,
+    Block,
+}
+
+impl VisualKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Char => "visual",
+            Self::Line => "visual line",
+            Self::Block => "visual block",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,7 +51,7 @@ pub(super) struct Visual {
 }
 
 impl Visual {
-    fn new(kind: VisualKind) -> Self {
+    pub(super) fn new(kind: VisualKind) -> Self {
         Self {
             kind,
             goal_x: None,
@@ -130,6 +141,8 @@ pub(crate) enum Move {
     ParagraphBack,
     /// `o`: the other end becomes the head.
     SwapEnds,
+    /// `O`: the other corner on the same screen row.
+    SwapCorners,
     /// `gg`: the message's first character.
     MessageStart,
     /// `G`: the message's last character.
@@ -176,22 +189,33 @@ pub(super) fn first_non_blank(text: &str, line: Range<usize>) -> usize {
     }
 }
 
-/// The middle of the glyph for byte `index` of a shaped line. In
+/// The edges of the glyph for byte `index` of a shaped line. In
 /// mixed-direction text, glyph order on screen is not byte order, so this
 /// looks the glyph up by its byte rather than by position.
-pub(super) fn glyph_middle(spans: &[(Pixels, Pixels, usize)], index: usize) -> Pixels {
-    spans
-        .iter()
-        .filter(|(_, _, at)| *at <= index)
-        .max_by_key(|(_, _, at)| *at)
-        .map_or(px(0.), |(left, right, _)| (*left + *right) / 2.)
+pub(super) fn glyph_edges(
+    spans: &[(Pixels, Pixels, usize)],
+    index: usize,
+) -> Option<(Pixels, Pixels)> {
+    let mut best: Option<(Pixels, Pixels, usize)> = None;
+    for &(left, right, at) in spans.iter().filter(|(_, _, at)| *at <= index) {
+        match best.as_mut() {
+            Some((start, end, byte)) if at == *byte => {
+                *start = (*start).min(left);
+                *end = (*end).max(right);
+            }
+            Some((_, _, byte)) if at < *byte => {}
+            _ => best = Some((left, right, at)),
+        }
+    }
+    best.map(|(left, right, _)| (left, right))
 }
 
-/// How visual mode starts: `v`, `V`, or `gv` on the selection it last left.
+/// How visual mode starts, or reselects with `gv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VisualStart {
     Char,
     Line,
+    Block,
     Reselect,
 }
 
@@ -208,7 +232,7 @@ impl ReaderSelection {
         self.start_visual_as(group, viewport, VisualStart::Char)
     }
 
-    /// `v`, `V` or `gv` in message `group`. Before the reader has drawn
+    /// Start visual mode in message `group`. Before the reader has drawn
     /// that message, it starts on the next frame. In visual mode, `gv`
     /// swaps the selection with the one visual mode last left.
     pub(crate) fn start_visual_as(
@@ -230,8 +254,7 @@ impl ReaderSelection {
         }
     }
 
-    /// `v` and `V` within visual mode: switch between characters and lines.
-    /// Both ends stay where they are; lines are worked out from them.
+    /// Switch the selection's shape without moving its ends.
     pub(crate) fn set_visual_kind(&self, kind: VisualKind) {
         self.0.borrow_mut().set_visual_kind(kind);
     }
@@ -310,8 +333,19 @@ impl ReaderSelection {
     /// a yank, at the selection's start (the start of its first line when
     /// it is whole lines), unless it is already on that first line.
     pub(crate) fn end_visual_yanked(&self) {
+        let block_start = {
+            let state = self.0.borrow();
+            state
+                .block_now()
+                .and_then(|block| block.start())
+                .map(|(at, offset)| state.point(at, offset))
+        };
         self.end_visual();
         let mut state = self.0.borrow_mut();
+        if let Some(start) = block_start {
+            state.cursor = Some(start);
+            return;
+        }
         let Some(last) = state.last_visual.clone() else {
             return;
         };
@@ -351,7 +385,7 @@ impl ReaderSelection {
         window: &Window,
     ) -> Option<Bounds<Pixels>> {
         let mut state = self.0.borrow_mut();
-        state.visual?;
+        let kind = state.visual?.kind;
         // The mouse has the selection until it lets go.
         if state.press.is_some() {
             return None;
@@ -382,6 +416,13 @@ impl ReaderSelection {
             .and_then(|current| state.resolve(&current.head))?;
         let start = head;
         head = match motion {
+            Move::SwapEnds | Move::SwapCorners => {
+                state.swap_ends(
+                    motion == Move::SwapCorners && kind == VisualKind::Block,
+                    window,
+                )?;
+                return state.head_line();
+            }
             Move::WordNext
             | Move::WordBack
             | Move::WordEnd
@@ -448,9 +489,6 @@ impl ReaderSelection {
                     let Some(next) = state.moved(head, motion) else {
                         break;
                     };
-                    if motion == Move::SwapEnds {
-                        return state.head_line();
-                    }
                     if next == head {
                         break;
                     }
@@ -488,8 +526,11 @@ impl ReaderSelection {
             state.visual = goal_before;
         }
         let point = state.point(head.0, head.1);
+        let to_end =
+            kind == VisualKind::Block && state.visual.is_some_and(|visual| visual.line_end);
         if let Some(current) = state.current.as_mut() {
             current.head = point;
+            current.block_to_end = to_end;
         }
         state.head_line()
     }
@@ -520,6 +561,7 @@ impl ReaderSelection {
         let head = state.point(at, offset);
         if let Some(current) = state.current.as_mut() {
             current.head = head;
+            current.block_to_end = false;
         }
         state.head_line()
     }
@@ -607,10 +649,14 @@ impl State {
     ) -> bool {
         match start {
             VisualStart::Reselect => self.reselect_visual(),
-            VisualStart::Char | VisualStart::Line => {
+            VisualStart::Char | VisualStart::Line | VisualStart::Block => {
                 let started = self.start_visual(group, viewport);
-                if started && start == VisualStart::Line {
-                    self.set_visual_kind(VisualKind::Line);
+                if started {
+                    match start {
+                        VisualStart::Line => self.set_visual_kind(VisualKind::Line),
+                        VisualStart::Block => self.set_visual_kind(VisualKind::Block),
+                        _ => {}
+                    }
                 }
                 started
             }
@@ -626,8 +672,10 @@ impl State {
             current.unit = match kind {
                 VisualKind::Char => Unit::Char,
                 VisualKind::Line => Unit::Line,
+                VisualKind::Block => Unit::Block,
             };
-            current.inclusive = kind == VisualKind::Char;
+            current.inclusive = kind != VisualKind::Line;
+            current.block_to_end = kind == VisualKind::Block && visual.line_end;
         }
     }
 
@@ -653,8 +701,12 @@ impl State {
         // From visual mode the two swap; from normal mode it stays the last.
         self.remember_visual();
         self.clear_for_replacement();
+        let line_end = last.selection.block_to_end;
         self.select(last.selection);
-        self.visual = Some(Visual::new(last.kind));
+        self.visual = Some(Visual {
+            line_end,
+            ..Visual::new(last.kind)
+        });
         true
     }
 
@@ -686,11 +738,19 @@ impl State {
         {
             return false;
         }
-        if let Some(current) = self.current.clone()
-            && current.unit == Unit::Line
-            && self.span_of(&current).is_some()
+        if let Some(current) = self.current.as_ref()
+            && matches!(current.unit, Unit::Line | Unit::Block)
+            && self.span_of(current).is_some()
         {
-            self.visual = Some(Visual::new(VisualKind::Line));
+            let kind = if current.unit == Unit::Block {
+                VisualKind::Block
+            } else {
+                VisualKind::Line
+            };
+            self.visual = Some(Visual {
+                line_end: current.block_to_end,
+                ..Visual::new(kind)
+            });
             return true;
         }
         if let Some(current) = self.current.clone()
@@ -719,6 +779,7 @@ impl State {
                 current.head = to;
                 current.unit = Unit::Char;
                 current.inclusive = true;
+                current.block_to_end = false;
             }
             self.visual = Some(Visual::new(VisualKind::Char));
             return true;
@@ -776,6 +837,7 @@ impl State {
                 head: point,
                 unit: Unit::Char,
                 inclusive: true,
+                block_to_end: false,
             });
             self.visual = Some(Visual::new(VisualKind::Char));
             return true;
@@ -828,6 +890,7 @@ impl State {
             head: point,
             unit: Unit::Char,
             inclusive: true,
+            block_to_end: false,
         });
         self.visual = Some(Visual::new(VisualKind::Char));
         true
@@ -843,13 +906,17 @@ impl State {
         if leaf != at || self.current_span.is_none() {
             return None;
         }
-        let anchor = self.resolve(&current.anchor.0)?;
+        let after = if current.unit == Unit::Block {
+            self.block_now()?.head_on_right != self.leaves[at].rtl()
+        } else {
+            (leaf, offset) >= self.resolve(&current.anchor.0)?
+        };
         let text = &self.leaves[at].text;
         let end = next_grapheme(text, offset);
         let shown = self
             .now
             .map_or(1., |now| motion::progress(self.arriving.as_ref(), now));
-        Some((offset..end.max(offset), (leaf, offset) >= anchor, shown))
+        Some((offset..end.max(offset), after, shown))
     }
 
     /// The leaves of `at`'s message, in order.
@@ -1124,7 +1191,7 @@ impl State {
     }
 
     /// Where `motion` takes the head at `(at, offset)`.
-    fn moved(&mut self, (at, offset): (usize, usize), motion: Move) -> Option<(usize, usize)> {
+    fn moved(&self, (at, offset): (usize, usize), motion: Move) -> Option<(usize, usize)> {
         let text = self.leaves[at].text.clone();
         let len = text.len();
         Some(match motion {
@@ -1220,14 +1287,41 @@ impl State {
                 let last = *self.siblings(at).last()?;
                 (last, last_char(&self.leaves[last].text))
             }
-            Move::SwapEnds => {
-                let current = self.current.as_mut()?;
-                let head = current.head.clone();
-                current.head = current.anchor.0.clone();
-                current.anchor = (head.clone(), head);
-                return Some((at, offset));
-            }
+            Move::SwapEnds | Move::SwapCorners => unreachable!("swaps move both ends"),
         })
+    }
+
+    fn swap_ends(&mut self, same_row: bool, window: &Window) -> Option<()> {
+        let current = self.current.as_ref()?;
+        let (anchor, head) = if same_row {
+            let anchor = self.resolve(&current.anchor.0)?;
+            let head = self.resolve(&current.head)?;
+            (
+                self.block_corner(anchor, head, window)?,
+                self.block_corner(head, anchor, window)?,
+            )
+        } else {
+            (current.head.clone(), current.anchor.0.clone())
+        };
+        let current = self.current.as_mut()?;
+        current.head = head;
+        current.anchor = (anchor.clone(), anchor);
+        current.block_to_end = false;
+        Some(())
+    }
+
+    fn block_corner(
+        &self,
+        (at, offset): (usize, usize),
+        from: (usize, usize),
+        window: &Window,
+    ) -> Option<TextPoint> {
+        let row = &self.leaves[at];
+        let (left, right) = self.leaves[from.0].glyph_edges(from.1, window);
+        let x = (left + right) / 2.;
+        let y = row.bounds.top() + row.line_height * (row.line_of(offset).0 as f32 + 0.5);
+        let (at, hit) = self.hit(point(x, y), row.group.as_ref(), true, window)?;
+        Some(self.point(at, hit.under))
     }
 
     pub(super) fn remember_visual(&mut self) {
@@ -1429,22 +1523,11 @@ impl State {
     /// them from the head's glyph.
     pub(super) fn goal_x(&mut self, at: usize, offset: usize, window: &Window) -> Pixels {
         self.forget_stale_goal();
-        let (line, range) = self.leaves[at].line_of(offset);
-        let count = self.leaves[at].line_count();
         match self.visual.and_then(|visual| visual.goal_x) {
             Some(goal) => goal,
             None => {
-                let leaf = &self.leaves[at];
-                let x = if range.is_empty() || count == 0 {
-                    leaf.bounds.left()
-                } else {
-                    let (shaped, origin) = leaf.shape(line, window);
-                    let source = &leaf.text[range.clone()];
-                    let before = &source[..offset.saturating_sub(range.start).min(source.len())];
-                    let visible =
-                        before.len() - before.matches(SOFT_HYPHEN).count() * SOFT_HYPHEN.len_utf8();
-                    origin.x + glyph_middle(&glyph_spans(shaped.layout()), visible)
-                };
+                let (left, right) = self.leaves[at].glyph_edges(offset, window);
+                let x = (left + right) / 2.;
                 if let Some(visual) = self.visual.as_mut() {
                     visual.goal_x = Some(x);
                 }

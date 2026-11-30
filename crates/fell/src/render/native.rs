@@ -1458,6 +1458,10 @@ struct TableCells<'a> {
 }
 
 impl TableCells<'_> {
+    fn id(&self) -> u32 {
+        (self.rows.as_ptr() as usize ^ self.header.as_ptr() as usize) as u32
+    }
+
     fn row(&self, index: usize) -> &[Vec<Block>] {
         match index {
             0 => self.header,
@@ -1482,7 +1486,7 @@ impl TableCells<'_> {
         measure: bool,
     ) -> Vec<TableCell> {
         let cells = self.row(row);
-        let table = (self.rows.as_ptr() as usize ^ self.header.as_ptr() as usize) as u32;
+        let table = self.id();
         let row_probes = probes.map(|probes| probes.child(row));
         let row_offset = usize::from(self.header.is_empty());
         let source_index = row.saturating_sub(row_offset);
@@ -1619,6 +1623,7 @@ fn make_table(
 ) -> TableElement {
     let row = |index| cells.render_row(index, context, layout, probes, true);
     TableElement {
+        id: cells.id(),
         header: row(0),
         rows: (1..=cells.rows.len()).map(row).collect(),
         align: cells
@@ -1685,6 +1690,7 @@ struct TableMeasure {
 
 /// Measure with the inherited body face before laying out the rows.
 struct TableElement {
+    id: u32,
     header: Vec<TableCell>,
     rows: Vec<Vec<TableCell>>,
     align: Vec<Align>,
@@ -1950,6 +1956,14 @@ impl Element for TableElement {
 }
 
 impl TableElement {
+    fn selectable_row(&self, index: usize, row: gpui::Div) -> gpui::Div {
+        let id = (self.id, index as u32);
+        let quote = self.layout.select.quote;
+        row.on_children_prepainted(move |cells, _, _| {
+            select::register_table_row(id, quote, cells);
+        })
+    }
+
     fn table_box(&self) -> gpui::Div {
         let palette = self.palette;
         div()
@@ -2092,7 +2106,7 @@ impl TableElement {
                 }
             })));
         }
-        line
+        self.selectable_row(index, line)
     }
 
     fn stacked(
@@ -2103,14 +2117,14 @@ impl TableElement {
         measure: &TableMeasure,
     ) -> gpui::Div {
         if rows.is_empty() {
-            return table.child(
-                self.row()
-                    .flex_col()
-                    .gap_2()
-                    .p_2()
-                    .font_weight(FontWeight::BOLD)
-                    .children(header.into_iter().map(|cell| cell.content)),
-            );
+            let row = self
+                .row()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .font_weight(FontWeight::BOLD)
+                .children(header.into_iter().map(|cell| cell.content));
+            return table.child(self.selectable_row(0, row));
         }
         table
             .when(self.title_before_header, |table| {
@@ -2127,14 +2141,16 @@ impl TableElement {
                         ),
                 )
             })
+            // Each record keeps its row's index, as the grid numbers it.
             .children(
                 rows.into_iter()
+                    .enumerate()
                     .skip(usize::from(self.title_before_header))
-                    .map(|row| self.stacked_row(row, measure)),
+                    .map(|(index, row)| self.stacked_row(index + 1, row, measure)),
             )
     }
 
-    fn stacked_row(&self, row: Vec<TableCell>, measure: &TableMeasure) -> gpui::Div {
+    fn stacked_row(&self, index: usize, row: Vec<TableCell>, measure: &TableMeasure) -> gpui::Div {
         let room = (measure.layout.width - 2. * TABLE_BORDER_PX - TABLE_CELL_PAD_PX).max(0.);
         // Share a label column across rows while it leaves room for the values.
         let value_basis = measure
@@ -2145,7 +2161,8 @@ impl TableElement {
         let label_width = measure.label_width;
         let beside = label_width + TABLE_CELL_PAD_PX + value_basis <= room;
         let mut cells = row.into_iter();
-        self.row()
+        let row = self
+            .row()
             .flex_col()
             .gap(px(4.))
             .px(px(TABLE_CELL_PAD_PX / 2.))
@@ -2178,7 +2195,8 @@ impl TableElement {
                         .children(show_label.then_some(label))
                         .child(value),
                 )
-            }))
+            }));
+        self.selectable_row(index, row)
     }
 
     fn row(&self) -> gpui::Div {
