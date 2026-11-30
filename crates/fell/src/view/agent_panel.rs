@@ -1463,6 +1463,8 @@ fn context_refs(account: &str, chip: &Chip) -> Vec<ContextRef> {
 fn with_cursor_bar(theme: &Theme, on: bool, element: gpui::Div) -> gpui::Div {
     div()
         .relative()
+        .w_full()
+        .min_w_0()
         .child(
             div()
                 .absolute()
@@ -1639,6 +1641,8 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
         .max_w(px(measure))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .gap(px(8.))
@@ -1746,6 +1750,8 @@ fn permission_card(
             CardOutcome::Cancelled => ("✗", theme.dimmed, "Cancelled"),
         };
         return div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_row()
             .gap(px(8.))
