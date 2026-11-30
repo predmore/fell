@@ -91,20 +91,19 @@ impl JoinedRows {
                 } else {
                     source
                 };
-                let content = if index == 0 {
-                    body
-                } else {
+                if index > 0 {
                     text.push(' ');
                     start += 1;
+                }
+                let mut content = if index == 0 {
+                    body.trim_start()
+                } else {
                     body.trim()
                 };
-                let leading = (source.len() - body.len())
-                    + (body.len()
-                        - if index == 0 {
-                            body.len()
-                        } else {
-                            body.trim_start().len()
-                        });
+                if index + 1 == lines.len() {
+                    content = content.trim_end();
+                }
+                let leading = source.len() - body.trim_start().len();
                 let leading = source[..leading].chars().count();
                 let row = JoinedRow {
                     start,
@@ -767,8 +766,10 @@ impl BodyList {
                     let (start, end) = block.source.unwrap_or_default();
                     let paragraph = matches!(block.body, BlockBody::Paragraph { .. });
                     let markup = Paint::compose(links, text_px);
+                    let source_line = &editor.lines[first];
                     let painted = if count == 1
                         && paragraph
+                        && (caret == Some(first) || source_line.trim() == source_line)
                         && !edits
                             .iter()
                             .any(|(from, to, _, _)| start < *to && end > *from)
@@ -864,6 +865,7 @@ impl BodyList {
                         let item = (display == StyledRow::ParsedListItem)
                             .then(|| first - document.row(start));
                         render_parsed_row(block, &compose.folder, markup, colors, source, item)
+                            .w(compose_body_width(window))
                     };
                     painted.when(gap, |row| row.pt_2()).into_any_element()
                 }

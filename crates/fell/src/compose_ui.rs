@@ -622,7 +622,6 @@ pub struct ComposeView {
     recipient_errors: [Option<RecipientError>; 3],
     recipient_selection: Option<Range<usize>>,
     recipient_heights: [recipient_rows::RowHeight; 3],
-    styled_cache: Option<(StyledBodyKey, gpui::Entity<CachedStyledBody>)>,
     body_list: body_list::BodyList,
     frames: Option<crate::frame_log::SharedFrameLog>,
     theme: ThemeKind,
@@ -701,40 +700,6 @@ pub struct ComposeView {
     send_detail_scroll: gpui::ScrollHandle,
 }
 
-#[derive(PartialEq)]
-struct StyledBodyKey {
-    draft_id: SharedString,
-    revision: u64,
-    hunk: Option<u64>,
-    colors: Palette,
-    family: String,
-    text_px: f32,
-}
-
-struct CachedStyledBody {
-    compose: gpui::WeakEntity<ComposeView>,
-    colors: Palette,
-    family: String,
-}
-
-impl Render for CachedStyledBody {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.compose
-            .update(cx, |compose, cx| {
-                let snap = compose
-                    .hub
-                    .with_session(compose.draft_id.as_ref(), |session| session.snapshot());
-                snap.map(|snap| {
-                    compose
-                        .body_area(&snap, self.colors, &self.family, cx)
-                        .into_any_element()
-                })
-                .unwrap_or_else(|| div().into_any_element())
-            })
-            .unwrap_or_else(|_| div().into_any_element())
-    }
-}
-
 impl ComposeView {
     pub fn new(
         hub: Arc<DraftHub>,
@@ -779,7 +744,6 @@ impl ComposeView {
             recipient_errors: Default::default(),
             recipient_selection: None,
             recipient_heights: Default::default(),
-            styled_cache: None,
             body_list: body_list::BodyList::default(),
             frames: crate::frame_log::FrameLog::from_env(),
             theme: ThemeKind::Dark,
@@ -3556,38 +3520,6 @@ impl ComposeView {
         family: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let body =
-            if !self.raw && self.field != Field::Body && self.identity_display.footer().is_none() {
-                let key = StyledBodyKey {
-                    draft_id: self.draft_id.clone(),
-                    revision: snap.revision,
-                    hunk: self.focused_hunk,
-                    colors,
-                    family: family.to_owned(),
-                    text_px: self.ui_px,
-                };
-                if self
-                    .styled_cache
-                    .as_ref()
-                    .is_none_or(|(previous, _)| *previous != key)
-                {
-                    let compose = cx.weak_entity();
-                    let view = cx.new(|_| CachedStyledBody {
-                        compose,
-                        colors,
-                        family: family.to_owned(),
-                    });
-                    self.styled_cache = Some((key, view));
-                }
-                let view = self.styled_cache.as_ref().unwrap().1.clone();
-                let mut style = div().flex_1().min_h_0().min_w_0();
-                gpui::AnyView::from(view)
-                    .cached(style.style().clone())
-                    .into_any_element()
-            } else {
-                self.styled_cache = None;
-                self.body_area(snap, colors, family, cx).into_any_element()
-            };
         let mut column = div()
             .flex()
             .flex_col()
@@ -3617,7 +3549,7 @@ impl ComposeView {
                     .child(notice.clone()),
             );
         }
-        column.child(body)
+        column.child(self.body_area(snap, colors, family, cx))
     }
 
     fn body_area(
@@ -10776,6 +10708,28 @@ mod tests {
         let hub = std::sync::Arc::new(DraftHub::new());
         hub.insert(session);
         (root, folder, hub)
+    }
+
+    #[test]
+    fn the_virtualized_body_stays_visible_while_editing_the_header() {
+        let (_root, folder, hub) = compose_review_fixture("Draft\n\n4. First\n5. Second\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.start_editing();
+            view.editor.row = 0;
+            view
+        });
+        let marker = "compose-styled-marker-5.";
+        assert!(cx.debug_bounds(marker).is_some());
+
+        view.update(cx, |view, cx| {
+            view.focus_header(super::Field::To);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds(marker).is_some());
     }
 
     #[test]
