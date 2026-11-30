@@ -80,6 +80,7 @@ fn run(root: &Path) {
             fell_mcp: MCP.into(),
             store: Some(db),
             rules: "Only the user sends mail.".into(),
+            supervisor: None,
         },
     )
     .unwrap();
