@@ -433,6 +433,7 @@ impl BodyList {
         }
 
         let editor = &compose.editor;
+        let selection = registers::Selection::visual(editor);
         let previous_top = self.list.logical_scroll_top();
         let mut previous_caret = state.caret;
         let mut top_row = state
@@ -496,7 +497,11 @@ impl BodyList {
                     .iter()
                     .any(|(from, to, _, _)| start < *to && end > *from);
                 let edit_whole_block = inactive == StyledRow::ParsedBlock
-                    && (touched || caret.is_some_and(|row| (first..next_line).contains(&row)));
+                    && (touched
+                        || caret.is_some_and(|row| (first..next_line).contains(&row))
+                        || selection.is_some_and(|selection| {
+                            selection.touches_rows(first, next_line - first)
+                        }));
                 if edit_whole_block {
                     chunk_size = chunk_size.min(PARAGRAPH_LINES_PER_ITEM);
                 }
@@ -509,13 +514,15 @@ impl BodyList {
                     if has_caret {
                         caret_item = Some(rows.len());
                     }
+                    let selected =
+                        selection.is_some_and(|selection| selection.touches_rows(chunk, count));
                     rows.push(Row::Styled {
                         index,
                         first: chunk,
                         count,
                         display: if edit_whole_block
                             || touched
-                            || has_caret && (count > 1 || !paragraph)
+                            || (has_caret || selected) && (count > 1 || !paragraph)
                         {
                             StyledRow::Source
                         } else {
@@ -712,6 +719,7 @@ impl BodyList {
                 line_styles: Some(&compose.body_list.styles),
                 interactive: true,
                 follow_caret: follow || retry,
+                selection,
             };
             let row = match rows[index] {
                 Row::Raw(row) => {
@@ -734,8 +742,21 @@ impl BodyList {
                         && paint.signature_swap.is_none() =>
                 {
                     let line = editor.lines[row].clone();
-                    row_clicks(div().h(px(8.)).cursor_text(), view.clone(), row, line)
-                        .into_any_element()
+                    let selected = selection.is_some_and(|selection| {
+                        selection
+                            .selected_columns(row, line.chars().count())
+                            .is_some()
+                    });
+                    row_clicks(
+                        div()
+                            .h(px(8.))
+                            .cursor_text()
+                            .when(selected, |row| row.bg(rgb(colors.selection))),
+                        view.clone(),
+                        row,
+                        line,
+                    )
+                    .into_any_element()
                 }
                 Row::Blank(row) => {
                     let paint = SourcePaint { row, ..paint };

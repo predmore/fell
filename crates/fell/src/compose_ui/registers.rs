@@ -1,0 +1,525 @@
+//! Vim-style compose registers. Ranges are in source characters, so a
+//! folded marker or a soft wrap has no effect on what gets yanked.
+
+use super::{Editor, Mode, Put, byte_index};
+
+type Position = (usize, usize);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Register {
+    Characterwise(String),
+    Linewise(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Selection {
+    Characters { start: Position, end: Position },
+    Lines { first: usize, last: usize },
+}
+
+impl Selection {
+    pub(super) fn visual(editor: &Editor) -> Option<Self> {
+        let anchor = editor.anchor.filter(|_| editor.mode == Mode::Visual)?;
+        let head = (editor.row, editor.col);
+        let (start, end) = (anchor.min(head), anchor.max(head));
+        Some(if editor.visual_line {
+            Self::Lines {
+                first: start.0,
+                last: end.0,
+            }
+        } else {
+            Self::Characters {
+                start,
+                end: advance(&editor.lines, end),
+            }
+        })
+    }
+
+    pub(super) fn touches_rows(self, first: usize, count: usize) -> bool {
+        let (start, end) = match self {
+            Self::Lines { first, last } => (first, last + 1),
+            Self::Characters { start, end } => (start.0, end.0 + usize::from(end.1 > 0)),
+        };
+        start < first + count && first < end
+    }
+
+    pub(super) fn selected_columns(self, row: usize, len: usize) -> Option<std::ops::Range<usize>> {
+        match self {
+            Self::Lines { first, last } if (first..=last).contains(&row) => Some(0..len + 1),
+            Self::Characters { start, end } if (start.0..=end.0).contains(&row) => {
+                let first = if row == start.0 { start.1 } else { 0 };
+                let last = if row == end.0 { end.1 } else { len + 1 };
+                (first < last).then_some(first..last)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn start(self) -> Position {
+        match self {
+            Self::Characters { start, .. } => start,
+            Self::Lines { first, .. } => (first, 0),
+        }
+    }
+
+    pub(super) fn yank(self, lines: &[String]) -> Register {
+        match self {
+            Self::Lines { first, last } => Register::Linewise(lines[first..=last].to_vec()),
+            Self::Characters { start, end } if start.0 == end.0 => {
+                let line = &lines[start.0];
+                Register::Characterwise(
+                    line[byte_index(line, start.1)..byte_index(line, end.1)].to_owned(),
+                )
+            }
+            Self::Characters { start, end } => {
+                let head = &lines[start.0];
+                let tail = &lines[end.0];
+                let mut value = head[byte_index(head, start.1)..].to_owned();
+                for line in &lines[start.0 + 1..end.0] {
+                    value.push('\n');
+                    value.push_str(line);
+                }
+                value.push('\n');
+                value.push_str(&tail[..byte_index(tail, end.1)]);
+                Register::Characterwise(value)
+            }
+        }
+    }
+
+    pub(super) fn delete(self, editor: &mut Editor) {
+        editor.anchor = None;
+        editor.mode = Mode::Normal;
+        match self {
+            Self::Lines { first, last } => {
+                editor.lines.drain(first..=last);
+                editor.row = first;
+                editor.col = 0;
+                editor.clamp();
+                editor.col = first_nonblank(&editor.lines[editor.row]);
+            }
+            Self::Characters { start, end } => {
+                let head = &editor.lines[start.0];
+                let tail = &editor.lines[end.0];
+                let mut joined = head[..byte_index(head, start.1)].to_owned();
+                joined.push_str(&tail[byte_index(tail, end.1)..]);
+                editor.lines.splice(start.0..=end.0, [joined]);
+                (editor.row, editor.col) = start;
+                clamp_normal(editor);
+            }
+        }
+        editor.preferred = editor.col;
+    }
+}
+
+pub(super) fn first_nonblank(line: &str) -> usize {
+    line.chars()
+        .position(|ch| !matches!(ch, ' ' | '\t'))
+        .unwrap_or(0)
+}
+
+fn advance(lines: &[String], (row, col): Position) -> Position {
+    let end = lines[row].chars().count();
+    if col >= end && row + 1 < lines.len() {
+        (row + 1, 0)
+    } else {
+        (row, col.saturating_add(1).min(end))
+    }
+}
+
+pub(super) fn clamp_normal(editor: &mut Editor) {
+    editor.clamp();
+    editor.col = editor
+        .col
+        .min(editor.lines[editor.row].chars().count().saturating_sub(1));
+}
+
+pub(super) fn put(
+    editor: &mut Editor,
+    register: &Register,
+    direction: Put,
+    count: usize,
+    selection: Option<Selection>,
+) {
+    editor.anchor = None;
+    editor.mode = Mode::Normal;
+    if let Some(Selection::Lines { first, last }) = selection {
+        let lines = match register {
+            Register::Linewise(lines) => lines.clone(),
+            Register::Characterwise(text) => text.split('\n').map(str::to_owned).collect(),
+        };
+        editor
+            .lines
+            .splice(first..=last, (0..count).flat_map(|_| lines.iter().cloned()));
+        editor.row = first;
+        editor.col = first_nonblank(&editor.lines[first]);
+    } else {
+        let mut insert_at = editor.col;
+        if let Some(selection) = selection {
+            insert_at = selection.start().1;
+            selection.delete(editor);
+        }
+        match register {
+            Register::Linewise(lines) => {
+                if selection.is_some() {
+                    let line = &editor.lines[editor.row];
+                    let (head, tail) = line.split_at(byte_index(line, insert_at));
+                    let chunks = [head.to_owned()]
+                        .into_iter()
+                        .chain((0..count).flat_map(|_| lines.iter().cloned()))
+                        .chain([tail.to_owned()]);
+                    editor
+                        .lines
+                        .splice(editor.row..=editor.row, chunks.collect::<Vec<_>>());
+                    editor.row += 1;
+                } else {
+                    let row = editor.row + usize::from(direction == Put::After);
+                    editor
+                        .lines
+                        .splice(row..row, (0..count).flat_map(|_| lines.iter().cloned()));
+                    editor.row = row;
+                }
+                editor.col = first_nonblank(&editor.lines[editor.row]);
+            }
+            Register::Characterwise(text) => {
+                let line_length = editor.lines[editor.row].chars().count();
+                let after = selection.is_none() && direction == Put::After && line_length > 0;
+                editor.col = insert_at
+                    .saturating_add(usize::from(after))
+                    .min(line_length);
+                let start = (editor.row, editor.col);
+                editor.insert_text(&text.repeat(count));
+                if editor.row != start.0 {
+                    (editor.row, editor.col) = start;
+                } else {
+                    editor.col = editor.col.saturating_sub(1);
+                }
+            }
+        }
+    }
+    editor.preferred = editor.col;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    Default,
+    Unnamed,
+    Clipboard,
+    Primary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Operator {
+    Yank,
+    Delete,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Pending {
+    pub operator: Operator,
+    pub source: Source,
+    pub count: usize,
+    pub g: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Repeat {
+    pub source: Source,
+    pub put: Put,
+    pub count: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Registers {
+    pub unnamed: Option<Register>,
+    pub clipboard_at_write: Option<gpui::ClipboardItem>,
+    pub pending: Option<Pending>,
+    pub naming: bool,
+    pub source: Option<Source>,
+    pub last_put: Option<Repeat>,
+    pub last_visual_put: Option<VisualRepeat>,
+}
+
+impl Registers {
+    pub fn cancel_keys(&mut self) {
+        self.pending = None;
+        self.naming = false;
+        self.source = None;
+    }
+
+    pub fn record_put(&mut self, repeat: Repeat, selected: Option<Selection>) {
+        self.last_put = selected.is_none().then_some(repeat);
+        self.last_visual_put = selected.map(|selection| VisualRepeat::new(selection, repeat.put));
+    }
+
+    pub fn break_repeat(&mut self) {
+        self.last_put = None;
+        self.last_visual_put = None;
+    }
+
+    pub fn internal(
+        &self,
+        source: Source,
+        clipboard: &Option<gpui::ClipboardItem>,
+    ) -> Option<&Register> {
+        if source == Source::Unnamed
+            || (source == Source::Default && self.clipboard_at_write == *clipboard)
+        {
+            self.unnamed.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn operator_selection(
+    editor: &Editor,
+    operator: Operator,
+    motion: &str,
+    count: usize,
+) -> Option<Selection> {
+    let start = (editor.row, editor.col);
+    let len = editor.lines[editor.row].chars().count();
+    let last = editor.lines.len() - 1;
+    let row = match motion {
+        "y" if operator == Operator::Yank => Some(editor.row.saturating_add(count - 1)),
+        "d" if operator == Operator::Delete => Some(editor.row.saturating_add(count - 1)),
+        "j" | "down" => Some(editor.row.saturating_add(count)),
+        "k" | "up" => Some(editor.row.saturating_sub(count)),
+        "G" => Some(last),
+        "gg" => Some(count - 1),
+        _ => None,
+    };
+    if let Some(row) = row {
+        let row = row.min(last);
+        if row == editor.row && matches!(motion, "j" | "down" | "k" | "up") {
+            return None;
+        }
+        return Some(Selection::Lines {
+            first: editor.row.min(row),
+            last: editor.row.max(row),
+        });
+    }
+    let end = match motion {
+        "h" | "left" => (editor.row, editor.col.saturating_sub(count)),
+        "l" | "right" | "x" => (editor.row, editor.col.saturating_add(count).min(len)),
+        "0" => (editor.row, 0),
+        "^" => (editor.row, first_nonblank(&editor.lines[editor.row])),
+        "$" => {
+            let row = editor.row.saturating_add(count - 1).min(last);
+            (row, editor.lines[row].chars().count())
+        }
+        "w" | "b" => {
+            let mut end = start;
+            for _ in 0..count {
+                let next = word(&editor.lines, end, motion == "w");
+                if next == end {
+                    break;
+                }
+                end = next;
+            }
+            if motion == "w" && end.0 > start.0 && end.1 == 0 {
+                if count == 1 {
+                    (start.0, len)
+                } else if start.1 <= first_nonblank(&editor.lines[start.0]) {
+                    return Some(Selection::Lines {
+                        first: start.0,
+                        last: end.0 - 1,
+                    });
+                } else {
+                    (end.0 - 1, editor.lines[end.0 - 1].chars().count())
+                }
+            } else {
+                end
+            }
+        }
+        _ => return None,
+    };
+    (start != end).then(|| Selection::Characters {
+        start: start.min(end),
+        end: start.max(end),
+    })
+}
+
+/// Vim's small-word motions use runs of keyword characters or punctuation.
+/// Empty lines are stops of their own.
+pub(super) fn word(lines: &[String], (row, col): Position, forward: bool) -> Position {
+    fn class(ch: char) -> u8 {
+        if ch.is_whitespace() {
+            0
+        } else if ch.is_alphanumeric() || ch == '_' {
+            1
+        } else {
+            2
+        }
+    }
+    let line: Vec<_> = lines[row].chars().map(class).collect();
+    if forward {
+        let mut next = col.min(line.len());
+        if let Some(&at) = line.get(next)
+            && at > 0
+        {
+            while line.get(next) == Some(&at) {
+                next += 1;
+            }
+        }
+        while line.get(next) == Some(&0) {
+            next += 1;
+        }
+        if next < line.len() {
+            return (row, next);
+        }
+        for (row, line) in lines.iter().enumerate().skip(row + 1) {
+            let col = first_nonblank(line);
+            if col != 0
+                || line.is_empty()
+                || line.chars().next().is_some_and(|ch| !ch.is_whitespace())
+            {
+                return (row, col);
+            }
+        }
+        (row, line.len())
+    } else {
+        let mut current = row;
+        let mut next = col.min(line.len());
+        let mut line = line;
+        while next == 0 {
+            if current == 0 {
+                return (0, 0);
+            }
+            current -= 1;
+            line = lines[current].chars().map(class).collect();
+            next = line.len();
+            if next == 0 {
+                return (current, 0);
+            }
+        }
+        next -= 1;
+        while next > 0 && line[next] == 0 {
+            next -= 1;
+        }
+        let at = line[next];
+        while next > 0 && line[next - 1] == at {
+            next -= 1;
+        }
+        (current, next)
+    }
+}
+
+/// Vim 9.1's dot after a visual put repeats the deletion of its visual
+/// range. With visual P it keeps the unnamed register, just like the put.
+#[derive(Clone, Copy)]
+pub(super) struct VisualRepeat {
+    pub keep: bool,
+    rows: usize,
+    last_col: usize,
+    linewise: bool,
+}
+
+impl VisualRepeat {
+    fn new(selection: Selection, put: Put) -> Self {
+        let (rows, last_col, linewise) = match selection {
+            Selection::Lines { first, last } => (last - first, 0, true),
+            Selection::Characters { start, end } if start.0 == end.0 => (0, end.1 - start.1, false),
+            Selection::Characters { start, end } => (end.0 - start.0, end.1, false),
+        };
+        Self {
+            keep: put == Put::Before,
+            rows,
+            last_col,
+            linewise,
+        }
+    }
+
+    pub fn selection(self, editor: &Editor) -> Selection {
+        let last = editor.lines.len() - 1;
+        let row = editor.row.saturating_add(self.rows).min(last);
+        let start = (editor.row, editor.col);
+        if self.linewise {
+            Selection::Lines {
+                first: editor.row,
+                last: row,
+            }
+        } else {
+            let len = editor.lines[row].chars().count();
+            let col = if self.rows == 0 {
+                editor.col.saturating_add(self.last_col).min(len)
+            } else if row - editor.row < self.rows {
+                len
+            } else {
+                self.last_col.min(len)
+            };
+            Selection::Characters {
+                start,
+                end: (row, col),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_counted_linewise_put_lands_on_the_first_nonblank_character() {
+        let mut editor = Editor::from_body("  aaaa\n  bbbb\n  cccc\n");
+        editor.col = 3;
+        let selection = operator_selection(&editor, Operator::Yank, "y", 1).unwrap();
+        let register = selection.yank(&editor.lines);
+        editor.row = 1;
+
+        put(&mut editor, &register, Put::After, 2, None);
+
+        assert_eq!(editor.text(), "  aaaa\n  bbbb\n  aaaa\n  aaaa\n  cccc\n");
+        assert_eq!((editor.row, editor.col), (2, 2));
+    }
+
+    #[test]
+    fn a_multi_line_characterwise_put_lands_on_its_first_inserted_character() {
+        let mut editor = Editor::from_body("abcd\n  efgh\nijkl\n");
+        editor.anchor = Some((0, 1));
+        editor.mode = Mode::Visual;
+        editor.row = 1;
+        editor.col = 1;
+        let selected = Selection::visual(&editor).unwrap();
+        let register = selected.yank(&editor.lines);
+        assert_eq!(register, Register::Characterwise("bcd\n  ".into()));
+
+        put(&mut editor, &register, Put::After, 1, None);
+
+        assert_eq!(editor.text(), "abcd\n  bcd\n  efgh\nijkl\n");
+        assert_eq!((editor.row, editor.col), (1, 2));
+    }
+
+    #[test]
+    fn visual_linewise_delete_keeps_one_empty_line_and_a_linewise_register() {
+        let mut editor = Editor::from_body("whole draft\n");
+        let selected = Selection::Lines { first: 0, last: 0 };
+        let register = selected.yank(&editor.lines);
+        selected.delete(&mut editor);
+        assert_eq!(editor.lines, [""]);
+        assert_eq!(register, Register::Linewise(vec!["whole draft".into()]));
+        put(&mut editor, &register, Put::After, 1, None);
+        assert_eq!(editor.lines, ["", "whole draft"]);
+    }
+
+    #[test]
+    fn visual_end_of_line_includes_the_break_and_dot_reuses_the_shape() {
+        let mut editor = Editor::from_body("abc\ndef\nghi\n");
+        editor.anchor = Some((0, 1));
+        editor.mode = Mode::Visual;
+        editor.col = 3;
+        let selected = Selection::visual(&editor).unwrap();
+        assert_eq!(
+            selected.yank(&editor.lines),
+            Register::Characterwise("bc\n".into())
+        );
+        let repeat = VisualRepeat::new(selected, Put::After);
+        selected.delete(&mut editor);
+        assert_eq!(editor.lines, ["adef", "ghi"]);
+        assert_eq!(
+            repeat.selection(&editor).yank(&editor.lines),
+            Register::Characterwise("def\n".into())
+        );
+    }
+}
