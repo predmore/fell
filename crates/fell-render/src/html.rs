@@ -1494,6 +1494,10 @@ pub(crate) fn source_table_is_data(node: ego_tree::NodeRef<'_, Node>, depth: u32
 
 fn data_table_with_spans(mut rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or_default();
+    // A title cell can span the whole table even when its colspan is larger.
+    for cell in rows.iter_mut().flatten() {
+        cell.colspan = cell.colspan.min(columns);
+    }
     let cells: usize = rows.iter().map(Vec::len).sum();
     let slots = |row: &[Cell]| row.iter().map(|cell| cell.colspan).sum::<usize>();
     if rows.iter().any(|row| slots(row) > columns)
@@ -2773,6 +2777,27 @@ mod tests {
             panic!("{:?}", doc.blocks);
         };
         assert_eq!(blocks.len(), 1);
+    }
+
+    #[test]
+    fn an_oversized_table_title_keeps_the_native_grid() {
+        let doc = html_to_document(concat!(
+            "<table><tr><td colspan='6'>Order summary</td></tr>",
+            "<tr><td>Rope</td><td>$15</td></tr></table>",
+        ));
+        let [Block::Table { rows, align, .. }] = doc.blocks.as_slice() else {
+            panic!("expected a two-column table, got {:?}", doc.blocks);
+        };
+        assert_eq!(align.len(), 2);
+        let [title, item] = rows.as_slice() else {
+            panic!("expected the title and item rows, got {rows:?}");
+        };
+        assert_eq!(title.len(), 2);
+        assert_eq!(cell_text(&title[0]), "Order summary");
+        assert!(title[1].is_empty());
+        assert_eq!(item.len(), 2);
+        assert_eq!(cell_text(&item[0]), "Rope");
+        assert_eq!(cell_text(&item[1]), "$15");
     }
 
     #[test]
