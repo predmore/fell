@@ -306,6 +306,7 @@ impl Editor {
 struct QuoteReveal {
     from: f32,
     to: f32,
+    duration: Duration,
     transition: Transition,
 }
 
@@ -426,6 +427,9 @@ pub struct ComposeView {
     /// The open panel's natural height, measured as it paints, so a reveal
     /// knows how far to grow.
     quote_height: std::rc::Rc<std::cell::Cell<f32>>,
+    /// How far open the quote panel was last drawn, so a toggle mid-way
+    /// reverses from what is on screen.
+    quote_drawn: std::cell::Cell<f32>,
     focus: FocusHandle,
     leader: Option<LeaderGroup>,
     which_timer: Option<gpui::Task<()>>,
@@ -564,6 +568,7 @@ impl ComposeView {
             quote_glide: None,
             quote_reveal: None,
             quote_height: std::rc::Rc::default(),
+            quote_drawn: std::cell::Cell::new(0.),
             focus: cx.focus_handle(),
             leader: None,
             keymap: crate::keymap::Keymap::default(),
@@ -844,6 +849,9 @@ impl ComposeView {
             return false;
         }
         self.motion = next;
+        if !next.enabled() {
+            self.quote_reveal = None;
+        }
         true
     }
 
@@ -2443,6 +2451,13 @@ impl Render for ComposeView {
             .unwrap_or_else(|| "Liberation Sans".into());
         let wide = window.viewport_size().width > px(640.);
         let now = Instant::now();
+        if let Some(reveal) = &mut self.quote_reveal
+            && self.quote_height.get() < 0.
+        {
+            // Not measured yet: this frame lays the quote out unseen, and
+            // the reveal starts from the next.
+            reveal.transition = Transition::new(now, reveal.duration);
+        }
         if self.quote_reveal.is_some_and(|reveal| reveal.running(now)) {
             window.request_animation_frame();
         } else {
@@ -3137,11 +3152,12 @@ impl ComposeView {
                 // editor above gives up or takes back the same space.
                 Some(reveal) => {
                     let fraction = reveal.fraction(now);
+                    self.quote_drawn.set(fraction);
                     div()
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .h(px(self.quote_height.get() * fraction))
+                        .h(px(self.quote_height.get().max(0.) * fraction))
                         .opacity(fraction)
                         .child(content)
                 }
@@ -3172,6 +3188,7 @@ impl ComposeView {
     }
 
     /// How far the quote panel is open: 0 shut, 1 open.
+    #[cfg(test)]
     fn quote_fraction(&self, now: Instant) -> f32 {
         match self.quote_reveal {
             Some(reveal) if reveal.running(now) => reveal.fraction(now),
@@ -3188,10 +3205,16 @@ impl ComposeView {
         self.quote_glide = None;
         if quoted {
             let now = Instant::now();
-            let from = self.quote_fraction(now);
+            let from = if self.quote_reveal.is_some_and(|reveal| reveal.running(now)) {
+                self.quote_drawn.get()
+            } else {
+                f32::from(u8::from(self.quote_open))
+            };
             self.quote_open = !self.quote_open;
             if self.quote_open && from == 0. {
                 self.quote_scroll = gpui::ScrollHandle::new();
+                // Measure this quote before it starts to grow.
+                self.quote_height.set(-1.);
             }
             let (to, duration) = if self.quote_open {
                 (1., motion::SLIDE)
@@ -3204,6 +3227,7 @@ impl ComposeView {
                 .map(|transition| QuoteReveal {
                     from,
                     to,
+                    duration,
                     transition,
                 });
             self.status = if self.quote_open {
@@ -9883,6 +9907,7 @@ Original detail
                 ..reveal
             });
             let drawn = view.quote_fraction(Instant::now());
+            view.quote_drawn.set(drawn);
             view.toggle_quote();
             assert!(!view.quote_open);
             let closing = view.quote_reveal.expect("closing eases");
