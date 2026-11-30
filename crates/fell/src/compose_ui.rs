@@ -20,7 +20,7 @@ use fell_core::compose::{
 use fell_core::{AccountId, MailBackend};
 use gpui::{
     Context, FocusHandle, FontWeight, KeyDownEvent, Pixels, RenderImage, SharedString,
-    StatefulInteractiveElement, Window, deferred, div, img, prelude::*, px, rgb, rgba,
+    StatefulInteractiveElement, Window, deferred, div, img, prelude::*, px, rems, rgb, rgba,
 };
 use image::Frame;
 use smallvec::SmallVec;
@@ -3086,16 +3086,45 @@ impl Render for ComposeView {
             .as_ref()
             .and_then(|theme| theme.mono_family.clone());
         let can_pick_from = can_pick_from && lock.is_none();
-        let from_width = identity::header_width(window.viewport_size().width, window.rem_size());
+        let title = if snap.send_requested_by.is_some() {
+            "Review and send"
+        } else {
+            "Compose"
+        };
+        let attribution = snap
+            .send_requested_by
+            .as_deref()
+            .map(|agent| format!("asked by {}", agent_label(agent)));
+        let (header_layout, attribution) = identity::header_layout(
+            window,
+            title,
+            attribution.as_deref(),
+            self.ui_px,
+            &ui_family,
+            can_pick_from,
+        );
         let from_label = self.identity_display.label(
             recipient_theme,
             window,
-            from_width,
+            header_layout,
             self.ui_px,
             &ui_family,
             can_pick_from,
         );
         let from_picker = self.identity_picker_view(recipient_theme, &ui_family, window, cx);
+        let from_backdrop = self
+            .from_picker
+            .as_ref()
+            .filter(|picker| picker.active())
+            .map(|_| {
+                div().absolute().inset_0().occlude().on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_identity_picker();
+                        cx.notify();
+                    }),
+                )
+            });
         let feedback = feedback.map(|feedback| {
             send_feedback_view(feedback, self.send_panel, &self.send_detail_scroll, colors)
         });
@@ -3135,7 +3164,18 @@ impl Render for ComposeView {
                     .size_0(),
                 )
             })
-            .child(header(&snap, from_label, from_width, colors, can_pick_from, cx).flex_shrink_0())
+            .child(
+                header(
+                    title,
+                    attribution,
+                    from_label,
+                    header_layout,
+                    colors,
+                    can_pick_from,
+                    cx,
+                )
+                .flex_shrink_0(),
+            )
             // Everything between the header and the Attachments divider:
             // the HTML preview panel covers exactly this, so it never ends
             // partway into a row below.
@@ -3168,6 +3208,7 @@ impl Render for ComposeView {
                         self.preview
                             .then(|| preview_panel(&snap, colors, self.ui_px)),
                     )
+                    .children(from_picker.map(deferred))
                     .children(which.map(|(group, opacity)| {
                         deferred(
                             which_key(
@@ -3224,7 +3265,7 @@ impl Render for ComposeView {
                 })
             }))
             .children(self.preview.then(|| preview_scrim(colors)))
-            .children(from_picker)
+            .children(from_backdrop)
             .when_some(self.frames.clone(), |root, frames| {
                 frames.borrow_mut().built(std::time::Instant::now());
                 let prepaint = frames.clone();
@@ -4166,9 +4207,10 @@ impl PreparedSend {
 }
 
 fn header(
-    snap: &Snapshot,
+    heading: &'static str,
+    attribution: Option<SharedString>,
     from_label: gpui::Div,
-    from_width: gpui::Pixels,
+    layout: identity::HeaderLayout,
     colors: Palette,
     can_pick_from: bool,
     cx: &mut Context<ComposeView>,
@@ -4179,22 +4221,23 @@ fn header(
         .flex_wrap()
         .gap_x_2()
         .min_w(px(0.))
-        .child(div().flex_shrink_0().font_weight(FontWeight(620.)).child(
-            if snap.send_requested_by.is_some() {
-                "Review and send"
-            } else {
-                "Compose"
-            },
-        ))
-        .children(snap.send_requested_by.as_ref().map(|agent| {
+        .child(
             div()
+                .min_w_0()
+                .font_weight(identity::HEADER_TITLE_WEIGHT)
+                .child(heading),
+        )
+        .children(attribution.map(|agent| {
+            div()
+                .whitespace_nowrap()
                 .text_color(rgb(colors.accent))
-                .child(format!("asked by {}", agent_label(agent)))
+                .child(agent)
         }));
     div()
         .flex()
         .justify_between()
-        .gap_3()
+        .gap(rems(identity::HEADER_GAP_REM))
+        .when(layout.stacked, |header| header.flex_col().gap_y_1())
         .px_4()
         .py_2()
         .bg(rgb(colors.panel))
@@ -4204,7 +4247,7 @@ fn header(
         .child(
             div()
                 .id("compose-from")
-                .w(from_width)
+                .w(layout.sender_width)
                 .flex_none()
                 .justify_end()
                 .min_w_0()
