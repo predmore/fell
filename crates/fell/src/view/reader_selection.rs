@@ -10,7 +10,8 @@ use gpui::{
 use super::{Inbox, Overlay, Pane, key_from};
 use crate::keymap::{self, Action, KeyId, SeqMatch};
 use crate::render::{
-    SelectionFind, SelectionMove as Move, SelectionOnScreen, VisualKind, VisualStart,
+    SelectionFind, SelectionMove as Move, SelectionObject, SelectionOnScreen, VisualKind,
+    VisualStart,
 };
 
 /// Space kept between the visual head's line and the reader's edges.
@@ -329,6 +330,20 @@ pub(crate) fn menu_text(theme: &crate::theme::Theme, hovered: bool) -> (u32, u32
     (readable(label), readable(theme.dimmed))
 }
 
+/// The one character a key typed, as the layout and Caps Lock give it, for
+/// a find's target or an object's name.
+fn typed_char(event: &KeyDownEvent) -> Option<char> {
+    let modifiers = event.keystroke.modifiers;
+    if modifiers.control || modifiers.platform {
+        return None;
+    }
+    let typed = event.keystroke.key_char.as_deref()?;
+    let mut chars = typed.chars();
+    chars
+        .next()
+        .filter(|ch| chars.next().is_none() && !ch.is_control())
+}
+
 /// A prefix typed in visual mode, waiting for the key that completes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VisualPending {
@@ -338,6 +353,8 @@ pub(super) enum VisualPending {
     G,
     /// `f`, `F`, `t` or `T`, waiting for its character.
     Find { forward: bool, till: bool },
+    /// `i` or `a`, waiting for the object.
+    Object { around: bool },
 }
 
 impl VisualPending {
@@ -346,6 +363,8 @@ impl VisualPending {
         match self {
             Self::None => "",
             Self::G => "g",
+            Self::Object { around: false } => "i",
+            Self::Object { around: true } => "a",
             Self::Find {
                 forward: true,
                 till: false,
@@ -512,7 +531,11 @@ impl Inbox {
         let Some(key) = key else {
             // A dead key composing the character a find or an object
             // waits for: keep waiting.
-            if matches!(pending, VisualPending::Find { .. }) && event.keystroke.key_char.is_none() {
+            if matches!(
+                pending,
+                VisualPending::Find { .. } | VisualPending::Object { .. }
+            ) && event.keystroke.key_char.is_none()
+            {
                 self.visual_pending = pending;
                 return true;
             }
@@ -524,17 +547,7 @@ impl Inbox {
         // any binding: `f` then Space finds a space. `Esc` drops it.
         if let VisualPending::Find { forward, till } = pending {
             let count = std::mem::take(&mut self.visual_count).max(1);
-            let typed = event
-                .keystroke
-                .key_char
-                .as_deref()
-                .filter(|_| !modifiers.control && !modifiers.platform)
-                .and_then(|typed| {
-                    let mut chars = typed.chars();
-                    chars.next().filter(|_| chars.next().is_none())
-                })
-                .filter(|ch| !ch.is_control());
-            let target = typed.or(match key {
+            let target = typed_char(event).or(match key {
                 KeyId::Char(target) => Some(target),
                 KeyId::Space => Some(' '),
                 _ => None,
@@ -556,6 +569,34 @@ impl Inbox {
                 }
             }
             if target.is_some() {
+                cx.notify();
+                return true;
+            }
+        }
+        // `i` or `a` then the object: `iw`, `a(`, `i"` and the rest.
+        if let VisualPending::Object { around } = pending {
+            // The leader takes its key first, even one that names an object.
+            let object = typed_char(event)
+                .or(match key {
+                    KeyId::Char(ch) => Some(ch),
+                    _ => None,
+                })
+                .and_then(SelectionObject::from_key)
+                .filter(|_| key != self.session.keymap.leader);
+            if let Some(object) = object {
+                let count = std::mem::take(&mut self.visual_count).max(1);
+                if let Some(line) = self.reader_selection.visual_object(object, around, count) {
+                    self.reveal_reader_line(line);
+                }
+                cx.notify();
+                return true;
+            }
+            // The leader, the palette and Ctrl keys (paging) drop the prefix
+            // and act as usual; any other key just drops it.
+            let passes = key == self.session.keymap.leader
+                || matches!(key, KeyId::Char(':') | KeyId::CtrlShiftP | KeyId::Ctrl(_));
+            if !passes {
+                self.visual_count = 0;
                 cx.notify();
                 return true;
             }
@@ -604,6 +645,9 @@ impl Inbox {
         let prefix = match key {
             // The count waits with it, for `5gg`, `3gj` and `2fe`.
             KeyId::Char('g') => Some(VisualPending::G),
+            KeyId::Char(object @ ('i' | 'a')) => Some(VisualPending::Object {
+                around: object == 'a',
+            }),
             KeyId::Char(find @ ('f' | 'F' | 't' | 'T')) => Some(VisualPending::Find {
                 forward: find.is_ascii_lowercase(),
                 till: find.eq_ignore_ascii_case(&'t'),
@@ -704,14 +748,14 @@ impl Inbox {
             KeyId::Char('y' | 'Y') if self.reader_selection.pressed() => {}
             KeyId::Char('y') => {
                 self.copy_reader_selection(cx);
-                self.reader_selection.end_visual();
+                self.reader_selection.end_visual_yanked();
             }
             // `Y` copies the selection's whole lines, as Vim's does.
             KeyId::Char('Y') => {
                 let before = self.reader_selection.visual_snapshot();
                 self.reader_selection.set_visual_kind(VisualKind::Line);
                 self.copy_reader_selection(cx);
-                self.reader_selection.end_visual();
+                self.reader_selection.end_visual_yanked();
                 // `gv` brings back the selection as it was, as in Vim.
                 if let Some(before) = before {
                     self.reader_selection.set_last_visual(before);

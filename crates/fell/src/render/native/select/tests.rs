@@ -1414,6 +1414,135 @@ fn a_find_that_fails_keeps_the_column() {
     );
 }
 
+/// Visual mode on one character: leaf `at`'s byte `offset`.
+fn place(window: &mut VisualTestContext, state: &ReaderSelection, at: usize, offset: usize) {
+    if state.visual().is_some() {
+        state.end_visual();
+    }
+    assert!(state.start_visual("message", whole()));
+    redraw(window);
+    let mut inner = state.0.borrow_mut();
+    let point = inner.point(at, offset);
+    let current = inner.current.as_mut().unwrap();
+    current.anchor = (point.clone(), point.clone());
+    current.head = point;
+}
+
+fn object(
+    window: &mut VisualTestContext,
+    state: &ReaderSelection,
+    key: char,
+    around: bool,
+    count: usize,
+) {
+    let object = Object::from_key(key).unwrap();
+    window.update(|_, _| {
+        state.visual_object(object, around, count);
+    });
+}
+
+#[test]
+fn word_objects_select_and_extend() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday, from the harbour.</p>");
+    place(&mut window, &state, 0, 6);
+    object(&mut window, &state, 'w', false, 1);
+    assert_eq!(state.text().as_deref(), Some("on"));
+    // Again: the blanks after it, then the next word.
+    object(&mut window, &state, 'w', false, 2);
+    assert_eq!(state.text().as_deref(), Some("on Monday"));
+    place(&mut window, &state, 0, 6);
+    object(&mut window, &state, 'w', true, 1);
+    assert_eq!(state.text().as_deref(), Some("on "));
+    place(&mut window, &state, 0, 9);
+    object(&mut window, &state, 'W', false, 1);
+    assert_eq!(state.text().as_deref(), Some("Monday,"));
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+}
+
+#[test]
+fn sentence_and_paragraph_objects() {
+    let (_app, mut window, state) =
+        reader("<p>First one. Second one here. Third.</p><p>Next paragraph.</p><p>Last.</p>");
+    place(&mut window, &state, 0, "First one. Sec".len());
+    object(&mut window, &state, 's', false, 1);
+    assert_eq!(state.text().as_deref(), Some("Second one here."));
+    place(&mut window, &state, 0, "First one. Sec".len());
+    object(&mut window, &state, 's', true, 1);
+    assert_eq!(state.text().as_deref(), Some("Second one here. "));
+    state.end_visual();
+    // `ip` takes whole lines; `2ip` takes the next paragraph too.
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    object(&mut window, &state, 'p', false, 2);
+    assert_eq!(state.visual(), Some(VisualKind::Line));
+    assert_eq!(
+        state.text().as_deref(),
+        Some("First one. Second one here. Third.\n\nNext paragraph.")
+    );
+    // Again: extends by the next paragraph.
+    object(&mut window, &state, 'p', false, 1);
+    assert!(state.text().unwrap().ends_with("\n\nLast."));
+}
+
+#[test]
+fn a_paragraph_object_inside_a_code_block_stops_at_blank_lines() {
+    let (_app, mut window, state) = reader("<pre>one\ntwo\n\nthree\n\nfour</pre>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    object(&mut window, &state, 'p', false, 1);
+    assert_eq!(state.text().as_deref(), Some("one\ntwo"));
+    state.end_visual();
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    object(&mut window, &state, 'p', true, 1);
+    assert_eq!(state.text().as_deref(), Some("one\ntwo\n\n"));
+}
+
+#[test]
+fn quote_objects_take_straight_and_curly_quotes_on_the_line() {
+    let (_app, mut window, state) =
+        reader("<p>She said “meet at the pier” and \"bring lanterns\" too.</p>");
+    place(&mut window, &state, 0, "She said “me".len());
+    object(&mut window, &state, '"', false, 1);
+    assert_eq!(state.text().as_deref(), Some("meet at the pier"));
+    // Again: with the quotes, and no blanks, as Vim's repeated `i"`.
+    object(&mut window, &state, '"', false, 1);
+    assert_eq!(state.text().as_deref(), Some("“meet at the pier”"));
+    // Before the quotes: the first pair after the head.
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, '"', true, 1);
+    assert_eq!(state.text().as_deref(), Some("“meet at the pier” "));
+}
+
+#[test]
+fn bracket_objects_nest_grow_and_cross_elements() {
+    let (_app, mut window, state) = reader("<pre>call(a, [b, (cd)], d) end</pre>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    let text = "call(a, [b, (cd)], d) end";
+    place(&mut window, &state, 0, text.find("(cd)").unwrap() + 1);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("cd"));
+    // Again: the next pair out.
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("a, [b, (cd)], d"));
+    place(&mut window, &state, 0, text.find('b').unwrap());
+    object(&mut window, &state, ']', true, 1);
+    assert_eq!(state.text().as_deref(), Some("[b, (cd)]"));
+    place(&mut window, &state, 0, text.find('b').unwrap());
+    object(&mut window, &state, 'b', true, 1);
+    assert_eq!(state.text().as_deref(), Some("(a, [b, (cd)], d)"));
+    // Outside any pair nothing is selected and the selection stays.
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, '{', false, 1);
+    assert_eq!(state.text().as_deref(), Some("c"));
+    // Across paragraphs.
+    let (_app, mut window, state) = reader("<p>(start here</p><p>end) after</p>");
+    place(&mut window, &state, 0, 2);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("start here\n\nend"));
+}
+
 #[test]
 fn a_text_ending_in_a_break_has_no_empty_line_after_it() {
     assert_eq!(source_line("a\nb\n", 4), 2..3);
@@ -1430,6 +1559,11 @@ fn a_text_ending_in_a_break_has_no_empty_line_after_it() {
     // Line 3 is "After.", not an empty line at the end of the code.
     moved(&mut window, &state, Move::ToLine, 3);
     assert_eq!(head_of(&state), (after, 0));
+    // `k` comes back to "two", and `G` goes to "After.".
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(head_of(&state), (0, "one\n".len()));
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    assert_eq!(head_of(&state).0, after);
 }
 
 #[test]
@@ -1474,6 +1608,224 @@ fn a_motion_that_cannot_move_keeps_the_line_end_column() {
     // `k` still keeps to the line's end after `$`, not the column of "c".
     moved(&mut window, &state, Move::Up, 1);
     assert_eq!(head_of(&state).1, text.find('\n').unwrap() - 1);
+}
+
+#[test]
+fn objects_follow_vim_in_direction_units_and_kind() {
+    // `$v4h2iw` extends back by a blank and a word.
+    let text = "one two three";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    place(&mut window, &state, 0, text.len() - 1);
+    moved(&mut window, &state, Move::Left, 4);
+    object(&mut window, &state, 'w', false, 2);
+    assert_eq!(state.text().as_deref(), Some("two three"));
+    // `Viw` is characterwise.
+    place(&mut window, &state, 0, 1);
+    state.set_visual_kind(VisualKind::Line);
+    object(&mut window, &state, 'w', false, 1);
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("one"));
+    // `isis` steps over the blanks between sentences.
+    let text = "One. Two. Three.";
+    let (_app, mut window, state) = reader(&format!("<p>{text}</p>"));
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, 's', false, 1);
+    object(&mut window, &state, 's', false, 1);
+    assert_eq!(state.text().as_deref(), Some("One. "));
+    // `ipip` adds the blank line after the paragraph.
+    let (_app, mut window, state) = reader("<pre>one\ntwo\n\nthree</pre>");
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, 'p', false, 1);
+    object(&mut window, &state, 'p', false, 1);
+    assert_eq!(state.text().as_deref(), Some("one\ntwo\n\n"));
+    // An empty pair has nothing inside: no object.
+    let (_app, mut window, state) = reader("<pre>(())</pre>");
+    place(&mut window, &state, 0, 1);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("("));
+    // A contraction before the quotes does not throw off the pair, and a
+    // count takes the quotes.
+    let text = "it's 'hi' now.";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    place(&mut window, &state, 0, text.find("hi").unwrap());
+    object(&mut window, &state, '\'', false, 1);
+    assert_eq!(state.text().as_deref(), Some("hi"));
+    place(&mut window, &state, 0, text.find("hi").unwrap());
+    object(&mut window, &state, '\'', false, 2);
+    assert_eq!(state.text().as_deref(), Some("'hi'"));
+}
+
+#[test]
+fn objects_at_line_edges_counts_and_anchors_follow_vim() {
+    // A quote object from a line's break neither panics nor selects.
+    let (_app, mut window, state) = reader("<pre>abc\nxyz</pre>");
+    place(&mut window, &state, 0, 3);
+    object(&mut window, &state, '"', false, 1);
+    assert_eq!(state.text().as_deref(), Some("\n"));
+    // `aw` takes no blanks from the next line, and `3aw` none before.
+    let (_app, mut window, state) = reader("<pre>one\n  two</pre>");
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, 'w', true, 1);
+    assert_eq!(state.text().as_deref(), Some("one"));
+    let (_app, mut window, state) = reader("<pre>   one two three</pre>");
+    place(&mut window, &state, 0, 3);
+    object(&mut window, &state, 'w', true, 3);
+    assert_eq!(state.text().as_deref(), Some("one two three"));
+    // A count takes an empty pair's outer pair, and quotes around nothing.
+    let (_app, mut window, state) = reader("<pre>(()) say \"\" now</pre>");
+    place(&mut window, &state, 0, 1);
+    object(&mut window, &state, '(', false, 2);
+    assert_eq!(state.text().as_deref(), Some("()"));
+    place(&mut window, &state, 0, "(()) say ".len());
+    object(&mut window, &state, '"', false, 2);
+    assert_eq!(state.text().as_deref(), Some("\"\""));
+    // From the closing quote back, the anchor on it stays.
+    let (_app, mut window, state) = reader("<pre>x \"abc\" y</pre>");
+    place(&mut window, &state, 0, "x \"abc".len());
+    moved(&mut window, &state, Move::Left, 1);
+    object(&mut window, &state, '"', false, 1);
+    assert_eq!(state.text().as_deref(), Some("abc\""));
+}
+
+#[test]
+fn v_starts_where_a_yank_or_a_click_left_the_cursor() {
+    let text = "one two three";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    place(&mut window, &state, 0, 4);
+    moved(&mut window, &state, Move::WordEnd, 1);
+    assert_eq!(state.text().as_deref(), Some("two"));
+    // A yank puts the cursor at the selection's start.
+    state.end_visual_yanked();
+    redraw(&mut window);
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    assert_eq!(head_of(&state), (0, 4));
+    // `Esc` leaves it at the head.
+    moved(&mut window, &state, Move::WordEnd, 1);
+    state.end_visual();
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    assert_eq!(head_of(&state), (0, 6));
+    state.end_visual();
+    // A click puts it where it lands.
+    let leaf = leaf_bounds(&state)[0];
+    let x = x_of(&mut window, &state, 0, 9);
+    click(&mut window, point(x + px(1.), leaf.top() + px(4.)), 1);
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    assert_eq!(head_of(&state), (0, 9));
+}
+
+#[test]
+fn quote_and_bracket_objects_match_vim_9_1() {
+    // Each case was checked against Vim 9.1 (`vim -Nu NONE`).
+    let text = "say \"one\" and \"two\"";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    let at = |needle: &str| text.find(needle).unwrap();
+    let cases: [(usize, bool, &str); 6] = [
+        // Between pairs: the text between the nearest quotes.
+        (at("and"), false, " and "),
+        (at("and"), true, "\" and \""),
+        // On a quote: pairs counted from the line's start.
+        (at("\" and"), false, "one"),
+        // Before any quote, and inside the last pair.
+        (0, false, "one"),
+        (at("two"), false, "two"),
+        (text.len() - 1, false, "two"),
+    ];
+    for (offset, around, copied) in cases {
+        place(&mut window, &state, 0, offset);
+        object(&mut window, &state, '"', around, 1);
+        assert_eq!(
+            state.text().as_deref(),
+            Some(copied),
+            "at {offset}, around {around}"
+        );
+    }
+    // After an apostrophe, Vim's count from the line's start pairs it.
+    let line = "it's 'hi' now.";
+    let quote =
+        |offset| text_motion::quote_object(line, 0..line.len(), offset, '\'', (false, false));
+    assert_eq!(quote(line.find(" '").unwrap() + 1), Some(3..5));
+    assert_eq!(quote(line.find("' ").unwrap()), None);
+    assert_eq!(quote(line.find('h').unwrap()), Some(6..8));
+    // Curly quotes, which Vim lacks: an opener and the next closer.
+    let line = "say “one” and “two”";
+    let at = |needle: &str| line.find(needle).unwrap();
+    let curly =
+        |offset| text_motion::quote_object(line, 0..line.len(), offset, '"', (false, false));
+    let two = at("two")..at("two") + 3;
+    assert_eq!(curly(at("and")), Some(two.clone()));
+    assert_eq!(curly(at("”")), Some(at("one")..at("one") + 3));
+    assert_eq!(curly(at("“two")), Some(two.clone()));
+    assert_eq!(curly(0), Some(at("one")..at("one") + 3));
+    assert_eq!(curly(line.len() - "”".len()), Some(two));
+    // A closer between letters is an apostrophe.
+    let line = "say ‘it’s fine’ now";
+    let inside = text_motion::quote_object(
+        line,
+        0..line.len(),
+        line.find("fine").unwrap(),
+        '\'',
+        (false, false),
+    );
+    assert_eq!(inside.map(|range| &line[range]), Some("it’s fine"));
+    // Brackets: inside, or else the first pair after the head on its line.
+    let text = "x (a) y (b) z";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("a"));
+    place(&mut window, &state, 0, text.find('y').unwrap());
+    object(&mut window, &state, '(', true, 1);
+    assert_eq!(state.text().as_deref(), Some("(b)"));
+    // After the last pair: no object, and the selection stays.
+    place(&mut window, &state, 0, text.len() - 1);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("z"));
+}
+
+#[test]
+fn final_round_edges_match_vim_9_1() {
+    // A caret past the line's end: no panic.
+    let line = "abc";
+    assert_eq!(
+        text_motion::quote_object(line, 0..3, 4, '"', (false, false)),
+        None
+    );
+    // `vlY` on one line: the cursor goes to the line's start.
+    let (_app, mut window, state) = reader("<pre>one two</pre>");
+    place(&mut window, &state, 0, 4);
+    moved(&mut window, &state, Move::Right, 1);
+    state.set_visual_kind(VisualKind::Line);
+    state.end_visual_yanked();
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    assert_eq!(head_of(&state), (0, 0));
+    // `vhi(` from the closing bracket: just the inside.
+    let (_app, mut window, state) = reader("<pre>x (abcd) y</pre>");
+    place(&mut window, &state, 0, "x (abcd".len());
+    moved(&mut window, &state, Move::Left, 1);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("abcd"));
+    // `vhaw` back from "w": the blanks take the word across the break.
+    let (_app, mut window, state) = reader("<pre>one\n  two</pre>");
+    place(&mut window, &state, 0, "one\n  t".len());
+    moved(&mut window, &state, Move::Left, 1);
+    object(&mut window, &state, 'w', true, 1);
+    assert_eq!(state.text().as_deref(), Some("one\n  tw"));
+}
+
+#[test]
+fn counted_sentences_scan_their_element_once() {
+    let text = "Word. ".repeat(20_000);
+    let (_app, mut window, state) = reader(&format!("<p>{}</p>", text.trim_end()));
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, 's', true, 10_000);
+    assert_eq!(
+        state.text().map(|text| text.len()),
+        Some(10_000 * "Word. ".len())
+    );
 }
 
 #[test]
@@ -3145,4 +3497,61 @@ fn a_right_click_in_empty_web_view_space_selects_nothing() {
     window.update(|window, cx| window.draw(cx).clear());
     assert_eq!(state.text(), None);
     assert!(!state.menu_open());
+}
+
+/// Runs `body` on its own thread, so a hang fails the test instead of
+/// blocking the run.
+fn finishes(body: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        body();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("hung"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("panicked: see above"),
+    }
+}
+
+/// Leaf `at`'s text as a test needs it, until the next draw.
+fn set_text(state: &ReaderSelection, at: usize, text: &str) {
+    state.0.borrow_mut().leaves[at].text = text.to_owned().into();
+}
+
+#[test]
+fn paragraph_objects_finish_on_a_closing_break_and_skip_empty_text() {
+    finishes(|| {
+        // The HTML pipeline trims an element's closing breaks, so the
+        // text is set here.
+        let cases = [
+            ("one\ntwo\n", false, "one\ntwo"),
+            ("one\ntwo\n", true, "one\ntwo"),
+            ("one\n\n", false, "one"),
+            ("one\n\n", true, "one\n\n"),
+            ("\n", false, "\n"),
+            ("\n", true, "\n"),
+        ];
+        let (_app, mut window, state) = reader("<p>One.</p><p>After.</p>");
+        for (text, around, copied) in cases {
+            place(&mut window, &state, 0, 0);
+            set_text(&state, 0, text);
+            object(&mut window, &state, 'p', around, 1);
+            assert_eq!(
+                state.text().as_deref(),
+                Some(copied),
+                "{text:?}, around {around}"
+            );
+        }
+        // `v3ap` on through an element with no text.
+        let (_app, mut window, state) = reader("<p>One.</p><p>Two.</p><p>Three.</p>");
+        place(&mut window, &state, 0, 0);
+        set_text(&state, 1, "");
+        object(&mut window, &state, 'p', true, 3);
+        let copied = state.text().unwrap_or_default();
+        assert!(
+            copied.starts_with("One.") && copied.ends_with("Three."),
+            "{copied:?}"
+        );
+    });
 }
