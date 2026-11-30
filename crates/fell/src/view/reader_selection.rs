@@ -137,15 +137,13 @@ impl Inbox {
     /// Copy the address of the message being read (or the thread's
     /// latest, from the list), including when the address is clipped in the header.
     pub(super) fn copy_sender_address(&mut self, cx: &mut Context<Self>) {
-        let Some(email) = self
+        let Some((email, notice)) = self
             .reader_copy_target()
-            .map(|message| message.email.trim().to_owned())
-            .filter(|email| !email.is_empty())
+            .and_then(|message| crate::present::address_copy(&message.email))
         else {
             self.nothing_to_copy("No message to copy an address from", cx);
             return;
         };
-        let notice = format!("Copied {email}");
         self.copy_text(email, notice, cx);
     }
 
@@ -401,16 +399,13 @@ impl Inbox {
 /// What the menu offers for a person or the subject under the pointer: a
 /// person's address alone or with their name, as a To line takes it; the
 /// subject whole.
-fn copy_rows(target: &CopyTarget) -> Vec<(&'static str, MenuItem)> {
+pub(super) fn copy_rows(target: &CopyTarget) -> Vec<(&'static str, MenuItem)> {
     match target {
         CopyTarget::Person { name, email } => {
-            let email = crate::present::display_safe(email);
-            let both = crate::present::name_and_address(name.as_deref(), &email);
+            let (address, notice) = crate::present::address_copy(email).unwrap_or_default();
+            let both = crate::present::name_and_address(name.as_deref(), &address);
             vec![
-                (
-                    "Copy address",
-                    MenuItem::CopyText(email.clone(), format!("Copied {email}")),
-                ),
+                ("Copy address", MenuItem::CopyText(address, notice)),
                 (
                     "Copy name and address",
                     MenuItem::CopyText(both.clone(), format!("Copied {both}")),

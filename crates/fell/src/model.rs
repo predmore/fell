@@ -1444,18 +1444,19 @@ impl Session {
                 std::iter::once(sender).chain(recipients)
             })
             .filter_map(|(name, email)| {
-                let email = email.trim();
+                // The picker shows, and copies, what every copy path does.
+                let email = present::copyable_address(email);
                 if email.is_empty() || !seen.insert(email.to_lowercase()) {
                     return None;
                 }
                 let title = name
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(email));
+                    .map(|name| present::display_safe(&present::one_line(name)))
+                    .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&email));
                 Some(PickerChoice {
-                    name: email.to_owned(),
-                    title: title.unwrap_or(email).to_owned(),
+                    title: title.clone().unwrap_or_else(|| email.clone()),
                     // A bare address is its own title.
-                    detail: title.map(|_| email.to_owned()),
+                    detail: title.map(|_| email.clone()),
+                    name: email,
                     date: None,
                     mark: None,
                     divider: false,

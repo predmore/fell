@@ -5974,8 +5974,11 @@ impl Inbox {
             self.motion.finish_empty_list_entry();
         }
         let search_changed = self.after_search_step(&step, searching, search_generation, cx);
-        if let Some(address) = step.copy_address {
-            let notice = format!("Copied {address}");
+        if let Some((address, notice)) = step
+            .copy_address
+            .as_deref()
+            .and_then(crate::present::address_copy)
+        {
             self.copy_text(address, notice, cx);
         }
         if search_editing
@@ -20745,6 +20748,74 @@ mod tests {
         forget_copies(&mut app);
         type_leader_chord(&mut app, inbox, "ys");
         check(&mut app, HEADER_SUBJECT, "space y s");
+    }
+
+    /// An address with a direction override copies, and is named in the
+    /// notice, the same way from every path: without the override.
+    #[test]
+    fn every_address_copy_path_drops_direction_overrides() {
+        let (mut app, inbox, _) = header_reader();
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                let message = &mut inbox.session.messages[0];
+                message.email = "ada\u{202e}@example.test".into();
+                let group = &mut message.recipients.as_mut().unwrap().groups[0];
+                group.addresses[0].email = "bea\u{202e}trice@example.test".into();
+                inbox.session.toggle_recipients(0);
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        let check = |app: &mut gpui::TestAppContext, expected: &str, path: &str| {
+            assert_eq!(clipboard_text(app).as_deref(), Some(expected), "{path}");
+            assert_eq!(read_primary(app).as_deref(), Some(expected), "{path}");
+            assert_eq!(notice(app, inbox), format!("Copied {expected}"), "{path}");
+        };
+
+        type_leader_chord(&mut app, inbox, "ya");
+        check(&mut app, "ada@example.test", "space y a");
+
+        type_leader_chord(&mut app, inbox, "yr");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("Beatrice Webb <beatrice@example.test>"),
+            "space y r"
+        );
+
+        type_leader_chord(&mut app, inbox, "yp");
+        let shown = inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox
+                    .session
+                    .picker_choices()
+                    .into_iter()
+                    .map(|choice| choice.name)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(shown, ["ada@example.test", "beatrice@example.test"]);
+        dispatch_reader_keys(&mut app, inbox, "enter");
+        check(&mut app, "ada@example.test", "picker");
+
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        for (text, expected) in [
+            ("Ada Lovelace", "ada@example.test"),
+            ("me", "beatrice@example.test"),
+        ] {
+            let (target, button) = hover_copy_button(&mut app, inbox, &mut visual, text);
+            visual.simulate_click(button, Modifiers::default());
+            check(&mut app, expected, "copy button");
+            let super::reader_selection::MenuItem::CopyText(menu, said) =
+                super::reader_selection::copy_rows(&target).swap_remove(0).1
+            else {
+                panic!("no Copy address row");
+            };
+            assert_eq!(
+                (menu.as_str(), said),
+                (expected, format!("Copied {expected}"))
+            );
+        }
     }
 
     /// #404: a reply quotes only the selected text. A copy button beside

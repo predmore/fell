@@ -50,7 +50,7 @@ impl CopyTarget {
     /// The text a click on the button copies.
     pub(crate) fn text(&self) -> String {
         match self {
-            Self::Person { email, .. } => crate::present::display_safe(email),
+            Self::Person { email, .. } => crate::present::copyable_address(email),
             Self::Subject(subject) => clipboard_safe(&crate::present::one_line(subject)),
         }
     }

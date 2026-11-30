@@ -1173,12 +1173,29 @@ pub fn cursor_after_nudge(
     }
 }
 
+/// An address as every copy path puts it on the clipboard and in its
+/// notice: on one line, without the direction overrides and other controls
+/// that could make a paste, or the status bar, read differently.
+pub fn copyable_address(email: &str) -> String {
+    display_safe(&one_line(email))
+}
+
+/// One address copied whole: the text and the notice that names it.
+/// `None` when nothing is left to copy.
+pub fn address_copy(email: &str) -> Option<(String, String)> {
+    let address = copyable_address(email);
+    (!address.is_empty()).then(|| {
+        let notice = format!("Copied {address}");
+        (address, notice)
+    })
+}
+
 /// An address as a To line takes it: `Name <email>`, or the bare address
 /// without a name. A name with punctuation that would split it is quoted.
 /// Angle brackets leave the name: a To line, Fell's own included, takes the
 /// first `<` as the address.
 pub fn name_and_address(name: Option<&str>, email: &str) -> String {
-    let email = display_safe(&one_line(email));
+    let email = copyable_address(email);
     let Some(name) = name
         .map(|name| display_safe(&one_line(&name.replace(['<', '>'], " "))))
         .filter(|name| !name.is_empty())
@@ -1726,6 +1743,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some("jules@x.org".into()), Some("ada@x.org".into())]
         );
+        // Every copy path copies, and names, the same safe address.
+        assert_eq!(
+            address_copy(" ada\u{202e}@x.org "),
+            Some(("ada@x.org".into(), "Copied ada@x.org".into()))
+        );
+        assert_eq!(address_copy("\u{202e}"), None);
         // A quoted name comes back as it was, for the draft to write once.
         let grace = name_and_address(Some("Grace \"Amazing\" Hopper"), "grace@x.org");
         assert_eq!(
