@@ -26,7 +26,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 - Right: the open conversation.
 - No folder sidebar. Switch folders with `gi` / `gs` / `gd` and a fuzzy folder picker (`gf`, also in the `:` palette).
 - A one-line header above the list shows the account, the current folder, and the unread count; a one-line status bar at the bottom shows mode, sync state and, after the leader, which-key hints. It shows no key hints at rest; a count or a chord's prefix shows while it is typed.
-- Pane split is resizable and remembered. Drag the divider, or set Pane split in Settings › Appearance; each follows the other. `Enter`/`o` focuses the conversation, `Esc`/`h` returns to the list. A key toggles a full-width conversation for long mail.
+- Pane split is resizable and remembered. Drag the divider, or set Pane split in Settings › Appearance; each follows the other. `Enter`/`o` focuses the conversation, `Esc`/`h` returns to the list. `Alt-h`/`Alt-l` move focus to the left or right pane as Vim moves between windows, and so do Vim's own `Ctrl-w h`/`Ctrl-w l`, Control held or not (`Ctrl-w w` for the other pane, `Ctrl-w p` for the previous one). They work in visual mode too and keep marks, a range and any text selection; `Esc` in the list lets go of the selection. `Alt-j` moves from a message into its files and `Alt-k` back out. From the search field, `Alt-h`/`Alt-l` leave it with the query kept, and `Ctrl-w` deletes the word before the caret. A key toggles a full-width conversation for long mail.
 - Narrow windows (Hyprland tiles): below a width threshold show one pane at a time with the same keys, never a cramped split.
 
 ## Folders and threads

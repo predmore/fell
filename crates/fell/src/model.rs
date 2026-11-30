@@ -1183,6 +1183,59 @@ impl Session {
             .collect()
     }
 
+    /// Whether `key` alone moves focus to another pane (left, right, the
+    /// other or the previous): it leaves a text field.
+    pub(crate) fn pane_move_key(&self, key: KeyId) -> bool {
+        matches!(
+            keymap::match_seq(&self.keymap, &[key]),
+            SeqMatch::Action(
+                Action::FocusPaneLeft
+                    | Action::FocusPaneRight
+                    | Action::FocusPaneOther
+                    | Action::FocusPanePrevious
+            )
+        )
+    }
+
+    /// Focus the first file of the message under the cursor (from the
+    /// list, the latest message), opening it. False when it has none.
+    fn focus_first_attachment(&mut self, step: &mut Step) -> bool {
+        let index = if self.pane == Pane::List {
+            self.messages.len().saturating_sub(1)
+        } else {
+            self.message_cursor
+        };
+        if self.focused_attachment().is_some() {
+            step.reveal_attachment = true;
+            return true;
+        }
+        let Some(part) = self
+            .messages
+            .get(index)
+            .and_then(|message| message.attachments.first())
+            .cloned()
+        else {
+            return false;
+        };
+        let was_list = self.pane == Pane::List;
+        step.message_disclosure_changed = !self.messages[index].expanded;
+        self.messages[index].expanded = true;
+        self.focus_attachment(index, part);
+        if was_list {
+            self.opened(step);
+        }
+        step.reveal_attachment = true;
+        true
+    }
+
+    /// Leave the search field as Enter does, keeping the query.
+    fn leave_search_field(&mut self) {
+        if let Some(search) = self.search.as_mut() {
+            search.editing = false;
+        }
+        self.remember_search();
+    }
+
     pub fn search_editing(&self) -> bool {
         self.overlay == Overlay::None && self.search.as_ref().is_some_and(|search| search.editing)
     }
@@ -2222,6 +2275,11 @@ impl Session {
         if self.overlay != Overlay::None {
             return self.overlay_key(key, page_rows);
         }
+        // A pane move leaves the search field as Enter does, keeping the
+        // query, and then acts.
+        if self.search_editing() && self.pane_move_key(key) {
+            self.leave_search_field();
+        }
         if self.search_editing() && key != KeyId::CtrlShiftP {
             return self.search_key(key);
         }
@@ -3017,6 +3075,18 @@ impl Session {
                 };
             }
         }
+        // A pane move leaves the search field first, from a key or the
+        // palette, even while its results are still on their way.
+        if matches!(
+            action,
+            Action::FocusPaneLeft
+                | Action::FocusPaneRight
+                | Action::FocusPaneOther
+                | Action::FocusPanePrevious
+        ) && self.search_editing()
+        {
+            self.leave_search_field();
+        }
         if !matches!(action, Action::Palette | Action::Help) {
             self.recent.retain(|item| *item != action);
             self.recent.insert(0, action);
@@ -3024,11 +3094,22 @@ impl Session {
         }
         let mut step = Step::default();
         if !self.search_results_current()
-            && !(action == Action::Open && self.pane == Pane::List && self.can_open_selection())
+            && !(matches!(
+                action,
+                Action::Open
+                    | Action::FocusPaneRight
+                    | Action::FocusPaneOther
+                    | Action::FocusPanePrevious
+            ) && self.pane == Pane::List
+                && self.can_open_selection())
+            && !(matches!(action, Action::FocusPaneOther | Action::FocusPanePrevious)
+                && self.pane == Pane::Conversation)
             && !matches!(
                 action,
                 Action::Search
                     | Action::Back
+                    | Action::FocusPaneLeft
+                    | Action::FocusPaneUp
                     | Action::Inbox
                     | Action::Sent
                     | Action::Drafts
@@ -3070,6 +3151,7 @@ impl Session {
                     | Action::First
                     | Action::Last
                     | Action::FocusAttachments
+                    | Action::FocusPaneDown
                     | Action::OpenAttachment
                     | Action::SaveAttachment
                     | Action::SaveAllAttachments
@@ -3154,6 +3236,43 @@ impl Session {
                     step.message_disclosure_changed = true;
                 }
             }
+            // A pane move changes focus only: marks and a range stay, and
+            // there is nothing above or below the two panes.
+            Action::FocusPaneLeft
+            | Action::FocusPaneRight
+            | Action::FocusPaneOther
+            | Action::FocusPanePrevious => {
+                self.count.clear();
+                let to_list = match action {
+                    Action::FocusPaneLeft => true,
+                    Action::FocusPaneRight => false,
+                    _ => self.pane == Pane::Conversation,
+                };
+                if to_list && self.pane == Pane::Conversation {
+                    self.leave_attachments();
+                    self.pane = Pane::List;
+                } else if !to_list
+                    && self.pane == Pane::List
+                    && !self.in_drafts()
+                    && self.cursor_id.is_some()
+                    && self.cursor_draft().is_none()
+                {
+                    self.pane = Pane::Conversation;
+                    self.opened(&mut step);
+                }
+            }
+            // Below a message, its files; back up, the message.
+            Action::FocusPaneDown
+                if self.pane == Pane::Conversation && self.focused_attachment().is_none() =>
+            {
+                self.count.clear();
+                self.focus_first_attachment(&mut step);
+            }
+            Action::FocusPaneUp if self.focused_attachment().is_some() => {
+                self.count.clear();
+                self.leave_attachments();
+            }
+            Action::FocusPaneUp | Action::FocusPaneDown => self.count.clear(),
             Action::Back => {
                 self.count.clear();
                 if self.focused_attachment().is_some() {
@@ -3617,28 +3736,7 @@ impl Session {
             }
             Action::FocusAttachments => {
                 self.count.clear();
-                let index = if self.pane == Pane::List {
-                    self.messages.len().saturating_sub(1)
-                } else {
-                    self.message_cursor
-                };
-                if self.focused_attachment().is_some() {
-                    step.reveal_attachment = true;
-                } else if let Some(part) = self
-                    .messages
-                    .get(index)
-                    .and_then(|message| message.attachments.first())
-                    .cloned()
-                {
-                    let was_list = self.pane == Pane::List;
-                    step.message_disclosure_changed = !self.messages[index].expanded;
-                    self.messages[index].expanded = true;
-                    self.focus_attachment(index, part);
-                    if was_list {
-                        self.opened(&mut step);
-                    }
-                    step.reveal_attachment = true;
-                } else {
+                if !self.focus_first_attachment(&mut step) {
                     self.show_toast("No attachments on this message", false);
                 }
             }
@@ -4501,6 +4599,108 @@ mod tests {
             Session::new("Caleb", "me@x", SyncKind::FixtureOffline, Keymap::default());
         session.set_threads(vec![row("a"), row("b"), row("c"), row("d"), row("e")]);
         session
+    }
+
+    #[test]
+    fn alt_and_ctrl_w_move_between_panes_and_keep_marks() {
+        let mut session = session();
+        session.cursor_id = Some("b".into());
+        session.on_key(KeyId::Char('x'), 10);
+        assert_eq!(session.picked.len(), 1);
+        session.on_key(KeyId::Alt('l'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        // Nothing above or below the panes: quietly nothing.
+        session.on_key(KeyId::Alt('j'), 10);
+        session.on_key(KeyId::Alt('k'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        assert!(session.status_notice().is_none());
+        session.on_key(KeyId::Alt('h'), 10);
+        assert_eq!(session.pane, Pane::List);
+        assert_eq!(session.picked.len(), 1, "a pane move keeps the marks");
+        // Vim's Ctrl-w forms, and Ctrl-w w to the other pane and back.
+        session.on_key(KeyId::Ctrl('w'), 10);
+        session.on_key(KeyId::Char('l'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        session.on_key(KeyId::Ctrl('w'), 10);
+        session.on_key(KeyId::Char('w'), 10);
+        assert_eq!(session.pane, Pane::List);
+        session.on_key(KeyId::Ctrl('w'), 10);
+        session.on_key(KeyId::Char('p'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        // With Control held for the second key too, as Vim takes it.
+        for (key, pane) in [
+            ('h', Pane::List),
+            ('l', Pane::Conversation),
+            ('w', Pane::List),
+            ('p', Pane::Conversation),
+        ] {
+            session.on_key(KeyId::Ctrl('w'), 10);
+            session.on_key(KeyId::Ctrl(key), 10);
+            assert_eq!(session.pane, pane, "Ctrl-w Ctrl-{key}");
+        }
+        // Left from the list, and right from the reader, stay put.
+        session.on_key(KeyId::Alt('l'), 10);
+        assert_eq!(session.pane, Pane::Conversation);
+        session.on_key(KeyId::Alt('h'), 10);
+        session.on_key(KeyId::Alt('h'), 10);
+        assert_eq!(session.pane, Pane::List);
+        // The palette has the moves.
+        let step = session.perform(Action::FocusPaneRight, 10);
+        assert!(step.action.is_none() || step.action == Some(Action::FocusPaneRight));
+        assert_eq!(session.pane, Pane::Conversation);
+    }
+
+    #[test]
+    fn an_alt_pane_move_leaves_the_search_field_with_its_query() {
+        let mut session = session();
+        session.on_key(KeyId::Char('/'), 10);
+        assert!(session.search_editing());
+        type_picker(&mut session, "rope");
+        // An Alt chord that moves nothing stays in the field.
+        session.on_key(KeyId::Alt('j'), 10);
+        assert!(session.search_editing());
+        // Ctrl-w deletes the word before the caret, as readline does.
+        type_picker(&mut session, " knot");
+        session.on_key(KeyId::Ctrl('w'), 10);
+        assert_eq!(
+            session.search.as_ref().map(|search| search.query.as_str()),
+            Some("rope ")
+        );
+        session.on_key(KeyId::Alt('l'), 10);
+        assert!(!session.search_editing());
+        assert_eq!(
+            session.search.as_ref().map(|search| search.query.as_str()),
+            Some("rope ")
+        );
+        // A no-break space before the word: no panic, and the word goes.
+        session.on_key(KeyId::Char('/'), 10);
+        session.on_key(KeyId::Ctrl('u'), 10);
+        session.type_search("alpha\u{a0}beta");
+        session.on_key(KeyId::Ctrl('w'), 10);
+        assert_eq!(
+            session.search.as_ref().map(|search| search.query.as_str()),
+            Some("alpha\u{a0}")
+        );
+        // An ideographic space, and an emoji word with a skin tone.
+        for (typed, left) in [
+            ("東京\u{3000}駅", "東京\u{3000}"),
+            ("rope 👋🏽wave", "rope "),
+            ("knot\u{3000}\u{3000}", ""),
+        ] {
+            session.on_key(KeyId::Ctrl('u'), 10);
+            session.type_search(typed);
+            session.on_key(KeyId::Ctrl('w'), 10);
+            assert_eq!(
+                session.search.as_ref().map(|search| search.query.as_str()),
+                Some(left),
+                "{typed:?}"
+            );
+        }
+        session.on_key(KeyId::Escape, 10);
+        // From the palette, the move leaves the field too.
+        session.on_key(KeyId::Char('/'), 10);
+        session.perform(Action::FocusPaneLeft, 10);
+        assert!(!session.search_editing());
     }
 
     fn type_picker(session: &mut Session, text: &str) {

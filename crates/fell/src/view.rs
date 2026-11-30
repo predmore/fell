@@ -5838,6 +5838,12 @@ impl Inbox {
         {
             self.queue_link_focus(false);
         }
+        // Focus on a message's files takes the keys from visual mode at
+        // once; the selection stays.
+        if self.session.focused_attachment().is_some() && self.reader_selection.visual().is_some() {
+            self.reader_selection.leave_visual();
+            self.session.visual = false;
+        }
         let visual_start = match step.action {
             Some(Action::ReaderVisual) => Some(crate::render::VisualStart::Char),
             Some(Action::ReaderVisualLine) => Some(crate::render::VisualStart::Line),
@@ -16882,6 +16888,16 @@ pub(crate) fn key_from(stroke: &Keystroke) -> Option<KeyId> {
     {
         return Some(KeyId::Ctrl(ch));
     }
+    // Alt with a letter key is a chord, on any layout: AltGr arrives as a
+    // level shift, not Alt, so Alt never types a character here.
+    if stroke.modifiers.alt
+        && !stroke.modifiers.control
+        && !stroke.modifiers.platform
+        && !stroke.modifiers.shift
+        && let Some(ch) = physical_letter(&stroke.key)
+    {
+        return Some(KeyId::Alt(ch.to_ascii_lowercase()));
+    }
     if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
         return None;
     }
@@ -20205,6 +20221,280 @@ mod tests {
     }
 
     #[test]
+    fn alt_j_in_the_search_field_types_nothing_and_stays() {
+        let (mut app, inbox) = pending_inbox();
+        let press = |app: &mut gpui::TestAppContext, keystroke: Keystroke| {
+            inbox
+                .update(app, |inbox, window, cx| {
+                    inbox.on_key_down(
+                        &gpui::KeyDownEvent {
+                            keystroke,
+                            is_held: false,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+        };
+        press(&mut app, stroke("/", "/", false));
+        for ch in "rope".chars() {
+            press(&mut app, stroke(&ch.to_string(), &ch.to_string(), false));
+        }
+        // Linux can report the letter as typed text with Alt held.
+        press(
+            &mut app,
+            Keystroke {
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+                key: "j".into(),
+                key_char: Some("j".into()),
+            },
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.session.search_editing());
+                assert_eq!(
+                    inbox
+                        .session
+                        .search
+                        .as_ref()
+                        .map(|search| search.query.as_str()),
+                    Some("rope")
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn alt_h_from_visual_mode_focuses_the_list_and_keeps_the_selection() {
+        use super::{BodyBlock, Pane, Rich};
+
+        let (mut app, inbox) = pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        let id = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = Rich::Plain;
+                message.body.blocks =
+                    vec![BodyBlock::Text("Ships on Monday from the harbour.".into())];
+                let id = message.id.clone();
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                cx.notify();
+                id
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, window, _| {
+                let everywhere = gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(10_000.), gpui::px(10_000.)),
+                };
+                assert!(inbox.reader_selection.start_visual(&id, everywhere));
+                inbox.reader_selection.visual_move(
+                    crate::render::SelectionMove::WordEnd,
+                    1,
+                    window,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                inbox.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers {
+                                alt: true,
+                                ..Modifiers::default()
+                            },
+                            key: "h".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.pane, Pane::List);
+                assert_eq!(inbox.reader_selection.visual(), None);
+                assert_eq!(inbox.reader_selection.text().as_deref(), Some("Ships"));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ctrl_w_from_visual_mode_moves_panes_and_drops_on_other_keys() {
+        use super::{BodyBlock, Pane, Rich};
+
+        let (mut app, inbox) = pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        let press = |app: &mut gpui::TestAppContext, key: &str, control: bool| {
+            inbox
+                .update(app, |inbox, window, cx| {
+                    let typed = (!control && key.chars().count() == 1).then(|| key.to_owned());
+                    inbox.on_key_down(
+                        &gpui::KeyDownEvent {
+                            keystroke: Keystroke {
+                                modifiers: Modifiers {
+                                    control,
+                                    ..Modifiers::default()
+                                },
+                                key: key.into(),
+                                key_char: typed,
+                            },
+                            is_held: false,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            draw(app);
+        };
+        let id = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = Rich::Plain;
+                message.body.blocks =
+                    vec![BodyBlock::Text("Ships on Monday from the harbour.".into())];
+                let id = message.id.clone();
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                cx.notify();
+                id
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, window, _| {
+                let everywhere = gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(10_000.), gpui::px(10_000.)),
+                };
+                assert!(inbox.reader_selection.start_visual(&id, everywhere));
+                inbox.reader_selection.visual_move(
+                    crate::render::SelectionMove::WordEnd,
+                    1,
+                    window,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        let state = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| {
+                    (
+                        inbox.session.pane,
+                        inbox.visual_pending.label(),
+                        inbox.reader_selection.visual().is_some(),
+                        inbox.reader_selection.text().map(|text| text.to_string()),
+                    )
+                })
+                .unwrap()
+        };
+        let ships = Some("Ships".to_owned());
+        // `Ctrl-w` waits and shows; `Esc` drops just the prefix.
+        press(&mut app, "w", true);
+        assert_eq!(
+            state(&mut app),
+            (Pane::Conversation, "^W", true, ships.clone())
+        );
+        press(&mut app, "escape", false);
+        assert_eq!(state(&mut app), (Pane::Conversation, "", true, ships));
+        // A key that isn't a pane move drops it and acts as usual: `e`
+        // moves the head, it isn't swallowed. A count before `Ctrl-w`
+        // doesn't carry over to it.
+        press(&mut app, "2", false);
+        press(&mut app, "w", true);
+        press(&mut app, "e", false);
+        let ships_on = Some("Ships on".to_owned());
+        assert_eq!(
+            state(&mut app),
+            (Pane::Conversation, "", true, ships_on.clone())
+        );
+        // `Ctrl-w h` moves to the list; visual mode ends, the selection
+        // stays, and so does no range: the list's flag, as `V` can leave
+        // it latched, goes too.
+        inbox
+            .update(&mut app, |inbox, _, _| inbox.session.visual = true)
+            .unwrap();
+        press(&mut app, "w", true);
+        press(&mut app, "h", false);
+        assert_eq!(state(&mut app), (Pane::List, "", false, ships_on.clone()));
+        // List keys act on the list: no range was left armed.
+        press(&mut app, "j", false);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(!inbox.session.visual);
+                assert!(inbox.session.picked.is_empty());
+            })
+            .unwrap();
+        // `Alt-l` back: the selection is still there.
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                inbox.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers {
+                                alt: true,
+                                ..Modifiers::default()
+                            },
+                            key: "l".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        assert_eq!(state(&mut app), (Pane::Conversation, "", false, ships_on));
+        // Control held for the second key: `Ctrl-w Ctrl-h`, as Vim takes it.
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let everywhere = gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(10_000.), gpui::px(10_000.)),
+                };
+                assert!(inbox.reader_selection.start_visual(&id, everywhere));
+            })
+            .unwrap();
+        draw(&mut app);
+        press(&mut app, "w", true);
+        press(&mut app, "h", true);
+        let (pane, prefix, visual, _) = state(&mut app);
+        assert_eq!((pane, prefix, visual), (Pane::List, "", false));
+    }
+
+    #[test]
     fn a_reply_quotes_selected_text_only_from_its_own_message() {
         use super::{BodyBlock, Pane, Rich};
 
@@ -22317,6 +22607,23 @@ mod tests {
             key: key.into(),
             key_char: None,
         }
+    }
+
+    #[test]
+    fn alt_with_a_letter_key_is_a_chord_on_any_layout() {
+        let alt = |key: &str, typed: Option<&str>| Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            key: key.into(),
+            key_char: typed.map(str::to_string),
+        };
+        assert_eq!(key_from(&alt("h", None)), Some(KeyId::Alt('h')));
+        assert_eq!(key_from(&alt("l", Some("l"))), Some(KeyId::Alt('l')));
+        // On a non-Latin layout the letter key still makes the chord.
+        assert_eq!(key_from(&alt("h", Some("р"))), Some(KeyId::Alt('h')));
+        assert_eq!(key_from(&alt("down", None)), None);
     }
 
     #[test]

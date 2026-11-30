@@ -341,6 +341,13 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> bool {
         let stroke = &event.keystroke;
+        // A pane move leaves the field; other Alt chords stay in it and
+        // type nothing.
+        match key_from(stroke) {
+            Some(key) if self.session.pane_move_key(key) => return false,
+            Some(KeyId::Alt(_)) => return true,
+            _ => {}
+        }
         if self.session.overlay == Overlay::None
             && let Some(key) = key_from(stroke)
             && self.correspondent_key(key)
@@ -353,7 +360,7 @@ impl Inbox {
         }
         let text = if key_from(stroke) == Some(KeyId::Ctrl('v')) {
             cx.read_from_clipboard().and_then(|item| item.text())
-        } else if !stroke.modifiers.control && !stroke.modifiers.platform {
+        } else if !stroke.modifiers.control && !stroke.modifiers.platform && !stroke.modifiers.alt {
             stroke
                 .key_char
                 .clone()
@@ -374,6 +381,7 @@ impl Inbox {
                     | KeyId::Down
                     | KeyId::Space
                     | KeyId::Ctrl('u')
+                    | KeyId::Ctrl('w')
             )
         });
         if text.is_none() && edit_key.is_none() {

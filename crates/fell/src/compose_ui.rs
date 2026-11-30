@@ -2161,6 +2161,14 @@ impl ComposeView {
             self.status = "".into();
         }
         self.identity_display.settle();
+        // Alt chords move between the main window's panes; this window
+        // has one, so they do nothing here, and type nothing.
+        if matches!(
+            crate::view::key_from(&event.keystroke),
+            Some(crate::keymap::KeyId::Alt(_))
+        ) {
+            return;
+        }
         let key = compose_key(&event.keystroke);
         let key = key.as_str();
         let leader = crate::view::key_from(&event.keystroke) == Some(self.keymap.leader);

@@ -47,6 +47,19 @@ impl Inbox {
         if self.reader_selection.visual().is_some() && self.session.pane == Pane::Conversation {
             return self.reader_visual_key(event, window, cx);
         }
+        // Esc in the list lets go of a selection kept in the reader first;
+        // the next Esc acts in the list, one layer at a time. With one pane
+        // at a time the reader is out of sight, so the same Esc acts on the
+        // list too.
+        if stroke.key == "escape"
+            && !modifiers.modified()
+            && self.session.pane == Pane::List
+            && self.reader_selection.is_active()
+        {
+            self.reader_selection.clear();
+            cx.notify();
+            return f32::from(window.viewport_size().width) >= crate::present::NARROW_WIDTH;
+        }
         // Esc lets go of a selection while the reader has the keys.
         if stroke.key == "escape"
             && !modifiers.modified()
@@ -355,6 +368,8 @@ pub(super) enum VisualPending {
     Find { forward: bool, till: bool },
     /// `i` or `a`, waiting for the object.
     Object { around: bool },
+    /// `Ctrl-w`, waiting for a pane key.
+    Window,
 }
 
 impl VisualPending {
@@ -365,6 +380,7 @@ impl VisualPending {
             Self::G => "g",
             Self::Object { around: false } => "i",
             Self::Object { around: true } => "a",
+            Self::Window => "^W",
             Self::Find {
                 forward: true,
                 till: false,
@@ -440,8 +456,14 @@ impl Inbox {
         }
         let reader_has_keys =
             self.session.pane == Pane::Conversation && self.session.overlay == Overlay::None;
-        if self.session.pane != Pane::Conversation && self.reader_selection.visual().is_some() {
-            self.reader_selection.end_visual();
+        // Focus moving to another pane, or to a message's files, leaves
+        // visual mode but keeps the selection, to copy or quote later.
+        if (self.session.pane != Pane::Conversation || self.session.focused_attachment().is_some())
+            && self.reader_selection.visual().is_some()
+        {
+            self.reader_selection.leave_visual();
+            // One visual mode at a time, as Back leaves it.
+            self.session.visual = false;
             cx.notify();
         }
         let Some((thread, start)) = self.pending_visual.clone() else {
@@ -573,6 +595,29 @@ impl Inbox {
                 return true;
             }
         }
+        // `Ctrl-w` and a pane key move focus as they do outside visual
+        // mode, which then ends with the selection kept. `Esc` drops the
+        // prefix; any other key drops it and acts as usual.
+        if pending == VisualPending::Window {
+            if let SeqMatch::Action(action) =
+                keymap::match_seq(&self.session.keymap, &[KeyId::Ctrl('w'), key])
+            {
+                // The mouse has the selection until it lets go.
+                if self.reader_selection.pressed() {
+                    cx.notify();
+                    return true;
+                }
+                let before = self.before_step();
+                let step = self.session.perform(action, self.page_rows());
+                self.apply_step(step, before, cx);
+                cx.notify();
+                return true;
+            }
+            if key == KeyId::Escape {
+                cx.notify();
+                return true;
+            }
+        }
         // `i` or `a` then the object: `iw`, `a(`, `i"` and the rest.
         if let VisualPending::Object { around } = pending {
             // The leader takes its key first, even one that names an object.
@@ -652,13 +697,30 @@ impl Inbox {
                 forward: find.is_ascii_lowercase(),
                 till: find.eq_ignore_ascii_case(&'t'),
             }),
+            // Visual mode holds `Ctrl-w` itself, since `h`, `j`, `k`, `l`
+            // and `w` after it would otherwise move the head.
+            KeyId::Ctrl('w')
+                if keymap::match_seq(&self.session.keymap, &[key]) == SeqMatch::Prefix =>
+            {
+                Some(VisualPending::Window)
+            }
             _ => None,
         };
-        // The mouse has the selection until it lets go: no prefix waits.
-        if let Some(prefix) = prefix.filter(|_| !self.reader_selection.pressed()) {
-            self.visual_pending = prefix;
-            cx.notify();
-            return true;
+        // The mouse has the selection until it lets go: no prefix waits,
+        // and `Ctrl-w` starts no chord the next key would finish.
+        if let Some(prefix) = prefix {
+            if !self.reader_selection.pressed() {
+                // A count before `Ctrl-w` picks no pane here: it goes.
+                if prefix == VisualPending::Window {
+                    self.visual_count = 0;
+                }
+                self.visual_pending = prefix;
+                cx.notify();
+                return true;
+            }
+            if prefix == VisualPending::Window {
+                return true;
+            }
         }
         // `H`, `M` and `L`: a line on screen, already in view.
         if let KeyId::Char(place @ ('H' | 'M' | 'L')) = key {
@@ -773,6 +835,7 @@ impl Inbox {
             // Replies, the palette, the leader and paging act as usual.
             KeyId::Char('r' | 'R' | ':')
             | KeyId::Ctrl(_)
+            | KeyId::Alt(_)
             | KeyId::CtrlShiftP
             | KeyId::Space
             | KeyId::Leader => return false,

@@ -267,6 +267,14 @@ impl ReaderSelection {
         self.0.borrow_mut().visual_request = None;
     }
 
+    /// Leave visual mode and keep the selection, as a mouse selection;
+    /// `gv` can bring visual mode back.
+    pub(crate) fn leave_visual(&self) {
+        let mut state = self.0.borrow_mut();
+        state.remember_visual();
+        state.visual = None;
+    }
+
     /// Leave visual mode; the highlight fades out and `gv` can bring it
     /// back. The cursor stays at the head.
     pub(crate) fn end_visual(&self) {
