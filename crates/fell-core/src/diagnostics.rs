@@ -508,13 +508,16 @@ impl Visit for Redact<'_> {
     fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        if matches!(field.name(), "batches" | "retry_ms") {
+        if matches!(field.name(), "batches" | "retry_ms" | "copies") {
             let _ = write!(self.0, " {}={value}", field.name());
         }
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        if matches!(field.name(), "changed" | "write_back" | "web_view") {
+        if matches!(
+            field.name(),
+            "changed" | "write_back" | "web_view" | "draft" | "set" | "conditional"
+        ) {
             let _ = write!(self.0, " {}={value}", field.name());
         }
     }
@@ -591,6 +594,19 @@ fn append_recent_log(report: &mut String, paths: &Paths) {
     for line in lines {
         let _ = writeln!(report, "{line}");
     }
+}
+
+#[cfg(test)]
+pub(crate) fn capture_log(root: &Path, work: impl FnOnce()) -> String {
+    let paths = Paths(root.join("fell"));
+    let subscriber = Registry::default()
+        .with(LevelFilter::INFO)
+        .with(RollingLog {
+            directory: paths.directory("logs").unwrap(),
+            limit: LOG_BYTES,
+        });
+    tracing::subscriber::with_default(subscriber, work);
+    fs::read_to_string(log_file(&paths.logs(), 0)).unwrap()
 }
 
 #[cfg(test)]

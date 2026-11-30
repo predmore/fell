@@ -110,6 +110,7 @@ impl WriteSession {
 
     pub(in crate::imap) fn create_label_mailbox(&mut self, raw: &str) -> Result<(), WriteError> {
         let name = quote_imap(raw).map_err(WriteError::Refused)?;
+        crate::diagnostic!(INFO, "IMAP CREATE dispatched");
         self.run("CREATE", &format!("CREATE {name}")).map(|_| ())
     }
 
@@ -158,6 +159,7 @@ impl WriteSession {
 
     fn store_one_flag(&mut self, uid: u32, flag: &str, value: bool) -> Result<(), WriteError> {
         let sign = if value { '+' } else { '-' };
+        log_store(flag, value, false);
         self.run(
             "UID STORE",
             &format!("UID STORE {uid} {sign}FLAGS.SILENT ({flag})"),
@@ -167,6 +169,7 @@ impl WriteSession {
 
     /// Expunge a single UID inside the already verified mailbox.
     pub(in crate::imap) fn expunge_uid(&mut self, uid: u32) -> Result<(), WriteError> {
+        crate::diagnostic!(INFO, "IMAP UID EXPUNGE dispatched");
         self.run("UID EXPUNGE", &format!("UID EXPUNGE {uid}"))
             .map(|_| ())
     }
@@ -186,6 +189,7 @@ impl WriteSession {
         let session = &mut self.session;
         session.tag += 1;
         let tag = format!("a{}", session.tag);
+        crate::diagnostic!(INFO, "IMAP APPEND dispatched", draft = draft);
         session
             .write_all(
                 format!(
@@ -316,6 +320,7 @@ impl WriteSession {
             .map(|modseq| format!(" (UNCHANGEDSINCE {modseq})"))
             .unwrap_or_default();
         let sign = if value { '+' } else { '-' };
+        log_store(flag, value, modseq.is_some());
         let reply = match self.run(
             "UID STORE",
             &format!("UID STORE {uid}{modifier} {sign}FLAGS.SILENT ({flag})"),
@@ -368,6 +373,11 @@ impl WriteSession {
         target: &str,
     ) -> Result<Placed, WriteError> {
         let target = quote_imap(target).map_err(WriteError::Refused)?;
+        if command == "UID MOVE" {
+            crate::diagnostic!(INFO, "IMAP UID MOVE dispatched", copies = uids.len() as u64);
+        } else {
+            crate::diagnostic!(INFO, "IMAP UID COPY dispatched");
+        }
         let reply = self.run(command, &format!("{command} {} {target}", uid_set(uids)))?;
         Ok(reply
             .untagged
@@ -463,6 +473,37 @@ impl WriteSession {
 
     fn run(&mut self, label: &str, command: &str) -> Result<Reply, WriteError> {
         write_reply(label, self.session.command(label, command))
+    }
+}
+
+// Only write the operation and fixed flag classes. Mailbox names, keyword
+// names and wire data can contain message content or identify the account.
+fn log_store(flag: &str, set: bool, conditional: bool) {
+    match flag {
+        "\\Seen" => crate::diagnostic!(
+            INFO,
+            "IMAP UID STORE Seen dispatched",
+            set = set,
+            conditional = conditional
+        ),
+        "\\Flagged" => crate::diagnostic!(
+            INFO,
+            "IMAP UID STORE Flagged dispatched",
+            set = set,
+            conditional = conditional
+        ),
+        "\\Deleted" => crate::diagnostic!(
+            INFO,
+            "IMAP UID STORE Deleted dispatched",
+            set = set,
+            conditional = conditional
+        ),
+        _ => crate::diagnostic!(
+            INFO,
+            "IMAP UID STORE keyword dispatched",
+            set = set,
+            conditional = conditional
+        ),
     }
 }
 

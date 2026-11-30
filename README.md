@@ -78,6 +78,8 @@ On macOS, [scripts/fell-dev](scripts/fell-dev/README.md) sets up an optional Lin
 
 Fell and Fell MCP write a rolling log to `${XDG_STATE_HOME:-$HOME/.local/state}/fell/logs/fell.log`. Fell keeps five files of up to 5 MiB each, including the active log. The default level is info. Start with `FELL_LOG=debug` for more detail. Both levels omit credentials, message text, subjects, addresses and raw error text.
 
+Use **Open diagnostic log** in the palette to see IMAP write-back attempts. Each entry records the command and limited details such as whether a flag was set or cleared. Entries omit mailbox and keyword names, account identifiers and message UIDs. An entry records a dispatch attempt, which can still fail before the server confirms it.
+
 `Space ? l` opens the log, and `Space ? c` opens the crash report. Both actions are in the command palette and use `$EDITOR` when set or the system file opener otherwise. On systems with `xdg-terminal-exec`, Fell gives the configured editor a terminal. Help is available on `?` or `Space ? ?`.
 
 Crash reports are stored in `fell/crashes/` under the same state directory. They include the build version, thread, backtrace and up to 200 recent log lines. When a worker recovers from a panic, its report remains available from the crash report action.

@@ -17,6 +17,65 @@ use super::test_server::{
 };
 use super::{ImapConfig, ImapSecurity, replay_outbox};
 
+#[test]
+fn write_session_logs_only_redacted_mutation_attempts() {
+    use super::session::{WriteError, WriteSession};
+
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let label = "Labels/Private-project";
+    let keyword = "private-keyword";
+    let mime = raw_message(
+        "private-message-id@x",
+        None,
+        "Private subject",
+        "Private sender <private-sender@x>",
+        "Private message body",
+        "",
+    );
+    let log = crate::diagnostics::capture_log(dir.path(), || {
+        let mut session = WriteSession::open(&fx.backend.config).unwrap();
+        session.select("INBOX").unwrap();
+        session.create_label_mailbox(label).unwrap();
+        assert!(matches!(
+            session.create_label_mailbox(label),
+            Err(WriteError::Refused(_))
+        ));
+        session.uid_copy(1, label).unwrap();
+        session.set_keyword(1, keyword, true).unwrap();
+        session
+            .uid_store_flag(1, OutboxKind::Seen, false, None)
+            .unwrap();
+        session
+            .uid_store_flag(1, OutboxKind::Flagged, true, None)
+            .unwrap();
+        session.uid_move(&[1], "Archive").unwrap();
+        session.mark_deleted(2).unwrap();
+        session.expunge_uid(2).unwrap();
+        session.append(r#""Archive""#, &mime, true).unwrap();
+        session.logout();
+    });
+    let commands: Vec<_> = log
+        .lines()
+        .map(|line| line.split_once(" IMAP ").unwrap().1)
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "CREATE dispatched",
+            "CREATE dispatched",
+            "UID COPY dispatched",
+            "UID STORE keyword dispatched set=true conditional=false",
+            "UID STORE Seen dispatched set=false conditional=false",
+            "UID STORE Flagged dispatched set=true conditional=false",
+            "UID MOVE dispatched copies=1",
+            "UID STORE Deleted dispatched set=true conditional=false",
+            "UID EXPUNGE dispatched",
+            "APPEND dispatched draft=true",
+        ],
+    );
+}
+
 fn mailbox(name: &str, flags: &str, uidvalidity: u32, messages: &[(u32, &str)]) -> FixtureMailbox {
     FixtureMailbox {
         name: name.into(),
