@@ -35,6 +35,7 @@ pub(crate) use select::{
 ///
 /// Built once when the message is prepared. Rendering only looks up an entry,
 /// and [`ImageGallery::release`] drops the GPU textures.
+#[derive(Clone)]
 struct CachedImage {
     on_light: Arc<RenderImage>,
     on_dark: Arc<RenderImage>,
@@ -87,7 +88,7 @@ impl ImageGallery {
             );
         };
         walk_sources(&document.blocks, &mut visit);
-        gallery.tables.prepare(&document.blocks);
+        gallery.tables.prepare(&document.blocks, &gallery.decoded);
         gallery
     }
 
@@ -1422,7 +1423,7 @@ fn render_table(
         && let BlockColumns::Fixed(layout) = columns
         && layout.reader.is_some()
         && layout.links
-        && layout.remote_images.is_none()
+        && (layout.remote_images.is_none() || !source.has_remote)
         && probes.is_none()
     {
         return table_cache::LargeTable::new(source.clone(), layout.without_images(), context)
@@ -1435,8 +1436,15 @@ fn render_table(
         rows,
         quote: quote.as_ref(),
     };
-    let (cells, align) = source.map_or((cells, align), |source| {
-        (source.cells(), source.align.as_slice())
+    let (cells, align, context) = source.map_or((cells, align, context), |source| {
+        (
+            source.cells(),
+            source.align.as_slice(),
+            BlockPaint {
+                gallery: &source.gallery,
+                ..context
+            },
+        )
     });
     let make = |layout, probes| make_table(cells, align, context, layout, probes);
     match columns {

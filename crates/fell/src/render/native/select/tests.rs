@@ -751,6 +751,92 @@ fn a_line_count_keeps_the_column_across_elements() {
 }
 
 #[test]
+fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
+    use base64::Engine as _;
+    use std::fmt::Write as _;
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        64,
+        40,
+        image::Rgba([30, 80, 200, 255]),
+    ))
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    let mut html = String::from("<table><tr><th>Depot</th><th>Route</th></tr>");
+    for row in 0..2_000 {
+        write!(
+            html,
+            "<tr><td><a href='https://example.test/depot/{row}'>Depot {row}</a>"
+        )
+        .unwrap();
+        if row == 0 {
+            write!(
+                html,
+                "<br><img src='data:image/png;base64,{data}' alt='Map'>"
+            )
+            .unwrap();
+        }
+        write!(html, "</td><td>Route {row}</td></tr>").unwrap();
+    }
+    html.push_str("</table>");
+
+    let scroll = ScrollHandle::new();
+    let (app, mut window, selection) = reader_with_scroll(&html, Some(scroll.clone()));
+    window.simulate_resize(gpui::size(px(980.), px(700.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    let cold = leaf_bounds(&selection);
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(leaf_bounds(&selection), cold);
+    assert!(
+        selection
+            .0
+            .borrow()
+            .leaves
+            .iter()
+            .filter(|leaf| leaf.hitbox.is_some())
+            .count()
+            < 150
+    );
+
+    let last = window.update(|window, cx| {
+        window.focus_prev();
+        let last = window
+            .focused(cx)
+            .expect("last offscreen link is in the tab order");
+        window.draw(cx).clear();
+        assert_eq!(window.focused(cx).as_ref(), Some(&last));
+        last
+    });
+    window.simulate_keystrokes("y");
+    assert_eq!(
+        app.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("https://example.test/depot/1999"),
+    );
+    let bottom = *leaf_bounds(&selection).last().unwrap();
+    scroll.set_offset(point(px(0.), -bottom.top()));
+    window.update(|window, cx| {
+        window.draw(cx).clear();
+        assert_eq!(window.focused(cx).as_ref(), Some(&last));
+    });
+    assert!(selection.0.borrow().leaves.last().unwrap().hitbox.is_some());
+    window.update(|window, cx| {
+        window.focus_prev();
+        window.draw(cx).clear();
+    });
+    window.simulate_keystrokes("y");
+    assert_eq!(
+        app.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("https://example.test/depot/1998"),
+    );
+}
+
+#[test]
 fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     use std::fmt::Write as _;
 

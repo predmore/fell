@@ -1,4 +1,4 @@
-//! Lay out a large text table once per size. Later frames keep its exact
+//! Lay out a large table once per size. Later frames keep its exact
 //! height and rebuild only the rows that can paint.
 
 use super::*;
@@ -14,6 +14,8 @@ pub(super) struct Source {
     rows: Vec<Vec<Vec<Block>>>,
     pub(super) align: Vec<Align>,
     quote: Option<fell_render::QuoteTableLayout>,
+    pub(super) gallery: ImageGallery,
+    pub(super) has_remote: bool,
 }
 
 impl Source {
@@ -26,30 +28,51 @@ impl Source {
     }
 }
 
-fn text_blocks(blocks: &[Block]) -> bool {
-    fn text_inlines(inlines: &[Inline]) -> bool {
-        inlines.iter().all(|inline| match inline {
-            Inline::Link { .. } | Inline::Image { .. } => false,
-            Inline::Emphasis(children) | Inline::Strong(children) | Inline::Strike(children) => {
-                text_inlines(children)
+impl Source {
+    fn copy(
+        header: &[Vec<Block>],
+        rows: &[Vec<Vec<Block>>],
+        align: &[Align],
+        quote: &Option<fell_render::QuoteTableLayout>,
+        decoded: &HashMap<usize, CachedImage>,
+    ) -> Self {
+        let mut source = Self {
+            header: header.to_vec(),
+            rows: rows.to_vec(),
+            align: align.to_vec(),
+            quote: quote.clone(),
+            gallery: ImageGallery::default(),
+            has_remote: false,
+        };
+        let data = |blocks: &[Block]| {
+            let mut data = Vec::new();
+            walk_sources(blocks, &mut |source| {
+                if let ImageSource::Data { bytes, .. } = source {
+                    data.push(bytes.as_ptr() as usize);
+                }
+            });
+            data
+        };
+        for (before, after) in header
+            .iter()
+            .chain(rows.iter().flatten())
+            .zip(source.header.iter().chain(source.rows.iter().flatten()))
+        {
+            walk_sources(before, &mut |image| {
+                source.has_remote |= matches!(image, ImageSource::Remote { .. });
+            });
+            for (source_key, cloned_key) in data(before).into_iter().zip(data(after)) {
+                if let Some(image) = decoded.get(&source_key) {
+                    source.gallery.decoded.insert(cloned_key, image.clone());
+                }
             }
-            _ => true,
-        })
-    }
-
-    blocks.iter().all(|block| match block {
-        Block::Table { .. } | Block::Image { .. } => false,
-        Block::Paragraph { inlines } | Block::Heading { inlines, .. } => text_inlines(inlines),
-        Block::Small { blocks } | Block::Quote { blocks } | Block::ReplyHeader { blocks } => {
-            text_blocks(blocks)
         }
-        Block::List { items, .. } => items.iter().all(|item| text_blocks(&item.blocks)),
-        _ => true,
-    })
+        source
+    }
 }
 
 impl Sources {
-    pub(super) fn prepare(&mut self, blocks: &[Block]) {
+    pub(super) fn prepare(&mut self, blocks: &[Block], decoded: &HashMap<usize, CachedImage>) {
         for block in blocks {
             match block {
                 Block::Table {
@@ -65,30 +88,19 @@ impl Sources {
                     {
                         continue;
                     }
-                    if std::iter::once(header)
-                        .chain(rows)
-                        .flatten()
-                        .all(|cell| text_blocks(cell))
-                    {
-                        self.0.insert(
-                            rows.as_ptr() as usize,
-                            Arc::new(Source {
-                                header: header.clone(),
-                                rows: rows.clone(),
-                                align: align.clone(),
-                                quote: quote.clone(),
-                            }),
-                        );
-                    }
+                    self.0.insert(
+                        rows.as_ptr() as usize,
+                        Arc::new(Source::copy(header, rows, align, quote, decoded)),
+                    );
                 }
                 Block::Small { blocks }
                 | Block::Quote { blocks }
                 | Block::ReplyHeader { blocks } => {
-                    self.prepare(blocks);
+                    self.prepare(blocks, decoded);
                 }
                 Block::List { items, .. } => {
                     for item in items {
-                        self.prepare(&item.blocks);
+                        self.prepare(&item.blocks, decoded);
                     }
                 }
                 _ => {}
@@ -129,6 +141,7 @@ struct CachedRow {
     index: usize,
     bounds: Bounds<Pixels>,
     leaves: Vec<select::Leaf>,
+    links: Rc<[links::CachedLink]>,
 }
 
 pub(super) type RowCapture = Rc<RefCell<Vec<Bounds<Pixels>>>>;
@@ -274,12 +287,11 @@ impl Element for LargeTable {
                 None,
             )
         } else {
-            let gallery = ImageGallery::default();
             let markers = self.markers(window);
             let context = BlockPaint {
                 palette: &self.palette,
                 allow_remote: false,
-                gallery: &gallery,
+                gallery: &self.source.gallery,
                 markers: &markers,
             };
             let mut table = make_table(
@@ -314,8 +326,9 @@ impl Element for LargeTable {
         cx: &mut App,
     ) {
         let first_leaf = frame.cold.as_ref().map(|_| select::leaf_count());
-        frame.table.prepaint(window, cx);
         if let Some(cold) = frame.cold.take() {
+            let links = links::capture_links(|| frame.table.prepaint(window, cx));
+            let mut links = links.into_iter().peekable();
             let bounds = std::mem::take(&mut *cold.capture.borrow_mut());
             let Some(origin) = bounds.first().map(|row| row.origin) else {
                 return;
@@ -336,11 +349,19 @@ impl Element for LargeTable {
                 .zip(leaves)
                 .enumerate()
                 .map(|(index, (mut bounds, leaves))| {
+                    let mut row_links = Vec::new();
+                    while let Some(mut link) =
+                        links.next_if(|link| link.top < f32::from(bounds.bottom()))
+                    {
+                        link.make_relative(bounds.top().into());
+                        row_links.push(link);
+                    }
                     bounds.origin -= origin;
                     CachedRow {
                         index: index + usize::from(!has_header),
                         bounds,
                         leaves,
+                        links: row_links.into(),
                     }
                 })
                 .collect();
@@ -351,6 +372,8 @@ impl Element for LargeTable {
                 rows,
                 height,
             }));
+        } else {
+            frame.table.prepaint(window, cx);
         }
     }
 
@@ -383,7 +406,7 @@ impl IntoElement for VisibleRows {
 
 impl Element for VisibleRows {
     type RequestLayoutState = ();
-    type PrepaintState = Vec<AnyElement>;
+    type PrepaintState = Vec<(usize, AnyElement)>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -418,24 +441,33 @@ impl Element for VisibleRows {
         let viewport = window.content_mask().bounds;
         let first = rows.partition_point(|row| row.bounds.bottom() + bounds.top() < viewport.top());
         let end = rows.partition_point(|row| row.bounds.top() + bounds.top() <= viewport.bottom());
-        let replay = |rows: &[CachedRow]| {
-            select::replay_leaves(
-                rows.iter()
-                    .map(|row| (row.leaves.as_slice(), bounds.origin + row.bounds.origin)),
-            );
-        };
-        replay(&rows[..first]);
         let shell = self.table.shell();
         let measure = &self.cached.measure;
         let bases = shell.grid_bases(measure);
-        let gallery = ImageGallery::default();
         let mut visible = Vec::with_capacity(end - first);
-        for row in &rows[first..end] {
+        let mut skipped = 0;
+        for (index, row) in rows.iter().enumerate() {
+            let origin = bounds.origin + row.bounds.origin;
+            if !(first..end).contains(&index) && !row.links.iter().any(|link| link.focused(window))
+            {
+                for link in row.links.iter() {
+                    link.locate(origin.y.into());
+                }
+                continue;
+            }
+            let replay = |skip: &[CachedRow]| {
+                select::replay_leaves(
+                    skip.iter()
+                        .map(|row| (row.leaves.as_slice(), bounds.origin + row.bounds.origin)),
+                );
+            };
+            replay(&rows[skipped..index]);
+            skipped = index + 1;
             let mut row_element = {
                 let context = BlockPaint {
                     palette: &self.table.palette,
                     allow_remote: false,
-                    gallery: &gallery,
+                    gallery: &self.table.source.gallery,
                     markers: &self.table.markers(window),
                 };
                 let cells = self.table.source.cells().render_row(
@@ -457,10 +489,16 @@ impl Element for VisibleRows {
                 gpui::AvailableSpace::Definite(row.bounds.size.width),
                 gpui::AvailableSpace::MaxContent,
             );
-            row_element.prepaint_as_root(bounds.origin + row.bounds.origin, room, window, cx);
-            visible.push(row_element);
+            links::with_cached_links(row.links.clone(), || {
+                row_element.prepaint_as_root(origin, room, window, cx);
+            });
+            visible.push((index, row_element));
         }
-        replay(&rows[end..]);
+        select::replay_leaves(
+            rows[skipped..]
+                .iter()
+                .map(|row| (row.leaves.as_slice(), bounds.origin + row.bounds.origin)),
+        );
         visible
     }
 
@@ -474,8 +512,15 @@ impl Element for VisibleRows {
         window: &mut Window,
         cx: &mut App,
     ) {
-        for row in rows {
-            row.paint(window, cx);
+        let mut rendered = rows.iter_mut().peekable();
+        for (index, cached) in self.cached.rows.iter().enumerate() {
+            if let Some((_, row)) = rendered.next_if(|(shown, _)| *shown == index) {
+                row.paint(window, cx);
+            } else {
+                for link in cached.links.iter() {
+                    link.register(window);
+                }
+            }
         }
     }
 }
