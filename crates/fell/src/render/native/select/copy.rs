@@ -51,7 +51,7 @@ impl CopyTarget {
     pub(crate) fn text(&self) -> String {
         match self {
             Self::Person { email, .. } => crate::present::display_safe(email),
-            Self::Subject(subject) => crate::present::one_line(subject),
+            Self::Subject(subject) => clipboard_safe(&crate::present::one_line(subject)),
         }
     }
 
@@ -62,6 +62,22 @@ impl CopyTarget {
             Self::Subject(_) => "Copied subject".into(),
         }
     }
+}
+
+/// Text as it may go to the clipboard from received mail: direction
+/// overrides and other controls, which could reorder what the paste shows,
+/// are dropped. Joiners stay, so emoji sequences and scripts that need them
+/// copy whole.
+fn clipboard_safe(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
 }
 
 /// What the view does with a click on a copy button: put the text on the
@@ -312,15 +328,17 @@ impl CopyButtons {
             (&self.shown, wanted),
             (Some(button), Some(region)) if button.key == region.key
         );
-        if keep
-            && let (Some(button), Some(region)) = (self.shown.as_mut(), wanted)
-            && button.target != region.target
-        {
-            // The row now names someone else (a draft's preview refreshed):
-            // copy what it shows, and let go of a press made on the old one.
-            button.target = region.target.clone();
+        if keep && let (Some(button), Some(region)) = (self.shown.as_mut(), wanted) {
+            // The card's fill follows its focus.
             button.fill = region.fill;
-            self.pressed = false;
+            if button.target != region.target {
+                // The row now names someone else (a draft's preview
+                // refreshed): copy what it shows, show no check for the one
+                // before, and let go of a press made on them.
+                button.target = region.target.clone();
+                button.copied = None;
+                self.pressed = false;
+            }
         }
         if !keep {
             if let Some(mut old) = self.shown.take() {
@@ -330,9 +348,12 @@ impl CopyButtons {
             if let Some(region) = wanted {
                 self.shown = Some(match self.leaving.take() {
                     Some(mut back) if back.key == region.key => {
+                        // Back under the pointer: a new hover, so the copy
+                        // mark rather than an earlier check.
                         back.turn(true, now, motion);
                         back.target = region.target.clone();
                         back.fill = region.fill;
+                        back.copied = None;
                         back
                     }
                     leaving => {
@@ -602,5 +623,21 @@ fn paint_check(rect: Bounds<Pixels>, ink: Hsla, window: &mut Window) {
     path.line_to(at(11.5, 5.));
     if let Ok(path) = path.build() {
         window.paint_path(path, ink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CopyTarget;
+
+    #[test]
+    fn a_subject_copies_without_direction_overrides_but_keeps_joiners() {
+        let subject = CopyTarget::subject(
+            "Invoice \u{202e}fdp.exe\u{202c} for \u{1f469}\u{200d}\u{1f4bb}\n team",
+        );
+        assert_eq!(
+            subject.text(),
+            "Invoice fdp.exe for \u{1f469}\u{200d}\u{1f4bb} team"
+        );
     }
 }
