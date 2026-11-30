@@ -20487,34 +20487,16 @@ mod tests {
         (target, rect.center())
     }
 
-    /// Press and release at `position` in one turn of the app, and read the
-    /// clipboard and the status notice before anything else can run.
+    /// Click at `position`, and read the clipboard and the status notice
+    /// before anything draws. The copy runs inside the release itself;
+    /// GPUI's test input settles pending work after each event.
     fn click_and_read_now(
         app: &mut gpui::TestAppContext,
         inbox: gpui::WindowHandle<super::Inbox>,
         position: gpui::Point<gpui::Pixels>,
     ) -> (Option<String>, String) {
-        let handle: gpui::AnyWindowHandle = inbox.into();
-        handle
-            .update(app, |_, window, cx| {
-                for event in [
-                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                        position,
-                        button: gpui::MouseButton::Left,
-                        click_count: 1,
-                        ..Default::default()
-                    }),
-                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                        position,
-                        button: gpui::MouseButton::Left,
-                        click_count: 1,
-                        ..Default::default()
-                    }),
-                ] {
-                    window.dispatch_event(event, cx);
-                }
-            })
-            .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), app);
+        visual.simulate_click(position, Modifiers::default());
         let clipboard = app
             .read_from_clipboard()
             .and_then(|clipboard| clipboard.text());
@@ -20763,6 +20745,74 @@ mod tests {
         }
     }
 
+    fn dispatch_now<E: gpui::InputEvent>(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        event: E,
+    ) {
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), app);
+        visual.simulate_event(event);
+        draw_header_reader(app, inbox);
+    }
+
+    #[test]
+    fn the_copy_button_answers_a_right_click_and_closes_an_open_menu() {
+        let (mut app, inbox, _) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let (target, button) = hover_copy_button(&mut app, inbox, &mut visual, "Ada Lovelace");
+        let menu = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| {
+                    inbox
+                        .reader_selection
+                        .menu_open()
+                        .then(|| inbox.reader_selection.menu_copy_target())
+                        .flatten()
+                })
+                .unwrap()
+        };
+        // A right-click on the button is one on its person.
+        dispatch_now(
+            &mut app,
+            inbox,
+            gpui::MouseDownEvent {
+                position: button,
+                button: gpui::MouseButton::Right,
+                click_count: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(menu(&mut app), Some(target));
+        // A click on the button copies and lets go of the menu.
+        let (clipboard, _) = click_and_read_now(&mut app, inbox, button);
+        assert_eq!(clipboard.as_deref(), Some("ada@example.test"));
+        draw_header_reader(&mut app, inbox);
+        assert_eq!(menu(&mut app), None);
+    }
+
+    #[test]
+    fn leaving_the_window_lets_the_copy_button_go() {
+        let (mut app, inbox, _) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, "Ada Lovelace");
+        dispatch_now(
+            &mut app,
+            inbox,
+            gpui::MouseExitEvent {
+                position: button,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            },
+        );
+        draw_header_reader(&mut app, inbox);
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.copy_button())
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_drag_across_the_header_shows_no_copy_button() {
         let (mut app, inbox, _) = header_reader();
@@ -20783,7 +20833,7 @@ mod tests {
     }
 
     #[test]
-    fn right_click_on_a_person_offers_them_whole_without_selecting_a_word() {
+    fn right_click_on_a_person_offers_them_whole_beside_the_word() {
         let (mut app, inbox, _) = header_reader();
         let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
         let sender = header_point(&mut app, inbox, "Ada Lovelace", 2);
@@ -20817,7 +20867,8 @@ mod tests {
                 "ada@example.test"
             ))
         );
-        assert_eq!(text, None);
+        // The word under the pointer is selected too, as on any text.
+        assert_eq!(text.as_deref(), Some("Ada"));
         assert!(
             inbox
                 .update(&mut app, |inbox, _, _| inbox.reader_selection.menu_open())
@@ -21060,6 +21111,10 @@ mod tests {
                     .push(crate::present::RecipientGroup {
                         label: "cc",
                         people: vec![cc_address.into()],
+                        addresses: vec![fell_core::Address {
+                            name: Some("Clara".into()),
+                            email: "clara@example.test".into(),
+                        }],
                         only_you: false,
                     });
                 inbox.session.toggle_recipients(0);

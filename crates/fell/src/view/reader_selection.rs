@@ -251,7 +251,9 @@ impl Inbox {
                 .then(|| keymap::binding_text(&self.session.keymap, action))
                 .filter(|keys| !keys.is_empty())
         };
-        let sender = self.reader_copy_target().map(|message| message.email.trim());
+        let sender = self
+            .reader_copy_target()
+            .map(|message| message.email.trim());
         let mut copy_rows = target
             .copy
             .as_ref()

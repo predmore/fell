@@ -160,6 +160,9 @@ pub(super) struct CopyButtons {
     hitbox: Option<Hitbox>,
     hovered: bool,
     pressed: bool,
+    /// The pointer left the window. The last hit test still names what it
+    /// was over until it moves again.
+    outside: bool,
 }
 
 impl CopyButtons {
@@ -216,37 +219,71 @@ impl CopyButtons {
             .find(|region| region.hitbox.is_hovered(window))
     }
 
-    /// The person or subject under the pointer, not counting the button.
-    pub(super) fn region_under(&self, window: &Window) -> Option<CopyTarget> {
-        self.hovered_region(window)
-            .map(|region| region.target.clone())
+    /// The person or subject under the pointer, or whose button it is on.
+    pub(super) fn target_under(&self, window: &Window) -> Option<CopyTarget> {
+        match &self.shown {
+            Some(button) if self.over_button(window) => Some(button.target.clone()),
+            _ => self
+                .hovered_region(window)
+                .map(|region| region.target.clone()),
+        }
     }
 
-    /// Whether `target` is still drawn under `at`.
+    pub(super) fn over_button(&self, window: &Window) -> bool {
+        self.hitbox
+            .as_ref()
+            .is_some_and(|hitbox| hitbox.is_hovered(window))
+    }
+
+    /// The pointer left the window: what it showed fades out. Returns
+    /// whether anything changed.
+    pub(super) fn leave_window(&mut self, left_held: bool) -> bool {
+        let changed = self.wanted.is_some() || self.hovered;
+        self.wanted = None;
+        self.hovered = false;
+        self.outside = true;
+        if !left_held {
+            self.pressed = false;
+        }
+        changed
+    }
+
+    /// Whether `target` is still drawn under `at`, or beside it where its
+    /// button sits.
     pub(super) fn has_region_at(&self, target: &CopyTarget, at: Point<Pixels>) -> bool {
-        self.regions
-            .iter()
-            .any(|region| &region.target == target && region.hitbox.bounds.contains(&at))
+        self.regions.iter().any(|region| {
+            let bounds = region.hitbox.bounds;
+            let reach = Bounds {
+                origin: bounds.origin,
+                size: size(bounds.size.width + px(COPY_SLOT_PX), bounds.size.height),
+            };
+            &region.target == target && reach.contains(&at)
+        })
     }
 
     /// Follow the pointer. Returns whether the frame needs drawing again.
     /// `pressing` is a text press in progress; `left_held` whether the left
     /// button is down at all.
-    pub(super) fn track(&mut self, window: &Window, pressing: bool, left_held: bool) -> bool {
+    /// `moved` is a pointer move in the window, rather than a frame.
+    pub(super) fn track(
+        &mut self,
+        window: &Window,
+        (pressing, left_held, moved): (bool, bool, bool),
+    ) -> bool {
         // A release the window never saw ends a press on the button.
         if !left_held {
             self.pressed = false;
         }
-        let wanted = if pressing && !self.pressed {
-            // A drag across the header shows no buttons.
+        if moved {
+            self.outside = false;
+        }
+        let wanted = if self.outside || pressing && !self.pressed {
+            // Outside the window, or a drag across the header: no buttons.
             None
         } else {
             self.hovered_key(window)
         };
-        let hovered = self
-            .hitbox
-            .as_ref()
-            .is_some_and(|hitbox| hitbox.is_hovered(window));
+        let hovered = !self.outside && self.over_button(window);
         let changed = wanted != self.wanted || hovered != self.hovered;
         self.wanted = wanted;
         self.hovered = hovered;
@@ -451,9 +488,21 @@ fn paint_button(
     let Some(rect) = button.rect.filter(|_| alpha > 0.) else {
         return;
     };
-    window.with_content_mask(Some(gpui::ContentMask { bounds: button.clip }), |window| {
-        paint_button_at(rect, button, colors, (hovered, pressed), (alpha, now), window);
-    });
+    window.with_content_mask(
+        Some(gpui::ContentMask {
+            bounds: button.clip,
+        }),
+        |window| {
+            paint_button_at(
+                rect,
+                button,
+                colors,
+                (hovered, pressed),
+                (alpha, now),
+                window,
+            );
+        },
+    );
 }
 
 fn paint_button_at(

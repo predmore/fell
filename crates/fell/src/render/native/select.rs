@@ -23,8 +23,8 @@ use fell_render::{ListLabelStyle, QuoteCellPosition, QuoteTable, QuoteTableCell}
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, LineLayout,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
-    SharedString, TextRun, Window, point, px, size,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, SharedString, TextRun, Window, point, px, size,
 };
 use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
@@ -2170,11 +2170,17 @@ impl State {
         // A collapsed or replaced card can take the menu's target away.
         // A link-only menu belongs at the link where it was opened.
         let menu_lost = self.menu.as_ref().is_some_and(|menu| {
+            // A person or subject menu belongs where it was opened, even
+            // with text selected elsewhere.
+            if let Some(target) = &menu.target.copy
+                && !self.copy.has_region_at(target, menu.target.at)
+            {
+                return true;
+            }
             if menu.target.has_text {
                 self.current_span.is_none()
-            } else if let Some(target) = &menu.target.copy {
-                // A person or subject menu belongs where it was opened.
-                !self.copy.has_region_at(target, menu.target.at)
+            } else if menu.target.copy.is_some() {
+                false
             } else {
                 !self.link_hitboxes.iter().any(|(hitbox, link)| {
                     menu.target.link.as_ref() == Some(link)
@@ -3200,7 +3206,10 @@ impl Element for Scope {
         let state = self.state.clone();
         let target = hitbox.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
-            if phase != DispatchPhase::Capture || !target.is_hovered(window) {
+            // A right-click on a copy button is one on its person.
+            let on_button =
+                || event.button == MouseButton::Right && state.0.borrow().copy.over_button(window);
+            if phase != DispatchPhase::Capture || !(target.is_hovered(window) || on_button()) {
                 return;
             }
             match event.button {
@@ -3213,11 +3222,12 @@ impl Element for Scope {
                     if state.press.is_some() {
                         return;
                     }
-                    let copy = state.copy.region_under(window);
+                    let copy = state.copy.target_under(window);
                     // Nothing selected: the word under the pointer is, as
                     // in other text views, and the menu acts on it. A
-                    // person or the subject is offered whole instead.
-                    if !state.has_text() && copy.is_none() {
+                    // person or the subject is offered whole as well, and
+                    // alone from its copy button, which covers no word.
+                    if !state.has_text() && !state.copy.over_button(window) {
                         state.select_word_at(event.position, window);
                     }
                     let has_text = state.has_text();
@@ -3292,7 +3302,7 @@ impl Scope {
             let pressing = state.press.is_some();
             // A scroll or a reflow can move the text under a still pointer.
             // Only a move can tell that the left button came up unseen.
-            if state.copy.track(window, pressing, true) || state.copy.animating(self.now) {
+            if state.copy.track(window, (pressing, true, false)) || state.copy.animating(self.now) {
                 window.request_animation_frame();
             }
             state.copy.paint(colors, self.now, window);
@@ -3305,7 +3315,7 @@ impl Scope {
             let mut state = state.0.borrow_mut();
             let pressing = state.press.is_some();
             let left_held = event.pressed_button == Some(MouseButton::Left);
-            if state.copy.track(window, pressing, left_held) {
+            if state.copy.track(window, (pressing, left_held, true)) {
                 window.refresh();
             }
         });
@@ -3315,11 +3325,29 @@ impl Scope {
                 return;
             }
             let mut state = state.0.borrow_mut();
-            // The button covers the text and the recipient row: a press
-            // on it is its own, whichever mouse button it was.
-            if state.press.is_none() && state.copy.press(window, event.button == MouseButton::Left)
+            // The button covers the text and the recipient row: a press on
+            // it is its own. A right-click opens its person's menu instead.
+            let left = event.button == MouseButton::Left;
+            if state.press.is_none()
+                && event.button != MouseButton::Right
+                && state.copy.press(window, left)
             {
+                if left {
+                    state.close_menu();
+                }
                 cx.stop_propagation();
+                window.refresh();
+            }
+        });
+        let state = self.state.clone();
+        window.on_mouse_event(move |event: &MouseExitEvent, phase, window, _| {
+            if phase == DispatchPhase::Capture
+                && state
+                    .0
+                    .borrow_mut()
+                    .copy
+                    .leave_window(event.pressed_button == Some(MouseButton::Left))
+            {
                 window.refresh();
             }
         });
