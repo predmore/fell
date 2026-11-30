@@ -3606,6 +3606,11 @@ impl Session {
             | Action::FocusLinks => {
                 self.count.clear();
                 self.leave_attachments();
+                // Selecting text ends a range of conversations: one visual
+                // mode at a time, so `e` cannot act on a range left armed.
+                if action != Action::FocusLinks {
+                    self.visual = false;
+                }
                 if self.pane == Pane::List
                     && !self.in_drafts()
                     && self.cursor_id.is_some()

@@ -291,9 +291,11 @@ const SUB_ROW_INSET: f32 = 12.;
 /// The keys inside reader visual mode, which have no actions of their own,
 /// in rows short enough for a narrow window.
 const VISUAL_MODE_KEYS: &[(&str, &str)] = &[
-    ("In visual mode", "o v V gv y Y"),
-    ("Motions", "hjkl w b e 0 ^ $ g_"),
-    ("More motions", "gj gk {} gg G ^d ^u"),
+    ("In visual mode", "o v ⇧V g v y ⇧Y"),
+    ("Motions", "hjkl w b e { } g g ⇧G"),
+    ("Source lines", "0 ^ $ g _"),
+    ("Screen lines", "g j g k g 0 g $"),
+    ("Half pages", "ctrl-d ctrl-u"),
 ];
 
 fn help_rows(

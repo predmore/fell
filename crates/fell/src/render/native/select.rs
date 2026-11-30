@@ -1278,8 +1278,8 @@ impl State {
                 let text = &self.leaves[last.0].text;
                 if end < text.len() {
                     end += 1;
-                } else if start > 0 {
-                    start -= 1;
+                } else {
+                    start = start.saturating_sub(1);
                 }
             }
             return Some(((first.0, start), (last.0, end)));

@@ -19927,6 +19927,28 @@ mod tests {
     }
 
     #[test]
+    fn g_then_escape_leaves_visual_mode_and_v_in_the_reader_ends_a_list_range() {
+        let (mut app, inbox, _) = visual_reader(&["One\nTwo"]);
+        type_reader_keys(&mut app, inbox, "vg^[");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.reader_selection.visual(), None);
+                assert_eq!(inbox.visual_pending, Default::default());
+                // A range of conversations armed in the list, then `V` in
+                // the reader: one visual mode at a time.
+                inbox.session.visual = true;
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "V");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(!inbox.session.visual);
+                assert!(inbox.reader_selection.visual().is_some());
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn capital_v_in_the_list_still_selects_a_range_of_conversations() {
         let (mut app, inbox, _) = visual_reader(&["Ships on Monday."]);
         inbox

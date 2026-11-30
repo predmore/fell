@@ -215,6 +215,11 @@ impl ReaderSelection {
         self.0.borrow_mut().visual_missed.take()
     }
 
+    /// A mouse button is down on the reader's text.
+    pub(crate) fn pressed(&self) -> bool {
+        self.0.borrow().press.is_some()
+    }
+
     /// Whether a `v` that waited for its message has just started, once:
     /// its line may be out of view.
     pub(crate) fn take_visual_reveal(&self) -> bool {

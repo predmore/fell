@@ -511,7 +511,11 @@ impl Inbox {
                 KeyId::Char('$') | KeyId::End => Some(Move::ScreenLineEnd),
                 KeyId::Char('_') => Some(Move::LastNonBlank),
                 KeyId::Char('v') => {
-                    self.reselect_in_visual();
+                    self.reselect_in_visual(cx);
+                    None
+                }
+                KeyId::Escape => {
+                    self.reader_selection.end_visual();
                     None
                 }
                 // Another `g` sequence does nothing, as in Vim.
@@ -580,6 +584,8 @@ impl Inbox {
             return true;
         }
         match key {
+            // The mouse has the selection until it lets go.
+            KeyId::Char('y' | 'Y') if self.reader_selection.pressed() => {}
             KeyId::Char('y') => {
                 self.copy_reader_selection(cx);
                 self.reader_selection.end_visual();
@@ -641,16 +647,21 @@ impl Inbox {
     }
 
     /// `gv` in visual mode: swap with the selection visual mode last left.
-    fn reselect_in_visual(&mut self) {
+    fn reselect_in_visual(&mut self, cx: &mut Context<Self>) {
         let Some(group) = self.reader_selection.group() else {
             return;
         };
         let viewport = self.conv_scroll.bounds();
-        if self
+        if !self
             .reader_selection
             .start_visual_as(group.as_ref(), viewport, VisualStart::Reselect)
-            && let Some(line) = self.reader_selection.head_line()
         {
+            let toast = self.visual_miss_toast(VisualStart::Reselect);
+            self.session.set_toast(toast);
+            self.expire_action_notice(cx);
+            return;
+        }
+        if let Some(line) = self.reader_selection.head_line() {
             self.reveal_reader_line(line);
         }
     }
