@@ -1813,7 +1813,8 @@ impl State {
         }
         // A click puts the cursor there, as in Vim. It leaves visual mode,
         // and `gv` brings its selection back.
-        if press.anchor.is_some() {
+        // A press in the gap between paragraphs is on no character.
+        if press.anchor.is_some() && press.gap.is_none() {
             self.cursor = press.anchor.clone();
         }
         self.remember_visual();

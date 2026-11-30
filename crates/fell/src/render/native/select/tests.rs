@@ -1712,6 +1712,78 @@ fn v_starts_where_a_yank_or_a_click_left_the_cursor() {
 }
 
 #[test]
+fn quote_and_bracket_objects_match_vim_9_1() {
+    // Each case was checked against Vim 9.1 (`vim -Nu NONE`).
+    let text = "say \"one\" and \"two\"";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    let at = |needle: &str| text.find(needle).unwrap();
+    let cases: [(usize, bool, &str); 6] = [
+        // Between pairs: the text between the nearest quotes.
+        (at("and"), false, " and "),
+        (at("and"), true, "\" and \""),
+        // On a quote: pairs counted from the line's start.
+        (at("\" and"), false, "one"),
+        // Before any quote, and inside the last pair.
+        (0, false, "one"),
+        (at("two"), false, "two"),
+        (text.len() - 1, false, "two"),
+    ];
+    for (offset, around, copied) in cases {
+        place(&mut window, &state, 0, offset);
+        object(&mut window, &state, '"', around, 1);
+        assert_eq!(
+            state.text().as_deref(),
+            Some(copied),
+            "at {offset}, around {around}"
+        );
+    }
+    // Brackets: inside, or else the first pair after the head on its line.
+    let text = "x (a) y (b) z";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("a"));
+    place(&mut window, &state, 0, text.find('y').unwrap());
+    object(&mut window, &state, '(', true, 1);
+    assert_eq!(state.text().as_deref(), Some("(b)"));
+    // After the last pair: no object, and the selection stays.
+    place(&mut window, &state, 0, text.len() - 1);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("z"));
+}
+
+#[test]
+fn final_round_edges_match_vim_9_1() {
+    // A caret past the line's end: no panic.
+    let line = "abc";
+    assert_eq!(
+        text_motion::quote_object(line, 0..3, 4, '"', (false, false)),
+        None
+    );
+    // `vlY` on one line: the cursor goes to the line's start.
+    let (_app, mut window, state) = reader("<pre>one two</pre>");
+    place(&mut window, &state, 0, 4);
+    moved(&mut window, &state, Move::Right, 1);
+    state.set_visual_kind(VisualKind::Line);
+    state.end_visual_yanked();
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    assert_eq!(head_of(&state), (0, 0));
+    // `vhi(` from the closing bracket: just the inside.
+    let (_app, mut window, state) = reader("<pre>x (abcd) y</pre>");
+    place(&mut window, &state, 0, "x (abcd".len());
+    moved(&mut window, &state, Move::Left, 1);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("abcd"));
+    // `vhaw` back from "w": the blanks take the word across the break.
+    let (_app, mut window, state) = reader("<pre>one\n  two</pre>");
+    place(&mut window, &state, 0, "one\n  t".len());
+    moved(&mut window, &state, Move::Left, 1);
+    object(&mut window, &state, 'w', true, 1);
+    assert_eq!(state.text().as_deref(), Some("one\n  tw"));
+}
+
+#[test]
 fn counted_sentences_scan_their_element_once() {
     let text = "Word. ".repeat(20_000);
     let (_app, mut window, state) = reader(&format!("<p>{}</p>", text.trim_end()));

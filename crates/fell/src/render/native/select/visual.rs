@@ -297,6 +297,11 @@ impl ReaderSelection {
         let start = anchor.min(head);
         let head_line = state.leaves[head.0].source_line(head.1);
         let on_first = head.0 == start.0 && head_line.start <= start.1 && start.1 <= head_line.end;
+        // Only a yank of several lines made from the first keeps the
+        // cursor's column there, as Vim 9.1 does.
+        let end = anchor.max(head);
+        let one_line = end.0 == start.0 && state.leaves[end.0].source_line(end.1) == head_line;
+        let on_first = on_first && !one_line;
         let spot = if lines {
             if on_first {
                 head
@@ -714,7 +719,8 @@ impl State {
                 return None;
             }
             if top >= viewport.top() && top + leaf.line_height <= viewport.bottom() {
-                return Some((at, offset));
+                // A caret past the text's last character is on it.
+                return Some((at, offset.min(last_char(&leaf.text))));
             }
             if top < viewport.bottom() {
                 return None;

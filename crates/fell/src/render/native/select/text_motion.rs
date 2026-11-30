@@ -270,14 +270,14 @@ pub(super) fn run_object(
             runs[(index + 1).saturating_sub(count)].range.start..runs[index].range.end
         });
     }
-    // A run's partner is the next one of the other kind on the same line.
+    // A run's partner is the next one of the other kind. A word takes no
+    // blanks across a line break; blanks take the word across one.
     let partner = |at: usize, next: Option<usize>| {
         next.filter(|&other| {
-            let (first, second) = (at.min(other), at.max(other));
+            let second = at.max(other);
             other <= last
                 && runs[other].blank != runs[at].blank
-                && !runs[second].after_break
-                && first < second
+                && (runs[at].blank || !runs[second].after_break)
         })
     };
     let (mut start, mut end) = (runs[index].range.start, runs[index].range.end);
@@ -400,6 +400,8 @@ fn quote_pair(
         }
         text[from..line.end].find(ch).map(|found| from + found)
     };
+    // A caret past the line's last character is at its end.
+    let offset = offset.min(line.end);
     let on = text[offset..line.end].chars().next();
     if open == close && on == Some(open) {
         let before_count = source[..offset - line.start].matches(open).count();

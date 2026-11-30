@@ -151,8 +151,9 @@ impl State {
                 Some(self.keep_anchor(span, single, (low, high), forward))
             }
             Object::Bracket(open, close) => {
+                // A pair's span replaces the selection, as in Vim.
                 let span = self.bracket_span((open, close), around, count, (low, high), single)?;
-                Some(self.keep_anchor(span, single, (low, high), forward))
+                Some(if forward { span } else { (span.1, span.0) })
             }
         }
     }
@@ -358,8 +359,23 @@ impl State {
         let mut levels = 0;
         // Each pass moves out by a pair; text has fewer pairs than bytes.
         let mut known: Option<Spot> = None;
+        let mut looked_ahead = false;
         loop {
-            let open_at = self.enclosing_open(from, open, close)?;
+            let open_at = match self.enclosing_open(from, open, close) {
+                Some(open_at) => open_at,
+                // In no pair: the first one after the head on its line, as
+                // Vim 9.1 does (`vi(` before `(a)` takes `a`).
+                None if known.is_none() && !looked_ahead => {
+                    looked_ahead = true;
+                    let leaf = &self.leaves[high.0];
+                    let line = leaf.source_line(high.1);
+                    let start = high.1.min(line.end);
+                    let found = leaf.text[start..line.end].find(open)?;
+                    from = (high.0, start + found + open.len_utf8());
+                    continue;
+                }
+                None => return None,
+            };
             // Out from a pair already matched, its close is the first
             // unmatched one after the last: no rescanning inside.
             let close_at = match known {
