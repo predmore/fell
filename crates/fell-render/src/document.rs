@@ -44,6 +44,9 @@ pub enum Block {
         /// How each column's cells line up. Start unless the mail says
         /// otherwise with `align` or `text-align`.
         align: Vec<Align>,
+        /// Source spans for reply selections. Row zero is the header.
+        /// The reader lays out the original cells at their usual positions.
+        colspans: Vec<Vec<usize>>,
     },
     Image {
         source: ImageSource,

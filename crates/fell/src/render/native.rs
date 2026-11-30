@@ -914,10 +914,19 @@ pub(crate) fn blocks_column_with_headings<'a>(
                 header,
                 rows,
                 align,
+                colspans,
             },
         ] = run
         {
-            render_table(header, rows, align, context, layout, descendants.as_ref())
+            render_table(
+                header,
+                rows,
+                align,
+                colspans,
+                context,
+                layout,
+                descendants.as_ref(),
+            )
         } else {
             layout.draw(run, |layout| {
                 if end - start == 2 {
@@ -1259,7 +1268,16 @@ fn render_block(
             header,
             rows,
             align,
-        } => render_table(header, rows, align, context, layout.into(), probes),
+            colspans,
+        } => render_table(
+            header,
+            rows,
+            align,
+            colspans,
+            context,
+            layout.into(),
+            probes,
+        ),
         Block::Image { source, alt } => {
             image_el(source, alt, palette, allow_remote, gallery, layout)
         }
@@ -1381,6 +1399,7 @@ fn render_table(
     header: &[Vec<Block>],
     rows: &[Vec<Vec<Block>>],
     align: &[Align],
+    colspans: &[Vec<usize>],
     context: BlockPaint,
     columns: BlockColumns,
     probes: Option<&NativeElementProbes<'_>>,
@@ -1406,6 +1425,10 @@ fn render_table(
                         select: TextCtx {
                             cell: Some((table, row as u32, index as u32)),
                             table_columns: cells.len(),
+                            table_colspan: colspans
+                                .get(row)
+                                .and_then(|row| row.get(index))
+                                .copied(),
                             ..layout.select
                         },
                         ..BlockColumn::full(layout.width)
@@ -5454,6 +5477,7 @@ mod decode_tests {
                     .child(render_table(
                         &[],
                         &rows,
+                        &[],
                         &[],
                         BlockPaint {
                             palette: &palette,

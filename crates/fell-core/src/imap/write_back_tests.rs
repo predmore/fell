@@ -5401,6 +5401,7 @@ fn a_reply_draft_keeps_its_quote_when_imported_into_a_fresh_mailbox() {
         &[crate::compose::QuoteBlock::Table {
             depth: 0,
             header: false,
+            colspans: Vec::new(),
             rows: vec![vec![
                 "Plans for café & lunch".into(),
                 String::new(),

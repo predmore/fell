@@ -189,7 +189,7 @@ pub fn html_has_uneditable_draft_formatting(html: &str) -> bool {
 }
 
 pub fn html_to_document(html: &str) -> StyledDocument {
-    let blocks = split_blank_lines(native_blocks(html, 0));
+    let blocks = split_blank_lines(native_blocks(parse_html(html), 0));
     let mut blocks = quote_marked_lines(blocks);
     remove_nested_reply_boundaries(&mut blocks);
     blocks.retain(|block| !block_is_empty(block));
@@ -214,7 +214,7 @@ pub fn html_to_document(html: &str) -> StyledDocument {
 /// A Fell quote supplies its nesting explicitly. In particular, a literal
 /// greater-than at the start of a line does not mark another quote.
 pub fn html_to_quote_document(html: &str) -> StyledDocument {
-    let mut blocks = split_blank_lines(native_blocks(html, 0));
+    let mut blocks = split_blank_lines(native_blocks(Html::parse_fragment(html), 0));
     blocks.retain(|block| !block_is_empty(block));
     StyledDocument { blocks }
 }
@@ -285,8 +285,7 @@ fn plain_paragraphs(body: &str, blocks: &mut Vec<Block>) {
     }
 }
 
-fn native_blocks(html: &str, depth: u32) -> Vec<Block> {
-    let mut dom = parse_html(html);
+fn native_blocks(mut dom: Html, depth: u32) -> Vec<Block> {
     prune_hidden(&mut dom);
     separate_flex_items(&mut dom);
     dom.tree
@@ -559,7 +558,7 @@ fn iframe_fallback(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Block> 
     if fallback.is_empty() {
         return Vec::new();
     }
-    native_blocks(&fallback, depth)
+    native_blocks(parse_html(&fallback), depth)
 }
 
 fn children_or_paragraph(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Block> {
@@ -1450,18 +1449,27 @@ struct Cell {
 /// one with no tables inside and at least two rows of two or more short
 /// cells (a receipt's items and prices) reads as the data it is.
 fn table_blocks(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Block> {
-    let quoted = node
-        .value()
-        .as_element()
-        .is_some_and(|element| element.attr("data-fell-quote").is_some());
     let rows = table_cells(node, depth);
     if rows.is_empty() {
         return children_of(node, depth);
     }
-    if !quoted && !table_is_data(node, depth, &rows) {
+    // Only the composer parses quote fragments. In received HTML, table
+    // attributes do not opt ordinary mail into quote layout.
+    if node
+        .value()
+        .as_element()
+        .is_some_and(|element| element.attr("data-fell-quote").is_some())
+        && node
+            .ancestors()
+            .last()
+            .is_some_and(|root| matches!(root.value(), Node::Fragment))
+    {
+        return quoted_table_with_spans(rows);
+    }
+    if !table_is_data(node, depth, &rows) {
         return merge_image_runs(linearize(rows));
     }
-    data_table_with_spans(rows, quoted)
+    data_table(rows, false)
 }
 
 fn table_cells(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Vec<Cell>> {
@@ -1480,7 +1488,7 @@ fn table_is_data(node: ego_tree::NodeRef<'_, Node>, depth: u32, rows: &[Vec<Cell
         })
     });
     filled_columns(rows) >= 2
-        && table_count(node, depth) == 1
+        && table_count(node, depth) <= 1
         && (!presentation || reads_as_data(rows))
 }
 
@@ -1492,7 +1500,7 @@ pub(crate) fn source_table_is_data(node: ego_tree::NodeRef<'_, Node>, depth: u32
     table_is_data(node, depth, &rows)
 }
 
-fn data_table_with_spans(mut rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
+fn quoted_table_with_spans(mut rows: Vec<Vec<Cell>>) -> Vec<Block> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or_default();
     // A title cell can span the whole table even when its colspan is larger.
     for cell in rows.iter_mut().flatten() {
@@ -1511,13 +1519,14 @@ fn data_table_with_spans(mut rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> 
         if row.iter().any(|cell| cell.colspan > 1) {
             *row = std::mem::take(row)
                 .into_iter()
-                .flat_map(|cell| {
+                .flat_map(|mut cell| {
                     let Cell {
                         colspan,
                         align,
                         header,
                         ..
                     } = cell;
+                    cell.colspan = 1;
                     std::iter::once(cell).chain((1..colspan).map(move |_| Cell {
                         blocks: Vec::new(),
                         align,
@@ -1528,7 +1537,7 @@ fn data_table_with_spans(mut rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> 
                 .collect();
         }
     }
-    data_table(rows, keep_empty_columns)
+    data_table(rows, true)
 }
 
 /// Columns with something in them. A one-column table (an Outlook
@@ -1692,6 +1701,20 @@ fn data_table(rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
             .map(|(_, cell)| cell.blocks)
             .collect()
     };
+    let source_rows = std::iter::once(&header).chain(&body);
+    let colspans = if source_rows.clone().flatten().any(|cell| cell.colspan > 1) {
+        source_rows
+            .map(|row| {
+                row.iter()
+                    .zip(&filled)
+                    .filter(|(_, filled)| **filled)
+                    .map(|(cell, _)| cell.colspan)
+                    .collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let align = align
         .into_iter()
         .zip(&filled)
@@ -1707,6 +1730,7 @@ fn data_table(rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
         header,
         rows,
         align,
+        colspans,
     }]
 }
 
@@ -2780,24 +2804,43 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_table_title_keeps_the_native_grid() {
+    fn ordinary_tables_keep_their_reader_grids_when_cells_span_columns() {
         let doc = html_to_document(concat!(
-            "<table><tr><td colspan='6'>Order summary</td></tr>",
-            "<tr><td>Rope</td><td>$15</td></tr></table>",
+            "<table><tr><td colspan='2'>Rope</td><td>$15</td></tr>",
+            "<tr><td colspan='2'>Paper</td><td>$8</td></tr></table>",
+            "<table><tr><th>Item</th><th>Qty</th><th>Price</th><th>Notes</th></tr>",
+            "<tr><td colspan='6'>Order summary</td></tr>",
+            "<tr><td colspan='4'>Paid</td></tr>",
+            "<tr><td colspan='4'>Collected</td></tr></table>",
         ));
-        let [Block::Table { rows, align, .. }] = doc.blocks.as_slice() else {
-            panic!("expected a two-column table, got {:?}", doc.blocks);
+        let [
+            Block::Table {
+                rows: receipt,
+                align: receipt_align,
+                ..
+            },
+            Block::Table {
+                header,
+                rows: full_width,
+                align,
+                ..
+            },
+        ] = doc.blocks.as_slice()
+        else {
+            panic!("expected two tables, got {:?}", doc.blocks);
         };
-        assert_eq!(align.len(), 2);
-        let [title, item] = rows.as_slice() else {
-            panic!("expected the title and item rows, got {rows:?}");
-        };
-        assert_eq!(title.len(), 2);
-        assert_eq!(cell_text(&title[0]), "Order summary");
-        assert!(title[1].is_empty());
-        assert_eq!(item.len(), 2);
-        assert_eq!(cell_text(&item[0]), "Rope");
-        assert_eq!(cell_text(&item[1]), "$15");
+        let cells = |row: &[Vec<Block>]| row.iter().map(|cell| cell_text(cell)).collect::<Vec<_>>();
+        assert_eq!(receipt_align.len(), 2);
+        assert_eq!(
+            receipt.iter().map(|row| cells(row)).collect::<Vec<_>>(),
+            [vec!["Rope", "$15"], vec!["Paper", "$8"]]
+        );
+        assert_eq!(align.len(), 4);
+        assert_eq!(cells(header), ["Item", "Qty", "Price", "Notes"]);
+        assert_eq!(
+            full_width.iter().map(|row| cells(row)).collect::<Vec<_>>(),
+            [vec!["Order summary"], vec!["Paid"], vec!["Collected"]]
+        );
     }
 
     #[test]

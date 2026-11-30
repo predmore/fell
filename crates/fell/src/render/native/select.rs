@@ -74,6 +74,8 @@ pub(crate) struct TextCtx {
     pub cell: Option<(u32, u32, u32)>,
     /// Columns in a native table, including empty trailing slots.
     pub table_columns: usize,
+    /// The source cell span, used only when quoting the selection.
+    pub table_colspan: Option<usize>,
     pub code: bool,
 }
 
@@ -271,26 +273,35 @@ fn selection_blocks(pieces: &[Piece]) -> Vec<QuoteBlock> {
                 0
             };
             let mut rows = vec![Vec::new(); (last_row - first_row) as usize + 1];
+            let mut colspans = vec![Vec::new(); rows.len()];
             for cell_pieces in group.chunk_by(|a, b| a.ctx.cell == b.ctx.cell) {
                 let piece = &cell_pieces[0];
                 let (_, row, column) = piece.ctx.cell.expect("grouped table cell");
-                let row = &mut rows[(row - first_row) as usize];
+                let row_index = (row - first_row) as usize;
+                let column_index = column as usize - start;
+                let row = &mut rows[row_index];
                 let end = if first_row == last_row {
                     last_column as usize + 1
                 } else {
                     piece.ctx.table_columns
                 };
                 row.resize_with(end - start, String::new);
-                row[column as usize - start] = selection_lines(cell_pieces, false)
+                row[column_index] = selection_lines(cell_pieces, false)
                     .into_iter()
                     .map(|line| line.text)
                     .collect::<Vec<_>>()
                     .join("\n");
+                if let Some(span) = piece.ctx.table_colspan.filter(|&span| span > 1) {
+                    let spans = &mut colspans[row_index];
+                    spans.resize(column_index + 1, 1);
+                    spans[column_index] = span;
+                }
             }
             blocks.push(QuoteBlock::Table {
                 depth,
                 header: first_row == 0,
                 rows,
+                colspans,
             });
             structured = true;
         } else if let [piece] = group

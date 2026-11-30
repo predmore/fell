@@ -153,6 +153,7 @@ pub(crate) mod outline {
                 header,
                 rows,
                 align,
+                ..
             } => {
                 let align: Vec<&str> = align
                     .iter()

@@ -43,6 +43,7 @@ pub enum QuoteBlock {
         depth: u8,
         header: bool,
         rows: Vec<Vec<String>>,
+        colspans: Vec<Vec<usize>>,
     },
 }
 
@@ -672,18 +673,31 @@ fn write_excerpt_blocks(blocks: &[QuoteBlock], out: &mut String) {
                 depth: level,
                 header,
                 rows,
+                colspans,
             } => {
                 change_quote_depth(out, &mut depth, usize::from(*level));
                 write!(out, "<{}><tbody>", fell_render::QUOTE_TABLE).unwrap();
+                let max_span = rows
+                    .iter()
+                    .map(Vec::len)
+                    .max()
+                    .unwrap_or_default()
+                    .min(1000);
                 for (index, row) in rows.iter().enumerate() {
                     out.push_str("<tr>");
                     let tag = if index == 0 && *header { "th" } else { "td" };
                     if row.is_empty() {
                         out.push_str("<td></td>");
                     }
-                    for cell in row {
-                        write!(out, "<{tag}>{}</{tag}>", escape(cell).replace('\n', "<br>"))
-                            .unwrap();
+                    let spans = colspans.get(index).map_or(&[][..], Vec::as_slice);
+                    for (column, cell) in row.iter().enumerate() {
+                        write!(out, "<{tag}").unwrap();
+                        if let Some(span) = spans.get(column).map(|span| (*span).min(max_span))
+                            && span > 1
+                        {
+                            write!(out, " colspan=\"{span}\"").unwrap();
+                        }
+                        write!(out, ">{}</{tag}>", escape(cell).replace('\n', "<br>")).unwrap();
                     }
                     out.push_str("</tr>");
                 }
