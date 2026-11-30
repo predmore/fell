@@ -1,0 +1,41 @@
+plain repeats use their count
+2p  ['aZZZZbcd', 'efgh', 'ijkl']  at [1, 5]  reg ['ZZ'] v
+j  ['aZZZZbcd', 'efgh', 'ijkl']  at [2, 4]  reg ['ZZ'] v
+.  ['aZZZZbcd', 'efghZZZZ', 'ijkl']  at [2, 8]  reg ['ZZ'] v
+2.  ['aZZZZbcd', 'efghZZZZZZZZ', 'ijkl']  at [2, 12]  reg ['ZZ'] v
+different yank before repeat
+p  ['aZZbcd', 'efgh', 'ijkl']  at [1, 3]  reg ['ZZ'] v
+j  ['aZZbcd', 'efgh', 'ijkl']  at [2, 3]  reg ['ZZ'] v
+yy  ['aZZbcd', 'efgh', 'ijkl']  at [2, 3]  reg ['efgh'] V
+.  ['aZZbcd', 'efgh', 'ijkl']  at [2, 3]  reg ['efgh'] V
+P  ['aZZbcd', 'efgh', 'efgh', 'ijkl']  at [2, 1]  reg ['efgh'] V
+.  ['aZZbcd', 'efgh', 'efgh', 'efgh', 'ijkl']  at [2, 1]  reg ['efgh'] V
+explicit register
+p  ['aZZbcd', 'efgh', 'ijkl']  at [1, 3]  reg ['ZZ'] v
+j  ['aZZbcd', 'efgh', 'ijkl']  at [2, 3]  reg ['ZZ'] v
+"ayy  ['aZZbcd', 'efgh', 'ijkl']  at [2, 3]  reg ['efgh'] V
+.  ['aZZbcd', 'efgh', 'ijkl']  at [2, 3]  reg ['efgh'] V
+"ap  ['aZZbcd', 'efgh', 'efgh', 'ijkl']  at [3, 1]  reg ['efgh'] V
+j  ['aZZbcd', 'efgh', 'efgh', 'ijkl']  at [4, 1]  reg ['efgh'] V
+.  ['aZZbcd', 'efgh', 'efgh', 'ijkl', 'efgh']  at [5, 1]  reg ['efgh'] V
+visual char P repeat
+vlP  ['ZZcd', 'efgh', 'ijkl']  at [1, 2]  reg ['ZZ'] v
+j  ['ZZcd', 'efgh', 'ijkl']  at [2, 2]  reg ['ZZ'] v
+.  ['ZZcd', 'eh', 'ijkl']  at [2, 2]  reg ['ZZ'] v
+j  ['ZZcd', 'eh', 'ijkl']  at [3, 2]  reg ['ZZ'] v
+2.  ['ZZcd', 'eh', 'il']  at [3, 2]  reg ['ZZ'] v
+visual char p repeat
+vlp  ['ZZcd', 'efgh', 'ijkl']  at [1, 2]  reg ['ab'] v
+j  ['ZZcd', 'efgh', 'ijkl']  at [2, 2]  reg ['ab'] v
+.  ['ZZcd', 'eh', 'ijkl']  at [2, 2]  reg ['fg'] v
+j  ['ZZcd', 'eh', 'ijkl']  at [3, 2]  reg ['fg'] v
+2.  ['ZZcd', 'eh', 'il']  at [3, 2]  reg ['jk'] v
+linewise visual P from charwise
+VP  ['ZZ', 'efgh', 'ijkl']  at [1, 1]  reg ['ZZ'] v
+j  ['ZZ', 'efgh', 'ijkl']  at [2, 1]  reg ['ZZ'] v
+.  ['ZZ', 'ijkl']  at [2, 1]  reg ['ZZ'] v
+j  ['ZZ', 'ijkl']  at [2, 1]  reg ['ZZ'] v
+2.  ['ZZ']  at [1, 1]  reg ['ZZ'] v
+explicit clipboard unavailable in small Vim
+"+p  ['abcd', 'efgh', 'ijkl']  at [1, 1]  reg ['ZZ'] v
+"*p  ['abcd', 'efgh', 'ijkl']  at [1, 1]  reg ['ZZ'] v

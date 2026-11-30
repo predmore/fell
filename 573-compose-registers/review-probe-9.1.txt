@@ -1,0 +1,48 @@
+indented dw
+dw ['foo ', '  - item'] at [1, 4] register ['bar'] v
+indented yw
+yw ['abcd', '  efgh'] at [1, 1] register ['abcd'] v
+dw only word
+dw ['', '  efgh'] at [1, 1] register ['abcd'] v
+y2w two rows
+y2w ['abcd', '  efgh', '  ijkl'] at [1, 1] register ['abcd', '  efgh'] v
+d2w two rows
+d2w ['  ijkl'] at [1, 3] register ['abcd', '  efgh'] V
+dw empty
+dw ['abcd'] at [1, 1] register [''] V
+yw empty
+yw ['', 'abcd'] at [1, 1] register [''] V
+dw space
+dw ['', 'abcd'] at [1, 1] register ['   '] v
+d2w advancing
+d2w ['foo aaa'] at [1, 5] register ['bar', '  a '] v
+d3w advancing
+d3w ['aaa'] at [1, 1] register ['foo bar', '  a '] v
+yk backward
+yk ['  aaaa', '  bbbb', '  cccc'] at [1, 4] register ['  aaaa', '  bbbb'] V
+yy current
+yy ['  aaaa', '  bbbb', '  cccc'] at [2, 4] register ['  bbbb'] V
+ygg backward
+ygg ['  aaaa', '  bbbb', '  cccc'] at [1, 3] register ['  aaaa', '  bbbb'] V
+yb at word start
+yb ['foo bar', '  abc'] at [1, 5] register ['bar', '  '] v
+vis linewise yank backward
+Vky ['  aaaa', '  bbbb', '  cccc'] at [1, 4] register ['  aaaa', '  bbbb'] V
+dots on shorter
+yy ['abcd', '  efgh', 'ijkl'] at [2, 4] register ['  efgh'] V
+k ['abcd', '  efgh', 'ijkl'] at [1, 4] register ['  efgh'] V
+0lvlp ['a', '  efgh', 'd', '  efgh', 'ijkl'] at [2, 3] register ['bc'] v
+j ['a', '  efgh', 'd', '  efgh', 'ijkl'] at [3, 1] register ['bc'] v
+. ['a', '  efgh', '  efgh', 'ijkl'] at [3, 1] register ['d', ''] v
+d2G absolute
+d2G ['c', 'd'] at [1, 1] register ['a', 'b'] V
+2dG absolute
+2dG ['c', 'd'] at [1, 1] register ['a', 'b'] V
+d1G absolute
+d1G ['d'] at [1, 1] register ['a', 'b', 'c'] V
+db trailing newline
+db ['foo ', 'abcd'] at [1, 4] register ['bar', '   '] v
+black hole
+"_dd ['def', 'ghi'] at [1, 1] register ['ZZ'] v
+p ['dZZef', 'ghi'] at [1, 3] register ['ZZ'] v
+"_p ['dZZef', 'ghi'] at [1, 3] register ['ZZ'] v

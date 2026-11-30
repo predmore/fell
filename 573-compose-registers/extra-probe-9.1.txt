@@ -1,0 +1,24 @@
+one dw before whitespace-only
+dw ['foo ', '   ', 'abcd'] at [1, 4] register ['bar'] v
+one dw before actual blank
+dw ['foo ', '', 'abcd'] at [1, 4] register ['bar'] v
+empty count
+d2w ['second'] at [1, 1] register ['', 'first'] V
+two words last line
+d2w ['', '   '] at [1, 1] register ['foo bar'] v
+two words last line indent
+y2w ['foo bar', '   '] at [1, 1] register ['foo bar'] v
+Visual cross row yank
+Vjy ['  aaaa', '  bbbb', '  cccc'] at [1, 1] register ['  aaaa', '  bbbb'] V
+one backward G
+y1G ['  aaaa', '  bbbb', '  cccc'] at [1, 3] register ['  aaaa', '  bbbb'] V
+left quote test
+"_yy ['  aaaa', '  bbbb', '  cccc'] at [2, 5] register ['ZZ'] v
+visual p explicit clipboard fallback
+vlP ['  aaaa', '  bbZZ', '  cccc'] at [2, 6] register ['ZZ'] v
+d2w before whitespace-only
+d2w ['', '   ', 'abcd'] at [1, 1] register ['foo bar'] v
+y2w before whitespace-only
+y2w ['foo bar', '   ', 'abcd'] at [1, 1] register ['foo bar'] v
+visual one-line yank
+Vy ['  aaaa', '  bbbb'] at [1, 1] register ['  aaaa'] V

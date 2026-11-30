@@ -1,0 +1,56 @@
+linewise
+yy ['  aaaa', '  bbbb', '  cccc'] at [1, 4] register ['  aaaa'] V
+j ['  aaaa', '  bbbb', '  cccc'] at [2, 4] register ['  aaaa'] V
+p ['  aaaa', '  bbbb', '  aaaa', '  cccc'] at [3, 3] register ['  aaaa'] V
+. ['  aaaa', '  bbbb', '  aaaa', '  aaaa', '  cccc'] at [4, 3] register ['  aaaa'] V
+dd ['  aaaa', '  bbbb', '  aaaa', '  cccc'] at [4, 3] register ['  aaaa'] V
+P ['  aaaa', '  bbbb', '  aaaa', '  aaaa', '  cccc'] at [4, 3] register ['  aaaa'] V
+2. ['  aaaa', '  bbbb', '  aaaa', '  aaaa', '  aaaa', '  aaaa', '  cccc'] at [4, 3] register ['  aaaa'] V
+count and unnamed repeat
+x ['aaa', 'bbbb', 'cccc'] at [1, 2] register ['a'] v
+2p ['aaaaa', 'bbbb', 'cccc'] at [1, 4] register ['a'] v
+j ['aaaaa', 'bbbb', 'cccc'] at [2, 4] register ['a'] v
+x ['aaaaa', 'bbb', 'cccc'] at [2, 3] register ['b'] v
+P ['aaaaa', 'bbbb', 'cccc'] at [2, 3] register ['b'] v
+j ['aaaaa', 'bbbb', 'cccc'] at [3, 3] register ['b'] v
+yy ['aaaaa', 'bbbb', 'cccc'] at [3, 3] register ['cccc'] V
+. ['aaaaa', 'bbbb', 'cccc'] at [3, 3] register ['cccc'] V
+2. ['aaaaa', 'bbbb', 'cccc'] at [3, 3] register ['cccc'] V
+visual p and P
+vlp ['aZZd', 'efgh', 'ijkl'] at [1, 3] register ['bc'] v
+j ['aZZd', 'efgh', 'ijkl'] at [2, 3] register ['bc'] v
+p ['aZZd', 'efgbch', 'ijkl'] at [2, 5] register ['bc'] v
+0vllP ['aZZd', 'bcbch', 'ijkl'] at [2, 2] register ['bc'] v
+j ['aZZd', 'bcbch', 'ijkl'] at [3, 2] register ['bc'] v
+p ['aZZd', 'bcbch', 'ijbckl'] at [3, 4] register ['bc'] v
+visual char with linewise
+yy ['abcd', '  efgh', 'ijkl'] at [2, 4] register ['  efgh'] V
+k ['abcd', '  efgh', 'ijkl'] at [1, 4] register ['  efgh'] V
+0lvlp ['a', '  efgh', 'd', '  efgh', 'ijkl'] at [2, 3] register ['bc'] v
+j ['a', '  efgh', 'd', '  efgh', 'ijkl'] at [3, 1] register ['bc'] v
+. ['a', '  efgh', '  efgh', 'ijkl'] at [3, 1] register ['d', ''] v
+visual line with charwise
+Vp ['abcd', 'ZZ', 'ijkl'] at [2, 1] register ['  efgh'] V
+j ['abcd', 'ZZ', 'ijkl'] at [3, 1] register ['  efgh'] V
+. ['abcd', 'ZZ'] at [2, 1] register ['ijkl'] V
+multi-line charwise put
+vjy ['abcd', '  efgh', 'ijkl'] at [1, 2] register ['bcd', '  '] v
+j ['abcd', '  efgh', 'ijkl'] at [2, 2] register ['bcd', '  '] v
+p ['abcd', '  bcd', '  efgh', 'ijkl'] at [2, 3] register ['bcd', '  '] v
+eol selection
+v$d ['adef', 'ghi'] at [1, 2] register ['bc', ''] v
+p ['adbc', 'ef', 'ghi'] at [1, 3] register ['bc', ''] v
+empty selection
+vy ['abc', '', 'ghi'] at [2, 1] register ['', ''] v
+dd ['abc', 'ghi'] at [2, 1] register [''] V
+p ['abc', 'ghi', ''] at [3, 1] register [''] V
+u [''] at [1, 1] register [''] V
+vxp ['', ''] at [2, 1] register [''] V
+visual last line
+Vd ['abc'] at [1, 1] register ['  efg'] V
+P ['  efg', 'abc'] at [1, 3] register ['  efg'] V
+delete the only line
+dd [''] at [1, 1] register ['aaa'] V
+p ['', 'aaa'] at [2, 1] register ['aaa'] V
+dd [''] at [1, 1] register ['aaa'] V
+P ['aaa', ''] at [1, 1] register ['aaa'] V

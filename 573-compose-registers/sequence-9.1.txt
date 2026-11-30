@@ -1,0 +1,21 @@
+pjyyp ['aZZbcd', 'efgh', 'efgh', 'ijkl'] at [3, 1] reg ['efgh'] V
+pjyy. ['aZZbcd', 'efgh', 'ijkl'] at [2, 3] reg ['efgh'] V
+pjy1l. ['aZZbcd', 'efgh', 'ijkl'] at [2, 3] reg ['g'] v
+pjyw. ['aZZbcd', 'efgh', 'ijkl'] at [2, 3] reg ['gh'] v
+2pj1. ['aZZZZbcd', 'efghZZ', 'ijkl'] at [2, 6] reg ['ZZ'] v
+2pj3. ['aZZZZbcd', 'efghZZZZZZ', 'ijkl'] at [2, 10] reg ['ZZ'] v
+vlpj. ['ZZcd', 'eh', 'ijkl'] at [2, 2] reg ['fg'] v
+vlPj. ['ZZcd', 'eh', 'ijkl'] at [2, 2] reg ['ZZ'] v
+vlpjp ['ZZcd', 'efabgh', 'ijkl'] at [2, 4] reg ['ab'] v
+Vp ['ZZ', 'efgh', 'ijkl'] at [1, 1] reg ['abcd'] V
+v$y ['abcd', 'efgh', 'ijkl'] at [1, 1] reg ['abcd', ''] v
+vGd ['jkl'] at [1, 1] reg ['abcd', 'efgh', 'i'] v
+d$ ['', 'efgh', 'ijkl'] at [1, 1] reg ['abcd'] v
+d0 ['abcd', 'efgh', 'ijkl'] at [1, 1] reg ['ZZ'] v
+dh ['abcd', 'efgh', 'ijkl'] at [1, 1] reg ['ZZ'] v
+dj ['ijkl'] at [1, 1] reg ['abcd', 'efgh'] V
+dG [''] at [1, 1] reg ['abcd', 'efgh', 'ijkl'] V
+dgg ['efgh', 'ijkl'] at [1, 1] reg ['abcd'] V
+d2w ['ijkl'] at [1, 1] reg ['abcd', 'efgh'] V
+2dd ['ijkl'] at [1, 1] reg ['abcd', 'efgh'] V
+4x ['', 'efgh', 'ijkl'] at [1, 1] reg ['abcd'] v
