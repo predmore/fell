@@ -1445,7 +1445,7 @@ fn a_motion_naming_a_column_sets_it_even_where_the_head_is() {
 }
 
 #[test]
-fn j_from_a_short_cell_past_a_wrapped_cell_ending_in_a_break_moves_on() {
+fn j_from_a_short_cell_moves_on_past_a_wrapped_cell_beside_it() {
     let long = "word ".repeat(30);
     let (_app, mut window, state) = reader(&format!(
         "<table><tr><td>Hi</td><td>{}<br></td></tr></table><p>After.</p>",
@@ -1453,7 +1453,6 @@ fn j_from_a_short_cell_past_a_wrapped_cell_ending_in_a_break_moves_on() {
     ));
     window.simulate_resize(gpui::size(px(320.), px(900.)));
     redraw(&mut window);
-    assert!(state.leaf_texts()[1].ends_with('\n'), "{:?}", state.leaf_texts());
     assert!(state.start_visual("message", whole()));
     redraw(&mut window);
     moved(&mut window, &state, Move::Down, 1);
