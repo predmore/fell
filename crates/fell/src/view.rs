@@ -20289,6 +20289,68 @@ mod tests {
     }
 
     #[test]
+    fn a_clipped_recipient_summary_keeps_bcc_names_separate_from_the_disclosure_hint() {
+        let account = crate::fixtures::fixture_account();
+        let store = fell_core::Store::open_in_memory().unwrap();
+        store.upsert_account(&account).unwrap();
+        crate::fixtures::seed_if_empty(&store, &account).unwrap();
+        let thread = &store.list_threads(&account.id).unwrap()[0].thread_id;
+        let mut message = store
+            .thread_messages(&account.id, thread)
+            .unwrap()
+            .remove(0);
+        let address = |name: &str, email: &str| fell_core::Address {
+            name: Some(name.into()),
+            email: email.into(),
+        };
+        message.headers.from.email.clone_from(&account.email);
+        message.to = vec![
+            address(&"Long Recipient ".repeat(12), "first@example.test"),
+            address("Second", "second@example.test"),
+        ];
+        message.cc.clear();
+        message.bcc = vec![
+            address("Riya", "riya@example.test"),
+            address("Ada", "ada@example.test"),
+            address("Maya", "maya@example.test"),
+        ];
+        let recipients = crate::present::recipient_line(&message, &account.email).unwrap();
+        let (_, tail, hidden) = crate::present::fit_recipients(&recipients, |_, _| false);
+        assert_eq!(hidden, 1);
+        assert_eq!(tail, " +1 more · bcc Riya +2 · q");
+
+        let (mut app, inbox, _) = header_reader();
+        app.simulate_window_resize(inbox.into(), gpui::size(gpui::px(440.), gpui::px(720.)));
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.messages[0].recipients = Some(recipients);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+
+        let leaves = inbox
+            .update(&mut app, |inbox, _, _| inbox.reader_selection.leaf_texts())
+            .unwrap();
+        assert!(
+            leaves
+                .iter()
+                .any(|text| text.starts_with("to Long Recipient") && text.ends_with('…')),
+            "expected a clipped To label in {leaves:?}"
+        );
+        // A failed suffix match would leave the count and key hint in this
+        // selectable leaf, then paint them again after it.
+        assert_eq!(
+            leaves
+                .iter()
+                .filter(|text| text.starts_with("bcc "))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["bcc Riya"]
+        );
+    }
+
+    #[test]
     fn each_recipient_click_toggles_the_row_on_release() {
         let (mut app, inbox, id) = header_reader();
         let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
