@@ -16,6 +16,7 @@ mod html;
 mod markdown;
 mod plain_links;
 mod quote;
+mod quote_table;
 mod typed_list;
 mod webview_html;
 
@@ -40,7 +41,12 @@ pub use markdown::markdown_to_document;
 pub use plain_links::{
     UriComponentError, decode_uri_component, plain_link_targets, reader_link_target,
 };
-pub use quote::{QUOTE_PRE, QUOTE_TABLE, is_quote_source_tag, quote_source_html};
+pub use quote::{
+    QUOTE_PRE, QUOTE_TABLE, is_quote_source_tag, quote_source_html, write_quote_cell_span,
+};
+pub use quote_table::{
+    QuoteCellPosition, QuoteTable, QuoteTableCell, QuoteTableLayout, QuoteTableSlot,
+};
 pub use typed_list::plain_list_runs;
 pub use webview_html::{
     READER_LIST_GAP, READER_LIST_INDENT, READER_MARKER_GAP, WEB_SNAPSHOT_WIDTH_LIMIT,

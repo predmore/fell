@@ -1286,11 +1286,11 @@ mod tests {
             managed_signature: None,
             owner: String::new(),
             reply: ReplyParts {
-                quote_text: "On a day, Ada wrote:\n> Total\t\t$30\n".into(),
+                quote_text: "On a day, Ada wrote:\n> Total\t\t$30\n> \t\tPaid\n".into(),
                 quote_html: concat!(
                     "<p>On a day, Ada wrote:</p><blockquote data-fell-structured-quote>",
                     "<table data-fell-quote><tbody><tr>",
-                    r#"<td colspan="2">Total</td><td>$30</td>"#,
+                    r#"<td colspan="2" rowspan="2">Total</td><td>$30</td></tr><tr><td>Paid</td>"#,
                     "</tr></tbody></table></blockquote>",
                 )
                 .into(),
@@ -1323,7 +1323,7 @@ mod tests {
         };
         for html in [
             sent.html.replace(">Total<", ">Adjusted total<"),
-            sent.html.replace(r#"colspan="2""#, "colspan=2"),
+            sent.html.replace(r#"rowspan="2""#, "rowspan=2"),
         ] {
             let imported = import(wire(&sent.plain, &html).as_bytes()).unwrap();
             assert_eq!(imported.body, sent.plain);
