@@ -558,6 +558,7 @@ fn line_rects(
 }
 
 /// The lines of a registered leaf.
+#[derive(Clone)]
 pub(super) enum Lines {
     Mail {
         wrapped: Rc<WrappedMail>,
@@ -596,6 +597,7 @@ impl Shaped {
 }
 
 /// A text element drawn this frame, in document order.
+#[derive(Clone)]
 pub(super) struct Leaf {
     id: LeafId,
     /// The message the leaf belongs to: a drag stays in one message.
@@ -797,10 +799,10 @@ impl Leaf {
     }
 
     fn on_text(&self, position: Point<Pixels>, window: &Window) -> bool {
-        let hovered = match &self.hitbox {
-            Some(hitbox) => hitbox.is_hovered(window),
-            None => self.bounds.contains(&position),
-        };
+        let hovered = self
+            .hitbox
+            .as_ref()
+            .is_some_and(|hitbox| hitbox.is_hovered(window));
         hovered
             && match &self.lines {
                 Lines::Snapshot(layout) => layout.hit(position, true).is_some(),
@@ -1902,6 +1904,61 @@ fn floor_char(text: &str, mut offset: usize) -> usize {
 /// Whether text drawn now is inside a [`Scope`] and can be selected.
 pub(super) fn active() -> bool {
     ACTIVE.with_borrow(Option::is_some)
+}
+
+/// The start of a row's leaves, before its contents prepaint.
+pub(super) fn leaf_count() -> usize {
+    ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()
+            .map_or(0, |(selection, _)| selection.0.borrow().leaves.len())
+    })
+}
+
+/// Save selection geometry relative to the row. Hitboxes belong to a frame.
+pub(super) fn capture_rows(first: usize, rows: &[Bounds<Pixels>]) -> Vec<Vec<Leaf>> {
+    ACTIVE.with_borrow(|active| {
+        let Some((selection, _)) = active else {
+            return Vec::new();
+        };
+        let selection = selection.0.borrow();
+        let mut leaves = selection.leaves[first..].iter().peekable();
+        rows.iter()
+            .map(|bounds| {
+                let mut row = Vec::new();
+                while let Some(leaf) = leaves.next_if(|leaf| leaf.bounds.top() < bounds.bottom()) {
+                    let mut leaf = leaf.clone();
+                    leaf.bounds.origin -= bounds.origin;
+                    leaf.hitbox = None;
+                    row.push(leaf);
+                }
+                row
+            })
+            .collect()
+    })
+}
+
+/// Offscreen table text remains in reading order for selection and copy.
+pub(super) fn replay_leaves<'a>(rows: impl IntoIterator<Item = (&'a [Leaf], Point<Pixels>)>) {
+    ACTIVE.with_borrow(|active| {
+        let Some((selection, group)) = active else {
+            return;
+        };
+        let mut selection = selection.0.borrow_mut();
+        for (leaves, origin) in rows {
+            for mut leaf in leaves.iter().cloned() {
+                let at = selection.leaves.len();
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    selection.index.entry(leaf.id)
+                {
+                    entry.insert(at);
+                    leaf.bounds.origin += origin;
+                    leaf.group.clone_from(group);
+                    selection.leaves.push(leaf);
+                }
+            }
+        }
+    });
 }
 
 /// Register a leaf drawn inside the active [`Scope`]. Returns its index for
