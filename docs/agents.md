@@ -38,49 +38,61 @@ Fell finds a preset's command on `PATH` and in the usual user bin folders (`~/.l
 
 ### Layout
 
-- The panel is a third pane, to the right of the conversation, with the same top line and status bar. The panes form one strip, list → conversation → agent, and the window shows as many as fit:
-  - **Three panes** when the conversation keeps its full reading measure (40 em) beside the list and the panel.
-  - **Two panes** below that: the focused pane and the neighbour already beside it. Moving focus to a hidden pane slides the strip by one pane (`PANE`, 160 ms, ease-out). Focus moving to a pane that's already showing doesn't move anything.
-  - **One pane** below the narrow width (880 px), as today.
-- The panel's width is remembered (default 30% of the window, kept to 340–560 px). Drag its left divider, as with the list divider.
-- `z` (full-width conversation) hides the list and the panel together and brings them back.
-- Opening the panel never reflows the reader in three-pane width: the card already sits at its reading measure, so it only moves. In two-pane width, the strip slides.
+- The panel is a third pane, to the right of the conversation. The window shows as many panes as fit:
+
+  | Window width | Panes with the panel open |
+  |---|---|
+  | At least the list, the reader's 40 em measure plus padding, and the panel side by side (about 1,260 px at the default font size) | list, conversation, panel |
+  | 880 px up to that | two panes, by focus: the list shows list and conversation; the panel shows conversation and panel; the conversation keeps the pair already on screen |
+  | Under 880 px | the focused pane alone, as today |
+
+- In three-pane width, the panel's width is remembered (default 30% of the window, 340–560 px), and you can drag its left divider as you drag the list divider. The list keeps its own width, and the conversation takes what's left. That is never narrower than its reading measure, so the reader card moves but doesn't reflow.
+- In two-pane width, the panel takes the list's slot and its remembered width, so the conversation has the same width in both pairs and never reflows. Changing pairs is the narrow window's pane swap: the leaving pane fades out under the arriving one, which comes in 24 px from its side and fades in over `PANE` (160 ms, ease-out). The other pane doesn't move.
+- `z` from the list or the conversation shows the conversation full width, hiding the list and the panel. `z` in the panel shows the panel full width, for long replies in a narrow tile. `z` again brings the panes back.
 
 ### Opening, closing and focus
 
-- `Space a p` opens and closes the panel. So do **Agent panel** in the `:` palette and the agent mark at the right end of the top line, which is lit while a turn runs and marked when the agent is waiting on you. The panel header has a close button.
-- Opening focuses the prompt in insert mode. Closing moves focus to the pane it came from. The panel slides 24 px and fades in over `PANE`. The conversation slides over by the same curve, and it all runs in reverse over `FADE` on close. With reduce_motion, it appears and goes at once. A key pressed during the transition acts on the final layout.
-- Closing the panel keeps the session and its transcript. Reopening is instant. The session ends when Fell quits, when you start a new one (`Space a N`, palette, or the `+` in the header), or when you change the harness.
-- The panel takes part in the pane keys. `Alt-l` or `Ctrl-w l` from the conversation enters it, and `Alt-h` leaves it. `Ctrl-w w` cycles list → conversation → agent, and `Ctrl-w p` goes to the previous pane, which Fell now tracks. They work from insert mode in the prompt too, as from the search field, and keep the draft prompt. In one-pane width, the same keys show the panel full width.
+- `Space a p` (also **Agent panel** in the `:` palette) opens the panel and focuses it. If it is open but not focused, it focuses it. If it has focus, it closes it, and focus goes back to the pane it came from. A click on the agent mark does the same, and the panel header has a close button.
+- The agent mark sits at the right end of whichever top line is showing, so it's always visible. It is hidden with no session and a dim glyph while the session is idle. While a turn runs, the glyph is in the accent colour and doesn't pulse. While the agent waits on you, it is in the accent colour with a dot beside it. The shape changes, not only the colour.
+- The panel comes in 24 px from the right, fading in over `PANE`, and in three-pane width the conversation and list ease to their new widths on the same curve. Closing runs it in reverse over `FADE`. With reduce_motion, it appears and goes at once. A key pressed during the transition acts on the final layout.
+- With a live session, opening focuses the prompt in insert mode. Without one (no harness chosen, not installed, sign-in needed, crashed), opening focuses that state's card in normal mode, and there is no prompt to type into until the harness has started.
+- Closing the panel keeps the session and its transcript, and reopening is instant. Each account has its own session, because fell-mcp is started for one account. The panel shows the session for the account on screen, and its header names the account when there is more than one. A session ends when Fell quits, when you start a new one (`Space a +`, the palette, or `+` in the header), or when you change the harness.
+- The panel is part of the pane keys. `Alt-l` or `Ctrl-w l` from the conversation enters it, and `Alt-h` leaves it. `Ctrl-w w` cycles list → conversation → panel. With a third pane, `Ctrl-w p` returns to the pane you were in before (with two panes it is the other one, as now). The keys work from insert mode in the prompt too, as from the search field, and keep what you typed. In one-pane width, they show the panel full width.
 
 ### Inside the panel
 
 - **Transcript.** Your prompts are blocks on a faint tint. The agent's text renders as markdown with the reader's native renderer, in the UI font at the reader's size. Thoughts collapse to one dimmed line ("Thought for 6 s") that opens on `Enter` or a click. A plan shows as a short checklist that updates in place.
-- **Streaming.** Chunks are batched to at most one repaint per frame. Only the block being written is re-shaped and laid out. Earlier blocks are cached, so a long reply never makes the panel slower. A new block fades in over `QUICK`, and text inside it simply grows. While you're at the bottom, the transcript follows the agent with a gliding scroll. Once you've scrolled up, it stays put, and a small "new below" mark appears (`G` or click jumps).
-- **Tool calls** are one line each: a status mark (pending ○, running, done ✓, failed ✗), the title, and a dimmed detail. Fell's own tools read as actions on mail ("Searched mail · from:ada is:unread · 12 threads", "Archived 3 threads", "Drafted reply · Re: Q3 numbers"). A thread or draft named in a tool line opens in the conversation pane on `Enter` or a click. `Enter` or a click on any other tool line shows its input and output, with mail text shown as untrusted data, as notes are. Several tool calls in a row collapse to their count once the turn ends.
-- **Permission requests** pin a card above the prompt: what the harness wants to do, in the harness's own words, and its options with keys, for example `y` Allow once, `a` Always allow, `n` Deny. Each is also a button. These keys show because they answer the question on screen. Until you answer, the agent mark on the top line shows that the agent is waiting, and the status bar says so once. The card never takes focus by itself.
-- **Mail access.** When this agent has no scope on the current account, a card heads an empty transcript: "Claude Code can't see your mail" and the four switches, all off: Read, Triage, Draft and Annotate, with the Agents overlay's descriptions and keys (`r`, `t`, `d`, `a` in the panel's normal mode). You can still chat without them. A fell-mcp tool that fails for lack of a scope shows "Needs triage access" on its line with the key to allow it. Turning a scope on or off here is the same logged, undoable grant change as in the Agents overlay, and fell-mcp tells the harness its tool list changed.
-- **Context.** A chip above the prompt names the conversation that's open ("Re: Q3 numbers"). Sending passes its thread ID and account, never its text. The agent reads the thread through `read_thread`, so the content arrives as untrusted data. `Backspace` at the start of an empty prompt or the chip's × removes it for that message.
-- **Prompt.** It starts one line tall and grows to eight, sliding the transcript up over `QUICK`, then scrolls. `Enter` sends, and `Shift-Enter` adds a new line. While the agent works, `Enter` queues the message below the transcript (dimmed, "queued") and sends it when the turn ends. `Ctrl-c` stops the turn (ACP `session/cancel`) while one runs. With no turn running, it copies a selection as elsewhere. The send button turns into stop while a turn runs.
-- **Normal mode** (`Esc` from the prompt): `j`/`k` move between transcript items, `Ctrl-d`/`Ctrl-u` page, `gg`/`G` go to the ends, `Enter`/`o` open the item, `y` copies it as plain text, and `i`, `a` or `A` return to the prompt. `u` undoes the agent's latest mail action, as it does in the list. Every item also responds to the mouse: click to open, a button to copy, and drag to select text.
-- **Header.** The harness name, the account when there is more than one, the session's mode or model when the harness reports one (click or `Space a m` to change it), `+` for a new session, and ×.
+- **Streaming.** Chunks are batched to at most one repaint per frame. Only the block being written is re-shaped and laid out. Earlier blocks are cached, so a long reply never makes the panel slower. A new block fades in over `QUICK`, and text inside it grows. While you're at the bottom, the transcript stays pinned to the bottom exactly, every frame. Once you've scrolled up, it stays put, and a small "new below" mark appears. `G` or a click on the mark glides down to it.
+- **Tool calls** are one line each: a status mark (pending ○, running ◐, done ✓, failed ✗), the title, and a dimmed detail. Fell's own tools read as actions on mail ("Searched mail · from:ada is:unread · 12 threads", "Archived 3 threads", "Drafted reply · Re: Q3 numbers"). Consecutive calls of the same tool group into one line as they arrive ("Read 3 threads"), so nothing collapses later. `Enter` or a click expands a group or shows a call's input and output, with mail text shown as untrusted data, as in notes. A thread or draft named in a tool line opens in the conversation pane with `o` or a click on its name. A line for a mail action has an Undo button.
+- **Permission requests** pin a card above the prompt: what the harness wants to do, in the harness's own words, and its options as buttons. While a request waits, `Esc` from the prompt puts the cursor on the card, and its keys work only while the cursor is on it, by ACP option kind: `y` allow once, `Y` always allow, `n` deny, `N` always deny. The keys show on the buttons because they answer the question on screen. The card never takes focus by itself, the agent mark shows the dot, and the status bar says so once. If Fell isn't the focused window, a desktop notification says the agent is waiting, through the existing notification settings.
+- **Mail access.** When this agent has no scope on the current account, a card heads an empty transcript: "Claude Code can't see your mail", then the four switches, all off: Read, Triage, Draft and Annotate, with the Agents overlay's descriptions. With the cursor on the card, the Agents overlay's keys (`r`, `t`, `d`, `a`) toggle them, and each switch is also clickable. You can still chat without them. A fell-mcp tool that fails for lack of a scope shows "Needs triage access" on its line with an Allow button, and the same key works with the cursor on that line. A scope change here is the same logged, undoable grant change as in the Agents overlay, and fell-mcp tells the harness its tool list changed.
+- **Context.** A chip above the prompt names what you're looking at: the open conversation ("Re: Q3 numbers"), or the `x` or `V` selection in the list ("3 threads"). It follows the window live and is captured when you send. Fell passes thread IDs and the account, never text. The agent reads the threads through `read_thread`, so their content arrives as untrusted data. `Backspace` at the start of an empty prompt, or the chip's ×, leaves it off that message.
+- **Prompt.** It starts one line tall and grows to eight lines, moving the transcript up over `QUICK`, then scrolls. `Enter` sends, and `Shift-Enter` adds a new line.
+- **While a turn runs**, `Enter` queues what you typed. Queued messages join into one dimmed block under the transcript, sent as one message when the turn ends. `Up` in an empty prompt takes the queued block back into the prompt to edit, and its × drops it. `Ctrl-Enter` steers: it stops the turn and sends what you typed, plus anything queued, at once. Stopping keeps the queue but doesn't send it.
+- **Stopping.** `Ctrl-c` copies selected text, as everywhere in Fell. With no selection and a turn running, it stops the turn (ACP `session/cancel`). Stop also works from anywhere as `Space a c` and **Stop agent** in the palette, and the send button becomes a stop button while a turn runs.
+- **Normal mode** (`Esc` from the prompt): `j`/`k` move between transcript items, `Ctrl-d`/`Ctrl-u` page, `gg`/`G` go to the ends, `Enter` expands the item, `o` opens the thread it names, `y` copies it as plain text, and `i`, `a` or `A` return to the prompt. `u` is Fell's one undo, as in the list. Every item also works with the mouse: click to expand or open, a copy button, and drag to select text.
+- **Header.** The harness name, the account when there is more than one, the session's mode or model when the harness reports one (click it, or `Space a m`, which shows in which-key only then), `+` for a new session, and ×.
+
+### Keys added
+
+`Space a p` agent panel, `Space a c` stop the agent, `Space a +` new session, `Space a m` mode or model. The which-key group `Space a` is renamed "Agents and attachments".
 
 ### States and errors
 
-Each is one calm line in the transcript, with a second dimmed line where there's a fix.
+Each is one calm line in the transcript, with a second dimmed line where there's a fix. These cards take the cursor in normal mode, so their keys never land in a prompt.
 
 - **No harness chosen yet:** the panel lists the presets, installed ones first. Missing ones are dimmed with "not installed". `j`/`k` and `Enter`, or a click, choose one, and the choice is saved to `agents.toml`. **Custom…** opens Settings › Agents.
-- **Not installed** (the stored command is gone): "Claude Code isn't installed", then its install command, `y` to copy it, and `Enter` to choose another harness.
-- **Starting:** the header reads "Starting…" until the harness answers `initialize`. The prompt takes input at once, and a message typed now is queued.
-- **Sign-in needed** (the harness reports an auth method Fell can't satisfy without seeing a key): "Sign in to Claude Code first", with the harness's own command, such as `claude /login`, to run in a terminal. `r` retries.
-- **Crash or exit:** the transcript stays. "Claude Code stopped · exit status 1" appears, with the stderr tail one `Enter` away and `r` to start a new session. Turns cut short by the crash say so on their last line.
+- **Not installed** (the stored command is gone): "Claude Code isn't installed", then its install command. `y` copies it, and `Enter` goes back to the harness list.
+- **Starting:** the header reads "Starting…" until the harness answers `initialize`. The prompt shows and takes input at once, and a message sent now is queued.
+- **Sign-in needed** (the harness reports an auth method Fell can't satisfy without seeing a key): "Sign in to Claude Code first", with the harness's own command, such as `claude /login`, to run in a terminal. `y` copies it, and `r` retries.
+- **Crash or exit:** the transcript stays. "Claude Code stopped · exit status 1" appears, with the stderr tail one `Enter` away, and `r` starts a new session. A turn cut short by the crash says so on its last line.
 - **Protocol error:** the turn's last line names it. The session keeps going if the harness does.
 
 ### Settings
 
 Settings › Agents gets four rows above **Manage agents**:
 
-- **Panel harness** cycles through the presets and Custom with `h`/`l`.
+- **Panel harness** cycles through the presets and Custom with `h`/`l`, and says "not installed" beside any preset it can't find.
 - **Command** and **Arguments** (Custom only) open a one-line editor. Arguments are split into a list when saved and shown as that list. The command must resolve to an executable file.
 - **Working folder** defaults to a private folder per session.
 - **Pass environment** takes variable names, such as `ANTHROPIC_API_KEY`. It shows a warning that the harness will see those values.
