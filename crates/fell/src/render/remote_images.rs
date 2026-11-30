@@ -208,10 +208,23 @@ impl RasterCache {
         let remaining = PAGE_BYTES.saturating_sub(self.encoded_bytes + self.failed_bytes);
         let has_room = self.rasters.len() < PAGE_SOURCES && remaining >= MIN_DATA_URI_BYTES;
         match self.rasters.entry(source) {
-            Entry::Occupied(entry) => match entry.get() {
+            Entry::Occupied(mut entry) => match entry.get() {
                 Ok(raster) => {
-                    accept(raster)?;
-                    Ok(raster.clone())
+                    let raster = raster.clone();
+                    if let Err(error) = accept(&raster) {
+                        if !job.active() {
+                            return Err(Failure::Address);
+                        }
+                        // A full decode can discover damage after Web has cached
+                        // the body. Record it as failed so Retry can replace it.
+                        let (mime, bytes) = raster;
+                        self.encoded_bytes -= encoded_len(mime, &bytes);
+                        self.failed_bytes += bytes.len();
+                        *bytes_read = bytes.len();
+                        *entry.get_mut() = Err((error.clone(), *bytes_read));
+                        return Err(error);
+                    }
+                    Ok(raster)
                 }
                 Err((error, spent)) => {
                     *bytes_read = *spent;
@@ -923,6 +936,15 @@ mod tests {
 
     #[test]
     fn native_retry_does_not_keep_the_budget_of_a_rejected_raster() {
+        check_retry_after_decode_failure(false);
+    }
+
+    #[test]
+    fn native_retry_recovers_a_damaged_raster_first_downloaded_for_web() {
+        check_retry_after_decode_failure(true);
+    }
+
+    fn check_retry_after_decode_failure(web_first: bool) {
         use futures::executor::block_on;
 
         let (listener, client) = image_server();
@@ -942,6 +964,21 @@ mod tests {
                 respond(accept(&listener), "/retry.png", PNG_OK, &damaged);
                 respond(accept(&listener), "/small.png", PNG_OK, &png);
             });
+            if web_first {
+                let [first, second] = &urls;
+                let mail = fell_render::WebMail::prepare(&format!(
+                    r#"<img src="{first}"><img src="{second}">"#
+                ));
+                let (_, result) = block_on(inline_page_using(
+                    &mail,
+                    "light",
+                    None,
+                    &job,
+                    || true,
+                    &client,
+                ));
+                assert!(result.is_ok());
+            }
             let (pictures, failure) = block_on(native_page_with(
                 &urls,
                 Default::default(),
@@ -966,6 +1003,7 @@ mod tests {
             assert_eq!(cache.encoded_bytes, picture_bytes);
             assert_eq!(cache.failed_bytes, damaged.len());
         }
+        no_request(&listener);
 
         download.retry();
         let retry = download.job();
