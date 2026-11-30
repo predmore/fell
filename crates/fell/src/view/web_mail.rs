@@ -1161,7 +1161,7 @@ impl Frame {
                 progress: self
                     .reallow_caption
                     .map_or(self.blocked_tile_alpha, |(_, alpha)| alpha),
-                caption_opacity: 1.,
+                caption_opacity: u8::MAX,
                 loading: false,
                 handoff: None,
             });
@@ -1187,7 +1187,9 @@ impl Frame {
             pictures: images.pictures.as_deref(),
             prior: images.prior.as_deref(),
             progress,
-            caption_opacity: self.reallow_caption.map_or(1., |(_, alpha)| alpha),
+            caption_opacity: self
+                .reallow_caption
+                .map_or(u8::MAX, |(_, alpha)| (alpha * 255.).round() as u8),
             loading: images.loading,
             handoff: None,
         })
@@ -4595,7 +4597,7 @@ mod tests {
             let caption = arriving["newer"].native_image_frame().unwrap();
             assert!(!arriving["newer"].native_caption_is_blocked());
             assert!(caption.loading);
-            assert!((0. ..1.).contains(&caption.caption_opacity));
+            assert!((1..u8::MAX).contains(&caption.caption_opacity));
             assert!(caption.pictures.is_none());
         });
     }

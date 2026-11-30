@@ -183,7 +183,7 @@ pub(crate) struct RemoteImageFrame<'a> {
     pub prior: Option<&'a RemotePictures>,
     /// Fade of the loaded image, or of the blocked tile after revocation.
     pub progress: f32,
-    pub caption_opacity: f32,
+    pub caption_opacity: u8,
     pub loading: bool,
     pub handoff: Option<&'a super::ImageHandoff>,
 }
@@ -4065,7 +4065,7 @@ fn remote_image_el(
         .flatten()
         .and_then(|pictures| pictures.decoded.get(url));
     let caption_alpha = if allowed {
-        state.caption_opacity
+        f32::from(state.caption_opacity) / 255.
     } else {
         state.progress
     };
@@ -5584,7 +5584,7 @@ mod decode_tests {
                                     pictures,
                                     prior: None,
                                     progress,
-                                    caption_opacity: 1.,
+                                    caption_opacity: u8::MAX,
                                     loading: false,
                                     handoff: None,
                                 },
@@ -5674,7 +5674,7 @@ mod decode_tests {
                                 pictures: allow_remote.then_some(&self.pictures),
                                 prior: None,
                                 progress,
-                                caption_opacity: 1.,
+                                caption_opacity: u8::MAX,
                                 loading: false,
                                 handoff: None,
                             },

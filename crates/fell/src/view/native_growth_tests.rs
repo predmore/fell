@@ -62,7 +62,7 @@ impl Render for Reader {
                 pictures: pictures.map(Arc::as_ref),
                 prior: None,
                 progress,
-                caption_opacity: 1.,
+                caption_opacity: u8::MAX,
                 loading: pictures.is_none(),
                 handoff: None,
             },
