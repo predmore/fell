@@ -341,9 +341,12 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> bool {
         let stroke = &event.keystroke;
-        // A pane move leaves the field; other Alt chords stay in it.
-        if key_from(stroke).is_some_and(|key| self.session.pane_move_key(key)) {
-            return false;
+        // A pane move leaves the field; other Alt chords stay in it and
+        // type nothing.
+        match key_from(stroke) {
+            Some(key) if self.session.pane_move_key(key) => return false,
+            Some(KeyId::Alt(_)) => return true,
+            _ => {}
         }
         if self.session.overlay == Overlay::None
             && let Some(key) = key_from(stroke)

@@ -46,8 +46,8 @@ impl Inbox {
         if self.reader_selection.visual().is_some() && self.session.pane == Pane::Conversation {
             return self.reader_visual_key(event, window, cx);
         }
-        // Esc in the list also lets go of a selection kept in the reader,
-        // and then acts in the list as usual.
+        // Esc in the list lets go of a selection kept in the reader first;
+        // the next Esc acts in the list, one layer at a time.
         if stroke.key == "escape"
             && !modifiers.modified()
             && self.session.pane == Pane::List
@@ -55,7 +55,7 @@ impl Inbox {
         {
             self.reader_selection.clear();
             cx.notify();
-            return false;
+            return true;
         }
         // Esc lets go of a selection while the reader has the keys.
         if stroke.key == "escape"
@@ -432,9 +432,11 @@ impl Inbox {
         }
         let reader_has_keys =
             self.session.pane == Pane::Conversation && self.session.overlay == Overlay::None;
-        // Focus moving to another pane leaves visual mode but keeps the
-        // selection, to copy or quote later.
-        if self.session.pane != Pane::Conversation && self.reader_selection.visual().is_some() {
+        // Focus moving to another pane, or to a message's files, leaves
+        // visual mode but keeps the selection, to copy or quote later.
+        if (self.session.pane != Pane::Conversation || self.session.focused_attachment().is_some())
+            && self.reader_selection.visual().is_some()
+        {
             self.reader_selection.leave_visual();
             cx.notify();
         }

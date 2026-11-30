@@ -1197,6 +1197,37 @@ impl Session {
         )
     }
 
+    /// Focus the first file of the message under the cursor (from the
+    /// list, the latest message), opening it. False when it has none.
+    fn focus_first_attachment(&mut self, step: &mut Step) -> bool {
+        let index = if self.pane == Pane::List {
+            self.messages.len().saturating_sub(1)
+        } else {
+            self.message_cursor
+        };
+        if self.focused_attachment().is_some() {
+            step.reveal_attachment = true;
+            return true;
+        }
+        let Some(part) = self
+            .messages
+            .get(index)
+            .and_then(|message| message.attachments.first())
+            .cloned()
+        else {
+            return false;
+        };
+        let was_list = self.pane == Pane::List;
+        step.message_disclosure_changed = !self.messages[index].expanded;
+        self.messages[index].expanded = true;
+        self.focus_attachment(index, part);
+        if was_list {
+            self.opened(step);
+        }
+        step.reveal_attachment = true;
+        true
+    }
+
     /// Leave the search field as Enter does, keeping the query.
     fn leave_search_field(&mut self) {
         if let Some(search) = self.search.as_mut() {
@@ -3044,6 +3075,18 @@ impl Session {
                 };
             }
         }
+        // A pane move leaves the search field first, from a key or the
+        // palette, even while its results are still on their way.
+        if matches!(
+            action,
+            Action::FocusPaneLeft
+                | Action::FocusPaneRight
+                | Action::FocusPaneOther
+                | Action::FocusPanePrevious
+        ) && self.search_editing()
+        {
+            self.leave_search_field();
+        }
         if !matches!(action, Action::Palette | Action::Help) {
             self.recent.retain(|item| *item != action);
             self.recent.insert(0, action);
@@ -3200,10 +3243,6 @@ impl Session {
             | Action::FocusPaneOther
             | Action::FocusPanePrevious => {
                 self.count.clear();
-                // From the palette too, a move leaves the search field.
-                if self.search_editing() {
-                    self.leave_search_field();
-                }
                 let to_list = match action {
                     Action::FocusPaneLeft => true,
                     Action::FocusPaneRight => false,
@@ -3224,14 +3263,10 @@ impl Session {
             }
             // Below a message, its files; back up, the message.
             Action::FocusPaneDown
-                if self.pane == Pane::Conversation
-                    && self.focused_attachment().is_none()
-                    && self
-                        .messages
-                        .get(self.message_cursor)
-                        .is_some_and(|message| !message.attachments.is_empty()) =>
+                if self.pane == Pane::Conversation && self.focused_attachment().is_none() =>
             {
-                return self.run(Action::FocusAttachments, page_rows);
+                self.count.clear();
+                self.focus_first_attachment(&mut step);
             }
             Action::FocusPaneUp if self.focused_attachment().is_some() => {
                 self.count.clear();
@@ -3701,28 +3736,7 @@ impl Session {
             }
             Action::FocusAttachments => {
                 self.count.clear();
-                let index = if self.pane == Pane::List {
-                    self.messages.len().saturating_sub(1)
-                } else {
-                    self.message_cursor
-                };
-                if self.focused_attachment().is_some() {
-                    step.reveal_attachment = true;
-                } else if let Some(part) = self
-                    .messages
-                    .get(index)
-                    .and_then(|message| message.attachments.first())
-                    .cloned()
-                {
-                    let was_list = self.pane == Pane::List;
-                    step.message_disclosure_changed = !self.messages[index].expanded;
-                    self.messages[index].expanded = true;
-                    self.focus_attachment(index, part);
-                    if was_list {
-                        self.opened(&mut step);
-                    }
-                    step.reveal_attachment = true;
-                } else {
+                if !self.focus_first_attachment(&mut step) {
                     self.show_toast("No attachments on this message", false);
                 }
             }
@@ -4647,6 +4661,16 @@ mod tests {
             session.search.as_ref().map(|search| search.query.as_str()),
             Some("rope ")
         );
+        // A no-break space before the word: no panic, and the word goes.
+        session.on_key(KeyId::Char('/'), 10);
+        session.on_key(KeyId::Ctrl('u'), 10);
+        session.type_search("alpha\u{a0}beta");
+        session.on_key(KeyId::Ctrl('w'), 10);
+        assert_eq!(
+            session.search.as_ref().map(|search| search.query.as_str()),
+            Some("alpha\u{a0}")
+        );
+        session.on_key(KeyId::Escape, 10);
         // From the palette, the move leaves the field too.
         session.on_key(KeyId::Char('/'), 10);
         session.perform(Action::FocusPaneLeft, 10);

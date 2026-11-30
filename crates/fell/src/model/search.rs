@@ -459,11 +459,12 @@ impl Session {
             }
             // The word before the caret, as readline and Vim's insert mode.
             KeyId::Ctrl('w') => {
-                let before = &search.query[..search.caret];
-                let start = before.trim_end().len();
-                let start = before[..start]
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |at| at + 1);
+                let before = search.query[..search.caret].trim_end();
+                let start = before
+                    .char_indices()
+                    .rev()
+                    .find(|(_, ch)| ch.is_whitespace())
+                    .map_or(0, |(at, ch)| at + ch.len_utf8());
                 search.query.replace_range(start..search.caret, "");
                 search.caret = start;
             }

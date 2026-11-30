@@ -20156,6 +20156,54 @@ mod tests {
     }
 
     #[test]
+    fn alt_j_in_the_search_field_types_nothing_and_stays() {
+        let (mut app, inbox) = pending_inbox();
+        let press = |app: &mut gpui::TestAppContext, keystroke: Keystroke| {
+            inbox
+                .update(app, |inbox, window, cx| {
+                    inbox.on_key_down(
+                        &gpui::KeyDownEvent {
+                            keystroke,
+                            is_held: false,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+        };
+        press(&mut app, stroke("/", "/", false));
+        for ch in "rope".chars() {
+            press(&mut app, stroke(&ch.to_string(), &ch.to_string(), false));
+        }
+        // Linux can report the letter as typed text with Alt held.
+        press(
+            &mut app,
+            Keystroke {
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+                key: "j".into(),
+                key_char: Some("j".into()),
+            },
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.session.search_editing());
+                assert_eq!(
+                    inbox
+                        .session
+                        .search
+                        .as_ref()
+                        .map(|search| search.query.as_str()),
+                    Some("rope")
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn alt_h_from_visual_mode_focuses_the_list_and_keeps_the_selection() {
         use super::{BodyBlock, Pane, Rich};
 
