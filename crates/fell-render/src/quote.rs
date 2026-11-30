@@ -188,7 +188,8 @@ fn structure_tag(name: &str) -> bool {
 /// An image contributes its alternate text, and a link contributes its label.
 pub fn quote_source_html(source: &str) -> Option<String> {
     let mut document = parse_html(source);
-    prune_hidden(&mut document);
+    let styles = crate::webview_html::LayoutStyles::from_document(&document);
+    prune_hidden(&mut document, &styles);
     let mut html = String::new();
     let mut has_text = false;
     let body = document.root_element().children().find(|node| {
