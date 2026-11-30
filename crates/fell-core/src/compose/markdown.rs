@@ -1407,13 +1407,16 @@ mod tests {
             let body = format!("![the{marker}\nnotes](./chart.png)\n");
             let html = doc_to_html(&markdown_to_doc(&body));
             assert!(html.contains("src=\"cid:chart.png\" alt=\"the notes\""));
+            assert_eq!(super::super::inline_image_paths(&body), ["./chart.png"]);
 
             let body = format!(
-                "[notes](https://example.com/a{marker}\nb)\n\n![chart](./a{marker}\nb.png)\n"
+                "[notes](https://example.com/a{marker}\nb)\n\n![chart](./a{marker}\nb.png)\n\n![chart](./chart.png{marker}\n)\n"
             );
             let html = doc_to_html(&markdown_to_doc(&body));
             assert!(html.contains("[notes](https://example.com/a<br>b)"));
             assert!(html.contains("![chart](./a<br>b.png)"));
+            assert!(html.contains("![chart](./chart.png<br>)"));
+            assert!(super::super::inline_image_paths(&body).is_empty());
         }
     }
 
