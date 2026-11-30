@@ -603,6 +603,7 @@ mod tests {
                 "Navigation",
                 "Search",
                 "Reading",
+                "Copy and select",
                 "Attachments",
                 "Compose",
                 "Organize",
@@ -631,6 +632,7 @@ mod tests {
                 .map(|(_, keys)| keys.as_str())
         };
         assert_eq!(keys(Action::ReselectText), Some("gv"));
+        assert_eq!(keys(Action::CopyAddressPicker), Some("space y p"));
         assert_eq!(keys(Action::Inbox), Some("gi · space f i"));
         assert!(keys(Action::First).is_some_and(|keys| keys.starts_with("gg")));
     }

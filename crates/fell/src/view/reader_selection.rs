@@ -119,13 +119,8 @@ impl Inbox {
     /// Copy the address of the message being read (or the thread's
     /// latest, from the list), including when the address is clipped in the header.
     pub(super) fn copy_sender_address(&mut self, cx: &mut Context<Self>) {
-        // The conversation on screen must be the selected row's, as for a
-        // reply: right after a move it can still be the last one's.
-        let loaded = self.open_thread.is_some() && self.open_thread == self.session.cursor_id;
         let Some(email) = self
-            .session
-            .reply_target()
-            .filter(|_| loaded)
+            .reader_copy_target()
             .map(|message| message.email.trim().to_owned())
             .filter(|email| !email.is_empty())
         else {
@@ -134,6 +129,43 @@ impl Inbox {
         };
         let notice = format!("Copied {email}");
         self.copy_text(email, notice, cx);
+    }
+
+    fn reader_copy_target(&self) -> Option<&crate::present::ConvMessage> {
+        // After a row move, the reader can still be showing the previous thread.
+        let loaded = self.open_thread.is_some() && self.open_thread == self.session.cursor_id;
+        self.session.reply_target().filter(|_| loaded)
+    }
+
+    pub(super) fn copy_recipients(&mut self, cx: &mut Context<Self>) {
+        let addresses: Vec<_> = self
+            .reader_copy_target()
+            .and_then(|message| message.recipients.as_ref())
+            .into_iter()
+            .flat_map(|line| &line.groups)
+            .flat_map(|group| &group.addresses)
+            .map(|address| {
+                crate::present::name_and_address(address.name.as_deref(), &address.email)
+            })
+            .filter(|address| !address.is_empty())
+            .collect();
+        let notice = match addresses.len() {
+            0 => return self.nothing_to_copy("No recipients to copy", cx),
+            1 => "Copied 1 address".to_owned(),
+            count => format!("Copied {count} addresses"),
+        };
+        self.copy_text(addresses.join(", "), notice, cx);
+    }
+
+    pub(super) fn copy_subject(&mut self, cx: &mut Context<Self>) {
+        let subject = self.reader_copy_target().map_or_else(String::new, |_| {
+            crate::present::display_safe(&crate::present::one_line(&self.shown_subject()))
+        });
+        if subject.is_empty() {
+            self.nothing_to_copy("No subject to copy", cx);
+        } else {
+            self.copy_text(subject, "Copied subject", cx);
+        }
     }
 
     /// The reply key, when it will answer the same message as the menu.

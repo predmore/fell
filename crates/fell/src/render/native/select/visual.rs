@@ -620,6 +620,43 @@ impl ReaderSelection {
         self.0.borrow().head_line()
     }
 
+    /// Link painted over the character at the visual head, using the
+    /// drawn hitboxes and the shape of just that screen line.
+    pub(crate) fn visual_head_link(&self, window: &Window) -> Option<Arc<str>> {
+        let state = self.0.borrow();
+        if state.link_hitboxes.is_empty() {
+            return None;
+        }
+        state.visual.as_ref()?;
+        let selection = state.current.as_ref()?;
+        let (at, offset) = state.resolve(&selection.head)?;
+        let leaf = &state.leaves[at];
+        if !matches!(leaf.lines, Lines::Mail { .. }) {
+            return None;
+        }
+        let (line, range) = leaf.line_of(offset);
+        let text = leaf.text.get(offset..range.end)?;
+        let end = offset + text.chars().next()?.len_utf8();
+        let (shaped, origin) = leaf.shape(line, window);
+        let character = line_rects(
+            shaped.layout(),
+            &leaf.text[range.clone()],
+            origin,
+            leaf.line_height,
+            (offset - range.start, end - range.start),
+        );
+        state
+            .link_hitboxes
+            .iter()
+            .rev()
+            .find_map(|(hitbox, target)| {
+                character
+                    .iter()
+                    .any(|rect| !rect.intersect(&hitbox.bounds).is_empty())
+                    .then(|| target.clone())
+            })
+    }
+
     pub(crate) fn head_is_pinned(&self) -> bool {
         let state = self.0.borrow();
         state

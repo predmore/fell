@@ -201,6 +201,7 @@ pub enum FolderIntent {
     Label,
     LabelList,
     Merge,
+    CopyAddress,
 }
 
 /// One-line result of the last move or undo.
@@ -421,6 +422,7 @@ pub struct Step {
     pub toggle_agent_note: bool,
 
     pub action: Option<Action>,
+    pub copy_address: Option<String>,
     pub reload_threads: bool,
     pub switch_account: Option<String>,
     pub single_account_action: Option<Action>,
@@ -589,6 +591,7 @@ pub struct Session {
     pub merge_sources: Vec<String>,
     pub merge_choices: Vec<PickerChoice>,
     pub account_choices: Vec<PickerChoice>,
+    address_choices: Vec<PickerChoice>,
     pub all_inboxes: bool,
     pub merge_search: u64,
     pub merge_loading: bool,
@@ -713,6 +716,7 @@ impl Session {
             merge_sources: Vec::new(),
             merge_choices: Vec::new(),
             account_choices: Vec::new(),
+            address_choices: Vec::new(),
             all_inboxes: false,
             merge_search: 0,
             merge_loading: false,
@@ -851,6 +855,7 @@ impl Session {
             FolderIntent::Account => "Switch account",
             FolderIntent::Label => "Label",
             FolderIntent::LabelList => "Go to label",
+            FolderIntent::CopyAddress => "Copy address",
         }
         .into()
     }
@@ -879,6 +884,7 @@ impl Session {
             FolderIntent::Go
             | FolderIntent::Account
             | FolderIntent::LabelList
+            | FolderIntent::CopyAddress
             | FolderIntent::Merge => None,
         }
     }
@@ -1276,6 +1282,26 @@ impl Session {
     }
 
     pub fn picker_choices(&self) -> Vec<PickerChoice> {
+        if self.folder_intent == FolderIntent::CopyAddress {
+            let query = keymap::fuzzy_query(self.folder_query.trim());
+            if query.is_empty() {
+                return self.address_choices.clone();
+            }
+            let mut choices: Vec<_> = self
+                .address_choices
+                .iter()
+                .filter_map(|choice| {
+                    let title = keymap::fuzzy_score(&query, &choice.title);
+                    let address = keymap::fuzzy_score(&query, &choice.name);
+                    Some((title.max(address)?, choice))
+                })
+                .collect();
+            choices.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            return choices
+                .into_iter()
+                .map(|(_, choice)| choice.clone())
+                .collect();
+        }
         if self.all_inboxes && self.folder_intent == FolderIntent::Move {
             let query = self.folder_query.trim().to_ascii_lowercase();
             return self
@@ -1387,6 +1413,44 @@ impl Session {
             });
         }
         choices
+    }
+
+    pub fn open_address_picker(&mut self) {
+        let mut seen = HashSet::new();
+        self.address_choices = self
+            .messages
+            .iter()
+            .flat_map(|message| {
+                let sender = (message.sender_name.as_deref(), message.email.as_str());
+                let recipients = message
+                    .recipients
+                    .iter()
+                    .flat_map(|line| &line.groups)
+                    .flat_map(|group| &group.addresses)
+                    .map(|address| (address.name.as_deref(), address.email.as_str()));
+                std::iter::once(sender).chain(recipients)
+            })
+            .filter_map(|(name, email)| {
+                let email = email.trim();
+                if email.is_empty() || !seen.insert(email.to_lowercase()) {
+                    return None;
+                }
+                let title = name.map(str::trim).filter(|name| !name.is_empty());
+                Some(PickerChoice {
+                    name: email.to_owned(),
+                    title: title.unwrap_or(email).to_owned(),
+                    detail: Some(email.to_owned()),
+                    date: None,
+                    mark: None,
+                    divider: false,
+                    unavailable: false,
+                })
+            })
+            .collect();
+        self.folder_intent = FolderIntent::CopyAddress;
+        self.overlay = Overlay::Folders;
+        self.folder_query.clear();
+        self.folder_index = 0;
     }
 
     pub fn set_labels(&mut self, labels: Vec<String>) {
@@ -2707,6 +2771,9 @@ impl Session {
         if self.overlay == Overlay::Folders && self.folder_intent == FolderIntent::Move {
             self.move_selection = None;
         }
+        if self.overlay == Overlay::Folders && self.folder_intent == FolderIntent::CopyAddress {
+            self.address_choices.clear();
+        }
         self.overlay = match self.overlay {
             Overlay::Palette => std::mem::replace(&mut self.palette_origin, Overlay::None),
             Overlay::AgentActivity if self.activity.confirmation.take().is_some() => {
@@ -2910,7 +2977,10 @@ impl Session {
         let Some(chosen) = self.picker_choices().into_iter().nth(self.folder_index) else {
             if matches!(
                 self.folder_intent,
-                FolderIntent::Label | FolderIntent::LabelList | FolderIntent::Merge
+                FolderIntent::Label
+                    | FolderIntent::LabelList
+                    | FolderIntent::Merge
+                    | FolderIntent::CopyAddress
             ) || (self.all_inboxes && self.folder_intent == FolderIntent::Move)
             {
                 return Step::default();
@@ -2951,6 +3021,13 @@ impl Session {
         self.folder_query.clear();
         self.folder_intent = FolderIntent::Go;
         match intent {
+            FolderIntent::CopyAddress => {
+                self.address_choices.clear();
+                Step {
+                    copy_address: Some(name),
+                    ..Step::default()
+                }
+            }
             FolderIntent::Account => Step {
                 switch_account: Some(name),
                 ..Step::default()
@@ -3735,7 +3812,12 @@ impl Session {
                     ..Step::default()
                 };
             }
-            Action::CopySelection | Action::CopySenderAddress => self.count.clear(),
+            Action::CopySelection
+            | Action::CopySenderAddress
+            | Action::CopyRecipients
+            | Action::CopySubject
+            | Action::CopyLink
+            | Action::CopyAddressPicker => self.count.clear(),
             Action::ReaderVisual
             | Action::ReaderVisualLine
             | Action::ReaderVisualBlock
@@ -4262,6 +4344,89 @@ mod tests {
     use super::*;
     use crate::keymap::keymap_from_text;
     use crate::present::NameSpan;
+
+    #[test]
+    fn address_picker_keeps_the_first_participant_and_fuzzy_matches_names_and_addresses() {
+        let mut session = session();
+        let mut first = empty_message(false);
+        first.email = "ada@example.test".into();
+        first.sender_name = Some("Ada Lovelace".into());
+        first.recipients = Some(present::RecipientLine {
+            short: String::new(),
+            hidden: 0,
+            bcc: None,
+            names: Vec::new(),
+            budget: 0,
+            groups: vec![present::RecipientGroup {
+                label: "to",
+                people: Vec::new(),
+                addresses: vec![
+                    fell_core::Address {
+                        name: Some("Grace Hopper".into()),
+                        email: "grace@example.test".into(),
+                    },
+                    fell_core::Address {
+                        name: None,
+                        email: "archive@lists.test".into(),
+                    },
+                ],
+                only_you: false,
+            }],
+        });
+        let mut second = empty_message(true);
+        second.email = "GRACE@example.test".into();
+        second.sender_name = Some("Admiral Hopper".into());
+        let mut third = empty_message(true);
+        third.email = "ada@elsewhere.test".into();
+        third.sender_name = Some("Ada J".into());
+        session.set_messages(vec![first, second, third]);
+        session.open_address_picker();
+        assert_eq!(session.folder_prompt(), "Copy address");
+        let entries = |session: &Session| {
+            session
+                .picker_choices()
+                .into_iter()
+                .map(|choice| (choice.title, choice.detail.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            entries(&session),
+            [
+                ("Ada Lovelace".into(), "ada@example.test".into()),
+                ("Grace Hopper".into(), "grace@example.test".into()),
+                ("archive@lists.test".into(), "archive@lists.test".into()),
+                ("Ada J".into(), "ada@elsewhere.test".into()),
+            ]
+        );
+        session.folder_query = "GHop".into();
+        assert_eq!(
+            entries(&session),
+            [("Grace Hopper".into(), "grace@example.test".into())]
+        );
+        session.folder_query = "@list".into();
+        assert_eq!(
+            entries(&session),
+            [("archive@lists.test".into(), "archive@lists.test".into())]
+        );
+        session.folder_query = "ada".into();
+        let ties = entries(&session);
+        assert_eq!(ties[0].0, "Ada Lovelace");
+        assert_eq!(ties[1].0, "Ada J");
+        session.folder_query = "zzzz".into();
+        assert!(entries(&session).is_empty());
+        assert!(session.on_key(KeyId::Enter, 10).copy_address.is_none());
+        assert_eq!(session.overlay, Overlay::Folders);
+        session.on_key(KeyId::Escape, 10);
+        assert_eq!(session.overlay, Overlay::None);
+        session.open_address_picker();
+        // A click sets the row index and confirms the picker directly.
+        session.folder_index = 1;
+        assert_eq!(
+            session.confirm_folder().copy_address.as_deref(),
+            Some("grace@example.test")
+        );
+        assert_eq!(session.overlay, Overlay::None);
+    }
 
     #[test]
     fn a_normal_launch_lands_on_the_newest_stored_message_with_an_older_body_pending() {

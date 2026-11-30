@@ -5716,6 +5716,9 @@ impl Inbox {
         self.settle_motion();
         self.regroup_motion = None;
         self.regroup_selection = None;
+        if self.session.overlay == Overlay::None && self.session.chord.is_empty() {
+            self.remember_focused_link(window, cx);
+        }
         window.focus(&self.focus);
         if self.session.overlay == Overlay::Help {
             let now = self.motion.clock.now();
@@ -5767,7 +5770,7 @@ impl Inbox {
         if let Some(trace) = trace {
             trace.key(started, step.action.map_or("Inbox input", Action::label));
         }
-        self.apply_step_with_input(step, before, key == KeyId::Enter, cx);
+        self.apply_step_with_input(step, before, key == KeyId::Enter, Some(window), cx);
         cx.stop_propagation();
     }
 
@@ -5812,7 +5815,7 @@ impl Inbox {
     }
 
     fn apply_step(&mut self, step: Step, before: StepBefore, cx: &mut Context<Self>) {
-        self.apply_step_with_input(step, before, false, cx);
+        self.apply_step_with_input(step, before, false, None, cx);
     }
 
     fn toggle_frame_times(&mut self, cx: &mut Context<Self>) {
@@ -5826,6 +5829,7 @@ impl Inbox {
         step: Step,
         before: StepBefore,
         confirmed_with_enter: bool,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
         let StepBefore {
@@ -5898,11 +5902,25 @@ impl Inbox {
         {
             self.start_reader_visual(start, cx);
         }
-        if step.action == Some(Action::CopySenderAddress) {
-            self.copy_sender_address(cx);
+        match step.action {
+            Some(Action::CopySelection) => {
+                self.copy_reader_selection(cx);
+            }
+            Some(Action::CopySenderAddress) => self.copy_sender_address(cx),
+            Some(Action::CopyRecipients) => self.copy_recipients(cx),
+            Some(Action::CopySubject) => self.copy_subject(cx),
+            Some(Action::CopyLink) => self.copy_reader_link(window, cx),
+            Some(Action::CopyAddressPicker) => {
+                if self.open_thread.is_some() {
+                    self.session.open_address_picker();
+                } else {
+                    self.nothing_to_copy("No conversation open", cx);
+                }
+            }
+            _ => {}
         }
-        if step.action == Some(Action::CopySelection) {
-            self.copy_reader_selection(cx);
+        if self.session.chord.is_empty() && self.session.overlay != Overlay::Palette {
+            self.reader_links.command_target = None;
         }
         if step.toggle_frame_times {
             self.toggle_frame_times(cx);
@@ -5952,6 +5970,10 @@ impl Inbox {
             self.motion.finish_empty_list_entry();
         }
         let search_changed = self.after_search_step(&step, searching, search_generation, cx);
+        if let Some(address) = step.copy_address {
+            let notice = format!("Copied {address}");
+            self.copy_text(address, notice, cx);
+        }
         if search_editing
             && self
                 .session
@@ -16404,19 +16426,20 @@ fn card_fit(
             Some(present::card_height(rows_px.sum(), PALETTE_MAX_PX, room))
         }
         Overlay::Folders => {
-            let empty_label = choices.is_empty()
+            let empty_row = choices.is_empty()
                 && matches!(
                     session.folder_intent,
                     FolderIntent::Label
                         | FolderIntent::LabelList
                         | FolderIntent::Merge
                         | FolderIntent::Account
+                        | FolderIntent::CopyAddress
                 );
             Some(picker_card_height(
                 choices
                     .iter()
                     .map(|choice| choice.divider)
-                    .chain(empty_label.then_some(false)),
+                    .chain(empty_row.then_some(false)),
                 room,
             ))
         }
@@ -16665,7 +16688,7 @@ fn palette(
                                 let page = inbox.page_rows();
                                 let before = inbox.before_step();
                                 let step = inbox.session.confirm_palette(choice.clone(), page);
-                                inbox.apply_step(step, before, cx);
+                                inbox.apply_step_with_input(step, before, false, Some(window), cx);
                             }),
                         )
                         .when(is_about, |row| {
@@ -16773,9 +16796,10 @@ fn folder_picker(
     );
     let merging = session.folder_intent == FolderIntent::Merge;
     let accounts = session.folder_intent == FolderIntent::Account;
+    let copying_address = session.folder_intent == FolderIntent::CopyAddress;
     let selected = session.folder_index;
     let match_query = session.folder_query.trim().to_ascii_lowercase();
-    let inset = if labeling || merging || accounts {
+    let inset = if labeling || merging || accounts || copying_address {
         2.0 * MARGIN
     } else {
         0.0
@@ -16821,7 +16845,9 @@ fn folder_picker(
     div()
         .w(px(width))
         .max_w_full()
-        .when(labeling || merging || accounts, |card| card.mx(px(MARGIN)))
+        .when(labeling || merging || accounts || copying_address, |card| {
+            card.mx(px(MARGIN))
+        })
         .min_w_0()
         .max_h(px(PICKER_MAX_PX))
         .bg(rgb(theme.surface))
@@ -16903,7 +16929,7 @@ fn folder_picker(
                 .track_scroll(scroll)
                 .my(px(present::CARD_ROW_INSET_PX))
                 .children(
-                    ((labeling || merging || accounts || session.all_inboxes)
+                    ((labeling || merging || accounts || copying_address || session.all_inboxes)
                         && choices.is_empty())
                     .then(|| {
                         div()
@@ -16923,6 +16949,8 @@ fn folder_picker(
                                 }
                             } else if accounts {
                                 "No matching accounts"
+                            } else if copying_address {
+                                "No one matches"
                             } else if session.all_inboxes
                                 && session.folder_intent == FolderIntent::Move
                             {
@@ -16936,10 +16964,14 @@ fn folder_picker(
                 )
                 .children(choices.iter().enumerate().map(|(index, choice)| {
                     let selected = !choice.unavailable && index == selected;
-                    let detail = choice.detail.as_deref().map(present::display_safe);
+                    let detail = choice
+                        .detail
+                        .as_deref()
+                        .filter(|&detail| !copying_address || detail != choice.title)
+                        .map(present::display_safe);
                     let note_room = detail
                         .as_deref()
-                        .filter(|_| choice.unavailable)
+                        .filter(|_| choice.unavailable || copying_address)
                         .map(|text| measure(text).min(label_room * 0.58));
                     let label = present::display_safe(&choice.title);
                     let room = label_room
@@ -16959,7 +16991,7 @@ fn folder_picker(
                         clip_shaped(window, &style, text, room, FontWeight::NORMAL, None)
                             .filter(|line| f32::from(line.width).ceil() <= room)
                     };
-                    let label = if labeling || merging || accounts {
+                    let label = if labeling || merging || accounts || copying_address {
                         clip(&label)
                     } else {
                         fit_folder_path(&label, FolderFit::Picker(&match_query), clip, |line| {
@@ -20064,21 +20096,19 @@ mod tests {
     fn the_senders_address_copies_from_the_message_being_read() {
         let (mut app, inbox) = pending_inbox();
         let email = inbox
-            .update(&mut app, |inbox, _, cx| {
+            .update(&mut app, |inbox, window, cx| {
                 inbox.session.pane = super::Pane::Conversation;
                 inbox.session.message_cursor = inbox.session.messages.len() - 1;
                 let email = inbox.session.messages.last().unwrap().email.clone();
-                inbox.copy_sender_address(cx);
+                window.focus(&inbox.focus);
+                cx.notify();
                 email
             })
             .unwrap();
         assert!(!email.is_empty());
-        assert_eq!(
-            app.read_from_clipboard()
-                .and_then(|clipboard| clipboard.text())
-                .as_deref(),
-            Some(email.as_str())
-        );
+        draw_header_reader(&mut app, inbox);
+        dispatch_reader_keys(&mut app, inbox, "space y a");
+        assert_reader_copy(&mut app, inbox, Some(&email), &format!("Copied {email}"));
     }
 
     #[test]
@@ -20094,6 +20124,200 @@ mod tests {
             })
             .unwrap();
         assert!(app.read_from_clipboard().is_none());
+    }
+
+    pub(super) fn dispatch_reader_keys(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        keys: &str,
+    ) {
+        for key in keys.split_whitespace() {
+            // GPUI's simulated IME turns "enter" into a newline. The
+            // equivalent "return" keeps the named key for dispatch.
+            let key = if key == "enter" { "return" } else { key };
+            app.dispatch_keystroke(inbox.into(), Keystroke::parse(key).unwrap());
+        }
+    }
+
+    fn assert_reader_copy(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        text: Option<&str>,
+        notice: &str,
+    ) {
+        assert_eq!(
+            app.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            text
+        );
+        inbox
+            .update(app, |inbox, _, _| {
+                assert_eq!(
+                    inbox
+                        .session
+                        .status_notice()
+                        .map(|toast| toast.text.as_str()),
+                    Some(notice)
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_copy_selection_chord_yanks_and_says_so_on_the_key_frame() {
+        let (mut app, inbox, _) = visual_reader(&["The tide is rising."]);
+        type_reader_keys(&mut app, inbox, "vll");
+        dispatch_reader_keys(&mut app, inbox, "space y y");
+        assert_reader_copy(&mut app, inbox, Some("The"), "Copied");
+    }
+
+    #[test]
+    fn the_copy_link_chord_uses_the_visual_head_or_shows_the_focus_binding() {
+        use crate::keymap::{Action, KeyId};
+
+        let target = "https://example.test/tide";
+        let (mut app, inbox, _) = visual_reader(&[target]);
+        type_reader_keys(&mut app, inbox, "v");
+        dispatch_reader_keys(&mut app, inbox, "space y l");
+        assert_reader_copy(&mut app, inbox, Some(target), "Copied link");
+
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.reader_selection.clear();
+                let binding = inbox
+                    .session
+                    .keymap
+                    .bindings
+                    .iter_mut()
+                    .find(|binding| binding.action == Action::FocusLinks)
+                    .unwrap();
+                binding.keys = vec![KeyId::Alt('t')];
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y l");
+        assert_reader_copy(&mut app, inbox, Some(target), "No link focused · alt-t");
+    }
+
+    #[test]
+    fn the_recipients_and_subject_copy_from_the_loaded_reader_on_the_key_frame() {
+        let (mut app, inbox, _) = visual_reader(&["Body"]);
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                let mut newer = inbox.session.messages.pop().unwrap();
+                newer.recipients = None;
+                let mut focused = newer.clone();
+                focused.id = "older@example.test".into();
+                focused.recipients = Some(crate::present::RecipientLine {
+                    short: String::new(),
+                    hidden: 0,
+                    bcc: None,
+                    names: Vec::new(),
+                    budget: 0,
+                    groups: [
+                        ("to", Some("Lovelace, Ada"), "ada@example.test"),
+                        ("cc", Some("Grace \"Amazing\" Hopper"), "grace@example.test"),
+                        ("bcc", None, "archive@example.test"),
+                    ]
+                    .into_iter()
+                    .map(|(label, name, email)| crate::present::RecipientGroup {
+                        label,
+                        addresses: vec![fell_core::Address {
+                            name: name.map(str::to_owned),
+                            email: email.into(),
+                        }],
+                        people: Vec::new(),
+                        only_you: label == "bcc",
+                    })
+                    .collect(),
+                });
+                inbox.session.set_messages(vec![focused, newer]);
+                inbox.session.message_cursor = 0;
+                inbox.session.threads[0].subject = "Tide report".into();
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y r");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some(
+                r#""Lovelace, Ada" <ada@example.test>, "Grace \"Amazing\" Hopper" <grace@example.test>, archive@example.test"#,
+            ),
+            "Copied 3 addresses",
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.messages[0]
+                    .recipients
+                    .as_mut()
+                    .unwrap()
+                    .groups
+                    .truncate(1);
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y r");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some(r#""Lovelace, Ada" <ada@example.test>"#),
+            "Copied 1 address",
+        );
+        dispatch_reader_keys(&mut app, inbox, "space y s");
+        assert_reader_copy(&mut app, inbox, Some("Tide report"), "Copied subject");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.cursor_id = Some("still loading".into());
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y s");
+        assert_reader_copy(&mut app, inbox, Some("Tide report"), "No subject to copy");
+        dispatch_reader_keys(&mut app, inbox, "space y r");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some("Tide report"),
+            "No recipients to copy",
+        );
+    }
+
+    #[test]
+    fn the_address_picker_copies_the_highlighted_address_on_enter() {
+        let (mut app, inbox, _) = visual_reader(&["Body"]);
+        inbox
+            .update(&mut app, |inbox, window, _| {
+                let mut first = inbox.session.messages.last().unwrap().clone();
+                first.id = "first@example.test".into();
+                first.email = "ada@example.test".into();
+                first.recipients = None;
+                let mut last = first.clone();
+                last.id = "last@example.test".into();
+                last.email = "grace@example.test".into();
+                inbox.session.set_messages(vec![first, last]);
+                window.focus(&inbox.focus);
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y p down enter");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some("grace@example.test"),
+            "Copied grace@example.test",
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.overlay, super::Overlay::None);
+                inbox.open_thread = None;
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y p");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some("grace@example.test"),
+            "No conversation open",
+        );
     }
 
     /// The inbox with its latest message open in the reader, showing
