@@ -91,9 +91,27 @@ impl Inbox {
     }
 
     fn copy_reader_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.copy_text(text, "Copied", cx);
+    }
+
+    /// Put `text` on the clipboard and the primary selection, and say so in
+    /// the status bar on the same frame.
+    pub(super) fn copy_text(
+        &mut self,
+        text: String,
+        notice: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
         cx.write_to_primary(ClipboardItem::new_string(text.clone()));
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.session.show_toast("Copied", false);
+        self.session.show_toast(notice, false);
+        self.expire_action_notice(cx);
+        cx.notify();
+    }
+
+    /// Say why a copy command found nothing to copy.
+    pub(super) fn nothing_to_copy(&mut self, notice: impl Into<String>, cx: &mut Context<Self>) {
+        self.session.show_toast(notice, false);
         self.expire_action_notice(cx);
         cx.notify();
     }
@@ -111,17 +129,11 @@ impl Inbox {
             .map(|message| message.email.trim().to_owned())
             .filter(|email| !email.is_empty())
         else {
-            self.session
-                .show_toast("No message to copy an address from", false);
-            self.expire_action_notice(cx);
-            cx.notify();
+            self.nothing_to_copy("No message to copy an address from", cx);
             return;
         };
-        cx.write_to_primary(ClipboardItem::new_string(email.clone()));
-        cx.write_to_clipboard(ClipboardItem::new_string(email.clone()));
-        self.session.show_toast(format!("Copied {email}"), false);
-        self.expire_action_notice(cx);
-        cx.notify();
+        let notice = format!("Copied {email}");
+        self.copy_text(email, notice, cx);
     }
 
     /// The reply key, when it will answer the same message as the menu.

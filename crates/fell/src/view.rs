@@ -20111,6 +20111,7 @@ mod tests {
                     groups: vec![crate::present::RecipientGroup {
                         label: "to",
                         people: vec![format!("me{RECIPIENT_ADDRESS}")],
+                        addresses: Vec::new(),
                         only_you: false,
                     }],
                 });

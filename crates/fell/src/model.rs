@@ -7523,6 +7523,7 @@ mod tests {
             },
             sender: "Jon".into(),
             email: "jon@x".into(),
+            sender_name: None,
             folders: vec!["Inbox".into()],
             date_unix: 0,
             snippet: "snip".into(),
