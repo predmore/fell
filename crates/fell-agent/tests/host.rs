@@ -1503,6 +1503,60 @@ fn oversized_line_ends_the_session_with_a_protocol_error() {
 }
 
 #[test]
+fn tool_content_shows_diff_and_terminal_blocks_and_flags_omissions() {
+    isolated(
+        "tool_content_shows_diff_and_terminal_blocks_and_flags_omissions",
+        true,
+        |root| {
+            let fixture = Fixture::new(
+                root,
+                json!({"turns": [[
+                    update(json!({
+                        "sessionUpdate": "tool_call", "toolCallId": "edit", "title": "Edit file",
+                        "content": [
+                            {"type": "diff", "path": "/file", "newText": "new text"},
+                            {"type": "terminal", "terminalId": "run"},
+                        ],
+                    })),
+                    update(json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": "edit",
+                        "content": [{"type": "diff", "path": "/file", "newText": "🦀".repeat(32_768)}],
+                    })),
+                    update(json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": "edit",
+                        "content": [
+                            {"type": "content", "content": {"type": "image", "data": "AA==", "mimeType": "image/png"}},
+                            {"type": "content", "content": {"type": "text", "text": "result"}},
+                        ],
+                    })),
+                ]]}),
+            );
+            let (mut host, mut events) = fixture.start();
+            started(&mut events);
+            let turn = prompt(&mut host, "edit file");
+            turn_started(&mut events, turn);
+            assert!(matches!(
+                next(&mut events),
+                HostEvent::ToolCall(call)
+                    if call.content == "diff of /file\nnew text\nterminal output" && !call.truncated
+            ));
+            assert!(matches!(
+                next(&mut events),
+                HostEvent::ToolCallUpdate(delta) if delta.truncated && delta.content.as_ref().is_some_and(
+                    |text| text.starts_with("diff of /file\n🦀") && (64 * 1024 - 3..=64 * 1024).contains(&text.len())
+                )
+            ));
+            assert!(matches!(
+                next(&mut events),
+                HostEvent::ToolCallUpdate(delta) if delta.truncated && delta.content.as_deref() == Some("result")
+            ));
+            turn_ended(&mut events, turn, TurnEndReason::EndTurn);
+            clean_exit(&mut host, &mut events);
+        },
+    );
+}
+
+#[test]
 fn tool_payloads_are_capped_at_utf8_boundaries() {
     isolated(
         "tool_payloads_are_capped_at_utf8_boundaries",

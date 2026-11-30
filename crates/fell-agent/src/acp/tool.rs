@@ -69,26 +69,44 @@ fn tool_status(status: wire::ToolCallStatus) -> ToolStatus {
 
 fn tool_content(content: Vec<wire::ToolCallContent>, truncated: &mut bool) -> String {
     let mut text = String::new();
-    for part in content {
-        if let wire::ToolCallContent::Content(part) = part
-            && let wire::ContentBlock::Text(part) = part.content
+    for block in &content {
+        let (heading, body) = match block {
+            wire::ToolCallContent::Content(part)
+                if let wire::ContentBlock::Text(part) = &part.content =>
+            {
+                (None, part.text.as_str())
+            }
+            wire::ToolCallContent::Diff(diff) => {
+                // Show the resulting text without running a diff algorithm on
+                // potentially large, harness-supplied inputs.
+                *truncated |= diff.old_text.as_ref().is_some_and(|old| !old.is_empty());
+                (
+                    Some(format!("diff of {}\n", diff.path.display())),
+                    diff.new_text.as_str(),
+                )
+            }
+            wire::ToolCallContent::Terminal(_) => (None, "terminal output"),
+            _ => {
+                *truncated = true;
+                continue;
+            }
+        };
+        let separator = if text.is_empty() { "" } else { "\n" };
+        if !append_content(&mut text, separator)
+            || !append_content(&mut text, heading.as_deref().unwrap_or_default())
+            || !append_content(&mut text, body)
         {
-            if text.len() == TEXT_LIMIT {
-                *truncated = true;
-                break;
-            }
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            let remaining = TEXT_LIMIT - text.len();
-            text.push_str(&part.text[..part.text.floor_char_boundary(remaining)]);
-            if part.text.len() > remaining {
-                *truncated = true;
-                break;
-            }
+            *truncated = true;
+            break;
         }
     }
     text
+}
+
+fn append_content(text: &mut String, part: &str) -> bool {
+    let end = part.floor_char_boundary(TEXT_LIMIT - text.len());
+    text.push_str(&part[..end]);
+    end == part.len()
 }
 
 fn mcp_tool(meta: Option<&wire::Meta>, name: Option<&str>) -> Option<McpTool> {
