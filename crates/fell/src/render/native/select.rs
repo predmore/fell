@@ -26,13 +26,16 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
     SharedString, TextRun, Window, point, px, size,
 };
+use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{LIST_BULLETS, PRE_CONTINUATION_PX, SOFT_HYPHEN, WrappedMail};
 use crate::motion::{self, Motion, Transition};
 
+mod block;
 mod snapshot;
 mod text_motion;
+use block::Block;
 pub(super) use snapshot::SnapshotLayout;
 
 /// How a leaf joins the text copied before it.
@@ -899,6 +902,7 @@ enum Unit {
     /// Whole source lines, as Vim's `V` takes them: up to hard breaks and
     /// element ends, not where the window wraps.
     Line,
+    Block,
 }
 
 #[derive(Clone, Debug)]
@@ -911,6 +915,8 @@ struct Selection {
     /// The character at the far end is selected too, as a keyboard
     /// cursor sits on a character: vim's visual mode.
     inclusive: bool,
+    /// A block drawn with `$` runs to the end of each of its rows.
+    block_to_end: bool,
 }
 
 /// Leaf indices and offsets of a selection's ends this frame.
@@ -924,6 +930,7 @@ struct Press {
     /// drag, and it starts there even if the text scrolls first.
     anchor: Option<TextPoint>,
     gap: Option<GapPress>,
+    block: bool,
 }
 
 /// The edges of the gap, with the anchor fixed after the first exit.
@@ -972,13 +979,15 @@ struct State {
     scoped: bool,
     current: Option<Selection>,
     current_span: Option<Span>,
+    current_block: Option<Block>,
     arriving: Option<Transition>,
     leaving: Option<(Selection, f32, Transition)>,
     leaving_span: Option<Span>,
+    leaving_block: Option<Block>,
     /// The selection changed since the last frame: start its fade there,
     /// on the motion clock.
     arrive: bool,
-    leave: Option<(Selection, f32)>,
+    leave: Option<(Selection, f32, Option<Block>)>,
     press: Option<Press>,
     pointer: Option<Point<Pixels>>,
     menu: Option<Menu>,
@@ -1066,12 +1075,34 @@ impl ReaderSelection {
 
     /// The selected text, as it would be copied.
     pub(crate) fn text(&self) -> Option<String> {
-        self.with_pieces(plain_text).filter(|text| !text.is_empty())
+        self.with_pieces(
+            |pieces| {
+                let text = plain_text(pieces);
+                (!text.is_empty()).then_some(text)
+            },
+            Block::text,
+        )
+        .flatten()
     }
 
-    /// The selection's pieces, in reading order, for `f`.
-    fn with_pieces<R>(&self, f: impl FnOnce(&[Piece]) -> R) -> Option<R> {
+    pub(crate) fn block_source_lines(&self) -> Option<String> {
         let state = self.0.borrow();
+        state
+            .block_now()
+            .map(|block| block.source_text(&state.leaves))
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Use the reading-order span or the block's screen rows.
+    fn with_pieces<R>(
+        &self,
+        span: impl FnOnce(&[Piece]) -> R,
+        block: impl FnOnce(&Block, &[Leaf]) -> R,
+    ) -> Option<R> {
+        let state = self.0.borrow();
+        if state.current.as_ref()?.unit == Unit::Block {
+            return Some(block(state.block_now()?, &state.leaves));
+        }
         let ((first, start), (last, end)) = state.span_now()?;
         if (first, start) == (last, end) {
             return None;
@@ -1090,31 +1121,35 @@ impl ReaderSelection {
                 }),
             }
         }
-        Some(f(&pieces))
+        Some(span(&pieces))
     }
 
     /// The selection to quote, with its original depth per line.
     #[cfg(test)]
     pub(crate) fn reply_lines(&self) -> Option<Vec<QuoteLine>> {
-        self.with_pieces(|pieces| selection_lines(pieces, true))
+        self.with_pieces(|pieces| selection_lines(pieces, true), Block::quote)
     }
 
     pub(crate) fn reply_excerpt(&self) -> Option<(Vec<QuoteLine>, Vec<QuoteBlock>)> {
-        self.with_pieces(|pieces| {
-            let quoted = |piece: &Piece<'_>| !piece.ctx.omit_from_quote && !piece.range.is_empty();
-            let filtered;
-            let pieces = if pieces.iter().any(|piece| !quoted(piece)) {
-                filtered = pieces
-                    .iter()
-                    .filter(|piece| quoted(piece))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                &filtered
-            } else {
-                pieces
-            };
-            (selection_lines(pieces, true), selection_blocks(pieces))
-        })
+        self.with_pieces(
+            |pieces| {
+                let quoted =
+                    |piece: &Piece<'_>| !piece.ctx.omit_from_quote && !piece.range.is_empty();
+                let filtered;
+                let pieces = if pieces.iter().any(|piece| !quoted(piece)) {
+                    filtered = pieces
+                        .iter()
+                        .filter(|piece| quoted(piece))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    &filtered
+                } else {
+                    pieces
+                };
+                (selection_lines(pieces, true), selection_blocks(pieces))
+            },
+            |block, leaves| (block.quote(leaves), Vec::new()),
+        )
         .filter(|(lines, _)| lines.iter().any(|line| !line.text.trim().is_empty()))
     }
 
@@ -1194,10 +1229,12 @@ impl ReaderSelection {
         let mut state = self.0.borrow_mut();
         state.current = None;
         state.current_span = None;
+        state.current_block = None;
         state.arriving = None;
         state.arrive = false;
         state.leaving = None;
         state.leaving_span = None;
+        state.leaving_block = None;
         state.leave = None;
         state.press = None;
         state.menu = None;
@@ -1353,7 +1390,7 @@ impl State {
     fn widen(&self, (at, offset): (usize, usize), unit: Unit, start: bool) -> (usize, usize) {
         let text = &self.leaves[at].text;
         let range = match unit {
-            Unit::Char => return (at, offset),
+            Unit::Char | Unit::Block => return (at, offset),
             Unit::Word => {
                 let probe = if start {
                     offset
@@ -1376,7 +1413,12 @@ impl State {
     }
 
     /// The leaf nearest `position`, in `group` when given.
-    fn nearest(&self, position: Point<Pixels>, group: Option<&SharedString>) -> Option<usize> {
+    fn nearest(
+        &self,
+        position: Point<Pixels>,
+        group: Option<&SharedString>,
+        keyed: bool,
+    ) -> Option<usize> {
         // How far `at` is outside `near..far`.
         let distance = |at: Pixels, near: Pixels, far: Pixels| {
             if at < near {
@@ -1390,7 +1432,13 @@ impl State {
         self.leaves
             .iter()
             .enumerate()
-            .filter(|(_, leaf)| group.is_none_or(|group| leaf.group.as_ref() == Some(group)))
+            .filter(|(_, leaf)| {
+                if keyed {
+                    leaf.keyed() && leaf.group.as_ref() == group
+                } else {
+                    group.is_none_or(|group| leaf.group.as_ref() == Some(group))
+                }
+            })
             .min_by(|(_, a), (_, b)| {
                 let key = |leaf: &Leaf| {
                     let bounds = &leaf.bounds;
@@ -1420,9 +1468,10 @@ impl State {
         &self,
         position: Point<Pixels>,
         group: Option<&SharedString>,
+        keyed: bool,
         window: &Window,
     ) -> Option<(usize, LineHit)> {
-        let at = self.nearest(position, group)?;
+        let at = self.nearest(position, group, keyed)?;
         Some((at, self.leaves[at].hit(position, window)))
     }
 
@@ -1433,7 +1482,7 @@ impl State {
                 .as_ref()
                 .zip(self.now)
                 .map_or(1., |(fade, now)| fade.progress(now));
-            self.leave = Some((current, shown));
+            self.leave = Some((current, shown, self.current_block.take()));
         }
         self.arriving = None;
         self.current_span = None;
@@ -1452,21 +1501,35 @@ impl State {
         // Visual mode stays on through a press: a drag replaces its
         // selection and a plain click ends it, on release.
         self.pointer = Some(event.position);
+        let block = self
+            .visual
+            .is_some_and(|visual| visual.kind == VisualKind::Block);
+        let block_drag = block || event.modifiers.alt;
         // Shift-click extends within the selection's own message.
         if event.modifiers.shift
+            && !event.modifiers.alt
             && let Some(span) = self.span_now()
         {
             let group = self.leaves[span.0.0].group.clone();
             let on_group = self
                 .leaf_at(event.position, window)
                 .is_some_and(|at| self.leaves[at].group == group);
-            if on_group && let Some((at, hit)) = self.hit(event.position, group.as_ref(), window) {
-                let head = self.point(at, hit.caret);
+            if on_group
+                && let Some((at, hit)) = self.hit(event.position, group.as_ref(), false, window)
+            {
                 // Into web view text, which has no lines for the keys:
                 // whole lines become characters and visual mode ends.
                 let keyed = self.leaves[at].keyed();
+                let block = keyed
+                    && self
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| current.unit == Unit::Block);
+                let head = self.point(at, if block { hit.under } else { hit.caret });
                 if !keyed {
                     self.visual = None;
+                } else if block && self.visual.is_some() {
+                    self.visual = Some(visual::Visual::new(VisualKind::Block));
                 }
                 // The pointer sets a caret, not a character. A visual
                 // selection's anchor is a character: before giving up
@@ -1498,6 +1561,10 @@ impl State {
                         current.unit = Unit::Char;
                         current.anchor = line;
                     }
+                    if !keyed && current.unit == Unit::Block {
+                        current.unit = Unit::Char;
+                    }
+                    current.block_to_end = false;
                     if current.unit == Unit::Char {
                         current.inclusive = false;
                     }
@@ -1513,6 +1580,7 @@ impl State {
                     group,
                     anchor: None,
                     gap: None,
+                    block,
                 });
                 return;
             }
@@ -1526,7 +1594,13 @@ impl State {
         if on_text.is_none()
             && let Some((above, below)) = self.gap_at(event.position)
         {
-            let end = self.leaves[above].text.len();
+            let upper = &self.leaves[above];
+            let block = block_drag && upper.keyed() && self.leaves[below].keyed();
+            let end = if block {
+                visual::prev_grapheme(&upper.text, upper.text.len())
+            } else {
+                upper.text.len()
+            };
             self.press = Some(Press {
                 origin: event.position,
                 dragging: false,
@@ -1537,6 +1611,7 @@ impl State {
                     below: self.point(below, 0),
                     anchored: false,
                 }),
+                block,
             });
             return;
         }
@@ -1547,6 +1622,7 @@ impl State {
                 group: None,
                 anchor: None,
                 gap: None,
+                block: false,
             });
             return;
         };
@@ -1558,12 +1634,14 @@ impl State {
             _ => (Unit::Paragraph, self.leaves[at].paragraph_at(hit.under)),
         };
         if unit == Unit::Char {
+            let block = block_drag && self.leaves[at].keyed();
             self.press = Some(Press {
                 origin: event.position,
                 dragging: false,
                 group,
-                anchor: Some(self.point(at, hit.caret)),
+                anchor: Some(self.point(at, if block { hit.under } else { hit.caret })),
                 gap: None,
+                block,
             });
             return;
         }
@@ -1574,6 +1652,7 @@ impl State {
             anchor,
             unit,
             inclusive: false,
+            block_to_end: false,
         });
         self.press = Some(Press {
             origin: event.position,
@@ -1581,6 +1660,7 @@ impl State {
             group,
             anchor: None,
             gap: None,
+            block: false,
         });
     }
 
@@ -1698,6 +1778,7 @@ impl State {
             anchor,
             unit: Unit::Word,
             inclusive: false,
+            block_to_end: false,
         });
     }
 
@@ -1722,14 +1803,19 @@ impl State {
                 return false;
             }
             press.dragging = true;
+            let block = press.block;
             DRAGGED.set(true);
             self.clear_for_replacement();
             self.select(Selection {
                 anchor: (start.clone(), start.clone()),
                 head: start,
-                unit: Unit::Char,
-                inclusive: false,
+                unit: if block { Unit::Block } else { Unit::Char },
+                inclusive: block,
+                block_to_end: false,
             });
+            if block {
+                self.visual = Some(visual::Visual::new(VisualKind::Block));
+            }
         }
         // A drag that just started redraws even before its head moves, so
         // a start at the reader's edge begins scrolling.
@@ -1769,7 +1855,9 @@ impl State {
         });
         let (head, gap_anchor) = if in_gap {
             (selection.anchor.0.clone(), None)
-        } else if let Some((at, hit)) = self.hit(position, press.group.as_ref(), window) {
+        } else if let Some((at, hit)) =
+            self.hit(position, press.group.as_ref(), press.block, window)
+        {
             let anchor = gap
                 .filter(|(gap, ..)| !gap.anchored)
                 .map(|(gap, upper, lower, after)| {
@@ -1779,7 +1867,10 @@ impl State {
                         gap.below.clone()
                     }
                 });
-            (self.point(at, hit.caret), anchor)
+            (
+                self.point(at, if press.block { hit.under } else { hit.caret }),
+                anchor,
+            )
         } else {
             return false;
         };
@@ -1836,10 +1927,11 @@ impl State {
         if std::mem::take(&mut self.arrive) {
             self.arriving = motion.start(motion::QUICK, now);
         }
-        if let Some((selection, shown)) = self.leave.take() {
+        if let Some((selection, shown, block)) = self.leave.take() {
             self.leaving = motion
                 .start(motion::FADE, now)
                 .map(|fade| (selection, shown, fade));
+            self.leaving_block = block;
         }
         if self.arriving.is_some_and(|fade| !fade.running(now)) {
             self.arriving = None;
@@ -1915,6 +2007,12 @@ impl State {
             .leaving
             .as_ref()
             .and_then(|(selection, _, _)| self.span_of(selection));
+        self.refresh_block(window);
+        let previous = self.leaving_block.take();
+        self.leaving_block = self
+            .leaving
+            .as_ref()
+            .and_then(|(selection, _, _)| Block::update(self, previous, selection, window));
     }
 
     fn animating(&self) -> bool {
@@ -1929,33 +2027,58 @@ impl State {
     }
 
     /// The ranges of leaf `at` to highlight this frame, with their opacity.
-    fn highlight(&self, at: usize) -> Vec<(Range<usize>, f32)> {
+    fn highlight(&self, at: usize) -> SmallVec<[HighlightLayer; 2]> {
         let now = self.now.unwrap_or_else(Instant::now);
-        let mut out = Vec::new();
-        let mut add = |span: Option<Span>, alpha: f32| {
-            let Some(((first, start), (last, end))) = span else {
-                return;
+        let mut out = SmallVec::new();
+        let mut add =
+            |selection: &Selection, span: Option<Span>, block: Option<&Block>, alpha: f32| {
+                if alpha <= 0. {
+                    return;
+                }
+                if selection.unit == Unit::Block {
+                    if let Some(ranges) = block.and_then(|block| block.ranges.get(&at)) {
+                        out.push(HighlightLayer {
+                            ranges: HighlightRanges::Block(ranges.clone()),
+                            alpha,
+                        });
+                    }
+                    return;
+                }
+                let Some(((first, start), (last, end))) = span else {
+                    return;
+                };
+                if at < first || at > last {
+                    return;
+                }
+                let from = if at == first { start } else { 0 };
+                let to = if at == last {
+                    end
+                } else {
+                    self.leaves[at].text.len() + 1
+                };
+                if from < to {
+                    out.push(HighlightLayer {
+                        ranges: HighlightRanges::Span(from..to),
+                        alpha,
+                    });
+                }
             };
-            if at < first || at > last || alpha <= 0. {
-                return;
-            }
-            let from = if at == first { start } else { 0 };
-            let to = if at == last {
-                end
-            } else {
-                self.leaves[at].text.len() + 1
-            };
-            if from < to {
-                out.push((from..to, alpha));
-            }
-        };
-        if let Some((_, shown, fade)) = &self.leaving {
-            add(self.leaving_span, shown * fade.remaining(now));
+        if let Some((selection, shown, fade)) = &self.leaving {
+            add(
+                selection,
+                self.leaving_span,
+                self.leaving_block.as_ref(),
+                shown * fade.remaining(now),
+            );
         }
-        add(
-            self.current_span,
-            motion::progress(self.arriving.as_ref(), now),
-        );
+        if let Some(selection) = &self.current {
+            add(
+                selection,
+                self.current_span,
+                self.current_block.as_ref(),
+                motion::progress(self.arriving.as_ref(), now),
+            );
+        }
         out
     }
 }
@@ -2087,7 +2210,7 @@ fn register_leaf(leaf: LeafId, parts: impl FnOnce() -> LeafParts) -> Option<usiz
 
 /// What a leaf paints of the selection this frame.
 pub(super) struct Highlight {
-    ranges: Vec<(Range<usize>, f32)>,
+    layers: SmallVec<[HighlightLayer; 2]>,
     color: u32,
     tail: Pixels,
     /// Visual mode's head: its character, whether the mark goes after it,
@@ -2096,20 +2219,59 @@ pub(super) struct Highlight {
     head_color: u32,
 }
 
+enum HighlightRanges {
+    Span(Range<usize>),
+    Block(Rc<[Range<usize>]>),
+}
+
+struct HighlightLayer {
+    ranges: HighlightRanges,
+    alpha: f32,
+}
+
 impl Highlight {
     pub(super) fn for_leaf(index: Option<usize>, font_size: Pixels) -> Option<Self> {
         let index = index?;
         ACTIVE.with_borrow(|active| {
             let (selection, _) = active.as_ref()?;
             let state = selection.0.borrow();
-            let ranges = state.highlight(index);
-            (!ranges.is_empty()).then(|| Self {
-                ranges,
+            let layers = state.highlight(index);
+            let head = state.head_mark(index);
+            (!layers.is_empty()
+                || (head.is_some()
+                    && state
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| current.unit == Unit::Block)))
+            .then(|| Self {
+                layers,
                 color: state.color,
                 tail: font_size * 0.3,
-                head: state.head_mark(index),
+                head,
                 head_color: state.head_color,
             })
+        })
+    }
+
+    fn alpha(&self) -> f32 {
+        self.layers
+            .iter()
+            .map(|layer| layer.alpha)
+            .fold(0., f32::max)
+    }
+
+    fn ranges_on(&self, line: Range<usize>) -> impl Iterator<Item = (&Range<usize>, f32)> {
+        self.layers.iter().flat_map(move |layer| {
+            let (ranges, paints_tail) = match &layer.ranges {
+                HighlightRanges::Span(range) => (std::slice::from_ref(range), true),
+                HighlightRanges::Block(ranges) => (ranges.as_ref(), false),
+            };
+            let first = ranges.partition_point(|range| range.end <= line.start);
+            let end = line.end;
+            ranges[first..]
+                .iter()
+                .take_while(move |range| range.start < end || (paints_tail && range.start == end))
+                .map(|range| (range, layer.alpha))
         })
     }
 
@@ -2129,12 +2291,7 @@ impl Highlight {
 
     /// `color` as selected text shows it on the highlight.
     pub(super) fn readable(&self, color: gpui::Hsla) -> gpui::Hsla {
-        let alpha = self
-            .ranges
-            .iter()
-            .map(|(_, alpha)| *alpha)
-            .fold(0., f32::max);
-        readable_on(color, self.color, alpha)
+        readable_on(color, self.color, self.alpha())
     }
 
     /// The selected glyphs of one line, as rectangles in visual order.
@@ -2148,11 +2305,8 @@ impl Highlight {
     ) -> Vec<Bounds<Pixels>> {
         let source = &text[line.clone()];
         let mut rects: Vec<Bounds<Pixels>> = self
-            .ranges
-            .iter()
-            .filter(|(range, alpha)| {
-                *alpha > 0. && range.start < line.end && line.start < range.end
-            })
+            .ranges_on(line.clone())
+            .filter(|(range, _)| range.start < line.end)
             .flat_map(|(range, _)| {
                 let start = range.start.saturating_sub(line.start);
                 let end = range.end.saturating_sub(line.start).min(source.len());
@@ -2187,11 +2341,7 @@ impl Highlight {
         window: &mut Window,
         mut paint: impl FnMut(&mut Window, bool),
     ) {
-        let alpha = self
-            .ranges
-            .iter()
-            .map(|(_, alpha)| *alpha)
-            .fold(0., f32::max);
+        let alpha = self.alpha();
         let band = |left: Pixels, right: Pixels| Bounds {
             origin: point(left, top),
             size: size((right - left).max(px(0.)), height),
@@ -2241,11 +2391,8 @@ impl Highlight {
         rtl: bool,
         window: &mut Window,
     ) {
-        for (range, alpha) in &self.ranges {
-            if range.end <= line.start || range.start > line.end {
-                continue;
-            }
-            let color = gpui::Hsla::from(gpui::rgb(self.color)).opacity(*alpha);
+        for (range, alpha) in self.ranges_on(line.clone()) {
+            let color = gpui::Hsla::from(gpui::rgb(self.color)).opacity(alpha);
             if let Some(layout) = layout {
                 let source = &text[line.clone()];
                 let start = range.start.saturating_sub(line.start);
@@ -2675,7 +2822,7 @@ impl Element for Scope {
             if event.pressed_button != Some(MouseButton::Left) {
                 // The release happened where the window could not see it.
                 if state.0.borrow_mut().release() {
-                    write_primary(&state, cx);
+                    write_primary(&state, window, cx);
                 }
                 window.refresh();
                 return;
@@ -2694,7 +2841,7 @@ impl Element for Scope {
                 return;
             }
             if state.0.borrow_mut().release() {
-                write_primary(&state, cx);
+                write_primary(&state, window, cx);
             }
             window.refresh();
         });
@@ -2746,7 +2893,7 @@ pub(crate) fn release(state: ReaderSelection) -> impl IntoElement {
                     return;
                 }
                 if state.0.borrow_mut().release() {
-                    write_primary(&state, cx);
+                    write_primary(&state, window, cx);
                 }
                 window.refresh();
             });
@@ -2756,7 +2903,8 @@ pub(crate) fn release(state: ReaderSelection) -> impl IntoElement {
     .size_0()
 }
 
-fn write_primary(state: &ReaderSelection, cx: &mut App) {
+fn write_primary(state: &ReaderSelection, window: &Window, cx: &mut App) {
+    state.refresh_block(window);
     if let Some(text) = state.text() {
         cx.write_to_primary(ClipboardItem::new_string(text));
     }

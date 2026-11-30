@@ -68,6 +68,8 @@ pub enum Action {
     ReaderVisual,
     /// `V` in the reader: select whole source lines.
     ReaderVisualLine,
+    /// `Ctrl-v`: select a block of screen lines in the reader.
+    ReaderVisualBlock,
     /// `gv`: select the text visual mode last left again.
     ReselectText,
     CopySelection,
@@ -165,6 +167,7 @@ impl Action {
             Self::FocusLinks => "Focus message links",
             Self::ReaderVisual => "Select text",
             Self::ReaderVisualLine => "Select text by line",
+            Self::ReaderVisualBlock => "Select text by block",
             Self::ReselectText => "Reselect text",
             Self::CopySelection => "Copy selection",
             Self::CopySenderAddress => "Copy sender's address",
@@ -293,6 +296,7 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::FocusLinks,
             Action::ReaderVisual,
             Action::ReaderVisualLine,
+            Action::ReaderVisualBlock,
             Action::ReselectText,
             Action::CopySelection,
             Action::CopySenderAddress,
@@ -521,6 +525,7 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('f')], Action::Forward, None);
     bind(&[KeyId::Tab], Action::FocusLinks, None);
     bind(&[KeyId::Char('v')], Action::ReaderVisual, None);
+    bind(&[KeyId::Ctrl('v')], Action::ReaderVisualBlock, None);
     bind(
         &[KeyId::Char('g'), KeyId::Char('v')],
         Action::ReselectText,
@@ -577,6 +582,7 @@ fn default_bindings() -> Vec<Binding> {
         ('m', Action::MergeThreads),
         ('v', Action::ReaderVisual),
         ('V', Action::ReaderVisualLine),
+        ('b', Action::ReaderVisualBlock),
         ('y', Action::CopySelection),
         ('a', Action::CopySenderAddress),
     ] {
@@ -1334,6 +1340,20 @@ mod tests {
             SeqMatch::Action(Action::Palette)
         );
         assert_eq!(match_seq(&keymap, &[KeyId::Space]), SeqMatch::None);
+    }
+
+    #[test]
+    fn visual_block_is_in_which_key_and_the_palette() {
+        let keymap = Keymap::default();
+        assert!(
+            which_key(&keymap, &[KeyId::Leader, KeyId::Char('c')])
+                .iter()
+                .any(|item| item.key == "b" && item.label == "Select text by block")
+        );
+        let item = &palette_items(&keymap, "select text by block", &[])[0];
+        assert_eq!(item.action, Action::ReaderVisualBlock);
+        assert!(item.binding.contains("ctrl-v"));
+        assert!(item.binding.contains("space c b"));
     }
 
     #[test]

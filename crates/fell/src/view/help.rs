@@ -293,7 +293,7 @@ const SUB_ROW_INSET: f32 = 12.;
 /// Chords are written as Vim writes them (`gv`), with two spaces between
 /// keys.
 const VISUAL_MODE_KEYS: &[(&str, &str)] = &[
-    ("In visual mode", "o  v  ⇧V  gv  y  ⇧Y"),
+    ("In visual mode", "o  ⇧O  v  ⇧V  ctrl-v  gv  y  ⇧Y"),
     ("Motions, with counts", "hjkl  (  )  {  }  %  gg  ⇧G"),
     ("Words", "w  b  e  ge  ⇧W  ⇧B  ⇧E  g⇧E"),
     ("Source lines", "0  ^  $  g_"),

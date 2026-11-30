@@ -3721,6 +3721,7 @@ impl Session {
             Action::CopySelection | Action::CopySenderAddress => self.count.clear(),
             Action::ReaderVisual
             | Action::ReaderVisualLine
+            | Action::ReaderVisualBlock
             | Action::ReselectText
             | Action::FocusLinks => {
                 self.count.clear();
