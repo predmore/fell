@@ -213,15 +213,16 @@ impl Panel {
                 self.session().and_then(|session| session.items.get(index)),
                 Some(Item::Permission(card)) if card.waiting()
             ),
-            Cursor::Choice { .. } | Cursor::Access { .. } => true,
+            // Only permission cards arm: scope rows answer at once, so
+            // turning a scope off always works the moment you ask.
+            Cursor::Choice { .. } => true,
             _ => false,
         }
     }
 
     fn same_card(&self, from: Option<Cursor>, to: Cursor) -> bool {
         let card = |cursor: Cursor| match cursor {
-            Cursor::Item(item) | Cursor::Choice { item, .. } => Some(Some(item)),
-            Cursor::Access { item, .. } => Some(item),
+            Cursor::Item(item) | Cursor::Choice { item, .. } => Some(item),
             _ => None,
         };
         from.and_then(card).is_some() && from.and_then(card) == card(to)
@@ -236,18 +237,25 @@ impl Panel {
     }
 
     /// `Space a p` or a click on the mark, with the panel closed: opens it
-    /// with the prompt in insert mode, or on what needs the user.
+    /// on what needs the user (a waiting card, then the state's card, in
+    /// normal mode), otherwise on the prompt in insert mode. Starting has no
+    /// card, so it opens on the prompt, where a message queues.
     pub fn open_from_closed(&mut self, now: Instant) {
         self.open = true;
         self.arrived = Some(now);
-        if let Some(card) = self.waiting_card() {
-            self.prompt.normal_mode();
-            self.place(Cursor::Item(card), now);
-        } else if self.has_prompt() {
-            self.prompt.insert_mode();
-            self.place(self.state_cursor().unwrap_or(Cursor::Prompt), now);
-        } else {
-            self.place(self.state_cursor().unwrap_or(Cursor::Prompt), now);
+        match self
+            .waiting_card()
+            .map(Cursor::Item)
+            .or_else(|| self.state_cursor())
+        {
+            Some(card) => {
+                self.prompt.normal_mode();
+                self.place(card, now);
+            }
+            None => {
+                self.prompt.insert_mode();
+                self.place(Cursor::Prompt, now);
+            }
         }
     }
 
@@ -775,11 +783,7 @@ impl Panel {
                 }
             }
             Key::Up => return self.access_key(Key::Text("k".into()), item, row, now),
-            Key::Enter { .. } => {
-                if self.armed(now) {
-                    return Outcome::one(Effect::Grant(ACCESS_ROWS[row]));
-                }
-            }
+            Key::Enter { .. } => return Outcome::one(Effect::Grant(ACCESS_ROWS[row])),
             Key::Text(text) if text == "h" => return Outcome::one(Effect::LeaveLeft),
             Key::Text(text) => return self.pass_or_drop(&text),
             _ => return Outcome::Pass,

@@ -1015,7 +1015,9 @@ impl Inbox {
             self.agent.last_width = width;
         }
         let theme = self.theme.clone();
-        Some((width, self.panel(&theme, width, fade, window, cx)))
+        // Alone in the window, the panel lies over the pane it replaces.
+        let alone = width >= window_width - 0.5;
+        Some((width, self.panel(&theme, width, fade, alone, window, cx)))
     }
 
     fn sync_list(&mut self) {
@@ -1059,6 +1061,7 @@ impl Inbox {
         theme: &Theme,
         width: f32,
         fade: f32,
+        alone: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1099,6 +1102,7 @@ impl Inbox {
                 cursor,
                 self.agent.stderr_open,
                 self.agent.hosts.get(&session.account),
+                !self.agent.items.is_empty(),
             )
         });
         let chip = panel.chip(&self.agent_context());
@@ -1107,7 +1111,15 @@ impl Inbox {
             .map(|session| prompt_area(theme, panel, session, chip, cursor, focused, &entity));
         let enter = motion::lerp(motion::PANE_SLIDE_PX, 0., fade);
         let _ = window;
-        div()
+        // Over the pane it replaces, the two never paint text over each
+        // other: a plain backdrop covers the old pane over the first half,
+        // and the panel arrives on it over the second (reversed on close).
+        let (backdrop, content) = if alone {
+            ((fade * 2.).min(1.), (fade * 2. - 1.).max(0.))
+        } else {
+            (1., fade)
+        };
+        let panel = div()
             .id("agent-panel")
             .relative()
             .flex_none()
@@ -1115,7 +1127,7 @@ impl Inbox {
             .h_full()
             .flex()
             .flex_row()
-            .opacity(fade)
+            .opacity(content)
             .left(px(enter))
             .child(
                 div()
@@ -1162,7 +1174,6 @@ impl Inbox {
                             theme,
                             None,
                             cursor,
-                            arrived,
                             grant,
                             &self
                                 .agent
@@ -1170,13 +1181,29 @@ impl Inbox {
                                 .as_ref()
                                 .map_or_else(|| "This agent".into(), |h| h.label.clone()),
                             &entity,
-                            &self.agent.rest,
                         ))
                     })
                     .child(body)
                     .children(state_card)
                     .children(prompt),
             )
+            .into_any_element();
+        if !alone {
+            return panel;
+        }
+        div()
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgb(theme.background))
+                    .opacity(backdrop),
+            )
+            .child(panel)
             .into_any_element()
     }
 
@@ -1580,7 +1607,7 @@ fn render_item(
             permission_card(theme, card, ix, cursor, arrived, entity, rest, measure)
         }
         Item::Notice(notice) => notice_line(theme, notice, label),
-        Item::Access => access_rows(theme, Some(ix), cursor, arrived, grant, label, entity, rest),
+        Item::Access => access_rows(theme, Some(ix), cursor, grant, label, entity),
     };
     let entity = entity.clone();
     div()
@@ -1763,25 +1790,16 @@ fn permission_card(
                     )),
             );
     }
-    let warn = card.warn();
-    // The warning colour as text is held to AA on the theme's background;
-    // the card's edge keeps the theme's own warning colour.
-    let tone = if warn {
-        crate::theme::ensure_all(theme.draft_pending_mark, &[theme.background], 4.5)
-    } else {
-        theme.dimmed
-    };
+    // Every card is a tool outside Fell, so every card warns. The warning
+    // colour as text is held to AA on the theme's background; the card's
+    // edge keeps the theme's own warning colour.
+    let tone = crate::theme::ensure_all(theme.draft_pending_mark, &[theme.background], 4.5);
     let on_header = matches!(cursor, Some(Cursor::Item(item)) if item == ix);
     let row_on = |row: usize| matches!(cursor, Some(Cursor::Choice { item, row: on }) if item == ix && on == row);
     let here = on_header || (0..card.options.len()).any(row_on);
     let armed = arming(rest, &rest_key, here, arrived);
-    // One rule: the warning edge always shows for a non-read kind, and
-    // focus is a separate accent ring around the card.
-    let edge = if warn {
-        theme.draft_pending_mark
-    } else {
-        theme.border
-    };
+    // Focus is a separate accent ring around the card.
+    let edge = theme.draft_pending_mark;
     let body = div()
         .flex()
         .flex_col()
@@ -1790,12 +1808,17 @@ fn permission_card(
         .rounded(px(4.))
         .border_1()
         .border_color(rgb(edge))
-        .when(warn, |card| card.border_l(px(3.)))
+        .border_l(px(3.))
         .child(
+            // Wraps, so at a narrow panel the hint drops to its own line
+            // instead of running past the card. It only fades, so arming
+            // still moves nothing.
             div()
                 .flex()
                 .flex_row()
-                .gap(px(8.))
+                .flex_wrap()
+                .gap_x(px(8.))
+                .gap_y(px(2.))
                 .child(
                     div()
                         .text_color(rgb(tone))
@@ -1810,14 +1833,11 @@ fn permission_card(
                 .child(
                     div()
                         .text_color(rgb(theme.dimmed))
-                        .child(kind_word(card.call.kind)),
+                        .child(format!("· {}", kind_word(card.call.kind))),
                 )
-                // The hint sits on the header line and fades as the card
-                // arms, so arming moves nothing.
-                .child(div().flex_1())
                 .child(
                     div()
-                        .flex_none()
+                        .ml_auto()
                         .text_color(rgb(theme.dimmed))
                         .opacity(1.0 - armed)
                         .child("Read the request first"),
@@ -1974,24 +1994,17 @@ fn notice_line(theme: &Theme, notice: &Notice, label: &str) -> gpui::Div {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The four scope rows. Unlike a permission card they answer keys and
+/// clicks at once, so turning a scope off always works when you ask.
 fn access_rows(
     theme: &Theme,
     item: Option<usize>,
     cursor: Option<Cursor>,
-    arrived: Option<Instant>,
     grant: AgentGrant,
     label: &str,
     entity: &Entity<Inbox>,
-    rest: &Rest,
 ) -> gpui::Div {
-    let rest_key = format!("access:{item:?}");
     let here = |row: usize| matches!(cursor, Some(Cursor::Access { item: at, row: on }) if at == item && on == row);
-    // The rows dim only while the keyboard cursor waits on them; clicks
-    // still need a resting pointer (checked on click), but a block that
-    // moved as the transcript grew shouldn't look disabled.
-    // Like a permission card: dimmed until the cursor or a resting pointer
-    // arms the rows, then they warm to the foreground over `QUICK`.
-    let armed = arming(rest, &rest_key, (0..ACCESS_ROWS.len()).any(here), arrived);
     div()
         .flex()
         .flex_col()
@@ -2017,14 +2030,10 @@ fn access_rows(
                 .relative()
                 .flex()
                 .flex_col()
-                .text_color(rgb(motion::mix(theme.dimmed, theme.foreground, armed)))
-                .child(rest_probe(rest, rest_key.clone()))
                 .children(ACCESS_ROWS.iter().enumerate().map(|(row, control)| {
                     let on = control.scope(grant) == Some(true);
                     let control = *control;
                     let entity = entity.clone();
-                    let rest = rest.clone();
-                    let rest_key = rest_key.clone();
                     div()
                         .id(("agent-access", row))
                         .flex()
@@ -2040,11 +2049,6 @@ fn access_rows(
                         })
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
-                            // A grant is a click that sat still long enough
-                            // to be meant, like a card's.
-                            if !rested(&rest, &rest_key) {
-                                return;
-                            }
                             entity.update(cx, |inbox, cx| {
                                 inbox.toggle_agent_scope(control, cx);
                                 cx.notify();
@@ -2134,6 +2138,7 @@ fn state_card(
     cursor: Option<Cursor>,
     stderr_open: bool,
     host: Option<&AcpHost>,
+    below_transcript: bool,
 ) -> Option<AnyElement> {
     let label = &session.label;
     let (line, fix, stderr): (String, Option<String>, Option<String>) = match &session.state {
@@ -2153,7 +2158,7 @@ fn state_card(
         ),
         HostState::NotInstalled { hint } => (
             format!("{label} isn't installed"),
-            Some("y copies the install command · r checks again".into()),
+            Some("y copies the install command · r checks again · Enter chooses another".into()),
             Some(hint.clone()),
         ),
         HostState::Failed(reason) => (
@@ -2180,8 +2185,11 @@ fn state_card(
             .flex_none()
             .px(px(PAD_PX))
             .py(px(10.))
-            .border_t_1()
-            .border_color(rgb(theme.border))
+            // The rule separates the card from a transcript above it; with
+            // nothing above there's nothing to separate.
+            .when(below_transcript, |card| {
+                card.border_t_1().border_color(rgb(theme.border))
+            })
             .child(with_cursor_bar(
                 theme,
                 on,
@@ -2200,7 +2208,7 @@ fn state_card(
                                 .child(tail)
                         }))
                     })
-                    .children(fix.map(|fix| div().text_color(rgb(theme.dimmed)).child(fix)))
+                    .children(fix.map(|fix| keys_line(theme, &fix)))
                     .children(tail.filter(|_| !always).map(|tail| {
                         div()
                             .pt(px(6.))
@@ -2212,6 +2220,26 @@ fn state_card(
             ))
             .into_any_element(),
     )
+}
+
+/// A card's keys, one phrase to a piece, so a narrow card wraps between
+/// "r checks again" and the next phrase rather than inside one.
+fn keys_line(theme: &Theme, keys: &str) -> gpui::Div {
+    let phrases: Vec<&str> = keys.split(" · ").collect();
+    let last = phrases.len().saturating_sub(1);
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_x(px(4.))
+        .text_color(rgb(theme.dimmed))
+        .children(phrases.into_iter().enumerate().map(|(ix, phrase)| {
+            div().child(if ix < last {
+                format!("{phrase} ·")
+            } else {
+                phrase.to_owned()
+            })
+        }))
 }
 
 fn prompt_area(

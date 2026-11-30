@@ -359,19 +359,24 @@ fn escape_never_enters_insert_mode() {
 }
 
 #[test]
-fn the_grants_block_arms_and_returns_the_cursor() {
+fn scope_rows_answer_at_once_and_the_block_returns_the_cursor() {
     let now = Instant::now();
     let mut panel = ready_panel(now);
     panel.toggle_grants(now);
     assert_eq!(panel.cursor, Some(Cursor::Access { item: None, row: 0 }));
-    assert_eq!(press(&mut panel, enter(), now), Outcome::done());
+    // No arming: a scope toggles the moment you ask, so turning one off
+    // mid-session always works.
+    assert_eq!(
+        press(&mut panel, enter(), now),
+        Outcome::Handled(vec![Effect::Grant(Control::Read)])
+    );
     press(&mut panel, text("j"), now);
     assert_eq!(
-        press(&mut panel, enter(), now + ARMING),
+        press(&mut panel, enter(), now),
         Outcome::Handled(vec![Effect::Grant(Control::Triage)])
     );
     // Space is the leader, never a toggle.
-    assert_eq!(press(&mut panel, text(" "), now + ARMING), Outcome::Pass);
+    assert_eq!(press(&mut panel, text(" "), now), Outcome::Pass);
     press(&mut panel, Key::Escape, now);
     assert!(!panel.grants_open);
     assert_eq!(panel.cursor, Some(Cursor::Prompt));
@@ -504,4 +509,39 @@ fn a_cancelled_card_no_longer_waits() {
         now,
     );
     assert!(!panel.waiting());
+}
+
+#[test]
+fn opening_goes_to_a_state_card_when_one_shows_and_otherwise_the_prompt() {
+    let now = Instant::now();
+    let mut panel = Panel {
+        account: "acct".into(),
+        ..Panel::default()
+    };
+    let session = Session::new(
+        "acct".into(),
+        "claude-code".into(),
+        "Claude Code".into(),
+        never,
+        now,
+    );
+    panel.begin_session(session, now);
+    // Starting has no card: the prompt, in insert mode, where a message
+    // queues.
+    panel.open_from_closed(now);
+    assert_eq!(panel.cursor, Some(Cursor::Prompt));
+    assert_eq!(panel.prompt.mode, prompt::Mode::Insert);
+    // Closed, then a card shows: opening lands on it, in normal mode, so
+    // its keys work and nothing lands in the prompt.
+    panel.open = false;
+    panel.session_mut().unwrap().state = HostState::NotInstalled {
+        hint: "npm i -g x".into(),
+    };
+    panel.open_from_closed(now);
+    assert_eq!(panel.cursor, Some(Cursor::State));
+    assert_eq!(panel.prompt.mode, prompt::Mode::Normal);
+    assert_eq!(
+        press(&mut panel, enter(), now),
+        Outcome::Handled(vec![Effect::ChooseAnother])
+    );
 }

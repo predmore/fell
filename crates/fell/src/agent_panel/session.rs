@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use fell_agent::{
     AuthMethod, ExitInfo, HostError, HostEvent, Mode, ModeId, PermissionId, PermissionKind,
-    PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo, ToolKind, ToolStatus, TurnEndReason,
-    TurnId,
+    PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo, ToolStatus, TurnEndReason, TurnId,
 };
 
 /// How long a harness has to answer before the panel says it hasn't started.
@@ -141,15 +140,6 @@ impl PermissionCard {
     /// still a row.
     pub fn option(&self, kind: PermissionKind) -> Option<&PermissionOption> {
         self.options.iter().find(|option| option.kind == kind)
-    }
-
-    /// Every card is a tool outside Fell. Only reading, searching and
-    /// thinking are drawn without the warning colour.
-    pub fn warn(&self) -> bool {
-        !matches!(
-            self.call.kind,
-            ToolKind::Read | ToolKind::Search | ToolKind::Think
-        )
     }
 }
 
@@ -642,7 +632,7 @@ fn cap(mut text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fell_agent::OptionId;
+    use fell_agent::{OptionId, ToolKind};
 
     fn never(_: &ToolCallInfo) -> bool {
         false
@@ -819,8 +809,7 @@ mod tests {
             now,
         );
         assert_eq!(follow, [Follow::Notify]);
-        let (_, card) = session.waiting_cards().next().unwrap();
-        assert!(card.warn());
+        assert!(session.waiting_cards().next().is_some());
         session.apply(
             HostEvent::PermissionWithdrawn {
                 id: PermissionId(1),
