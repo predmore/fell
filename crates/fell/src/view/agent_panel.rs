@@ -1235,7 +1235,9 @@ impl Inbox {
         let full_scopes = scope_text(false);
         let short_scopes = scope_text(true);
         let width_of = |text: &Option<String>| text.as_deref().map_or(0., text_px);
-        let mode_px = mode_name.as_deref().map_or(0., text_px);
+        let mode_px = mode_name
+            .as_deref()
+            .map_or(0., |mode| text_px(&format!("{mode} mode ·")));
         // What doesn't fit goes in order: the mode, then the scopes shorten
         // to letters, then the scopes and the full-width button together.
         let (mode, scopes, full_button) =
@@ -1280,7 +1282,11 @@ impl Inbox {
                     .flex_none()
                     .whitespace_nowrap()
                     .text_color(rgb(theme.dimmed))
-                    .child(format!("{mode} ·"))
+                    .child(if mode.to_lowercase().contains("mode") {
+                        format!("{mode} ·")
+                    } else {
+                        format!("{mode} mode ·")
+                    })
             }))
             .children(scopes.map(|scopes| {
                 div()
@@ -1760,8 +1766,10 @@ fn permission_card(
             );
     }
     let warn = card.warn();
+    // The warning colour as text is held to AA on the theme's background;
+    // the card's edge keeps the theme's own warning colour.
     let tone = if warn {
-        theme.draft_pending_mark
+        crate::theme::ensure_all(theme.draft_pending_mark, &[theme.background], 4.5)
     } else {
         theme.dimmed
     };
@@ -1805,6 +1813,16 @@ fn permission_card(
                     div()
                         .text_color(rgb(theme.dimmed))
                         .child(kind_word(card.call.kind)),
+                )
+                // The hint sits on the header line and fades as the card
+                // arms, so arming moves nothing.
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme.dimmed))
+                        .opacity(1.0 - armed)
+                        .child("Read the request first"),
                 ),
         )
         // The harness's words and input, as plain text.
@@ -1819,6 +1837,7 @@ fn permission_card(
         .child(
             div()
                 .relative()
+                .mx(px(-6.))
                 .flex()
                 .flex_col()
                 // Unarmed rows use the theme's dimmed text colour (AA on
@@ -1866,16 +1885,7 @@ fn permission_card(
                         })
                         .child(option.name.clone())
                         .children(key.map(|key| div().text_color(rgb(theme.dimmed)).child(key)))
-                }))
-                // The hint keeps its line as the card arms, so nothing above
-                // the pinned card moves; it fades out instead.
-                .child(
-                    div()
-                        .pt(px(2.))
-                        .text_color(rgb(theme.dimmed))
-                        .opacity(1.0 - armed)
-                        .child("Read the request first"),
-                ),
+                })),
         );
     div()
         .p(px(2.))
@@ -1981,12 +1991,9 @@ fn access_rows(
     // The rows dim only while the keyboard cursor waits on them; clicks
     // still need a resting pointer (checked on click), but a block that
     // moved as the transcript grew shouldn't look disabled.
-    let keys_here = (0..ACCESS_ROWS.len()).any(here);
-    let armed = if keys_here {
-        arming(&Rest::default(), "", true, arrived)
-    } else {
-        1.0
-    };
+    // Like a permission card: dimmed until the cursor or a resting pointer
+    // arms the rows, then they warm to the foreground over `QUICK`.
+    let armed = arming(rest, &rest_key, (0..ACCESS_ROWS.len()).any(here), arrived);
     div()
         .flex()
         .flex_col()
