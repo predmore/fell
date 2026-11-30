@@ -1092,10 +1092,12 @@ fn a_refused_move_backs_off_then_drops() {
         dropped = fx.replay().dropped;
     }
     assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].reason, DropReason::Refused);
+    assert_eq!(dropped[0].reason, DropReason::MoveRestored);
     let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
     assert_eq!(row.state, OutboxState::Dropped);
     assert_eq!(fx.on_server("INBOX").len(), 2);
+    assert_eq!(fx.subjects("INBOX"), ["Alpha", "Bravo"]);
+    assert!(fx.subjects("Archive").is_empty());
 }
 
 #[test]
@@ -2919,6 +2921,25 @@ fn an_unapplied_move_retries_from_a_live_source_and_unchanged_target() {
 }
 
 #[test]
+fn a_final_proof_of_absence_restores_the_source_after_a_lost_reply() {
+    let fx = unapplied_move();
+    fx.store
+        .connection()
+        .execute(
+            "UPDATE server_outbox SET attempts = ?1 WHERE kind = 'move'",
+            [super::write_back::MAX_ATTEMPTS - 1],
+        )
+        .unwrap();
+
+    let report = fx.replay_as_window();
+    assert_eq!(report.dropped[0].reason, DropReason::MoveRestored);
+    assert_eq!(fx.subjects("INBOX"), ["Alpha", "Bravo"]);
+    assert!(fx.subjects("Archive").is_empty());
+    assert!(!fx.store.outbox(&fx.account.id).unwrap()[0].sent);
+    assert!(fx.on_server("Archive").is_empty());
+}
+
+#[test]
 fn giving_up_with_a_live_source_restores_its_folder_and_clears_the_tombstone() {
     let fx = unapplied_move();
     fx.server.state.lock().unwrap().mailboxes[1].uidnext =
@@ -3312,7 +3333,7 @@ fn an_undo_after_the_pass_loaded_its_rows_sends_nothing() {
 }
 
 #[test]
-fn a_move_with_no_message_id_and_no_copyuid_is_never_done() {
+fn an_acknowledged_nameless_move_does_not_infer_a_placement() {
     let fx = Fixture::with(
         Store::open_in_memory().unwrap(),
         state_with(vec![
@@ -3331,19 +3352,14 @@ fn a_move_with_no_message_id_and_no_copyuid_is_never_done() {
         .unwrap();
 
     let report = fx.replay();
-    assert_eq!((report.sent, report.waiting), (0, 1), "{report:?}");
+    assert_eq!((report.sent, report.waiting), (1, 0), "{report:?}");
     assert_eq!(fx.on_server("Archive"), vec![(1, "Nameless".to_string())]);
     let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!((row.state, row.placed_uid), (OutboxState::Pending, None));
+    assert_eq!((row.state, row.placed_uid), (OutboxState::Done, None));
     assert!(fx.copy_recorded("INBOX", 2));
 
-    let dropped = fx.replay_until_dropped();
-    assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].reason, DropReason::MoveSourceGone);
-    let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!(row.state, OutboxState::Dropped);
-    // Never recorded as moved, so the copy Fell knows of is still there.
-    assert!(fx.copy_recorded("INBOX", 2));
+    assert!(!row.move_placement_verified);
+    assert_eq!(fx.replay_as_window(), Default::default());
 
     fx.store.undo(&fx.account.id).unwrap();
     fx.sync();
@@ -7157,6 +7173,7 @@ fn an_upgrade_preserves_a_queued_undo_with_a_verified_legacy_placement() {
         .connection()
         .execute_batch(
             "UPDATE server_outbox SET reverses = 0 WHERE action_id IS NULL;
+             UPDATE server_outbox SET move_recovery_end = target_uidnext WHERE state = 'done';
          ALTER TABLE server_outbox DROP COLUMN move_placement_verified;
          ALTER TABLE server_outbox DROP COLUMN trash_purge_action_id;
          ALTER TABLE server_outbox DROP COLUMN trash_purge_expunge;",

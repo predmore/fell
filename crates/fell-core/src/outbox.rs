@@ -2414,6 +2414,7 @@ pub(crate) fn give_up_move(
     entry: &OutboxEntry,
     observed: MoveSource,
     source: Option<(&str, (u32, u32))>,
+    proved_absent: bool,
 ) -> Result<Option<DropReason>> {
     let tx = crate::store::immediate_transaction(store.connection())?;
     let now = now_unix();
@@ -2424,13 +2425,15 @@ pub(crate) fn give_up_move(
     };
     let changed = tx.execute(
         "UPDATE server_outbox
-         SET state = 'dropped', error = ?2, settled_unix = ?3
+         SET state = 'dropped', error = ?2, settled_unix = ?3,
+             sent = NOT ?4
          WHERE id = ?1 AND state = 'pending' AND sent = 1
            AND generation IN (SELECT generation FROM write_back_accounts
                               WHERE account_id = server_outbox.account_id AND enabled)",
-        params![entry.id, error, now],
+        params![entry.id, error, now, proved_absent],
     )?;
-    let reason = if changed == 0 {
+    let retired = changed != 0 && proved_absent && retire_reversed(&tx, account, entry.id, now)?;
+    let reason = if changed == 0 || retired {
         None
     } else if observed == MoveSource::Present {
         if let Some((mailbox, (validity, uid))) = source

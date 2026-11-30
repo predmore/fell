@@ -10329,8 +10329,15 @@ mod tests {
             [account.id.as_str()],
         ).unwrap();
         assert_eq!(
-            crate::outbox::give_up_move(&store, &account.id, &forward, MoveSource::Gone, None)
-                .unwrap(),
+            crate::outbox::give_up_move(
+                &store,
+                &account.id,
+                &forward,
+                MoveSource::Gone,
+                None,
+                false
+            )
+            .unwrap(),
             Some(DropReason::MoveSourceGone)
         );
         store.undo(&account.id).unwrap();
@@ -10506,7 +10513,8 @@ mod tests {
                     &account.id,
                     failed,
                     MoveSource::Present,
-                    Some(("INBOX", (1, failed_uid)))
+                    Some(("INBOX", (1, failed_uid))),
+                    false,
                 )
                 .unwrap(),
                 Some(DropReason::MoveRestored)

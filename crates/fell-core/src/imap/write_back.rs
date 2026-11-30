@@ -1561,16 +1561,17 @@ impl Pass<'_> {
 
         if last || unchanged {
             let observed = self.move_source(session, source)?;
-            if unchanged && observed == MoveSource::Present {
+            let proved_absent = unchanged && observed == MoveSource::Present;
+            if last {
+                return self.give_up_move(row, observed, source, proved_absent);
+            }
+            if proved_absent {
                 return self.retry_as(
                     row,
                     DropReason::Refused,
                     refusal.unwrap_or("MOVE did not reach the target"),
                     true,
                 );
-            }
-            if last {
-                return self.give_up_move(row, observed, source);
             }
         }
         self.retry(row, DropReason::UnconfirmedMove, UNCONFIRMED_MOVE)
@@ -1600,11 +1601,17 @@ impl Pass<'_> {
         index: usize,
         observed: MoveSource,
         source: Option<(&str, (u32, u32))>,
+        proved_absent: bool,
     ) -> Result<(), Stop> {
         let entry = &self.entries[index];
-        if let Some(reason) =
-            outbox::give_up_move(self.store, self.account_id, entry, observed, source)?
-        {
+        if let Some(reason) = outbox::give_up_move(
+            self.store,
+            self.account_id,
+            entry,
+            observed,
+            source,
+            proved_absent,
+        )? {
             self.note_drop(index, reason);
         }
         self.settled[index] = true;
