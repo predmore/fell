@@ -10,3 +10,5 @@ Search for QA565 and open the receipt. The original Workshop item continues into
 | 275 px stacked | [Reader](before/stacked/reader.png) | [Reader](after/stacked/reader.png) |
 
 Independent Opus 5.5 UX review scored 9/10. The empty Qty label in the stacked layout has a separate follow-up.
+
+At 500 px, a longer title and subtotal demonstrate that a full-width title can share the space a shorter span already requested. [Earlier sizing](round2/midwidth/reader.png) · [Final sizing](after/midwidth/reader.png).
