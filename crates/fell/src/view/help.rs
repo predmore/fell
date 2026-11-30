@@ -288,8 +288,13 @@ enum HelpRow {
 /// How far a mode's keys sit in from the action that enters the mode.
 const SUB_ROW_INSET: f32 = 12.;
 
-/// The keys inside reader visual mode, which have no actions of their own.
-const VISUAL_MODE_KEYS: &str = "hjkl gj gk w b e 0 ^ $ g_ {} gg G ^d ^u  o v V gv y Y";
+/// The keys inside reader visual mode, which have no actions of their own,
+/// in rows short enough for a narrow window.
+const VISUAL_MODE_KEYS: &[(&str, &str)] = &[
+    ("In visual mode", "o v V gv y Y"),
+    ("Motions", "hjkl w b e 0 ^ $ g_"),
+    ("More motions", "gj gk {} gg G ^d ^u"),
+];
 
 fn help_rows(
     keymap: &Keymap,
@@ -305,7 +310,10 @@ fn help_rows(
             })
             .flat_map(|row| {
                 let mode = matches!(row, HelpRow::Action(Action::ReselectText, _))
-                    .then_some(HelpRow::Keys("In visual mode", VISUAL_MODE_KEYS));
+                    .then_some(VISUAL_MODE_KEYS)
+                    .into_iter()
+                    .flatten()
+                    .map(|&(label, keys)| HelpRow::Keys(label, keys));
                 std::iter::once(row).chain(mode)
             })
             .peekable();
