@@ -43,7 +43,7 @@ impl Visual {
 
 /// The selection visual mode last left, for `gv`.
 #[derive(Clone, Debug)]
-pub(super) struct LastVisual {
+pub(crate) struct LastVisual {
     selection: Selection,
     kind: VisualKind,
 }
@@ -215,17 +215,19 @@ impl ReaderSelection {
         self.0.borrow_mut().visual_missed.take()
     }
 
-    /// The kind `gv` brings the last selection back as.
-    pub(crate) fn set_last_visual_kind(&self, kind: VisualKind) {
-        let mut state = self.0.borrow_mut();
-        if let Some(last) = state.last_visual.as_mut() {
-            last.kind = kind;
-            last.selection.unit = match kind {
-                VisualKind::Char => Unit::Char,
-                VisualKind::Line => Unit::Line,
-            };
-            last.selection.inclusive = kind == VisualKind::Char;
-        }
+    /// The selection as visual mode has it now, for `gv` to bring back
+    /// after `Y` widens it to lines.
+    pub(crate) fn visual_snapshot(&self) -> Option<LastVisual> {
+        let state = self.0.borrow();
+        Some(LastVisual {
+            selection: state.current.clone()?,
+            kind: state.visual?.kind,
+        })
+    }
+
+    /// What `gv` brings back next.
+    pub(crate) fn set_last_visual(&self, last: LastVisual) {
+        self.0.borrow_mut().last_visual = Some(last);
     }
 
     /// A mouse button is down on the reader's text.
@@ -831,11 +833,21 @@ impl State {
                     break;
                 };
                 let leaf = &self.leaves[next];
-                let source = leaf.source_line(leaf.line_range(screen).start);
-                let first = leaf.line_of(source.start).0;
-                let top = leaf.bounds.top() + leaf.line_height * first as f32;
-                if !down || top >= bottom - px(1.) {
-                    found = Some((next, source));
+                let mut source = leaf.source_line(leaf.line_range(screen).start);
+                // Its own next source line may already be below.
+                loop {
+                    let first = leaf.line_of(source.start).0;
+                    let top = leaf.bounds.top() + leaf.line_height * first as f32;
+                    if !down || top >= bottom - px(1.) {
+                        found = Some((next, source.clone()));
+                        break;
+                    }
+                    if source.end >= leaf.text.len() {
+                        break;
+                    }
+                    source = leaf.source_line(source.end + 1);
+                }
+                if found.is_some() {
                     break;
                 }
                 from = (next, leaf.line_of(source.end).0);

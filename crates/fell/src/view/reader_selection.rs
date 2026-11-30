@@ -369,6 +369,11 @@ impl Inbox {
         let started = self
             .reader_selection
             .start_visual_as(&message.id, viewport, start);
+        // Selecting text ends a range of conversations: one visual mode at
+        // a time, so `e` cannot act on a range left armed.
+        if started {
+            self.session.visual = false;
+        }
         // A line the viewport cuts into, or a message scrolled out of view:
         // glide the start into view.
         if started && let Some(line) = self.reader_selection.head_line() {
@@ -592,13 +597,13 @@ impl Inbox {
             }
             // `Y` copies the selection's whole lines, as Vim's does.
             KeyId::Char('Y') => {
-                let kind = self.reader_selection.visual();
+                let before = self.reader_selection.visual_snapshot();
                 self.reader_selection.set_visual_kind(VisualKind::Line);
                 self.copy_reader_selection(cx);
                 self.reader_selection.end_visual();
                 // `gv` brings back the selection as it was, as in Vim.
-                if let Some(kind) = kind {
-                    self.reader_selection.set_last_visual_kind(kind);
+                if let Some(before) = before {
+                    self.reader_selection.set_last_visual(before);
                 }
             }
             KeyId::Escape => self.reader_selection.end_visual(),
@@ -653,6 +658,10 @@ impl Inbox {
 
     /// `gv` in visual mode: swap with the selection visual mode last left.
     fn reselect_in_visual(&mut self, cx: &mut Context<Self>) {
+        // The mouse has the selection until it lets go.
+        if self.reader_selection.pressed() {
+            return;
+        }
         let Some(group) = self.reader_selection.group() else {
             return;
         };

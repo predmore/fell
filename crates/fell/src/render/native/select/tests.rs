@@ -1147,6 +1147,22 @@ fn j_from_a_short_cell_skips_a_wrapped_cell_beside_it() {
 }
 
 #[test]
+fn j_from_a_short_cell_takes_the_next_source_line_of_the_cell_beside_it() {
+    let long = "word ".repeat(30);
+    let (_app, mut window, state) = reader(&format!(
+        "<table><tr><td>Hi</td><td>{}<br>Next</td></tr></table><p>After.</p>",
+        long.trim_end()
+    ));
+    window.simulate_resize(gpui::size(px(320.), px(900.)));
+    redraw(&mut window);
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::Down, 1);
+    let (at, offset) = head_of(&state);
+    assert_eq!(&state.leaf_texts()[at][offset..], "Next");
+}
+
+#[test]
 fn gv_with_nothing_to_reselect_is_a_miss() {
     let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
     assert!(!state.start_visual_as("message", whole(), VisualStart::Reselect));
