@@ -2763,7 +2763,15 @@ fn received_receipt_and_full_width_rows_keep_their_grid_columns() {
                 "<tr><td colspan='6'>Order summary</td></tr>",
                 "<tr><td colspan='4'>Paid</td></tr><tr><td colspan='4'>Collected</td></tr></table>",
             ),
-            vec!["Item", "Qty", "Price", "Notes", "Order summary", "Paid", "Collected"],
+            vec![
+                "Item",
+                "Qty",
+                "Price",
+                "Notes",
+                "Order summary",
+                "Paid",
+                "Collected",
+            ],
             vec![(0, 4), (0, 5), (0, 6)],
         ),
         (
@@ -2780,9 +2788,76 @@ fn received_receipt_and_full_width_rows_keep_their_grid_columns() {
         let actual: Vec<_> = state.leaves.iter().map(|leaf| leaf.text.as_ref()).collect();
         assert_eq!(actual, expected);
         for (before, after) in pairs {
-            assert_eq!(state.leaves[before].bounds.left(), state.leaves[after].bounds.left());
+            assert_eq!(
+                state.leaves[before].bounds.left(),
+                state.leaves[after].bounds.left()
+            );
         }
     }
+}
+
+#[test]
+fn received_table_positions_follow_row_and_column_spans() {
+    let html = concat!(
+        "<table><tr><th colspan='3'>Receipt</th></tr>",
+        "<tr><th>WorkshopIdentifier</th><th>QuantityRequested</th><th>PriceIncludingTax</th></tr>",
+        "<tr><td rowspan='2'>Workshop</td><td></td><td>$15</td></tr>",
+        "<tr><td>2</td><td>$8</td></tr>",
+        "<tr><td colspan='2'>Total</td><td>$23</td></tr></table>",
+    );
+    let (_app, mut window, state) = reader_with_scroll(html, Some(ScrollHandle::new()));
+    window.simulate_resize(gpui::size(px(980.), px(700.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    let verify = |must_align: bool| {
+        let state = state.0.borrow();
+        let leaf = |text: &str| {
+            state
+                .leaves
+                .iter()
+                .find(|leaf| leaf.text.as_ref() == text)
+                .unwrap()
+        };
+        if must_align {
+            assert_eq!(
+                leaf("2").bounds.left(),
+                leaf("QuantityRequested").bounds.left()
+            );
+            for text in ["$15", "$8", "$23"] {
+                assert_eq!(
+                    leaf(text).bounds.left(),
+                    leaf("PriceIncludingTax").bounds.left()
+                );
+            }
+        }
+        for (text, column) in [
+            ("Workshop", 0),
+            ("2", 1),
+            ("$15", 2),
+            ("$8", 2),
+            ("Total", 0),
+            ("$23", 2),
+        ] {
+            assert_eq!(leaf(text).ctx.cell.unwrap().2, column);
+        }
+        assert!(
+            state
+                .leaves
+                .iter()
+                .any(|leaf| leaf.text.as_ref() == "Receipt")
+        );
+        assert_eq!(
+            state
+                .leaves
+                .iter()
+                .filter(|leaf| leaf.text.as_ref() == "Workshop")
+                .count(),
+            1
+        );
+    };
+    verify(true);
+    window.simulate_resize(gpui::size(px(325.), px(700.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    verify(false);
 }
 
 #[test]
