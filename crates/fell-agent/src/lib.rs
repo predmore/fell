@@ -6,6 +6,8 @@ mod acp;
 mod events;
 mod harness;
 mod process;
+mod supervisor;
+mod trusted_path;
 mod workspace;
 
 use std::io;
@@ -19,6 +21,7 @@ use serde_json::Value;
 
 pub use events::HostEvents;
 pub use harness::{HarnessId, HarnessPreset, LaunchSpec, resolve_program};
+pub use supervisor::{SupervisorSpec, supervisor_main};
 
 /// Configuration for a single ACP session and its Fell MCP server.
 #[derive(Debug, Clone)]
@@ -30,6 +33,9 @@ pub struct SessionSpec {
     pub store: Option<PathBuf>,
     /// Fell's untrusted-mail and sending rules, with the currently granted scopes.
     pub rules: String,
+    /// Optional in-group cleanup after sudden host death. Without it, Linux
+    /// kills the harness leader on host death and its descendants may survive.
+    pub supervisor: Option<SupervisorSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

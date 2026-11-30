@@ -24,6 +24,7 @@ xattr = { path = "vendor/xattr" }
 gpui = { path = "vendor/gpui" }
 
 [workspace.dependencies]
+fell-agent = { path = "crates/fell-agent", version = "0.1.0" }
 fell-core = { path = "crates/fell-core", version = "0.1.0" }
 fell-render = { path = "crates/fell-render", version = "0.1.0" }
 fell-confirm = { path = "crates/fell-confirm", version = "0.1.0" }

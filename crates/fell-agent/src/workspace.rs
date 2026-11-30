@@ -3,7 +3,6 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fd::OwnedFd;
@@ -12,6 +11,7 @@ use rustix::process::geteuid;
 use tempfile::TempDir;
 
 use crate::harness::Environment;
+use crate::trusted_path::{TrustedPath, fd_path};
 
 const DIRECTORY: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
@@ -41,7 +41,7 @@ impl Workspace {
     ) -> io::Result<Self> {
         let uid = geteuid().as_raw();
         if let Some(cwd) = cwd {
-            return Self::configured(cwd, uid).map_err(|error| {
+            return Self::configured(cwd).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("configured directory {}: {error}", cwd.display()),
@@ -62,8 +62,9 @@ impl Workspace {
         if anchor.components().any(|part| part == Component::ParentDir) {
             return Err(refuse(&anchor));
         }
-        let anchor_fd = open_directory(&anchor, uid)?;
-        if variable(environment, "XDG_RUNTIME_DIR").is_some() {
+        let is_runtime_dir = variable(environment, "XDG_RUNTIME_DIR").is_some();
+        let anchor_fd = TrustedPath::new().open_directory(&anchor, !is_runtime_dir)?;
+        if is_runtime_dir {
             let stat = sys::fstat(&anchor_fd)?;
             if stat.st_uid != uid || stat.st_mode & 0o022 != 0 {
                 return Err(refuse(&anchor));
@@ -99,18 +100,9 @@ impl Workspace {
         })
     }
 
-    fn configured(cwd: &Path, uid: u32) -> io::Result<Self> {
+    fn configured(cwd: &Path) -> io::Result<Self> {
         let path = std::path::absolute(cwd)?;
-        let dir = open_directory(&path, uid)?;
-        let stat = sys::fstat(&dir)?;
-        // Sticky directories can be ancestors such as /tmp. The harness's
-        // own working directory must be protected from group and other writes.
-        if stat.st_mode & 0o022 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "must not be group- or world-writable",
-            ));
-        }
+        let dir = TrustedPath::new().open_directory(&path, false)?;
         sys::accessat(CWD, fd_path(&dir), Access::EXEC_OK, AtFlags::EACCESS)?;
         Ok(Self {
             path,
@@ -148,44 +140,6 @@ fn refuse(path: &Path) -> io::Error {
     )
 }
 
-fn open_directory(path: &Path, uid: u32) -> io::Result<OwnedFd> {
-    if !path.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected an absolute directory path",
-        ));
-    }
-    let mut dir = sys::openat(CWD, "/", DIRECTORY, Mode::empty())?;
-    for component in path.components() {
-        let name = component.as_os_str();
-        if component != Component::RootDir {
-            dir = sys::openat(&dir, name, DIRECTORY, Mode::empty()).map_err(|error| {
-                let error = io::Error::from(error);
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "cannot open {name:?} as a directory without following symlinks: {error}"
-                    ),
-                )
-            })?;
-        }
-        let stat = sys::fstat(&dir)?;
-        if stat.st_uid != 0 && stat.st_uid != uid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("directory component {name:?} must be owned by the current user or root"),
-            ));
-        }
-        if stat.st_mode & 0o1000 == 0 && stat.st_mode & 0o022 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("directory component {name:?} must not be group- or world-writable"),
-            ));
-        }
-    }
-    Ok(dir)
-}
-
 fn private_child(parent: &OwnedFd, name: &str, uid: u32) -> io::Result<OwnedFd> {
     let created = match sys::mkdirat(parent, name, PRIVATE) {
         Ok(()) => true,
@@ -203,8 +157,4 @@ fn private_child(parent: &OwnedFd, name: &str, uid: u32) -> io::Result<OwnedFd> 
         fs::set_permissions(fd_path(&child), fs::Permissions::from_mode(0o700))?;
     }
     Ok(child)
-}
-
-fn fd_path(fd: &OwnedFd) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }

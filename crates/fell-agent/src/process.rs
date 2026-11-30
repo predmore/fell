@@ -2,8 +2,7 @@ use std::collections::VecDeque;
 use std::ffi::{CString, c_char};
 use std::fs::File;
 use std::io;
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::pin::pin;
@@ -26,6 +25,8 @@ use rustix::process::{
 use crate::acp::{self, Commands, ConnectionOutcome, ConnectionState};
 use crate::events::EventSender;
 use crate::harness::{Environment, child_environment, pin_program};
+use crate::supervisor::{PreparedSupervisor, errno};
+use crate::trusted_path::fd_path;
 use crate::workspace::Workspace;
 use crate::{ExitInfo, HostError, HostEvent, LaunchSpec, SessionSpec, TurnEndReason};
 
@@ -65,6 +66,12 @@ pub(crate) async fn run(
     require_absolute("the harness", &launch.program)?;
     let program = pin_program(&launch.program)?;
     require_absolute("fell-mcp", &session.fell_mcp)?;
+    let supervisor = session
+        .supervisor
+        .as_ref()
+        .map(PreparedSupervisor::new)
+        .transpose()
+        .map_err(HostError::Spawn)?;
 
     let program_dir = launch
         .program
@@ -83,7 +90,8 @@ pub(crate) async fn run(
         commands.finish(events, TurnEndReason::Cancelled).await;
         return Ok(());
     }
-    let mut process = ChildProcess::spawn(&launch, &workspace.spawn_dir(), env, program)?;
+    let mut process =
+        ChildProcess::spawn(&launch, &workspace.spawn_dir(), env, program, supervisor)?;
     let stdin = pipe(process.child.stdin.take().expect("piped stdin"))?;
     let stdout = pipe(process.child.stdout.take().expect("piped stdout"))?;
     let stderr = pipe(process.child.stderr.take().expect("piped stderr"))?;
@@ -281,6 +289,7 @@ impl ChildProcess {
         cwd: &Path,
         env: Environment,
         pinned: OwnedFd,
+        supervisor: Option<PreparedSupervisor>,
     ) -> Result<Self, HostError> {
         let mut command = ProcessCommand::new(&launch.program);
         command
@@ -294,7 +303,8 @@ impl ChildProcess {
             .stderr(Stdio::piped());
 
         let bad_nul = |_| HostError::Spawn(io::ErrorKind::InvalidInput.into());
-        let program = CString::new(command.get_program().as_encoded_bytes()).map_err(bad_nul)?;
+        let pinned_path = CString::new(fd_path(&pinned).as_os_str().as_encoded_bytes())
+            .expect("proc fd paths contain no NUL");
         let argv = std::iter::once(command.get_program())
             .chain(command.get_args())
             .map(|arg| CString::new(arg.as_encoded_bytes()))
@@ -326,7 +336,9 @@ impl ChildProcess {
                 if getppid() != Some(parent) {
                     return Err(rustix::io::Errno::SRCH.into());
                 }
-                start_group_supervisor()?;
+                if let Some(supervisor) = &supervisor {
+                    supervisor.start()?;
+                }
 
                 // The pinned descriptor selects the checked inode and is
                 // closed by exec. A shebang interpreter needs the script path
@@ -339,15 +351,15 @@ impl ChildProcess {
                     envp.as_ptr(),
                     libc::AT_EMPTY_PATH,
                 );
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ENOENT) {
-                    return Err(error);
+                let error = errno();
+                if error != libc::ENOENT {
+                    return Err(io::Error::from_raw_os_error(error));
                 }
-                verify_program_path(pinned.as_raw_fd(), &program)?;
-                // On Linux, Command's execvp falls back to /bin/sh on ENOEXEC.
-                // execve keeps a file without an executable format from running.
-                libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr());
-                Err(io::Error::last_os_error())
+                if libc::fcntl(pinned.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::from_raw_os_error(errno()));
+                }
+                libc::execve(pinned_path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                Err(io::Error::from_raw_os_error(errno()))
             });
         }
 
@@ -422,114 +434,6 @@ impl ChildProcess {
     }
 }
 
-#[allow(unsafe_code)]
-fn verify_program_path(fd: RawFd, program: &std::ffi::CStr) -> io::Result<()> {
-    let mut pinned = MaybeUninit::<libc::stat>::uninit();
-    let mut named = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: both buffers are writable and initialized by the successful calls.
-    unsafe {
-        if libc::fstat(fd, pinned.as_mut_ptr()) < 0
-            || libc::stat(program.as_ptr(), named.as_mut_ptr()) < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let (pinned, named) = (pinned.assume_init(), named.assume_init());
-        if (pinned.st_dev, pinned.st_ino) != (named.st_dev, named.st_ino) {
-            return Err(rustix::io::Errno::STALE.into());
-        }
-    }
-    Ok(())
-}
-
-#[allow(unsafe_code)]
-fn start_group_supervisor() -> io::Result<()> {
-    // The harness waits until its child has closed inherited FDs and armed
-    // PDEATHSIG. That child remains in the process group after the leader dies.
-    let leader = getpid();
-    let mut ready = [0; 2];
-    // SAFETY: called after std has forked and set the process group. These
-    // calls use stack storage and no allocation, locks, or atfork handlers.
-    unsafe {
-        if libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let [read, write] = ready;
-        // Kernel fork semantics without running libc's atfork handlers. The
-        // stack argument is null and no shared memory or TID flags are set.
-        #[cfg(target_arch = "s390x")]
-        let args = (0, libc::SIGCHLD);
-        #[cfg(not(target_arch = "s390x"))]
-        let args = (libc::SIGCHLD, 0);
-        let child = libc::syscall(libc::SYS_clone, args.0, args.1, 0, 0, 0);
-        if child < 0 {
-            let error = io::Error::last_os_error();
-            libc::close(read);
-            libc::close(write);
-            return Err(error);
-        }
-        if child == 0 {
-            supervise_group(leader, write);
-        }
-        libc::close(write);
-        let mut byte = 0u8;
-        let result = loop {
-            let count = libc::read(read, (&mut byte as *mut u8).cast(), 1);
-            if count == 1 {
-                break Ok(());
-            }
-            if count == 0 {
-                break Err(rustix::io::Errno::IO.into());
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINTR) {
-                break Err(error);
-            }
-        };
-        libc::close(read);
-        result
-    }
-}
-
-#[allow(unsafe_code)]
-fn supervise_group(leader: Pid, ready: RawFd) -> ! {
-    // SAFETY: the kernel-forked child only performs async-signal-safe
-    // operations, never returns to Rust cleanup, and has its own FD table.
-    unsafe {
-        let mut signals: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut signals);
-        libc::sigaddset(&mut signals, libc::SIGUSR1);
-        libc::sigaddset(&mut signals, libc::SIGTERM);
-        libc::sigaddset(&mut signals, libc::SIGPIPE);
-        if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) < 0
-            || libc::signal(libc::SIGUSR1, libc::SIG_DFL) == libc::SIG_ERR
-            || set_parent_process_death_signal(Some(Signal::USR1)).is_err()
-            || libc::syscall(libc::SYS_close_range, 0u32, (ready - 1) as u32, 0u32) < 0
-            || libc::syscall(libc::SYS_close_range, (ready + 1) as u32, u32::MAX, 0u32) < 0
-        {
-            libc::_exit(1);
-        }
-        // SIGTERM is used during Fell's graceful shutdown. Keep waiting for
-        // the leader if Fell itself is killed during that grace period.
-        libc::sigdelset(&mut signals, libc::SIGTERM);
-        libc::sigdelset(&mut signals, libc::SIGPIPE);
-        if getppid() == Some(leader) {
-            let byte = 1u8;
-            let count = libc::write(ready, (&byte as *const u8).cast(), 1);
-            libc::close(ready);
-            if count == 1 {
-                while libc::sigwaitinfo(&signals, std::ptr::null_mut()) < 0
-                    && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-                {
-                }
-            } else {
-                libc::_exit(1);
-            }
-        }
-        libc::kill(0, libc::SIGKILL);
-        libc::_exit(1);
-    }
-}
-
 impl Drop for ChildProcess {
     fn drop(&mut self) {
         if !self.reaped {
@@ -572,21 +476,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_replaced_script_before_path_based_exec() {
+    fn executes_the_pinned_script_after_the_original_path_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("script");
-        fs::write(&script, "#!/bin/sh\n").unwrap();
+        fs::write(&script, "#!/bin/sh\nexit 17\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let pinned = pin_program(&script).unwrap();
-        let c_path = CString::new(script.as_os_str().as_encoded_bytes()).unwrap();
-        verify_program_path(pinned.as_raw_fd(), &c_path).unwrap();
         fs::remove_file(&script).unwrap();
-        fs::write(script, "#!/bin/sh\n").unwrap();
-        assert_eq!(
-            verify_program_path(pinned.as_raw_fd(), &c_path)
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::ESTALE)
-        );
+        fs::write(&script, "#!/bin/sh\nexit 29\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let launch = LaunchSpec {
+            program: script,
+            args: Vec::new(),
+            cwd: None,
+            pass_env: Vec::new(),
+        };
+        let mut child =
+            ChildProcess::spawn(&launch, dir.path(), Environment::new(), pinned, None).unwrap();
+        assert_eq!(child.reap().unwrap().code(), Some(17));
     }
 }

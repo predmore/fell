@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fd::{AsRawFd, OwnedFd};
-use rustix::fs::{Access, AtFlags, CWD, FileType, Mode, OFlags, accessat, fstat, open};
-use rustix::process::geteuid;
+use rustix::fd::OwnedFd;
+use rustix::fs::{Access, AtFlags, CWD, FileType, Mode, accessat, fstat, openat, readlinkat};
 
 use crate::HostError;
+use crate::trusted_path::{NOFOLLOW, TrustedPath, fd_path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessId {
@@ -125,7 +125,8 @@ pub struct LaunchSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
     /// An explicit workspace owned by the current user or root, without
-    /// symlink components or group or other write permissions on the directory.
+    /// symlink components, with write access limited to the owner and their
+    /// private group.
     /// Fell leaves its files untouched.
     pub cwd: Option<PathBuf>,
     /// Additional environment names to copy from Fell at start.
@@ -140,6 +141,9 @@ pub fn resolve_program(name: impl AsRef<Path>) -> Result<PathBuf, HostError> {
         pin_program(&path)?;
         return Ok(path);
     }
+    if name.file_name().is_none() {
+        return Err(HostError::NotFound(name.to_owned()));
+    }
 
     let mut paths: Vec<_> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
@@ -153,9 +157,13 @@ pub fn resolve_program(name: impl AsRef<Path>) -> Result<PathBuf, HostError> {
     paths.push(PathBuf::from("/usr/local/bin"));
 
     let mut refused = None;
-    for dir in paths.into_iter().filter(|dir| dir.is_absolute()) {
+    let trust = TrustedPath::new();
+    for dir in paths {
+        let Ok(directory) = trust.open_directory(&dir, false) else {
+            continue;
+        };
         let candidate = dir.join(name);
-        match pin_program(&candidate) {
+        match pin_from_dir(&trust, &candidate, directory) {
             Ok(_) => return Ok(candidate),
             Err(HostError::NotFound(_)) => {}
             Err(error) => {
@@ -167,37 +175,64 @@ pub fn resolve_program(name: impl AsRef<Path>) -> Result<PathBuf, HostError> {
 }
 
 pub(crate) fn pin_program(path: &Path) -> Result<OwnedFd, HostError> {
-    let classify = |error: io::Error| match error.kind() {
+    let trust = TrustedPath::new();
+    let parent = path
+        .parent()
+        .ok_or_else(|| HostError::NotExecutable(path.to_owned()))?;
+    let dir = trust
+        .open_directory(parent, true)
+        .map_err(|error| classify_program_error(path, error))?;
+    pin_from_dir(&trust, path, dir)
+}
+
+fn classify_program_error(path: &Path, error: io::Error) -> HostError {
+    match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
             HostError::NotFound(path.to_owned())
         }
         io::ErrorKind::PermissionDenied => HostError::NotExecutable(path.to_owned()),
         _ => HostError::Spawn(error),
-    };
-    let file = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|error| classify(error.into()))?;
-    // Opening the path follows installation symlinks. Check the inode that
-    // the launch will use, including its ownership and write permissions.
-    let stat = fstat(&file).map_err(|error| classify(error.into()))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || (stat.st_uid != 0 && stat.st_uid != geteuid().as_raw())
-        || stat.st_mode & 0o022 != 0
-        || !path.parent().is_some_and(safe_search_dir)
-    {
-        return Err(HostError::NotExecutable(path.to_owned()));
     }
-    // Check access to the pinned inode through procfs. Rustix's accessat
-    // rejects AT_EMPTY_PATH even on kernels that support it.
-    let pinned_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-    accessat(CWD, pinned_path, Access::EXEC_OK, AtFlags::EACCESS)
-        .map_err(|error| classify(error.into()))?;
-    Ok(file)
 }
 
-fn safe_search_dir(path: &Path) -> bool {
-    path.is_absolute()
-        && std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o022 == 0)
+fn pin_from_dir(trust: &TrustedPath, path: &Path, mut dir: OwnedFd) -> Result<OwnedFd, HostError> {
+    let mut target = path.to_owned();
+    let classify = |error| classify_program_error(path, error);
+    let refused = || HostError::NotExecutable(path.to_owned());
+    for _ in 0..=40 {
+        let bytes = target.as_os_str().as_encoded_bytes();
+        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+            return Err(HostError::NotFound(path.to_owned()));
+        }
+        let name = target.file_name().ok_or_else(refused)?;
+        let file =
+            openat(&dir, name, NOFOLLOW, Mode::empty()).map_err(|error| classify(error.into()))?;
+        let stat = fstat(&file).map_err(|error| classify(error.into()))?;
+        if !trust.owns(&stat) {
+            return Err(refused());
+        }
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile if trust.check_mode(&stat, false) => {
+                // Check execute permission on the inode selected by openat.
+                accessat(CWD, fd_path(&file), Access::EXEC_OK, AtFlags::EACCESS)
+                    .map_err(|error| classify(error.into()))?;
+                return Ok(file);
+            }
+            FileType::Symlink => {
+                // npm and other installers link the program in their bin
+                // directory. Read the pinned link and walk its target's
+                // directories before opening the next inode.
+                let link =
+                    readlinkat(&file, "", Vec::new()).map_err(|error| classify(error.into()))?;
+                let parent = target.parent().ok_or_else(refused)?;
+                target = parent.join(OsStr::from_bytes(link.to_bytes()));
+                let parent = target.parent().ok_or_else(refused)?;
+                dir = trust.open_directory(parent, true).map_err(classify)?;
+            }
+            _ => return Err(refused()),
+        }
+    }
+    Err(refused())
 }
 
 pub(crate) type Environment = BTreeMap<OsString, OsString>;
@@ -221,19 +256,29 @@ pub(crate) fn child_environment(
         }
     }
 
+    let trust = TrustedPath::new();
     let mut paths: Vec<_> = env
         .get(OsStr::new("PATH"))
         .into_iter()
         .flat_map(std::env::split_paths)
-        .filter(|path| safe_search_dir(path))
+        .filter(|path| trust.open_directory(path, false).is_ok())
         .collect();
     // Keep an existing system directory in its original position. Move a
     // user-owned program directory behind the other PATH entries.
-    if !std::fs::metadata(program_dir).is_ok_and(|metadata| metadata.uid() == 0) {
-        paths.retain(|path| path != program_dir);
+    if let Ok(dir) = trust.open_directory(program_dir, false) {
+        if fstat(&dir)?.st_uid != 0 {
+            paths.retain(|path| path != program_dir);
+        }
+        if !paths.iter().any(|path| path == program_dir) {
+            paths.push(program_dir.to_owned());
+        }
     }
-    if !paths.iter().any(|path| path == program_dir) {
-        paths.push(program_dir.to_owned());
+    // An empty PATH searches the current directory. Use a checked system
+    // directory when neither PATH nor the program supplied a safe entry.
+    if paths.is_empty() {
+        let system = PathBuf::from("/usr/bin");
+        trust.open_directory(&system, false)?;
+        paths.push(system);
     }
     let path = std::env::join_paths(paths).map_err(io::Error::other)?;
     env.insert("PATH".into(), path);
@@ -287,6 +332,7 @@ mod tests {
 
     #[test]
     fn filters_environment_and_refuses_reserved_or_invalid_names() {
+        let program_dir = tempfile::tempdir().unwrap();
         let parent = [
             ("HOME", "/home/test"),
             ("PATH", "/usr/bin"),
@@ -306,7 +352,7 @@ mod tests {
         .into();
         let (env, refused) = child_environment(
             &parent,
-            Path::new("/home/test/.local/bin"),
+            program_dir.path(),
             &[
                 "ANTHROPIC_API_KEY".into(),
                 "SSH_AUTH_SOCK".into(),
@@ -319,9 +365,8 @@ mod tests {
             ],
         )
         .unwrap();
-        let expected: Environment = [
+        let mut expected: Environment = [
             ("HOME", "/home/test"),
-            ("PATH", "/usr/bin:/home/test/.local/bin"),
             ("LC_COLLATE", "C"),
             ("LANGUAGE", "en"),
             ("HTTP_PROXY", "http://proxy:80"),
@@ -332,6 +377,10 @@ mod tests {
         ]
         .map(|(name, value)| (name.into(), value.into()))
         .into();
+        expected.insert(
+            "PATH".into(),
+            std::env::join_paths([Path::new("/usr/bin"), program_dir.path()]).unwrap(),
+        );
         assert_eq!(env, expected);
         assert_eq!(
             refused,
@@ -341,8 +390,18 @@ mod tests {
 
     #[test]
     fn filters_path_without_moving_existing_system_directories() {
-        let parent = [("PATH".into(), ":.:relative:/usr/bin:/bin".into())].into();
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("bin");
+        std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+        let path = std::env::join_paths(
+            ["", ".", "relative", "/usr/bin"]
+                .map(Path::new)
+                .into_iter()
+                .chain([link.as_path()]),
+        )
+        .unwrap();
+        let parent = [("PATH".into(), path)].into();
         let (env, _) = child_environment(&parent, Path::new("/usr/bin"), &[]).unwrap();
-        assert_eq!(env[OsStr::new("PATH")], "/usr/bin:/bin");
+        assert_eq!(env[OsStr::new("PATH")], "/usr/bin");
     }
 }

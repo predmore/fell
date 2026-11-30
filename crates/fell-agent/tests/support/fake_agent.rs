@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use agent_client_protocol as sdk;
 use blocking::Unblock;
-use fell_agent::{AcpHost, HostEvent, LaunchSpec, SessionSpec};
+use fell_agent::{AcpHost, HostEvent, LaunchSpec, SessionSpec, SupervisorSpec, supervisor_main};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use futures::lock::Mutex;
@@ -95,6 +95,9 @@ impl Report {
 fn main() -> sdk::Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next().expect("script path or fixture mode");
+    if first == "--supervisor" {
+        supervisor_main(args);
+    }
     if first == "--grandchild" {
         let _signals = ignore_term();
         println!("{}", std::process::id());
@@ -180,6 +183,10 @@ fn parent_mode(script: String, report: String) -> sdk::Result<()> {
             fell_mcp: program,
             store: None,
             rules: "rules".into(),
+            supervisor: Some(SupervisorSpec {
+                program: "/proc/self/exe".into(),
+                subcommand: Some("--supervisor".into()),
+            }),
         },
     )
     .unwrap();

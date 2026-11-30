@@ -187,10 +187,13 @@ fn size_value(name: &str, raw: &str) -> Result<f32, String> {
 
 fn main() {
     let started = Instant::now();
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if raw.first().is_some_and(|arg| arg == "agent-supervisor") {
+        fell_agent::supervisor_main(&raw[1..]);
+    }
     if diagnostics::init().is_err() {
         let _ = writeln!(io::stderr(), "Fell could not initialize its diagnostic log");
     }
-    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
     let command = match parse_args(&raw) {
         Ok(command) => command,
         Err(err) => {

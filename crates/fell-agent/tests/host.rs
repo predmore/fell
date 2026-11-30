@@ -69,7 +69,8 @@ fn isolated(name: &str, runtime: bool, test: impl FnOnce(&Path)) {
                 PathBuf::new(),
                 PathBuf::from("."),
                 PathBuf::from("relative"),
-                root.path().join("writable"),
+                root.path().join("writable/nested"),
+                root.path().join("redirect"),
                 PathBuf::from("/usr/bin"),
                 root.path().join("safe"),
             ])
@@ -121,6 +122,7 @@ impl Fixture {
             fell_mcp: self.root.join("fell-mcp"),
             store: Some(self.root.join("mail store.db")),
             rules: RULES.into(),
+            supervisor: None,
         }
     }
 
@@ -910,18 +912,50 @@ fn kills_harness_when_parent_is_sigkilled() {
             block_on(select(pin!(stdout.read_line(&mut ready)), Timer::after(GUARD))),
             Either::Left((Ok(bytes), _)) if bytes != 0
         );
+        let supervisor = arrived.then(|| {
+            let harness = ready.trim();
+            let grandchild = fixture.boot()["grandchild"].as_u64().unwrap().to_string();
+            let children = fs::read_to_string(format!("/proc/{harness}/task/{harness}/children"))?;
+            let supervisor = children
+                .split_whitespace()
+                .find(|child| *child != grandchild)
+                .ok_or(io::ErrorKind::NotFound)?;
+            Ok::<_, io::Error>((
+                supervisor.parse::<i32>().unwrap(),
+                fs::read(format!("/proc/{supervisor}/cmdline"))?,
+                fs::read(format!("/proc/{supervisor}/environ"))?,
+                fs::read_dir(format!("/proc/{supervisor}/fd"))?
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<io::Result<Vec<_>>>()?,
+            ))
+        });
         let kill = parent.kill();
         parent.wait().unwrap();
         assert!(arrived, "parent fixture failed to start the harness");
         kill.unwrap();
         let harness = Pid::from_raw(ready.trim().parse().unwrap()).unwrap();
         let grandchild = pid(&fixture.boot()["grandchild"]);
+        let (supervisor, argv, env, fds) = supervisor.unwrap().unwrap();
+        assert!(
+            argv.split(|byte| *byte == 0)
+                .any(|arg| arg == b"--supervisor")
+        );
+        assert!(env.is_empty());
+        assert!(
+            fds.iter()
+                .all(|fd| ["0", "1", "2"].iter().any(|n| fd == *n)),
+            "{fds:?}"
+        );
         assert_eq!(
             wait_for_adopted(harness).terminating_signal(),
             Some(Signal::KILL.as_raw())
         );
         assert_eq!(
             wait_for_adopted(grandchild).terminating_signal(),
+            Some(Signal::KILL.as_raw())
+        );
+        assert_eq!(
+            wait_for_adopted(Pid::from_raw(supervisor).unwrap()).terminating_signal(),
             Some(Signal::KILL.as_raw())
         );
     });
@@ -972,7 +1006,7 @@ fn rejects_writable_executables_and_symlink_targets() {
             fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
             symlink(&program, &link).unwrap();
 
-            for (candidate, mode) in [(&program, 0o777), (&link, 0o777), (&program, 0o775)] {
+            for (candidate, mode) in [(&program, 0o777), (&link, 0o777), (&program, 0o1700)] {
                 fs::set_permissions(&program, fs::Permissions::from_mode(mode)).unwrap();
                 assert!(
                     matches!(resolve_program(candidate), Err(HostError::NotExecutable(path)) if path == *candidate),
@@ -1000,9 +1034,12 @@ fn resolves_a_preset_from_home_then_uses_its_executable_link() {
         true,
         |root| {
             let bin = root.join("home/.local/bin");
+            let lib = root.join("home/.local/lib");
             fs::create_dir_all(&bin).unwrap();
+            fs::create_dir(&lib).unwrap();
             let installed = bin.join("codex-acp");
-            symlink(fake_agent(), &installed).unwrap();
+            symlink(fake_agent(), lib.join("agent")).unwrap();
+            symlink("../lib/agent", &installed).unwrap();
             assert_eq!(resolve_program("codex-acp").unwrap(), installed);
             assert_eq!(
                 fell_agent::HarnessId::Codex.resolve().unwrap().program,
@@ -1015,23 +1052,32 @@ fn resolves_a_preset_from_home_then_uses_its_executable_link() {
 #[test]
 fn skips_unsafe_search_paths() {
     isolated("skips_unsafe_search_paths", true, |root| {
-        for dir in ["relative", "writable", "safe", "home/.local/bin"] {
+        for dir in ["relative", "writable/nested", "safe", "home/.local/bin"] {
             fs::create_dir_all(root.join(dir)).unwrap();
             symlink(fake_agent(), root.join(dir).join("codex-acp")).unwrap();
         }
-        fs::set_permissions(root.join("writable"), fs::Permissions::from_mode(0o770)).unwrap();
+        fs::set_permissions(root.join("writable"), fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(root.join("safe"), root.join("redirect")).unwrap();
         symlink(fake_agent(), root.join("codex-acp")).unwrap();
         let safe = root.join("safe/codex-acp");
         assert_eq!(resolve_program("codex-acp").unwrap(), safe);
 
         let fixture = Fixture::new(root, json!({}));
         let mut launch = fixture.launch();
-        launch.program = root.join("writable/codex-acp");
-        let (_host, mut events) = AcpHost::start(launch.clone(), fixture.session()).unwrap();
-        assert!(
-            matches!(next(&mut events), HostEvent::Error(HostError::NotExecutable(path)) if path == launch.program)
-        );
-        // Use a shebang wrapper to exercise the path-verified exec fallback.
+        let indirect = root.join("safe/indirect");
+        symlink("../writable/nested/codex-acp", &indirect).unwrap();
+        for program in [
+            root.join("writable/nested/codex-acp"),
+            root.join("redirect/codex-acp"),
+            indirect,
+        ] {
+            launch.program = program;
+            let (_host, mut events) = AcpHost::start(launch.clone(), fixture.session()).unwrap();
+            assert!(
+                matches!(next(&mut events), HostEvent::Error(HostError::NotExecutable(path)) if path == launch.program)
+            );
+        }
+        // Exercise the descriptor-backed shebang fallback with the filtered PATH.
         let script = root.join("safe/wrapper");
         fs::write(&script, "#!/bin/sh\nexec \"$@\"\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1051,7 +1097,7 @@ fn skips_unsafe_search_paths() {
 
         fs::remove_file(safe).unwrap();
         assert!(
-            matches!(resolve_program("codex-acp"), Err(HostError::NotExecutable(path)) if path == root.join("writable/codex-acp"))
+            matches!(resolve_program("codex-acp"), Err(HostError::NotFound(path)) if path == Path::new("codex-acp"))
         );
     });
 }
@@ -1311,10 +1357,10 @@ fn refuses_unsafe_configured_workspaces() {
         }
 
         for (cwd, reason) in [
-            (linked.join("nested"), "without following symlinks"),
-            (linked, "without following symlinks"),
-            (writable, "must not be group- or world-writable"),
-            (sticky, "must not be group- or world-writable"),
+            (linked.join("nested"), "is a symlink"),
+            (linked, "is a symlink"),
+            (writable, "must not be world-writable"),
+            (sticky, "must not be world-writable"),
         ] {
             let mut launch = fixture.launch();
             launch.cwd = Some(cwd.clone());
