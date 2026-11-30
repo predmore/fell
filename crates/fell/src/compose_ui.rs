@@ -2957,7 +2957,7 @@ impl Render for ComposeView {
             .look
             .as_ref()
             .and_then(|theme| theme.ui_family.clone())
-            .unwrap_or_else(|| "Liberation Sans".into());
+            .unwrap_or_else(|| crate::theme::DEFAULT_UI_FAMILY.into());
         let wide = window.viewport_size().width > px(640.);
         let now = self.advance_quote_reveal(Instant::now());
         if self.quote_reveal.is_some() {
@@ -6820,8 +6820,7 @@ fn inline_pieces(inlines: &[fell_core::compose::Inline], links: Links, colors: P
             }
             fell_core::compose::Inline::Strong(inner) => pieces.drawn(
                 div()
-                    .font_weight(FontWeight(700.))
-                    .font_family("Liberation Sans")
+                    .font_weight(colors.strong())
                     .child(render_inlines(inner, links, colors)),
             ),
             fell_core::compose::Inline::Em(inner) => {
@@ -9320,6 +9319,26 @@ mod tests {
             walk(piece, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn strong_markdown_uses_the_same_family_as_surrounding_text() {
+        use gpui::Styled;
+
+        let colors = super::palette(super::ThemeKind::Dark);
+        let mut pieces = super::inline_pieces(
+            &[fell_core::compose::Inline::Strong(vec![
+                fell_core::compose::Inline::Text("ahead".into()),
+            ])],
+            super::Links::Label,
+            colors,
+        );
+        let [super::Piece::Drawn(strong)] = pieces.0.as_mut_slice() else {
+            panic!("expected styled emphasis");
+        };
+        let style = strong.style().text.as_ref().unwrap();
+        assert_eq!(style.font_weight, Some(colors.strong()));
+        assert_eq!(style.font_family, None);
     }
 
     #[test]
