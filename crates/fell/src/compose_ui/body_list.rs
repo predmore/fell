@@ -8,6 +8,7 @@ use std::rc::Rc;
 use super::*;
 
 const OVERSCAN: Pixels = px(120.);
+const ESTIMATED_ROW_HEIGHT: Pixels = px(20.);
 const STYLE_CACHE_SIZE: usize = 256;
 const MAX_LINES_PER_ITEM: usize = 1;
 
@@ -176,7 +177,12 @@ pub(super) struct BodyList {
 impl Default for BodyList {
     fn default() -> Self {
         Self {
-            list: gpui::ListState::new(0, gpui::ListAlignment::Top, OVERSCAN),
+            list: gpui::ListState::new_with_estimated_item_height(
+                0,
+                gpui::ListAlignment::Top,
+                OVERSCAN,
+                ESTIMATED_ROW_HEIGHT,
+            ),
             state: RefCell::new(State {
                 draft: "".into(),
                 raw: false,
@@ -335,6 +341,9 @@ impl BodyList {
             || state.viewport != viewport;
         state.revision = snapshot.revision;
         state.viewport = viewport;
+        if follow {
+            state.glide = None;
+        }
         if state.glide.is_none() {
             state.clock.idle();
         }
@@ -365,7 +374,8 @@ impl BodyList {
                     })
             })
         }
-        .or_else(|| caret_item.and_then(|index| self.list.bounds_for_item(index)));
+        .or_else(|| caret_item.and_then(|index| self.list.bounds_for_item(index)))
+        .filter(|_| state.raw == compose.raw);
         state.caret = caret_position;
         if state.raw != compose.raw {
             self.list.reset(rows.len());
@@ -409,7 +419,6 @@ impl BodyList {
             // A later key owns the destination. Reveal a clipped caret on
             // its key frame, and ease the extra breathing room while it is
             // already visible. The text row measures a tall wrapped caret.
-            state.glide = None;
             if let Some(row) = target_bounds {
                 let top = self.list.viewport_bounds().top();
                 let bottom = top + viewport.height - px(8.);
@@ -424,7 +433,8 @@ impl BodyList {
                         .zip(previous_row)
                         .is_some_and(|(next, prev)| next > prev);
                     if moved_down && to_reveal >= px(0.) {
-                        let margin = body_line_height(compose.ui_px);
+                        let margin = body_line_height(compose.ui_px)
+                            .min((viewport.height - row.size.height - px(8.)).max(px(0.)));
                         let extra =
                             (row.bottom() - to_reveal + margin - bottom).clamp(px(0.), margin);
                         state.glide = Glide::start(
@@ -437,6 +447,11 @@ impl BodyList {
                         )
                         .map(|glide| (glide, 0.));
                     }
+                } else if row.top() >= bottom {
+                    self.list.scroll_to(gpui::ListOffset {
+                        item_ix: index,
+                        offset_in_item: px(0.),
+                    });
                 }
             } else {
                 // Unseen rows have no measured height. Jump directly to
@@ -731,6 +746,20 @@ mod tests {
         let before = Document::new("One.\n\nTwo.\n\nThree.\n".into());
         let new = "New.\n\nOne.\n\nTwo.\n\nThree.\n";
         assert_eq!(before.transfer_row(4, new), 6);
+    }
+
+    #[test]
+    fn scrolling_across_unmeasured_rows_keeps_the_source_anchor() {
+        let body = BodyList::default();
+        body.list.reset(5_000);
+        body.list.scroll_to(gpui::ListOffset {
+            item_ix: 4_900,
+            offset_in_item: px(0.),
+        });
+
+        body.list.scroll_by(-ESTIMATED_ROW_HEIGHT * 16.);
+
+        assert_eq!(body.list.logical_scroll_top().item_ix, 4_884);
     }
 
     #[test]

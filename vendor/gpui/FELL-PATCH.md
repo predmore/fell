@@ -25,3 +25,9 @@ UTF-16, and ignores the app's own selections. Text reads also accept a
 bare `text/plain` offer, after the UTF-8 types. Other platforms
 return None (`src/app.rs`, `src/platform.rs`, `src/platform/linux/platform.rs`,
 `src/platform/linux/wayland/client.rs` and `clipboard.rs`).
+
+Also (#582, #584): compose opts in to an estimated height for unseen
+items via `ListState::new_with_estimated_item_height` in
+`src/elements/list.rs`. Without an estimate, wheel scrolling after a
+distant caret jump can skip the intervening source rows because they
+have zero height until measured.
