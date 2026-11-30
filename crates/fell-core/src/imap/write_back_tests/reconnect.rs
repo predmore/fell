@@ -4,6 +4,17 @@
 use super::*;
 use std::path::Path;
 
+fn message(id: &str, subject: &str) -> Vec<u8> {
+    raw_message(
+        id,
+        None,
+        subject,
+        "Other Client <other@x>",
+        "Fixture body",
+        "",
+    )
+}
+
 impl Fixture {
     fn offline_then_restart(mut self, path: &Path) -> Self {
         let pending: Vec<_> = self
@@ -144,7 +155,7 @@ fn every_filing_route_can_be_undone_before_and_after_an_offline_restart() {
 
         filing.queue(&fx, &alpha);
         let fx = fx.offline_then_restart(&path);
-        fx.deliver(to, 9, raw_with_message_id("<concurrent@x>", "Concurrent"));
+        fx.deliver(to, 9, message("concurrent@x", "Concurrent"));
         assert_eq!(fx.replay_as_window().sent, 1, "{filing:?}");
         assert_eq!(fx.replay_as_window().sent, 0, "{filing:?}");
         assert_eq!(fx.mutations(), [format!("UID MOVE 1 \"{to}\"")]);
@@ -188,7 +199,7 @@ fn a_reused_source_uid_invalidates_every_filing_route_after_reconnect() {
                 .find(|m| m.name == from)
                 .unwrap();
             source.uidvalidity += 1;
-            source.messages[0].raw = raw_with_message_id("<replacement@x>", "Replacement");
+            source.messages[0].raw = message("replacement@x", "Replacement");
         }
         let report = fx.replay_as_window();
         assert_eq!(report.sent, 0, "{filing:?}");
@@ -219,6 +230,7 @@ fn read_unread_star_and_unstar_survive_offline_restart_and_undo() {
         if was_set {
             message.flags.push(flag.into());
         }
+        // Bridge projects incoming \Flagged onto the local star on sync.
         let fx = Fixture::with_server_for_backend(
             Store::open(&path).unwrap(),
             TestServer::spawn(state),
@@ -352,7 +364,7 @@ fn imap_keyword_edits_reconnect_without_clobbering_another_keyword() {
 }
 
 #[test]
-fn confirmed_sent_filing_reconnects_without_repeating_an_acknowledged_write() {
+fn confirmed_sent_filing_appends_once_after_reconnect() {
     let (_dir, path) = write_back_db("sent-reconnect");
     let fx = Fixture::with(
         Store::open(&path).unwrap(),
@@ -368,7 +380,7 @@ fn confirmed_sent_filing_reconnects_without_repeating_an_acknowledged_write() {
     fx.deliver(
         "Filed mail",
         9,
-        raw_with_message_id("<other-client@x>", "Other sent message"),
+        message("other-client@x", "Other sent message"),
     );
     assert_eq!(fx.replay_as_window().sent, 1);
     assert_eq!(fx.replay_as_window().sent, 0);
@@ -415,11 +427,7 @@ fn bridge_label_edits_reconnect_and_undo_without_touching_other_copies() {
 
         fx.store.label_thread(&fx.account.id, &alpha, edit).unwrap();
         let fx = fx.offline_then_restart(&path);
-        fx.deliver(
-            "Labels/Review",
-            9,
-            raw_with_message_id("<another@x>", "Concurrent"),
-        );
+        fx.deliver("Labels/Review", 9, message("another@x", "Concurrent"));
         assert!(fx.replay_as_window().dropped.is_empty());
         let applied = fx.mutations();
         if add {
@@ -464,11 +472,7 @@ fn draft_save_replace_and_discard_reconnect_without_touching_other_drafts() {
     }
 
     let fx = fx.offline_then_restart(&path);
-    fx.deliver(
-        SERVER_DRAFTS,
-        9,
-        raw_with_message_id("<another@x>", "Concurrent draft"),
-    );
+    fx.deliver(SERVER_DRAFTS, 9, message("another@x", "Concurrent draft"));
     assert_eq!(fx.replay_as_window().sent, 1);
     assert_eq!(fx.replay_as_window().sent, 0);
     assert_eq!(fx.mutations(), [format!("APPEND {SERVER_DRAFTS}")]);
