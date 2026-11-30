@@ -1,0 +1,10 @@
+mode narrow
+delay 2.2
+before-anchor-top 144
+blocked 0
+loading 1
+loading-anchor-top 144
+final 1
+after-anchor-top 144
+anchor-shift 0
+map-png 1
