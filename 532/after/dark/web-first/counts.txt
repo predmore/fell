@@ -1,0 +1,4 @@
+blocked 0
+web-blocked 0
+before-switch 1
+final 1

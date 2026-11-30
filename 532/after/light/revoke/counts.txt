@@ -1,0 +1,4 @@
+blocked 0
+before-revoke 1
+after-revoke 1
+final 2
