@@ -158,22 +158,14 @@ fn paste_block(block: Block, left_out: &mut bool) -> Option<Block> {
                 inlines: vec![Inline::Text(alt.to_string())],
             }
         }
-        Block::Table {
-            header,
-            rows,
-            align,
-            colspans,
-        } => {
+        table @ Block::Table { .. } => {
             // Table text stays as it is; images in its cells count.
-            for cell in header.iter().chain(rows.iter().flatten()) {
-                let _ = paste_blocks(cell.clone(), left_out);
+            if let Block::Table { header, rows, .. } = &table {
+                for cell in header.iter().chain(rows.iter().flatten()) {
+                    let _ = paste_blocks(cell.clone(), left_out);
+                }
             }
-            Block::Table {
-                header,
-                rows,
-                align,
-                colspans,
-            }
+            table
         }
         block @ (Block::Code { .. } | Block::ThematicBreak) => block,
     })
