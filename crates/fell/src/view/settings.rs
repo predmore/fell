@@ -2216,7 +2216,7 @@ pub(super) fn card(
                         ),
                         Row::EditAgentHarnesses => (
                             "Edit agent harnesses",
-                            "Commands, working folders and environment.",
+                            "Set commands, working folders and environment in agents.toml.",
                             "↗",
                             false,
                         ),
@@ -2933,21 +2933,32 @@ fn harness_value(
     detail: Option<&'static str>,
     selected: bool,
 ) -> gpui::Div {
+    // A fixed height with the content centred, so a one-line value sits on
+    // the chevrons' line and a two-line value doesn't change the pill.
+    let dim = if selected {
+        theme.on_selection_dim
+    } else {
+        theme.dimmed
+    };
     div()
-        .child(value_text(theme, label.to_owned(), selected))
+        .h(px((VALUE_TEXT_SIZE * 1.35).ceil() + NOTE_LINE_HEIGHT))
+        .flex()
+        .flex_col()
+        .justify_center()
         .child(
+            // A choice that can't run isn't drawn in the accent colour.
+            value_text(theme, label.to_owned(), selected)
+                .when(detail.is_some(), |text| text.text_color(rgb(dim))),
+        )
+        .children(detail.map(|detail| {
             div()
                 .h(px(NOTE_LINE_HEIGHT))
                 .line_height(px(NOTE_LINE_HEIGHT))
                 .text_size(px(11.))
-                .text_color(rgb(if selected {
-                    theme.on_selection_dim
-                } else {
-                    theme.dimmed
-                }))
+                .text_color(rgb(dim))
                 .truncate()
-                .children(detail),
-        )
+                .child(detail)
+        }))
 }
 
 fn value_picker(
