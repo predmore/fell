@@ -11266,6 +11266,39 @@ mod tests {
     }
 
     #[test]
+    fn a_linewise_visual_put_preserves_empty_characterwise_remnants() {
+        use super::registers::Register;
+
+        // Vim 9.1 keeps a line for each remnant, even when it is empty.
+        for (keys, expected_lines, replaced) in [
+            ("y y v 4 l p", ["", "hello world", " world"], "hello"),
+            ("y y 6 l v $ p", ["hello ", "hello world", ""], "world"),
+            ("y y v 1 0 l p", ["", "hello world", ""], "hello world"),
+            ("y y v $ p", ["", "hello world", ""], "hello world"),
+        ] {
+            let (_root, folder, hub) = compose_review_fixture("hello world\n");
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+                view.field = super::Field::Body;
+                view
+            });
+            view.update(cx, |view, cx| {
+                for stroke in keys.split_ascii_whitespace() {
+                    key(view, stroke, cx);
+                }
+                assert_eq!(view.editor.lines, expected_lines, "{keys}");
+                assert_eq!((view.editor.row, view.editor.col), (1, 0), "{keys}");
+                assert_eq!(
+                    view.registers.unnamed,
+                    Some(Register::Characterwise(replaced.into())),
+                    "{keys}"
+                );
+            });
+        }
+    }
+
+    #[test]
     fn lowercase_visual_put_replaces_the_register_and_uppercase_keeps_it() {
         use super::registers::Register;
 
