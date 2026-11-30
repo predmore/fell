@@ -2750,6 +2750,42 @@ fn selected_table_cells_keep_empty_slots_without_copying_unselected_text() {
 }
 
 #[test]
+fn received_receipt_and_full_width_rows_keep_their_grid_columns() {
+    for (html, expected, pairs) in [
+        (
+            "<table><tr><td colspan='2'>Rope</td><td>$15</td></tr><tr><td colspan='2'>Paper</td><td>$8</td></tr></table>",
+            vec!["Rope", "$15", "Paper", "$8"],
+            vec![(0, 2), (1, 3)],
+        ),
+        (
+            concat!(
+                "<table><tr><th>Item</th><th>Qty</th><th>Price</th><th>Notes</th></tr>",
+                "<tr><td colspan='6'>Order summary</td></tr>",
+                "<tr><td colspan='4'>Paid</td></tr><tr><td colspan='4'>Collected</td></tr></table>",
+            ),
+            vec!["Item", "Qty", "Price", "Notes", "Order summary", "Paid", "Collected"],
+            vec![(0, 4), (0, 5), (0, 6)],
+        ),
+        (
+            concat!(
+                "<table><tr><td colspan='6'>Title</td></tr><tr><td>Item</td><td>Qty</td><td>Price</td></tr>",
+                "<tr><td>Rope</td><td>2</td><td>$15</td></tr></table>",
+            ),
+            vec!["Title", "Item", "Qty", "Price", "Rope", "2", "$15"],
+            vec![(0, 1), (1, 4), (2, 5), (3, 6)],
+        ),
+    ] {
+        let (_app, _window, reader) = reader(html);
+        let state = reader.0.borrow();
+        let actual: Vec<_> = state.leaves.iter().map(|leaf| leaf.text.as_ref()).collect();
+        assert_eq!(actual, expected);
+        for (before, after) in pairs {
+            assert_eq!(state.leaves[before].bounds.left(), state.leaves[after].bounds.left());
+        }
+    }
+}
+
+#[test]
 fn a_reply_to_a_selected_total_row_keeps_the_amount_under_price() {
     let store = fell_core::Store::open_in_memory().unwrap();
     let account = crate::fixtures::fixture_account();
