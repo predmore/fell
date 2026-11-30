@@ -373,7 +373,9 @@ impl Element for LargeTable {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(cold) = frame.cold.take() {
+        if !self.layout.links {
+            select::without_selection_scope(|| frame.table.prepaint(window, cx));
+        } else if let Some(cold) = frame.cold.take() {
             let capture_start = select::row_capture_start();
             let links = links::capture_links(|| {
                 frame.table.prepaint(window, cx);
@@ -384,7 +386,7 @@ impl Element for LargeTable {
                 return;
             };
             let selection = select::capture_rows(capture_start, &bounds);
-            if selection.iter().all(|row| row.leaves.is_empty()) {
+            if selection.is_empty() {
                 return;
             }
             let height = bounds.last().expect("recorded table rows").bottom() - origin.y;
@@ -507,14 +509,15 @@ impl Element for VisibleRows {
         let mut skipped = 0;
         for (index, row) in rows.iter().enumerate() {
             let origin = bounds.origin + row.bounds.origin;
+            let locate_links = || {
+                for link in row.links.iter() {
+                    link.locate(origin.y.into());
+                }
+            };
             if !((first..end).contains(&index)
                 || interactive && row.links.iter().any(|link| link.focused(window)))
             {
-                if interactive {
-                    for link in row.links.iter() {
-                        link.locate(origin.y.into());
-                    }
-                }
+                locate_links();
                 continue;
             }
             replay(&rows[skipped..index]);
@@ -545,9 +548,14 @@ impl Element for VisibleRows {
                 gpui::AvailableSpace::Definite(row.bounds.size.width),
                 gpui::AvailableSpace::MaxContent,
             );
-            links::with_cached_links(row.links.clone(), || {
+            if interactive {
+                links::with_cached_links(row.links.clone(), || {
+                    row_element.prepaint_as_root(origin, room, window, cx);
+                });
+            } else {
                 row_element.prepaint_as_root(origin, room, window, cx);
-            });
+                locate_links();
+            }
             visible.push((index, row_element));
         }
         replay(&rows[skipped..]);

@@ -138,6 +138,11 @@ impl CachedLink {
     pub fn register(&self, window: &mut Window) {
         window.register_tab_stop(&self.state.handle);
     }
+
+    #[cfg(test)]
+    pub(super) fn placement(&self) -> &Placement {
+        &self.state.place
+    }
 }
 
 fn link_preview(label: &str, target: &str) -> Option<LinkPreview> {

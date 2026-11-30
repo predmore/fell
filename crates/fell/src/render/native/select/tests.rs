@@ -989,6 +989,8 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
     use base64::Engine as _;
     use std::fmt::Write as _;
 
+    use super::super::links::{capture_links, tests::OpenedLinks};
+
     let mut png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
         64,
@@ -1024,7 +1026,26 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
     window.simulate_resize(gpui::size(px(980.), px(700.)));
     window.update(|window, cx| window.draw(cx).clear());
     let cold = leaf_bounds(&selection);
-    window.update(|window, cx| window.draw(cx).clear());
+    let cached = window.update(|window, cx| {
+        cx.set_global(OpenedLinks::default());
+        capture_links(|| window.draw(cx).clear())
+    });
+    let placements: Vec<_> = cached
+        .iter()
+        .map(|link| link.placement())
+        .filter(|place| place.visible.get())
+        .map(|place| (place, place.line.get()))
+        .collect();
+    assert!(!placements.is_empty());
+    let old_link = {
+        let state = selection.0.borrow();
+        let (hitbox, _) = state
+            .link_hitboxes
+            .iter()
+            .find(|(_, target)| target.as_ref() == "https://example.test/depot/0")
+            .unwrap();
+        hitbox.bounds.center()
+    };
     assert_eq!(leaf_bounds(&selection), cold);
     assert!(
         selection
@@ -1053,11 +1074,24 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
             reader.links = false;
             reader.table_fill = Some(0x991122);
         });
+        scroll.set_offset(point(px(0.), px(-100.)));
         window.draw(cx).clear();
         assert!(selection.0.borrow().leaves.is_empty());
+        assert!(selection.0.borrow().table_rows.is_empty());
         window.focus_prev();
         assert!(window.focused(cx).is_none());
+    });
+    window.simulate_mouse_move(old_link, None, Modifiers::default());
+    window.simulate_click(old_link, Modifiers::default());
+    window.update(|_, cx| assert!(cx.global::<OpenedLinks>().0.is_empty()));
+    for (place, (top, bottom)) in placements {
+        assert!(!place.visible.get(), "passive frames hide each cached link");
+        assert_eq!(place.line.get(), (top - 100., bottom - 100.));
+    }
 
+    window.update(|window, cx| {
+        let reader = window.root::<Reader>().flatten().unwrap();
+        scroll.set_offset(point(px(0.), px(0.)));
         reader.update(cx, |reader, _| reader.links = true);
         window.draw(cx).clear();
         window.focus_prev();
