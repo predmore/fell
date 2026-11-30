@@ -351,6 +351,8 @@ pub(super) enum VisualPending {
     G,
     /// `f`, `F`, `t` or `T`, waiting for its character.
     Find { forward: bool, till: bool },
+    /// `Ctrl-w`, waiting for a pane key.
+    Window,
 }
 
 impl VisualPending {
@@ -359,6 +361,7 @@ impl VisualPending {
         match self {
             Self::None => "",
             Self::G => "g",
+            Self::Window => "^W",
             Self::Find {
                 forward: true,
                 till: false,
@@ -577,6 +580,25 @@ impl Inbox {
                 return true;
             }
         }
+        // `Ctrl-w` and a pane key move focus as they do outside visual
+        // mode, which then ends with the selection kept. `Esc` drops the
+        // prefix; any other key drops it and acts as usual.
+        if pending == VisualPending::Window {
+            if let SeqMatch::Action(action) =
+                keymap::match_seq(&self.session.keymap, &[KeyId::Ctrl('w'), key])
+            {
+                self.visual_count = 0;
+                let before = self.before_step();
+                let step = self.session.perform(action, self.page_rows());
+                self.apply_step(step, before, cx);
+                cx.notify();
+                return true;
+            }
+            if key == KeyId::Escape {
+                cx.notify();
+                return true;
+            }
+        }
         // The leader opens which-key as usual, whatever key it is.
         if key == self.session.keymap.leader {
             self.visual_count = 0;
@@ -625,13 +647,26 @@ impl Inbox {
                 forward: find.is_ascii_lowercase(),
                 till: find.eq_ignore_ascii_case(&'t'),
             }),
+            // Visual mode holds `Ctrl-w` itself, since `h`, `j`, `k`, `l`
+            // and `w` after it would otherwise move the head.
+            KeyId::Ctrl('w')
+                if keymap::match_seq(&self.session.keymap, &[key]) == SeqMatch::Prefix =>
+            {
+                Some(VisualPending::Window)
+            }
             _ => None,
         };
-        // The mouse has the selection until it lets go: no prefix waits.
-        if let Some(prefix) = prefix.filter(|_| !self.reader_selection.pressed()) {
-            self.visual_pending = prefix;
-            cx.notify();
-            return true;
+        // The mouse has the selection until it lets go: no prefix waits,
+        // and `Ctrl-w` starts no chord the next key would finish.
+        if let Some(prefix) = prefix {
+            if !self.reader_selection.pressed() {
+                self.visual_pending = prefix;
+                cx.notify();
+                return true;
+            }
+            if prefix == VisualPending::Window {
+                return true;
+            }
         }
         // `H`, `M` and `L`: a line on screen, already in view.
         if let KeyId::Char(place @ ('H' | 'M' | 'L')) = key {

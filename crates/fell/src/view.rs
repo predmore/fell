@@ -20281,6 +20281,109 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_w_from_visual_mode_moves_panes_and_drops_on_other_keys() {
+        use super::{BodyBlock, Pane, Rich};
+
+        let (mut app, inbox) = pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        let press = |app: &mut gpui::TestAppContext, key: &str, control: bool| {
+            inbox
+                .update(app, |inbox, window, cx| {
+                    let typed = (!control && key.chars().count() == 1).then(|| key.to_owned());
+                    inbox.on_key_down(
+                        &gpui::KeyDownEvent {
+                            keystroke: Keystroke {
+                                modifiers: Modifiers {
+                                    control,
+                                    ..Modifiers::default()
+                                },
+                                key: key.into(),
+                                key_char: typed,
+                            },
+                            is_held: false,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            draw(app);
+        };
+        let id = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = Rich::Plain;
+                message.body.blocks =
+                    vec![BodyBlock::Text("Ships on Monday from the harbour.".into())];
+                let id = message.id.clone();
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                cx.notify();
+                id
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, window, _| {
+                let everywhere = gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(10_000.), gpui::px(10_000.)),
+                };
+                assert!(inbox.reader_selection.start_visual(&id, everywhere));
+                inbox.reader_selection.visual_move(
+                    crate::render::SelectionMove::WordEnd,
+                    1,
+                    window,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        let state = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| {
+                    (
+                        inbox.session.pane,
+                        inbox.visual_pending.label(),
+                        inbox.reader_selection.visual().is_some(),
+                        inbox.reader_selection.text().map(|text| text.to_string()),
+                    )
+                })
+                .unwrap()
+        };
+        let ships = Some("Ships".to_owned());
+        // `Ctrl-w` waits and shows; `Esc` drops just the prefix.
+        press(&mut app, "w", true);
+        assert_eq!(
+            state(&mut app),
+            (Pane::Conversation, "^W", true, ships.clone())
+        );
+        press(&mut app, "escape", false);
+        assert_eq!(state(&mut app), (Pane::Conversation, "", true, ships));
+        // A key that isn't a pane move drops it and acts as usual: `e`
+        // moves the head, it isn't swallowed.
+        press(&mut app, "w", true);
+        press(&mut app, "e", false);
+        let ships_on = Some("Ships on".to_owned());
+        assert_eq!(
+            state(&mut app),
+            (Pane::Conversation, "", true, ships_on.clone())
+        );
+        // `Ctrl-w h` moves to the list; visual mode ends, the selection
+        // stays.
+        press(&mut app, "w", true);
+        press(&mut app, "h", false);
+        assert_eq!(state(&mut app), (Pane::List, "", false, ships_on));
+    }
+
+    #[test]
     fn a_reply_quotes_selected_text_only_from_its_own_message() {
         use super::{BodyBlock, Pane, Rich};
 
