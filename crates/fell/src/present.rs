@@ -1704,7 +1704,10 @@ mod tests {
             name_and_address(Some("Ada \"Countess\" L."), "ada@x.org"),
             "\"Ada \\\"Countess\\\" L.\" <ada@x.org>"
         );
-        assert_eq!(name_and_address(Some("ADA@x.org"), "ada@x.org"), "ada@x.org");
+        assert_eq!(
+            name_and_address(Some("ADA@x.org"), "ada@x.org"),
+            "ada@x.org"
+        );
         assert_eq!(
             name_and_address(Some("Jon\u{202e} Smith"), "jon@x.org"),
             "Jon Smith <jon@x.org>"

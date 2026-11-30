@@ -10,8 +10,8 @@ use gpui::{
 use super::{Inbox, Overlay, Pane, key_from};
 use crate::keymap::{self, Action, KeyId, SeqMatch};
 use crate::render::{
-    SelectionFind, SelectionMove as Move, SelectionObject, SelectionOnScreen, VisualKind,
-    VisualStart,
+    CopyTarget, SelectionFind, SelectionMove as Move, SelectionObject, SelectionOnScreen,
+    VisualKind, VisualStart,
 };
 
 /// Space kept between the visual head's line and the reader's edges.
@@ -210,6 +210,12 @@ impl Inbox {
             .group()
             .and_then(|group| self.selection_reply_key(group.as_ref(), note_visible))
             .map(|key| keymap::key_label(key, &self.session.keymap.leader_name));
+        let mut copy_rows = target
+            .copy
+            .as_ref()
+            .map_or_else(Vec::new, copy_rows)
+            .into_iter()
+            .map(|(name, item)| (name, None, item));
         let rows = [
             target.has_text.then(|| {
                 (
@@ -221,6 +227,8 @@ impl Inbox {
                     MenuItem::Copy,
                 )
             }),
+            copy_rows.next(),
+            copy_rows.next(),
             target
                 .link
                 .map(|link| ("Copy link", None, MenuItem::CopyLink(link))),
@@ -293,10 +301,39 @@ impl Inbox {
     }
 }
 
+/// What the menu offers for a person or the subject under the pointer: a
+/// person's address alone or with their name, as a To line takes it; the
+/// subject whole.
+fn copy_rows(target: &CopyTarget) -> Vec<(&'static str, MenuItem)> {
+    match target {
+        CopyTarget::Person { name, email } => {
+            let email = crate::present::display_safe(email);
+            let both = crate::present::name_and_address(name.as_deref(), &email);
+            vec![
+                (
+                    "Copy address",
+                    MenuItem::CopyText(email.clone(), format!("Copied {email}")),
+                ),
+                (
+                    "Copy name and address",
+                    MenuItem::CopyText(both.clone(), format!("Copied {both}")),
+                ),
+            ]
+        }
+        CopyTarget::Subject(_) => vec![(
+            "Copy subject",
+            MenuItem::CopyText(target.text(), target.notice()),
+        )],
+    }
+}
+
 /// A row of the right-click menu.
+#[derive(Debug, PartialEq)]
 enum MenuItem {
     Copy,
     CopyLink(std::sync::Arc<str>),
+    /// A person or the subject whole: the text, and the notice.
+    CopyText(String, String),
     Reply,
 }
 
@@ -305,6 +342,10 @@ impl Inbox {
         match item {
             MenuItem::Copy => {
                 self.copy_reader_selection(cx);
+            }
+            MenuItem::CopyText(text, notice) => {
+                self.reader_selection.close_menu();
+                self.copy_text(text.clone(), notice.clone(), cx);
             }
             MenuItem::CopyLink(link) => {
                 self.reader_selection.close_menu();
@@ -1203,5 +1244,43 @@ impl Inbox {
         if target != offset {
             self.glide_conversation(offset, target);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CopyTarget, MenuItem, copy_rows};
+
+    #[test]
+    fn a_person_offers_their_address_with_and_without_their_name() {
+        let rows = copy_rows(&CopyTarget::person(Some("Lovelace, Ada"), "ada@x.test"));
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Copy address",
+                    MenuItem::CopyText("ada@x.test".into(), "Copied ada@x.test".into())
+                ),
+                (
+                    "Copy name and address",
+                    MenuItem::CopyText(
+                        "\"Lovelace, Ada\" <ada@x.test>".into(),
+                        "Copied \"Lovelace, Ada\" <ada@x.test>".into()
+                    )
+                ),
+            ]
+        );
+        let nameless = copy_rows(&CopyTarget::person(None, "bo@x.test"));
+        assert_eq!(
+            nameless[1].1,
+            MenuItem::CopyText("bo@x.test".into(), "Copied bo@x.test".into())
+        );
+        assert_eq!(
+            copy_rows(&CopyTarget::subject("Tide\n report")),
+            [(
+                "Copy subject",
+                MenuItem::CopyText("Tide report".into(), "Copied subject".into())
+            )]
+        );
     }
 }

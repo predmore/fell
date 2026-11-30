@@ -24,6 +24,7 @@ pub(crate) use native::{
     header_subject, join_header_text, plain_text, reading_measure, selection_consumed_click,
     selection_group, selection_release, without_selection_scope,
 };
+pub(crate) use native::{COPY_SLOT_PX, CopyColors, CopyTarget, copy_region};
 pub(crate) use native::{RemoteImageFrame, RemotePictures, remote_image_sources};
 pub use theme::{Palette, ThemeKind};
 

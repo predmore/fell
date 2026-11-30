@@ -25,6 +25,7 @@ mod table_cache;
 pub(crate) use links::SnapshotOverlay;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
 pub(super) use select::Marker;
+pub(crate) use select::{COPY_SLOT_PX, CopyColors, CopyTarget, copy_region};
 pub(crate) use select::{
     Find as SelectionFind, HeaderField, HeaderPart, Lead, Move as SelectionMove,
     Object as SelectionObject, OnScreen as SelectionOnScreen, ReaderSelection,
