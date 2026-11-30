@@ -99,7 +99,7 @@ impl Inbox {
     }
 
     /// Copy the address of the message being read (or the thread's
-    /// latest, from the list): the header's address is not selectable.
+    /// latest, from the list), including when the address is clipped in the header.
     pub(super) fn copy_sender_address(&mut self, cx: &mut Context<Self>) {
         // The conversation on screen must be the selected row's, as for a
         // reply: right after a move it can still be the last one's.
@@ -1121,6 +1121,9 @@ impl Inbox {
     fn scroll_reader_with_head(&mut self, moved: gpui::Pixels, line: gpui::Bounds<gpui::Pixels>) {
         // The keys move the reader now: a held message landing lets go, as
         // it does when the reader pages.
+        if self.reader_selection.head_is_pinned() {
+            return;
+        }
         self.release_landing();
         let view = self.conv_scroll.bounds();
         let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
@@ -1157,6 +1160,10 @@ impl Inbox {
         line: gpui::Bounds<gpui::Pixels>,
         card_top: Option<gpui::Pixels>,
     ) {
+        let pinned = self.reader_selection.head_is_pinned();
+        if pinned && card_top.is_none() {
+            return;
+        }
         self.release_landing();
         let view = self.conv_scroll.bounds();
         let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
@@ -1167,10 +1174,16 @@ impl Inbox {
         } else {
             px(0.)
         };
-        if let Some(top) = card_top
-            && line.bottom() - top <= view.size.height
-        {
-            delta = delta.clamp(line.bottom() - view.bottom(), top - view.top());
+        if let Some(top) = card_top {
+            if pinned {
+                delta = if top < view.top() || top >= view.bottom() {
+                    top - view.top()
+                } else {
+                    px(0.)
+                };
+            } else if line.bottom() - top <= view.size.height {
+                delta = delta.clamp(line.bottom() - view.bottom(), top - view.top());
+            }
         }
         let offset = f32::from(self.conv_scroll.offset().y);
         let max = f32::from(self.conv_scroll.max_offset().height);

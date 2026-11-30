@@ -72,7 +72,9 @@ use crate::motion::{
 use crate::onboarding::Onboarding;
 use crate::present::{self, ConvMessage, Pane, Rich, ThreadRow, now_unix};
 use crate::reader_body_worker;
-use crate::render::reading_measure;
+use crate::render::{
+    HeaderField, HeaderPart, header_line, header_subject, reading_measure, swallows_click,
+};
 use crate::reply_check::{ReplyCheck, ReplyChecks};
 use crate::row_widths::{self, RowFrame, RowWidths};
 use crate::scroll_anchor::{
@@ -5549,6 +5551,9 @@ impl Inbox {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reader_selection.cancel_header_click() {
+            cx.notify();
+        }
         let started = Instant::now();
         self.web_mail.key_started(started);
         let key = key_from(&event.keystroke);
@@ -12282,7 +12287,23 @@ fn conversation(
             title.min(frame.account_opacity.unwrap_or(1.))
         })
     };
-    let render_title = |title: &str| {
+    let selection = frame
+        .selection
+        .clone()
+        .zip(frame.now)
+        .filter(|_| live.0 && scroll.is_some());
+    // The thread title precedes the focused card in reading order. A
+    // press on it takes the reader's keys and keeps the message cursor.
+    let title_message = shown.get(message_cursor);
+    let focus_title = title_message.filter(|_| selection.is_some()).map(|_| {
+        cx.listener(|inbox, _, window, cx| {
+            window.focus(&inbox.focus);
+            inbox.cancel_pending_keys(cx);
+            inbox.focus_message(inbox.session.message_cursor);
+            cx.notify();
+        })
+    });
+    let render_title = |title: &str, selectable: bool| {
         let title_width = columns.reflow.map_or(f32::INFINITY, |_| {
             let style = conversation_line_style(window, theme, px(theme.ui_px + 11.0));
             line_px_with_style(window, &style, title, FontWeight::BOLD).ceil() + 4.0
@@ -12292,10 +12313,16 @@ fn conversation(
                 width: columns.header.width.min(title_width),
                 ..columns.header
             },
-            |_, _active| {
-                let text = div().child(title.to_owned());
+            |_, active| {
+                let text = div().child(header_subject(
+                    title,
+                    mail_body::palette(theme),
+                    title_message
+                        .filter(|_| selectable && active)
+                        .map(|message| message.id.as_str()),
+                ));
                 #[cfg(test)]
-                let text = text.when(_active, |text| {
+                let text = text.when(active, |text| {
                     let title = title.to_owned();
                     text.on_children_prepainted(move |_, _, _| {
                         tests::READER_TITLES.with_borrow_mut(|drawn| drawn.push(title.clone()));
@@ -12463,23 +12490,11 @@ fn conversation(
             messages.push(closing.into_any_element());
         }
     }
-    div()
-        .id("conversation")
-        .relative()
-        .when(opacity < 1.0, |pane| pane.opacity(opacity))
-        .when(leaving.is_some(), |pane| pane.bg(rgb(theme.background)))
+    let content = div()
         .flex_1()
-        .min_w(px(0.))
-        .min_h(px(0.))
+        .min_h_0()
         .flex()
         .flex_col()
-        .overflow_hidden()
-        .border_l(px(CONVERSATION_RULE_PX))
-        .border_color(rgb(motion::mix(
-            theme.background,
-            theme.accent,
-            focus * (1.0 - columns.progress),
-        )))
         .when(!subject.is_empty(), |pane| {
             pane.child(
                 div()
@@ -12506,8 +12521,23 @@ fn conversation(
                                     Some((_, motion::SwapFrame::Arriving(alpha))) => (*alpha, None),
                                     None => (1., None),
                                 };
+                                let selectable = selection.is_some() && incoming > 0.;
+                                let incoming = div()
+                                    .opacity(incoming)
+                                    .child(render_title(&subject, selectable));
+                                let incoming = match title_message.filter(|_| selectable) {
+                                    Some(message) => crate::render::selection_group(
+                                        message.id.clone(),
+                                        incoming.into_any_element(),
+                                    )
+                                    .into_any_element(),
+                                    None => incoming.into_any_element(),
+                                };
                                 title
-                                    .child(div().opacity(incoming).child(render_title(&subject)))
+                                    .when_some(focus_title, |title, focus| {
+                                        title.on_mouse_down(MouseButton::Left, focus)
+                                    })
+                                    .child(incoming)
                                     .children(outgoing.map(|(old, alpha)| {
                                         div()
                                             .absolute()
@@ -12515,7 +12545,7 @@ fn conversation(
                                             .left(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
                                             .right(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
                                             .opacity(alpha)
-                                            .child(render_title(old))
+                                            .child(render_title(old, false))
                                     }))
                             }),
                     ),
@@ -12573,11 +12603,6 @@ fn conversation(
                         )
                     })
                     .map(IntoElement::into_any_element);
-                let selection = frame
-                    .selection
-                    .clone()
-                    .zip(frame.now)
-                    .filter(|_| live.0 && scroll.is_some());
                 let body = conversation_body(
                     note.into_iter().chain(messages),
                     scroll.clone(),
@@ -12598,20 +12623,6 @@ fn conversation(
                     arrival,
                     frame.frames.clone(),
                 );
-                let body = match selection {
-                    Some(((state, (color, head), motion), now)) => {
-                        crate::render::SelectionScope::new(
-                            state,
-                            body,
-                            (now, motion),
-                            color,
-                            scroll,
-                        )
-                        .head_color(head)
-                        .into_any_element()
-                    }
-                    None => body,
-                };
                 if let Some(opening) = opening {
                     div()
                         .relative()
@@ -12628,6 +12639,33 @@ fn conversation(
                 }
             }
         })
+        .into_any_element();
+    let content = match selection {
+        Some(((state, (color, head), motion), now)) => {
+            crate::render::SelectionScope::new(state, content, (now, motion), color, scroll)
+                .head_color(head)
+                .into_any_element()
+        }
+        None => content,
+    };
+    div()
+        .id("conversation")
+        .relative()
+        .when(opacity < 1.0, |pane| pane.opacity(opacity))
+        .when(leaving.is_some(), |pane| pane.bg(rgb(theme.background)))
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .border_l(px(CONVERSATION_RULE_PX))
+        .border_color(rgb(motion::mix(
+            theme.background,
+            theme.accent,
+            focus * (1.0 - columns.progress),
+        )))
+        .child(content)
         .when(retained, |pane| {
             pane.child(preview_shield(
                 theme,
@@ -13168,7 +13206,7 @@ fn expanded_header_widths(width: f32, fields: [f32; 4]) -> [f32; 4] {
 fn expanded_header_flow(
     columns: ReaderColumns,
     fields: [f32; 4],
-    mut layer: impl FnMut(f32) -> gpui::AnyElement,
+    layer: impl FnMut(f32, bool) -> gpui::AnyElement,
 ) -> gpui::AnyElement {
     // A header that fits both modes keeps one layer, just like a short subject.
     let full_width = fields.iter().sum::<f32>() + expanded_header_gaps(fields);
@@ -13177,7 +13215,7 @@ fn expanded_header_flow(
             width: columns.header.width.min(full_width),
             ..columns.header
         },
-        |width, _| layer(width),
+        layer,
     )
 }
 
@@ -13222,7 +13260,7 @@ struct WebHeaderAction {
 
 fn expanded_message_header(
     theme: &Theme,
-    (message, snoozed_folder): (&ConvMessage, bool),
+    (message, snoozed_folder, live): (&ConvMessage, bool, Live),
     columns: ReaderColumns,
     status: Option<ReaderStatusSlot<'_>>,
     marker: GroupingMarker<'_>,
@@ -13373,7 +13411,7 @@ fn expanded_message_header(
         clip_shaped(window, style, text, width.floor(), weight, Some(color))
             .filter(|line| !line.text.is_empty() && f32::from(line.width).ceil() <= width)
     };
-    let leading = expanded_header_flow(columns, widths, |width| {
+    let leading = expanded_header_flow(columns, widths, |width, active| {
         let layout = |wake: Option<&gpui::ShapedLine>| {
             let triage = triage_width(wake);
             expanded_header_widths(width, [widths[0], widths[1], triage, widths[3]])
@@ -13385,30 +13423,51 @@ fn expanded_message_header(
             full => short_wake().filter(fits).or(full),
         };
         let [sender_width, email_width, reserved_triage, _] = layout(wake.as_ref());
-        let email = clip_address(window, &style, &email, email_width.floor(), theme.dimmed, 1);
-        let sender = fit(
+        let fitted_email =
+            clip_address(window, &style, &email, email_width.floor(), theme.dimmed, 1);
+        let fitted_sender = fit(
             &sender_style,
             &sender,
             sender_width,
             FontWeight::SEMIBOLD,
             theme.foreground,
         );
-        div()
+        let row = div()
             .flex()
             .items_center()
             .gap(px(MESSAGE_HEADER_GAP_PX))
             .children(
-                [sender, email, wake]
-                    .into_iter()
-                    .flatten()
-                    .map(|line| paint_shaped_text(line, line_height, false)),
+                [
+                    (
+                        fitted_sender,
+                        sender.as_str(),
+                        "sender-name",
+                        HeaderPart::Sender,
+                    ),
+                    (
+                        fitted_email,
+                        email.as_str(),
+                        "sender-address",
+                        HeaderPart::SenderAddress,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(line, full, id, part)| {
+                    line.map(|line| {
+                        header_line(line, line_height).when(active && live.0, |line| {
+                            line.selectable(id.into(), part).full_text(full)
+                        })
+                    })
+                }),
             )
+            .children(wake.map(|line| paint_shaped_text(line, line_height, false)))
             .children(
                 mute_width
                     .filter(|_| reserved_triage >= mute_room)
                     .map(|width| mute_chip(theme, width, theme.dimmed)),
             )
-            .into_any_element()
+            .into_any_element();
+        crate::render::join_header_text(row)
     });
     let date = fit(
         &sender_style,
@@ -13517,7 +13576,7 @@ fn expanded_message(
         && session.search.is_none()
         && session.list_label.is_none();
     let dim = theme.dimmed;
-    div()
+    let card = div()
         .id(id)
         .px(px(MESSAGE_PAD_PX))
         .py(px(10.))
@@ -13553,7 +13612,7 @@ fn expanded_message(
         })
         .child(expanded_message_header(
             theme,
-            (message, snoozed_folder),
+            (message, snoozed_folder, live),
             columns,
             status.filter(|_| message.recipients.is_none()),
             marker,
@@ -13585,7 +13644,13 @@ fn expanded_message(
                         |(reader, _)| reader.recipients.contains(&message.id),
                     ),
                     frame.disclosures().recipients.get(&message.id).copied(),
-                    index,
+                    (
+                        index,
+                        &message.id,
+                        frame.selection.as_ref().is_some_and(|(selection, ..)| {
+                            selection.pending_header_click(&message.id)
+                        }),
+                    ),
                     columns.card.width,
                     &message.folders,
                     status,
@@ -13663,36 +13728,33 @@ fn expanded_message(
                 message,
                 columns,
                 frame,
-                selectable_body(
-                    &message.id,
-                    message_body(
-                        theme,
-                        message,
-                        FoldView {
-                            open: frame.leaving.as_ref().map_or_else(
-                                || session.is_open(&message.id),
-                                |(reader, _)| reader.quotes.contains(&message.id),
-                            ),
-                            columns,
-                            name_key: index
-                                == frame
-                                    .leaving
-                                    .as_ref()
-                                    .map_or(session.message_cursor, |(reader, _)| {
-                                        reader.layout.message_cursor
-                                    }),
-                            focused: cursor,
-                            fill,
-                            index,
-                            live: live.0,
-                            image_consent: frame.web_frame(&message.id).is_some_and(|frame| {
-                                frame.image_consent && !frame.native_caption_is_blocked()
-                            }),
-                        },
-                        frame,
-                        window,
-                        cx,
-                    ),
+                message_body(
+                    theme,
+                    message,
+                    FoldView {
+                        open: frame.leaving.as_ref().map_or_else(
+                            || session.is_open(&message.id),
+                            |(reader, _)| reader.quotes.contains(&message.id),
+                        ),
+                        columns,
+                        name_key: index
+                            == frame
+                                .leaving
+                                .as_ref()
+                                .map_or(session.message_cursor, |(reader, _)| {
+                                    reader.layout.message_cursor
+                                }),
+                        focused: cursor,
+                        fill,
+                        index,
+                        live: live.0,
+                        image_consent: frame.web_frame(&message.id).is_some_and(|frame| {
+                            frame.image_consent && !frame.native_caption_is_blocked()
+                        }),
+                    },
+                    frame,
+                    window,
+                    cx,
                 ),
             ))
         })
@@ -13726,12 +13788,8 @@ fn expanded_message(
                 )
             },
         )
-        .into_any_element()
-}
-
-/// A message body whose text selects as one message: a drag stays in it.
-fn selectable_body(id: &str, body: gpui::AnyElement) -> gpui::AnyElement {
-    crate::render::selection_group(id.to_owned(), body).into_any_element()
+        .into_any_element();
+    crate::render::selection_group(message.id.clone(), card).into_any_element()
 }
 
 /// The reader's selection highlight: the theme's selection colour, kept
@@ -14972,7 +15030,7 @@ fn recipient_lines(
     line: &present::RecipientLine,
     open: bool,
     reveal: Option<f32>,
-    index: usize,
+    (index, id, pressed): (usize, &str, bool),
     width: f32,
     folders: &[String],
     status: Option<ReaderStatusSlot<'_>>,
@@ -14980,15 +15038,50 @@ fn recipient_lines(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
-    let toggle = cx.listener(move |inbox, _, window, cx| {
-        if !inbox.search_conversation_live() {
+    let id = id.to_owned();
+    let toggle = cx.listener(move |inbox, event: &gpui::ClickEvent, window, cx| {
+        if !event.standard_click()
+            || swallows_click(event.click_count())
+            || !inbox.search_conversation_live()
+        {
             return;
         }
-        window.focus(&inbox.focus);
-        inbox.cancel_pending_keys(cx);
-        inbox.focus_message(index);
-        inbox.session.toggle_recipients(index);
-        cx.notify();
+        let pending = event
+            .mouse_position()
+            .and_then(|position| inbox.reader_selection.defer_header_click(position, window));
+        if let Some((pending, delay)) = pending {
+            // A click that immediately changed the row would remove the
+            // address before its second press could select the word.
+            let thread = inbox.open_thread.clone();
+            let id = id.clone();
+            let timer = cx.background_executor().timer(delay);
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                if pending.replace(false) {
+                    let _ = this.update(cx, |inbox, cx| {
+                        if inbox.open_thread == thread
+                            && inbox.session.pane == Pane::Conversation
+                            && inbox.session.overlay == Overlay::None
+                            && inbox.search_conversation_live()
+                            && inbox.session.recipients_are_open(&id) == open
+                            && let Some(index) = inbox
+                                .session
+                                .messages
+                                .iter()
+                                .position(|message| message.id == id && message.expanded)
+                        {
+                            inbox.session.toggle_recipients(index);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        } else {
+            inbox.session.toggle_recipients(index);
+            cx.notify();
+        }
     });
     let size = px(theme.ui_px - 1.0);
     let style = conversation_line_style(window, theme, size);
@@ -15013,25 +15106,41 @@ fn recipient_lines(
         .as_ref()
         .map_or(0., |line| f32::from(line.width).ceil() + GAP);
     let recipient_width = (width - occupied - folder_width).min(680.);
+    let height = style.line_height_in_pixels(window.rem_size());
+    let shaped = |text: &str| shape_ui_line(window, &style, text, FontWeight::NORMAL, None);
+    let recipient_text = |text: &str, part: Option<(ElementId, HeaderPart)>, round_width| {
+        shaped(text).map(|line| {
+            let line = header_line(line, height).inherit_style(round_width);
+            match part.filter(|_| live.0) {
+                Some((id, part)) => line.selectable(id, part),
+                None => line,
+            }
+        })
+    };
+    let selectable = |id: ElementId, text: &str, part| recipient_text(text, Some((id, part)), true);
     let details = || {
-        div()
+        let rows = div()
             .flex()
             .flex_col()
             .gap(px(2.))
             .children(line.groups.iter().map(|group| {
+                let field = HeaderField::recipient(group.label);
                 div()
+                    .id(group.label)
                     .flex()
                     .gap(px(space))
                     .child(
                         div()
                             .flex_shrink_0()
                             .text_color(rgb(theme.dimmed))
-                            .child(group.label),
+                            .children(selectable(
+                                "label".into(),
+                                group.label,
+                                HeaderPart::RecipientLabel(field),
+                            )),
                     )
                     .child({
-                        // Each person is one piece that never breaks, with
-                        // its comma attached, so a line never starts with an
-                        // address or a comma. The row wraps between pieces.
+                        // A person's name, address and comma wrap together.
                         let last = group.people.len().saturating_sub(1);
                         div()
                             .flex()
@@ -15042,64 +15151,137 @@ fn recipient_lines(
                             .text_color(rgb(theme.foreground))
                             .children(group.people.iter().enumerate().map(|(at, person)| {
                                 // The name leads; the address is quieter.
-                                let (name, address) = match person.find(" <") {
-                                    Some(split) => (&person[..split], &person[split..]),
-                                    None => (person.as_str(), ""),
-                                };
+                                let (name, address) = person
+                                    .split_once(" <")
+                                    .map_or((person.as_str(), ""), |(name, _)| {
+                                        (name, &person[name.len()..])
+                                    });
                                 let comma = if at < last { "," } else { "" };
                                 div()
+                                    .id(ElementId::named_usize("person", at))
                                     .flex()
                                     .min_w(px(0.))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
-                                    .child(name.to_string())
-                                    .child(
-                                        div()
-                                            .text_color(rgb(theme.dimmed))
-                                            .child(format!("{address}{comma}")),
-                                    )
+                                    .children(selectable(
+                                        "name".into(),
+                                        name,
+                                        HeaderPart::Recipient(field),
+                                    ))
+                                    .child(div().text_color(rgb(theme.dimmed)).children(
+                                        selectable(
+                                            "address".into(),
+                                            &format!("{address}{comma}"),
+                                            HeaderPart::RecipientAddress(field),
+                                        ),
+                                    ))
                             }))
-                            // One dim note ends the row. The line closes the
-                            // way it opened, so it names no key.
-                            .children({
-                                let note = group.only_you.then_some("only you");
-                                note.map(|note| {
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_color(rgb(theme.dimmed))
-                                        .child(note)
-                                })
-                            })
+                            .children(group.only_you.then(|| {
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_color(rgb(theme.dimmed))
+                                    .child("only you")
+                            }))
                     })
             }))
-            .into_any_element()
+            .into_any_element();
+        crate::render::join_header_text(rows)
     };
     let summary = || {
-        // Whole people only, measured like the thread list, so the count
-        // always matches the names on screen; the Bcc and key always show.
-        // Only a single name too long for the pane is cut, with an ellipsis.
-        // The text takes the box's colour, so hover reaches it.
+        // Keep the fitted summary's spaces and punctuation in the layout,
+        // with only the recipient fields participating in selection.
         let measure = |text: &str| line_px_with_style(window, &style, text, FontWeight::NORMAL);
-        let (names, tail, _) = present::fit_recipients(line, |names, tail| {
+        let (full_names, tail, hidden) = present::fit_recipients(line, |names, tail| {
             measure(names) + measure(tail) <= recipient_width
         });
         let names = clip_line(
             window,
             &style,
-            &names,
+            &full_names,
             (recipient_width - measure(&tail)).max(24.0),
             FontWeight::NORMAL,
         );
-        div()
+        let plain = |text: &str| recipient_text(text, None, false);
+        let mut summary = div()
             .flex()
             .min_w(px(0.))
             .text_color(rgb(theme.dimmed))
             .when(live.0, |names| {
                 names.hover(|style| style.text_color(rgb(theme.foreground)))
-            })
-            .child(div().whitespace_nowrap().child(names))
-            .child(div().flex_shrink_0().whitespace_nowrap().child(tail))
-            .into_any_element()
+            });
+        let mut shown = line
+            .names
+            .iter()
+            .map(|(_, names)| names.len())
+            .sum::<usize>()
+            - hidden;
+        let mut remaining = names.as_str();
+        for (label, people) in &line.names {
+            let take = shown.min(people.len());
+            if take == 0 || remaining.is_empty() {
+                break;
+            }
+            let bytes = label.len()
+                + 1
+                + 2 * (take - 1)
+                + people[..take].iter().map(String::len).sum::<usize>();
+            // Width fitting can clip the sole visible name with an ellipsis.
+            let separator = remaining
+                .get(bytes..)
+                .and_then(|rest| rest.strip_prefix(" · "));
+            let text = if separator.is_some() {
+                &remaining[..bytes]
+            } else {
+                remaining
+            };
+            let group = recipient_text(
+                text,
+                Some((
+                    ElementId::from((ElementId::from("recipient-summary"), *label)),
+                    HeaderPart::RecipientSummary(HeaderField::recipient(label)),
+                )),
+                false,
+            )
+            .map(|element| {
+                element.when(shown == 1 && names != full_names, |element| {
+                    element.full_text(&full_names)
+                })
+            });
+            summary = summary.children(group);
+            let Some(rest) = separator else {
+                break;
+            };
+            summary = summary.children(plain(" · "));
+            remaining = rest;
+            shown -= take;
+        }
+        if let Some((prefix, bcc)) = tail.split_once("bcc ") {
+            let count = line
+                .groups
+                .iter()
+                .find(|group| group.only_you)
+                .map_or(0, |group| group.people.len().saturating_sub(1));
+            let suffix = if count == 0 {
+                " · q".into()
+            } else {
+                format!(" +{count} · q")
+            };
+            let name = bcc.strip_suffix(&suffix).unwrap_or(bcc);
+            summary = summary
+                .children(plain(prefix))
+                .children(recipient_text(
+                    &format!("bcc {name}"),
+                    Some((
+                        "recipient-summary-bcc".into(),
+                        HeaderPart::RecipientSummary(HeaderField::Bcc),
+                    )),
+                    false,
+                ))
+                .children(plain(&suffix));
+        } else {
+            summary = summary.children(plain(&tail));
+        }
+        crate::render::join_header_text(summary.into_any_element())
     };
     div()
         .w(px(width))
@@ -15110,11 +15292,14 @@ fn recipient_lines(
                 .relative()
                 .child(
                     div()
+                        .id("recipient-disclosure")
                         .w(px(recipient_width))
-                        .when(live.0, |body| {
-                            body.cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, toggle)
+                        .when(pressed, |body| {
+                            // Immediate press feedback while the text can
+                            // still receive a second click.
+                            body.rounded(px(3.)).bg(rgba(theme.accent << 8 | 0x20))
                         })
+                        .when(live.0, |body| body.cursor_pointer().on_click(toggle))
                         .child(disclosure(recipient_width, open, reveal, summary, details)),
                 )
                 .children((folder.is_some() || status.is_some()).then(|| {
@@ -19840,6 +20025,451 @@ mod tests {
         (app, inbox, id)
     }
 
+    const HEADER_SUBJECT: &str = "Tide report";
+    const HEADER_BODY: &str = "The tide is rising.";
+    const RECIPIENT_ADDRESS: &str = " <beatrice@example.test>";
+
+    fn header_reader() -> (
+        gpui::TestAppContext,
+        gpui::WindowHandle<super::Inbox>,
+        String,
+    ) {
+        let (store, _) = super::StoreClient::spawn(
+            || (fell_core::Store::open_in_memory().unwrap(), ()),
+            futures::channel::mpsc::unbounded().0,
+        );
+        // The disclosure test parks to run its click timer. Keep a mailbox
+        // open or fetch reply from replacing the fixture while parked.
+        store.stop().unwrap().join().unwrap();
+        let (mut app, inbox) = pending_inbox_with_store(Some(store));
+        app.run_until_parked();
+        let id = inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.motion = super::InboxMotion::new(motion::Motion::new(false));
+                let mut message = inbox.session.messages.pop().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = super::Rich::Plain;
+                message.body.blocks = vec![super::BodyBlock::Text(HEADER_BODY.into())];
+                inbox.session.loading = false;
+                inbox.session.pane = super::Pane::Conversation;
+                inbox.session.message_cursor = 0;
+                inbox.session.threads[0].subject = HEADER_SUBJECT.into();
+                message.sender = "Ada Lovelace".into();
+                message.email = "ada@example.test".into();
+                message.recipients = Some(crate::present::RecipientLine {
+                    short: "to me".into(),
+                    hidden: 0,
+                    bcc: None,
+                    names: vec![("to", vec!["me".into()])],
+                    budget: 1,
+                    groups: vec![crate::present::RecipientGroup {
+                        label: "to",
+                        people: vec![format!("me{RECIPIENT_ADDRESS}")],
+                        only_you: false,
+                    }],
+                });
+                let id = message.id.clone();
+                inbox.session.set_messages(vec![message]);
+                inbox.settle_pending_bodies();
+                cx.notify();
+                id
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        (app, inbox, id)
+    }
+
+    fn draw_header_reader(app: &mut gpui::TestAppContext, inbox: gpui::WindowHandle<super::Inbox>) {
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        handle
+            .update(app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+    }
+
+    fn header_point(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        text: &str,
+        offset: usize,
+    ) -> gpui::Point<gpui::Pixels> {
+        inbox
+            .update(app, |inbox, window, _| {
+                inbox
+                    .reader_selection
+                    .point_in_text(text, offset, window)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing {text:?} from {:?}",
+                            inbox.reader_selection.leaf_texts()
+                        )
+                    })
+            })
+            .unwrap()
+    }
+
+    fn click_header(
+        visual: &mut gpui::VisualTestContext,
+        position: gpui::Point<gpui::Pixels>,
+        click_count: usize,
+    ) {
+        let button = gpui::MouseButton::Left;
+        visual.simulate_event(gpui::MouseDownEvent {
+            position,
+            button,
+            click_count,
+            ..Default::default()
+        });
+        visual.simulate_event(gpui::MouseUpEvent {
+            position,
+            button,
+            click_count,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn selecting_the_subject_keeps_the_focused_reply_target() {
+        let (mut app, inbox, current) = header_reader();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let mut earlier = inbox.session.messages[0].clone();
+                earlier.id = "earlier-message".into();
+                earlier.sender = "Earlier sender".into();
+                earlier.body.blocks = vec![super::BodyBlock::Text("Earlier message body.".into())];
+                inbox.session.messages.insert(0, earlier);
+                inbox.session.message_cursor = 1;
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+
+        let subject = header_point(&mut app, inbox, HEADER_SUBJECT, 2);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        click_header(&mut visual, subject, 3);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.reply_target().unwrap().id, current);
+                assert_eq!(
+                    inbox
+                        .reader_selection
+                        .group()
+                        .as_ref()
+                        .map(|id| id.as_str()),
+                    Some(current.as_str())
+                );
+            })
+            .unwrap();
+        let from = header_point(&mut app, inbox, HEADER_SUBJECT, 0)
+            + gpui::point(gpui::px(0.5), gpui::px(0.));
+        let to = header_point(&mut app, inbox, HEADER_BODY, HEADER_BODY.len());
+        let button = gpui::MouseButton::Left;
+        visual.simulate_mouse_down(from, button, Modifiers::default());
+        visual.simulate_mouse_move(to, button, Modifiers::default());
+        visual.simulate_mouse_up(to, button, Modifiers::default());
+        type_reader_keys(&mut app, inbox, "^c");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some(
+                "Tide report\nFrom: Ada Lovelace <ada@example.test>\nTo: me\n\nThe tide is rising."
+            )
+        );
+    }
+
+    #[test]
+    fn copying_a_whole_clipped_sender_field_keeps_the_full_address() {
+        let (mut app, inbox, _) = header_reader();
+        let email = format!("{}@example.test", "m".repeat(64));
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let message = &mut inbox.session.messages[0];
+                message.sender = "Ada".into();
+                message.email.clone_from(&email);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(
+                    inbox
+                        .reader_selection
+                        .leaf_texts()
+                        .iter()
+                        .any(|text| { text.contains('…') && text.ends_with("@example.test") })
+                );
+            })
+            .unwrap();
+
+        let sender = header_point(&mut app, inbox, "Ada", 1);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        click_header(&mut visual, sender, 3);
+        type_reader_keys(&mut app, inbox, "^c");
+        assert_eq!(clipboard_text(&app), Some(format!("From: Ada <{email}>")));
+    }
+
+    #[test]
+    fn message_header_drag_copies_through_the_body_and_sets_primary_selection() {
+        let (mut app, inbox, _) = header_reader();
+        let from = header_point(&mut app, inbox, HEADER_SUBJECT, 0)
+            + gpui::point(gpui::px(0.5), gpui::px(0.));
+        let to = header_point(&mut app, inbox, HEADER_BODY, HEADER_BODY.len());
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let button = gpui::MouseButton::Left;
+        visual.simulate_mouse_down(from, button, Modifiers::default());
+        visual.simulate_mouse_move(to, button, Modifiers::default());
+        visual.simulate_mouse_up(to, button, Modifiers::default());
+        let expected =
+            "Tide report\nFrom: Ada Lovelace <ada@example.test>\nTo: me\n\nThe tide is rising.";
+        assert_eq!(
+            visual
+                .update(|_, cx| cx.read_from_primary())
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(expected)
+        );
+        type_reader_keys(&mut app, inbox, "^c");
+        assert_eq!(clipboard_text(&app).as_deref(), Some(expected));
+
+        // The existing selection also drives the reader's Copy menu.
+        visual.simulate_mouse_down(from, gpui::MouseButton::Right, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.menu_open())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn recipient_clicks_expand_and_fold_but_double_click_selects_the_address() {
+        let (mut app, inbox, id) = header_reader();
+        let open = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| inbox.session.recipients_are_open(&id))
+                .unwrap()
+        };
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let wait_for_single_click = |app: &mut gpui::TestAppContext| {
+            app.executor()
+                .advance_clock(gpui::LINUX_DOUBLE_CLICK_INTERVAL);
+            app.executor().run_until_parked();
+            draw_header_reader(app, inbox);
+        };
+
+        let summary = header_point(&mut app, inbox, "to me", 4);
+        let button = gpui::MouseButton::Left;
+        let end =
+            header_point(&mut app, inbox, "to me", 0) + gpui::point(gpui::px(0.5), gpui::px(0.));
+        visual.simulate_mouse_down(summary, button, Modifiers::default());
+        visual.simulate_mouse_move(end, button, Modifiers::default());
+        visual.simulate_mouse_up(end, button, Modifiers::default());
+        wait_for_single_click(&mut app);
+        assert!(!open(&mut app));
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.is_active())
+                .unwrap()
+        );
+
+        visual.simulate_click(summary, Modifiers::default());
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox
+                    .reader_selection
+                    .pending_header_click(&id))
+                .unwrap()
+        );
+        wait_for_single_click(&mut app);
+        assert!(open(&mut app));
+
+        let address = header_point(&mut app, inbox, RECIPIENT_ADDRESS, 5);
+        visual.simulate_click(address, Modifiers::default());
+        click_header(&mut visual, address, 2);
+        wait_for_single_click(&mut app);
+        assert!(open(&mut app));
+        type_reader_keys(&mut app, inbox, "^c");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("beatrice"));
+
+        click_header(&mut visual, address, 3);
+        type_reader_keys(&mut app, inbox, "^c");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("To: me <beatrice@example.test>")
+        );
+
+        let body_end = header_point(&mut app, inbox, HEADER_BODY, HEADER_BODY.len());
+        visual.simulate_click(
+            body_end,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        type_reader_keys(&mut app, inbox, "^c");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("To: me <beatrice@example.test>\n\nThe tide is rising.")
+        );
+
+        visual.simulate_click(address, Modifiers::default());
+        wait_for_single_click(&mut app);
+        assert!(!open(&mut app));
+        assert_eq!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.text())
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_new_reader_gesture_cancels_the_pending_recipient_toggle() {
+        let (mut app, inbox, id) = header_reader();
+        let summary = header_point(&mut app, inbox, "to me", 4);
+        let body = header_point(&mut app, inbox, HEADER_BODY, 0);
+        let body_end = header_point(&mut app, inbox, HEADER_BODY, HEADER_BODY.len());
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let wait = |app: &mut gpui::TestAppContext| {
+            app.executor()
+                .advance_clock(gpui::LINUX_DOUBLE_CLICK_INTERVAL);
+            app.executor().run_until_parked();
+            draw_header_reader(app, inbox);
+            inbox
+                .update(app, |inbox, _, _| {
+                    assert!(!inbox.session.recipients_are_open(&id));
+                    assert!(!inbox.reader_selection.pending_header_click(&id));
+                })
+                .unwrap();
+        };
+
+        visual.simulate_click(summary, Modifiers::default());
+        visual.simulate_mouse_down(summary, gpui::MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(summary, gpui::MouseButton::Right, Modifiers::default());
+        wait(&mut app);
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.menu_open())
+                .unwrap()
+        );
+
+        // Dismiss the menu, then replace a pending click with a body drag.
+        type_reader_keys(&mut app, inbox, "^[");
+        visual.simulate_click(summary, Modifiers::default());
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox
+                    .reader_selection
+                    .pending_header_click(&id))
+                .unwrap()
+        );
+        let button = gpui::MouseButton::Left;
+        visual.simulate_mouse_down(
+            body + gpui::point(gpui::px(0.5), gpui::px(0.)),
+            button,
+            Modifiers::default(),
+        );
+        visual.simulate_mouse_move(body_end, button, Modifiers::default());
+        visual.simulate_mouse_up(body_end, button, Modifiers::default());
+        wait(&mut app);
+        assert_eq!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.text())
+                .unwrap()
+                .as_deref(),
+            Some(HEADER_BODY)
+        );
+    }
+
+    #[test]
+    fn line_visual_can_move_from_the_body_up_into_the_header() {
+        let (mut app, inbox, _) = header_reader();
+        let body = header_point(&mut app, inbox, HEADER_BODY, 5);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        visual.simulate_click(body, Modifiers::default());
+        type_reader_keys(&mut app, inbox, "V3ky");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some(
+                "Tide report\nFrom: Ada Lovelace <ada@example.test>\nTo: me\n\nThe tide is rising."
+            )
+        );
+    }
+
+    #[test]
+    fn moving_to_the_pinned_subject_keeps_scroll_and_gg_reveals_the_card() {
+        let (mut app, inbox, _) = header_reader();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let mut earlier = inbox.session.messages[0].clone();
+                earlier.id = "earlier-message".into();
+                earlier.sender = "Earlier sender".into();
+                earlier.body.blocks = vec![super::BodyBlock::Text(
+                    "Earlier line.\n".repeat(90).as_str().into(),
+                )];
+                inbox.session.messages[0].body.blocks = vec![super::BodyBlock::Text(
+                    "Later line.\n".repeat(150).as_str().into(),
+                )];
+                inbox.session.messages.insert(0, earlier);
+                inbox.session.message_cursor = 1;
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+
+        let sender = header_point(&mut app, inbox, "Ada Lovelace", 0);
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let scroll = &inbox.conv_scroll;
+                let delta = scroll.bounds().top() + gpui::px(96.) - sender.y;
+                scroll.set_offset(scroll.offset() + gpui::point(gpui::px(0.), delta));
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+
+        let sender = header_point(&mut app, inbox, "Ada Lovelace", 0);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        visual.simulate_click(
+            sender + gpui::point(gpui::px(0.5), gpui::px(0.)),
+            Modifiers::default(),
+        );
+        type_reader_keys(&mut app, inbox, "V");
+        let before = inbox
+            .update(&mut app, |inbox, _, _| inbox.conv_scroll.offset())
+            .unwrap();
+        assert!(before.y < gpui::px(-500.));
+        type_reader_keys(&mut app, inbox, "k");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.reader_selection.head_is_pinned());
+                assert_eq!(inbox.conv_scroll.offset(), before);
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "gg");
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                assert!(inbox.reader_selection.head_is_pinned());
+                assert_eq!(inbox.conv_scroll.offset(), before);
+                let scroll = &inbox.conv_scroll;
+                scroll.set_offset(before - gpui::point(gpui::px(0.), gpui::px(800.)));
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+
+        type_reader_keys(&mut app, inbox, "gg");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.reader_selection.head_is_pinned());
+                let scroll = &inbox.conv_scroll;
+                let top = scroll.bounds_for_item(1).unwrap().top() + scroll.offset().y;
+                assert!((top - scroll.bounds().top()).abs() <= gpui::px(1.));
+            })
+            .unwrap();
+    }
+
     /// Type `keys`, one keystroke per character, drawing after each as the
     /// app does. `^[`, `^f` and `^v` are Control keys.
     fn type_reader_keys(
@@ -19981,6 +20611,18 @@ mod tests {
         use crate::render::VisualKind;
 
         let (mut app, inbox, _) = visual_reader(&["One\nTwo\nThree\nFour"]);
+        // This fixture tests line numbers within a body with no header.
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.threads[0].subject.clear();
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.sender.clear();
+                message.email.clear();
+                message.recipients = None;
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
         type_reader_keys(&mut app, inbox, "v3g");
         inbox
             .update(&mut app, |inbox, _, _| {
@@ -22620,7 +23262,7 @@ mod tests {
             };
             let measure = |columns, fields| {
                 let mut layers = Vec::new();
-                expanded_header_flow(columns, fields, |width| {
+                expanded_header_flow(columns, fields, |width, _| {
                     layers.push(expanded_header_widths(width, fields));
                     div().into_any_element()
                 });
@@ -22696,7 +23338,7 @@ mod tests {
                     let header = window.with_text_style(text_style, |window| {
                         super::expanded_message_header(
                             &theme,
-                            (&message, false),
+                            (&message, false, super::Live(false)),
                             ReaderColumns::split(600., theme.ui_px),
                             None,
                             super::GroupingMarker::default(),

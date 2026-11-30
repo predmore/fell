@@ -15,7 +15,7 @@ use std::{
     ops::Range,
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use fell_core::compose::{QuoteBlock, QuoteLine};
@@ -33,6 +33,8 @@ use super::{LIST_BULLETS, PRE_CONTINUATION_PX, SOFT_HYPHEN, WrappedMail};
 use crate::motion::{self, Motion, Transition};
 
 mod block;
+mod header;
+pub(crate) use header::{HeaderField, HeaderPart, header_line};
 mod snapshot;
 mod text_motion;
 use block::Block;
@@ -83,6 +85,7 @@ pub(crate) struct TextCtx {
     /// The native reader can paint image chrome from a decorative cell.
     pub omit_from_quote: bool,
     pub code: bool,
+    pub header: Option<HeaderPart>,
 }
 
 impl TextCtx {
@@ -119,7 +122,13 @@ pub(crate) struct Piece<'a> {
 /// tab-separated and quoted lines start with `> `. A selection inside one
 /// paragraph copies just its characters.
 pub(crate) fn plain_text(pieces: &[Piece]) -> String {
-    if let [piece] = pieces {
+    copy_text(pieces, false)
+}
+
+fn copy_text(pieces: &[Piece], whole_line: bool) -> String {
+    if let [piece] = pieces
+        && !(whole_line && piece.ctx.header.is_some())
+    {
         return clean(piece.text, piece.range.clone(), piece.skip);
     }
     quote_lines_text(&selection_lines(pieces, false))
@@ -142,8 +151,34 @@ fn selection_lines(pieces: &[Piece], whole_selection: bool) -> Vec<QuoteLine> {
     }
     let mut lines: Vec<Line> = Vec::new();
     let mut previous_cell = None;
+    let mut previous_header = None;
     for (at, piece) in pieces.iter().enumerate() {
         let ctx = piece.ctx;
+        if let Some(header) = ctx.header {
+            // An endpoint on the next field's first caret adds no text.
+            if !piece.range.is_empty() {
+                let same_field = previous_header == Some(header.field());
+                if !same_field {
+                    lines.push(Line {
+                        quote: 0,
+                        indent: 0,
+                        text: String::new(),
+                    });
+                }
+                let text = clean(piece.text, piece.range.clone(), piece.skip);
+                header.append(
+                    &mut lines.last_mut().expect("a header line was started").text,
+                    &text,
+                    &piece.range,
+                    piece.text.len(),
+                    same_field,
+                );
+                previous_header = Some(header.field());
+                previous_cell = None;
+            }
+            continue;
+        }
+        let after_header = previous_header.take().is_some();
         let indent = 2 * usize::from(ctx.list);
         let line = |indent| Line {
             quote: ctx.quote,
@@ -164,7 +199,7 @@ fn selection_lines(pieces: &[Piece], whole_selection: bool) -> Vec<QuoteLine> {
                 ((row, column), (next_row, next_column))
             });
         previous_cell = ctx.cell;
-        if at == 0 {
+        if lines.is_empty() {
             lines.push(line(0));
         } else if let Some(((row, column), (next_row, next_column))) = cells {
             // A line has one quote depth: text quoted at another depth in
@@ -189,7 +224,8 @@ fn selection_lines(pieces: &[Piece], whole_selection: bool) -> Vec<QuoteLine> {
                     .extend(std::iter::repeat_n('\t', next_column as usize));
             }
         } else {
-            match ctx.lead {
+            let lead = if after_header { Lead::Block } else { ctx.lead };
+            match lead {
                 Lead::Block => {
                     let quote = lines.last().map_or(0, |line| line.quote).min(ctx.quote);
                     lines.push(Line {
@@ -601,19 +637,25 @@ pub(super) enum Lines {
         font: gpui::Font,
         font_size: Pixels,
     },
+    Header {
+        layout: Arc<LineLayout>,
+        full_text: Option<SharedString>,
+    },
     Snapshot(SnapshotLayout),
 }
 
-enum Shaped {
+enum Shaped<'a> {
     Mail(gpui::WrappedLine),
     Pre(gpui::ShapedLine),
+    Header(&'a LineLayout, &'a str),
 }
 
-impl Shaped {
+impl Shaped<'_> {
     fn layout(&self) -> &LineLayout {
         match self {
             Self::Mail(line) => &line.unwrapped_layout,
             Self::Pre(line) => line,
+            Self::Header(layout, _) => layout,
         }
     }
 
@@ -622,6 +664,7 @@ impl Shaped {
         match self {
             Self::Mail(line) => &line.text,
             Self::Pre(line) => &line.text,
+            Self::Header(_, text) => text,
         }
     }
 }
@@ -653,6 +696,26 @@ pub(super) struct LeafParts {
 }
 
 impl Leaf {
+    fn pinned(&self) -> bool {
+        self.ctx.header.map(HeaderPart::field) == Some(HeaderField::Subject)
+    }
+
+    fn copy_piece(&self, range: Range<usize>) -> Piece<'_> {
+        let (text, range) = match &self.lines {
+            Lines::Header {
+                full_text: Some(full),
+                ..
+            } if range == (0..self.text.len()) => (full.as_str(), 0..full.len()),
+            _ => (self.text.as_str(), range),
+        };
+        Piece {
+            text,
+            range,
+            ctx: self.ctx,
+            skip: &self.skip,
+        }
+    }
+
     /// Text drawn natively, as lines the keyboard can walk. A web view's
     /// snapshot text selects with the mouse only.
     fn keyed(&self) -> bool {
@@ -665,7 +728,7 @@ impl Leaf {
             Lines::Pre { rows, .. } => rows.len(),
             // Snapshot text has no lines of its own here: as one line, so
             // anything asking for lines gets an answer rather than a panic.
-            Lines::Snapshot(_) => 1,
+            Lines::Header { .. } | Lines::Snapshot(_) => 1,
         }
     }
 
@@ -673,7 +736,7 @@ impl Leaf {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines[line].range.clone(),
             Lines::Pre { rows, .. } => rows[line].0.clone(),
-            Lines::Snapshot(_) => 0..self.text.len(),
+            Lines::Header { .. } | Lines::Snapshot(_) => 0..self.text.len(),
         }
     }
 
@@ -687,7 +750,7 @@ impl Leaf {
                 .lines
                 .partition_point(|line| line.range.start <= offset),
             Lines::Pre { rows, .. } => rows.partition_point(|(range, _)| range.start <= offset),
-            Lines::Snapshot(_) => 1,
+            Lines::Header { .. } | Lines::Snapshot(_) => 1,
         }
         .saturating_sub(1);
         (line, self.line_range(line))
@@ -704,10 +767,14 @@ impl Leaf {
     }
 
     fn rtl(&self) -> bool {
-        matches!(self.lines, Lines::Mail { rtl: true, .. })
+        match &self.lines {
+            Lines::Mail { rtl, .. } => *rtl,
+            Lines::Header { .. } => super::is_right_to_left(&self.text),
+            _ => false,
+        }
     }
 
-    fn shape(&self, line: usize, window: &Window) -> (Shaped, Point<Pixels>) {
+    fn shape(&self, line: usize, window: &Window) -> (Shaped<'_>, Point<Pixels>) {
         let top = self.bounds.top() + self.line_height * line as f32;
         match &self.lines {
             Lines::Mail {
@@ -748,6 +815,10 @@ impl Leaf {
                     };
                 (Shaped::Pre(shaped), point(x, top))
             }
+            Lines::Header { layout, .. } => (
+                Shaped::Header(layout, &self.text),
+                point(self.bounds.left(), top),
+            ),
             Lines::Snapshot(_) => unreachable!("snapshot uses measured rectangles"),
         }
     }
@@ -812,7 +883,11 @@ impl Leaf {
             self.rtl(),
         );
         let snap = |visible: usize| {
-            let byte = source_offset(source, visible);
+            let byte = if matches!(self.lines, Lines::Header { .. }) {
+                visible.min(source.len())
+            } else {
+                source_offset(source, visible)
+            };
             range.start + grapheme_floor(source, byte)
         };
         let under = snap(hit.under)
@@ -940,6 +1015,11 @@ struct GapPress {
     anchored: bool,
 }
 
+struct PendingTextClick {
+    group: Option<SharedString>,
+    active: Rc<Cell<bool>>,
+}
+
 struct NonText {
     bounds: Bounds<Pixels>,
     /// Index of the following text leaf in document order.
@@ -990,6 +1070,8 @@ struct State {
     arrive: bool,
     leave: Option<(Selection, f32, Option<Block>)>,
     press: Option<Press>,
+    pending_text_click: Option<PendingTextClick>,
+    last_left_press: Option<Instant>,
     pointer: Option<Point<Pixels>>,
     menu: Option<Menu>,
     menu_leaving: Option<(MenuTarget, f32, Option<Transition>)>,
@@ -1074,11 +1156,63 @@ impl ReaderSelection {
         state.scoped = false;
     }
 
+    /// Defer a disclosure click on text until the multi-click window
+    /// closes. The deadline is measured from the first press, like GPUI's.
+    pub(crate) fn defer_header_click(
+        &self,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> Option<(Rc<Cell<bool>>, Duration)> {
+        let mut state = self.0.borrow_mut();
+        let at = state.leaf_at(position, window)?;
+        state.leaves[at].ctx.header?;
+        let elapsed = state.last_left_press?.elapsed();
+        let delay = gpui::LINUX_DOUBLE_CLICK_INTERVAL.saturating_sub(elapsed);
+        if delay.is_zero() {
+            return None;
+        }
+        let active = Rc::new(Cell::new(true));
+        state.pending_text_click = Some(PendingTextClick {
+            group: state.leaves[at].group.clone(),
+            active: active.clone(),
+        });
+        Some((active, delay))
+    }
+
+    pub(crate) fn pending_header_click(&self, group: &str) -> bool {
+        self.0
+            .borrow()
+            .pending_text_click
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.active.get()
+                    && pending
+                        .group
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == group)
+            })
+    }
+
+    /// A keyboard action supersedes an outstanding disclosure click.
+    pub(crate) fn cancel_header_click(&self) -> bool {
+        self.0.borrow_mut().cancel_header_click()
+    }
+
     /// The selected text, as it would be copied.
     pub(crate) fn text(&self) -> Option<String> {
+        let whole_line = self
+            .0
+            .borrow()
+            .current
+            .as_ref()
+            .is_some_and(|selection| matches!(selection.unit, Unit::Line | Unit::Paragraph));
         self.with_pieces(
             |pieces| {
-                let text = plain_text(pieces);
+                let text = if whole_line {
+                    copy_text(pieces, true)
+                } else {
+                    plain_text(pieces)
+                };
                 (!text.is_empty()).then_some(text)
             },
             Block::text,
@@ -1101,17 +1235,18 @@ impl ReaderSelection {
             return None;
         }
         let mut pieces = Vec::new();
+        let group = &state.leaves[first].group;
         for (at, leaf) in state.leaves.iter().enumerate().take(last + 1).skip(first) {
+            // The pinned subject can precede other messages before the
+            // card it belongs to. Copy only leaves of its own message.
+            if &leaf.group != group {
+                continue;
+            }
             let from = if at == first { start } else { 0 };
             let to = if at == last { end } else { leaf.text.len() };
             match &leaf.lines {
                 Lines::Snapshot(layout) => pieces.extend(layout.pieces(from..to)),
-                _ => pieces.push(Piece {
-                    text: &leaf.text,
-                    range: from..to,
-                    ctx: leaf.ctx,
-                    skip: &leaf.skip,
-                }),
+                _ => pieces.push(leaf.copy_piece(from..to)),
             }
         }
         Some(span(&pieces))
@@ -1230,6 +1365,7 @@ impl ReaderSelection {
         state.leaving_block = None;
         state.leave = None;
         state.press = None;
+        state.cancel_header_click();
         state.menu = None;
         state.menu_leaving = None;
         state.visual = None;
@@ -1311,6 +1447,26 @@ impl ReaderSelection {
     }
 }
 
+#[cfg(test)]
+impl ReaderSelection {
+    pub(crate) fn point_in_text(
+        &self,
+        text: &str,
+        offset: usize,
+        window: &Window,
+    ) -> Option<Point<Pixels>> {
+        let state = self.0.borrow();
+        let leaf = state
+            .leaves
+            .iter()
+            .find(|leaf| leaf.text.as_str() == text)?;
+        let (row, range) = leaf.line_of(offset);
+        let (shaped, origin) = leaf.shape(row, window);
+        let x = shaped.layout().x_for_index(offset - range.start);
+        Some(point(origin.x + x, origin.y + leaf.line_height / 2.))
+    }
+}
+
 impl State {
     fn close_menu(&mut self) {
         if let Some(menu) = self.menu.take() {
@@ -1335,12 +1491,16 @@ impl State {
         let a0 = self.resolve(&selection.anchor.0)?;
         let a1 = self.resolve(&selection.anchor.1)?;
         let head = self.resolve(&selection.head)?;
+        let group = &self.leaves[a0.0].group;
+        if self.leaves[a1.0].group != *group || self.leaves[head.0].group != *group {
+            return None;
+        }
         // Whole lines: from the line at one end to the line at the other,
         // whichever way round and wherever in their lines the ends are.
         if selection.unit == Unit::Line {
             let (first, last) = (a0.min(head), a1.max(head));
-            let mut start = self.leaves[first.0].source_line(first.1).start;
-            let mut end = self.leaves[last.0].source_line(last.1).end;
+            let (first_at, mut start) = self.widen(first, Unit::Line, true);
+            let (last_at, mut end) = self.widen(last, Unit::Line, false);
             // A blank last line is its hard break, as Vim yanks it. At the
             // end of the text it has none: alone, it takes the one before.
             if self.leaves[last.0].source_line(last.1).is_empty() {
@@ -1350,7 +1510,7 @@ impl State {
                     start = start.saturating_sub(1);
                 }
             }
-            return Some(((first.0, start), (last.0, end)));
+            return Some(((first_at, start), (last_at, end)));
         }
         let (start, (last, end)) = if head < a0 {
             (self.widen(head, selection.unit, true), a1)
@@ -1381,7 +1541,35 @@ impl State {
 
     /// A point moved out to the start or end of its word or paragraph.
     fn widen(&self, (at, offset): (usize, usize), unit: Unit, start: bool) -> (usize, usize) {
-        let text = &self.leaves[at].text;
+        let leaf = &self.leaves[at];
+        let text = &leaf.text;
+        if matches!(unit, Unit::Line | Unit::Paragraph)
+            && let Some(header) = leaf.ctx.header
+        {
+            let same = |other: &Leaf| {
+                other.group == leaf.group
+                    && other.ctx.header.map(HeaderPart::field) == Some(header.field())
+            };
+            let edge = if start {
+                self.leaves[..at]
+                    .iter()
+                    .rposition(|other| !same(other))
+                    .map_or(0, |edge| edge + 1)
+            } else {
+                at + self.leaves[at + 1..]
+                    .iter()
+                    .take_while(|other| same(other))
+                    .count()
+            };
+            return (
+                edge,
+                if start {
+                    0
+                } else {
+                    self.leaves[edge].text.len()
+                },
+            );
+        }
         let range = match unit {
             Unit::Char | Unit::Block => return (at, offset),
             Unit::Word => {
@@ -1464,7 +1652,18 @@ impl State {
         keyed: bool,
         window: &Window,
     ) -> Option<(usize, LineHit)> {
-        let at = self.nearest(position, group, keyed)?;
+        // A pinned subject can sit over the geometry of a scrolled-out
+        // line. Its visible hitbox takes precedence over that geometry.
+        let title_hit = self.leaves.first().is_some_and(|leaf| {
+            leaf.pinned()
+                && group.is_none_or(|group| leaf.group.as_ref() == Some(group))
+                && leaf.on_text(position, window)
+        });
+        let at = if title_hit {
+            0
+        } else {
+            self.nearest(position, group, keyed)?
+        };
         Some((at, self.leaves[at].hit(position, window)))
     }
 
@@ -1488,7 +1687,17 @@ impl State {
         self.current = Some(selection);
     }
 
+    fn cancel_header_click(&mut self) -> bool {
+        self.pending_text_click
+            .take()
+            .is_some_and(|pending| pending.active.replace(false))
+    }
+
     fn press(&mut self, event: &MouseDownEvent, window: &Window) {
+        // A new gesture owns the row, including a drag from another leaf
+        // or a click on a control before a disclosure timer has elapsed.
+        self.cancel_header_click();
+        self.last_left_press = Some(Instant::now());
         DRAGGED.set(false);
         self.close_menu();
         // Visual mode stays on through a press: a drag replaces its
@@ -1545,8 +1754,9 @@ impl State {
                     .filter(|current| !keyed && current.unit == Unit::Line)
                     .and_then(|current| self.resolve(&current.anchor.0))
                     .map(|(leaf, offset)| {
-                        let line = self.leaves[leaf].source_line(offset);
-                        (self.point(leaf, line.start), self.point(leaf, line.end))
+                        let start = self.widen((leaf, offset), Unit::Line, true);
+                        let end = self.widen((leaf, offset), Unit::Line, false);
+                        (self.point(start.0, start.1), self.point(end.0, end.1))
                     });
                 if let Some(current) = self.current.as_mut() {
                     current.head = head;
@@ -1638,7 +1848,15 @@ impl State {
             });
             return;
         }
-        let anchor = (self.point(at, range.start), self.point(at, range.end));
+        let (from, to) = if unit == Unit::Paragraph && self.leaves[at].ctx.header.is_some() {
+            (
+                self.widen((at, hit.under), unit, true),
+                self.widen((at, hit.under), unit, false),
+            )
+        } else {
+            ((at, range.start), (at, range.end))
+        };
+        let anchor = (self.point(from.0, from.1), self.point(to.0, to.1));
         self.clear_for_replacement();
         self.select(Selection {
             head: anchor.1.clone(),
@@ -1708,6 +1926,8 @@ impl State {
         let height = lower.bounds.top() - top;
         (upper.keyed()
             && lower.keyed()
+            && upper.ctx.header.is_none()
+            && lower.ctx.header.is_none()
             && upper.group == lower.group
             && right > left
             && height > px(0.)
@@ -1983,7 +2203,7 @@ impl State {
             let drawn = self
                 .leaves
                 .iter()
-                .any(|leaf| leaf.group.as_ref() == Some(&group));
+                .any(|leaf| leaf.group.as_ref() == Some(&group) && leaf.ctx.header.is_none());
             if drawn || waited >= VISUAL_WAIT_FRAMES {
                 let started = self.begin_visual(&group, viewport, start);
                 self.visual_missed = (!started).then_some(start);
@@ -2020,6 +2240,69 @@ impl State {
                 .is_some_and(|(_, _, fade)| fade.running(now))
     }
 
+    fn paint_header_joins(&self, leaves: Range<usize>, window: &mut Window) {
+        let current = self
+            .current
+            .as_ref()
+            .filter(|selection| selection.unit != Unit::Block)
+            .and(self.current_span)
+            .map(|span| {
+                (
+                    span,
+                    motion::progress(
+                        self.arriving.as_ref(),
+                        self.now.unwrap_or_else(Instant::now),
+                    ),
+                )
+            });
+        let leaving = self
+            .leaving
+            .as_ref()
+            .filter(|(selection, _, _)| selection.unit != Unit::Block)
+            .and_then(|(_, shown, fade)| {
+                Some((self.leaving_span?, *shown * fade.remaining(self.now?)))
+            });
+        for (((first, from), (last, to)), alpha) in [leaving, current].into_iter().flatten() {
+            if alpha <= 0. {
+                continue;
+            }
+            let color = gpui::Hsla::from(gpui::rgb(self.color)).opacity(alpha);
+            let group = &self.leaves[first].group;
+            let covered = leaves.start.max(first)..leaves.end.min(last + 1);
+            for at in covered.start..covered.end.saturating_sub(1) {
+                let before = &self.leaves[at];
+                let after = &self.leaves[at + 1];
+                if &before.group != group
+                    || &after.group != group
+                    || before.ctx.header.map(HeaderPart::field)
+                        != after.ctx.header.map(HeaderPart::field)
+                    || (at + 1 == last && to == 0)
+                    || (at == first && (from == before.text.len() || from > 0 && before.rtl()))
+                    || (at + 1 == last && to < after.text.len() && after.rtl())
+                {
+                    continue;
+                }
+                let Lines::Header { layout, .. } = &before.lines else {
+                    continue;
+                };
+                let top = before.bounds.top().max(after.bounds.top());
+                let bottom = before.bounds.bottom().min(after.bounds.bottom());
+                let left = before.bounds.left() + layout.width;
+                let right = after.bounds.left();
+                if top < bottom && left < right {
+                    window.paint_quad(gpui::fill(
+                        Bounds {
+                            origin: point(left, top),
+                            size: size(right - left, bottom - top),
+                        },
+                        color,
+                    ));
+                }
+            }
+            header::paint_wrapped_joins(self, covered, ((first, from), (last, to)), color, window);
+        }
+    }
+
     /// The ranges of leaf `at` to highlight this frame, with their opacity.
     fn highlight(&self, at: usize) -> SmallVec<[HighlightLayer; 2]> {
         let now = self.now.unwrap_or_else(Instant::now);
@@ -2041,7 +2324,7 @@ impl State {
                 let Some(((first, start), (last, end))) = span else {
                     return;
                 };
-                if at < first || at > last {
+                if at < first || at > last || self.leaves[at].group != self.leaves[first].group {
                     return;
                 }
                 let from = if at == first { start } else { 0 };
@@ -2303,7 +2586,11 @@ impl Highlight {
             .then(|| Self {
                 layers,
                 color: state.color,
-                tail: font_size * 0.3,
+                tail: if state.leaves[index].ctx.header.is_some() {
+                    px(0.)
+                } else {
+                    font_size * 0.3
+                },
                 head,
                 head_color: state.head_color,
             })
@@ -2458,7 +2745,7 @@ impl Highlight {
                     window.paint_quad(gpui::fill(rect, color));
                 }
             }
-            if range.end > line.end && range.start <= line.end {
+            if self.tail > px(0.) && range.end > line.end && range.start <= line.end {
                 let width = layout.map_or(px(0.), |layout| layout.width);
                 let x = if rtl {
                     origin.x - self.tail
@@ -2599,6 +2886,7 @@ pub(super) fn register_link(
 
 enum RegionKind {
     Message(SharedString),
+    HeaderRow,
     NonText,
 }
 
@@ -2613,6 +2901,15 @@ pub(crate) fn group(id: impl Into<SharedString>, child: AnyElement) -> Region {
         kind: RegionKind::Message(id.into()),
         child,
     }
+}
+
+/// Paint continuous selection across the layout gaps of a header row.
+pub(crate) fn join_header_text(child: AnyElement) -> AnyElement {
+    Region {
+        kind: RegionKind::HeaderRow,
+        child,
+    }
+    .into_any_element()
 }
 
 /// Mark the occupied space between text leaves without registering text.
@@ -2634,7 +2931,7 @@ impl IntoElement for Region {
 
 impl Element for Region {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = Option<Range<usize>>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -2662,12 +2959,17 @@ impl Element for Region {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Self::PrepaintState {
         let child = &mut self.child;
         let active = ACTIVE.with_borrow(|active| active.as_ref().map(|(state, _)| state.clone()));
         match (&self.kind, active) {
             (RegionKind::Message(id), Some(state)) => {
                 with_active(&state, Some(id.clone()), || child.prepaint(window, cx));
+            }
+            (RegionKind::HeaderRow, Some(state)) => {
+                let first = state.0.borrow().leaves.len();
+                child.prepaint(window, cx);
+                return Some(first..state.0.borrow().leaves.len());
             }
             (RegionKind::NonText, Some(state)) => {
                 let bounds = bounds.intersect(&window.content_mask().bounds);
@@ -2682,6 +2984,7 @@ impl Element for Region {
                 child.prepaint(window, cx);
             }
         }
+        None
     }
 
     fn paint(
@@ -2690,11 +2993,21 @@ impl Element for Region {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        _: &mut (),
+        leaves: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
         self.child.paint(window, cx);
+        if let Some(leaves) = leaves {
+            ACTIVE.with_borrow(|active| {
+                if let Some((selection, _)) = active.as_ref() {
+                    selection
+                        .0
+                        .borrow()
+                        .paint_header_joins(leaves.clone(), window);
+                }
+            });
+        }
     }
 }
 
@@ -2805,7 +3118,11 @@ impl Element for Scope {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.state.0.borrow_mut().settle(window, hitbox.bounds);
+        let viewport = self
+            .scroll
+            .as_ref()
+            .map_or(hitbox.bounds, ScrollHandle::bounds);
+        self.state.0.borrow_mut().settle(window, viewport);
         let child = &mut self.child;
         with_active(&self.state, None, || child.paint(window, cx));
         let dragging = {
@@ -2815,7 +3132,7 @@ impl Element for Scope {
         if dragging {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
             if let Some(scroll) = &self.scroll {
-                self.edge_scroll(scroll, hitbox.bounds, window);
+                self.edge_scroll(scroll, viewport, window);
             }
         } else {
             for arrow in arrows {
@@ -2841,6 +3158,7 @@ impl Element for Scope {
                     if state.press.is_some() {
                         return;
                     }
+                    let canceled = state.cancel_header_click();
                     // Nothing selected: the word under the pointer is, as
                     // in other text views, and the menu acts on it.
                     if !state.has_text() {
@@ -2853,7 +3171,8 @@ impl Element for Scope {
                         .rev()
                         .find(|(hitbox, _)| hitbox.is_hovered(window))
                         .map(|(_, target)| target.clone());
-                    if has_text || link.is_some() {
+                    let show_menu = has_text || link.is_some();
+                    if show_menu {
                         state.menu = Some(Menu {
                             target: MenuTarget {
                                 at: event.position,
@@ -2865,6 +3184,8 @@ impl Element for Scope {
                             hovered: None,
                         });
                         state.menu_leaving = None;
+                    }
+                    if show_menu || canceled {
                         window.refresh();
                     }
                 }
@@ -2911,9 +3232,18 @@ impl Scope {
     fn edge_scroll(&self, scroll: &ScrollHandle, bounds: Bounds<Pixels>, window: &mut Window) {
         const EDGE: f32 = 12.;
         const MAX_STEP: f32 = 40.;
-        let Some(pointer) = self.state.0.borrow().pointer else {
+        let state = self.state.0.borrow();
+        let Some(pointer) = state.pointer else {
             return;
         };
+        if let (Some(title), Some(press)) = (state.leaves.first(), state.press.as_ref())
+            && title.pinned()
+            && title.group == press.group
+            && title.bounds.contains(&pointer)
+        {
+            return;
+        }
+        drop(state);
         let above = f32::from(bounds.top() - pointer.y) + EDGE;
         let below = f32::from(pointer.y - bounds.bottom()) + EDGE;
         let step = if above > 0. {

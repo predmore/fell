@@ -36,6 +36,47 @@ fn one_paragraph_copies_its_characters_without_soft_hyphens() {
 }
 
 #[test]
+fn header_copy_keeps_fields_together_and_leaves_space_before_the_body() {
+    use HeaderField::{Bcc, Cc, To};
+    use HeaderPart::{Recipient, RecipientAddress, RecipientLabel, RecipientSummary};
+
+    let header = |text: &'static str, part: HeaderPart| piece(text, 0..text.len(), part.context());
+    let pieces = [
+        header("Tide report", HeaderPart::Subject),
+        header("Ada Lovelace", HeaderPart::Sender),
+        header("ada@example.test", HeaderPart::SenderAddress),
+        header("to", RecipientLabel(To)),
+        header("Beatrice", Recipient(To)),
+        header(" <beatrice@example.test>,", RecipientAddress(To)),
+        header("Lin", Recipient(To)),
+        header(" <lin@example.test>", RecipientAddress(To)),
+        header("cc Sam", RecipientSummary(Cc)),
+        header("bcc Riya", RecipientSummary(Bcc)),
+        piece(
+            "The tide is rising.",
+            0.."The tide is rising.".len(),
+            TextCtx {
+                lead: Lead::Line,
+                ..TextCtx::default()
+            },
+        ),
+    ];
+    assert_eq!(
+        plain_text(&pieces),
+        "Tide report\nFrom: Ada Lovelace <ada@example.test>\nTo: Beatrice <beatrice@example.test>, Lin <lin@example.test>\nCc: Sam\nBcc: Riya\n\nThe tide is rising."
+    );
+    assert_eq!(plain_text(&pieces[2..3]), "ada@example.test");
+    assert_eq!(copy_text(&pieces[2..3], true), "From: ada@example.test");
+    assert_eq!(copy_text(&pieces[8..9], true), "Cc: Sam");
+
+    let empty = piece("to", 0..0, RecipientLabel(To).context());
+    assert_eq!(
+        plain_text(&[pieces[1].clone(), pieces[2].clone(), empty]),
+        "From: Ada Lovelace <ada@example.test>"
+    );
+}
+
+#[test]
 fn paragraphs_lists_quotes_and_cells_keep_their_structure() {
     let bullet = |list: u8| TextCtx {
         list,

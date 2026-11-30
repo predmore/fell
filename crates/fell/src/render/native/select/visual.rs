@@ -577,7 +577,7 @@ impl ReaderSelection {
         let mut extent: Option<(Pixels, Pixels)> = None;
         for leaf in state.siblings(at) {
             let leaf = &state.leaves[leaf];
-            if leaf.line_count() == 0 {
+            if leaf.pinned() || leaf.line_count() == 0 {
                 continue;
             }
             let first_top = leaf.bounds.top();
@@ -618,6 +618,15 @@ impl ReaderSelection {
     /// Where the head's line is on screen, to keep it in view.
     pub(crate) fn head_line(&self) -> Option<Bounds<Pixels>> {
         self.0.borrow().head_line()
+    }
+
+    pub(crate) fn head_is_pinned(&self) -> bool {
+        let state = self.0.borrow();
+        state
+            .current
+            .as_ref()
+            .and_then(|current| state.resolve(&current.head))
+            .is_some_and(|(at, _)| state.leaves[at].pinned())
     }
 }
 
@@ -812,7 +821,8 @@ impl State {
             if !ours.contains(&at) {
                 return None;
             }
-            if top < viewport.bottom() && top + leaf.line_height > viewport.top() {
+            if leaf.pinned() || (top < viewport.bottom() && top + leaf.line_height > viewport.top())
+            {
                 // A caret past the text's last character is on it.
                 return Some((at, offset.min(last_char(&leaf.text))));
             }
@@ -845,10 +855,16 @@ impl State {
         // The first of its lines the viewport shows any of, as the reader
         // counts a line visible. Scrolled away from all of them, the
         // nearest line, which the reader then glides into view.
-        let in_view = ours.iter().copied().find(|&at| {
-            let bounds = self.leaves[at].bounds;
-            bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom()
-        });
+        let visible = |at: usize| {
+            let leaf = &self.leaves[at];
+            let bounds = leaf.bounds;
+            !leaf.pinned() && bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom()
+        };
+        let in_view = ours
+            .iter()
+            .copied()
+            .find(|&at| self.leaves[at].ctx.header.is_none() && visible(at))
+            .or_else(|| ours.iter().copied().find(|&at| visible(at)));
         let (at, line) = match in_view {
             Some(at) => {
                 let leaf = &self.leaves[at];
@@ -1361,6 +1377,7 @@ impl State {
             // first) screen line.
             let edge = leaf.line_of(if down { line.end } else { line.start }).0;
             let bottom = leaf.bounds.top() + leaf.line_height * (edge + 1) as f32;
+            let pinned = leaf.pinned();
             let geometry = layout.get_or_insert_with(|| VerticalLayout::new(self, at));
             // Going down, a source line that starts beside this one (a
             // wrapped cell in the same table row) is not below it: look
@@ -1377,7 +1394,7 @@ impl State {
                 loop {
                     let first = leaf.line_of(source.start).0;
                     let top = leaf.bounds.top() + leaf.line_height * first as f32;
-                    if !down || top >= bottom - px(1.) {
+                    if !down || pinned || top >= bottom - px(1.) {
                         found = Some((next, source.clone()));
                         break;
                     }
@@ -1445,8 +1462,16 @@ impl State {
     fn to_line(&self, at: usize, number: usize) -> Option<(usize, usize)> {
         let siblings = self.siblings(at);
         let mut left = number.max(1) - 1;
+        let mut previous_field = None;
         for &leaf in &siblings {
-            let text = &self.leaves[leaf].text;
+            let current = &self.leaves[leaf];
+            let field = current.ctx.header.map(HeaderPart::field);
+            if std::mem::replace(&mut previous_field, field)
+                .is_some_and(|previous| field == Some(previous))
+            {
+                continue;
+            }
+            let text = &current.text;
             let lines = source_line_count(text);
             if left < lines {
                 let start = match left {
@@ -1593,10 +1618,16 @@ impl State {
         let target = top + distance;
         let down = distance > px(0.);
         let siblings = self.siblings(at);
+        let siblings = || {
+            siblings
+                .iter()
+                .copied()
+                .filter(|&at| !self.leaves[at].pinned())
+        };
         let along = |y: Pixels| if down { y } else { -y };
         let mut reached: Option<Pixels> = None;
         let mut edge: Option<Pixels> = None;
-        for &other in &siblings {
+        for other in siblings() {
             let leaf = &self.leaves[other];
             for index in 0..leaf.line_count() {
                 let y = leaf.bounds.top() + leaf.line_height * index as f32;
@@ -1612,8 +1643,7 @@ impl State {
         // Pick the row before the column. A line in a staggered table cell
         // can be just short of the page target and still belong to that row.
         let row = reached.or(edge)?;
-        let (leaf, index, _) = siblings
-            .into_iter()
+        let (leaf, index, _) = siblings()
             .filter_map(|at| {
                 let leaf = &self.leaves[at];
                 let index =
@@ -1789,13 +1819,21 @@ type RowSpans = SmallVec<[(Pixels, Pixels); 4]>;
 
 struct VerticalLayout {
     siblings: LineBands,
+    title: Option<usize>,
     cells: HashMap<TableCell, LineBands>,
     columns: HashMap<(u32, u32), LineBands>,
 }
 
 impl VerticalLayout {
     fn new(state: &State, at: usize) -> Self {
-        let siblings = state.siblings(at);
+        let mut siblings = state.siblings(at);
+        let title = siblings
+            .first()
+            .copied()
+            .filter(|&at| state.leaves[at].pinned());
+        if title.is_some() {
+            siblings.remove(0);
+        }
         let mut cells: HashMap<TableCell, CellLeaves> = HashMap::new();
         for &at in &siblings {
             if let Some(cell) = state.leaves[at].ctx.cell {
@@ -1834,6 +1872,7 @@ impl VerticalLayout {
         }
         Self {
             siblings: LineBands::new(siblings, state),
+            title,
             cells: cells
                 .into_iter()
                 .filter(|(_, leaves)| leaves.len() > 1)
@@ -1857,6 +1896,20 @@ impl VerticalLayout {
         let from = &state.leaves[at];
         let top = from.bounds.top() + from.line_height * line as f32;
         let bounds = (top, top + from.line_height);
+        if from.pinned() {
+            if down && line + 1 < from.line_count() {
+                return Some((at, line + 1));
+            }
+            if !down {
+                return line.checked_sub(1).map(|line| (at, line));
+            }
+            // The title stays above the message in reading order even if
+            // scrolling has moved the sender above it on screen.
+            let first = self.siblings.bands.first()?.first;
+            return self
+                .siblings
+                .nearest(state, at, (first, first), true, goal, |_| true);
+        }
         let find = |bands: &LineBands| bands.nearest(state, at, bounds, down, goal, |_| true);
         if let Some(cell @ (table, row, column)) = from.ctx.cell {
             // Finish the cell, then stay in its column if it is a grid.
@@ -1876,6 +1929,9 @@ impl VerticalLayout {
                 return Some(next);
             }
         }
-        find(&self.siblings)
+        find(&self.siblings).or_else(|| {
+            let title = self.title.filter(|_| !down)?;
+            Some((title, state.leaves[title].line_count().saturating_sub(1)))
+        })
     }
 }
