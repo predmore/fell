@@ -1245,6 +1245,133 @@ fn whole_lines_ending_on_a_blank_line_keep_its_break() {
 }
 
 #[test]
+fn words_and_words_of_anything_but_blanks_cross_elements() {
+    let (_app, mut window, state) = reader("<p>Don't stop, e.g. now.</p><p>Next-door line.</p>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::WordNext, 2);
+    assert_eq!(
+        head_of(&state),
+        (0, "Don'".len()),
+        "Vim stops at the apostrophe"
+    );
+    moved(&mut window, &state, Move::LineStart, 1);
+    moved(&mut window, &state, Move::BigNext, 3);
+    assert_eq!(head_of(&state), (0, "Don't stop, e.g. ".len()));
+    moved(&mut window, &state, Move::BigNext, 1);
+    assert_eq!(head_of(&state), (1, 0));
+    moved(&mut window, &state, Move::BigEnd, 1);
+    assert_eq!(head_of(&state), (1, "Next-door".len() - 1));
+    moved(&mut window, &state, Move::WordEndBack, 1);
+    assert_eq!(head_of(&state), (1, "Next".len()), "the end of the hyphen");
+    moved(&mut window, &state, Move::BigEndBack, 1);
+    assert_eq!(head_of(&state), (0, "Don't stop, e.g. now".len()));
+    moved(&mut window, &state, Move::BigBack, 2);
+    assert_eq!(head_of(&state), (0, "Don't stop, ".len()));
+}
+
+#[test]
+fn sentences_step_through_elements_with_counts() {
+    let (_app, mut window, state) = reader("<p>One here. Two there! Three?</p><p>Four. Five.</p>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::SentenceNext, 1);
+    assert_eq!(head_of(&state), (0, "One here. ".len()));
+    moved(&mut window, &state, Move::SentenceNext, 2);
+    assert_eq!(head_of(&state), (1, 0));
+    // Past the last sentence, the message's end, as Vim goes to the end.
+    moved(&mut window, &state, Move::SentenceNext, 9);
+    assert_eq!(head_of(&state), (1, "Four. Five".len()));
+    moved(&mut window, &state, Move::Right, 2);
+    // `(` from inside a sentence goes to its start first.
+    moved(&mut window, &state, Move::SentenceBack, 1);
+    assert_eq!(head_of(&state), (1, "Four. ".len()));
+    moved(&mut window, &state, Move::SentenceBack, 2);
+    assert_eq!(head_of(&state), (0, "One here. Two there! ".len()));
+    moved(&mut window, &state, Move::SentenceBack, 99);
+    assert_eq!(head_of(&state), (0, 0));
+}
+
+#[test]
+fn finds_stay_on_the_source_line_and_repeat_both_ways() {
+    let (_app, mut window, state) = reader("<pre>a,b,c,d\nx,y</pre>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    let find = |target, forward, till| {
+        Move::Find(Find {
+            target,
+            forward,
+            till,
+        })
+    };
+    moved(&mut window, &state, find(',', true, false), 2);
+    assert_eq!(head_of(&state), (0, 3));
+    moved(&mut window, &state, Move::RepeatFind { reverse: false }, 1);
+    assert_eq!(head_of(&state), (0, 5));
+    // Nothing more on the line: the head stays, as in Vim.
+    moved(&mut window, &state, Move::RepeatFind { reverse: false }, 1);
+    assert_eq!(head_of(&state), (0, 5));
+    moved(&mut window, &state, Move::RepeatFind { reverse: true }, 1);
+    assert_eq!(head_of(&state), (0, 3));
+    moved(&mut window, &state, find(',', false, true), 1);
+    assert_eq!(head_of(&state), (0, 2));
+    // `;` after `T,` looks past the comma right beside the head.
+    moved(&mut window, &state, Move::RepeatFind { reverse: false }, 1);
+    assert_eq!(head_of(&state), (0, 2));
+    assert_eq!(state.text().as_deref(), Some("a,b"));
+}
+
+#[test]
+fn percent_matches_brackets_and_a_count_goes_that_far_through() {
+    let text = "call(a, [b]) {\n  c\n}\nfour\nfive";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::MatchBracket, 1);
+    assert_eq!(head_of(&state).1, text.find(')').unwrap());
+    moved(&mut window, &state, Move::MatchBracket, 1);
+    assert_eq!(head_of(&state).1, text.find('(').unwrap());
+    moved(&mut window, &state, Move::Right, 8);
+    moved(&mut window, &state, Move::MatchBracket, 1);
+    assert_eq!(head_of(&state).1, text.find('}').unwrap());
+    // `60%` of five lines is line 3.
+    moved(&mut window, &state, Move::Percent, 60);
+    assert_eq!(head_of(&state).1, text.find('}').unwrap());
+    moved(&mut window, &state, Move::Percent, 100);
+    assert_eq!(head_of(&state).1, text.find("five").unwrap());
+}
+
+#[test]
+fn h_m_and_l_take_lines_on_screen_with_counts() {
+    let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+    let (_app, mut window, state) = reader(&format!("<pre>{}</pre>", lines.join("\n")));
+    redraw(&mut window);
+    let leaf = leaf_bounds(&state)[0];
+    let line_height = state.0.borrow().leaves[0].line_height;
+    // A viewport showing lines 5 to 14 whole, and part of line 4.
+    let viewport = Bounds {
+        origin: point(px(0.), leaf.top() + line_height * 3.5),
+        size: gpui::size(px(4000.), line_height * 10.6),
+    };
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    let line_of = |state: &ReaderSelection| {
+        let (_, offset) = head_of(state);
+        lines.join("\n")[..offset].matches('\n').count() + 1
+    };
+    state.visual_on_screen(OnScreen::Top, 1, viewport);
+    assert_eq!(line_of(&state), 5);
+    state.visual_on_screen(OnScreen::Top, 3, viewport);
+    assert_eq!(line_of(&state), 7);
+    state.visual_on_screen(OnScreen::Bottom, 1, viewport);
+    assert_eq!(line_of(&state), 14);
+    state.visual_on_screen(OnScreen::Bottom, 99, viewport);
+    assert_eq!(line_of(&state), 5);
+    state.visual_on_screen(OnScreen::Middle, 1, viewport);
+    assert_eq!(line_of(&state), 9);
+}
+
+#[test]
 fn gv_with_nothing_to_reselect_is_a_miss() {
     let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
     assert!(!state.start_visual_as("message", whole(), VisualStart::Reselect));

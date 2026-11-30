@@ -9,7 +9,9 @@ use gpui::{
 
 use super::{Inbox, Overlay, Pane, key_from};
 use crate::keymap::{self, Action, KeyId, SeqMatch};
-use crate::render::{SelectionMove as Move, VisualKind, VisualStart};
+use crate::render::{
+    SelectionFind, SelectionMove as Move, SelectionOnScreen, VisualKind, VisualStart,
+};
 
 /// Space kept between the visual head's line and the reader's edges.
 const REVEAL_MARGIN_PX: f32 = 48.;
@@ -332,8 +334,10 @@ pub(crate) fn menu_text(theme: &crate::theme::Theme, hovered: bool) -> (u32, u32
 pub(super) enum VisualPending {
     #[default]
     None,
-    /// `g`: `gg`, `gj`, `gk`, `g0`, `g$`, `g_` and `gv`.
+    /// `g`: `gg`, `gj`, `gk`, `g0`, `g$`, `g_`, `ge`, `gE` and `gv`.
     G,
+    /// `f`, `F`, `t` or `T`, waiting for its character.
+    Find { forward: bool, till: bool },
 }
 
 impl VisualPending {
@@ -342,6 +346,22 @@ impl VisualPending {
         match self {
             Self::None => "",
             Self::G => "g",
+            Self::Find {
+                forward: true,
+                till: false,
+            } => "f",
+            Self::Find {
+                forward: false,
+                till: false,
+            } => "F",
+            Self::Find {
+                forward: true,
+                till: true,
+            } => "t",
+            Self::Find {
+                forward: false,
+                till: true,
+            } => "T",
         }
     }
 }
@@ -494,6 +514,36 @@ impl Inbox {
             cx.notify();
             return true;
         };
+        // A find takes the next character as typed, before the leader or
+        // any binding: `f` then Space finds a space. `Esc` drops it.
+        if let VisualPending::Find { forward, till } = pending {
+            let count = std::mem::take(&mut self.visual_count).max(1);
+            let typed = event
+                .keystroke
+                .key_char
+                .as_deref()
+                .filter(|_| !modifiers.control && !modifiers.platform)
+                .and_then(|typed| {
+                    let mut chars = typed.chars();
+                    chars.next().filter(|_| chars.next().is_none())
+                })
+                .filter(|ch| !ch.is_control());
+            let target = typed.or(match key {
+                KeyId::Char(target) => Some(target),
+                KeyId::Space => Some(' '),
+                _ => None,
+            });
+            if let Some(target) = target {
+                let find = SelectionFind {
+                    target,
+                    forward,
+                    till,
+                };
+                self.visual_motion(Move::Find(find), count, window);
+            }
+            cx.notify();
+            return true;
+        }
         // The leader opens which-key as usual, whatever key it is.
         if key == self.session.keymap.leader {
             self.visual_count = 0;
@@ -516,6 +566,8 @@ impl Inbox {
                 KeyId::Char('0') | KeyId::Home => Some(Move::ScreenLineStart),
                 KeyId::Char('$') | KeyId::End => Some(Move::ScreenLineEnd),
                 KeyId::Char('_') => Some(Move::LastNonBlank),
+                KeyId::Char('e') => Some(Move::WordEndBack),
+                KeyId::Char('E') => Some(Move::BigEndBack),
                 KeyId::Char('v') => {
                     self.reselect_in_visual(cx);
                     None
@@ -533,19 +585,56 @@ impl Inbox {
             cx.notify();
             return true;
         }
-        if key == KeyId::Char('g') {
-            // The count waits with it, for `5gg` and `3gj`.
-            self.visual_pending = VisualPending::G;
+        let prefix = match key {
+            // The count waits with it, for `5gg`, `3gj` and `2fe`.
+            KeyId::Char('g') => Some(VisualPending::G),
+            KeyId::Char(find @ ('f' | 'F' | 't' | 'T')) => Some(VisualPending::Find {
+                forward: find.is_ascii_lowercase(),
+                till: find.eq_ignore_ascii_case(&'t'),
+            }),
+            _ => None,
+        };
+        if let Some(prefix) = prefix {
+            self.visual_pending = prefix;
             cx.notify();
             return true;
         }
-        // Half a page, as the reader pages: the head moves that far on
-        // screen and the reader scrolls with it, so the head keeps its row.
-        if let KeyId::Ctrl(half @ ('d' | 'u')) = key {
+        // `H`, `M` and `L`: a line on screen, already in view.
+        if let KeyId::Char(place @ ('H' | 'M' | 'L')) = key {
             self.visual_count = 0;
+            let place = match place {
+                'H' => SelectionOnScreen::Top,
+                'M' => SelectionOnScreen::Middle,
+                _ => SelectionOnScreen::Bottom,
+            };
+            let viewport = self.conv_scroll.bounds();
+            self.reader_selection
+                .visual_on_screen(place, count, viewport);
+            cx.notify();
+            return true;
+        }
+        // Half a page (`Ctrl-d`, `Ctrl-u`), as the reader pages, or a whole
+        // one less two lines (`Ctrl-f`, `Ctrl-b`), as Vim does: the head
+        // moves that far on screen and the reader scrolls with it, so the
+        // head keeps its row.
+        if let KeyId::Ctrl(page @ ('d' | 'u' | 'f' | 'b')) = key {
+            self.visual_count = 0;
+            let height = self.conv_scroll.bounds().size.height;
             let pages = count.min(MAX_VISUAL_PAGES) as f32;
-            let half_page = self.conv_scroll.bounds().size.height / 2. * pages;
-            let distance = if half == 'd' { half_page } else { -half_page };
+            let step = if matches!(page, 'd' | 'u') {
+                height / 2.
+            } else {
+                let line = self
+                    .reader_selection
+                    .head_line()
+                    .map_or(px(0.), |line| line.size.height);
+                (height - line * 2.).max(height / 2.)
+            };
+            let distance = if matches!(page, 'd' | 'f') {
+                step * pages
+            } else {
+                -(step * pages)
+            };
             if let Some((before, after)) = self.reader_selection.visual_page(distance, window) {
                 self.scroll_reader_with_head(after.top() - before.top(), after);
             }
@@ -571,6 +660,15 @@ impl Inbox {
             KeyId::Char('w') => Some(Move::WordNext),
             KeyId::Char('b') => Some(Move::WordBack),
             KeyId::Char('e') => Some(Move::WordEnd),
+            KeyId::Char('W') => Some(Move::BigNext),
+            KeyId::Char('B') => Some(Move::BigBack),
+            KeyId::Char('E') => Some(Move::BigEnd),
+            KeyId::Char(')') => Some(Move::SentenceNext),
+            KeyId::Char('(') => Some(Move::SentenceBack),
+            KeyId::Char(';') => Some(Move::RepeatFind { reverse: false }),
+            KeyId::Char(',') => Some(Move::RepeatFind { reverse: true }),
+            KeyId::Char('%') if counted.is_some() => Some(Move::Percent),
+            KeyId::Char('%') => Some(Move::MatchBracket),
             KeyId::Char('j') | KeyId::Down => Some(Move::Down),
             KeyId::Char('k') | KeyId::Up => Some(Move::Up),
             KeyId::Char('0') | KeyId::Home => Some(Move::LineStart),

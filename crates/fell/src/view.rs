@@ -19950,6 +19950,40 @@ mod tests {
     }
 
     #[test]
+    fn reader_visual_finds_words_sentences_and_brackets_through_the_keymap() {
+        let (mut app, inbox, _) =
+            visual_reader(&["Ships (on Monday) from the harbour. Then lunch, maybe."]);
+        // `f` waits for its character, and the status shows it.
+        type_reader_keys(&mut app, inbox, "v2f");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.visual_pending.label(), "f");
+                assert_eq!(inbox.visual_count, 2);
+            })
+            .unwrap();
+        // `2fo`: the second "o".
+        type_reader_keys(&mut app, inbox, "oy");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("Ships (on Mo"));
+        type_reader_keys(&mut app, inbox, "vt(;y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("Ships "));
+        type_reader_keys(&mut app, inbox, "v%y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("Ships (on Monday)"));
+        type_reader_keys(&mut app, inbox, "v)y");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("Ships (on Monday) from the harbour. T")
+        );
+        type_reader_keys(&mut app, inbox, "v3Wgey");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("Ships (on Monday)"));
+        // In visual mode `f` finds; it does not forward the message.
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.overlay, super::Overlay::None);
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn capital_v_in_the_list_still_selects_a_range_of_conversations() {
         let (mut app, inbox, _) = visual_reader(&["Ships on Monday."]);
         inbox

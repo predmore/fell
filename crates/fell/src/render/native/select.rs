@@ -32,6 +32,7 @@ use super::{LIST_BULLETS, PRE_CONTINUATION_PX, SOFT_HYPHEN, WrappedMail};
 use crate::motion::{self, Motion, Transition};
 
 mod snapshot;
+mod text_motion;
 pub(super) use snapshot::SnapshotLayout;
 
 /// How a leaf joins the text copied before it.
@@ -971,6 +972,8 @@ struct State {
     visual: Option<visual::Visual>,
     /// The selection visual mode last left, for `gv`.
     last_visual: Option<visual::LastVisual>,
+    /// The last `f`, `F`, `t` or `T`, for `;` and `,`.
+    last_find: Option<visual::Find>,
     /// `v` before the reader drew: start in this message once it is drawn,
     /// and the frames waited for it.
     visual_request: Option<(SharedString, u8, visual::VisualStart)>,
@@ -2734,7 +2737,7 @@ fn write_primary(state: &ReaderSelection, cx: &mut App) {
 }
 
 mod visual;
-pub(crate) use visual::{Move, VisualKind, VisualStart};
+pub(crate) use visual::{Find, Move, OnScreen, VisualKind, VisualStart};
 
 #[cfg(test)]
 mod tests;

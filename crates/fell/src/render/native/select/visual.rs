@@ -7,6 +7,7 @@
 //! onto: `j`, `k`, `0`, `^`, `$`, `g_`, `{count}G` and `V` work on source
 //! lines, and `gj`, `gk`, `g0`, `g$` and paging on screen lines.
 
+use super::text_motion::{self, word_stops};
 use super::*;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -41,6 +42,22 @@ impl Visual {
     }
 }
 
+/// A character find: `f` (forward), `F`, `t` (till, forward) or `T`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Find {
+    pub target: char,
+    pub forward: bool,
+    pub till: bool,
+}
+
+/// `H`, `M` and `L`: a line of the message on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnScreen {
+    Top,
+    Middle,
+    Bottom,
+}
+
 /// The selection visual mode last left, for `gv`.
 #[derive(Clone, Debug)]
 pub(crate) struct LastVisual {
@@ -53,9 +70,29 @@ pub(crate) struct LastVisual {
 pub(crate) enum Move {
     Left,
     Right,
+    /// `w`, `b`, `e` and `ge`.
     WordNext,
     WordBack,
     WordEnd,
+    WordEndBack,
+    /// `W`, `B`, `E` and `gE`: WORDs, runs of anything but blanks.
+    BigNext,
+    BigBack,
+    BigEnd,
+    BigEndBack,
+    /// `)` and `(`: the next sentence's start, or this one's.
+    SentenceNext,
+    SentenceBack,
+    /// `f`, `F`, `t` and `T` with their character, on the source line.
+    Find(Find),
+    /// `;` and, reversed, `,`: the last find again.
+    RepeatFind {
+        reverse: bool,
+    },
+    /// `%`: the bracket matching the next one on the line.
+    MatchBracket,
+    /// `{count}%`: the line that far through the message.
+    Percent,
     /// `j`: the next source line.
     Down,
     /// `k`: the source line before.
@@ -128,25 +165,6 @@ pub(super) fn first_non_blank(text: &str, line: Range<usize>) -> usize {
     } else {
         line_last(text, line)
     }
-}
-
-/// Word starts or the starts of their last graphemes, skipping spaces.
-fn word_stops(text: &str, ends: bool) -> impl Iterator<Item = usize> + '_ {
-    let mut graphemes = text.grapheme_indices(true).peekable();
-    let mut last = 0;
-    text.split_word_bound_indices()
-        .filter(|(_, word)| !word.trim().is_empty())
-        .map(move |(at, word)| {
-            if !ends {
-                return at;
-            }
-            // Advance the grapheme iterator alongside the word iterator.
-            // Repeated backward probes can rescan a run of flag characters.
-            while let Some((index, _)) = graphemes.next_if(|&(index, _)| index < at + word.len()) {
-                last = index;
-            }
-            last
-        })
 }
 
 /// The middle of the glyph for byte `index` of a shaped line. In
@@ -270,6 +288,8 @@ impl ReaderSelection {
         if state.press.is_some() {
             return None;
         }
+        // A motion that cannot move keeps the column, as in Vim.
+        let goal_before = state.visual;
         if let Some(visual) = state.visual.as_mut() {
             match motion {
                 Move::Down | Move::Up => {}
@@ -292,9 +312,42 @@ impl ReaderSelection {
             .current
             .as_ref()
             .and_then(|current| state.resolve(&current.head))?;
+        let start = head;
         head = match motion {
-            Move::WordNext | Move::WordBack | Move::WordEnd => {
-                state.move_words(head, motion, count)
+            Move::WordNext
+            | Move::WordBack
+            | Move::WordEnd
+            | Move::WordEndBack
+            | Move::BigNext
+            | Move::BigBack
+            | Move::BigEnd
+            | Move::BigEndBack => state.move_words(head, motion, count),
+            Move::SentenceNext | Move::SentenceBack => {
+                state.move_sentences(head, count, motion == Move::SentenceNext)
+            }
+            Move::Find(find) => {
+                state.last_find = Some(find);
+                state.find(head, find, count, false)
+            }
+            Move::RepeatFind { reverse } => match state.last_find {
+                Some(find) => state.find(
+                    head,
+                    Find {
+                        forward: find.forward != reverse,
+                        ..find
+                    },
+                    count,
+                    true,
+                ),
+                None => head,
+            },
+            Move::MatchBracket => state.match_bracket(head).unwrap_or(head),
+            // Vim moves nowhere past 100%.
+            Move::Percent if count > 100 => head,
+            Move::Percent => {
+                let total = state.message_lines(head.0);
+                let line = (count * total).div_ceil(100);
+                state.to_line(head.0, line).unwrap_or(head)
             }
             Move::Down | Move::Up => {
                 state.source_vertical(head, motion == Move::Down, count, window)
@@ -334,9 +387,47 @@ impl ReaderSelection {
                 head
             }
         };
+        if head == start
+            && !matches!(
+                motion,
+                Move::Down | Move::Up | Move::ScreenDown | Move::ScreenUp
+            )
+        {
+            state.visual = goal_before;
+        }
         let point = state.point(head.0, head.1);
         if let Some(current) = state.current.as_mut() {
             current.head = point;
+        }
+        state.head_line()
+    }
+
+    /// `H`, `M` and `L`: the head to a line of its message on screen, in
+    /// `viewport`. Returns the head's line.
+    pub(crate) fn visual_on_screen(
+        &self,
+        place: OnScreen,
+        count: usize,
+        viewport: Bounds<Pixels>,
+    ) -> Option<Bounds<Pixels>> {
+        let mut state = self.0.borrow_mut();
+        state.visual?;
+        if state.press.is_some() {
+            return None;
+        }
+        let (at, _) = state
+            .current
+            .as_ref()
+            .and_then(|current| state.resolve(&current.head))?;
+        let (at, offset) = state.on_screen(at, place, count.clamp(1, 10_000), viewport)?;
+        if let Some(visual) = state.visual.as_mut() {
+            visual.goal_x = None;
+            visual.goal_row = None;
+            visual.line_end = false;
+        }
+        let head = state.point(at, offset);
+        if let Some(current) = state.current.as_mut() {
+            current.head = head;
         }
         state.head_line()
     }
@@ -623,18 +714,37 @@ impl State {
         self.leaves[other].keyed() && self.leaves[other].group == self.leaves[at].group
     }
 
-    fn move_words(
+    /// Word motions, `count` times across the message's elements: an
+    /// element's end is a word boundary.
+    fn move_words(&self, head: (usize, usize), motion: Move, count: usize) -> (usize, usize) {
+        let big = matches!(
+            motion,
+            Move::BigNext | Move::BigBack | Move::BigEnd | Move::BigEndBack
+        );
+        let ends = matches!(
+            motion,
+            Move::WordEnd | Move::BigEnd | Move::WordEndBack | Move::BigEndBack
+        );
+        if matches!(
+            motion,
+            Move::WordBack | Move::BigBack | Move::WordEndBack | Move::BigEndBack
+        ) {
+            self.move_words_back(head, count, ends, big)
+        } else {
+            self.move_words_on(head, count, ends, big)
+        }
+    }
+
+    fn move_words_on(
         &self,
         mut head: (usize, usize),
-        motion: Move,
         mut count: usize,
+        ends: bool,
+        big: bool,
     ) -> (usize, usize) {
-        if motion == Move::WordBack {
-            return self.move_words_back(head, count);
-        }
         let mut at = head.0;
         loop {
-            for stop in word_stops(&self.leaves[at].text, motion == Move::WordEnd) {
+            for stop in word_stops(&self.leaves[at].text, ends, big, !ends) {
                 if head.0 == at && stop <= head.1 {
                     continue;
                 }
@@ -653,20 +763,29 @@ impl State {
                 }
             }
             let Some(next) = self.next_leaf(at) else {
-                return head;
+                // `w` past the last word goes to the message's end, as Vim
+                // goes to the end of the buffer.
+                let end = (at, last_char(&self.leaves[at].text));
+                return if ends { head } else { head.max(end) };
             };
             at = next;
         }
     }
 
-    fn move_words_back(&self, (start, offset): (usize, usize), mut count: usize) -> (usize, usize) {
+    fn move_words_back(
+        &self,
+        (start, offset): (usize, usize),
+        mut count: usize,
+        ends: bool,
+        big: bool,
+    ) -> (usize, usize) {
         let mut at = start;
         let mut recent = VecDeque::new();
         loop {
             // Word boundaries are defined from the start of the text. Retain
             // the last `count` before the head without rescanning for each.
             recent.clear();
-            for stop in word_stops(&self.leaves[at].text, false)
+            for stop in word_stops(&self.leaves[at].text, ends, big, true)
                 .take_while(|&stop| at != start || stop < offset)
             {
                 if recent.len() == count {
@@ -687,6 +806,171 @@ impl State {
             };
             at = previous;
         }
+    }
+
+    /// `)` and `(`, `count` times: sentence starts, with each element's
+    /// first sentence starting it.
+    fn move_sentences(
+        &self,
+        (start, offset): (usize, usize),
+        mut count: usize,
+        forward: bool,
+    ) -> (usize, usize) {
+        let mut at = start;
+        let mut reached = (start, offset);
+        loop {
+            let mut starts = text_motion::sentence_starts(&self.leaves[at].text);
+            if starts.is_empty() {
+                starts.push(0);
+            }
+            let steps: Vec<usize> = if forward {
+                starts
+                    .into_iter()
+                    .filter(|&stop| at != start || stop > offset)
+                    .collect()
+            } else {
+                starts
+                    .into_iter()
+                    .rev()
+                    .filter(|&stop| at != start || stop < offset)
+                    .collect()
+            };
+            if let Some(&stop) = steps.get(count - 1) {
+                return (at, stop);
+            }
+            count -= steps.len();
+            if let Some(&stop) = steps.last() {
+                reached = (at, stop);
+            }
+            let Some(next) = (if forward {
+                self.next_leaf(at)
+            } else {
+                self.prev_leaf(at)
+            }) else {
+                // `)` past the last sentence goes to the message's end.
+                if forward {
+                    return reached.max((at, last_char(&self.leaves[at].text)));
+                }
+                return reached;
+            };
+            at = next;
+        }
+    }
+
+    /// `f`, `F`, `t` or `T`: on the head's source line, or no move.
+    fn find(
+        &self,
+        (at, offset): (usize, usize),
+        find: Find,
+        count: usize,
+        repeat: bool,
+    ) -> (usize, usize) {
+        let leaf = &self.leaves[at];
+        let line = leaf.source_line(offset);
+        text_motion::find_in_line(
+            &leaf.text,
+            line,
+            offset,
+            (find.target, find.forward, find.till),
+            count,
+            repeat,
+        )
+        .map_or((at, offset), |found| (at, found))
+    }
+
+    /// `%`: the bracket matching the first one at or after the head on its
+    /// source line, through the message's following (or earlier) elements.
+    fn match_bracket(&self, (at, offset): (usize, usize)) -> Option<(usize, usize)> {
+        let leaf = &self.leaves[at];
+        let (start, bracket) =
+            text_motion::first_bracket(&leaf.text, leaf.source_line(offset), offset)?;
+        let mut depth = 0;
+        let mut from = Some(at);
+        let mut first = true;
+        while let Some(index) = from {
+            let text = &self.leaves[index].text;
+            let found = if first {
+                text_motion::scan_bracket(text, start, bracket, &mut depth)
+            } else if bracket.forward {
+                text_motion::scan_bracket(text, 0, bracket, &mut depth)
+            } else {
+                text_motion::scan_bracket(text, text.len(), bracket, &mut depth)
+            };
+            if let Some(found) = found {
+                return Some((index, found));
+            }
+            first = false;
+            from = if bracket.forward {
+                self.next_leaf(index)
+            } else {
+                self.prev_leaf(index)
+            };
+        }
+        None
+    }
+
+    /// How many source lines `at`'s message has.
+    fn message_lines(&self, at: usize) -> usize {
+        self.siblings(at)
+            .into_iter()
+            .map(|leaf| {
+                self.leaves[leaf]
+                    .text
+                    .bytes()
+                    .filter(|&byte| byte == b'\n')
+                    .count()
+                    + 1
+            })
+            .sum()
+    }
+
+    /// `H`, `M` and `L`: the first character that is not blank of the
+    /// `count`th screen line of `at`'s message from the top of `viewport`
+    /// (or the middle one, or the `count`th from the bottom), among the
+    /// lines it shows whole.
+    pub(super) fn on_screen(
+        &self,
+        at: usize,
+        place: OnScreen,
+        count: usize,
+        viewport: Bounds<Pixels>,
+    ) -> Option<(usize, usize)> {
+        let mut rows: Vec<(Pixels, usize, usize, Pixels)> = Vec::new();
+        for leaf_at in self.siblings(at) {
+            let leaf = &self.leaves[leaf_at];
+            if leaf.line_height <= px(0.) {
+                continue;
+            }
+            let first = (f32::from(viewport.top() - leaf.bounds.top())
+                / f32::from(leaf.line_height))
+            .ceil()
+            .max(0.) as usize;
+            for line in first..leaf.line_count() {
+                let top = leaf.bounds.top() + leaf.line_height * line as f32;
+                if top + leaf.line_height > viewport.bottom() {
+                    break;
+                }
+                rows.push((top, leaf_at, line, leaf.line_height));
+            }
+        }
+        // One row per line on screen: a table row's lines count once, by
+        // the cell that comes first, with paging's half-line tolerance for
+        // staggered cells.
+        rows.sort_by(|a, b| {
+            f32::from(a.0)
+                .total_cmp(&f32::from(b.0))
+                .then(a.1.cmp(&b.1))
+        });
+        rows.dedup_by(|later, kept| (later.0 - kept.0).abs() < kept.3 / 2.);
+        let last = rows.len().checked_sub(1)?;
+        let index = match place {
+            OnScreen::Top => (count - 1).min(last),
+            OnScreen::Middle => last / 2,
+            OnScreen::Bottom => last - (count - 1).min(last),
+        };
+        let (_, leaf_at, line, _) = rows[index];
+        let leaf = &self.leaves[leaf_at];
+        Some((leaf_at, first_non_blank(&leaf.text, leaf.line_range(line))))
     }
 
     /// Where `motion` takes the head at `(at, offset)`.
@@ -714,6 +998,17 @@ impl State {
             Move::WordNext
             | Move::WordBack
             | Move::WordEnd
+            | Move::WordEndBack
+            | Move::BigNext
+            | Move::BigBack
+            | Move::BigEnd
+            | Move::BigEndBack
+            | Move::SentenceNext
+            | Move::SentenceBack
+            | Move::Find(_)
+            | Move::RepeatFind { .. }
+            | Move::MatchBracket
+            | Move::Percent
             | Move::Down
             | Move::Up
             | Move::ScreenDown
