@@ -222,22 +222,24 @@ pub(super) fn sentence_runs(text: &str) -> Vec<Run> {
 /// with the break that ends its last line.
 pub(super) fn paragraph_runs(text: &str) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
-    let mut at = 0;
-    loop {
-        let line = super::source_line(text, at);
-        let blank = text[line.clone()].trim().is_empty();
-        let end = (line.end + 1).min(text.len());
+    // Each line with its break, by byte offset, so every step moves on:
+    // a break that ends the text starts no line.
+    let mut start = 0;
+    while start < text.len() {
+        let end = text[start..]
+            .find('\n')
+            .map_or(text.len(), |found| start + found + 1);
+        debug_assert!(end > start, "a paragraph line moves on");
+        let blank = text[start..end].trim().is_empty();
         match runs.last_mut() {
-            Some(last) if last.blank == blank && last.range.end == line.start => {
+            Some(last) if last.blank == blank && last.range.end == start => {
                 last.range.end = end;
             }
-            _ => push_run(&mut runs, line.start..end, blank),
+            _ => push_run(&mut runs, start..end, blank),
         }
-        if line.end >= text.len() {
-            return runs;
-        }
-        at = line.end + 1;
+        start = end;
     }
+    runs
 }
 
 /// A text object over `runs` from `offset`, `count` times, forward or
@@ -797,6 +799,29 @@ mod tests {
                 ("four", false)
             ]
         );
+    }
+
+    #[test]
+    fn paragraph_runs_end_at_a_closing_break() {
+        // On its own thread, so a hang fails the test instead of blocking.
+        let runs = |text: &'static str| {
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runs: Vec<(&str, bool)> = paragraph_runs(text)
+                    .into_iter()
+                    .map(|run| (&text[run.range], run.blank))
+                    .collect();
+                let _ = done.send(runs);
+            });
+            finished
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("paragraph_runs finishes")
+        };
+        assert_eq!(runs("one\ntwo\n"), [("one\ntwo\n", false)]);
+        assert_eq!(runs("one\n\n"), [("one\n", false), ("\n", true)]);
+        assert_eq!(runs("\n"), [("\n", true)]);
+        assert_eq!(runs("\n\n"), [("\n\n", true)]);
+        assert_eq!(runs(""), []);
     }
 
     #[test]

@@ -1559,6 +1559,11 @@ fn a_text_ending_in_a_break_has_no_empty_line_after_it() {
     // Line 3 is "After.", not an empty line at the end of the code.
     moved(&mut window, &state, Move::ToLine, 3);
     assert_eq!(head_of(&state), (after, 0));
+    // `k` comes back to "two", and `G` goes to "After.".
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(head_of(&state), (0, "one\n".len()));
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    assert_eq!(head_of(&state).0, after);
 }
 
 #[test]
@@ -3492,4 +3497,61 @@ fn a_right_click_in_empty_web_view_space_selects_nothing() {
     window.update(|window, cx| window.draw(cx).clear());
     assert_eq!(state.text(), None);
     assert!(!state.menu_open());
+}
+
+/// Runs `body` on its own thread, so a hang fails the test instead of
+/// blocking the run.
+fn finishes(body: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        body();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("hung"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("panicked: see above"),
+    }
+}
+
+/// Leaf `at`'s text as a test needs it, until the next draw.
+fn set_text(state: &ReaderSelection, at: usize, text: &str) {
+    state.0.borrow_mut().leaves[at].text = text.to_owned().into();
+}
+
+#[test]
+fn paragraph_objects_finish_on_a_closing_break_and_skip_empty_text() {
+    finishes(|| {
+        // The HTML pipeline trims an element's closing breaks, so the
+        // text is set here.
+        let cases = [
+            ("one\ntwo\n", false, "one\ntwo"),
+            ("one\ntwo\n", true, "one\ntwo"),
+            ("one\n\n", false, "one"),
+            ("one\n\n", true, "one\n\n"),
+            ("\n", false, "\n"),
+            ("\n", true, "\n"),
+        ];
+        let (_app, mut window, state) = reader("<p>One.</p><p>After.</p>");
+        for (text, around, copied) in cases {
+            place(&mut window, &state, 0, 0);
+            set_text(&state, 0, text);
+            object(&mut window, &state, 'p', around, 1);
+            assert_eq!(
+                state.text().as_deref(),
+                Some(copied),
+                "{text:?}, around {around}"
+            );
+        }
+        // `v3ap` on through an element with no text.
+        let (_app, mut window, state) = reader("<p>One.</p><p>Two.</p><p>Three.</p>");
+        place(&mut window, &state, 0, 0);
+        set_text(&state, 1, "");
+        object(&mut window, &state, 'p', true, 3);
+        let copied = state.text().unwrap_or_default();
+        assert!(
+            copied.starts_with("One.") && copied.ends_with("Three."),
+            "{copied:?}"
+        );
+    });
 }

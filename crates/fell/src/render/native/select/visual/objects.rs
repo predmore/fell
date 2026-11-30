@@ -186,7 +186,7 @@ impl State {
         let leaf = &self.leaves[at];
         let line = leaf.source_line(offset);
         if forward {
-            if line.end < leaf.text.len() {
+            if line.end < source_end(&leaf.text) {
                 Some((at, line.end + 1))
             } else {
                 self.next_leaf(at).map(|next| (next, 0))
@@ -251,25 +251,24 @@ impl State {
                 *index = next;
                 return true;
             }
-            let Some(leaf) = (if forward {
-                self.next_leaf(*at)
-            } else {
-                self.prev_leaf(*at)
-            }) else {
-                return false;
-            };
-            *at = leaf;
-            *runs = text_motion::paragraph_runs(&self.leaves[leaf].text);
-            match if forward {
-                Some(0)
-            } else {
-                runs.len().checked_sub(1)
-            } {
-                Some(edge) => {
-                    *index = edge;
-                    true
+            // On to the next element with a paragraph, past empty ones.
+            let mut leaf = *at;
+            loop {
+                let Some(next) = (if forward {
+                    self.next_leaf(leaf)
+                } else {
+                    self.prev_leaf(leaf)
+                }) else {
+                    return false;
+                };
+                leaf = next;
+                let next_runs = text_motion::paragraph_runs(&self.leaves[leaf].text);
+                if let Some(last) = next_runs.len().checked_sub(1) {
+                    *at = leaf;
+                    *index = if forward { 0 } else { last };
+                    *runs = next_runs;
+                    return true;
                 }
-                None => false,
             }
         };
         for _ in 1..count.max(1) {
