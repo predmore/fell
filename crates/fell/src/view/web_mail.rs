@@ -703,6 +703,8 @@ impl Shown {
             && self.body_start.alpha[1] == 0.
             && self.outgoing.as_ref().is_some_and(|outgoing| {
                 matches!(outgoing, Body::Placeholder)
+                    // Stored plain text and the Web page need not wrap alike.
+                    || (self.blocked_web_tag.is_some() && matches!(outgoing, Body::StoredText))
                     || (self.blocked_web_tag.is_none()
                         && outgoing.is_web() != self.body.is_web()
                         && (!self.colorless_change()
@@ -3518,6 +3520,34 @@ mod tests {
             ));
             assert!(inbox.web_mail.pending.as_ref().unwrap().key.images);
         });
+    }
+
+    #[test]
+    fn a_blocked_snapshot_replaces_stored_text_without_overlapping_it() {
+        let now = Instant::now();
+        let motion = Motion::new(true);
+        for last_row_color in [None, Some(0xffffff)] {
+            let mut shown = Shown::new(Weak::new(), None, false, true, None);
+            shown.revoke_images(None);
+            assert!(matches!(shown.body, Body::StoredText));
+            shown.update(
+                Body::Web(Snapshot {
+                    last_row_color,
+                    ..snapshot()
+                }),
+                None,
+                true,
+                motion,
+                now,
+            );
+            shown.renderer_painted.as_ref().unwrap().set(Some(now));
+            shown.start_painted_fade(motion, now, now);
+            let leaving = shown.frame(now + RENDERER_EXIT / 2).body_alpha;
+            assert!(leaving[0] >= motion::ARRIVE_FROM);
+            assert_eq!(leaving[1], 0.);
+            let arriving = shown.frame(now + RENDERER_EXIT).body_alpha;
+            assert_eq!(arriving, [0., motion::ARRIVE_FROM]);
+        }
     }
 
     #[test]
