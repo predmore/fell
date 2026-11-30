@@ -749,23 +749,28 @@ impl Inbox {
         let Some(head) = self.reader_selection.head_line() else {
             return;
         };
-        let Some((first_bottom, last_top)) = self.reader_selection.message_extent() else {
+        let Some((first_top, last_top)) = self.reader_selection.message_extent() else {
             return;
         };
         let step = (view.size.height - head.size.height * 2.).max(view.size.height / 2.);
-        // A second page key before the glide is drawn goes on from where
-        // the first one is headed, while positions are as last drawn.
+        // The offset goes on from where a glide is headed; positions are as
+        // the last frame drew them, partway along it.
         let offset = f32::from(self.conv_scroll.offset().y);
-        let drawn = self.motion.conversation_drawn(offset);
+        let drawn = self
+            .motion
+            .conv_glide
+            .as_ref()
+            .map_or(offset, |glide| glide.value(self.frame_now));
         let max = f32::from(self.conv_scroll.max_offset().height);
         let distance = f32::from(step) * pages as f32;
-        // No further than the message's last line at the top, or its first
-        // line at the bottom, as Vim stops at the end of a file.
+        // No further than the message's last line at the top, as Vim pages
+        // past the end of a file, or its first line at the top, as Vim
+        // stops at line 1.
         let target = if forward {
             let limit = (drawn - f32::from(last_top - view.top())).min(offset);
             (offset - distance).max(limit)
         } else {
-            let limit = (drawn + f32::from(view.bottom() - first_bottom)).max(offset);
+            let limit = (drawn - f32::from(first_top - view.top())).max(offset);
             (offset + distance).min(limit)
         }
         .clamp(-max, 0.);
@@ -780,7 +785,16 @@ impl Inbox {
             } else {
                 SelectionOnScreen::Bottom
             };
-            self.reader_selection.visual_on_screen(place, 1, shown);
+            // No line of the message there (it was scrolled away, or an
+            // image fills the page): bring the head back into view instead.
+            if self
+                .reader_selection
+                .visual_on_screen(place, 1, shown)
+                .is_none()
+            {
+                self.reveal_reader_line(head);
+                return;
+            }
         }
         if target != offset {
             self.release_landing();

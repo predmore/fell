@@ -20039,7 +20039,19 @@ mod tests {
         handle
             .update(&mut app, |_, window, cx| window.draw(cx).clear())
             .unwrap();
-        type_reader_keys(&mut app, inbox, "v^f^f");
+        let offset = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| f32::from(inbox.conv_scroll.offset().y))
+                .unwrap()
+        };
+        type_reader_keys(&mut app, inbox, "v");
+        let start = offset(&mut app);
+        type_reader_keys(&mut app, inbox, "^f");
+        let paged = offset(&mut app);
+        assert!(paged < start, "the first page scrolls: {start} to {paged}");
+        // The short message's last line is at the top: no further.
+        type_reader_keys(&mut app, inbox, "^f");
+        assert_eq!(offset(&mut app), paged);
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert_eq!(
@@ -20057,6 +20069,64 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn ctrl_b_stops_at_the_first_line_of_the_heads_message() {
+        use super::{BodyBlock, Pane, Rich};
+
+        let (mut app, inbox) = pending_inbox();
+        let long: Vec<String> = (1..=300).map(|n| format!("later {n}")).collect();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.motion.motion = motion::Motion::new(false);
+                let mut second = inbox.session.messages.last().unwrap().clone();
+                second.id = "second-message@fell.test".into();
+                inbox.session.messages.push(second);
+                let count = inbox.session.messages.len();
+                for (index, message) in inbox.session.messages.iter_mut().enumerate() {
+                    message.expanded = true;
+                    message.body_state = fell_core::BodyState::Stored;
+                    message.reader_parts = fell_core::ReaderParts::Ready;
+                    message.rich = Rich::Plain;
+                    let text = if index + 1 == count {
+                        long.join("\n")
+                    } else {
+                        "Short first message.".to_owned()
+                    };
+                    message.body.blocks = vec![BodyBlock::Text(text.as_str().into())];
+                }
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = count - 1;
+                cx.notify();
+            })
+            .unwrap();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        handle
+            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        let offset = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| f32::from(inbox.conv_scroll.offset().y))
+                .unwrap()
+        };
+        // The head on the long message's first line: `Ctrl-b` would show
+        // the message above it, which the head cannot reach, so it stays.
+        type_reader_keys(&mut app, inbox, "v");
+        let start = offset(&mut app);
+        type_reader_keys(&mut app, inbox, "^b");
+        assert_eq!(offset(&mut app), start);
+        // After a page down, `Ctrl-b` comes back no further than the top
+        // of the message.
+        type_reader_keys(&mut app, inbox, "^f^b^b");
+        let first_top = inbox
+            .update(&mut app, |inbox, _, _| {
+                let view = inbox.conv_scroll.bounds();
+                let (first_top, _) = inbox.reader_selection.message_extent().unwrap();
+                first_top - view.top()
+            })
+            .unwrap();
+        assert!(first_top >= gpui::px(-1.), "{first_top:?}");
     }
 
     #[test]

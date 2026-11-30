@@ -432,8 +432,8 @@ impl ReaderSelection {
         state.head_line()
     }
 
-    /// The bottom of the first line and the top of the last line of the
-    /// head's message, as last drawn: where `Ctrl-f` and `Ctrl-b` stop.
+    /// The tops of the first and last lines of the head's message, as last
+    /// drawn: where `Ctrl-f` and `Ctrl-b` stop.
     pub(crate) fn message_extent(&self) -> Option<(Pixels, Pixels)> {
         let state = self.0.borrow();
         let (at, _) = state
@@ -446,11 +446,11 @@ impl ReaderSelection {
             if leaf.line_count() == 0 {
                 continue;
             }
-            let first_bottom = leaf.bounds.top() + leaf.line_height;
+            let first_top = leaf.bounds.top();
             let last_top = leaf.bounds.top() + leaf.line_height * (leaf.line_count() - 1) as f32;
             extent = Some(match extent {
-                None => (first_bottom, last_top),
-                Some((first, last)) => (first.min(first_bottom), last.max(last_top)),
+                None => (first_top, last_top),
+                Some((first, last)) => (first.min(first_top), last.max(last_top)),
             });
         }
         extent
