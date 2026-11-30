@@ -37,3 +37,6 @@ compose record its unnamed register without waiting on an external
 clipboard owner. Wayland uses the offer generation and a bounded
 background copy to handle reoffered selections on focus changes. X11
 reads the external selection on its background executor.
+
+Also (#503): selectable reader headers recolor a shaped line without
+rebuilding its glyph layout (`src/text_system/line.rs`).

@@ -59,6 +59,20 @@ impl ShapedLine {
         self
     }
 
+    /// The shared glyph layout used to paint and hit-test this line.
+    pub fn layout(&self) -> &Arc<LineLayout> {
+        &self.layout
+    }
+
+    /// Recolor the glyphs while sharing the existing shaped layout.
+    pub fn with_mapped_colors(&self, mut map: impl FnMut(Hsla) -> Hsla) -> Self {
+        let mut line = self.clone();
+        for run in &mut line.decoration_runs {
+            run.color = map(run.color);
+        }
+        line
+    }
+
     /// Paint the line of text to the window.
     pub fn paint(
         &self,

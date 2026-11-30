@@ -54,6 +54,7 @@ impl LeafGeometry {
                     font_size: next_size,
                 },
             ) => font == next_font && font_size == next_size && a == b && self.text == leaf.text,
+            (Lines::Header { layout: a, .. }, Lines::Header { layout: b, .. }) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -345,7 +346,8 @@ impl Block {
                 }
                 depth.get_or_insert(leaf.ctx.quote);
                 for range in &line.ranges {
-                    text.push_str(&clean(&leaf.text, range.clone(), &leaf.skip));
+                    let piece = leaf.copy_piece(range.clone());
+                    text.push_str(&clean(piece.text, piece.range, piece.skip));
                 }
             }
             if screen_row {

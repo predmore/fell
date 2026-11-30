@@ -26,9 +26,11 @@ pub(crate) use links::SnapshotOverlay;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
 pub(super) use select::Marker;
 pub(crate) use select::{
-    Find as SelectionFind, Lead, Move as SelectionMove, Object as SelectionObject,
-    OnScreen as SelectionOnScreen, ReaderSelection, Scope as SelectionScope, TextCtx, VisualKind,
-    VisualStart, group as selection_group, release as selection_release, without_selection_scope,
+    Find as SelectionFind, HeaderField, HeaderPart, Lead, Move as SelectionMove,
+    Object as SelectionObject, OnScreen as SelectionOnScreen, ReaderSelection,
+    Scope as SelectionScope, TextCtx, VisualKind, VisualStart, group as selection_group,
+    header_line, join_header_text, release as selection_release, selection_consumed_click,
+    without_selection_scope,
 };
 
 /// Decoded inline images for one message.
@@ -2683,6 +2685,23 @@ pub(crate) fn plain_text(
         element.id = Some(ElementId::named_usize("plain-mail-text", block));
     }
     div().w_full().child(element)
+}
+
+pub(crate) fn header_subject(
+    title: &str,
+    palette: Palette,
+    message_id: Option<&str>,
+) -> impl IntoElement {
+    let mut element = MailText::new(
+        SharedString::new(title),
+        vec![(title.len(), Mark::default())],
+        palette,
+        None,
+    );
+    element.id =
+        message_id.map(|id| ElementId::from((ElementId::from("subject-text"), id.to_owned())));
+    element.select = HeaderPart::Subject.context();
+    element
 }
 
 /// One line of text shaped with its runs. `shape_text`, not `shape_line`:
