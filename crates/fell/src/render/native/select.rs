@@ -32,6 +32,7 @@ use super::{LIST_BULLETS, PRE_CONTINUATION_PX, SOFT_HYPHEN, WrappedMail};
 use crate::motion::{self, Motion, Transition};
 
 mod snapshot;
+mod text_motion;
 pub(super) use snapshot::SnapshotLayout;
 
 /// How a leaf joins the text copied before it.
@@ -387,12 +388,27 @@ pub(crate) fn paragraph_at(text: &str, offset: usize) -> Range<usize> {
 /// The source line of `text` at `offset`: up to the hard breaks on either
 /// side, not including them.
 pub(crate) fn source_line(text: &str, offset: usize) -> Range<usize> {
-    let offset = floor_char(text, offset.min(text.len()));
+    // A break that ends the text ends its last line; no empty line follows.
+    let offset = floor_char(text, offset.min(source_end(text)));
     let start = text[..offset].rfind('\n').map_or(0, |at| at + 1);
     let end = text[offset..]
         .find('\n')
         .map_or(text.len(), |at| offset + at);
     start..end
+}
+
+/// Where `text`'s last source line ends: before a break that ends it.
+pub(crate) fn source_end(text: &str) -> usize {
+    text.strip_suffix('\n').map_or(text.len(), str::len)
+}
+
+/// How many source lines `text` has: a break that ends it starts none.
+pub(crate) fn source_line_count(text: &str) -> usize {
+    text[..source_end(text)]
+        .bytes()
+        .filter(|&byte| byte == b'\n')
+        .count()
+        + 1
 }
 
 /// The nearest grapheme boundary at or before `offset` in `text`.
@@ -971,6 +987,8 @@ struct State {
     visual: Option<visual::Visual>,
     /// The selection visual mode last left, for `gv`.
     last_visual: Option<visual::LastVisual>,
+    /// The last `f`, `F`, `t` or `T`, for `;` and `,`.
+    last_find: Option<visual::Find>,
     /// `v` before the reader drew: start in this message once it is drawn,
     /// and the frames waited for it.
     visual_request: Option<(SharedString, u8, visual::VisualStart)>,
@@ -2734,7 +2752,7 @@ fn write_primary(state: &ReaderSelection, cx: &mut App) {
 }
 
 mod visual;
-pub(crate) use visual::{Move, VisualKind, VisualStart};
+pub(crate) use visual::{Find, Move, OnScreen, VisualKind, VisualStart};
 
 #[cfg(test)]
 mod tests;

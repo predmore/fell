@@ -9,7 +9,9 @@ use gpui::{
 
 use super::{Inbox, Overlay, Pane, key_from};
 use crate::keymap::{self, Action, KeyId, SeqMatch};
-use crate::render::{SelectionMove as Move, VisualKind, VisualStart};
+use crate::render::{
+    SelectionFind, SelectionMove as Move, SelectionOnScreen, VisualKind, VisualStart,
+};
 
 /// Space kept between the visual head's line and the reader's edges.
 const REVEAL_MARGIN_PX: f32 = 48.;
@@ -332,8 +334,10 @@ pub(crate) fn menu_text(theme: &crate::theme::Theme, hovered: bool) -> (u32, u32
 pub(super) enum VisualPending {
     #[default]
     None,
-    /// `g`: `gg`, `gj`, `gk`, `g0`, `g$`, `g_` and `gv`.
+    /// `g`: `gg`, `gj`, `gk`, `g0`, `g$`, `g_`, `ge`, `gE` and `gv`.
     G,
+    /// `f`, `F`, `t` or `T`, waiting for its character.
+    Find { forward: bool, till: bool },
 }
 
 impl VisualPending {
@@ -342,6 +346,22 @@ impl VisualPending {
         match self {
             Self::None => "",
             Self::G => "g",
+            Self::Find {
+                forward: true,
+                till: false,
+            } => "f",
+            Self::Find {
+                forward: false,
+                till: false,
+            } => "F",
+            Self::Find {
+                forward: true,
+                till: true,
+            } => "t",
+            Self::Find {
+                forward: false,
+                till: true,
+            } => "T",
         }
     }
 }
@@ -490,10 +510,56 @@ impl Inbox {
             key_from(stroke)
         };
         let Some(key) = key else {
+            // A dead key composing the character a find or an object
+            // waits for: keep waiting.
+            if matches!(pending, VisualPending::Find { .. }) && event.keystroke.key_char.is_none() {
+                self.visual_pending = pending;
+                return true;
+            }
             self.visual_count = 0;
             cx.notify();
             return true;
         };
+        // A find takes the next character as typed, before the leader or
+        // any binding: `f` then Space finds a space. `Esc` drops it.
+        if let VisualPending::Find { forward, till } = pending {
+            let count = std::mem::take(&mut self.visual_count).max(1);
+            let typed = event
+                .keystroke
+                .key_char
+                .as_deref()
+                .filter(|_| !modifiers.control && !modifiers.platform)
+                .and_then(|typed| {
+                    let mut chars = typed.chars();
+                    chars.next().filter(|_| chars.next().is_none())
+                })
+                .filter(|ch| !ch.is_control());
+            let target = typed.or(match key {
+                KeyId::Char(target) => Some(target),
+                KeyId::Space => Some(' '),
+                _ => None,
+            });
+            match target {
+                Some(target) => {
+                    let find = SelectionFind {
+                        target,
+                        forward,
+                        till,
+                    };
+                    self.visual_motion(Move::Find(find), count, window);
+                }
+                // A page key drops the find and still pages.
+                None if matches!(key, KeyId::Ctrl(_)) => {}
+                None => {
+                    cx.notify();
+                    return true;
+                }
+            }
+            if target.is_some() {
+                cx.notify();
+                return true;
+            }
+        }
         // The leader opens which-key as usual, whatever key it is.
         if key == self.session.keymap.leader {
             self.visual_count = 0;
@@ -516,6 +582,8 @@ impl Inbox {
                 KeyId::Char('0') | KeyId::Home => Some(Move::ScreenLineStart),
                 KeyId::Char('$') | KeyId::End => Some(Move::ScreenLineEnd),
                 KeyId::Char('_') => Some(Move::LastNonBlank),
+                KeyId::Char('e') => Some(Move::WordEndBack),
+                KeyId::Char('E') => Some(Move::BigEndBack),
                 KeyId::Char('v') => {
                     self.reselect_in_visual(cx);
                     None
@@ -533,9 +601,32 @@ impl Inbox {
             cx.notify();
             return true;
         }
-        if key == KeyId::Char('g') {
-            // The count waits with it, for `5gg` and `3gj`.
-            self.visual_pending = VisualPending::G;
+        let prefix = match key {
+            // The count waits with it, for `5gg`, `3gj` and `2fe`.
+            KeyId::Char('g') => Some(VisualPending::G),
+            KeyId::Char(find @ ('f' | 'F' | 't' | 'T')) => Some(VisualPending::Find {
+                forward: find.is_ascii_lowercase(),
+                till: find.eq_ignore_ascii_case(&'t'),
+            }),
+            _ => None,
+        };
+        // The mouse has the selection until it lets go: no prefix waits.
+        if let Some(prefix) = prefix.filter(|_| !self.reader_selection.pressed()) {
+            self.visual_pending = prefix;
+            cx.notify();
+            return true;
+        }
+        // `H`, `M` and `L`: a line on screen, already in view.
+        if let KeyId::Char(place @ ('H' | 'M' | 'L')) = key {
+            self.visual_count = 0;
+            let place = match place {
+                'H' => SelectionOnScreen::Top,
+                'M' => SelectionOnScreen::Middle,
+                _ => SelectionOnScreen::Bottom,
+            };
+            let viewport = self.conv_scroll.bounds();
+            self.reader_selection
+                .visual_on_screen(place, count, viewport);
             cx.notify();
             return true;
         }
@@ -549,6 +640,16 @@ impl Inbox {
             if let Some((before, after)) = self.reader_selection.visual_page(distance, window) {
                 self.scroll_reader_with_head(after.top() - before.top(), after);
             }
+            cx.notify();
+            return true;
+        }
+        // A page less two lines, as Vim scrolls it. A head that scrolls out
+        // of view goes to the first line shown whole (`Ctrl-f`) or the last
+        // (`Ctrl-b`), on its first character that is not blank, as Vim's
+        // default `startofline` puts it.
+        if let KeyId::Ctrl(page @ ('f' | 'b')) = key {
+            self.visual_count = 0;
+            self.page_visual(page == 'f', count.min(MAX_VISUAL_PAGES));
             cx.notify();
             return true;
         }
@@ -571,6 +672,15 @@ impl Inbox {
             KeyId::Char('w') => Some(Move::WordNext),
             KeyId::Char('b') => Some(Move::WordBack),
             KeyId::Char('e') => Some(Move::WordEnd),
+            KeyId::Char('W') => Some(Move::BigNext),
+            KeyId::Char('B') => Some(Move::BigBack),
+            KeyId::Char('E') => Some(Move::BigEnd),
+            KeyId::Char(')') => Some(Move::SentenceNext),
+            KeyId::Char('(') => Some(Move::SentenceBack),
+            KeyId::Char(';') => Some(Move::RepeatFind { reverse: false }),
+            KeyId::Char(',') => Some(Move::RepeatFind { reverse: true }),
+            KeyId::Char('%') if counted.is_some() => Some(Move::Percent),
+            KeyId::Char('%') => Some(Move::MatchBracket),
             KeyId::Char('j') | KeyId::Down => Some(Move::Down),
             KeyId::Char('k') | KeyId::Up => Some(Move::Up),
             KeyId::Char('0') | KeyId::Home => Some(Move::LineStart),
@@ -626,6 +736,70 @@ impl Inbox {
         }
         cx.notify();
         true
+    }
+
+    /// `Ctrl-f` and `Ctrl-b`: scroll `pages` pages less two lines, and keep
+    /// the head in view.
+    fn page_visual(&mut self, forward: bool, pages: usize) {
+        // The mouse has the selection until it lets go.
+        if self.reader_selection.pressed() {
+            return;
+        }
+        let view = self.conv_scroll.bounds();
+        let Some(head) = self.reader_selection.head_line() else {
+            return;
+        };
+        let Some((first_top, last_top)) = self.reader_selection.message_extent() else {
+            return;
+        };
+        let step = (view.size.height - head.size.height * 2.).max(view.size.height / 2.);
+        // The offset goes on from where a glide is headed; positions are as
+        // the last frame drew them, partway along it.
+        let offset = f32::from(self.conv_scroll.offset().y);
+        let drawn = self
+            .motion
+            .conv_glide
+            .as_ref()
+            .map_or(offset, |glide| glide.value(self.frame_now));
+        let max = f32::from(self.conv_scroll.max_offset().height);
+        let distance = f32::from(step) * pages as f32;
+        // No further than the message's last line at the top, as Vim pages
+        // past the end of a file, or its first line at the top, as Vim
+        // stops at line 1.
+        let target = if forward {
+            let limit = (drawn - f32::from(last_top - view.top())).min(offset);
+            (offset - distance).max(limit)
+        } else {
+            let limit = (drawn - f32::from(first_top - view.top())).max(offset);
+            (offset + distance).min(limit)
+        }
+        .clamp(-max, 0.);
+        // Where the viewport will be, in the last frame's coordinates.
+        let shown = gpui::Bounds {
+            origin: gpui::point(view.left(), view.top() + px(drawn - target)),
+            size: view.size,
+        };
+        if head.top() < shown.top() || head.bottom() > shown.bottom() {
+            let place = if forward {
+                SelectionOnScreen::Top
+            } else {
+                SelectionOnScreen::Bottom
+            };
+            // No line of the message there (it was scrolled away, or an
+            // image fills the page): bring the head back into view instead.
+            if self
+                .reader_selection
+                .visual_on_screen(place, 1, shown)
+                .is_none()
+            {
+                self.reveal_reader_line(head);
+                return;
+            }
+        }
+        if target != offset {
+            self.release_landing();
+            self.glide_conversation(offset, target);
+        }
     }
 
     /// Move the visual head and glide its line into view.

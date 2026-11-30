@@ -26,8 +26,9 @@ pub(crate) use links::SnapshotOverlay;
 use links::{LinkControls, LinkSpan, checked_target, link_controls, link_spans};
 pub(super) use select::Marker;
 pub(crate) use select::{
-    Lead, Move as SelectionMove, ReaderSelection, Scope as SelectionScope, TextCtx, VisualKind,
-    VisualStart, group as selection_group, release as selection_release, without_selection_scope,
+    Find as SelectionFind, Lead, Move as SelectionMove, OnScreen as SelectionOnScreen,
+    ReaderSelection, Scope as SelectionScope, TextCtx, VisualKind, VisualStart,
+    group as selection_group, release as selection_release, without_selection_scope,
 };
 
 /// Decoded inline images for one message.
