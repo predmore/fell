@@ -18,13 +18,29 @@ pub const PASTE_HTML_LIMIT: usize = 1 << 20;
 /// `html` is what another app offered next to `plain`. Unless `rich`, the
 /// paste is plain text.
 pub fn paste_text(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<String> {
-    paste(plain, html, rich).map(|(text, _)| text)
+    paste(plain, html, rich).map(|pasted| pasted.text)
 }
 
-/// [`paste_text`], and whether the text is Markdown converted from the
-/// HTML rather than text the person copied.
-pub fn paste(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<(String, bool)> {
-    let copied_text = |text: Option<String>| text.map(|text| (text, false));
+/// What a paste inserts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pasted {
+    pub text: String,
+    /// Markdown converted from the HTML, not text the person copied.
+    pub converted: bool,
+    /// The conversion left out an image that was content: not a tracking
+    /// pixel, decoration, or an emoji its alt text fully says.
+    pub images_left_out: bool,
+}
+
+/// [`paste_text`], with what the conversion did.
+pub fn paste(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<Pasted> {
+    let copied_text = |text: Option<String>| {
+        text.map(|text| Pasted {
+            text,
+            converted: false,
+            images_left_out: false,
+        })
+    };
     let html = html.filter(|html| html.len() <= PASTE_HTML_LIMIT);
     let copied = plain
         .map(clean_plain)
@@ -41,7 +57,11 @@ pub fn paste(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<(Str
             (!text.trim().is_empty()).then(|| clean_plain(text.trim_end()))
         }));
     }
-    let blocks = paste_blocks(fell_render::html_to_document(html).blocks);
+    let mut images_left_out = false;
+    let blocks = paste_blocks(
+        fell_render::html_to_document(html).blocks,
+        &mut images_left_out,
+    );
     if copied.is_some() && !blocks.iter().any(block_structured) {
         return copied_text(copied);
     }
@@ -49,7 +69,11 @@ pub fn paste(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<(Str
     if markdown.trim().is_empty() {
         copied_text(copied)
     } else {
-        Some((markdown, true))
+        Some(Pasted {
+            text: markdown,
+            converted: true,
+            images_left_out,
+        })
     }
 }
 
@@ -63,18 +87,21 @@ fn clean_plain(text: &str) -> String {
         .collect()
 }
 
-fn paste_blocks(blocks: Vec<Block>) -> Vec<Block> {
-    blocks.into_iter().filter_map(paste_block).collect()
+fn paste_blocks(blocks: Vec<Block>, left_out: &mut bool) -> Vec<Block> {
+    blocks
+        .into_iter()
+        .filter_map(|block| paste_block(block, left_out))
+        .collect()
 }
 
-fn paste_block(block: Block) -> Option<Block> {
+fn paste_block(block: Block, left_out: &mut bool) -> Option<Block> {
     Some(match block {
         Block::Heading { level, inlines } => Block::Heading {
             level,
-            inlines: paste_inlines(inlines),
+            inlines: paste_inlines(inlines, left_out),
         },
         Block::Paragraph { inlines } => {
-            let mut inlines = paste_inlines(inlines);
+            let mut inlines = paste_inlines(inlines, left_out);
             // A dropped image can leave the space before it.
             if let Some(Inline::Text(text)) = inlines.last_mut() {
                 text.truncate(text.trim_end().len());
@@ -93,20 +120,21 @@ fn paste_block(block: Block) -> Option<Block> {
             items: items
                 .into_iter()
                 .map(|item| ListItem {
-                    blocks: paste_blocks(item.blocks),
+                    blocks: paste_blocks(item.blocks, left_out),
                 })
                 .collect(),
         },
         Block::Quote { blocks } => Block::Quote {
-            blocks: paste_blocks(blocks),
+            blocks: paste_blocks(blocks, left_out),
         },
         Block::Small { blocks } => Block::Small {
-            blocks: paste_blocks(blocks),
+            blocks: paste_blocks(blocks, left_out),
         },
         Block::ReplyHeader { blocks } => Block::ReplyHeader {
-            blocks: paste_blocks(blocks),
+            blocks: paste_blocks(blocks, left_out),
         },
         Block::Image { alt, .. } => {
+            *left_out = true;
             let alt = alt.trim();
             if alt.is_empty() {
                 return None;
@@ -119,25 +147,29 @@ fn paste_block(block: Block) -> Option<Block> {
     })
 }
 
-fn paste_inlines(inlines: Vec<Inline>) -> Vec<Inline> {
+fn paste_inlines(inlines: Vec<Inline>, left_out: &mut bool) -> Vec<Inline> {
     let mut out = Vec::new();
     for inline in inlines {
         match inline {
-            Inline::Emphasis(children) => out.push(Inline::Emphasis(paste_inlines(children))),
-            Inline::Strong(children) => out.push(Inline::Strong(paste_inlines(children))),
-            Inline::Strike(children) => out.push(Inline::Strike(paste_inlines(children))),
+            Inline::Emphasis(children) => {
+                out.push(Inline::Emphasis(paste_inlines(children, left_out)))
+            }
+            Inline::Strong(children) => out.push(Inline::Strong(paste_inlines(children, left_out))),
+            Inline::Strike(children) => out.push(Inline::Strike(paste_inlines(children, left_out))),
             // The sanitizer empties a target it will not open.
             Inline::Link { href, children } if href.is_empty() => {
-                out.extend(paste_inlines(children));
+                out.extend(paste_inlines(children, left_out));
             }
             Inline::Link { href, children } => {
-                let children = paste_inlines(children);
+                let children = paste_inlines(children, left_out);
                 if children.iter().any(has_text) {
                     out.push(Inline::Link { href, children });
                 }
             }
             Inline::Image { alt, .. } => {
                 let alt = alt.trim();
+                // An emoji or symbol image is fully said by its alt text.
+                *left_out |= alt.chars().count() > 2 || alt.is_empty();
                 if !alt.is_empty() {
                     out.push(Inline::Text(alt.to_string()));
                 }
@@ -218,6 +250,31 @@ mod tests {
              3. Third\n4. Fourth\n\n\
              > Keep the margin."
         );
+    }
+
+    #[test]
+    fn nested_lists_become_sibling_lines() {
+        let html = "<ul><li>Parent<ul><li>child 1</li><li>child 2</li></ul></li><li>Next</li></ul>";
+        assert_eq!(rich(html), "- Parent\n- child 1\n- child 2\n- Next");
+        let html = "<ol><li>One<ul><li>a</li></ul></li><li>Two</li></ol>";
+        assert_eq!(rich(html), "1. One\n- a\n2. Two");
+    }
+
+    #[test]
+    fn only_content_images_count_as_left_out() {
+        let left_out = |html: &str| paste(Some("x"), Some(html), true).unwrap().images_left_out;
+        // A tracking pixel and an emoji image leave nothing out.
+        assert!(!left_out(
+            "<p><b>Hi</b> <img src=\"https://t.example/p.gif\" width=\"1\" height=\"1\"></p>"
+        ));
+        assert!(!left_out(
+            "<p><b>Thanks</b> <img alt=\"🙂\" src=\"https://e.example/smile.png\"></p>"
+        ));
+        // A chart is content, with or without a description.
+        assert!(left_out(
+            "<p><b>Q3</b></p><img alt=\"Quarterly chart\" src=\"https://c.example/q3.png\">"
+        ));
+        assert!(left_out("<p><b>Q3</b> <img src=\"cid:chart\"></p>"));
     }
 
     #[test]

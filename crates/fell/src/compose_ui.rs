@@ -1099,13 +1099,29 @@ impl ComposeView {
 
     /// Put pasted text in as one undo step (see [`Put`]). In visual mode it
     /// replaces what `d` would delete.
-    /// `text` is the paste and whether it is Markdown converted from HTML.
-    fn insert_paste(&mut self, text: Option<(String, bool)>, image: bool, put: Put, count: usize) {
-        let text = match self.field {
-            Field::Body => text,
-            field => text.and_then(|(text, _)| Some((header_paste(field, &text)?, false))),
+    /// `image`: the clipboard holds an image, for when nothing else pastes.
+    fn insert_paste(
+        &mut self,
+        pasted: Option<fell_core::compose::Pasted>,
+        image: bool,
+        put: Put,
+        count: usize,
+    ) {
+        let pasted = match self.field {
+            Field::Body => pasted,
+            field => pasted.and_then(|pasted| {
+                Some(fell_core::compose::Pasted {
+                    text: header_paste(field, &pasted.text)?,
+                    ..pasted
+                })
+            }),
         };
-        let Some((text, converted)) = text else {
+        let Some(fell_core::compose::Pasted {
+            text,
+            converted,
+            images_left_out,
+        }) = pasted
+        else {
             self.status = if image {
                 "images can't be pasted yet"
             } else {
@@ -1155,6 +1171,13 @@ impl ComposeView {
             let text = vec![text.as_str(); count].join(if blocks { "\n" } else { "" });
             let lead = blocks && !before.trim().is_empty() && starts_block(&text);
             let trail = blocks && !after.trim().is_empty() && ends_block(&text);
+            if lead {
+                // The line the block leaves keeps no trailing space.
+                let kept = before.trim_end().to_string();
+                let rest = after.to_string();
+                self.editor.col = kept.chars().count();
+                self.editor.lines[self.editor.row] = kept + &rest;
+            }
             self.editor
                 .insert_text(&format!("{}{text}", if lead { "\n" } else { "" }));
             if trail {
@@ -1169,7 +1192,7 @@ impl ComposeView {
         }
         self.push_body();
         self.end_insert();
-        self.status = if image && converted {
+        self.status = if images_left_out {
             "pasted · images left out"
         } else {
             ""
@@ -9973,14 +9996,18 @@ mod tests {
             view.editor.mode = Mode::Insert;
             // (Converted from HTML; the test clipboard has no HTML.)
             view.insert_paste(
-                Some(("- Revenue\n- Margin".into(), true)),
+                Some(fell_core::compose::Pasted {
+                    text: "- Revenue\n- Margin".into(),
+                    converted: true,
+                    images_left_out: false,
+                }),
                 false,
                 super::Put::Caret,
                 1,
             );
             assert_eq!(
                 view.editor.lines,
-                ["Notes: ", "- Revenue", "- Margin", "", "world"]
+                ["Notes:", "- Revenue", "- Margin", "", "world"]
             );
             assert_eq!((view.editor.row, view.editor.col), (2, 8));
             view.undo();

@@ -113,11 +113,23 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                         } else {
                             "- ".into()
                         };
-                        let body = document_to_markdown(&item.blocks);
-                        format!(
+                        // The editor has one list level: a nested list's
+                        // items follow as sibling lines.
+                        let (lists, text): (Vec<_>, Vec<_>) = item
+                            .blocks
+                            .iter()
+                            .cloned()
+                            .partition(|block| matches!(block, Block::List { .. }));
+                        let body = document_to_markdown(&text);
+                        let mut out = format!(
                             "{prefix}{}",
                             body.split_whitespace().collect::<Vec<_>>().join(" ")
-                        )
+                        );
+                        for list in &lists {
+                            out.push('\n');
+                            out.push_str(&document_to_markdown(std::slice::from_ref(list)));
+                        }
+                        out
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),
