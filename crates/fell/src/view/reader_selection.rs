@@ -361,7 +361,7 @@ fn copy_rows(target: &CopyTarget) -> Vec<(&'static str, MenuItem)> {
 
 /// A row of the right-click menu.
 #[derive(Debug, PartialEq)]
-enum MenuItem {
+pub(super) enum MenuItem {
     Copy,
     CopyLink(std::sync::Arc<str>),
     /// A person or the subject whole: the text, and the notice.
@@ -370,7 +370,7 @@ enum MenuItem {
 }
 
 impl Inbox {
-    fn menu_item(&mut self, item: &MenuItem, cx: &mut Context<Self>) {
+    pub(super) fn menu_item(&mut self, item: &MenuItem, cx: &mut Context<Self>) {
         match item {
             MenuItem::Copy => {
                 self.copy_reader_selection(cx);

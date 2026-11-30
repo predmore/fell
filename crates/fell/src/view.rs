@@ -20567,6 +20567,120 @@ mod tests {
         );
     }
 
+    fn read_primary(app: &gpui::TestAppContext) -> Option<String> {
+        app.update(|cx| cx.read_from_primary())
+            .and_then(|item| item.text())
+    }
+
+    fn forget_copies(app: &mut gpui::TestAppContext) {
+        app.update(|cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            cx.write_to_primary(gpui::ClipboardItem::new_string(String::new()));
+        });
+    }
+
+    fn type_leader_chord(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        keys: &str,
+    ) {
+        inbox
+            .update(app, |inbox, window, cx| {
+                inbox.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: stroke("space", " ", false),
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        type_reader_keys(app, inbox, keys);
+    }
+
+    /// #404: every copy also sets the primary selection, for middle-click.
+    #[test]
+    fn every_copy_path_sets_the_clipboard_and_the_primary_selection() {
+        let (mut app, inbox, _) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let check = |app: &mut gpui::TestAppContext, expected: &str, path: &str| {
+            assert_eq!(clipboard_text(app).as_deref(), Some(expected), "{path}");
+            assert_eq!(read_primary(app).as_deref(), Some(expected), "{path}");
+        };
+
+        let word = header_point(&mut app, inbox, HEADER_BODY, 5);
+        click_header(&mut visual, word, 2);
+        forget_copies(&mut app);
+        type_reader_keys(&mut app, inbox, "^c");
+        check(&mut app, "tide", "ctrl-c");
+
+        forget_copies(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.menu_item(&super::reader_selection::MenuItem::Copy, cx)
+            })
+            .unwrap();
+        check(&mut app, "tide", "right-click Copy");
+
+        forget_copies(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.menu_item(
+                    &super::reader_selection::MenuItem::CopyText(
+                        "Ada Lovelace <ada@example.test>".into(),
+                        "Copied".into(),
+                    ),
+                    cx,
+                )
+            })
+            .unwrap();
+        check(
+            &mut app,
+            "Ada Lovelace <ada@example.test>",
+            "right-click Copy name and address",
+        );
+
+        let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, "Ada Lovelace");
+        forget_copies(&mut app);
+        visual.simulate_click(button, Modifiers::default());
+        check(&mut app, "ada@example.test", "copy button");
+
+        forget_copies(&mut app);
+        type_leader_chord(&mut app, inbox, "ya");
+        check(&mut app, "ada@example.test", "space y a");
+        forget_copies(&mut app);
+        type_leader_chord(&mut app, inbox, "ys");
+        check(&mut app, HEADER_SUBJECT, "space y s");
+    }
+
+    /// #404: a reply quotes only the selected text. A copy button beside
+    /// the header takes its click without letting go of that selection.
+    #[test]
+    fn a_copy_button_keeps_the_selection_a_reply_quotes() {
+        let (mut app, inbox, id) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let word = header_point(&mut app, inbox, HEADER_BODY, 5);
+        click_header(&mut visual, word, 2);
+        let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, "Ada Lovelace");
+        visual.simulate_click(button, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
+        let (selected, excerpt) = inbox
+            .update(&mut app, |inbox, _, _| {
+                (inbox.reader_selection.text(), inbox.reply_excerpt(&id))
+            })
+            .unwrap();
+        assert_eq!(selected.as_deref(), Some("tide"));
+        let (lines, _) = excerpt.expect("the reply quotes the selection");
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["tide"]
+        );
+    }
+
     #[test]
     fn a_drag_across_the_header_shows_no_copy_button() {
         let (mut app, inbox, _) = header_reader();
