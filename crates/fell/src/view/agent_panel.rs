@@ -1188,11 +1188,14 @@ impl Inbox {
             )
         });
         let chip = panel.chip(&self.agent_context());
-        let prompt = panel.session().map(|session| {
-            prompt_area(
-                theme, panel, session, chip, cursor, focused, &entity, content,
-            )
-        });
+        let prompt = panel
+            .session()
+            .filter(|_| panel.has_prompt())
+            .map(|session| {
+                prompt_area(
+                    theme, panel, session, chip, cursor, focused, &entity, content,
+                )
+            });
         let enter = motion::lerp(motion::PANE_SLIDE_PX, 0., fade);
         let _ = window;
         // Over the pane it replaces, the two never paint text over each
@@ -1307,7 +1310,7 @@ impl Inbox {
         // When it doesn't fit, the mode goes first, then the scopes shorten
         // to letters, then the full-width button (docs/agents.md, "Header").
         // Widths are estimated from the UI font; nothing is ever clipped.
-        let char_px = theme.ui_px * 0.62;
+        let char_px = theme.ui_px * 0.58;
         let text_px = |text: &str| text.chars().count() as f32 * char_px + 10.;
         const BUTTON_PX: f32 = 24.;
         let avail = width - SPLITTER_PX - 2. * PAD_PX;
@@ -1331,7 +1334,20 @@ impl Inbox {
             .filter(|mode| skips_prompts(mode))
             // `fit` counts narrower glyphs than the header's estimate, so
             // leave it a margin: an ellipsis, never a clipped word.
-            .map(|mode| fit(theme, &mode.name, (avail - fixed - 10.) * 0.85));
+            .map(|mode| {
+                // The whole name, else its first word ("Bypass"), never a
+                // word cut in half.
+                let room = avail - fixed - 10.;
+                if text_px(&mode.name) <= room {
+                    mode.name.clone()
+                } else {
+                    mode.name
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or(&mode.name)
+                        .to_owned()
+                }
+            });
         let fixed = fixed + bypass.as_deref().map_or(0., text_px);
         let mode_name = current_mode
             .filter(|_| bypass.is_none())
@@ -1345,7 +1361,9 @@ impl Inbox {
                     .collect();
                 match (on.is_empty(), short) {
                     (true, false) => "No mail access".to_owned(),
-                    (true, true) => "No access".to_owned(),
+                    // Only mail: "No access" beside a bypassing mode would
+                    // read as if the harness could do nothing.
+                    (true, true) => "No mail".to_owned(),
                     (false, false) => on.join(" · "),
                     (false, true) => on
                         .iter()
@@ -1934,14 +1952,13 @@ fn permission_card(
         .border_color(rgb(edge))
         .border_l(px(3.))
         .child(
-            // Wraps, so at a narrow panel the hint drops to its own line
-            // instead of running past the card. It only fades, so arming
-            // still moves nothing.
+            // The label and its kind keep one even gap, and wrap together
+            // at a narrow panel.
             div()
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap_x(px(8.))
+                .gap_x(px(4.))
                 .gap_y(px(2.))
                 .child(div().text_color(rgb(tone)).child(
                     if names_fell_server(&card.call, server) {
@@ -1956,13 +1973,6 @@ fn permission_card(
                     div()
                         .text_color(rgb(theme.dimmed))
                         .child(format!("· {}", kind_word(card.call.kind))),
-                )
-                .child(
-                    div()
-                        .ml_auto()
-                        .text_color(rgb(theme.dimmed))
-                        .opacity(1.0 - armed)
-                        .child("Read the request first"),
                 ),
         )
         // The harness's words and input, as plain text.
@@ -2026,6 +2036,15 @@ fn permission_card(
                         .child(option.name.clone())
                         .children(key.map(|key| div().text_color(rgb(theme.dimmed)).child(key)))
                 })),
+        )
+        // Under the rows it explains a click that did nothing, and once the
+        // card arms its fading slot reads as the card's bottom padding:
+        // arming moves nothing.
+        .child(
+            div()
+                .text_color(rgb(theme.dimmed))
+                .opacity(1.0 - armed)
+                .child("Read the request first"),
         );
     div()
         .p(px(2.))
@@ -2438,37 +2457,6 @@ fn prompt_area(
         .flex()
         .flex_col()
         .gap(px(4.))
-        .children(chip.map(|chip| {
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(6.))
-                .text_color(rgb(theme.dimmed))
-                .text_size(px(theme.ui_px * 0.9))
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(chip.label()),
-                )
-                .child(
-                    div()
-                        .id("agent-chip-drop")
-                        .flex_none()
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgb(theme.foreground)))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            cx.stop_propagation();
-                            drop_chip.update(cx, |inbox, cx| {
-                                inbox.session.agent_panel.chip_dropped = true;
-                                cx.notify();
-                            });
-                        })
-                        .child("×"),
-                )
-        }))
         .children(session.queue.as_ref().map(|queued| {
             // "Send now" is the mouse's steer, so it shows only while a turn
             // runs; otherwise the queue goes by itself once the harness is
@@ -2531,6 +2519,37 @@ fn prompt_area(
                             cx.stop_propagation();
                             drop_queue.update(cx, |inbox, cx| {
                                 inbox.session.agent_panel.drop_queue();
+                                cx.notify();
+                            });
+                        })
+                        .child("×"),
+                )
+        }))
+        .children(chip.map(|chip| {
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.))
+                .text_color(rgb(theme.dimmed))
+                .text_size(px(theme.ui_px * 0.9))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(chip.label()),
+                )
+                .child(
+                    div()
+                        .id("agent-chip-drop")
+                        .flex_none()
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgb(theme.foreground)))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            drop_chip.update(cx, |inbox, cx| {
+                                inbox.session.agent_panel.chip_dropped = true;
                                 cx.notify();
                             });
                         })

@@ -277,10 +277,17 @@ impl Panel {
         }
     }
 
-    /// Is there a prompt to type into? Only before a harness exists is
-    /// there not.
+    /// Is there a prompt to type into? Not before a harness is chosen, and
+    /// not while the chosen one isn't installed or can't start, until one
+    /// has run: then the prompt stays in every state.
     pub fn has_prompt(&self) -> bool {
-        self.session().is_some()
+        self.session().is_some_and(|session| {
+            session.ever_ready
+                || !matches!(
+                    session.state,
+                    HostState::NotInstalled { .. } | HostState::Failed(_)
+                )
+        })
     }
 
     /// The state card the cursor lands on when one shows.
@@ -936,6 +943,7 @@ impl Panel {
             items.append(&mut session.items);
             session.items = items;
             session.queue = old.queue;
+            session.ever_ready = old.ever_ready;
         }
         self.sessions.push(session);
         // A session that starts while the harness list (or nothing) has the

@@ -540,6 +540,12 @@ fn opening_goes_to_a_state_card_when_one_shows_and_otherwise_the_prompt() {
     panel.open_from_closed(now);
     assert_eq!(panel.cursor, Some(Cursor::State));
     assert_eq!(panel.prompt.mode, prompt::Mode::Normal);
+    // Never installed: no prompt to queue into for a harness that isn't there.
+    assert!(!panel.has_prompt());
+    // Once a harness has run, the prompt stays even if it later goes missing.
+    panel.session_mut().unwrap().ever_ready = true;
+    assert!(panel.has_prompt());
+    panel.session_mut().unwrap().ever_ready = false;
     assert_eq!(
         press(&mut panel, enter(), now),
         Outcome::Handled(vec![Effect::ChooseAnother])

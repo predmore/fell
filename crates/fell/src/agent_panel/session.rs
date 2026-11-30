@@ -209,6 +209,9 @@ pub struct Session {
     pub queue: Option<Queued>,
     /// The harness answered `initialize`; the start timeout no longer applies.
     pub initialized: bool,
+    /// A harness for this account has been ready at some point: from then
+    /// on the prompt stays, whatever state follows.
+    pub ever_ready: bool,
     /// Which launch this session belongs to; events from an older launch
     /// of the same account are ignored.
     pub generation: u64,
@@ -266,6 +269,7 @@ impl Session {
             mode: None,
             queue: None,
             initialized: false,
+            ever_ready: false,
             generation: 0,
             steering: false,
             pending: 0,
@@ -380,6 +384,7 @@ impl Session {
                 ..
             } => {
                 self.state = HostState::Ready;
+                self.ever_ready = true;
                 self.modes = modes;
                 self.mode = current_mode;
                 if self.queue.is_some() {
