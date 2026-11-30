@@ -7,7 +7,7 @@ use fell_agent::{
 
 use super::*;
 
-fn never(_: &ToolCallInfo) -> bool {
+fn never(_: &ToolCallInfo, _: &str) -> bool {
     false
 }
 

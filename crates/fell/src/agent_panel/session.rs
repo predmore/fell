@@ -192,7 +192,8 @@ pub enum Follow {
 
 /// Whether a permission request's tool call is one of Fell's own. Decided
 /// by the panel from the harness's preset; the session only applies it.
-pub type FellMatcher = fn(&ToolCallInfo) -> bool;
+/// Whether a call is Fell's own, given this session's fell-mcp server name.
+pub type FellMatcher = fn(&ToolCallInfo, &str) -> bool;
 
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -221,6 +222,9 @@ pub struct Session {
     /// Bumped on every change the view must redraw.
     pub revision: u64,
     matcher: FellMatcher,
+    /// This session's own fell-mcp server name, random per launch; empty
+    /// until the harness is launched, and then nothing is Fell's.
+    pub fell_server: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -268,6 +272,7 @@ impl Session {
             changed_from: None,
             revision: 0,
             matcher,
+            fell_server: String::new(),
         }
     }
 
@@ -395,7 +400,8 @@ impl Session {
                 tool_call,
                 options,
             } => {
-                if (self.matcher)(&tool_call)
+                if !self.fell_server.is_empty()
+                    && (self.matcher)(&tool_call, &self.fell_server)
                     && let Some(allow) = options
                         .iter()
                         .find(|option| option.kind == PermissionKind::AllowOnce)
@@ -634,14 +640,14 @@ mod tests {
     use super::*;
     use fell_agent::{OptionId, ToolKind};
 
-    fn never(_: &ToolCallInfo) -> bool {
+    fn never(_: &ToolCallInfo, _: &str) -> bool {
         false
     }
 
-    fn fell_tools(call: &ToolCallInfo) -> bool {
+    fn fell_tools(call: &ToolCallInfo, server: &str) -> bool {
         call.mcp_tool
             .as_ref()
-            .is_some_and(|mcp| mcp.server == "fell")
+            .is_some_and(|mcp| mcp.server == server)
     }
 
     fn call(id: &str, tool: &str) -> ToolCallInfo {
@@ -664,16 +670,15 @@ mod tests {
 
     fn session(matcher: FellMatcher) -> (Session, Instant) {
         let now = Instant::now();
-        (
-            Session::new(
-                "acct".into(),
-                "claude-code".into(),
-                "Claude Code".into(),
-                matcher,
-                now,
-            ),
+        let mut session = Session::new(
+            "acct".into(),
+            "claude-code".into(),
+            "Claude Code".into(),
+            matcher,
             now,
-        )
+        );
+        session.fell_server = "fell".into();
+        (session, now)
     }
 
     fn allow() -> Vec<PermissionOption> {

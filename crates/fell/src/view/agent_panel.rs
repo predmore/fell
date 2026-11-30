@@ -39,7 +39,7 @@ const ITEM_GAP_PX: f32 = 10.;
 
 /// For harnesses whose naming isn't pinned down: never Fell's, so every
 /// request gets a card.
-fn never_fell(_: &ToolCallInfo) -> bool {
+fn never_fell(_: &ToolCallInfo, _: &str) -> bool {
     false
 }
 
@@ -422,8 +422,13 @@ impl Inbox {
                         .iter()
                         .flat_map(|chip| context_refs(&account, chip))
                         .collect();
-                    if let Some(host) = self.agent.hosts.get_mut(&account) {
-                        host.prompt(Prompt { text, context });
+                    let sent = self
+                        .agent
+                        .hosts
+                        .get_mut(&account)
+                        .is_some_and(|host| host.prompt(Prompt { text, context }).is_ok());
+                    if !sent {
+                        self.prompt_not_sent(&account);
                     }
                 }
                 Effect::Cancel => {
@@ -724,6 +729,16 @@ impl Inbox {
                 return;
             }
         };
+        // Fell's own calls are known by this launch's random server name.
+        if let Some(session) = self
+            .session
+            .agent_panel
+            .sessions
+            .iter_mut()
+            .find(|session| session.account == account && session.generation == generation)
+        {
+            session.fell_server = host.fell_server().to_owned();
+        }
         self.agent.hosts.insert(account.clone(), host);
         let events_account = account.clone();
         cx.spawn(async move |this, cx| {
@@ -755,17 +770,45 @@ impl Inbox {
         .detach();
     }
 
+    /// The harness was gone when a message went: say so under it, so it
+    /// never waits for an answer that can't come.
+    fn prompt_not_sent(&mut self, account: &str) {
+        if let Some(session) = self
+            .session
+            .agent_panel
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|session| session.account == account)
+        {
+            session.push_notice(Notice::TurnFailed(format!(
+                "Not sent: {} had stopped",
+                session.label
+            )));
+        }
+    }
+
     fn new_agent_session(&self, harness: &Harness, now: Instant) -> Session {
         // Only adapters whose naming is pinned down (fell_agent::fell_tool)
         // get the automatic answer; every other harness, custom ones
         // included, gets cards.
         let matcher: agent_panel::session::FellMatcher = match harness.id.as_str() {
             _ if harness.custom => never_fell,
-            "claude-code" => |call| fell_agent::fell_tool(&HarnessId::ClaudeCode, call).is_some(),
-            "codex" => |call| fell_agent::fell_tool(&HarnessId::Codex, call).is_some(),
-            "gemini" => |call| fell_agent::fell_tool(&HarnessId::Gemini, call).is_some(),
-            "opencode" => |call| fell_agent::fell_tool(&HarnessId::OpenCode, call).is_some(),
-            "goose" => |call| fell_agent::fell_tool(&HarnessId::Goose, call).is_some(),
+            "claude-code" => {
+                |call, server| fell_agent::fell_tool(&HarnessId::ClaudeCode, server, call).is_some()
+            }
+            "codex" => {
+                |call, server| fell_agent::fell_tool(&HarnessId::Codex, server, call).is_some()
+            }
+            "gemini" => {
+                |call, server| fell_agent::fell_tool(&HarnessId::Gemini, server, call).is_some()
+            }
+            "opencode" => {
+                |call, server| fell_agent::fell_tool(&HarnessId::OpenCode, server, call).is_some()
+            }
+            "goose" => {
+                |call, server| fell_agent::fell_tool(&HarnessId::Goose, server, call).is_some()
+            }
             _ => never_fell,
         };
         Session::new(
@@ -802,13 +845,19 @@ impl Inbox {
                     if self.session.agent_panel.account == account
                         && let Some(Effect::Send { text, chips }) =
                             self.session.agent_panel.send_queue()
-                        && let Some(host) = self.agent.hosts.get_mut(account)
                     {
                         let context = chips
                             .iter()
                             .flat_map(|chip| context_refs(account, chip))
                             .collect();
-                        host.prompt(Prompt { text, context });
+                        let sent = self
+                            .agent
+                            .hosts
+                            .get_mut(account)
+                            .is_some_and(|host| host.prompt(Prompt { text, context }).is_ok());
+                        if !sent {
+                            self.prompt_not_sent(account);
+                        }
                     }
                 }
                 Follow::Notify => {
@@ -2510,22 +2559,24 @@ mod tests {
 
     #[test]
     fn only_fell_tools_by_their_exact_names_are_fell() {
-        assert!(fell_agent::fell_tool(&HarnessId::ClaudeCode, &call("fell", "archive")).is_some());
-        assert!(!fell_agent::fell_tool(&HarnessId::ClaudeCode, &call("fell", "Bash")).is_some());
-        assert!(
-            !fell_agent::fell_tool(&HarnessId::ClaudeCode, &call("felll", "archive")).is_some()
-        );
+        let claude =
+            |call: &ToolCallInfo| fell_agent::fell_tool(&HarnessId::ClaudeCode, "fell_ab", call);
+        assert!(claude(&call("fell_ab", "archive")).is_some());
+        assert!(claude(&call("fell_ab", "Bash")).is_none());
+        // Only this session's own server: not plain `fell`, not another name.
+        assert!(claude(&call("fell", "archive")).is_none());
+        assert!(claude(&call("fell_abc", "archive")).is_none());
         // Claude's adapter names tools in `name`; `_meta` is another
         // adapter's field, and the title never counts.
-        let mut meta = call("fell", "archive");
+        let mut meta = call("fell_ab", "archive");
         if let Some(mcp) = meta.mcp_tool.as_mut() {
             mcp.source = McpSource::Meta;
         }
-        assert!(fell_agent::fell_tool(&HarnessId::ClaudeCode, &meta).is_none());
-        let mut titled = call("fell", "archive");
+        assert!(claude(&meta).is_none());
+        let mut titled = call("fell_ab", "archive");
         titled.mcp_tool = None;
-        assert!(fell_agent::fell_tool(&HarnessId::ClaudeCode, &titled).is_none());
-        assert!(!never_fell(&call("fell", "archive")));
+        assert!(claude(&titled).is_none());
+        assert!(!never_fell(&call("fell_ab", "archive"), "fell_ab"));
     }
 
     #[test]
