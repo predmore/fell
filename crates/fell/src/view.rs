@@ -753,7 +753,7 @@ const ROW_INK_INSET: f32 = 12.0;
 const TEST_ROWS: Rows = density::Density::Comfortable.rows();
 /// A glide further than this (about four rows) eases on the gentler
 /// curve, so one late frame cannot carry it half the way ([`Glide::gentle_beyond`]).
-const LONG_GLIDE_PX: f32 = 272.0;
+use crate::motion::LONG_GLIDE_PX;
 
 const FIRST_PREVIEW_WAIT: Duration = Duration::from_millis(1500);
 const ACCOUNT_SWITCH_ENTER_QUIET: Duration = Duration::from_millis(250);
