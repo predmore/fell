@@ -1859,9 +1859,12 @@ fn grid_column_bases(columns: &[ColumnWidth], available: f32) -> Option<Vec<f32>
         .max_by(|(_, a), (_, b)| capacity(a).total_cmp(&capacity(b)))?;
     let total_capacity = columns.iter().map(capacity).sum::<f32>();
     let flexible_capacity = capacity(column);
-    let absorbed = if flexible_capacity > total_capacity / 2. {
-        let shared_slack = TABLE_CELL_SLACK_PX * total_capacity / flexible_capacity;
-        (deficit - shared_slack).clamp(0., flexible_capacity)
+    let absorbed = if flexible_capacity > (total_capacity / 2.).max(TABLE_CELL_SLACK_PX) {
+        let shared_fraction = TABLE_CELL_SLACK_PX / flexible_capacity;
+        // The shared fraction applies to the capacity left after the solo
+        // squeeze: deficit = absorbed + shared_fraction * (total - absorbed).
+        ((deficit - shared_fraction * total_capacity) / (1. - shared_fraction))
+            .clamp(0., flexible_capacity)
     } else {
         0.
     };
@@ -5063,6 +5066,25 @@ mod decode_tests {
         ];
         let squeezed = super::grid_column_bases(&columns, 357.).unwrap();
         assert!(squeezed[0] > 183. && squeezed[1] > 173.);
+    }
+
+    #[test]
+    fn a_near_fit_pair_keeps_the_shorter_column_inside_rounding_slack() {
+        let columns = [
+            ColumnWidth {
+                min: 100.,
+                basis: 100.,
+                max: 130.,
+            },
+            ColumnWidth {
+                min: 100.,
+                basis: 100.,
+                max: 125.,
+            },
+        ];
+        let squeezed = super::grid_column_bases(&columns, 235.).unwrap();
+        assert!(squeezed[1] >= 125. - TABLE_CELL_SLACK_PX);
+        assert!((squeezed.iter().sum::<f32>() - 235.).abs() < 0.01);
     }
 
     #[test]
