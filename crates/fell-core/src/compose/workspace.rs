@@ -587,8 +587,14 @@ fn append_inline_image_paths(mut rest: &str, out: &mut Vec<String>) {
         let Some(end) = after.find(')') else {
             continue;
         };
-        let src = after[..end].trim();
-        if !src.is_empty() && !is_remote(src) {
+        let destination = &after[..end];
+        let src = destination.trim();
+        // The Markdown parser keeps an explicit break as a newline and
+        // treats an image with a split destination as literal text.
+        let split_destination = destination.match_indices('\n').any(|(newline, _)| {
+            super::markdown::hard_break_prefix(&destination[..newline]).is_some()
+        });
+        if !src.is_empty() && !is_remote(src) && !split_destination {
             out.push(src.to_string());
         }
         rest = &after[end + 1..];

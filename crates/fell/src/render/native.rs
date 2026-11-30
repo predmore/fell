@@ -3840,7 +3840,11 @@ impl PreText {
 
 /// The generic GPUI fallback may be proportional. Try the desktop's
 /// configured monospace face and other installed monospace families first.
-fn code_font(window: &Window, mut font: gpui::Font, preferred: Option<&str>) -> gpui::Font {
+pub(crate) fn code_font(
+    window: &Window,
+    mut font: gpui::Font,
+    preferred: Option<&str>,
+) -> gpui::Font {
     let text = window.text_system();
     for family in preferred.into_iter().chain([
         CODE_FONT,

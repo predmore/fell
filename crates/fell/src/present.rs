@@ -855,7 +855,8 @@ fn draft_inline_text(out: &mut Vec<String>, items: &[fell_core::compose::Inline]
         match item {
             Inline::Text(text) | Inline::Code(text) => out.push(text.clone()),
             Inline::Em(inner) | Inline::Strong(inner) => draft_inline_text(out, inner),
-            Inline::Link { text, .. } => out.push(text.clone()),
+            Inline::Link { text, .. } => out.push(text.replace('\n', " ")),
+            Inline::LineBreak => out.push(" ".to_owned()),
             Inline::Image { .. } => {}
         }
     }
