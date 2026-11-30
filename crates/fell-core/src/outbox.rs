@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS server_outbox (
     source_folder TEXT NOT NULL,
     -- Raw (modified UTF-7) mailbox name. NULL: found at replay.
     source_mailbox TEXT,
-    -- Both NULL: the copy is found at replay, once it is on the server.
+    -- Both NULL: a dependent move resolves them from its verified predecessor.
     uidvalidity INTEGER,
     uid INTEGER,
     target_folder TEXT NOT NULL,
@@ -732,6 +732,7 @@ pub(crate) fn hold_for_endpoint_change(
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(OUTBOX_SCHEMA)?;
     drafts::ensure_schema(conn)?;
+    let mut migrate_placements = false;
     for (table, column, definition) in ADDED_COLUMNS {
         let present: Option<i64> = conn
             .query_row(
@@ -744,9 +745,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
             conn.execute_batch(&format!(
                 "ALTER TABLE {table} ADD COLUMN {column} {definition}"
             ))?;
-            if column == &"move_placement_verified" {
-                migrate_move_placements(conn)?;
-            }
+            migrate_placements |= column == &"move_placement_verified";
             if column == &"target_role"
                 && crate::store::copies::table_exists(conn, "local_actions")?
             {
@@ -770,6 +769,9 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         "UPDATE server_outbox SET kind = 'move'
          WHERE kind = 'expunge' AND trash_purge_action_id IS NOT NULL;",
     )?;
+    if migrate_placements {
+        migrate_move_placements(conn)?;
+    }
     // Earlier write-back builds left half-done copies when MOVE was absent.
     conn.execute(
         "UPDATE server_outbox
@@ -789,7 +791,21 @@ fn migrate_move_placements(conn: &Connection) -> Result<()> {
         "UPDATE server_outbox SET move_placement_verified = 1
          WHERE kind = 'move' AND state = 'done' AND placed_uid IS NOT NULL
            AND placed_uidvalidity > 0 AND target_uidnext > 0
-           AND move_recovery_end = target_uidnext;",
+           AND move_recovery_end = target_uidnext;
+         UPDATE server_outbox AS undo
+         SET reverses = coalesce((
+             SELECT CASE WHEN count(*) = 1 THEN min(forward.id) END
+             FROM server_outbox AS forward
+             WHERE forward.id < undo.id AND forward.account_id = undo.account_id
+               AND forward.generation = undo.generation AND forward.message_id = undo.message_id
+               AND forward.kind = 'move' AND forward.move_placement_verified
+               AND forward.target_mailbox = undo.source_mailbox
+               AND forward.source_mailbox = undo.target_mailbox
+               AND forward.placed_uidvalidity = undo.uidvalidity AND forward.placed_uid = undo.uid
+         ), 0)
+         WHERE undo.kind = 'move' AND undo.state IN ('pending', 'held')
+           AND undo.action_id IS NULL AND undo.reverses = 0 AND undo.follows_move IS NULL
+           AND undo.uid IS NOT NULL;",
     )?;
     // A previous build may have queued a purge of a guessed placement.
     // Keep any possible delete-mark cleanup on its old UID and epoch.
@@ -2368,6 +2384,28 @@ pub(crate) enum MoveSource {
 }
 
 const UNCONFIRMED_SOURCE_GONE: &str = "Destination UID unconfirmed. The source copy is gone";
+
+/// Record a tagged OK on a server with MOVE but without UIDPLUS. Sync
+/// observes where the copy went. Dependent writes still need an explicit
+/// placement. The return value identifies a pending purge left local.
+pub(crate) fn accept_move_without_placement(
+    store: &Store,
+    entry: &OutboxEntry,
+) -> Result<Option<bool>> {
+    Ok(store
+        .connection()
+        .query_row(
+            "UPDATE server_outbox
+             SET state = 'done', error = '', settled_unix = ?2
+             WHERE id = ?1 AND state = 'pending' AND sent = 1
+               AND generation IN (SELECT generation FROM write_back_accounts
+                                   WHERE account_id = server_outbox.account_id AND enabled)
+             RETURNING trash_purge_action_id IS NOT NULL",
+            params![entry.id, now_unix()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
 
 /// Settle the uncertain write and its local filing in one transaction.
 pub(crate) fn give_up_move(

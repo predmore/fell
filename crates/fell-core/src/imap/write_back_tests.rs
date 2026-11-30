@@ -2741,16 +2741,8 @@ fn purge_after_a_pending_move_reports_when_the_server_keeps_the_copy() {
         fx.server.writes.lock().unwrap().uidplus = uidplus;
         fx.clear_commands();
         let report = fx.replay_as_window();
-        if uidplus {
-            assert_eq!(report.sent, 1);
-            assert_eq!(report.dropped[0].reason, DropReason::ServerCopyKept);
-        } else {
-            assert_eq!((report.sent, report.waiting), (0, 1));
-            assert_eq!(
-                fx.replay_until_dropped()[0].reason,
-                DropReason::TrashCopyUnconfirmed
-            );
-        }
+        assert_eq!((report.sent, report.waiting), (1, 0));
+        assert_eq!(report.dropped[0].reason, DropReason::ServerCopyKept);
         assert_eq!(fx.replay_as_window(), Default::default());
         assert_eq!(fx.on_server(folder), [(1, "Alpha".into())]);
         assert!(
@@ -7127,4 +7119,58 @@ fn an_upgrade_keeps_a_legacy_guessed_trash_placement() {
     assert_eq!(report.dropped[0].reason, DropReason::ServerCopyKept);
     assert!(fx.writes().is_empty());
     assert_eq!(fx.on_server(SERVER_TRASH), [(1, "Alpha".into())]);
+}
+
+#[test]
+fn a_server_without_uidplus_can_move_but_cannot_authorize_reverse() {
+    let fx = Fixture::new();
+    let account = &fx.account.id;
+    fx.server.writes.lock().unwrap().uidplus = false;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+
+    let report = fx.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (1, 0), "{report:?}");
+    let rows = fx.store.outbox(account).unwrap();
+    assert!(!rows[0].move_placement_verified);
+    assert!(rows[0].placed_uid.is_none());
+    assert_eq!(rows[0].state, OutboxState::Done);
+    fx.clear_commands();
+    fx.store.undo(account).unwrap();
+
+    let report = fx.replay_as_window();
+    assert_eq!(report.dropped[0].reason, DropReason::UnconfirmedReverse);
+    assert!(fx.writes().is_empty());
+    assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+}
+
+#[test]
+fn an_upgrade_preserves_a_queued_undo_with_a_verified_legacy_placement() {
+    let fx = Fixture::new();
+    let account = &fx.account.id;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+    assert_eq!(fx.replay().sent, 1);
+    fx.store.undo(account).unwrap();
+    // Recreate an earlier schema without the later Trash purge columns.
+    fx.store
+        .connection()
+        .execute_batch(
+            "UPDATE server_outbox SET reverses = 0 WHERE action_id IS NULL;
+         ALTER TABLE server_outbox DROP COLUMN move_placement_verified;
+         ALTER TABLE server_outbox DROP COLUMN trash_purge_action_id;
+         ALTER TABLE server_outbox DROP COLUMN trash_purge_expunge;",
+        )
+        .unwrap();
+
+    fx.clear_commands();
+    let report = fx.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (1, 0), "{report:?}");
+    assert!(report.dropped.is_empty());
+    assert!(fx.on_server("Archive").is_empty());
+    assert!(
+        fx.on_server("INBOX")
+            .iter()
+            .any(|(_, subject)| subject == "Alpha")
+    );
 }

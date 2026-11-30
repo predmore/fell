@@ -1495,6 +1495,20 @@ impl Pass<'_> {
                 remaining.push((row, uid));
             }
         }
+        if refusal.is_none() && !session.has_uid_expunge() {
+            for (row, _) in remaining {
+                if let Some(purge_kept) =
+                    outbox::accept_move_without_placement(self.store, &self.entries[row])?
+                {
+                    self.report.sent += 1;
+                    if purge_kept {
+                        self.note_drop(row, DropReason::ServerCopyKept);
+                    }
+                }
+                self.settled[row] = true;
+            }
+            return Ok(());
+        }
         // A partial response can account for every newly allocated UID.
         // Allow the other UIDs to retry only when that span is complete
         // and their original copies are still present.
@@ -1782,8 +1796,10 @@ impl Pass<'_> {
         let entry = &self.entries[index];
         self.report.dropped.push(DroppedWrite {
             kind: if entry.kind == OutboxKind::UnflagTrash
-                || reason == DropReason::TrashCopyUnconfirmed
-            {
+                || matches!(
+                    reason,
+                    DropReason::TrashCopyUnconfirmed | DropReason::ServerCopyKept
+                ) {
                 OutboxKind::Expunge
             } else {
                 entry.kind
