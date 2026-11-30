@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::{Deref, Range};
 
@@ -553,6 +554,14 @@ impl WebMail {
                             escape_attr(label)
                         )
                         .unwrap();
+                        if *remote && let Some(source) = url {
+                            write!(
+                                content,
+                                " data-fell-remote-raster=\"{}\"",
+                                remote_image_key(source)
+                            )
+                            .unwrap();
+                        }
                     } else if *remote {
                         let alt = escape_attr(label);
                         let status = if remote_images_requested {
@@ -1231,6 +1240,7 @@ fn serialize_node(
                     "data-fell-folded"
                         | "data-fell-collapsed"
                         | "data-fell-image-tile"
+                        | "data-fell-remote-raster"
                         | "data-fell-tiny-image"
                         | "data-fell-image-alt"
                         | "data-fell-image-caption"
@@ -1558,6 +1568,14 @@ pub fn remote_image_url(value: &str) -> Option<String> {
         && url.password().is_none()
         && !targets_private_network(url.as_str()))
     .then(|| url.into())
+}
+
+/// Identify one canonical image source in a renderer handoff without putting
+/// the original URL into the captured document.
+pub fn remote_image_key(source: &str) -> String {
+    let mut hash = DefaultHasher::new();
+    source.hash(&mut hash);
+    format!("{:016x}", hash.finish())
 }
 
 fn is_remote_url(value: &str) -> bool {
@@ -2756,6 +2774,8 @@ mod tests {
         );
         assert!(allowed.contains("alt=\"Harbor &amp; &quot;Pier&quot; &lt;map&gt;\""));
         assert!(!allowed.contains("<span data-fell-image-tile"));
+        assert_eq!(allowed.matches("data-fell-remote-raster=").count(), 2);
+        assert!(!allowed.contains("https://"));
     }
 
     #[test]

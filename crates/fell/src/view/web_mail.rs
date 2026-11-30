@@ -937,6 +937,7 @@ impl Frame {
             prior: images.prior.as_deref(),
             progress: images.progress,
             loading: images.loading,
+            handoff: None,
         })
     }
 
@@ -4056,6 +4057,7 @@ mod tests {
             links: Arc::default(),
             text: None,
             fallback_links: Arc::default(),
+            remote_rasters: Arc::default(),
             scroll_anchors: Arc::default(),
         }
     }

@@ -205,10 +205,12 @@ pub(super) fn body_transition(
     from_height: Option<f32>,
     layers: [AnyElement; 2],
     offsets: Option<Rc<Cell<[Pixels; 2]>>>,
+    handoff: Option<crate::render::ImageHandoff>,
 ) -> AnyElement {
     let mut fade = layer_pair(width, layers, alpha, [height_progress; 2], [true; 2], true);
     fade.from_height = from_height;
     fade.offsets = offsets;
+    fade.handoff = handoff;
     fade.into_any_element()
 }
 
@@ -272,6 +274,7 @@ fn layer_pair(
         from_height: None,
         edge_fade: None,
         offsets: None,
+        handoff: None,
     }
 }
 
@@ -283,6 +286,7 @@ struct Layered {
     from_height: Option<f32>,
     edge_fade: Option<[TableEdgeFade; 2]>,
     offsets: Option<Rc<Cell<[Pixels; 2]>>>,
+    handoff: Option<crate::render::ImageHandoff>,
 }
 
 impl IntoElement for Layered {
@@ -340,7 +344,7 @@ impl Element for Layered {
         cx: &mut App,
     ) {
         for (index, layer) in self.layers.iter_mut().enumerate() {
-            if self.alpha[index] > 0.0 {
+            if self.alpha[index] > 0.0 || self.handoff.is_some() {
                 let mut origin = bounds.origin;
                 if let Some(offsets) = &self.offsets {
                     origin.y += offsets.get()[index];
@@ -365,6 +369,9 @@ impl Element for Layered {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(handoff) = &self.handoff {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| handoff.paint(window));
+        }
         for (index, layer) in self.layers.iter_mut().enumerate() {
             if self.alpha[index] > 0.0 {
                 window.with_content_mask(
@@ -422,6 +429,7 @@ mod tests {
                             div().h(px(self.from)).into_any_element(),
                             div().h(px(self.to)).into_any_element(),
                         ],
+                        None,
                         None,
                     ))
             }

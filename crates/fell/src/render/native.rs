@@ -119,8 +119,16 @@ impl ImageGallery {
 /// Rasters fetched for one message, held only while that consent is valid.
 #[derive(Clone, Default)]
 pub(crate) struct RemotePictures {
-    decoded: HashMap<String, (Arc<RenderImage>, f32, f32)>,
+    decoded: HashMap<String, RemotePicture>,
     bytes: u64,
+}
+
+#[derive(Clone)]
+struct RemotePicture {
+    image: Arc<RenderImage>,
+    width: f32,
+    height: f32,
+    opaque_source: Option<Arc<str>>,
 }
 
 impl RemotePictures {
@@ -136,10 +144,22 @@ impl RemotePictures {
         }
         let rgba = decode_rgba(bytes).ok_or(Failure::Damaged)?;
         let (width, height) = rgba.dimensions();
+        let opaque_source =
+            if !bytes.starts_with(b"GIF") && rgba.pixels().all(|pixel| pixel[3] == 255) {
+                fell_render::remote_image_url(url)
+                    .map(|source| Arc::from(fell_render::remote_image_key(&source)))
+            } else {
+                None
+            };
         self.bytes += size;
         self.decoded.insert(
             url.to_owned(),
-            (render_frame(rgba), width as f32, height as f32),
+            RemotePicture {
+                image: render_frame(rgba),
+                width: width as f32,
+                height: height as f32,
+                opaque_source,
+            },
         );
         Ok(())
     }
@@ -149,7 +169,7 @@ impl RemotePictures {
     }
 
     pub(crate) fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
-        self.decoded.values().map(|(image, _, _)| image)
+        self.decoded.values().map(|picture| &picture.image)
     }
 }
 
@@ -159,6 +179,7 @@ pub(crate) struct RemoteImageFrame<'a> {
     pub prior: Option<&'a RemotePictures>,
     pub progress: f32,
     pub loading: bool,
+    pub handoff: Option<&'a super::ImageHandoff>,
 }
 
 /// Collect fetchable references once, as part of document preparation.
@@ -3920,7 +3941,7 @@ fn remote_image_el(
     };
     let reserved = size_from_ratio(1.5);
     let size = picture
-        .map(|(_, w, h)| size_from_ratio(w / h).unwrap_or((*w, *h)))
+        .map(|p| size_from_ratio(p.width / p.height).unwrap_or((p.width, p.height)))
         .or(reserved);
     let Some((width, height)) = size else {
         return layout.prose(describe(caption(), 0., 0.)).into_any_element();
@@ -3982,20 +4003,34 @@ fn remote_image_el(
     if !layout.in_table_cell {
         tile = tile.children(caption.take());
     }
-    if let Some((image, _, _)) = picture {
-        tile = tile.child(
-            img(image.clone())
-                .absolute()
-                .top_0()
-                .left_0()
-                .when_else(
+    if let Some(picture) = picture {
+        let probe = state
+            .handoff
+            .filter(|_| progress == 1.)
+            .and_then(|handoff| {
+                handoff.native_probe(picture.opaque_source.as_ref()?, &picture.image)
+            });
+        tile = tile
+            .child(
+                img(picture.image.clone())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .when_else(
+                        layout.in_table_cell,
+                        |image| image.w_full().h_full(),
+                        |image| image.w(px(shown_width)).h(px(shown_height)),
+                    )
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .opacity(progress),
+            )
+            .children(probe.map(|probe| {
+                probe.absolute().top_0().left_0().when_else(
                     layout.in_table_cell,
-                    |image| image.w_full().h_full(),
-                    |image| image.w(px(shown_width)).h(px(shown_height)),
+                    |probe| probe.w_full().h_full(),
+                    |probe| probe.w(px(shown_width)).h(px(shown_height)),
                 )
-                .object_fit(gpui::ObjectFit::Contain)
-                .opacity(progress),
-        );
+            }));
     }
     tile.style().align_self = Some(gpui::AlignItems::FlexStart);
     let tile = describe(
@@ -5340,6 +5375,7 @@ mod decode_tests {
                                     prior: None,
                                     progress,
                                     loading: false,
+                                    handoff: None,
                                 },
                             )
                         }),
@@ -5355,11 +5391,12 @@ mod decode_tests {
             let mut pictures = RemotePictures::default();
             pictures.decoded.insert(
                 "https://images.example.test/figure.png".into(),
-                (
-                    render_frame(image::RgbaImage::new(width, height)),
-                    width as f32,
-                    height as f32,
-                ),
+                RemotePicture {
+                    image: render_frame(image::RgbaImage::new(width, height)),
+                    width: width as f32,
+                    height: height as f32,
+                    opaque_source: None,
+                },
             );
             let heights = Rc::new(Cell::new([px(0.); 3]));
             let (_, cx) = app.add_window_view(|_, _| ShortImage {
@@ -5426,6 +5463,7 @@ mod decode_tests {
                                 prior: None,
                                 progress,
                                 loading: false,
+                                handoff: None,
                             },
                         )),
                         None,
@@ -5440,7 +5478,12 @@ mod decode_tests {
         let mut pictures = RemotePictures::default();
         pictures.decoded.insert(
             URL.into(),
-            (render_frame(image::RgbaImage::new(600, 400)), 600., 400.),
+            RemotePicture {
+                image: render_frame(image::RgbaImage::new(600, 400)),
+                width: 600.,
+                height: 400.,
+                opaque_source: None,
+            },
         );
         let geometry = Rc::new(Cell::new((px(0.), px(0.))));
         let (view, cx) = app.add_window_view(|_, _| Receipt {

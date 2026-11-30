@@ -2,6 +2,8 @@
 //! preview. The inbox owns received-mail preferences and the keymap.
 
 mod body;
+mod image_handoff;
+pub(crate) use image_handoff::ImageHandoff;
 mod native;
 #[cfg(target_os = "linux")]
 mod proxy;
