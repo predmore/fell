@@ -855,7 +855,7 @@ impl Session {
             FolderIntent::Account => "Switch account",
             FolderIntent::Label => "Label",
             FolderIntent::LabelList => "Go to label",
-            FolderIntent::CopyAddress => "Copy address",
+            FolderIntent::CopyAddress => "Copy an address",
         }
         .into()
     }
@@ -4435,7 +4435,7 @@ mod tests {
         third.sender_name = Some("Ada J".into());
         session.set_messages(vec![first, second, third]);
         session.open_address_picker();
-        assert_eq!(session.folder_prompt(), "Copy address");
+        assert_eq!(session.folder_prompt(), "Copy an address");
         let entries = |session: &Session| {
             session
                 .picker_choices()

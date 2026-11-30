@@ -1726,6 +1726,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some("jules@x.org".into()), Some("ada@x.org".into())]
         );
+        // A quoted name comes back as it was, for the draft to write once.
+        let grace = name_and_address(Some("Grace \"Amazing\" Hopper"), "grace@x.org");
+        assert_eq!(
+            fell_core::compose::mailbox_parts(&grace),
+            Some((
+                Some("Grace \"Amazing\" Hopper".into()),
+                "grace@x.org".into()
+            ))
+        );
     }
 
     fn shown_message(id: &str, state: fell_core::BodyState, body: &str) -> ConvMessage {

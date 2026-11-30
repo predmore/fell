@@ -14,13 +14,13 @@ use gpui::{BorderStyle, Corners, Edges, Hsla, PathBuilder, quad};
 
 /// The button's side, and its gap from the end of the text.
 const BUTTON_PX: f32 = 16.;
-const GAP_PX: f32 = 2.;
+const GAP_PX: f32 = 1.;
 
 /// The room a list of people keeps after each person for their button, so
 /// it never covers the next one.
 /// The button sits close to its own person, and the next person keeps the
 /// gap people had before.
-pub(crate) const COPY_SLOT_PX: f32 = GAP_PX + BUTTON_PX + 6.;
+pub(crate) const COPY_SLOT_PX: f32 = GAP_PX + BUTTON_PX + 8.;
 
 /// What a copy region copies whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,8 +161,10 @@ pub(super) struct CopyButtons {
     hovered: bool,
     pressed: bool,
     /// The pointer left the window. The last hit test still names what it
-    /// was over until it moves again.
+    /// was over until it moves again, or the window is hovered again after
+    /// it was seen not to be (Wayland re-enters without a move).
     outside: bool,
+    seen_away: bool,
     /// A wanted row with no place for its button (gone, or its line under
     /// the pinned title): nothing is pending for it.
     parked: Option<SharedString>,
@@ -245,6 +247,7 @@ impl CopyButtons {
         self.wanted = None;
         self.hovered = false;
         self.outside = true;
+        self.seen_away = false;
         if !left_held {
             self.pressed = false;
         }
@@ -279,6 +282,12 @@ impl CopyButtons {
         }
         if moved {
             self.outside = false;
+        } else if self.outside {
+            if !window.is_window_hovered() {
+                self.seen_away = true;
+            } else if self.seen_away {
+                self.outside = false;
+            }
         }
         let wanted = if self.outside || pressing && !self.pressed {
             // Outside the window, or a drag across the header: no buttons.
@@ -311,6 +320,16 @@ impl CopyButtons {
             (&self.shown, wanted),
             (Some(button), Some(region)) if button.key == region.key
         );
+        if keep
+            && let (Some(button), Some(region)) = (self.shown.as_mut(), wanted)
+            && button.target != region.target
+        {
+            // The row now names someone else (a draft's preview refreshed):
+            // copy what it shows, and let go of a press made on the old one.
+            button.target = region.target.clone();
+            button.fill = region.fill;
+            self.pressed = false;
+        }
         if !keep {
             if let Some(mut old) = self.shown.take() {
                 old.turn(false, now, motion);

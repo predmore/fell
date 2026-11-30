@@ -20271,20 +20271,40 @@ mod tests {
         );
         dispatch_reader_keys(&mut app, inbox, "space y s");
         assert_reader_copy(&mut app, inbox, Some("Tide report"), "Copied subject");
+        // A draft's header copies as any message's does, and the subject
+        // keeps every character the button would copy.
         inbox
             .update(&mut app, |inbox, _, _| {
-                inbox.session.cursor_id = Some("still loading".into());
+                inbox.session.threads[0].draft = Some("draft-1".into());
+                inbox.session.threads[0].subject = "Pair \u{1f469}\u{200d}\u{1f4bb} review".into();
             })
             .unwrap();
-        dispatch_reader_keys(&mut app, inbox, "space y s");
-        assert_reader_copy(&mut app, inbox, Some("Tide report"), "No subject to copy");
         dispatch_reader_keys(&mut app, inbox, "space y r");
         assert_reader_copy(
             &mut app,
             inbox,
-            Some("Tide report"),
-            "No recipients to copy",
+            Some(r#""Lovelace, Ada" <ada@example.test>"#),
+            "Copied 1 address",
         );
+        dispatch_reader_keys(&mut app, inbox, "space y s");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some("Pair \u{1f469}\u{200d}\u{1f4bb} review"),
+            "Copied subject",
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.threads[0].draft = None;
+                inbox.session.threads[0].subject = "Tide report".into();
+                inbox.session.cursor_id = Some("still loading".into());
+            })
+            .unwrap();
+        let last = "Pair \u{1f469}\u{200d}\u{1f4bb} review";
+        dispatch_reader_keys(&mut app, inbox, "space y s");
+        assert_reader_copy(&mut app, inbox, Some(last), "No subject to copy");
+        dispatch_reader_keys(&mut app, inbox, "space y r");
+        assert_reader_copy(&mut app, inbox, Some(last), "No recipients to copy");
     }
 
     #[test]
@@ -20811,6 +20831,36 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A row that comes to name someone else while its button shows copies
+    /// who it names now.
+    #[test]
+    fn a_shown_copy_button_follows_its_row_when_the_person_changes() {
+        let (mut app, inbox, _) = header_reader();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.toggle_recipients(0);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, "me");
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let group = &mut inbox.session.messages[0]
+                    .recipients
+                    .as_mut()
+                    .unwrap()
+                    .groups[0];
+                group.addresses[0].email = "bea@example.test".into();
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        let (clipboard, _) = click_and_read_now(&mut app, inbox, button);
+        assert_eq!(clipboard.as_deref(), Some("bea@example.test"));
     }
 
     #[test]

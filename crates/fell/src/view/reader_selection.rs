@@ -131,10 +131,19 @@ impl Inbox {
         self.copy_text(email, notice, cx);
     }
 
+    /// The message a copy command reads: the one under the reader's cursor,
+    /// or the thread's latest from the list. Drafts count, unlike for a
+    /// reply.
     fn reader_copy_target(&self) -> Option<&crate::present::ConvMessage> {
         // After a row move, the reader can still be showing the previous thread.
         let loaded = self.open_thread.is_some() && self.open_thread == self.session.cursor_id;
-        self.session.reply_target().filter(|_| loaded)
+        if !loaded {
+            return None;
+        }
+        match self.session.pane {
+            Pane::Conversation => self.session.messages.get(self.session.message_cursor),
+            Pane::List => self.session.messages.last(),
+        }
     }
 
     pub(super) fn copy_recipients(&mut self, cx: &mut Context<Self>) {
@@ -158,13 +167,13 @@ impl Inbox {
     }
 
     pub(super) fn copy_subject(&mut self, cx: &mut Context<Self>) {
-        let subject = self.reader_copy_target().map_or_else(String::new, |_| {
-            crate::present::display_safe(&crate::present::one_line(&self.shown_subject()))
-        });
-        if subject.is_empty() {
-            self.nothing_to_copy("No subject to copy", cx);
-        } else {
-            self.copy_text(subject, "Copied subject", cx);
+        // The same text the subject's copy button and menu copy.
+        let subject = self
+            .reader_copy_target()
+            .map(|_| CopyTarget::subject(&self.shown_subject()));
+        match subject.filter(|subject| !subject.text().trim().is_empty()) {
+            Some(subject) => self.copy_text(subject.text(), subject.notice(), cx),
+            None => self.nothing_to_copy("No subject to copy", cx),
         }
     }
 
