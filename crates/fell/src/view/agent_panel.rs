@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fell_agent::{
-    AcpHost, AgentHost, ContextRef, ExitInfo, HostEvent, LaunchSpec, PermissionKind, Prompt,
-    ToolCallInfo, ToolKind, ToolStatus,
+    AcpHost, AgentHost, ContextRef, ExitInfo, HostEvent, LaunchSpec, McpSource, PermissionKind,
+    Prompt, ToolCallInfo, ToolKind, ToolStatus,
 };
 use fell_core::AgentGrant;
 use futures::StreamExt;
@@ -63,10 +63,23 @@ const FELL_TOOLS: &[&str] = &[
     "get_compose_context",
 ];
 
-fn fell_tool(call: &ToolCallInfo) -> bool {
-    call.mcp_tool
-        .as_ref()
-        .is_some_and(|(server, tool)| server == "fell" && FELL_TOOLS.contains(&tool.as_str()))
+/// Fell's own tool, as one adapter names it: the server `fell` and a tool
+/// in fell-mcp's list, from the one field that adapter fills (never the
+/// title, which the model can write).
+fn fell_tool_from(call: &ToolCallInfo, source: McpSource) -> bool {
+    call.mcp_tool.as_ref().is_some_and(|mcp| {
+        mcp.source == source && mcp.server == "fell" && FELL_TOOLS.contains(&mcp.tool.as_str())
+    })
+}
+
+/// Claude Code's adapter: the raw tool name `mcp__fell__<tool>`.
+fn claude_fell_tool(call: &ToolCallInfo) -> bool {
+    fell_tool_from(call, McpSource::Name)
+}
+
+/// Gemini CLI: `_meta['gemini-cli'].mcp`.
+fn gemini_fell_tool(call: &ToolCallInfo) -> bool {
+    fell_tool_from(call, McpSource::Meta)
 }
 
 fn never_fell(_: &ToolCallInfo) -> bool {
@@ -428,7 +441,11 @@ impl Inbox {
             HostState::NotInstalled { hint } => Some(hint.clone()),
             HostState::Stopped { stderr, .. } => Some(stderr.clone()),
             HostState::NeedsAuth(_) => Some(sign_in_command(&session.agent_id).to_owned()),
-            HostState::NotStarted => None,
+            HostState::NotStarted => self
+                .agent
+                .hosts
+                .get(&session.account)
+                .map(AcpHost::stderr_tail),
             _ => None,
         }
     }
@@ -639,10 +656,13 @@ impl Inbox {
     }
 
     fn new_agent_session(&self, harness: &Harness, now: Instant) -> Session {
-        let matcher = if harness.custom {
-            never_fell
-        } else {
-            fell_tool
+        // Only adapters whose naming is pinned down get the automatic
+        // answer; every other harness, custom ones included, gets cards.
+        let matcher: agent_panel::session::FellMatcher = match harness.id.as_str() {
+            _ if harness.custom => never_fell,
+            "claude-code" => claude_fell_tool,
+            "gemini" => gemini_fell_tool,
+            _ => never_fell,
         };
         Session::new(
             self.account_id.as_str().to_owned(),
@@ -1444,12 +1464,8 @@ fn describe(call: &ToolCallInfo, count: usize) -> String {
             word.to_owned()
         }
     };
-    match call
-        .mcp_tool
-        .as_ref()
-        .filter(|(server, _)| server == "fell")
-    {
-        Some((_, tool)) => match tool.as_str() {
+    match call.mcp_tool.as_ref().filter(|mcp| mcp.server == "fell") {
+        Some(mcp) => match mcp.tool.as_str() {
             "search" => times("Searched mail"),
             "read_thread" if count > 1 => format!("Read {count} threads"),
             "read_thread" => "Read thread".into(),
@@ -1774,7 +1790,7 @@ fn state_card(
         HostState::NotStarted => (
             format!("{label} hasn't started"),
             Some("Enter shows its output · r restarts".into()),
-            host.and(None),
+            host.map(AcpHost::stderr_tail),
         ),
         HostState::NeedsAuth(_) => (
             format!("Sign in to {label} first"),
@@ -1994,6 +2010,7 @@ fn prompt_area(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fell_agent::McpTool;
 
     fn call(server: &str, tool: &str) -> ToolCallInfo {
         ToolCallInfo {
@@ -2004,18 +2021,26 @@ mod tests {
             raw_input: None,
             raw_output: None,
             content: String::new(),
-            mcp_tool: Some((server.into(), tool.into())),
+            mcp_tool: Some(McpTool {
+                server: server.into(),
+                tool: tool.into(),
+                source: McpSource::Name,
+            }),
+            truncated: false,
         }
     }
 
     #[test]
     fn only_fell_tools_by_their_exact_names_are_fell() {
-        assert!(fell_tool(&call("fell", "archive")));
-        assert!(!fell_tool(&call("fell", "Bash")));
-        assert!(!fell_tool(&call("felll", "archive")));
+        assert!(claude_fell_tool(&call("fell", "archive")));
+        assert!(!claude_fell_tool(&call("fell", "Bash")));
+        assert!(!claude_fell_tool(&call("felll", "archive")));
+        // Claude's adapter names tools in `name`; `_meta` would be another
+        // adapter's field, and the title never counts.
+        assert!(!gemini_fell_tool(&call("fell", "archive")));
         let mut titled = call("fell", "archive");
         titled.mcp_tool = None;
-        assert!(!fell_tool(&titled));
+        assert!(!claude_fell_tool(&titled));
         assert!(!never_fell(&call("fell", "archive")));
     }
 
@@ -2038,6 +2063,7 @@ mod tests {
         assert_eq!(describe(&call("fell", "read_thread"), 2), "Read 2 threads");
         let mut shell = call("x", "y");
         shell.mcp_tool = None;
+        shell.truncated = false;
         shell.title = "Run ls".into();
         assert_eq!(describe(&shell, 1), "Run ls");
     }

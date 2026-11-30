@@ -66,6 +66,7 @@ fn shell_card(panel: &mut Panel, now: Instant) {
         raw_output: None,
         content: String::new(),
         mcp_tool: None,
+        truncated: false,
     };
     let options = vec![
         PermissionOption {

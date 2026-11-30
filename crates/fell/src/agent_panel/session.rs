@@ -114,7 +114,7 @@ impl ToolGroup {
 fn group_key(call: &ToolCallInfo) -> &str {
     call.mcp_tool
         .as_ref()
-        .map_or(call.title.as_str(), |(_, tool)| tool.as_str())
+        .map_or(call.title.as_str(), |mcp| mcp.tool.as_str())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,6 +216,8 @@ pub struct Session {
     pub mode: Option<ModeId>,
     /// Messages typed while a turn ran or the harness started.
     pub queue: Option<Queued>,
+    /// The harness answered `initialize`; the start timeout no longer applies.
+    pub initialized: bool,
     /// Bumped on every change the view must redraw.
     pub revision: u64,
     matcher: FellMatcher,
@@ -259,6 +261,7 @@ impl Session {
             modes: Vec::new(),
             mode: None,
             queue: None,
+            initialized: false,
             revision: 0,
             matcher,
         }
@@ -286,6 +289,7 @@ impl Session {
     /// Start timeout: call once a frame or from a timer.
     pub fn tick(&mut self, now: Instant) -> bool {
         if let HostState::Starting { since } = self.state
+            && !self.initialized
             && now.duration_since(since) >= START_TIMEOUT
         {
             self.state = HostState::NotStarted;
@@ -341,6 +345,7 @@ impl Session {
                     follow.push(Follow::SendQueue);
                 }
             }
+            HostEvent::Initialized { .. } => self.initialized = true,
             HostEvent::NeedsAuth { methods } => self.state = HostState::NeedsAuth(methods),
             HostEvent::IgnoredEnvironment { name } => self.push_notice(Notice::Error(format!(
                 "Not passed to {}: {name}",
@@ -589,7 +594,7 @@ mod tests {
     fn fell_tools(call: &ToolCallInfo) -> bool {
         call.mcp_tool
             .as_ref()
-            .is_some_and(|(server, _)| server == "fell")
+            .is_some_and(|mcp| mcp.server == "fell")
     }
 
     fn call(id: &str, tool: &str) -> ToolCallInfo {
@@ -601,7 +606,12 @@ mod tests {
             raw_input: None,
             raw_output: None,
             content: String::new(),
-            mcp_tool: Some(("fell".into(), tool.into())),
+            mcp_tool: Some(fell_agent::McpTool {
+                server: "fell".into(),
+                tool: tool.into(),
+                source: fell_agent::McpSource::Name,
+            }),
+            truncated: false,
         }
     }
 
@@ -705,6 +715,7 @@ mod tests {
                 raw_output: None,
                 content: None,
                 mcp_tool: None,
+                truncated: false,
             }),
             now,
         );
