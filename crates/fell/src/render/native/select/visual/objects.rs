@@ -49,9 +49,12 @@ impl ReaderSelection {
         count: usize,
     ) -> Option<Bounds<Pixels>> {
         let mut state = self.0.borrow_mut();
-        state.visual?;
+        let kind = state.visual?.kind;
         if state.press.is_some() {
             return None;
+        }
+        if kind == VisualKind::Block {
+            state.set_visual_kind(VisualKind::Char);
         }
         let current = state.current.clone()?;
         let anchor = state.resolve(&current.anchor.0)?;
@@ -66,6 +69,7 @@ impl ReaderSelection {
             current.head = last_point;
             current.unit = if lines { Unit::Line } else { Unit::Char };
             current.inclusive = !lines;
+            current.block_to_end = false;
         }
         if let Some(visual) = state.visual.as_mut() {
             // `ip` and `ap` select whole lines, and the others characters,

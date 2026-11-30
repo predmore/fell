@@ -719,6 +719,153 @@ fn visual_mode_starts_on_a_character_and_moves_by_words() {
 }
 
 #[test]
+fn visual_block_copies_screen_rows_and_trims_trailing_blanks() {
+    let (_app, mut window, state) = reader("<pre>ABCDEF\nx\nABCd  q\nUVWXYZ</pre>");
+    start_block_at(&mut window, &state, 3);
+    moved(&mut window, &state, Move::Down, 3);
+    moved(&mut window, &state, Move::Right, 2);
+    window.update(|window, cx| window.draw(cx).clear());
+    // Vim 9.1 yanks "DEF", three blanks, "d  ", and "XYZ".
+    assert_eq!(state.text().as_deref(), Some("DEF\n\nd\nXYZ"));
+    assert_eq!(
+        state.block_source_lines().as_deref(),
+        Some("ABCDEF\nx\nABCd  q\nUVWXYZ")
+    );
+
+    let ranges = state.0.borrow().current_block.as_ref().unwrap().ranges[&0].clone();
+    window.update(|window, cx| window.draw(cx).clear());
+    assert!(Rc::ptr_eq(
+        &ranges,
+        &state.0.borrow().current_block.as_ref().unwrap().ranges[&0],
+    ));
+}
+
+#[test]
+fn visual_block_dollar_runs_to_each_row_end_and_gv_restores_it() {
+    let (_app, mut window, state) = reader("<pre>abcde\nxy\n0123456</pre>");
+    start_block_at(&mut window, &state, 1);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    moved(&mut window, &state, Move::Down, 2);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("bcde\ny\n123456"));
+    state.end_visual();
+    assert!(state.start_visual_as("message", whole(), VisualStart::Reselect));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.visual(), Some(VisualKind::Block));
+    assert_eq!(state.text().as_deref(), Some("bcde\ny\n123456"));
+}
+
+#[test]
+fn visual_block_swaps_corners_on_or_across_rows() {
+    let (_app, mut window, state) = reader("<pre>abcde\nxy\n0123456</pre>");
+    start_block_at(&mut window, &state, 1);
+    moved(&mut window, &state, Move::Down, 2);
+    moved(&mut window, &state, Move::Right, 2);
+    let ends = || {
+        let state = state.0.borrow();
+        let selection = state.current.as_ref().unwrap();
+        (selection.anchor.0.offset, selection.head.offset)
+    };
+    assert_eq!(ends(), (1, 12));
+    moved(&mut window, &state, Move::SwapCorners, 1);
+    assert_eq!(ends(), (3, 10));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("bcd\ny\n123"));
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    assert_eq!(ends(), (10, 3));
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("bcd\ny\n123"));
+}
+
+fn start_block_at(window: &mut VisualTestContext, state: &ReaderSelection, column: usize) {
+    assert!(state.start_visual("message", whole()));
+    moved(window, state, Move::Right, column);
+    state.end_visual();
+    assert!(state.start_visual_as("message", whole(), VisualStart::Block));
+}
+
+#[test]
+fn visual_block_copies_table_cells_with_tabs_and_quotes_rows_as_text() {
+    let (_app, mut window, state) = reader(
+        "<blockquote><table><tr><td><code>One</code></td><td>XYZ</td></tr>\
+         <tr><td>Two</td><td>XYZ</td></tr></table></blockquote>",
+    );
+    assert!(state.start_visual_as("message", whole(), VisualStart::Block));
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(state.text().as_deref(), Some("One\tXYZ\nTwo\tXYZ"));
+    let (lines, blocks) = state.reply_excerpt().unwrap();
+    assert_eq!(
+        lines,
+        [
+            QuoteLine {
+                depth: 1,
+                text: "One\tXYZ".into(),
+            },
+            QuoteLine {
+                depth: 1,
+                text: "Two\tXYZ".into(),
+            },
+        ],
+    );
+    assert!(blocks.is_empty());
+}
+
+#[test]
+fn visual_block_keeps_ranges_on_character_boundaries_in_mixed_text() {
+    let (_app, mut window, state) = reader("<p dir=\"rtl\">אבג abc דהו</p>");
+    assert!(state.start_visual_as("message", whole(), VisualStart::Block));
+    moved(&mut window, &state, Move::Right, 5);
+    window.update(|window, cx| window.draw(cx).clear());
+    let state = state.0.borrow();
+    let block = state.current_block.as_ref().unwrap();
+    let text = &state.leaves[0].text;
+    let ranges = &block.ranges[&0];
+    assert!(!ranges.is_empty());
+    assert!(ranges.iter().all(|range| text.get(range.clone()).is_some()));
+    assert!(ranges.windows(2).all(|pair| pair[0].end < pair[1].start));
+}
+
+#[test]
+fn alt_drag_starts_visual_block_and_a_plain_drag_replaces_it() {
+    let (_app, mut window, state) = reader("<pre>abcde\nfghij\nklmno</pre>");
+    let rows: [_; 3] = {
+        let leaf = &state.0.borrow().leaves[0];
+        std::array::from_fn(|line| leaf.bounds.top() + leaf.line_height * (line as f32 + 0.5))
+    };
+    let x = |window: &mut VisualTestContext, offset: usize| {
+        (x_of(window, &state, 0, offset) + x_of(window, &state, 0, offset + 1)) / 2.
+    };
+    let from = point(x(&mut window, 1), rows[0]);
+    let to = point(x(&mut window, 2), rows[2]);
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    window.simulate_mouse_down(from, MouseButton::Left, alt);
+    window.simulate_mouse_move(to, Some(MouseButton::Left), alt);
+    window.simulate_mouse_up(to, MouseButton::Left, alt);
+    assert_eq!(state.visual(), Some(VisualKind::Block));
+    assert_eq!(state.text().as_deref(), Some("bc\ngh\nlm"));
+    assert_eq!(
+        window
+            .update(|_, cx| cx.read_from_primary())
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("bc\ngh\nlm"),
+    );
+    let from = point(x(&mut window, 0), rows[1]);
+    let to = point(x(&mut window, 1), rows[2]);
+    drag(&mut window, from, to);
+    assert_eq!(state.visual(), Some(VisualKind::Block));
+    assert_eq!(state.text().as_deref(), Some("fg\nkl"));
+    click(&mut window, from, 1);
+    assert_eq!(state.visual(), None);
+    assert_eq!(state.text(), None);
+}
+
+#[test]
 fn a_large_word_count_walks_each_element_and_preserves_unicode_stops() {
     let words = "café ".repeat(5_000);
     let (_app, mut window, state) = reader(&format!("<p>{words}</p><p>{words}港口</p>"));
@@ -1971,9 +2118,9 @@ fn the_column_for_j_and_k_is_the_glyph_of_the_head_in_mixed_direction_text() {
         glyph(70., 10),
         glyph(80., 11),
     ];
-    assert_eq!(visual::glyph_middle(&spans, 4), px(65.));
-    assert_eq!(visual::glyph_middle(&spans, 8), px(45.));
-    assert_eq!(visual::glyph_middle(&spans, 1), px(15.));
+    assert_eq!(visual::glyph_edges(&spans, 4), Some((px(60.), px(70.))));
+    assert_eq!(visual::glyph_edges(&spans, 8), Some((px(40.), px(50.))));
+    assert_eq!(visual::glyph_edges(&spans, 1), Some((px(10.), px(20.))));
 }
 
 struct Collapsible {
