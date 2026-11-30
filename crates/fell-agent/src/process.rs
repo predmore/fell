@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::ffi::{CString, OsStr, c_char};
+use std::ffi::{CString, c_char};
 use std::fs::File;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -21,13 +21,13 @@ use rustix::process::{
     kill_process_group, pidfd_open, set_parent_process_death_signal, waitid,
 };
 
-use crate::acp::{self, Commands, ConnectionOutcome, ConnectionState};
+use crate::acp::{self, Commands, ConnectionOutcome, ConnectionState, SessionConfig};
 use crate::events::EventSender;
 use crate::harness::{Environment, child_environment};
 use crate::launch_path::{require_absolute, validate_program};
 use crate::supervisor::{SupervisorSpec, spawn_supervisor};
 use crate::workspace::Workspace;
-use crate::{ExitInfo, HostError, HostEvent, LaunchSpec, SessionSpec, TurnEndReason};
+use crate::{ExitInfo, HostError, HostEvent, LaunchSpec, TurnEndReason};
 
 const STDIN_GRACE: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(2);
@@ -56,7 +56,7 @@ impl StderrTail {
 
 pub(crate) async fn run(
     launch: LaunchSpec,
-    session: SessionSpec,
+    config: SessionConfig,
     environment: Environment,
     commands: &mut Commands,
     events: &EventSender,
@@ -64,7 +64,7 @@ pub(crate) async fn run(
     tail: &StderrTail,
 ) -> Result<(), HostError> {
     validate_program(&launch.program)?;
-    require_absolute("fell-mcp", &session.fell_mcp)?;
+    require_absolute("fell-mcp", &config.spec.fell_mcp)?;
     let program_dir = launch
         .program
         .parent()
@@ -80,16 +80,19 @@ pub(crate) async fn run(
         events.send(HostEvent::IgnoredEnvironment { name });
     }
 
-    let workspace = Workspace::prepare(launch.cwd.as_deref(), &session.rules, &environment)
+    let workspace = Workspace::prepare(launch.cwd.as_deref(), &config.spec.rules, &environment)
         .map_err(HostError::Workspace)?;
-    let mcp_runtime_dir = environment.get(OsStr::new("XDG_RUNTIME_DIR")).cloned();
     drop(environment);
     if !matches!(stop.try_recv(), Ok(None)) {
         commands.finish(events, TurnEndReason::Cancelled).await;
         return Ok(());
     }
-    let (mut process, stdin) =
-        ChildProcess::spawn(&launch, &workspace.path, env, session.supervisor.as_ref())?;
+    let (mut process, stdin) = ChildProcess::spawn(
+        &launch,
+        &workspace.path,
+        env,
+        config.spec.supervisor.as_ref(),
+    )?;
     let stdin = pipe(stdin)?;
     let stdout = pipe(process.child.stdout.take().expect("piped stdout"))?;
     let stderr = pipe(process.child.stderr.take().expect("piped stderr"))?;
@@ -104,10 +107,7 @@ pub(crate) async fn run(
                     stdin,
                     stdout,
                     &workspace.path,
-                    acp::SessionConfig {
-                        spec: session,
-                        mcp_runtime_dir,
-                    },
+                    config,
                     commands,
                     state.clone(),
                     transport_failed.clone(),

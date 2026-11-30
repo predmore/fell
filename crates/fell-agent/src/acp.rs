@@ -363,6 +363,7 @@ pub(crate) enum ConnectionOutcome {
 pub(crate) struct SessionConfig {
     pub(crate) spec: SessionSpec,
     pub(crate) mcp_runtime_dir: Option<OsString>,
+    pub(crate) fell_server: String,
 }
 
 pub(crate) async fn connect(
@@ -504,6 +505,7 @@ fn session_request(
     let SessionConfig {
         spec,
         mcp_runtime_dir,
+        fell_server,
     } = config;
     let mut args = vec![
         "serve".into(),
@@ -526,7 +528,7 @@ fn session_request(
         "systemPrompt".into(),
         serde_json::json!({"append": &spec.rules}),
     )]);
-    let mut mcp = wire::McpServerStdio::new("fell", spec.fell_mcp).args(args);
+    let mut mcp = wire::McpServerStdio::new(fell_server, spec.fell_mcp).args(args);
     if let Some(runtime_dir) = mcp_runtime_dir {
         let value = runtime_dir
             .into_string()

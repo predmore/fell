@@ -163,3 +163,16 @@ fn bounded_json(value: Option<Value>, truncated: &mut bool) -> Option<Value> {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_tool_name_with_a_per_session_fell_server() {
+        let tool = mcp_tool(None, Some("mcp__fell_ab1234567890cdef__archive")).unwrap();
+        assert_eq!(tool.server, "fell_ab1234567890cdef");
+        assert_eq!(tool.tool, "archive");
+        assert_eq!(tool.source, McpSource::Name);
+    }
+}

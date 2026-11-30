@@ -2156,6 +2156,7 @@ dependencies = [
  "blocking",
  "futures",
  "futures-lite 2.6.1",
+ "getrandom 0.4.3",
  "libc",
  "rustix 1.1.6",
  "serde",

@@ -313,7 +313,7 @@ fn streams_turn_updates_and_sets_modes() {
         assert_eq!(
             session["mcpServers"],
             json!([{
-                "name": "fell",
+                "name": host.fell_server(),
                 "command": root.join("fell-mcp"),
                 "args": ["serve", "--account", "account-123", "--agent", "custom-harness", "--store", root.join("mail store.db")],
                 "env": [{"name": "XDG_RUNTIME_DIR", "value": root.join("run")}],
@@ -410,6 +410,31 @@ fn streams_turn_updates_and_sets_modes() {
         assert!(draft.contains(r#""draft\"-321""#));
         assert!(!draft.contains("private account") && !draft.contains("private subject"));
         clean_exit(&mut host, &mut events);
+    });
+}
+
+#[test]
+fn fell_mcp_has_a_unique_name_per_session() {
+    isolated("fell_mcp_has_a_unique_name_per_session", true, |root| {
+        let fixture = Fixture::new(root, json!({}));
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            let (mut host, mut events) = fixture.start();
+            started(&mut events);
+            let name = host.fell_server();
+            let suffix = name.strip_prefix("fell_").unwrap();
+            assert_eq!(suffix.len(), 16);
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            );
+            let session = fixture.records("new").pop().unwrap();
+            assert_eq!(session["mcpServers"][0]["name"], name);
+            names.push(name.to_owned());
+            clean_exit(&mut host, &mut events);
+        }
+        assert_ne!(names[0], names[1]);
     });
 }
 

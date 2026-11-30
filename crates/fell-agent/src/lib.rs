@@ -316,6 +316,7 @@ pub struct AcpHost {
     stop: Option<oneshot::Sender<()>>,
     done: mpsc::Receiver<()>,
     stderr: process::StderrTail,
+    fell_server: String,
     next_turn: u64,
 }
 
@@ -329,7 +330,16 @@ impl AcpHost {
         let (events, event_rx) = events::channel();
         let (stop, stop_rx) = oneshot::channel();
         let (done_tx, done) = mpsc::channel();
-        let environment = std::env::vars_os().collect();
+        let environment: harness::Environment = std::env::vars_os().collect();
+        let nonce = getrandom::u64().map_err(|error| HostError::Worker(io::Error::other(error)))?;
+        let fell_server = format!("fell_{nonce:016x}");
+        let config = acp::SessionConfig {
+            spec: session,
+            mcp_runtime_dir: environment
+                .get(std::ffi::OsStr::new("XDG_RUNTIME_DIR"))
+                .cloned(),
+            fell_server: fell_server.clone(),
+        };
         let stderr = process::StderrTail::default();
         let worker_stderr = stderr.clone();
 
@@ -340,7 +350,7 @@ impl AcpHost {
                 async_io::block_on(async {
                     if let Err(error) = process::run(
                         launch,
-                        session,
+                        config,
                         environment,
                         &mut commands,
                         &events,
@@ -365,10 +375,16 @@ impl AcpHost {
                 stop: Some(stop),
                 done,
                 stderr,
+                fell_server,
                 next_turn: 0,
             },
             event_rx,
         ))
+    }
+
+    /// The name assigned to Fell's MCP server for this session.
+    pub fn fell_server(&self) -> &str {
+        &self.fell_server
     }
 
     /// The latest stderr from the harness, even while it is still starting.
