@@ -1415,6 +1415,40 @@ fn a_find_that_fails_keeps_the_column() {
 }
 
 #[test]
+fn a_text_ending_in_a_break_has_no_empty_line_after_it() {
+    assert_eq!(source_line("a\nb\n", 4), 2..3);
+    let text = "one\ntwo\n";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre><p>After.</p>"));
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    let texts = state.leaf_texts();
+    let after = texts.iter().position(|text| text == "After.").unwrap();
+    // `j` from "two" goes on to the next element, not an empty line.
+    moved(&mut window, &state, Move::Down, 1);
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(head_of(&state).0, after);
+    // Line 3 is "After.", not an empty line at the end of the code.
+    moved(&mut window, &state, Move::ToLine, 3);
+    assert_eq!(head_of(&state), (after, 0));
+}
+
+#[test]
+fn a_motion_that_cannot_move_keeps_the_line_end_column() {
+    let text = "1234567890\nabc";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    moved(&mut window, &state, Move::Down, 1);
+    // On the message's last character no word or sentence motion moves.
+    moved(&mut window, &state, Move::WordEnd, 1);
+    moved(&mut window, &state, Move::SentenceNext, 1);
+    // `k` still keeps to the line's end after `$`, not the column of "c".
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(head_of(&state).1, text.find('\n').unwrap() - 1);
+}
+
+#[test]
 fn gv_with_nothing_to_reselect_is_a_miss() {
     let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
     assert!(!state.start_visual_as("message", whole(), VisualStart::Reselect));

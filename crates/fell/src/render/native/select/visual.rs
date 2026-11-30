@@ -387,10 +387,17 @@ impl ReaderSelection {
                 head
             }
         };
+        // A motion that cannot move keeps the column, as in Vim; `$` on a
+        // line's end still sets the line-end column.
         if head == start
-            && matches!(
+            && !matches!(
                 motion,
-                Move::Find(_) | Move::RepeatFind { .. } | Move::MatchBracket | Move::Percent
+                Move::LineEnd
+                    | Move::ScreenLineEnd
+                    | Move::Down
+                    | Move::Up
+                    | Move::ScreenDown
+                    | Move::ScreenUp
             )
         {
             state.visual = goal_before;
@@ -937,14 +944,7 @@ impl State {
     fn message_lines(&self, at: usize) -> usize {
         self.siblings(at)
             .into_iter()
-            .map(|leaf| {
-                self.leaves[leaf]
-                    .text
-                    .bytes()
-                    .filter(|&byte| byte == b'\n')
-                    .count()
-                    + 1
-            })
+            .map(|leaf| source_line_count(&self.leaves[leaf].text))
             .sum()
     }
 
@@ -1129,7 +1129,7 @@ impl State {
         let mut layout = None;
         for _ in 0..count {
             let leaf = &self.leaves[at];
-            if down && line.end < leaf.text.len() {
+            if down && line.end < source_end(&leaf.text) {
                 line = leaf.source_line(line.end + 1);
                 continue;
             }
@@ -1227,7 +1227,7 @@ impl State {
         let mut left = number.max(1) - 1;
         for &leaf in &siblings {
             let text = &self.leaves[leaf].text;
-            let lines = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
+            let lines = source_line_count(text);
             if left < lines {
                 let start = match left {
                     0 => 0,

@@ -109,8 +109,10 @@ pub(super) fn sentence_starts(text: &str) -> Vec<usize> {
     let mut chars = text.char_indices().peekable();
     while let Some((at, ch)) = chars.next() {
         if ch == '\n' && (at == 0 || text[..at].ends_with('\n')) {
-            // One stop for a run of blank lines.
-            if at < 2 || !text[..at - 1].ends_with('\n') {
+            // One stop for a run of blank lines: none when the line
+            // before this one is blank too.
+            let blank_before = at > 0 && (at == 1 || text[..at - 1].ends_with('\n'));
+            if !blank_before {
                 starts.push(at);
             }
             seeking = true;
@@ -350,6 +352,8 @@ mod tests {
         );
         // A run of blank lines is one sentence stop.
         assert_eq!(sentence_starts("one\n\n\ntwo"), [0, 4, 6]);
+        // A message that starts with blank lines: one stop for them.
+        assert_eq!(sentence_starts("\n\nHello"), [0, 2]);
     }
 
     #[test]

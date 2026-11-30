@@ -388,12 +388,27 @@ pub(crate) fn paragraph_at(text: &str, offset: usize) -> Range<usize> {
 /// The source line of `text` at `offset`: up to the hard breaks on either
 /// side, not including them.
 pub(crate) fn source_line(text: &str, offset: usize) -> Range<usize> {
-    let offset = floor_char(text, offset.min(text.len()));
+    // A break that ends the text ends its last line; no empty line follows.
+    let offset = floor_char(text, offset.min(source_end(text)));
     let start = text[..offset].rfind('\n').map_or(0, |at| at + 1);
     let end = text[offset..]
         .find('\n')
         .map_or(text.len(), |at| offset + at);
     start..end
+}
+
+/// Where `text`'s last source line ends: before a break that ends it.
+pub(crate) fn source_end(text: &str) -> usize {
+    text.strip_suffix('\n').map_or(text.len(), str::len)
+}
+
+/// How many source lines `text` has: a break that ends it starts none.
+pub(crate) fn source_line_count(text: &str) -> usize {
+    text[..source_end(text)]
+        .bytes()
+        .filter(|&byte| byte == b'\n')
+        .count()
+        + 1
 }
 
 /// The nearest grapheme boundary at or before `offset` in `text`.
