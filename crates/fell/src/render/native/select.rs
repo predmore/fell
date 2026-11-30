@@ -2752,7 +2752,7 @@ fn write_primary(state: &ReaderSelection, cx: &mut App) {
 }
 
 mod visual;
-pub(crate) use visual::{Find, Move, OnScreen, VisualKind, VisualStart};
+pub(crate) use visual::{Find, Move, Object, OnScreen, VisualKind, VisualStart};
 
 #[cfg(test)]
 mod tests;

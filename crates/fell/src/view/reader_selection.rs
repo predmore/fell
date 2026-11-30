@@ -10,7 +10,8 @@ use gpui::{
 use super::{Inbox, Overlay, Pane, key_from};
 use crate::keymap::{self, Action, KeyId, SeqMatch};
 use crate::render::{
-    SelectionFind, SelectionMove as Move, SelectionOnScreen, VisualKind, VisualStart,
+    SelectionFind, SelectionMove as Move, SelectionObject, SelectionOnScreen, VisualKind,
+    VisualStart,
 };
 
 /// Space kept between the visual head's line and the reader's edges.
@@ -329,6 +330,20 @@ pub(crate) fn menu_text(theme: &crate::theme::Theme, hovered: bool) -> (u32, u32
     (readable(label), readable(theme.dimmed))
 }
 
+/// The one character a key typed, as the layout and Caps Lock give it, for
+/// a find's target or an object's name.
+fn typed_char(event: &KeyDownEvent) -> Option<char> {
+    let modifiers = event.keystroke.modifiers;
+    if modifiers.control || modifiers.platform {
+        return None;
+    }
+    let typed = event.keystroke.key_char.as_deref()?;
+    let mut chars = typed.chars();
+    chars
+        .next()
+        .filter(|ch| chars.next().is_none() && !ch.is_control())
+}
+
 /// A prefix typed in visual mode, waiting for the key that completes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VisualPending {
@@ -338,6 +353,8 @@ pub(super) enum VisualPending {
     G,
     /// `f`, `F`, `t` or `T`, waiting for its character.
     Find { forward: bool, till: bool },
+    /// `i` or `a`, waiting for the object.
+    Object { around: bool },
 }
 
 impl VisualPending {
@@ -346,6 +363,8 @@ impl VisualPending {
         match self {
             Self::None => "",
             Self::G => "g",
+            Self::Object { around: false } => "i",
+            Self::Object { around: true } => "a",
             Self::Find {
                 forward: true,
                 till: false,
@@ -524,17 +543,7 @@ impl Inbox {
         // any binding: `f` then Space finds a space. `Esc` drops it.
         if let VisualPending::Find { forward, till } = pending {
             let count = std::mem::take(&mut self.visual_count).max(1);
-            let typed = event
-                .keystroke
-                .key_char
-                .as_deref()
-                .filter(|_| !modifiers.control && !modifiers.platform)
-                .and_then(|typed| {
-                    let mut chars = typed.chars();
-                    chars.next().filter(|_| chars.next().is_none())
-                })
-                .filter(|ch| !ch.is_control());
-            let target = typed.or(match key {
+            let target = typed_char(event).or(match key {
                 KeyId::Char(target) => Some(target),
                 KeyId::Space => Some(' '),
                 _ => None,
@@ -559,6 +568,23 @@ impl Inbox {
                 cx.notify();
                 return true;
             }
+        }
+        // `i` or `a` then the object: `iw`, `a(`, `i"` and the rest.
+        if let VisualPending::Object { around } = pending {
+            let count = std::mem::take(&mut self.visual_count).max(1);
+            let object = typed_char(event)
+                .or(match key {
+                    KeyId::Char(ch) => Some(ch),
+                    _ => None,
+                })
+                .and_then(SelectionObject::from_key);
+            if let Some(object) = object
+                && let Some(line) = self.reader_selection.visual_object(object, around, count)
+            {
+                self.reveal_reader_line(line);
+            }
+            cx.notify();
+            return true;
         }
         // The leader opens which-key as usual, whatever key it is.
         if key == self.session.keymap.leader {
@@ -604,6 +630,9 @@ impl Inbox {
         let prefix = match key {
             // The count waits with it, for `5gg`, `3gj` and `2fe`.
             KeyId::Char('g') => Some(VisualPending::G),
+            KeyId::Char(object @ ('i' | 'a')) => Some(VisualPending::Object {
+                around: object == 'a',
+            }),
             KeyId::Char(find @ ('f' | 'F' | 't' | 'T')) => Some(VisualPending::Find {
                 forward: find.is_ascii_lowercase(),
                 till: find.eq_ignore_ascii_case(&'t'),

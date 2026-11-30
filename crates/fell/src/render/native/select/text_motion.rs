@@ -96,6 +96,103 @@ pub(super) fn word_stops(
     })
 }
 
+/// The word (or WORD) at `offset` for `iw`, or its run of blanks, as a
+/// range of whole graphemes.
+pub(super) fn word_run(text: &str, offset: usize, big: bool) -> Range<usize> {
+    let class_at = |at: usize| {
+        text[at..]
+            .graphemes(true)
+            .next()
+            .map(|grapheme| class_of(grapheme, big))
+    };
+    let Some(class) = class_at(offset) else {
+        return offset..offset;
+    };
+    let same = |grapheme: &str| {
+        let other = class_of(grapheme, big);
+        if class == Class::Blank {
+            other == Class::Blank && grapheme != "\n"
+        } else {
+            joined(class, other)
+        }
+    };
+    if text[offset..].starts_with('\n') {
+        return offset..offset;
+    }
+    let mut start = offset;
+    if class != Class::Single {
+        for (at, grapheme) in text[..offset].grapheme_indices(true).rev() {
+            if !same(grapheme) {
+                break;
+            }
+            start = at;
+        }
+    }
+    let mut end = offset;
+    for (index, (at, grapheme)) in text[offset..].grapheme_indices(true).enumerate() {
+        if index > 0 && (class == Class::Single || !same(grapheme)) {
+            break;
+        }
+        end = offset + at + grapheme.len();
+    }
+    start..end
+}
+
+/// `iw`/`aw` (or `iW`/`aW`) from `offset`: `count` words or runs of blanks
+/// each for `iw`; for `aw`, each word with the blanks after it, or the
+/// blanks before the first when none follow, as Vim takes them. Stays on
+/// the source line.
+pub(super) fn word_object(
+    text: &str,
+    offset: usize,
+    big: bool,
+    around: bool,
+    count: usize,
+) -> Range<usize> {
+    let first = word_run(text, offset, big);
+    if first.is_empty() {
+        return first;
+    }
+    let blank = |range: &Range<usize>| text[range.clone()].trim().is_empty();
+    let next = |end: usize| (end < text.len()).then(|| word_run(text, end, big));
+    let mut range = first.clone();
+    let mut trailing = false;
+    for step in 0..count.max(1) {
+        if step > 0 {
+            match next(range.end) {
+                Some(run) if !run.is_empty() => range.end = run.end,
+                _ => break,
+            }
+        }
+        if !around {
+            continue;
+        }
+        // A word takes the blanks after it; blanks take the word after.
+        let current = word_run(text, prev_grapheme_start(text, range.end), big);
+        match next(range.end) {
+            Some(run) if !run.is_empty() && blank(&run) != blank(&current) => {
+                trailing = blank(&run);
+                range.end = run.end;
+            }
+            _ => trailing = blank(&current),
+        }
+    }
+    if around && !trailing && !blank(&first) && first.start > 0 {
+        let before = word_run(text, prev_grapheme_start(text, first.start), big);
+        if !before.is_empty() && blank(&before) {
+            range.start = before.start;
+        }
+    }
+    range
+}
+
+fn prev_grapheme_start(text: &str, offset: usize) -> usize {
+    text[..offset]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(at, _)| at)
+}
+
 /// Characters that may close a sentence after its `.`, `!` or `?`.
 const CLOSERS: &[char] = &[')', ']', '"', '\'', '’', '”', '»'];
 
@@ -136,6 +233,86 @@ pub(super) fn sentence_starts(text: &str) -> Vec<usize> {
         }
     }
     starts
+}
+
+/// The sentence at `offset` for `is` and `as`: from its start to the start
+/// of the next sentence, with or without the blanks before it.
+pub(super) fn sentence_at(text: &str, offset: usize, around: bool) -> Range<usize> {
+    let starts = sentence_starts(text);
+    let index = starts.partition_point(|&start| start <= offset);
+    let start = index.checked_sub(1).map_or(0, |index| starts[index]);
+    let next = starts.get(index).copied().unwrap_or(text.len());
+    let body = text[start..next].trim_end().len();
+    if around {
+        start..next.max(start + body)
+    } else {
+        start..start + body
+    }
+}
+
+/// The quotes `i"` and friends match: the straight quote and, for `"` and
+/// `'`, the curly pair mail often uses.
+fn quote_pairs(quote: char) -> &'static [(char, char)] {
+    match quote {
+        '"' => &[('"', '"'), ('“', '”')],
+        '\'' => &[('\'', '\''), ('‘', '’')],
+        '`' => &[('`', '`')],
+        _ => &[],
+    }
+}
+
+/// `i"`, `a"` and the other quotes on `line`: the pair around `offset`, or
+/// the first pair after it, as Vim finds it. Straight quotes pair up from
+/// the line's start. Inside is the text between; around adds the quotes and
+/// the blanks after them (or before, when none follow).
+pub(super) fn quote_object(
+    text: &str,
+    line: Range<usize>,
+    offset: usize,
+    quote: char,
+    around: bool,
+) -> Option<Range<usize>> {
+    let source = &text[line.clone()];
+    let mut pairs = Vec::new();
+    for &(open, close) in quote_pairs(quote) {
+        let mut start = None;
+        for (at, ch) in source.char_indices() {
+            let at = line.start + at;
+            match start {
+                None if ch == open => start = Some(at),
+                Some(from) if ch == close => {
+                    pairs.push((from, at));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    // The innermost pair around the offset, or else the first after it.
+    let around_offset = pairs
+        .iter()
+        .copied()
+        .filter(|&(from, to)| from <= offset && offset <= to)
+        .max_by_key(|&(from, _)| from);
+    let best = around_offset.or_else(|| {
+        pairs
+            .iter()
+            .copied()
+            .filter(|&(from, _)| from > offset)
+            .min_by_key(|&(from, _)| from)
+    });
+    let (open, close) = best?;
+    let close_end = close + text[close..].chars().next()?.len_utf8();
+    let open_end = open + text[open..].chars().next()?.len_utf8();
+    if !around {
+        return Some(open_end..close);
+    }
+    let after = text[close_end..line.end].len() - text[close_end..line.end].trim_start().len();
+    if after > 0 {
+        return Some(open..close_end + after);
+    }
+    let before = text[line.start..open].len() - text[line.start..open].trim_end().len();
+    Some(open - before..close_end)
 }
 
 /// `f`, `F`, `t` and `T` on `line`: the `count`th grapheme starting with
@@ -336,6 +513,62 @@ mod tests {
             stops(text, true, false),
             ["é", "👍🏽", "🇳🇿", "!", "港", "口", "w"]
         );
+    }
+
+    #[test]
+    fn word_objects_take_words_blanks_and_whole_graphemes() {
+        let text = "café 👍🏽👍🏽 🇳🇿! 港口 end";
+        assert_eq!(&text[word_run(text, 2, false)], "café");
+        assert_eq!(&text[word_run(text, text.find('口').unwrap(), false)], "口");
+        let flag = text.find('🇳').unwrap();
+        assert_eq!(&text[word_run(text, flag, false)], "🇳🇿");
+        assert_eq!(&text[word_run(text, flag, true)], "🇳🇿!");
+        assert_eq!(&text[word_run(text, text.find(' ').unwrap(), false)], " ");
+        let object =
+            |offset, big, around, count| &text[word_object(text, offset, big, around, count)];
+        assert_eq!(object(1, false, false, 1), "café");
+        assert_eq!(object(1, false, true, 1), "café ");
+        // `3iw`: word, blank, word.
+        assert_eq!(object(1, false, false, 3), "café 👍🏽👍🏽");
+        assert_eq!(object(1, false, true, 2), "café 👍🏽👍🏽 ");
+        // On blanks, `aw` takes the blanks and the word after.
+        assert_eq!(object(text.find(' ').unwrap(), false, true, 1), " 👍🏽👍🏽");
+        // The last word has no blanks after: `aw` takes those before.
+        let end = text.find("end").unwrap();
+        assert_eq!(object(end, false, true, 1), " end");
+        assert_eq!(object(flag, true, true, 1), "🇳🇿! ");
+        // A word object stays on its line.
+        assert_eq!(
+            &"one\ntwo"[word_object("one\ntwo", 0, false, false, 3)],
+            "one"
+        );
+    }
+
+    #[test]
+    fn sentence_and_quote_objects() {
+        let text = "Hi there. Is it 3.5 now?\" she said.  Yes!";
+        let is = text.find("Is").unwrap();
+        assert_eq!(&text[sentence_at(text, is + 3, false)], "Is it 3.5 now?\"");
+        assert_eq!(&text[sentence_at(text, is + 3, true)], "Is it 3.5 now?\" ");
+        let yes = text.find("Yes").unwrap();
+        assert_eq!(&text[sentence_at(text, yes, false)], "Yes!");
+        let line = "say \"hi there\" and “curly one” or 'it's'";
+        let whole = 0..line.len();
+        let quote = |offset, quote, around| {
+            quote_object(line, whole.clone(), offset, quote, around).map(|range| &line[range])
+        };
+        let hi = line.find("hi").unwrap();
+        assert_eq!(quote(hi, '"', false), Some("hi there"));
+        assert_eq!(quote(hi, '"', true), Some("\"hi there\" "));
+        // Before any quote: the first pair after the head.
+        assert_eq!(quote(0, '"', false), Some("hi there"));
+        let curly = line.find("curly").unwrap();
+        assert_eq!(quote(curly, '"', false), Some("curly one"));
+        assert_eq!(quote(curly, '"', true), Some("“curly one” "));
+        // Straight quotes pair from the line's start, as in Vim.
+        let it = line.find("it's").unwrap();
+        assert_eq!(quote(it, '\'', false), Some("it"));
+        assert_eq!(quote(0, '`', false), None);
     }
 
     #[test]

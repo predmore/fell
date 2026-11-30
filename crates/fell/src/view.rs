@@ -20129,6 +20129,41 @@ mod tests {
     }
 
     #[test]
+    fn reader_visual_text_objects_through_the_keymap() {
+        let (mut app, inbox, _) = visual_reader(&[
+            "(on Monday) said \"bring lanterns\" now. Then lunch.",
+            "Second paragraph here.",
+        ]);
+        type_reader_keys(&mut app, inbox, "va");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.visual_pending.label(), "a");
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "(y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("(on Monday)"));
+        type_reader_keys(&mut app, inbox, "vi(y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("on Monday"));
+        type_reader_keys(&mut app, inbox, "vi\"y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("bring lanterns"));
+        type_reader_keys(&mut app, inbox, "va\"y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("\"bring lanterns\" "));
+        type_reader_keys(&mut app, inbox, "v2iwy");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("(on"));
+        type_reader_keys(&mut app, inbox, "visy");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("(on Monday) said \"bring lanterns\" now.")
+        );
+        // `ip` selects whole lines; `y` copies the paragraph.
+        type_reader_keys(&mut app, inbox, "vipy");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("(on Monday) said \"bring lanterns\" now. Then lunch.")
+        );
+    }
+
+    #[test]
     fn capital_v_in_the_list_still_selects_a_range_of_conversations() {
         let (mut app, inbox, _) = visual_reader(&["Ships on Monday."]);
         inbox

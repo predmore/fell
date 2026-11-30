@@ -8,7 +8,10 @@
 //! lines, and `gj`, `gk`, `g0`, `g$` and paging on screen lines.
 
 use super::text_motion::{self, word_stops};
+
+mod objects;
 use super::*;
+pub(crate) use objects::Object;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet, VecDeque};
 
