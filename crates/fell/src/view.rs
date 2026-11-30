@@ -13138,64 +13138,21 @@ struct WebHeaderAction {
 
 fn fit_header_grouping(
     text: &str,
-    room: [f32; 2],
-    web_alpha: f32,
+    room: f32,
     line_height: gpui::Pixels,
     shape: impl Fn(&str) -> Option<gpui::ShapedLine>,
 ) -> Option<(gpui::AnyElement, f32)> {
-    let full = shape(text)?;
-    let width = |line: &gpui::ShapedLine| f32::from(line.width).ceil();
-    let short = (width(&full) > room[1])
-        .then(|| text.split_once(" · ").and_then(|(label, _)| shape(label)))
-        .flatten();
-    let fit = |room| {
-        if width(&full) <= room {
-            Some(&full)
-        } else {
-            short.as_ref().filter(|line| width(line) <= room)
-        }
+    let fit = |text| {
+        let line = shape(text)?;
+        let width = f32::from(line.width).ceil();
+        (width <= room).then(|| {
+            (
+                paint_shaped_text(line, line_height, false).into_any_element(),
+                width,
+            )
+        })
     };
-    let [native, web] = room.map(fit);
-    let (line, width, opacity, suffix) = match (native, web) {
-        (Some(line), _) if web_alpha == 0. => (line, width(line), 1., None),
-        (_, Some(line)) if web_alpha == 1. => (line, width(line), 1., None),
-        (Some(native), Some(web)) if width(native) > width(web) => (
-            web,
-            motion::lerp(width(native), width(web), web_alpha),
-            1.,
-            Some(native),
-        ),
-        (Some(line), Some(_)) => (line, width(line), 1., None),
-        (Some(line), None) if web_alpha < 1. => {
-            (line, width(line) * (1. - web_alpha), 1. - web_alpha, None)
-        }
-        _ => return None,
-    };
-    let prefix = line.width;
-    let label = div()
-        .relative()
-        .w(px(width))
-        .h(line_height)
-        .overflow_hidden()
-        .opacity(opacity)
-        .child(paint_shaped_text(line.clone(), line_height, false))
-        .children(suffix.map(|full| {
-            // Keep the shared prefix solid while the optional hint fades.
-            div()
-                .absolute()
-                .left(prefix)
-                .right_0()
-                .top_0()
-                .bottom_0()
-                .overflow_hidden()
-                .opacity(1. - web_alpha)
-                .child(div().absolute().left(-prefix).child(paint_shaped_text(
-                    full.clone(),
-                    line_height,
-                    false,
-                )))
-        }));
-    Some((label.into_any_element(), width))
+    fit(text).or_else(|| fit(text.split_once(" · ")?.0))
 }
 
 fn expanded_message_header(
@@ -13204,8 +13161,8 @@ fn expanded_message_header(
     columns: ReaderColumns,
     status: Option<ReaderStatusSlot<'_>>,
     marker: GroupingMarker<'_>,
-    (web_alpha, fill, metadata_below, web_action): (
-        Option<f32>,
+    (web_frame, fill, metadata_below, web_action): (
+        Option<&web_mail::Frame>,
         u32,
         bool,
         Option<WebHeaderAction>,
@@ -13220,8 +13177,19 @@ fn expanded_message_header(
     let now = now_unix();
     let date = present::relative_date(now, message.date_unix);
     let date_width = line_px_with_style(window, &sender_style, &date, FontWeight::NORMAL).ceil();
-    let web_alpha = web_action.as_ref().map(|_| 1.).or(web_alpha).unwrap_or(0.);
-    let web = (web_alpha > 0.)
+    let web_alpha = web_action.as_ref().map_or_else(
+        || web_frame.and_then(|frame| frame.web_tag).unwrap_or(0.),
+        |_| 1.,
+    );
+    let pending_alpha = web_frame.map_or(0., |frame| frame.pending_tag);
+    let tag_color = crate::theme::note_text(theme.dimmed, fill);
+    // Grouped mail uses the same label before and during a renderer switch.
+    // Other native cards use that room whenever the renderer tag is hidden.
+    let grouped = marker.current.is_some() || marker.previous.is_some();
+    let reserve_web = web_action.is_some()
+        || web_alpha > 0.
+        || grouped && web_frame.is_some_and(|frame| frame.web_capable);
+    let web = reserve_web
         .then(|| {
             shape_ui_line(
                 window,
@@ -13235,7 +13203,7 @@ fn expanded_message_header(
                         crate::theme::LINK_TEXT_CONTRAST,
                     )
                 } else {
-                    crate::theme::note_text(theme.dimmed, fill)
+                    tag_color
                 }),
             )
         })
@@ -13246,10 +13214,15 @@ fn expanded_message_header(
             .map(|label| line_px_with_style(window, &style, label, FontWeight::NORMAL).ceil())
             .fold(0., f32::max)
     });
-    let full_web_width = web.as_ref().map_or(0., |line| {
-        action_width.unwrap_or_else(|| f32::from(line.width).ceil()) + MESSAGE_HEADER_GAP_PX
+    let dots = (reserve_web && web_action.is_none())
+        .then(|| shape_ui_line(window, &style, "…", FontWeight::NORMAL, Some(tag_color)))
+        .flatten();
+    // The renderer tag and grouping marker keep their own space as the tag fades.
+    let web_width = web.as_ref().map_or(0., |line| {
+        action_width.unwrap_or_else(|| {
+            (f32::from(line.width) + dots.as_ref().map_or(0., |dots| f32::from(dots.width))).ceil()
+        }) + MESSAGE_HEADER_GAP_PX
     });
-    let web_width = full_web_width * web_alpha;
     let status_width = status.map_or(0.0, |(_, retry)| {
         reader_status_width(
             theme,
@@ -13326,16 +13299,9 @@ fn expanded_message_header(
         - expanded_header_gaps(widths)
         - MESSAGE_HEADER_GAP_PX;
     let marker = marker.render_layers(|text| {
-        fit_header_grouping(
-            text,
-            [
-                marker_room + web_width,
-                marker_room + web_width - full_web_width,
-            ],
-            web_alpha,
-            line_height,
-            |text| shape_ui_line(window, &style, text, FontWeight::NORMAL, Some(theme.dimmed)),
-        )
+        fit_header_grouping(text, marker_room, line_height, |text| {
+            shape_ui_line(window, &style, text, FontWeight::NORMAL, Some(theme.dimmed))
+        })
     });
     if let Some((_, width)) = &marker {
         widths[3] += width + MESSAGE_HEADER_GAP_PX;
@@ -13390,13 +13356,20 @@ fn expanded_message_header(
     );
     // Only the leading clip changes width. The date sits at the padded
     // card edge throughout the slide, independently of either header measure.
-    let web = web.map(|tag| {
+    let web = web.filter(|_| web_alpha > 0.).map(|tag| {
         let tag = div()
-            .opacity(web_alpha)
-            .when_some(action_width, |tag, width| {
-                tag.w(px(width)).flex().justify_end()
-            })
-            .child(paint_shaped_text(tag, line_height, false));
+            .when_some(action_width, |tag, width| tag.w(px(width)).justify_end())
+            .flex()
+            .child(
+                div()
+                    .opacity(web_alpha)
+                    .child(paint_shaped_text(tag, line_height, false)),
+            )
+            .children(dots.filter(|_| pending_alpha > 0.).map(|dots| {
+                div()
+                    .opacity(pending_alpha)
+                    .child(paint_shaped_text(dots, line_height, false))
+            }));
         if let Some(WebHeaderAction { inbox, .. }) = web_action {
             let id = message.id.clone();
             tag.id(ElementId::from((
@@ -13438,19 +13411,16 @@ fn expanded_message_header(
                     div()
                         .flex()
                         .flex_none()
-                        .children(web.map(|tag| {
-                            div()
-                                .relative()
-                                .w(px(web_width))
-                                .h(line_height)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .right(px(MESSAGE_HEADER_GAP_PX * web_alpha))
-                                        .child(tag),
-                                )
-                        }))
+                        .when(web_width > 0., |lane| {
+                            lane.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(web_width))
+                                    .h(line_height)
+                                    .overflow_hidden()
+                                    .children(web),
+                            )
+                        })
                         .child(paint_shaped_text(line, line_height, false)),
                 )
         }),
@@ -13525,7 +13495,7 @@ fn expanded_message(
             status.filter(|_| message.recipients.is_none()),
             marker,
             (
-                frame.web_frame(&message.id).and_then(|frame| frame.web_tag),
+                frame.web_frame(&message.id),
                 fill,
                 metadata_below,
                 frame
@@ -21435,7 +21405,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_header_reclaims_the_grouping_hint_as_the_web_tag_leaves() {
+    fn expanded_header_keeps_the_grouping_label_whole_in_its_reserved_room() {
         use gpui::{VisualTestContext, point, px, size};
 
         let (app, inbox) = pending_inbox();
@@ -21451,21 +21421,18 @@ mod tests {
                 let full = "joined by subject · space c s";
                 let full_width = f32::from(shape(full).unwrap().width).ceil();
                 let short_width = f32::from(shape("joined by subject").unwrap().width).ceil();
-                for (web_alpha, expected) in [
-                    (0., full_width),
-                    (0.5, (full_width + short_width) / 2.),
-                    (1., short_width),
+                for (room, expected) in [
+                    (full_width, full_width),
+                    (full_width - 1., short_width),
+                    (short_width, short_width),
                 ] {
-                    let (_, width) = super::fit_header_grouping(
-                        full,
-                        [full_width, short_width],
-                        web_alpha,
-                        px(20.),
-                        shape,
-                    )
-                    .unwrap();
+                    let (_, width) =
+                        super::fit_header_grouping(full, room, px(20.), shape).unwrap();
                     assert_eq!(width, expected);
                 }
+                assert!(
+                    super::fit_header_grouping(full, short_width - 1., px(20.), shape).is_none()
+                );
                 div()
             },
         );

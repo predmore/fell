@@ -177,6 +177,7 @@ impl RemotePictures {
 pub(crate) struct RemoteImageFrame<'a> {
     pub pictures: Option<&'a RemotePictures>,
     pub prior: Option<&'a RemotePictures>,
+    /// Fade of the loaded image, or of the blocked tile after revocation.
     pub progress: f32,
     pub loading: bool,
     pub handoff: Option<&'a super::ImageHandoff>,
@@ -2122,10 +2123,11 @@ fn render_inlines(
         allow_remote,
         ..
     } = context;
+    let blocked_alpha = || layout.remote_images.map_or(1., |images| images.progress);
     if let Some(line) = blocked_image_line(inlines, allow_remote) {
         return vec![
             layout
-                .prose(div().child(dimmed_line(line, palette)))
+                .prose(div().child(dimmed_line(line, palette).opacity(blocked_alpha())))
                 .into_any_element(),
         ];
     }
@@ -2144,7 +2146,11 @@ fn render_inlines(
             flush_text(&mut text, &mut ranges, context, layout, source, &mut out);
             out.push(
                 layout
-                    .prose(div().child(blocked_label(&alts, palette)))
+                    .prose(
+                        div().child(
+                            dimmed_line(blocked_text(&alts), palette).opacity(blocked_alpha()),
+                        ),
+                    )
                     .into_any_element(),
             );
             at = end;
@@ -3260,17 +3266,13 @@ fn wrap_measured_mail(
     WrappedMail { lines, width }
 }
 
-fn dimmed_line(line: String, palette: &Palette) -> AnyElement {
+fn dimmed_line(line: String, palette: &Palette) -> gpui::Div {
     let mut label = div()
         .text_sm()
         .text_color(paint(palette.dimmed))
         .child(line);
     label.style().align_self = Some(gpui::AlignItems::FlexStart);
-    label.into_any_element()
-}
-
-fn blocked_label(alts: &[&str], palette: &Palette) -> AnyElement {
-    dimmed_line(blocked_text(alts), palette)
+    label
 }
 
 fn blocked_text(alts: &[&str]) -> String {
@@ -3893,9 +3895,11 @@ fn remote_image_el(
     layout: BlockColumn,
     state: RemoteImageFrame<'_>,
 ) -> AnyElement {
-    let picture = state
-        .pictures
+    let picture = allowed
+        .then_some(state.pictures)
+        .flatten()
         .and_then(|pictures| pictures.decoded.get(url));
+    let blocked_alpha = if allowed { 1. } else { state.progress };
     let progress = if state.prior.is_some_and(|prior| prior.contains(url)) {
         1.
     } else {
@@ -3956,7 +3960,9 @@ fn remote_image_el(
             .zip(height)
             .is_some_and(|(width, height)| summarizes_sized_image(width, height))
     {
-        return layout.prose(describe(caption(), 0., 0.)).into_any_element();
+        return layout
+            .prose(describe(caption().opacity(blocked_alpha), 0., 0.))
+            .into_any_element();
     }
 
     // A full declaration reserves the exact rectangle. One dimension
@@ -3973,7 +3979,9 @@ fn remote_image_el(
         .map(|p| size_from_ratio(p.width / p.height).unwrap_or((p.width, p.height)))
         .or(reserved);
     let Some((width, height)) = size else {
-        return layout.prose(describe(caption(), 0., 0.)).into_any_element();
+        return layout
+            .prose(describe(caption().opacity(blocked_alpha), 0., 0.))
+            .into_any_element();
     };
     let wide = layout.reader.is_some_and(|reader| width > reader.measure);
     let (limit, inset) = if wide {
@@ -4001,7 +4009,13 @@ fn remote_image_el(
         0.
     };
     let tile_height = drawn_height - caption_height;
-    let placeholder_alpha = if picture.is_some() { 1. - progress } else { 1. };
+    let placeholder_alpha = if !allowed {
+        blocked_alpha
+    } else if picture.is_some() {
+        1. - progress
+    } else {
+        1.
+    };
     let mut caption = (drawn_height >= REMOTE_CAPTION_HEIGHT as f32 && placeholder_alpha > 0.)
         .then(|| {
             caption()
