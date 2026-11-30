@@ -1175,10 +1175,12 @@ pub fn cursor_after_nudge(
 
 /// An address as a To line takes it: `Name <email>`, or the bare address
 /// without a name. A name with punctuation that would split it is quoted.
+/// Angle brackets leave the name: a To line, Fell's own included, takes the
+/// first `<` as the address.
 pub fn name_and_address(name: Option<&str>, email: &str) -> String {
     let email = display_safe(&one_line(email));
     let Some(name) = name
-        .map(|name| display_safe(&one_line(name)))
+        .map(|name| display_safe(&one_line(&name.replace(['<', '>'], " "))))
         .filter(|name| !name.is_empty())
     else {
         return email;
@@ -1711,6 +1713,18 @@ mod tests {
         assert_eq!(
             name_and_address(Some("Jon\u{202e} Smith"), "jon@x.org"),
             "Jon Smith <jon@x.org>"
+        );
+        // What it copies pastes back into a draft's To line whole.
+        let hearts = name_and_address(Some("Jules <3"), "jules@x.org");
+        assert_eq!(hearts, "Jules 3 <jules@x.org>");
+        let line = [hearts, name_and_address(Some("Lovelace, Ada"), "ada@x.org")].join(", ");
+        let parsed = fell_core::compose::parse_address_line(&line).unwrap();
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|item| fell_core::compose::email_of(item))
+                .collect::<Vec<_>>(),
+            [Some("jules@x.org".into()), Some("ada@x.org".into())]
         );
     }
 

@@ -5911,7 +5911,9 @@ impl Inbox {
             Some(Action::CopySubject) => self.copy_subject(cx),
             Some(Action::CopyLink) => self.copy_reader_link(window, cx),
             Some(Action::CopyAddressPicker) => {
-                if self.open_thread.is_some() {
+                // Right after a row move, the reader still holds the last
+                // conversation's people.
+                if self.open_thread.is_some() && self.open_thread == self.session.cursor_id {
                     self.session.open_address_picker();
                 } else {
                     self.nothing_to_copy("No conversation open", cx);
@@ -12636,6 +12638,7 @@ fn conversation(
                                     Some(message) => crate::render::selection_group(
                                         message.id.clone(),
                                         crate::render::copy_region(
+                                            "subject",
                                             crate::render::CopyTarget::subject(&subject),
                                             theme.background,
                                             incoming.into_any_element(),
@@ -13597,6 +13600,7 @@ fn expanded_message_header(
                 .into_any_element();
             if active && live.0 && !message.email.trim().is_empty() {
                 crate::render::copy_region(
+                    format!("{}/from", message.id),
                     crate::render::CopyTarget::person(
                         message.sender_name.as_deref(),
                         &message.email,
@@ -15296,6 +15300,7 @@ fn recipient_lines(
                                 // room kept after them so it never covers the next.
                                 let person_text = match group.addresses.get(at).filter(|_| live.0) {
                                     Some(person) => crate::render::copy_region(
+                                        format!("{index}/{}/{at}", group.label),
                                         crate::render::CopyTarget::person(
                                             person.name.as_deref(),
                                             &person.email,
@@ -20482,6 +20487,40 @@ mod tests {
         (target, rect.center())
     }
 
+    /// Press and release at `position` in one turn of the app, and read the
+    /// clipboard and the status notice before anything else can run.
+    fn click_and_read_now(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        position: gpui::Point<gpui::Pixels>,
+    ) -> (Option<String>, String) {
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        handle
+            .update(app, |_, window, cx| {
+                for event in [
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        position,
+                        button: gpui::MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        position,
+                        button: gpui::MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                ] {
+                    window.dispatch_event(event, cx);
+                }
+            })
+            .unwrap();
+        let clipboard = app
+            .read_from_clipboard()
+            .and_then(|clipboard| clipboard.text());
+        (clipboard, notice(app, inbox))
+    }
+
     fn notice(app: &mut gpui::TestAppContext, inbox: gpui::WindowHandle<super::Inbox>) -> String {
         inbox
             .update(app, |inbox, _, _| {
@@ -20536,14 +20575,13 @@ mod tests {
         ] {
             let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, text);
             app.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
-            visual.simulate_click(button, Modifiers::default());
-            // Copied, and said so, within the click itself.
-            assert_eq!(clipboard_text(&app).as_deref(), Some(copied), "{text}");
-            assert_eq!(notice(&mut app, inbox), said, "{text}");
+            // Copied, and said so, within the click itself: nothing runs
+            // between the release and these reads.
+            let (clipboard, shown) = click_and_read_now(&mut app, inbox, button);
+            assert_eq!(clipboard.as_deref(), Some(copied), "{text}");
+            assert_eq!(shown, said, "{text}");
             // The button takes the click: no selection starts beneath it,
             // and the recipient row stays as it was.
-            app.executor()
-                .advance_clock(gpui::LINUX_DOUBLE_CLICK_INTERVAL);
             app.executor().run_until_parked();
             draw_header_reader(&mut app, inbox);
             assert!(open(&mut app), "{text}");
@@ -20679,6 +20717,50 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["tide"]
         );
+    }
+
+    /// The same person in two messages: the button goes beside the row
+    /// the pointer is on.
+    #[test]
+    fn a_repeated_sender_gets_the_button_on_the_row_under_the_pointer() {
+        let (mut app, inbox, _) = header_reader();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let first = inbox.session.messages[0].clone();
+                let second = crate::present::ConvMessage {
+                    id: format!("{}-again", first.id),
+                    ..first.clone()
+                };
+                inbox.session.set_messages(vec![first, second]);
+                inbox.session.message_cursor = 1;
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        draw_header_reader(&mut app, inbox);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        for nth in [1, 0] {
+            let over = inbox
+                .update(&mut app, |inbox, window, _| {
+                    inbox
+                        .reader_selection
+                        .nth_point_in_text("Ada Lovelace", nth, 1, window)
+                })
+                .unwrap()
+                .unwrap_or_else(|| panic!("no sender {nth}"));
+            visual.simulate_mouse_move(over, None, Modifiers::default());
+            draw_header_reader(&mut app, inbox);
+            let (_, rect) = inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.copy_button())
+                .unwrap()
+                .unwrap_or_else(|| panic!("no button on sender {nth}"));
+            assert!(
+                (rect.center().y - over.y).abs() < gpui::px(4.),
+                "sender {nth}: button at {:?}, pointer at {:?}",
+                rect.center(),
+                over
+            );
+        }
     }
 
     #[test]

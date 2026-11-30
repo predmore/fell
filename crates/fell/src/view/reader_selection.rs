@@ -242,12 +242,33 @@ impl Inbox {
             .group()
             .and_then(|group| self.selection_reply_key(group.as_ref(), note_visible))
             .map(|key| keymap::key_label(key, &self.session.keymap.leader_name));
+        // Teach the key where there is one: the sender of the message being
+        // read, and the subject.
+        let copy_key = |action| {
+            self.session
+                .chord
+                .is_empty()
+                .then(|| keymap::binding_text(&self.session.keymap, action))
+                .filter(|keys| !keys.is_empty())
+        };
+        let sender = self.reader_copy_target().map(|message| message.email.trim());
         let mut copy_rows = target
             .copy
             .as_ref()
             .map_or_else(Vec::new, copy_rows)
             .into_iter()
-            .map(|(name, item)| (name, None, item));
+            .map(|(name, item)| {
+                let key = match (&target.copy, name) {
+                    (Some(CopyTarget::Person { email, .. }), "Copy address")
+                        if sender.is_some_and(|sender| sender.eq_ignore_ascii_case(email)) =>
+                    {
+                        copy_key(Action::CopySenderAddress)
+                    }
+                    (Some(CopyTarget::Subject(_)), _) => copy_key(Action::CopySubject),
+                    _ => None,
+                };
+                (name, key, item)
+            });
         let rows = [
             target.has_text.then(|| {
                 (

@@ -1430,7 +1430,7 @@ impl Session {
 
     pub fn open_address_picker(&mut self) {
         let mut seen = HashSet::new();
-        self.address_choices = self
+        let choices = self
             .messages
             .iter()
             .flat_map(|message| {
@@ -1462,6 +1462,19 @@ impl Session {
                     unavailable: false,
                 })
             })
+            .collect::<Vec<_>>();
+        // You come last, as "me", as the rest of the app names you.
+        let me = self.account_email.trim();
+        let (mine, others): (Vec<_>, Vec<_>) = choices
+            .into_iter()
+            .partition(|choice| !me.is_empty() && choice.name.eq_ignore_ascii_case(me));
+        self.address_choices = others
+            .into_iter()
+            .chain(mine.into_iter().map(|choice| PickerChoice {
+                title: "me".into(),
+                detail: Some(choice.name.clone()),
+                ..choice
+            }))
             .collect();
         self.folder_intent = FolderIntent::CopyAddress;
         self.overlay = Overlay::Folders;
@@ -4360,6 +4373,31 @@ mod tests {
     use super::*;
     use crate::keymap::keymap_from_text;
     use crate::present::NameSpan;
+
+    #[test]
+    fn address_picker_lists_you_last_as_me() {
+        let mut session = session();
+        session.account_email = "Tessa@harbor.test".into();
+        let mut first = empty_message(false);
+        first.email = "tessa@harbor.test".into();
+        first.sender_name = Some("Tessa".into());
+        let mut second = empty_message(true);
+        second.email = "bo@harbor.test".into();
+        second.sender_name = Some("Bo".into());
+        session.set_messages(vec![first, second]);
+        session.open_address_picker();
+        assert_eq!(
+            session
+                .picker_choices()
+                .into_iter()
+                .map(|choice| (choice.title, choice.detail.unwrap_or_default()))
+                .collect::<Vec<_>>(),
+            [
+                ("Bo".to_owned(), "bo@harbor.test".to_owned()),
+                ("me".to_owned(), "tessa@harbor.test".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn address_picker_keeps_the_first_participant_and_fuzzy_matches_names_and_addresses() {

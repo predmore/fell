@@ -14,11 +14,13 @@ use gpui::{BorderStyle, Corners, Edges, Hsla, PathBuilder, quad};
 
 /// The button's side, and its gap from the end of the text.
 const BUTTON_PX: f32 = 16.;
-const GAP_PX: f32 = 3.;
+const GAP_PX: f32 = 2.;
 
 /// The room a list of people keeps after each person for their button, so
 /// it never covers the next one.
-pub(crate) const COPY_SLOT_PX: f32 = BUTTON_PX + GAP_PX + 2.;
+/// The button sits close to its own person, and the next person keeps the
+/// gap people had before.
+pub(crate) const COPY_SLOT_PX: f32 = GAP_PX + BUTTON_PX + 6.;
 
 /// What a copy region copies whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +82,9 @@ pub(crate) struct CopyColors {
 }
 
 pub(super) struct CopyRegion {
+    /// Which header row this is: the same person can appear in more than
+    /// one message.
+    key: SharedString,
     target: CopyTarget,
     /// The region's visible bounds.
     bounds: Bounds<Pixels>,
@@ -87,9 +92,13 @@ pub(super) struct CopyRegion {
     hitbox: Hitbox,
     /// What the button paints over: the card or the reader.
     fill: u32,
+    /// The region's content mask: a row scrolled under the pinned title
+    /// keeps its button under it too.
+    clip: Bounds<Pixels>,
 }
 
 struct Button {
+    key: SharedString,
     target: CopyTarget,
     /// The alpha the current fade started from.
     from: f32,
@@ -98,21 +107,24 @@ struct Button {
     rising: bool,
     /// When the check replaced the icon.
     copied: Option<Option<Transition>>,
-    /// Where this frame draws it.
+    /// Where this frame draws it, and what of it shows.
     rect: Option<Bounds<Pixels>>,
+    clip: Bounds<Pixels>,
     fill: u32,
 }
 
 impl Button {
-    fn new(target: CopyTarget, fill: u32, now: Instant, motion: Motion) -> Self {
+    fn new(region: &CopyRegion, now: Instant, motion: Motion) -> Self {
         Self {
-            target,
+            key: region.key.clone(),
+            target: region.target.clone(),
             from: 0.,
             fade: motion.start(motion::FADE, now),
             rising: true,
             copied: None,
             rect: None,
-            fill,
+            clip: region.clip,
+            fill: region.fill,
         }
     }
 
@@ -140,8 +152,8 @@ impl Button {
 #[derive(Default)]
 pub(super) struct CopyButtons {
     regions: Vec<CopyRegion>,
-    /// The target the pointer is over: its text or its button.
-    wanted: Option<CopyTarget>,
+    /// The row the pointer is over: its text or its button.
+    wanted: Option<SharedString>,
     shown: Option<Button>,
     leaving: Option<Button>,
     /// The shown button's hitbox this frame.
@@ -162,12 +174,12 @@ impl CopyButtons {
 
     pub(super) fn register(
         &mut self,
-        target: CopyTarget,
-        fill: u32,
+        (key, target, fill): (SharedString, CopyTarget, u32),
         bounds: Bounds<Pixels>,
         leaves: Range<usize>,
         window: &mut Window,
     ) {
+        let clip = window.content_mask().bounds;
         // The band past the text reaches the button, so the pointer can
         // cross to it without the button starting to leave.
         let reach = Bounds {
@@ -176,31 +188,37 @@ impl CopyButtons {
         };
         let hitbox = window.insert_hitbox(reach, HitboxBehavior::Normal);
         self.regions.push(CopyRegion {
+            key,
             target,
             bounds,
             leaves,
             hitbox,
             fill,
+            clip,
         });
     }
 
-    /// The target whose text or button is under the pointer, as of the
+    /// The row whose text or button is under the pointer, as of the
     /// latest hit test.
-    pub(super) fn hovered_target(&self, window: &Window) -> Option<CopyTarget> {
+    fn hovered_key(&self, window: &Window) -> Option<SharedString> {
         if let (Some(hitbox), Some(button)) = (&self.hitbox, &self.shown)
             && hitbox.is_hovered(window)
         {
-            return Some(button.target.clone());
+            return Some(button.key.clone());
         }
-        self.region_under(window)
+        self.hovered_region(window).map(|region| region.key.clone())
     }
 
-    /// The person or subject under the pointer, not counting the button.
-    pub(super) fn region_under(&self, window: &Window) -> Option<CopyTarget> {
+    fn hovered_region(&self, window: &Window) -> Option<&CopyRegion> {
         self.regions
             .iter()
             .rev()
             .find(|region| region.hitbox.is_hovered(window))
+    }
+
+    /// The person or subject under the pointer, not counting the button.
+    pub(super) fn region_under(&self, window: &Window) -> Option<CopyTarget> {
+        self.hovered_region(window)
             .map(|region| region.target.clone())
     }
 
@@ -212,12 +230,18 @@ impl CopyButtons {
     }
 
     /// Follow the pointer. Returns whether the frame needs drawing again.
-    pub(super) fn track(&mut self, window: &Window, pressing: bool) -> bool {
+    /// `pressing` is a text press in progress; `left_held` whether the left
+    /// button is down at all.
+    pub(super) fn track(&mut self, window: &Window, pressing: bool, left_held: bool) -> bool {
+        // A release the window never saw ends a press on the button.
+        if !left_held {
+            self.pressed = false;
+        }
         let wanted = if pressing && !self.pressed {
             // A drag across the header shows no buttons.
             None
         } else {
-            self.hovered_target(window)
+            self.hovered_key(window)
         };
         let hovered = self
             .hitbox
@@ -239,29 +263,30 @@ impl CopyButtons {
         (now, motion): (Instant, Motion),
         window: &mut Window,
     ) {
-        let wanted = self.wanted.clone().and_then(|target| {
-            let region = self.regions.iter().find(|region| region.target == target)?;
-            Some((target, region.fill))
-        });
+        let wanted = self
+            .wanted
+            .as_ref()
+            .and_then(|key| self.regions.iter().find(|region| &region.key == key));
         let keep = matches!(
-            (&self.shown, &wanted),
-            (Some(button), Some((target, _))) if &button.target == target
+            (&self.shown, wanted),
+            (Some(button), Some(region)) if button.key == region.key
         );
         if !keep {
             if let Some(mut old) = self.shown.take() {
                 old.turn(false, now, motion);
                 self.leaving = Some(old);
             }
-            if let Some((target, fill)) = wanted {
+            if let Some(region) = wanted {
                 self.shown = Some(match self.leaving.take() {
-                    Some(mut back) if back.target == target => {
+                    Some(mut back) if back.key == region.key => {
                         back.turn(true, now, motion);
-                        back.fill = fill;
+                        back.target = region.target.clone();
+                        back.fill = region.fill;
                         back
                     }
                     leaving => {
                         self.leaving = leaving;
-                        Button::new(target, fill, now, motion)
+                        Button::new(region, now, motion)
                     }
                 });
                 self.pressed = false;
@@ -275,11 +300,19 @@ impl CopyButtons {
             self.leaving = None;
         }
         for button in [&mut self.shown, &mut self.leaving].into_iter().flatten() {
-            button.rect = self
-                .regions
-                .iter()
-                .find(|region| region.target == button.target)
-                .and_then(|region| place(region, leaves, limit, window));
+            let region = self.regions.iter().find(|region| region.key == button.key);
+            if let Some(region) = region {
+                // The button may reach past the region sideways, into the
+                // room kept for it, but never past the region's top or
+                // bottom edge: the pinned title covers a scrolled row.
+                button.clip = Bounds::from_corners(
+                    point(limit.left(), region.clip.top().max(limit.top())),
+                    point(limit.right(), region.clip.bottom().min(limit.bottom())),
+                );
+            }
+            button.rect = region
+                .and_then(|region| place(region, leaves, limit, window))
+                .filter(|rect| !rect.intersect(&button.clip).is_empty());
         }
         // What has no place left on screen goes at once.
         if self
@@ -296,19 +329,22 @@ impl CopyButtons {
         {
             self.shown = None;
         }
-        self.hitbox = self
-            .shown
-            .as_ref()
-            .and_then(|button| button.rect)
-            .map(|rect| window.insert_hitbox(rect, HitboxBehavior::BlockMouse));
+        // The wheel still scrolls the reader under the button.
+        self.hitbox = self.shown.as_ref().and_then(|button| {
+            let rect = button.rect?.intersect(&button.clip);
+            Some(window.insert_hitbox(rect, HitboxBehavior::BlockMouseExceptScroll))
+        });
     }
 
+    /// A button is fading, or the pointer wants one the next frame starts:
+    /// the inbox keeps drawing frames and its motion clock running.
     pub(super) fn animating(&self, now: Instant) -> bool {
         self.leaving.is_some()
             || self
                 .shown
                 .as_ref()
                 .is_some_and(|button| button.running(now))
+            || self.wanted.as_ref() != self.shown.as_ref().map(|button| &button.key)
     }
 
     /// A press on the shown button. Returns whether it took the press; only
@@ -318,8 +354,10 @@ impl CopyButtons {
             .hitbox
             .as_ref()
             .is_some_and(|hitbox| hitbox.is_hovered(window));
-        if over && left {
-            self.pressed = true;
+        // Every left press starts over: one the window never saw end
+        // leaves nothing behind.
+        if left {
+            self.pressed = over;
         }
         over
     }
@@ -413,6 +451,19 @@ fn paint_button(
     let Some(rect) = button.rect.filter(|_| alpha > 0.) else {
         return;
     };
+    window.with_content_mask(Some(gpui::ContentMask { bounds: button.clip }), |window| {
+        paint_button_at(rect, button, colors, (hovered, pressed), (alpha, now), window);
+    });
+}
+
+fn paint_button_at(
+    rect: Bounds<Pixels>,
+    button: &Button,
+    colors: CopyColors,
+    (hovered, pressed): (bool, bool),
+    (alpha, now): (f32, Instant),
+    window: &mut Window,
+) {
     let color = |rgb: u32, opacity: f32| Hsla::from(gpui::rgb(rgb)).opacity(opacity * alpha);
     // The button covers what it sits on, so the icon reads cleanly.
     let fill = if hovered {
@@ -452,12 +503,14 @@ fn paint_sheets(rect: Bounds<Pixels>, ink: Hsla, fill: Hsla, window: &mut Window
         origin: rect.origin + point(px(x * scale), px(y * scale)),
         size: size(px(w * scale), px(h * scale)),
     };
+    // A larger button, as beside the subject, draws a heavier line.
+    let stroke = px(scale.max(1.));
     let sheet = |bounds, background: Hsla| {
         quad(
             bounds,
-            Corners::all(px(1.5)),
+            Corners::all(px(1.5 * scale)),
             background,
-            Edges::all(px(1.)),
+            Edges::all(stroke),
             ink,
             BorderStyle::default(),
         )
@@ -469,7 +522,7 @@ fn paint_sheets(rect: Bounds<Pixels>, ink: Hsla, fill: Hsla, window: &mut Window
 fn paint_check(rect: Bounds<Pixels>, ink: Hsla, window: &mut Window) {
     let scale = f32::from(rect.size.width) / BUTTON_PX;
     let at = |x: f32, y: f32| rect.origin + point(px(x * scale), px(y * scale));
-    let mut path = PathBuilder::stroke(px(1.5));
+    let mut path = PathBuilder::stroke(px(1.5 * scale.max(1.)));
     path.move_to(at(4., 8.5));
     path.line_to(at(6.5, 11.));
     path.line_to(at(11.5, 5.));

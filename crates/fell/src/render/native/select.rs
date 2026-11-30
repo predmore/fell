@@ -1383,6 +1383,7 @@ impl ReaderSelection {
                 .menu_leaving
                 .as_ref()
                 .is_some_and(|(_, _, fade)| fade.is_none_or(|fade| fade.running(now)))
+            || state.copy.animating(now)
     }
 
     /// The menu row under the pointer.
@@ -1448,11 +1449,23 @@ impl ReaderSelection {
         offset: usize,
         window: &Window,
     ) -> Option<Point<Pixels>> {
+        self.nth_point_in_text(text, 0, offset, window)
+    }
+
+    /// [`Self::point_in_text`] in the `nth` leaf drawing `text`.
+    pub(crate) fn nth_point_in_text(
+        &self,
+        text: &str,
+        nth: usize,
+        offset: usize,
+        window: &Window,
+    ) -> Option<Point<Pixels>> {
         let state = self.0.borrow();
         let leaf = state
             .leaves
             .iter()
-            .find(|leaf| leaf.text.as_str() == text)?;
+            .filter(|leaf| leaf.text.as_str() == text)
+            .nth(nth)?;
         let (row, range) = leaf.line_of(offset);
         let (shaped, origin) = leaf.shape(row, window);
         let x = shaped.layout().x_for_index(offset - range.start);
@@ -2878,9 +2891,9 @@ enum RegionKind {
     Message(SharedString),
     HeaderRow,
     NonText,
-    /// A person or the subject, which a button beside it copies whole.
-    /// The button covers `fill`.
-    Copy(CopyTarget, u32),
+    /// A person or the subject, which a button beside it copies whole:
+    /// the row's key, what it copies, and the fill the button covers.
+    Copy(SharedString, CopyTarget, u32),
 }
 
 pub(crate) struct Region {
@@ -2897,9 +2910,15 @@ pub(crate) fn group(id: impl Into<SharedString>, child: AnyElement) -> Region {
 }
 
 /// Offer to copy `target` whole beside the text drawn inside `child`.
-pub(crate) fn copy_region(target: CopyTarget, fill: u32, child: AnyElement) -> AnyElement {
+/// `key` tells this row from others naming the same person.
+pub(crate) fn copy_region(
+    key: impl Into<SharedString>,
+    target: CopyTarget,
+    fill: u32,
+    child: AnyElement,
+) -> AnyElement {
     Region {
-        kind: RegionKind::Copy(target, fill),
+        kind: RegionKind::Copy(key.into(), target, fill),
         child,
     }
     .into_any_element()
@@ -2973,16 +2992,19 @@ impl Element for Region {
                 child.prepaint(window, cx);
                 return Some(first..state.0.borrow().leaves.len());
             }
-            (RegionKind::Copy(target, fill), Some(state)) => {
+            (RegionKind::Copy(key, target, fill), Some(state)) => {
                 let first = state.0.borrow().leaves.len();
                 child.prepaint(window, cx);
                 let visible = bounds.intersect(&window.content_mask().bounds);
                 if !visible.is_empty() {
                     let mut state = state.0.borrow_mut();
                     let leaves = first..state.leaves.len();
-                    state
-                        .copy
-                        .register(target.clone(), *fill, visible, leaves, window);
+                    state.copy.register(
+                        (key.clone(), target.clone(), *fill),
+                        visible,
+                        leaves,
+                        window,
+                    );
                 }
             }
             (RegionKind::NonText, Some(state)) => {
@@ -3269,19 +3291,21 @@ impl Scope {
             let mut state = self.state.0.borrow_mut();
             let pressing = state.press.is_some();
             // A scroll or a reflow can move the text under a still pointer.
-            if state.copy.track(window, pressing) || state.copy.animating(self.now) {
+            // Only a move can tell that the left button came up unseen.
+            if state.copy.track(window, pressing, true) || state.copy.animating(self.now) {
                 window.request_animation_frame();
             }
             state.copy.paint(colors, self.now, window);
         }
         let state = self.state.clone();
-        window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
             if phase != DispatchPhase::Capture {
                 return;
             }
             let mut state = state.0.borrow_mut();
             let pressing = state.press.is_some();
-            if state.copy.track(window, pressing) {
+            let left_held = event.pressed_button == Some(MouseButton::Left);
+            if state.copy.track(window, pressing, left_held) {
                 window.refresh();
             }
         });
