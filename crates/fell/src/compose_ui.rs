@@ -6687,6 +6687,7 @@ fn safe_doc(doc: &StyledDoc) -> StyledDoc {
             .iter()
             .map(|item| match item {
                 Inline::Text(text) => Inline::Text(text_safe(text)),
+                Inline::LineBreak => Inline::LineBreak,
                 Inline::Code(text) => Inline::Code(text_safe(text)),
                 Inline::Em(inner) => Inline::Em(inlines(inner)),
                 Inline::Strong(inner) => Inline::Strong(inlines(inner)),
@@ -6761,7 +6762,7 @@ fn text_safe(text: &str) -> String {
 }
 
 fn render_doc(doc: &StyledDoc, folder: &Path, paint: Paint<'_>, colors: Palette) -> gpui::Div {
-    render_blocks(div(), &doc.blocks, folder, paint, colors)
+    render_blocks(div(), &doc.blocks, folder, paint, colors, None)
 }
 
 fn quote_scroll_fade(scroll: gpui::ScrollHandle, background: u32, top: bool) -> impl IntoElement {
@@ -6841,11 +6842,18 @@ fn render_blocks(
     folder: &Path,
     paint: Paint<'_>,
     colors: Palette,
+    source: Option<body_list::StyledSource<'_>>,
 ) -> gpui::Div {
     let mut column = container.flex().flex_col();
     let mut previous = None;
     for block in blocks {
-        let mut painted = render_block(block, folder, paint, colors);
+        let mut painted = render_block_with_source(
+            block,
+            folder,
+            paint,
+            colors,
+            source.and_then(|source| source.block(block.source)),
+        );
         if previous.is_some() && !joins_previous(previous, Some(&block.body)) {
             painted = if matches!(block.body, BlockBody::Heading { .. }) {
                 painted.mt_4()
@@ -6907,71 +6915,174 @@ fn render_block(
     paint: Paint<'_>,
     colors: Palette,
 ) -> gpui::Div {
+    render_block_with_source(block, folder, paint, colors, None)
+}
+
+fn render_block_with_source(
+    block: &fell_core::compose::Block,
+    folder: &Path,
+    paint: Paint<'_>,
+    colors: Palette,
+    source: Option<body_list::StyledSource<'_>>,
+) -> gpui::Div {
     let links = paint.links;
+    let clickable = |element| match source {
+        Some(source) => source.clickable(element, source.lines.first()),
+        None => element,
+    };
     match &block.body {
-        // Scale heading levels from the current body text.
-        BlockBody::Heading { level, inlines } => div()
-            .font_weight(FontWeight(680.))
-            .text_size(px(paint.text_px * if *level <= 1 { 1.75 } else { 1.375 }))
-            .child(render_inlines(inlines, links, colors)),
-        BlockBody::Paragraph { inlines } => match plain_lines(inlines) {
-            // Plain text wraps at the window's edge, one line per break,
-            // so a long quoted line in a narrow window is not cut off.
-            Some(lines) => lines
+        BlockBody::Heading { level, inlines } => clickable(
+            div()
+                .font_weight(FontWeight(680.))
+                .text_size(px(paint.text_px * if *level <= 1 { 1.75 } else { 1.375 }))
+                .child(render_inlines(inlines, links, colors)),
+        ),
+        BlockBody::Paragraph { inlines } => {
+            let mut starts = source
                 .into_iter()
-                .fold(div().flex().flex_col(), |column, line| {
-                    let line = if paint.preserve_quote_tabs && line.contains('\t') {
-                        expand_quote_tabs(&line).into_owned()
-                    } else {
-                        line
-                    };
-                    column.child(div().w_full().child(line))
-                }),
-            None => div().child(render_inlines(inlines, links, colors)),
-        },
+                .flat_map(|source| source.paragraph_lines());
+            let mut with_row = |row| match source {
+                Some(source) => source.clickable(row, starts.next()),
+                None => row,
+            };
+            if let Some(lines) = plain_lines(inlines) {
+                // Plain text wraps at the window's edge, one line per break.
+                lines
+                    .into_iter()
+                    .fold(div().flex().flex_col(), |column, line| {
+                        let line = if paint.preserve_quote_tabs && line.contains('\t') {
+                            expand_quote_tabs(&line).into_owned()
+                        } else {
+                            line
+                        };
+                        column.child(with_row(div().w_full().child(line)))
+                    })
+            } else if let Some(lines) = split_hard_breaks(inlines) {
+                lines.iter().fold(div().flex().flex_col(), |column, line| {
+                    column.child(with_row(render_inlines(line, links, colors)))
+                })
+            } else {
+                clickable(div().child(render_inlines(inlines, links, colors)))
+            }
+        }
         BlockBody::List {
             ordered,
             start,
             items,
         } => {
-            let mut list = div()
-                .flex()
-                .flex_col()
-                .gap(px(paint.list_gap))
-                .when_some(paint.list_line_height, |list, height| {
-                    list.line_height(height)
-                });
+            let mut markers = source.into_iter().flat_map(|source| {
+                source
+                    .lines
+                    .iter()
+                    .filter(|line| fell_core::compose::list_marker(line.text).is_some())
+            });
+            let mut list = styled_list(paint);
             for (index, item) in items.iter().enumerate() {
-                list = list.child(list_row(
-                    list_bullet(&list_label(*ordered, *start, index), paint.text_px, colors),
-                    render_inlines(item, links, colors),
-                ));
+                let row = styled_list_item(*ordered, *start, index, item, paint, colors);
+                let row = match source {
+                    Some(source) => source.clickable(row, markers.next()),
+                    None => row,
+                };
+                list = list.child(row);
             }
             list
         }
-        BlockBody::Quote { blocks } => render_blocks(
-            quote_surface(colors),
-            blocks,
-            folder,
-            Paint {
-                preserve_quote_tabs: true,
-                ..paint
-            },
-            colors,
-        ),
-        BlockBody::Code { text } => code_surface(colors)
-            .p_2()
-            .child(crate::render::PreText::new(
+        BlockBody::Quote { blocks } => {
+            let lines = source.map(body_list::StyledSource::dequoted);
+            render_blocks(
+                quote_surface(colors),
+                blocks,
+                folder,
+                Paint {
+                    preserve_quote_tabs: true,
+                    ..paint
+                },
+                colors,
+                source
+                    .zip(lines.as_deref())
+                    .map(|(source, lines)| body_list::StyledSource { lines, ..source }),
+            )
+        }
+        BlockBody::Code { text } => clickable(code_surface(colors).p_2().child(
+            crate::render::PreText::new(
                 &expand_quote_tabs(text),
                 paint.mono_family.map(SharedString::new),
-            )),
-        BlockBody::Verbatim { text } => text
-            .split('\n')
-            .fold(div().flex().flex_col(), |column, line| {
-                column.child(div().w_full().min_h(px(24.)).child(line.to_string()))
-            }),
-        BlockBody::Image { alt, src } => image_block(alt, src, folder, colors),
+            ),
+        )),
+        BlockBody::Verbatim { text } => {
+            let mut starts = source
+                .into_iter()
+                .flat_map(|source| source.lines.iter().skip(1));
+            text.split('\n')
+                .fold(div().flex().flex_col(), |column, line| {
+                    let row = div().w_full().min_h(px(24.)).child(line.to_string());
+                    column.child(match source {
+                        Some(source) => source.clickable(row, starts.next()),
+                        None => row,
+                    })
+                })
+        }
+        BlockBody::Image { alt, src } => clickable(image_block(alt, src, folder, colors)),
     }
+}
+
+fn styled_list(paint: Paint<'_>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(paint.list_gap))
+        .when_some(paint.list_line_height, |list, height| {
+            list.line_height(height)
+        })
+}
+
+fn styled_list_item(
+    ordered: bool,
+    start: u64,
+    index: usize,
+    item: &[fell_core::compose::Inline],
+    paint: Paint<'_>,
+    colors: Palette,
+) -> gpui::Div {
+    let label = list_label(ordered, start, index);
+    let marker = list_bullet(&label, paint.text_px, colors);
+    #[cfg(test)]
+    let marker = marker.debug_selector(move || format!("compose-styled-marker-{label}"));
+    list_row(marker, render_inlines(item, paint.links, colors))
+}
+
+/// Split an explicit break while retaining emphasis on both sides.
+fn split_hard_breaks(
+    inlines: &[fell_core::compose::Inline],
+) -> Option<Vec<Vec<fell_core::compose::Inline>>> {
+    use fell_core::compose::Inline;
+    if !inlines.iter().any(Inline::has_line_break) {
+        return None;
+    }
+    let mut rows = vec![Vec::new()];
+    for inline in inlines {
+        if matches!(inline, Inline::LineBreak) {
+            rows.push(Vec::new());
+            continue;
+        }
+        if let Inline::Em(inner) | Inline::Strong(inner) = inline
+            && let Some(children) = split_hard_breaks(inner)
+        {
+            for (index, child) in children.into_iter().enumerate() {
+                if index > 0 {
+                    rows.push(Vec::new());
+                }
+                let wrapped = match inline {
+                    Inline::Em(_) => Inline::Em(child),
+                    _ => Inline::Strong(child),
+                };
+                rows.last_mut().unwrap().push(wrapped);
+            }
+        } else {
+            rows.last_mut().unwrap().push(inline.clone());
+        }
+    }
+    Some(rows)
 }
 
 fn quote_surface(colors: Palette) -> gpui::Div {
@@ -7052,6 +7163,7 @@ fn plain_lines(inlines: &[fell_core::compose::Inline]) -> Option<Vec<String>> {
     for inline in inlines {
         match inline {
             fell_core::compose::Inline::Text(part) => text.push_str(part),
+            fell_core::compose::Inline::LineBreak => text.push('\n'),
             _ => return None,
         }
     }
@@ -7073,6 +7185,7 @@ fn inline_pieces(inlines: &[fell_core::compose::Inline], links: Links, colors: P
             fell_core::compose::Inline::Text(text) => {
                 pieces.text(text, Piece::Words);
             }
+            fell_core::compose::Inline::LineBreak => pieces.drawn(div().w_full().h_0().flex_none()),
             fell_core::compose::Inline::Strong(inner) => pieces.drawn(
                 div()
                     .font_weight(colors.strong())

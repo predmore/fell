@@ -38,11 +38,19 @@ enum Row {
         index: usize,
         first: usize,
         count: usize,
-        raw: bool,
+        display: StyledRow,
         gap: bool,
     },
     Blank(usize),
     Signature,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StyledRow {
+    Source,
+    Joined,
+    ParsedListItem,
+    ParsedBlock,
 }
 
 impl Row {
@@ -125,14 +133,124 @@ impl JoinedRows {
     }
 }
 
+fn soft_paragraph(body: &BlockBody) -> bool {
+    matches!(body, BlockBody::Paragraph { inlines }
+        if !inlines.iter().any(fell_core::compose::Inline::has_line_break))
+}
+
 fn joined_quote(body: &BlockBody) -> bool {
-    matches!(
-        body,
-        BlockBody::Quote { blocks }
-            if matches!(blocks.as_slice(), [fell_core::compose::Block {
-                body: BlockBody::Paragraph { .. }, ..
-            }])
-    )
+    matches!(body, BlockBody::Quote { blocks }
+        if matches!(blocks.as_slice(), [block] if soft_paragraph(&block.body)))
+}
+
+fn inactive_rows(body: &BlockBody, count: usize) -> (StyledRow, usize) {
+    if soft_paragraph(body) || joined_quote(body) {
+        return (StyledRow::Joined, PARAGRAPH_LINES_PER_ITEM);
+    }
+    match body {
+        BlockBody::List { items, .. } if items.len() == count => (StyledRow::ParsedListItem, 1),
+        BlockBody::List { .. }
+        | BlockBody::Paragraph { .. }
+        | BlockBody::Quote { .. }
+        | BlockBody::Image { .. } => (StyledRow::ParsedBlock, count.max(1)),
+        _ => (StyledRow::Source, 1),
+    }
+}
+
+/// The original source for a styled renderer's hit targets. Child block
+/// offsets are local to the dequoted text, so quote recursion keeps a
+/// separate offset for each line and retains the original editor row.
+#[derive(Clone, Copy)]
+pub(super) struct StyledSource<'a> {
+    pub(super) lines: &'a [StyledLine<'a>],
+    pub(super) view: &'a gpui::WeakEntity<ComposeView>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StyledLine<'a> {
+    pub(super) text: &'a str,
+    original: &'a str,
+    row: usize,
+    offset: usize,
+}
+
+impl<'a> StyledLine<'a> {
+    fn from_source(lines: &'a [String], first: usize) -> Vec<Self> {
+        let mut offset = 0;
+        lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let row = Self {
+                    text: line,
+                    original: line,
+                    row: first + index,
+                    offset,
+                };
+                offset += line.len() + 1;
+                row
+            })
+            .collect()
+    }
+}
+
+impl<'a> StyledSource<'a> {
+    pub(super) fn dequoted(self) -> Vec<StyledLine<'a>> {
+        let mut offset = 0;
+        let mut rows = Vec::new();
+        for line in self.lines {
+            let text = line.text.strip_prefix('>').unwrap_or(line.text);
+            let text = text.strip_prefix(' ').unwrap_or(text);
+            if rows.is_empty() && text.is_empty() {
+                continue;
+            }
+            rows.push(StyledLine {
+                text,
+                offset,
+                ..*line
+            });
+            offset += text.len() + 1;
+        }
+        rows
+    }
+
+    pub(super) fn block(self, range: Option<(usize, usize)>) -> Option<Self> {
+        let (start, end) = range?;
+        let first = self.lines.partition_point(|row| row.offset < start);
+        let last = self.lines.partition_point(|row| row.offset < end);
+        Some(Self {
+            lines: &self.lines[first..last],
+            ..self
+        })
+    }
+
+    pub(super) fn clickable(self, element: gpui::Div, line: Option<&StyledLine<'_>>) -> gpui::Div {
+        match line {
+            Some(line) => {
+                let element = row_clicks(
+                    element.cursor_text(),
+                    self.view.clone(),
+                    line.row,
+                    line.original.to_owned(),
+                );
+                #[cfg(test)]
+                let element = element.debug_selector({
+                    let row = line.row;
+                    move || format!("compose-styled-source-{row}")
+                });
+                element
+            }
+            None => element,
+        }
+    }
+
+    pub(super) fn paragraph_lines(self) -> impl Iterator<Item = &'a StyledLine<'a>> {
+        self.lines.iter().enumerate().filter_map(|(index, line)| {
+            (index == 0
+                || fell_core::compose::hard_break_prefix(self.lines[index - 1].text).is_some())
+            .then_some(line)
+        })
+    }
 }
 
 struct Document {
@@ -374,22 +492,16 @@ impl BodyList {
                     previous_blank = true;
                 }
                 next_line = document.row(end.saturating_sub(1)) + 1;
+                let (inactive, mut chunk_size) = inactive_rows(&block.body, next_line - first);
+                let touched = edits
+                    .iter()
+                    .any(|(from, to, _, _)| start < *to && end > *from);
+                let edit_whole_block = inactive == StyledRow::ParsedBlock
+                    && (touched || caret.is_some_and(|row| (first..next_line).contains(&row)));
+                if edit_whole_block {
+                    chunk_size = chunk_size.min(PARAGRAPH_LINES_PER_ITEM);
+                }
                 let paragraph = matches!(block.body, BlockBody::Paragraph { .. });
-                let quoted = joined_quote(&block.body);
-                let image_rows = next_line - first;
-                let preview_image = matches!(block.body, BlockBody::Image { .. })
-                    && image_rows <= PARAGRAPH_LINES_PER_ITEM;
-                let chunk_size = if paragraph || quoted {
-                    PARAGRAPH_LINES_PER_ITEM
-                } else if preview_image {
-                    image_rows.max(1)
-                } else {
-                    1
-                };
-                let source = !(paragraph || quoted || preview_image)
-                    || edits
-                        .iter()
-                        .any(|(from, to, _, _)| start < *to && end > *from);
                 let body = Some(&block.body);
                 let gap = !rows.is_empty() && !previous_blank && !joins_previous(previous, body);
                 for chunk in (first..next_line).step_by(chunk_size) {
@@ -402,7 +514,14 @@ impl BodyList {
                         index,
                         first: chunk,
                         count,
-                        raw: source || has_caret && (count > 1 || !paragraph),
+                        display: if edit_whole_block
+                            || touched
+                            || has_caret && (count > 1 || !paragraph)
+                        {
+                            StyledRow::Source
+                        } else {
+                            inactive
+                        },
                         gap: gap && chunk == first,
                     });
                 }
@@ -639,14 +758,21 @@ impl BodyList {
                     index,
                     first,
                     count,
-                    raw,
+                    display,
                     gap,
                 } => {
                     let state = compose.body_list.state.borrow();
                     let document = state.document.as_ref().unwrap();
                     let block = &document.doc.blocks[index];
+                    let (start, end) = block.source.unwrap_or_default();
                     let paragraph = matches!(block.body, BlockBody::Paragraph { .. });
-                    let painted = if count == 1 && paragraph && !raw {
+                    let markup = Paint::compose(links, text_px);
+                    let painted = if count == 1
+                        && paragraph
+                        && !edits
+                            .iter()
+                            .any(|(from, to, _, _)| start < *to && end > *from)
+                    {
                         let paint = SourcePaint {
                             row: first,
                             ..paint
@@ -665,7 +791,7 @@ impl BodyList {
                             false,
                             &paint,
                         )
-                    } else if !raw && (paragraph || joined_quote(&block.body)) {
+                    } else if display == StyledRow::Joined {
                         let quoted = joined_quote(&block.body);
                         let (line, rows) = JoinedRows::paragraph(
                             &editor.lines[first..first + count],
@@ -696,8 +822,7 @@ impl BodyList {
                         } else {
                             row
                         }
-                    } else if raw {
-                        let (start, end) = block.source.unwrap_or_default();
+                    } else if display == StyledRow::Source {
                         let chunk_start = document.starts[first];
                         let chunk_end = document
                             .starts
@@ -730,17 +855,15 @@ impl BodyList {
                             &wrapped,
                         )
                     } else {
-                        row_clicks(
-                            render_block(
-                                block,
-                                &compose.folder,
-                                Paint::compose(links, text_px),
-                                colors,
-                            ),
-                            view.clone(),
-                            first,
-                            editor.lines[first].clone(),
-                        )
+                        let lines =
+                            StyledLine::from_source(&editor.lines[first..first + count], first);
+                        let source = StyledSource {
+                            lines: &lines,
+                            view: &view,
+                        };
+                        let item = (display == StyledRow::ParsedListItem)
+                            .then(|| first - document.row(start));
+                        render_parsed_row(block, &compose.folder, markup, colors, source, item)
                     };
                     painted.when(gap, |row| row.pt_2()).into_any_element()
                 }
@@ -797,6 +920,37 @@ impl BodyList {
                 .absolute()
                 .inset_0()
             }))
+    }
+}
+
+fn render_parsed_row(
+    block: &fell_core::compose::Block,
+    folder: &Path,
+    paint: Paint<'_>,
+    colors: Palette,
+    source: StyledSource<'_>,
+    item: Option<usize>,
+) -> gpui::Div {
+    if let (
+        BlockBody::List {
+            ordered,
+            start,
+            items,
+        },
+        Some(item),
+    ) = (&block.body, item)
+    {
+        let row = styled_list(paint).child(styled_list_item(
+            *ordered,
+            *start,
+            item,
+            &items[item],
+            paint,
+            colors,
+        ));
+        source.clickable(row, source.lines.first())
+    } else {
+        render_block_with_source(block, folder, paint, colors, Some(source))
     }
 }
 
@@ -888,6 +1042,149 @@ mod tests {
         assert_eq!(rows.position(6), (7, lines[0].as_str(), 6));
         assert_eq!(rows.position(16), (8, lines[1].as_str(), 2));
         assert_eq!(rows.position(23), (8, lines[1].as_str(), 9));
+    }
+
+    fn assert_parsed_rendering_matches_main(
+        body: &'static str,
+        block_index: usize,
+        source_override: Option<&'static str>,
+        markers: &[&'static str],
+        clickable_rows: &[&'static str],
+    ) {
+        struct Comparison {
+            body: &'static str,
+            block_index: usize,
+            source_override: Option<&'static str>,
+            viewport: bool,
+        }
+
+        impl gpui::Render for Comparison {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let doc = Document::new(self.body.into());
+                let block = &doc.doc.blocks[self.block_index];
+                let (start, end) = block.source.unwrap();
+                let source = self.source_override.unwrap_or(&self.body[start..end]);
+                let lines: Vec<_> = source.lines().map(str::to_owned).collect();
+                let colors = palette(ThemeKind::Dark);
+                let paint = Paint::compose(Links::Label, 15.);
+                let mut column = div().flex().flex_col();
+                if self.viewport {
+                    let (display, rows_per_item) = inactive_rows(&block.body, lines.len());
+                    assert!(matches!(
+                        display,
+                        StyledRow::ParsedBlock | StyledRow::ParsedListItem
+                    ));
+                    let view = gpui::WeakEntity::new_invalid();
+                    for (index, chunk) in lines.chunks(rows_per_item).enumerate() {
+                        let lines = StyledLine::from_source(chunk, index * rows_per_item);
+                        column = column.child(render_parsed_row(
+                            block,
+                            Path::new(""),
+                            paint,
+                            colors,
+                            StyledSource {
+                                lines: &lines,
+                                view: &view,
+                            },
+                            (display == StyledRow::ParsedListItem).then_some(index),
+                        ));
+                    }
+                } else {
+                    column = column.child(render_block(block, Path::new(""), paint, colors));
+                }
+                column
+                    .w(px(200.))
+                    .text_size(px(15.))
+                    .line_height(body_line_height(15.))
+                    .debug_selector(|| "style-parity".into())
+            }
+        }
+
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, _| Comparison {
+            body,
+            block_index,
+            source_override,
+            viewport: false,
+        });
+        let baseline = cx.debug_bounds("style-parity").unwrap();
+        let marker_bounds: Vec<_> = markers
+            .iter()
+            .map(|marker| cx.debug_bounds(marker).unwrap())
+            .collect();
+        view.update(cx, |view, cx| {
+            view.viewport = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("style-parity").unwrap(), baseline);
+        for (marker, expected) in markers.iter().zip(marker_bounds) {
+            assert_eq!(cx.debug_bounds(marker).unwrap(), expected);
+        }
+        for selector in clickable_rows {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+    }
+
+    #[test]
+    fn inactive_lists_keep_the_parsed_markers_after_a_continuation() {
+        assert_parsed_rendering_matches_main(
+            "7. First item with some continuation text.\n8. Second item.\n9. Third item.\n",
+            0,
+            Some(
+                "7. First item\n   with some continuation text.\n8. Second item.\n9. Third item.\n",
+            ),
+            &[
+                "compose-styled-marker-7.",
+                "compose-styled-marker-8.",
+                "compose-styled-marker-9.",
+            ],
+            &[
+                "compose-styled-source-0",
+                "compose-styled-source-2",
+                "compose-styled-source-3",
+            ],
+        );
+        assert_parsed_rendering_matches_main(
+            "7. First item.\n   Continuation.\n8. Second item.\n21. Third item.\n",
+            2,
+            None,
+            &["compose-styled-marker-8.", "compose-styled-marker-9."],
+            &["compose-styled-source-0", "compose-styled-source-1"],
+        );
+    }
+
+    #[test]
+    fn inactive_paragraphs_keep_sent_hard_breaks_in_the_shared_layout() {
+        for body in ["First  \n**Second.**\n", "First\\\n**Second.**\n"] {
+            let doc = markdown_to_doc(body);
+            assert!(
+                fell_core::compose::doc_to_html(&doc).contains("First<br><strong>Second.</strong>")
+            );
+            assert_parsed_rendering_matches_main(
+                body,
+                0,
+                None,
+                &[],
+                &["compose-styled-source-0", "compose-styled-source-1"],
+            );
+        }
+    }
+
+    #[test]
+    fn inactive_quotes_keep_reflow_and_lists_in_the_shared_layout() {
+        assert_parsed_rendering_matches_main(
+            "> A first paragraph long enough to wrap in a narrow window.\n> Its continuation stays in flow.\n>\n> The second paragraph comes before the list.\n> 3. Check the route.\n> 4. Confirm the date.\n",
+            0,
+            None,
+            &["compose-styled-marker-3.", "compose-styled-marker-4."],
+            &[
+                "compose-styled-source-0",
+                "compose-styled-source-3",
+                "compose-styled-source-4",
+                "compose-styled-source-5",
+            ],
+        );
     }
 
     #[test]

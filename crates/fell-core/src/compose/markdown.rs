@@ -56,11 +56,22 @@ pub enum BlockBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
     Text(String),
+    LineBreak,
     Em(Vec<Inline>),
     Strong(Vec<Inline>),
     Code(String),
     Link { text: String, href: String },
     Image { alt: String, src: String },
+}
+
+impl Inline {
+    pub fn has_line_break(&self) -> bool {
+        match self {
+            Self::LineBreak => true,
+            Self::Em(inner) | Self::Strong(inner) => inner.iter().any(Self::has_line_break),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -797,8 +808,20 @@ fn take_list(lines: &[SrcLine<'_>], start: usize) -> (Block, usize) {
     )
 }
 
+/// The content before an explicit Markdown hard break. This only applies
+/// when another source line continues the same paragraph.
+pub fn hard_break_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_end_matches(' ');
+    if line.len() - trimmed.len() >= 2 {
+        Some(trimmed)
+    } else if line.bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 == 1 {
+        line.strip_suffix('\\')
+    } else {
+        None
+    }
+}
+
 fn take_paragraph(lines: &[SrcLine<'_>], start: usize) -> (String, usize, usize) {
-    let mut text = lines[start].text.to_string();
     let mut index = start + 1;
     while index < lines.len() {
         let line = lines[index].text;
@@ -811,9 +834,23 @@ fn take_paragraph(lines: &[SrcLine<'_>], start: usize) -> (String, usize, usize)
         {
             break;
         }
-        text.push(' ');
-        text.push_str(line.trim());
         index += 1;
+    }
+    let mut text = String::new();
+    for (offset, line) in lines[start..index].iter().enumerate() {
+        let continues = start + offset + 1 < index;
+        let hard_break = continues && hard_break_prefix(line.text).is_some();
+        let content = if offset == 0 {
+            line.text
+        } else if hard_break {
+            line.text.trim_start()
+        } else {
+            line.text.trim()
+        };
+        text.push_str(content);
+        if continues {
+            text.push(if hard_break { '\n' } else { ' ' });
+        }
     }
     let end = lines[index - 1].end;
     (text, end, index)
@@ -830,6 +867,14 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
         }
     };
     while index < bytes.len() {
+        let escaped_break = bytes[index] == b'\\' && bytes.get(index + 1) == Some(&b'\n');
+        if escaped_break || bytes[index] == b'\n' {
+            buf.truncate(buf.trim_end_matches(' ').len());
+            flush(&mut buf, &mut out);
+            out.push(Inline::LineBreak);
+            index += 1 + usize::from(escaped_break);
+            continue;
+        }
         if bytes[index] == b'\\'
             && let Some(ch) = text[index + 1..]
                 .chars()
@@ -845,7 +890,7 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
         {
             flush(&mut buf, &mut out);
             let close = index + 1 + end;
-            out.push(Inline::Code(text[index + 1..close].to_string()));
+            out.push(Inline::Code(text[index + 1..close].replace('\n', " ")));
             index = close + 1;
             continue;
         }
@@ -1076,6 +1121,7 @@ fn inlines_html(inlines: &[Inline]) -> String {
     for inline in inlines {
         html.push_str(&match inline {
             Inline::Text(text) => escape(text),
+            Inline::LineBreak => "<br>".to_owned(),
             Inline::Em(inner) => format!("<em>{}</em>", inlines_html(inner)),
             Inline::Strong(inner) => format!("<strong>{}</strong>", inlines_html(inner)),
             Inline::Code(text) => format!(
@@ -1316,6 +1362,28 @@ mod tests {
         assert_eq!(covered.len(), "**bold** and [a](https://example.com)".len());
         assert!(spans.iter().any(|span| span.kind == StyleKind::Marker));
         assert!(spans.iter().any(|span| span.kind == StyleKind::Strong));
+    }
+
+    #[test]
+    fn outgoing_html_keeps_explicit_markdown_breaks_inside_paragraphs() {
+        for marker in ["  ", "\\"] {
+            let doc = markdown_to_doc(&format!("First{marker}\n**second**\nsoft\n"));
+            let [block] = doc.blocks.as_slice() else {
+                panic!("a hard break belongs to the same paragraph");
+            };
+            let BlockBody::Paragraph { inlines } = &block.body else {
+                panic!("expected paragraph");
+            };
+            assert!(matches!(inlines[1], Inline::LineBreak));
+            assert!(doc_to_html(&doc).contains("First<br><strong>second</strong> soft"));
+        }
+        let doc = markdown_to_doc("First\\\\\nsecond\n");
+        assert!(!doc_to_html(&doc).contains("<br>"));
+
+        let doc = markdown_to_doc("`code\\\ncontinuation`\n");
+        let html = doc_to_html(&doc);
+        assert!(!html.contains("<br>"));
+        assert!(html.contains("code\\ continuation</code>"));
     }
 
     #[test]

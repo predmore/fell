@@ -31,8 +31,8 @@ pub use hub::{
 pub(crate) use markdown::content_id as draft_content_id;
 pub(crate) use markdown::document_to_markdown;
 pub use markdown::{
-    Block, BlockBody, Inline, StyleKind, StyleSpan, StyledDoc, doc_to_html, html_to_doc,
-    is_heading, line_styles, list_marker, markdown_to_doc, verbatim_markdown,
+    Block, BlockBody, Inline, StyleKind, StyleSpan, StyledDoc, doc_to_html, hard_break_prefix,
+    html_to_doc, is_heading, line_styles, list_marker, markdown_to_doc, verbatim_markdown,
 };
 pub use merge::HunkKind;
 pub use mime::{Outgoing, ResolvedFile};
