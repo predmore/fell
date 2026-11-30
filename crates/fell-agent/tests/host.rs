@@ -677,6 +677,31 @@ fn shutdown_cancels_active_and_queued_turns() {
 }
 
 #[test]
+fn streams_while_the_harness_is_slow_to_read_stdin() {
+    isolated(
+        "streams_while_the_harness_is_slow_to_read_stdin",
+        true,
+        |root| {
+            let count = 128;
+            let fixture = Fixture::new(root, json!({"slow_input_burst": count}));
+            let (mut host, mut events) = fixture.start();
+            started(&mut events);
+            let turn = prompt(&mut host, &"p".repeat(2 * 1024 * 1024));
+            turn_started(&mut events, turn);
+            for _ in 0..count {
+                assert!(matches!(
+                    next(&mut events),
+                    HostEvent::MessageChunk { turn: actual, text } if actual == turn && text == "x"
+                ));
+            }
+            fs::write(fixture.script.with_extension("resume-stdin"), "").unwrap();
+            turn_ended(&mut events, turn, TurnEndReason::EndTurn);
+            clean_exit(&mut host, &mut events);
+        },
+    );
+}
+
+#[test]
 fn keeps_a_burst_of_small_chunks_for_a_slow_consumer() {
     isolated(
         "keeps_a_burst_of_small_chunks_for_a_slow_consumer",

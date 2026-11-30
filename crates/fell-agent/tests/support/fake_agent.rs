@@ -36,6 +36,7 @@ struct Script {
     wait_for_initialize: bool,
     wait_for_new: bool,
     startup_stderr: usize,
+    slow_input_burst: Option<usize>,
     ignore_term_and_eof: bool,
     grandchild: bool,
     term_notice: Option<PathBuf>,
@@ -181,11 +182,60 @@ fn run(
     if script.startup_stderr != 0 {
         write_stderr(script.startup_stderr);
     }
+    if let Some(count) = script.slow_input_burst {
+        slow_input(count, &script_path);
+        return Ok(());
+    }
     let result = async_io::block_on(serve(script, Arc::new(report), &script_path));
     if ignore_eof {
         park_forever();
     }
     result
+}
+
+fn slow_input(count: usize, script_path: &Path) {
+    let mut stdin = std::io::stdin().lock();
+    let request = read_rpc(&mut stdin);
+    assert_eq!(request["method"], "initialize");
+    write_rpc_result(&request, json!({"protocolVersion": 1}));
+    let request = read_rpc(&mut stdin);
+    assert_eq!(request["method"], "session/new");
+    write_rpc_result(&request, json!({"sessionId": SESSION_ID}));
+
+    // Read only a pipe buffer of a prompt that's much larger than the pipe.
+    // The test releases the rest of the read after receiving all the updates.
+    assert!(!stdin.fill_buf().unwrap().is_empty());
+    write_notifications(
+        count,
+        "session/update",
+        json!({
+            "sessionId": SESSION_ID,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "x"},
+            },
+        }),
+    )
+    .unwrap();
+    std::io::stdout().flush().unwrap();
+    async_io::block_on(wait_for_gate(&script_path.with_extension("resume-stdin")));
+    let request = read_rpc(&mut stdin);
+    assert_eq!(request["method"], "session/prompt");
+    write_rpc_result(&request, json!({"stopReason": "end_turn"}));
+    assert!(stdin.fill_buf().unwrap().is_empty());
+}
+
+fn read_rpc(stdin: &mut impl BufRead) -> Value {
+    let mut line = String::new();
+    stdin.read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+fn write_rpc_result(request: &Value, result: Value) {
+    println!(
+        "{}",
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+    );
 }
 
 #[allow(unsafe_code)]
