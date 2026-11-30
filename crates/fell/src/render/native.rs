@@ -183,6 +183,7 @@ pub(crate) struct RemoteImageFrame<'a> {
     pub prior: Option<&'a RemotePictures>,
     /// Fade of the loaded image, or of the blocked tile after revocation.
     pub progress: f32,
+    pub caption_opacity: u8,
     pub loading: bool,
     pub handoff: Option<&'a super::ImageHandoff>,
 }
@@ -4063,7 +4064,11 @@ fn remote_image_el(
         .then_some(state.pictures)
         .flatten()
         .and_then(|pictures| pictures.decoded.get(url));
-    let blocked_alpha = if allowed { 1. } else { state.progress };
+    let caption_alpha = if allowed {
+        f32::from(state.caption_opacity) / 255.
+    } else {
+        state.progress
+    };
     let progress = if state.prior.is_some_and(|prior| prior.contains(url)) {
         1.
     } else {
@@ -4125,7 +4130,7 @@ fn remote_image_el(
             .is_some_and(|(width, height)| summarizes_sized_image(width, height))
     {
         return layout
-            .prose(describe(caption().opacity(blocked_alpha), 0., 0.))
+            .prose(describe(caption().opacity(caption_alpha), 0., 0.))
             .into_any_element();
     }
 
@@ -4144,7 +4149,7 @@ fn remote_image_el(
         .or(reserved);
     let Some((width, height)) = size else {
         return layout
-            .prose(describe(caption().opacity(blocked_alpha), 0., 0.))
+            .prose(describe(caption().opacity(caption_alpha), 0., 0.))
             .into_any_element();
     };
     let wide = layout.reader.is_some_and(|reader| width > reader.measure);
@@ -4173,12 +4178,10 @@ fn remote_image_el(
         0.
     };
     let tile_height = drawn_height - caption_height;
-    let placeholder_alpha = if !allowed {
-        blocked_alpha
-    } else if picture.is_some() {
-        1. - progress
+    let placeholder_alpha = if picture.is_some() {
+        caption_alpha * (1. - progress)
     } else {
-        1.
+        caption_alpha
     };
     let mut caption = (drawn_height >= REMOTE_CAPTION_HEIGHT as f32 && placeholder_alpha > 0.)
         .then(|| {
@@ -5581,6 +5584,7 @@ mod decode_tests {
                                     pictures,
                                     prior: None,
                                     progress,
+                                    caption_opacity: u8::MAX,
                                     loading: false,
                                     handoff: None,
                                 },
@@ -5670,6 +5674,7 @@ mod decode_tests {
                                 pictures: allow_remote.then_some(&self.pictures),
                                 prior: None,
                                 progress,
+                                caption_opacity: u8::MAX,
                                 loading: false,
                                 handoff: None,
                             },

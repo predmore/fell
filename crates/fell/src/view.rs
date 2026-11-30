@@ -13634,9 +13634,9 @@ fn expanded_message(
                             fill,
                             index,
                             live: live.0,
-                            image_consent: frame
-                                .web_frame(&message.id)
-                                .is_some_and(|frame| frame.image_consent),
+                            image_consent: frame.web_frame(&message.id).is_some_and(|frame| {
+                                frame.image_consent && !frame.native_caption_is_blocked()
+                            }),
                         },
                         frame,
                         window,
