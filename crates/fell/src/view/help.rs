@@ -289,7 +289,7 @@ enum HelpRow {
 const SUB_ROW_INSET: f32 = 12.;
 
 /// The keys inside reader visual mode, which have no actions of their own.
-const VISUAL_MODE_KEYS: &str = "hjkl w b e 0 $ {} gg G ^d ^u  o V y";
+const VISUAL_MODE_KEYS: &str = "hjkl gj gk w b e 0 ^ $ g_ {} gg G ^d ^u  o v V gv y Y";
 
 fn help_rows(
     keymap: &Keymap,
@@ -304,7 +304,7 @@ fn help_rows(
                 (!keys.is_empty()).then_some(HelpRow::Action(action, keys))
             })
             .flat_map(|row| {
-                let mode = matches!(row, HelpRow::Action(Action::ReaderVisual, _))
+                let mode = matches!(row, HelpRow::Action(Action::ReselectText, _))
                     .then_some(HelpRow::Keys("In visual mode", VISUAL_MODE_KEYS));
                 std::iter::once(row).chain(mode)
             })

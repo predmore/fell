@@ -2322,6 +2322,16 @@ impl Session {
         match keymap::match_seq(&self.keymap, &seq) {
             SeqMatch::Action(action) => {
                 self.clear_chord();
+                // `V` selects whole lines of text in the reader, as in Vim,
+                // and a range of conversations in the list.
+                let action = if action == Action::Visual
+                    && seq.len() == 1
+                    && self.pane == Pane::Conversation
+                {
+                    Action::ReaderVisualLine
+                } else {
+                    action
+                };
                 let action_step = self.run(action, page_rows);
                 // Everything the action asked for, so a new Step field cannot
                 // be dropped here (sync_now was, so `space s` did nothing).
@@ -3590,7 +3600,10 @@ impl Session {
                 };
             }
             Action::CopySelection | Action::CopySenderAddress => self.count.clear(),
-            Action::ReaderVisual | Action::FocusLinks => {
+            Action::ReaderVisual
+            | Action::ReaderVisualLine
+            | Action::ReselectText
+            | Action::FocusLinks => {
                 self.count.clear();
                 self.leave_attachments();
                 if self.pane == Pane::List

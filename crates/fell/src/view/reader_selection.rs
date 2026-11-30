@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{Inbox, Overlay, Pane, key_from};
 use crate::keymap::{self, Action, KeyId, SeqMatch};
-use crate::render::{SelectionMove as Move, VisualKind};
+use crate::render::{SelectionMove as Move, VisualKind, VisualStart};
 
 /// Space kept between the visual head's line and the reader's edges.
 const REVEAL_MARGIN_PX: f32 = 48.;
@@ -35,7 +35,7 @@ impl Inbox {
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
         if stroke.key == "c" && modifiers.control && !modifiers.alt && !modifiers.platform {
-            self.visual_g = false;
+            self.visual_pending = VisualPending::None;
             return self.copy_reader_selection(cx);
         }
         if self.reader_selection.visual().is_some() && self.session.pane == Pane::Conversation {
@@ -324,11 +324,31 @@ pub(crate) fn menu_text(theme: &crate::theme::Theme, hovered: bool) -> (u32, u32
     (readable(label), readable(theme.dimmed))
 }
 
+/// A prefix typed in visual mode, waiting for the key that completes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum VisualPending {
+    #[default]
+    None,
+    /// `g`: `gg`, `gj`, `gk`, `g0`, `g$`, `g_` and `gv`.
+    G,
+}
+
+impl VisualPending {
+    /// The prefix as the status bar shows it while it waits.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::G => "g",
+        }
+    }
+}
+
 impl Inbox {
-    /// `v`: select text in the focused message from the keyboard.
-    pub(super) fn start_reader_visual(&mut self, cx: &mut Context<Self>) {
+    /// `v`, `V` or `gv`: select text in the focused message from the
+    /// keyboard.
+    pub(super) fn start_reader_visual(&mut self, start: VisualStart, cx: &mut Context<Self>) {
         self.visual_count = 0;
-        self.visual_g = false;
+        self.visual_pending = VisualPending::None;
         self.pending_visual = None;
         // From the list the reader is still opening: start once it shows
         // this thread's message.
@@ -338,19 +358,21 @@ impl Inbox {
             .get(self.session.message_cursor)
             .filter(|_| self.open_thread.is_some() && self.open_thread == self.session.cursor_id);
         let Some(message) = message else {
-            self.pending_visual = self.session.cursor_id.clone();
+            self.pending_visual = self.session.cursor_id.clone().map(|id| (id, start));
             cx.notify();
             return;
         };
         let viewport = self.conv_scroll.bounds();
-        let started = self.reader_selection.start_visual(&message.id, viewport);
+        let started = self
+            .reader_selection
+            .start_visual_as(&message.id, viewport, start);
         // A line the viewport cuts into, or a message scrolled out of view:
         // glide the start into view.
         if started && let Some(line) = self.reader_selection.head_line() {
             self.reveal_reader_line(line);
         }
         if !started {
-            let toast = self.visual_miss_toast();
+            let toast = self.visual_miss_toast(start);
             self.session.set_toast(toast);
             self.expire_action_notice(cx);
         }
@@ -374,14 +396,14 @@ impl Inbox {
             self.reader_selection.end_visual();
             cx.notify();
         }
-        let Some(thread) = self.pending_visual.as_ref() else {
+        let Some((thread, start)) = self.pending_visual.clone() else {
             return;
         };
-        if !reader_has_keys || Some(thread) != self.session.cursor_id.as_ref() {
+        if !reader_has_keys || Some(&thread) != self.session.cursor_id.as_ref() {
             self.pending_visual = None;
             return;
         }
-        let ready = self.open_thread.as_ref() == Some(thread)
+        let ready = self.open_thread.as_ref() == Some(&thread)
             && self.search_conversation_live()
             && self
                 .session
@@ -389,13 +411,17 @@ impl Inbox {
                 .get(self.session.message_cursor)
                 .is_some_and(|message| self.body_settled(message));
         if ready {
-            self.start_reader_visual(cx);
+            self.start_reader_visual(start, cx);
         }
     }
 
-    /// Why `v` found nothing to select: a message in the web view selects
-    /// in the native view (`w`); otherwise it has no text.
-    fn visual_miss_toast(&self) -> crate::model::Toast {
+    /// Why a start found nothing to select: a message in the web view
+    /// selects in the native view (`w`); otherwise it has no text, or `gv`
+    /// has no earlier selection.
+    fn visual_miss_toast(&self, start: VisualStart) -> crate::model::Toast {
+        if start == VisualStart::Reselect {
+            return crate::model::Toast::plain("No earlier selection in this conversation", false);
+        }
         // A selection is there but runs into web view text, which visual
         // mode can't walk: it stays, and the notice says why.
         if self.reader_selection.is_active() {
@@ -422,18 +448,20 @@ impl Inbox {
         }
     }
 
-    /// Say so when `v` found no text in its message once it was drawn.
+    /// Say so when a start found nothing to select once its message was
+    /// drawn.
     pub(super) fn report_visual_miss(&mut self, cx: &mut Context<Self>) {
-        if self.reader_selection.take_visual_missed() {
-            let toast = self.visual_miss_toast();
+        if let Some(start) = self.reader_selection.take_visual_missed() {
+            let toast = self.visual_miss_toast(start);
             self.session.set_toast(toast);
             self.expire_action_notice(cx);
             cx.notify();
         }
     }
 
-    /// Keys while visual mode is on: motions (with a count), `o`, `v` and
-    /// `V`, `y` to copy, `Esc` to leave. Reply keys, the leader, the
+    /// Keys while visual mode is on, in Vim's grammar: an optional count,
+    /// then a motion (some after a `g`), `o`, `v` and `V`, `gv`, `y` or `Y`
+    /// to copy, and `Esc` or `Ctrl-[` to leave. Reply keys, the leader, the
     /// palette and paging keep working; anything else is held so a stray
     /// key cannot act on the conversation.
     fn reader_visual_key(
@@ -442,9 +470,17 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // `gg`: the first `g` waits for the second; any other key drops it.
-        let g_pending = std::mem::take(&mut self.visual_g);
-        let Some(key) = key_from(&event.keystroke) else {
+        // A prefix waits for one more key; any key completes or drops it.
+        let pending = std::mem::take(&mut self.visual_pending);
+        let stroke = &event.keystroke;
+        let modifiers = stroke.modifiers;
+        let key = if stroke.key == "[" && modifiers.control && !modifiers.alt && !modifiers.platform
+        {
+            Some(KeyId::Escape)
+        } else {
+            key_from(stroke)
+        };
+        let Some(key) = key else {
             return true;
         };
         // The leader opens which-key as usual, whatever key it is.
@@ -452,31 +488,40 @@ impl Inbox {
             self.visual_count = 0;
             return false;
         }
+        let counted = (self.visual_count > 0).then_some(self.visual_count);
         let count = self.visual_count.max(1);
-        if key == KeyId::Char('g') {
-            if g_pending {
-                self.visual_count = 0;
-                if let Some(line) = self
-                    .reader_selection
-                    .visual_move(Move::MessageStart, 1, window)
-                {
-                    let card_top = self.reader_selection.group().and_then(|group| {
-                        let index = self
-                            .session
-                            .messages
-                            .iter()
-                            .position(|message| message.id == group.as_ref())?;
-                        self.conv_scroll
-                            .bounds_for_item(index + usize::from(self.conv_note_slot))
-                            .map(|card| card.top() + super::clamped_offset(&self.conv_scroll))
-                    });
-                    self.reveal_reader_line_with_top(line, card_top);
+        if pending == VisualPending::G {
+            self.visual_count = 0;
+            let motion = match key {
+                KeyId::Char('g') => {
+                    match counted {
+                        Some(line) => self.visual_motion(Move::ToLine, line, window),
+                        None => self.visual_to_message_start(window),
+                    }
+                    None
                 }
-                cx.notify();
-            } else {
-                self.visual_g = true;
-                cx.notify();
+                KeyId::Char('j') | KeyId::Down => Some(Move::ScreenDown),
+                KeyId::Char('k') | KeyId::Up => Some(Move::ScreenUp),
+                KeyId::Char('0') | KeyId::Home => Some(Move::ScreenLineStart),
+                KeyId::Char('$') | KeyId::End => Some(Move::ScreenLineEnd),
+                KeyId::Char('_') => Some(Move::LastNonBlank),
+                KeyId::Char('v') => {
+                    self.reselect_in_visual();
+                    None
+                }
+                // Another `g` sequence does nothing, as in Vim.
+                _ => None,
+            };
+            if let Some(motion) = motion {
+                self.visual_motion(motion, count, window);
             }
+            cx.notify();
+            return true;
+        }
+        if key == KeyId::Char('g') {
+            // The count waits with it, for `5gg` and `3gj`.
+            self.visual_pending = VisualPending::G;
+            cx.notify();
             return true;
         }
         // Half a page, as the reader pages: the head moves that far on
@@ -514,23 +559,29 @@ impl Inbox {
             KeyId::Char('j') | KeyId::Down => Some(Move::Down),
             KeyId::Char('k') | KeyId::Up => Some(Move::Up),
             KeyId::Char('0') | KeyId::Home => Some(Move::LineStart),
+            KeyId::Char('^') => Some(Move::FirstNonBlank),
             KeyId::Char('$') | KeyId::End => Some(Move::LineEnd),
             KeyId::Char('}') => Some(Move::ParagraphNext),
             KeyId::Char('{') => Some(Move::ParagraphBack),
             KeyId::Char('o') => Some(Move::SwapEnds),
+            KeyId::Char('G') if counted.is_some() => Some(Move::ToLine),
             KeyId::Char('G') => Some(Move::MessageEnd),
             _ => None,
         };
         self.visual_count = 0;
         if let Some(motion) = motion {
-            if let Some(line) = self.reader_selection.visual_move(motion, count, window) {
-                self.reveal_reader_line(line);
-            }
+            self.visual_motion(motion, count, window);
             cx.notify();
             return true;
         }
         match key {
             KeyId::Char('y') => {
+                self.copy_reader_selection(cx);
+                self.reader_selection.end_visual();
+            }
+            // `Y` copies the selection's whole lines, as Vim's does.
+            KeyId::Char('Y') => {
+                self.reader_selection.set_visual_kind(VisualKind::Line);
                 self.copy_reader_selection(cx);
                 self.reader_selection.end_visual();
             }
@@ -544,7 +595,7 @@ impl Inbox {
                 _ => self.reader_selection.set_visual_kind(VisualKind::Line),
             },
             // Replies, the palette, the leader and paging act as usual.
-            KeyId::Char('r' | 'R' | 'f' | ':')
+            KeyId::Char('r' | 'R' | ':')
             | KeyId::Ctrl(_)
             | KeyId::CtrlShiftP
             | KeyId::Space
@@ -553,6 +604,50 @@ impl Inbox {
         }
         cx.notify();
         true
+    }
+
+    /// Move the visual head and glide its line into view.
+    fn visual_motion(&mut self, motion: Move, count: usize, window: &mut Window) {
+        if let Some(line) = self.reader_selection.visual_move(motion, count, window) {
+            self.reveal_reader_line(line);
+        }
+    }
+
+    /// `gg`: the message's first character, with the card's top in view
+    /// too when both fit.
+    fn visual_to_message_start(&mut self, window: &mut Window) {
+        let Some(line) = self
+            .reader_selection
+            .visual_move(Move::MessageStart, 1, window)
+        else {
+            return;
+        };
+        let card_top = self.reader_selection.group().and_then(|group| {
+            let index = self
+                .session
+                .messages
+                .iter()
+                .position(|message| message.id == group.as_ref())?;
+            self.conv_scroll
+                .bounds_for_item(index + usize::from(self.conv_note_slot))
+                .map(|card| card.top() + super::clamped_offset(&self.conv_scroll))
+        });
+        self.reveal_reader_line_with_top(line, card_top);
+    }
+
+    /// `gv` in visual mode: swap with the selection visual mode last left.
+    fn reselect_in_visual(&mut self) {
+        let Some(group) = self.reader_selection.group() else {
+            return;
+        };
+        let viewport = self.conv_scroll.bounds();
+        if self
+            .reader_selection
+            .start_visual_as(group.as_ref(), viewport, VisualStart::Reselect)
+            && let Some(line) = self.reader_selection.head_line()
+        {
+            self.reveal_reader_line(line);
+        }
     }
 
     /// Scroll the conversation by `moved`, as far as the head moved, then

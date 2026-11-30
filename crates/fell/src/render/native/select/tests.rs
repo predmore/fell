@@ -834,24 +834,278 @@ fn visual_lines_keep_both_ends_when_they_swap() {
     assert_eq!(state.text().as_deref(), Some("Second line."));
 }
 
+/// The visual head's leaf and byte offset.
+fn head_of(state: &ReaderSelection) -> (usize, usize) {
+    let state = state.0.borrow();
+    state
+        .resolve(&state.current.as_ref().unwrap().head)
+        .unwrap()
+}
+
+/// The screen line the visual head is on, in its leaf.
+fn head_row(state: &ReaderSelection) -> usize {
+    let (at, offset) = head_of(state);
+    state.0.borrow().leaves[at].line_of(offset).0
+}
+
+fn redraw(window: &mut VisualTestContext) {
+    window.update(|window, cx| window.draw(cx).clear());
+}
+
 #[test]
-fn visual_lines_take_the_next_line_of_a_word_that_wraps() {
-    let (_app, mut window, state) = reader(&format!("<p>{}</p>", "a".repeat(400)));
-    window.simulate_resize(gpui::size(px(240.), px(600.)));
-    window.update(|window, cx| window.draw(cx).clear());
-    let second_end = {
-        let state = state.0.borrow();
-        let leaf = &state.leaves[0];
-        assert!(leaf.line_count() > 2);
-        // One unbroken word: each line starts where the last one ended.
-        assert_eq!(leaf.line_range(1).start, leaf.line_range(0).end);
-        leaf.line_range(1).end
-    };
+fn visual_lines_are_source_lines_whatever_the_width() {
+    // #506: `V` takes whole source lines, so what it copies does not
+    // depend on where the window wraps.
+    let long = "word ".repeat(60);
+    let long = long.trim_end();
+    let html = format!("<p>{long}<br>Second line.</p><p>Next paragraph.</p>");
+    for width in [240., 900.] {
+        let (_app, mut window, state) = reader(&html);
+        window.simulate_resize(gpui::size(px(width), px(900.)));
+        redraw(&mut window);
+        assert!(state.start_visual("message", whole()));
+        redraw(&mut window);
+        moved(&mut window, &state, Move::ScreenDown, 1);
+        state.set_visual_kind(VisualKind::Line);
+        assert_eq!(state.text().as_deref(), Some(long), "at {width} px");
+        moved(&mut window, &state, Move::Down, 1);
+        assert_eq!(
+            state.text().as_deref(),
+            Some(format!("{long}\nSecond line.").as_str())
+        );
+        moved(&mut window, &state, Move::Down, 1);
+        assert_eq!(
+            state.text().as_deref(),
+            Some(format!("{long}\nSecond line.\n\nNext paragraph.").as_str())
+        );
+    }
+}
+
+#[test]
+fn j_and_k_move_by_source_line_and_gj_and_gk_by_screen_line() {
+    let long = "word ".repeat(60);
+    let (_app, mut window, state) = reader(&format!(
+        "<p>{}</p><p>Second paragraph.</p>",
+        long.trim_end()
+    ));
+    window.simulate_resize(gpui::size(px(300.), px(900.)));
+    redraw(&mut window);
+    assert!(state.0.borrow().leaves[0].line_count() > 3);
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    redraw(&mut window);
+    moved(&mut window, &state, Move::ScreenDown, 2);
+    assert_eq!((head_of(&state).0, head_row(&state)), (0, 2));
+    moved(&mut window, &state, Move::ScreenUp, 1);
+    assert_eq!((head_of(&state).0, head_row(&state)), (0, 1));
+    // The whole wrapped paragraph is one source line, the first.
+    let before = head_of(&state);
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(head_of(&state), before, "nothing above: the head stays");
+    moved(&mut window, &state, Move::LineStart, 1);
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(head_of(&state), (1, 0));
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(head_of(&state), (0, 0));
+}
+
+#[test]
+fn j_and_k_keep_the_screen_row_and_column_within_wrapped_source_lines() {
+    // Vim keeps a column across a line that wraps: the same screen line
+    // within the source line, at the same x. A shorter line takes the head
+    // to its end, and the next long line gives the row back.
+    let long = "word ".repeat(60);
+    let long = long.trim_end();
+    let (_app, mut window, state) = reader(&format!("<pre>{long}\nshort\n{long}</pre>",));
+    window.simulate_resize(gpui::size(px(320.), px(900.)));
+    redraw(&mut window);
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::ScreenDown, 1);
+    moved(&mut window, &state, Move::Right, 2);
+    let (_, start) = head_of(&state);
+    let row = head_row(&state);
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(head_of(&state).1, long.len() + "\nshor".len());
+    moved(&mut window, &state, Move::Down, 1);
+    let (_, landed) = head_of(&state);
+    let second = long.len() + "\nshort\n".len();
+    assert_eq!(landed - second, start, "same row and column: {landed}");
+    assert_eq!(
+        head_row(&state) - state.0.borrow().leaves[0].line_of(second).0,
+        row
+    );
+    moved(&mut window, &state, Move::Up, 2);
+    assert_eq!(head_of(&state).1, start);
+}
+
+#[test]
+fn line_motions_follow_vim_within_the_source_line() {
+    let text = "  indented words here\nsecond";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    assert_eq!(state.leaf_texts(), [text]);
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::FirstNonBlank, 1);
+    assert_eq!(head_of(&state).1, 2);
+    moved(&mut window, &state, Move::LastNonBlank, 1);
+    assert_eq!(head_of(&state).1, text.find("here").unwrap() + 3);
+    moved(&mut window, &state, Move::LineStart, 1);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    assert_eq!(head_of(&state).1, text.find('\n').unwrap() - 1);
+    moved(&mut window, &state, Move::LineStart, 1);
+    assert_eq!(head_of(&state).1, 0);
+    // `2$`: the end of the next line.
+    moved(&mut window, &state, Move::LineEnd, 2);
+    assert_eq!(head_of(&state).1, text.len() - 1);
+    // After `$`, `k` keeps to line ends.
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(head_of(&state).1, text.find('\n').unwrap() - 1);
+}
+
+#[test]
+fn caret_and_g_underscore_skip_blanks_at_the_ends_of_a_line() {
+    // The mail pipeline trims trailing blanks, so this is the pure rule.
+    let text = " \t two words \u{a0}\nnext";
+    let line = source_line(text, 3);
+    assert_eq!(line, 0..text.find('\n').unwrap());
+    assert_eq!(visual::first_non_blank(text, line.clone()), 3);
+    let trimmed = text[line.clone()].trim_end().len();
+    assert_eq!(
+        visual::line_last(text, line.start..trimmed),
+        text.find("ds").unwrap() + 1
+    );
+    assert_eq!(visual::first_non_blank("   ", 0..3), 2);
+    assert_eq!(visual::line_last("", 0..0), 0);
+    // A break at the offset ends its line; a blank line is empty.
+    assert_eq!(source_line("ab\n\ncd", 2), 0..2);
+    assert_eq!(source_line("ab\n\ncd", 3), 3..3);
+    assert_eq!(source_line("ab\n\ncd", 4), 4..6);
+}
+
+#[test]
+fn a_line_number_goes_to_its_first_non_blank_character_across_elements() {
+    let (_app, mut window, state) =
+        reader("<p>One<br>Two</p><pre>  three\n\n  five</pre><p>Six</p>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::ToLine, 2);
+    assert_eq!(head_of(&state), (0, "One\n".len()));
+    moved(&mut window, &state, Move::ToLine, 3);
+    assert_eq!(head_of(&state), (1, 2));
+    // A blank line has no other character to stand on.
+    moved(&mut window, &state, Move::ToLine, 4);
+    assert_eq!(head_of(&state), (1, "  three\n".len()));
+    moved(&mut window, &state, Move::ToLine, 5);
+    assert_eq!(head_of(&state), (1, "  three\n\n  ".len()));
+    moved(&mut window, &state, Move::ToLine, 99);
+    assert_eq!(head_of(&state), (2, 0));
+    moved(&mut window, &state, Move::ToLine, 1);
+    assert_eq!(head_of(&state), (0, 0));
+}
+
+#[test]
+fn j_and_k_step_through_blank_lines_and_keep_whole_graphemes() {
+    // A skin tone and a flag are each one grapheme of two characters.
+    let text = "a 👍🏽 🇳🇿\n\ncafe\u{301}";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    assert_eq!(state.leaf_texts(), [text]);
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    assert_eq!(head_of(&state).1, text.find('🇳').unwrap());
+    assert_eq!(state.text().as_deref(), Some("a 👍🏽 🇳🇿"));
+    moved(&mut window, &state, Move::Left, 2);
+    assert_eq!(head_of(&state).1, text.find('👍').unwrap());
+    moved(&mut window, &state, Move::LineEnd, 1);
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(head_of(&state).1, text.find("\n\n").unwrap() + 1);
+    moved(&mut window, &state, Move::Down, 1);
+    // After `$`, the end of the line: the accented e, whole.
+    assert_eq!(head_of(&state).1, text.find("e\u{301}").unwrap());
+    assert!(state.text().unwrap().ends_with("cafe\u{301}"));
+}
+
+#[test]
+fn j_and_k_keep_the_column_in_right_to_left_lines() {
+    let (_app, mut window, state) = reader(r#"<p dir="rtl">שלום עולם יפה<br>אבגד הוזח טיכל</p>"#);
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::Right, 2);
+    let x = |state: &ReaderSelection, window: &mut VisualTestContext| {
+        let (at, offset) = head_of(state);
+        window.update(|window, _| {
+            let mut state = state.0.borrow_mut();
+            state.visual.as_mut().unwrap().goal_x = None;
+            state.goal_x(at, offset, window)
+        })
+    };
+    let before = x(&state, &mut window);
+    moved(&mut window, &state, Move::Down, 1);
+    let after = x(&state, &mut window);
+    assert!(head_of(&state).1 > "שלום עולם יפה".len());
+    assert!((after - before).abs() < px(12.), "{before:?} {after:?}");
+}
+
+#[test]
+fn gv_reselects_the_last_selection_and_swaps_with_it_in_visual_mode() {
+    let (_app, mut window, state) =
+        reader("<p>Ships on Monday from the harbour.</p><p>Second.</p>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::WordEnd, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    state.end_visual();
+    redraw(&mut window);
+    assert_eq!(state.text(), None);
+    assert!(state.start_visual_as("message", whole(), VisualStart::Reselect));
+    redraw(&mut window);
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    // In visual mode, `gv` swaps with the selection visual mode last left.
+    state.end_visual();
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
     state.set_visual_kind(VisualKind::Line);
     moved(&mut window, &state, Move::Down, 1);
-    assert_eq!(state.text().map(|text| text.len()), Some(second_end));
+    let lines = "Ships on Monday from the harbour.\n\nSecond.";
+    assert_eq!(state.text().as_deref(), Some(lines));
+    assert!(state.start_visual_as("message", whole(), VisualStart::Reselect));
+    redraw(&mut window);
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    assert!(state.start_visual_as("message", whole(), VisualStart::Reselect));
+    redraw(&mut window);
+    assert_eq!(state.visual(), Some(VisualKind::Line));
+    assert_eq!(state.text().as_deref(), Some(lines));
+}
+
+#[test]
+fn gv_with_nothing_to_reselect_is_a_miss() {
+    let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
+    assert!(!state.start_visual_as("message", whole(), VisualStart::Reselect));
+    // A click ends visual mode and `gv` brings the selection back.
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::WordEnd, 1);
+    let leaf = leaf_bounds(&state)[0];
+    click(
+        &mut window,
+        point(leaf.right() - px(2.), leaf.top() + px(4.)),
+        1,
+    );
+    assert_eq!(state.visual(), None);
+    assert!(state.start_visual_as("message", whole(), VisualStart::Reselect));
+    redraw(&mut window);
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+}
+
+#[test]
+fn v_from_the_start_selects_the_line_at_once() {
+    let (_app, mut window, state) = reader("<p>First line<br>second line</p>");
+    assert!(state.start_visual_as("message", whole(), VisualStart::Line));
+    redraw(&mut window);
+    assert_eq!(state.visual(), Some(VisualKind::Line));
+    assert_eq!(state.text().as_deref(), Some("First line"));
 }
 
 #[test]
@@ -973,7 +1227,7 @@ fn a_visual_start_before_the_text_is_drawn_waits_and_reports_a_miss() {
         window.draw(cx).clear();
     });
     assert_eq!(state.visual(), None);
-    assert!(!state.take_visual_missed());
+    assert!(state.take_visual_missed().is_none());
     shown.set(true);
     window.update(|window, cx| {
         window.refresh();
@@ -990,7 +1244,7 @@ fn a_visual_start_before_the_text_is_drawn_waits_and_reports_a_miss() {
             window.refresh();
             window.draw(cx).clear();
         });
-        misses += usize::from(state.take_visual_missed());
+        misses += usize::from(state.take_visual_missed().is_some());
     }
     assert_eq!(state.visual(), None);
     assert_eq!(misses, 1);
@@ -1069,7 +1323,7 @@ fn a_visual_start_on_a_message_with_no_text_is_a_miss_after_a_few_frames() {
             window.refresh();
             window.draw(cx).clear();
         });
-        missed |= state.take_visual_missed();
+        missed |= state.take_visual_missed().is_some();
     }
     assert!(missed);
     assert_eq!(state.visual(), None);
@@ -1151,7 +1405,7 @@ fn v_on_a_message_scrolled_out_of_view_starts_on_its_nearest_line() {
     assert!(state.start_visual("message", above));
     window.update(|window, cx| window.draw(cx).clear());
     assert_eq!(state.text().as_deref(), Some("F"));
-    assert!(!state.take_visual_missed());
+    assert!(state.take_visual_missed().is_none());
 }
 
 #[test]

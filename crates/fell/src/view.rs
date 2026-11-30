@@ -888,10 +888,12 @@ struct Inbox {
     reader_selection: crate::render::ReaderSelection,
     /// A count typed in reader visual mode, as in `3w`.
     visual_count: usize,
-    /// The thread a `v` from the list waits on, until its reader shows.
-    pending_visual: Option<String>,
-    /// A `g` typed in visual mode, waiting for the second of `gg`.
-    visual_g: bool,
+    /// The thread a `v` or `gv` from the list waits on, until its reader
+    /// shows, and which of them it was.
+    pending_visual: Option<(String, crate::render::VisualStart)>,
+    /// A prefix typed in visual mode, such as the `g` of `gg`, waiting for
+    /// the key that completes it.
+    visual_pending: reader_selection::VisualPending,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1196,7 +1198,7 @@ impl Inbox {
             reader_selection: crate::render::ReaderSelection::default(),
             visual_count: 0,
             pending_visual: None,
-            visual_g: false,
+            visual_pending: Default::default(),
             preview_padding: false,
             preview_laid_out: false,
             renderer_tail: None,
@@ -5838,11 +5840,17 @@ impl Inbox {
         {
             self.queue_link_focus(false);
         }
-        if step.action == Some(Action::ReaderVisual)
+        let visual_start = match step.action {
+            Some(Action::ReaderVisual) => Some(crate::render::VisualStart::Char),
+            Some(Action::ReaderVisualLine) => Some(crate::render::VisualStart::Line),
+            Some(Action::ReselectText) => Some(crate::render::VisualStart::Reselect),
+            _ => None,
+        };
+        if let Some(start) = visual_start
             && self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
         {
-            self.start_reader_visual(cx);
+            self.start_reader_visual(start, cx);
         }
         if step.action == Some(Action::CopySenderAddress) {
             self.copy_sender_address(cx);
@@ -7370,7 +7378,7 @@ impl Render for Inbox {
             crate::render::VisualKind::Line => "visual line",
         });
         status_labels.visual_count = self.visual_count;
-        status_labels.visual_g = self.visual_g;
+        status_labels.visual_prefix = self.visual_pending.label();
         status_labels.pan_focused = self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.web_mail.pan_focused();
@@ -15313,8 +15321,8 @@ struct StatusLabelsFrame {
     reader_visual: Option<&'static str>,
     /// A count typed in visual mode.
     visual_count: usize,
-    /// The first `g` of `gg`, typed in visual mode.
-    visual_g: bool,
+    /// A prefix typed in visual mode, such as the `g` of `gg`.
+    visual_prefix: &'static str,
     image_failure: Option<web_mail::ImageFailurePaint>,
     current: StatusLabel,
     outgoing: Option<(StatusLabel, f32)>,
@@ -15354,7 +15362,7 @@ impl StatusLabels {
             pan_focused: false,
             reader_visual: None,
             visual_count: 0,
-            visual_g: false,
+            visual_prefix: "",
             image_failure: None,
             current: next,
             count_fade: self
@@ -15445,13 +15453,15 @@ fn status_bar(
     } else {
         session.prefix_text()
     };
-    let count = if labels.reader_visual.is_some() && (labels.visual_count > 0 || labels.visual_g) {
+    let count = if labels.reader_visual.is_some()
+        && (labels.visual_count > 0 || !labels.visual_prefix.is_empty())
+    {
         let digits = if labels.visual_count > 0 {
             labels.visual_count.to_string()
         } else {
             String::new()
         };
-        format!("{digits}{} ", if labels.visual_g { "g" } else { "" })
+        format!("{digits}{} ", labels.visual_prefix)
     } else if session.count.is_empty() {
         String::new()
     } else {
@@ -19756,6 +19766,181 @@ mod tests {
             })
             .unwrap();
         assert!(app.read_from_clipboard().is_none());
+    }
+
+    /// The inbox with its latest message open in the reader, showing
+    /// `blocks` as plain text, and the reader holding the keys.
+    fn visual_reader(
+        blocks: &[&str],
+    ) -> (
+        gpui::TestAppContext,
+        gpui::WindowHandle<super::Inbox>,
+        String,
+    ) {
+        use super::{BodyBlock, Pane, Rich};
+
+        let (mut app, inbox) = pending_inbox();
+        let id = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = Rich::Plain;
+                message.body.blocks = blocks
+                    .iter()
+                    .map(|text| BodyBlock::Text((*text).into()))
+                    .collect();
+                let id = message.id.clone();
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                cx.notify();
+                id
+            })
+            .unwrap();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        handle
+            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        (app, inbox, id)
+    }
+
+    /// Type `keys`, one keystroke per character, drawing after each as the
+    /// app does. `^[` is `Ctrl-[`.
+    fn type_reader_keys(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        keys: &str,
+    ) {
+        let mut chars = keys.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let keystroke = if ch == '^' && chars.next_if_eq(&'[').is_some() {
+                Keystroke {
+                    modifiers: Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    },
+                    key: "[".into(),
+                    key_char: None,
+                }
+            } else if ch.is_ascii_alphabetic() {
+                stroke(
+                    &ch.to_ascii_lowercase().to_string(),
+                    &ch.to_string(),
+                    ch.is_ascii_uppercase(),
+                )
+            } else {
+                stroke(&ch.to_string(), &ch.to_string(), false)
+            };
+            inbox
+                .update(app, |inbox, window, cx| {
+                    inbox.on_key_down(
+                        &gpui::KeyDownEvent {
+                            keystroke,
+                            is_held: false,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            let handle: gpui::AnyWindowHandle = inbox.into();
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        }
+    }
+
+    fn clipboard_text(app: &gpui::TestAppContext) -> Option<String> {
+        app.read_from_clipboard()
+            .and_then(|clipboard| clipboard.text())
+    }
+
+    #[test]
+    fn reader_visual_keys_select_by_word_and_by_source_line() {
+        let (mut app, inbox, _) =
+            visual_reader(&["First line here\nSecond line", "Third paragraph."]);
+        type_reader_keys(&mut app, inbox, "vey");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("First"));
+        // `V` in the reader selects whole source lines; `j` adds the next.
+        type_reader_keys(&mut app, inbox, "Vjy");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("First line here\nSecond line")
+        );
+        // `Y` copies the selection's whole lines; `$` keeps to line ends.
+        type_reader_keys(&mut app, inbox, "vwY");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("First line here"));
+        type_reader_keys(&mut app, inbox, "v$jy");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("First line here\nSecond line")
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.reader_selection.visual(), None);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn reader_visual_prefixes_counts_and_gv_go_through_the_keymap() {
+        use crate::render::VisualKind;
+
+        let (mut app, inbox, _) = visual_reader(&["One\nTwo\nThree\nFour"]);
+        type_reader_keys(&mut app, inbox, "v3g");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.visual_count, 3);
+                assert_eq!(
+                    inbox.visual_pending,
+                    super::reader_selection::VisualPending::G
+                );
+                assert_eq!(inbox.visual_pending.label(), "g");
+            })
+            .unwrap();
+        // `3gg`: line 3. `^[` leaves, and `gv` in the reader brings it back.
+        type_reader_keys(&mut app, inbox, "g$");
+        let selected = "One\nTwo\nThree";
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.visual_pending, Default::default());
+                assert_eq!(inbox.reader_selection.text().as_deref(), Some(selected));
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "^[");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.reader_selection.visual(), None);
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "gv");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.reader_selection.visual(), Some(VisualKind::Char));
+                assert_eq!(inbox.reader_selection.text().as_deref(), Some(selected));
+            })
+            .unwrap();
+        // `2G`, then `y`.
+        type_reader_keys(&mut app, inbox, "2Gy");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("One\nT"));
+    }
+
+    #[test]
+    fn capital_v_in_the_list_still_selects_a_range_of_conversations() {
+        let (mut app, inbox, _) = visual_reader(&["Ships on Monday."]);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.pane = super::Pane::List;
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "V");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.session.visual);
+                assert_eq!(inbox.reader_selection.visual(), None);
+            })
+            .unwrap();
     }
 
     #[test]
