@@ -323,11 +323,14 @@ impl Session {
         )
     }
 
-    fn tools_list(&self, id: &Value) -> String {
+    fn tools_list(&mut self, id: &Value) -> String {
         let grant = match self.store.agent_grant(&self.account_id, &self.agent_id) {
             Ok(grant) => grant,
             Err(err) => return rpc_error(id, -32603, &err.to_string()),
         };
+        // The watcher compares against what the client was last told, so a
+        // scope turned on and off again between polls is still announced.
+        self.last_grant = Some(grant);
         let tools = tools::visible(&grant)
             .into_iter()
             .filter(|tool| !crate::tools::transmits(tool.name))
