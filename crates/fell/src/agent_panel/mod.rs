@@ -411,6 +411,29 @@ impl Panel {
         vec![Effect::Send { text, chips }]
     }
 
+    /// The queued block's "Send now", the mouse's steer: stop the running
+    /// turn, and the queue goes once it has stopped. Stop alone never sends.
+    pub fn send_now(&mut self) -> Vec<Effect> {
+        let Some(session) = self.session_mut() else {
+            return Vec::new();
+        };
+        if session.queue.is_none() {
+            return Vec::new();
+        }
+        if session.running() {
+            session.steering = true;
+            return vec![Effect::Cancel];
+        }
+        self.send_queue().into_iter().collect()
+    }
+
+    /// The queued block's ×.
+    pub fn drop_queue(&mut self) {
+        if let Some(session) = self.session_mut() {
+            session.queue = None;
+        }
+    }
+
     /// The queued block goes as one message (after a turn ends or the
     /// harness starts).
     pub fn send_queue(&mut self) -> Option<Effect> {

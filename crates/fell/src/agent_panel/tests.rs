@@ -545,3 +545,30 @@ fn opening_goes_to_a_state_card_when_one_shows_and_otherwise_the_prompt() {
         Outcome::Handled(vec![Effect::ChooseAnother])
     );
 }
+
+#[test]
+fn send_now_steers_the_queue_and_its_x_drops_it() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    type_text(&mut panel, "and Bo", now);
+    press(&mut panel, enter(), now);
+    assert!(panel.session().unwrap().queue.is_some());
+    // The mouse's steer: stop, and the queue goes once the turn stops.
+    assert_eq!(panel.send_now(), vec![Effect::Cancel]);
+    let follow = panel.session_mut().unwrap().apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(1),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    assert_eq!(follow, [Follow::SendQueue]);
+    // × drops what's queued, and Send now then has nothing to send.
+    start_turn(&mut panel, now);
+    type_text(&mut panel, "later", now);
+    press(&mut panel, enter(), now);
+    panel.drop_queue();
+    assert!(panel.session().unwrap().queue.is_none());
+    assert!(panel.send_now().is_empty());
+}

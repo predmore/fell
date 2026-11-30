@@ -496,19 +496,6 @@ impl Inbox {
         let Some(session) = self.session.agent_panel.session() else {
             return;
         };
-        let skips_prompts = |mode: &fell_agent::Mode| {
-            let text = format!("{} {}", mode.id.0, mode.name).to_lowercase();
-            [
-                "bypass",
-                "yolo",
-                "dangerous",
-                "full access",
-                "full-access",
-                "auto-approve",
-            ]
-            .iter()
-            .any(|word| text.contains(word))
-        };
         let modes: Vec<&fell_agent::Mode> = session
             .modes
             .iter()
@@ -1227,16 +1214,30 @@ impl Inbox {
         let text_px = |text: &str| text.chars().count() as f32 * char_px + 10.;
         const BUTTON_PX: f32 = 24.;
         let avail = width - SPLITTER_PX - 2. * PAD_PX;
-        let mode_name = panel.session().and_then(|session| {
+        let current_mode = panel.session().and_then(|session| {
             let id = session.mode.as_ref()?;
-            session
-                .modes
-                .iter()
-                .find(|mode| &mode.id == id)
-                .map(|mode| mode.name.clone())
+            session.modes.iter().find(|mode| &mode.id == id)
         });
-        // The name, its state, `+` and × always stay.
-        let fixed = text_px(&label) + state.map_or(0., text_px) + 2. * BUTTON_PX;
+        let mode_label = |name: &str| {
+            if name.to_lowercase().contains("mode") {
+                format!("{name} ·")
+            } else {
+                format!("{name} mode ·")
+            }
+        };
+        // A mode that skips the harness's permission prompts always shows,
+        // in the warning colour: Fell can only gate what the harness asks.
+        let bypass = current_mode
+            .filter(|mode| skips_prompts(mode))
+            .map(|mode| mode_label(&mode.name));
+        let mode_name = current_mode
+            .filter(|_| bypass.is_none())
+            .map(|mode| mode.name.clone());
+        // The name, its state, a bypassing mode, `+` and × always stay.
+        let fixed = text_px(&label)
+            + state.map_or(0., text_px)
+            + bypass.as_deref().map_or(0., text_px)
+            + 2. * BUTTON_PX;
         let scope_text = |short: bool| {
             self.agent_grant().map(|grant| {
                 let on: Vec<&str> = Control::SCOPES
@@ -1301,16 +1302,21 @@ impl Inbox {
                     .child(state)
             }))
             .child(div().flex_1().min_w_0())
+            .children(bypass.map(|mode| {
+                let tone =
+                    crate::theme::ensure_all(theme.draft_pending_mark, &[theme.background], 4.5);
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(rgb(tone))
+                    .child(mode)
+            }))
             .children(mode.map(|mode| {
                 div()
                     .flex_none()
                     .whitespace_nowrap()
                     .text_color(rgb(theme.dimmed))
-                    .child(if mode.to_lowercase().contains("mode") {
-                        format!("{mode} ·")
-                    } else {
-                        format!("{mode} mode ·")
-                    })
+                    .child(mode_label(&mode))
             }))
             .children(scopes.map(|scopes| {
                 div()
@@ -2222,6 +2228,22 @@ fn state_card(
     )
 }
 
+/// Whether a harness mode skips its own permission prompts, so outside-Fell
+/// tools run with no card. Matched by the words harnesses use for it.
+fn skips_prompts(mode: &fell_agent::Mode) -> bool {
+    let text = format!("{} {}", mode.id.0, mode.name).to_lowercase();
+    [
+        "bypass",
+        "yolo",
+        "dangerous",
+        "full access",
+        "full-access",
+        "auto-approve",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+}
+
 /// A card's keys, one phrase to a piece, so a narrow card wraps between
 /// "r checks again" and the next phrase rather than inside one.
 fn keys_line(theme: &Theme, keys: &str) -> gpui::Div {
@@ -2326,15 +2348,68 @@ fn prompt_area(
                 )
         }))
         .children(session.queue.as_ref().map(|queued| {
+            // "Send now" is the mouse's steer, so it shows only while a turn
+            // runs; otherwise the queue goes by itself once the harness is
+            // ready. × drops the queue.
+            let running = session.running();
+            let send_now = entity.clone();
+            let drop_queue = entity.clone();
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
                 .text_color(rgb(theme.dimmed))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(format!(
-                    "Queued · {}",
-                    queued.text.lines().next().unwrap_or_default()
-                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(format!(
+                            "Queued · {}",
+                            queued.text.lines().next().unwrap_or_default()
+                        )),
+                )
+                .when(running, |block| {
+                    block.child(
+                        div()
+                            .id("agent-send-now")
+                            .flex_none()
+                            .px(px(6.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgb(theme.foreground)))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                send_now.update(cx, |inbox, cx| {
+                                    let effects = inbox.session.agent_panel.send_now();
+                                    inbox.apply_agent_effects(effects, cx);
+                                    cx.notify();
+                                });
+                            })
+                            .child("Send now"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("agent-drop-queue")
+                        .flex_none()
+                        .px(px(4.))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgb(theme.foreground)))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            drop_queue.update(cx, |inbox, cx| {
+                                inbox.session.agent_panel.drop_queue();
+                                cx.notify();
+                            });
+                        })
+                        .child("×"),
+                )
         }))
         .child(
             div()
