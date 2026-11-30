@@ -218,6 +218,16 @@ pub struct Session {
     pub queue: Option<Queued>,
     /// The harness answered `initialize`; the start timeout no longer applies.
     pub initialized: bool,
+    /// Which launch this session belongs to; events from an older launch
+    /// of the same account are ignored.
+    pub generation: u64,
+    /// The running turn is being stopped to send the queue (a steer).
+    pub steering: bool,
+    /// Permission cards still waiting.
+    pending: usize,
+    /// The lowest item changed since the view last drew, so it re-measures
+    /// from there and nothing above.
+    changed_from: Option<usize>,
     /// Bumped on every change the view must redraw.
     pub revision: u64,
     matcher: FellMatcher,
@@ -262,9 +272,24 @@ impl Session {
             mode: None,
             queue: None,
             initialized: false,
+            generation: 0,
+            steering: false,
+            pending: 0,
+            changed_from: None,
             revision: 0,
             matcher,
         }
+    }
+
+    /// Mark item `index` (and everything after it) as changed.
+    pub fn touch(&mut self, index: usize) {
+        self.changed_from = Some(self.changed_from.map_or(index, |from| from.min(index)));
+        self.revision += 1;
+    }
+
+    /// The lowest changed item since the last call, if any.
+    pub fn take_changed(&mut self) -> Option<usize> {
+        self.changed_from.take()
     }
 
     pub fn running(&self) -> bool {
@@ -283,7 +308,7 @@ impl Session {
     }
 
     pub fn waiting(&self) -> bool {
-        self.waiting_cards().next().is_some()
+        self.pending > 0
     }
 
     /// Start timeout: call once a frame or from a timer.
@@ -301,12 +326,12 @@ impl Session {
 
     pub fn push_user(&mut self, text: String, chips: Vec<Chip>) {
         self.items.push(Item::User { text, chips });
-        self.revision += 1;
+        self.touch(self.items.len() - 1);
     }
 
     pub fn push_notice(&mut self, notice: Notice) {
         self.items.push(Item::Notice(notice));
-        self.revision += 1;
+        self.touch(self.items.len() - 1);
     }
 
     pub fn queue(&mut self, text: &str, chips: Vec<Chip>) {
@@ -317,20 +342,24 @@ impl Session {
     }
 
     pub fn mark_answered(&mut self, id: PermissionId, outcome: CardOutcome) {
-        for item in &mut self.items {
+        for (index, item) in self.items.iter_mut().enumerate().rev() {
             if let Item::Permission(card) = item
                 && card.id == id
                 && card.outcome.is_none()
             {
                 card.outcome = Some(outcome);
-                self.revision += 1;
+                self.pending = self.pending.saturating_sub(1);
+                self.touch(index);
                 return;
             }
         }
     }
 
     pub fn apply(&mut self, event: HostEvent, now: Instant) -> Vec<Follow> {
-        self.revision += 1;
+        // Anything an event changes is the last item or a new one, except a
+        // tool or plan update, a withdrawn card or an exit: those mark their
+        // own items.
+        self.touch(self.items.len().saturating_sub(1));
         let mut follow = Vec::new();
         match event {
             HostEvent::Started {
@@ -360,13 +389,13 @@ impl Session {
             }
             HostEvent::ToolCallUpdate(delta) => self.update_tool(delta),
             HostEvent::Plan(entries) => {
-                if let Some(Item::Plan(plan)) = self
+                if let Some(index) = self
                     .items
-                    .iter_mut()
-                    .rev()
-                    .find(|item| matches!(item, Item::Plan(_)))
+                    .iter()
+                    .rposition(|item| matches!(item, Item::Plan(_)))
                 {
-                    *plan = entries;
+                    self.items[index] = Item::Plan(entries);
+                    self.touch(index);
                 } else {
                     self.items.push(Item::Plan(entries));
                 }
@@ -393,6 +422,7 @@ impl Session {
                         options,
                         outcome: None,
                     }));
+                    self.pending += 1;
                     follow.push(Follow::Notify);
                 }
             }
@@ -403,6 +433,17 @@ impl Session {
                 if self.turn == Some(turn) {
                     self.turn = None;
                 }
+                // The queue goes when a turn ends on its own or is stopped to
+                // steer; a plain stop or a crash keeps it for the user.
+                let steering = std::mem::take(&mut self.steering);
+                let send_queue = match &reason {
+                    TurnEndReason::EndTurn
+                    | TurnEndReason::MaxTokens
+                    | TurnEndReason::MaxTurnRequests
+                    | TurnEndReason::Refusal => true,
+                    TurnEndReason::Cancelled => steering,
+                    TurnEndReason::Crashed | TurnEndReason::Error(_) => false,
+                };
                 match reason {
                     TurnEndReason::EndTurn
                     | TurnEndReason::MaxTokens
@@ -416,7 +457,7 @@ impl Session {
                     )),
                     TurnEndReason::Error(error) => self.push_notice(Notice::TurnFailed(error)),
                 }
-                if self.state.live() && self.queue.is_some() {
+                if send_queue && self.state.live() && self.queue.is_some() {
                     follow.push(Follow::SendQueue);
                 }
             }
@@ -425,13 +466,20 @@ impl Session {
                 stderr_tail,
             } => {
                 self.turn = None;
-                for item in &mut self.items {
+                self.steering = false;
+                let mut first = None;
+                for (index, item) in self.items.iter_mut().enumerate() {
                     if let Item::Permission(card) = item
                         && card.outcome.is_none()
                     {
                         card.outcome = Some(CardOutcome::Cancelled);
+                        first.get_or_insert(index);
                     }
                 }
+                if let Some(first) = first {
+                    self.touch(first);
+                }
+                self.pending = 0;
                 // A harness that asked for sign-in and quit stays on the
                 // sign-in card.
                 if !matches!(self.state, HostState::NeedsAuth(_)) {
@@ -526,23 +574,32 @@ impl Session {
         }));
     }
 
+    fn tool_index(&self, id: &str) -> Option<usize> {
+        self.items.iter().rposition(|item| match item {
+            Item::Tools(group) => group.calls.iter().any(|line| line.call.id == id),
+            _ => false,
+        })
+    }
+
     fn tool_mut(&mut self, id: &str) -> Option<&mut ToolLine> {
-        self.items.iter_mut().rev().find_map(|item| match item {
+        let index = self.tool_index(id)?;
+        self.touch(index);
+        match &mut self.items[index] {
             Item::Tools(group) => group.calls.iter_mut().find(|line| line.call.id == id),
             _ => None,
-        })
+        }
     }
 
     fn update_tool(&mut self, delta: ToolCallDelta) {
         let Some(line) = self.tool_mut(&delta.id) else {
             // Updates for a call the panel never saw (one behind a card):
             // update the card's call instead.
-            for item in self.items.iter_mut().rev() {
-                if let Item::Permission(card) = item
-                    && card.call.id == delta.id
-                {
+            if let Some(index) = self.items.iter().rposition(
+                |item| matches!(item, Item::Permission(card) if card.call.id == delta.id),
+            ) {
+                self.touch(index);
+                if let Item::Permission(card) = &mut self.items[index] {
                     patch(&mut card.call, delta);
-                    return;
                 }
             }
             return;

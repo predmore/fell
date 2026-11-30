@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use fell_agent::{
     AcpHost, AgentHost, ContextRef, ExitInfo, HostEvent, LaunchSpec, McpSource, PermissionKind,
@@ -156,11 +156,17 @@ fn plan() -> Plan {
 
 pub(super) struct AgentView {
     hosts: HashMap<String, AcpHost>,
+    /// Bumped for each launch; a stream's events count only for its own.
+    generation: u64,
     list: ListState,
     /// Account, item count and revision the list was measured for.
     synced: (String, usize, u64),
-    /// The items the list draws, copied once per revision.
-    items: Rc<Vec<Item>>,
+    /// The items the list draws: shared, and copied again only from the
+    /// first one that changed.
+    items: Rc<Vec<Rc<Item>>>,
+    /// Parsed markdown of agent replies, by item, with the text length it
+    /// was parsed at (replies only grow).
+    docs: Docs,
     pub pair: Pair,
     /// The panel's dragged width.
     pub width: Option<f32>,
@@ -174,10 +180,9 @@ pub(super) struct AgentView {
     launching: bool,
     stderr_open: bool,
     grants: HashMap<(String, String), AgentGrant>,
-    /// Where each waiting card was drawn and since when, for click arming.
-    card_rest: HashMap<u64, (f32, Instant)>,
-    /// The panel set `full_width` for the conversation-and-panel pair.
-    hid_list: bool,
+    /// Where each clickable card was painted and since when, for click
+    /// arming: a click counts once it has sat still for [`agent_panel::ARMING`].
+    rest: Rest,
     /// The mail panes sliding as the pair changes: where they start, in px.
     shift: Option<(Transition, f32)>,
 }
@@ -186,9 +191,11 @@ impl Default for AgentView {
     fn default() -> Self {
         Self {
             hosts: HashMap::new(),
+            generation: 0,
             list: ListState::new(0, ListAlignment::Bottom, px(400.)),
             synced: (String::new(), 0, 0),
             items: Rc::new(Vec::new()),
+            docs: Docs::default(),
             pair: Pair::default(),
             width: None,
             dragging: false,
@@ -199,8 +206,7 @@ impl Default for AgentView {
             launching: false,
             stderr_open: false,
             grants: HashMap::new(),
-            card_rest: HashMap::new(),
-            hid_list: false,
+            rest: Rest::default(),
             shift: None,
         }
     }
@@ -208,14 +214,43 @@ impl Default for AgentView {
 
 impl Drop for AgentView {
     fn drop(&mut self) {
-        // Every harness gets its grace period at once, before the window goes.
+        // Never block the window: each host's worker runs its grace period,
+        // and if Fell exits first the harness dies with it (parent-death
+        // signal).
         for host in self.hosts.values_mut() {
             host.shutdown();
         }
-        for host in self.hosts.values_mut() {
-            host.shutdown_and_wait(Duration::from_secs(4));
-        }
     }
+}
+
+type Docs = Rc<std::cell::RefCell<HashMap<usize, (usize, Rc<fell_render::StyledDocument>)>>>;
+
+/// Painted bounds of the panel's clickable cards, and since when.
+type Rest = Rc<std::cell::RefCell<HashMap<String, (gpui::Bounds<gpui::Pixels>, Instant)>>>;
+
+/// Records where a card is painted. A card that moves (a block above it
+/// grew, the prompt grew) starts its click arming again.
+fn rest_probe(rest: &Rest, key: String) -> impl IntoElement {
+    let rest = rest.clone();
+    gpui::canvas(
+        move |bounds, _, _| {
+            let mut map = rest.borrow_mut();
+            if map.get(&key).is_none_or(|(at, _)| *at != bounds) {
+                map.insert(key, (bounds, Instant::now()));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn rested(rest: &Rest, key: &str) -> bool {
+    rest.borrow()
+        .get(key)
+        .is_some_and(|(_, since)| since.elapsed() >= agent_panel::ARMING)
 }
 
 /// A panel key from a GPUI stroke.
@@ -307,12 +342,21 @@ impl Inbox {
         let Some(key) = panel_key(event, insert) else {
             return false;
         };
+        // A key held down from before can't answer a card or toggle a scope.
+        let on_card = matches!(
+            panel.cursor,
+            Some(Cursor::Item(_) | Cursor::Choice { .. } | Cursor::Access { .. })
+        );
+        if event.is_held && on_card && matches!(&key, Key::Enter { .. } | Key::Text(_)) {
+            return true;
+        }
         let context = self.agent_context();
         match self.session.agent_panel.key(key, &context, Instant::now()) {
             Outcome::Pass => false,
             Outcome::Dropped => true,
             Outcome::Handled(effects) => {
                 self.apply_agent_effects(effects, cx);
+                self.reveal_agent_cursor();
                 cx.notify();
                 let _ = window;
                 true
@@ -430,8 +474,59 @@ impl Inbox {
                     self.apply_step(step, before, cx);
                 }
                 Effect::FullWidth => self.session.agent_full = !self.session.agent_full,
-                Effect::FocusLink { .. } | Effect::PickMode => {}
+                Effect::PickMode => self.next_agent_mode(),
+                Effect::FocusLink { .. } => {}
             }
+        }
+    }
+
+    /// `Space a m` or a click on the mode: the next mode the harness offers.
+    /// Modes that skip the harness's permission prompts are left out here;
+    /// they need the picker's confirm, which isn't built yet.
+    fn next_agent_mode(&mut self) {
+        let account = self.account_id.as_str().to_owned();
+        let Some(session) = self.session.agent_panel.session() else {
+            return;
+        };
+        let skips_prompts = |mode: &fell_agent::Mode| {
+            let text = format!("{} {}", mode.id.0, mode.name).to_lowercase();
+            [
+                "bypass",
+                "yolo",
+                "dangerous",
+                "full access",
+                "full-access",
+                "auto-approve",
+            ]
+            .iter()
+            .any(|word| text.contains(word))
+        };
+        let modes: Vec<&fell_agent::Mode> = session
+            .modes
+            .iter()
+            .filter(|mode| !skips_prompts(mode))
+            .collect();
+        if modes.len() < 2 {
+            self.session
+                .show_toast("This harness has no other mode", false);
+            return;
+        }
+        let at = modes
+            .iter()
+            .position(|mode| Some(&mode.id) == session.mode.as_ref())
+            .map_or(0, |at| (at + 1) % modes.len());
+        let next = modes[at].id.clone();
+        if let Some(host) = self.agent.hosts.get_mut(&account) {
+            host.set_mode(next);
+        }
+    }
+
+    /// Keep the item the cursor moved to on screen.
+    fn reveal_agent_cursor(&mut self) {
+        if let Some(Cursor::Item(item) | Cursor::Choice { item, .. }) =
+            self.session.agent_panel.cursor
+        {
+            self.agent.list.scroll_to_reveal_item(item);
         }
     }
 
@@ -600,6 +695,9 @@ impl Inbox {
             .copied()
             .unwrap_or(AgentGrant::DISABLED);
         let mut session = self.new_agent_session(&harness, now);
+        self.agent.generation += 1;
+        let generation = self.agent.generation;
+        session.generation = generation;
         if !grant.enabled {
             session.items.push(Item::Access);
         }
@@ -631,7 +729,7 @@ impl Inbox {
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 let alive = this.update(cx, |inbox, cx| {
-                    inbox.agent_event(&events_account, event);
+                    inbox.agent_event(&events_account, generation, event);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -647,7 +745,9 @@ impl Inbox {
             let _ = this.update(cx, |inbox, cx| {
                 let now = Instant::now();
                 for session in &mut inbox.session.agent_panel.sessions {
-                    session.tick(now);
+                    if session.generation == generation {
+                        session.tick(now);
+                    }
                 }
                 cx.notify();
             });
@@ -673,15 +773,17 @@ impl Inbox {
         )
     }
 
-    fn agent_event(&mut self, account: &str, event: HostEvent) {
+    fn agent_event(&mut self, account: &str, generation: u64, event: HostEvent) {
         let now = Instant::now();
+        // An older launch's late events (an `Exited` after `+`) belong to
+        // no session on screen.
         let Some(session) = self
             .session
             .agent_panel
             .sessions
             .iter_mut()
             .rev()
-            .find(|session| session.account == account)
+            .find(|session| session.account == account && session.generation == generation)
         else {
             return;
         };
@@ -731,23 +833,17 @@ impl Inbox {
         list_slot: f32,
         now: Instant,
     ) {
-        let pair = matches!(arrangement, Arrangement::ConversationAgent { .. })
-            && self.session.pane == crate::present::Pane::Conversation;
-        let slide = |inbox: &mut Self, from: f32| {
-            inbox.agent.shift = inbox
+        let pair = matches!(arrangement, Arrangement::ConversationAgent { .. });
+        if pair != self.session.agent_pair {
+            self.session.agent_pair = pair;
+            // The conversation starts where it was drawn and slides to its
+            // new place.
+            let from = if pair { list_slot } else { -list_slot };
+            self.agent.shift = self
                 .motion
                 .motion
                 .start(motion::PANE, now)
                 .map(|transition| (transition, from));
-        };
-        if pair && !self.agent.hid_list && !self.session.full_width {
-            self.session.full_width = true;
-            self.agent.hid_list = true;
-            slide(self, list_slot);
-        } else if !pair && self.agent.hid_list {
-            self.agent.hid_list = false;
-            self.session.full_width = false;
-            slide(self, -list_slot);
         }
         if self
             .agent
@@ -793,7 +889,6 @@ impl Inbox {
         {
             self.agent.fade = None;
         }
-        self.track_agent_cards();
     }
 
     /// Whether the panel is still moving, so the window keeps drawing.
@@ -852,9 +947,10 @@ impl Inbox {
     }
 
     fn sync_list(&mut self) {
-        let Some(session) = self.session.agent_panel.session() else {
+        let Some(session) = self.session.agent_panel.session_mut() else {
             return;
         };
+        let changed = session.take_changed();
         let key = (
             session.account.clone(),
             session.items.len(),
@@ -865,15 +961,24 @@ impl Inbox {
         }
         let (old_account, old_len, _) = &self.agent.synced;
         let len = session.items.len();
-        if *old_account == session.account && len >= *old_len {
-            // The last item may be growing; it and anything new are measured
-            // again, nothing above them.
-            let from = old_len.saturating_sub(1);
+        let same = *old_account == session.account && self.agent.items.len() == *old_len;
+        if same && len >= *old_len {
+            // Re-copy and re-measure from the first changed item; nothing
+            // above it is touched.
+            let from = changed.unwrap_or(*old_len).min(*old_len).min(len);
+            let mut items: Vec<Rc<Item>> = self.agent.items[..from].to_vec();
+            items.extend(session.items[from..].iter().cloned().map(Rc::new));
             self.agent.list.splice(from..*old_len, len - from);
+            self.agent
+                .docs
+                .borrow_mut()
+                .retain(|index, _| *index < from);
+            self.agent.items = Rc::new(items);
         } else {
             self.agent.list.reset(len);
+            self.agent.docs.borrow_mut().clear();
+            self.agent.items = Rc::new(session.items.iter().cloned().map(Rc::new).collect());
         }
-        self.agent.items = Rc::new(session.items.clone());
         self.agent.synced = key;
     }
 
@@ -903,10 +1008,12 @@ impl Inbox {
                 let theme = theme.clone();
                 let entity = entity.clone();
                 let label = session.label.clone();
+                let rest = self.agent.rest.clone();
+                let docs = self.agent.docs.clone();
                 list(self.agent.list.clone(), move |ix, window, cx| {
                     render_item(
-                        &theme, &items, ix, cursor, armed, measure, &label, grant, &entity, window,
-                        cx,
+                        &theme, &items, ix, cursor, armed, measure, &label, grant, &entity, &rest,
+                        &docs, window, cx,
                     )
                 })
                 .flex_1()
@@ -981,7 +1088,15 @@ impl Inbox {
                     )
                     .child(header)
                     .when(panel.grants_open, |column| {
-                        column.child(access_rows(theme, None, cursor, armed, grant, &entity))
+                        column.child(access_rows(
+                            theme,
+                            None,
+                            cursor,
+                            armed,
+                            grant,
+                            &entity,
+                            &self.agent.rest,
+                        ))
                     })
                     .child(body)
                     .children(state_card)
@@ -1100,43 +1215,6 @@ impl Inbox {
                 inbox.session.close_agent_panel();
             }))
             .into_any_element()
-    }
-
-    /// Clicks on a card's options count only once the card has sat still
-    /// under the pointer for [`agent_panel::ARMING`].
-    fn agent_card_click_armed(&self, id: fell_agent::PermissionId) -> bool {
-        self.agent
-            .card_rest
-            .get(&id.0)
-            .is_some_and(|(_, since)| since.elapsed() >= agent_panel::ARMING)
-    }
-
-    /// Note where each waiting card is drawn; one that moved under the
-    /// pointer starts its click arming again.
-    fn track_agent_cards(&mut self) {
-        let now = Instant::now();
-        let Some(session) = self.session.agent_panel.session() else {
-            self.agent.card_rest.clear();
-            return;
-        };
-        let waiting: Vec<(usize, u64)> = session
-            .waiting_cards()
-            .map(|(index, card)| (index, card.id.0))
-            .collect();
-        self.agent
-            .card_rest
-            .retain(|id, _| waiting.iter().any(|(_, waiting)| waiting == id));
-        for (index, id) in waiting {
-            let top = self
-                .agent
-                .list
-                .bounds_for_item(index)
-                .map_or(f32::NAN, |bounds| f32::from(bounds.origin.y));
-            let entry = self.agent.card_rest.entry(id).or_insert((top, now));
-            if !(entry.0 - top).abs().lt(&0.5) {
-                *entry = (top, now);
-            }
-        }
     }
 
     /// The agent mark at the right end of the top line.
@@ -1268,7 +1346,7 @@ fn with_cursor_bar(theme: &Theme, on: bool, element: gpui::Div) -> gpui::Div {
 #[allow(clippy::too_many_arguments)]
 fn render_item(
     theme: &Theme,
-    items: &[Item],
+    items: &[Rc<Item>],
     ix: usize,
     cursor: Option<Cursor>,
     armed: bool,
@@ -1276,13 +1354,15 @@ fn render_item(
     label: &str,
     grant: AgentGrant,
     entity: &Entity<Inbox>,
+    rest: &Rest,
+    docs: &Docs,
     window: &mut Window,
     _cx: &mut App,
 ) -> AnyElement {
-    let Some(item) = items.get(ix) else {
+    let Some(item) = items.get(ix).map(|item| &**item) else {
         return div().into_any_element();
     };
-    let on = matches!(cursor, Some(Cursor::Item(item)) if item == ix);
+    let on = matches!(cursor, Some(Cursor::Item(at)) if at == ix);
     let body = match item {
         Item::User { text, chips } => div()
             .flex()
@@ -1304,7 +1384,19 @@ fn render_item(
                     .child(text.clone()),
             ),
         Item::Agent { text, .. } => {
-            let document = fell_render::markdown_to_document(text);
+            // Parsed once per length: a reply that stopped growing is never
+            // parsed again, and only the visible ones are parsed at all.
+            let document = {
+                let mut docs = docs.borrow_mut();
+                match docs.get(&ix) {
+                    Some((len, doc)) if *len == text.len() => doc.clone(),
+                    _ => {
+                        let doc = Rc::new(fell_render::markdown_to_document(text));
+                        docs.insert(ix, (text.len(), doc.clone()));
+                        doc
+                    }
+                }
+            };
             let palette = crate::mail_body::palette(theme);
             let mut style = window.text_style();
             style.font_size = px(theme.ui_px).into();
@@ -1373,9 +1465,9 @@ fn render_item(
                     .child(div().text_color(rgb(theme.dimmed)).child(mark))
                     .child(entry.content.clone())
             })),
-        Item::Permission(card) => permission_card(theme, card, ix, cursor, armed, entity),
+        Item::Permission(card) => permission_card(theme, card, ix, cursor, armed, entity, rest),
         Item::Notice(notice) => notice_line(theme, notice, label),
-        Item::Access => access_rows(theme, Some(ix), cursor, armed, grant, entity),
+        Item::Access => access_rows(theme, Some(ix), cursor, armed, grant, entity, rest),
     };
     let entity = entity.clone();
     div()
@@ -1501,7 +1593,9 @@ fn permission_card(
     cursor: Option<Cursor>,
     armed: bool,
     entity: &Entity<Inbox>,
+    rest: &Rest,
 ) -> gpui::Div {
+    let rest_key = format!("card:{}", card.id.0);
     if let Some(outcome) = &card.outcome {
         let line = match outcome {
             CardOutcome::Chosen(name) => format!("{} · {name}", card.call.title),
@@ -1539,13 +1633,22 @@ fn permission_card(
                         .child(kind_word(card.call.kind)),
                 ),
         )
-        // The harness's words, as plain text.
+        // The harness's words and input, as plain text.
         .child(div().child(card.call.title.clone()))
+        .children(input_line(&card.call).map(|input| {
+            div()
+                .text_size(px(theme.mono_px))
+                .font_family_opt(theme.mono_family.clone())
+                .text_color(rgb(theme.dimmed))
+                .child(input)
+        }))
         .child(
             div()
+                .relative()
                 .flex()
                 .flex_col()
                 .opacity(if waiting { 0.45 } else { 1.0 })
+                .child(rest_probe(rest, rest_key.clone()))
                 .children(card.options.iter().enumerate().map(|(row, option)| {
                     let key = match option.kind {
                         PermissionKind::AllowOnce => Some("y"),
@@ -1555,6 +1658,8 @@ fn permission_card(
                     let id = card.id;
                     let choice = option.id.clone();
                     let entity = entity.clone();
+                    let rest = rest.clone();
+                    let rest_key = rest_key.clone();
                     div()
                         .id(("agent-choice", row))
                         .flex()
@@ -1572,7 +1677,7 @@ fn permission_card(
                             cx.stop_propagation();
                             let choice = choice.clone();
                             entity.update(cx, |inbox, cx| {
-                                if inbox.agent_card_click_armed(id) {
+                                if rested(&rest, &rest_key) {
                                     let effects = inbox.session.agent_panel.answer_click(
                                         id,
                                         choice,
@@ -1595,6 +1700,22 @@ fn permission_card(
                     )
                 }),
         )
+}
+
+/// A permission request's input in one bounded line: the command or path
+/// when the harness gives one, else its JSON.
+fn input_line(call: &ToolCallInfo) -> Option<String> {
+    let input = call.raw_input.as_ref()?;
+    let text = ["command", "cmd", "path", "file_path", "url"]
+        .iter()
+        .find_map(|key| input.get(*key))
+        .map(|value| match value {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_else(|| input.to_string());
+    let text: String = text.chars().take(300).collect();
+    (!text.is_empty() && text != call.title).then_some(text)
 }
 
 fn kind_word(kind: ToolKind) -> &'static str {
@@ -1645,7 +1766,9 @@ fn access_rows(
     armed: bool,
     grant: AgentGrant,
     entity: &Entity<Inbox>,
+    rest: &Rest,
 ) -> gpui::Div {
+    let rest_key = format!("access:{item:?}");
     let here = |row: usize| matches!(cursor, Some(Cursor::Access { item: at, row: on }) if at == item && on == row);
     let waiting = !armed && (0..ACCESS_ROWS.len()).any(here);
     div()
@@ -1665,13 +1788,17 @@ fn access_rows(
         })
         .child(
             div()
+                .relative()
                 .flex()
                 .flex_col()
                 .opacity(if waiting { 0.45 } else { 1.0 })
+                .child(rest_probe(rest, rest_key.clone()))
                 .children(ACCESS_ROWS.iter().enumerate().map(|(row, control)| {
                     let on = control.scope(grant) == Some(true);
                     let control = *control;
                     let entity = entity.clone();
+                    let rest = rest.clone();
+                    let rest_key = rest_key.clone();
                     div()
                         .id(("agent-access", row))
                         .flex()
@@ -1687,6 +1814,11 @@ fn access_rows(
                         })
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
+                            // A grant is a click that sat still long enough
+                            // to be meant, like a card's.
+                            if !rested(&rest, &rest_key) {
+                                return;
+                            }
                             entity.update(cx, |inbox, cx| {
                                 inbox.toggle_agent_scope(control, cx);
                                 cx.notify();

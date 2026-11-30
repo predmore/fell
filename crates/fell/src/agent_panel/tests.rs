@@ -427,3 +427,81 @@ fn with_no_harness_the_list_takes_the_cursor_and_there_is_no_prompt() {
     // `i` has no prompt to go to.
     assert_eq!(panel.key(text("i"), &context, now), Outcome::Pass);
 }
+
+#[test]
+fn stopping_keeps_the_queue_and_steering_sends_it() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    type_text(&mut panel, "and Bo", now);
+    press(&mut panel, enter(), now);
+    // Stop from the transcript: the queue stays.
+    press(&mut panel, Key::Escape, now);
+    panel
+        .session_mut()
+        .unwrap()
+        .push_user("x".into(), Vec::new());
+    press(&mut panel, text("k"), now);
+    assert_eq!(
+        press(&mut panel, Key::Ctrl('c'), now),
+        Outcome::Handled(vec![Effect::Cancel])
+    );
+    let follow = panel.session_mut().unwrap().apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(1),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    assert!(follow.is_empty());
+    assert!(panel.session().unwrap().queue.is_some());
+    // A steer (Ctrl-Enter on an empty prompt) sends it once the turn stops.
+    start_turn(&mut panel, now);
+    press(&mut panel, text("i"), now);
+    press(
+        &mut panel,
+        Key::Enter {
+            shift: false,
+            ctrl: true,
+        },
+        now,
+    );
+    let follow = panel.session_mut().unwrap().apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(1),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    assert_eq!(follow, [Follow::SendQueue]);
+}
+
+#[test]
+fn coming_back_to_a_card_arms_it_again() {
+    let start = Instant::now();
+    let mut panel = ready_panel(start);
+    shell_card(&mut panel, start);
+    press(&mut panel, Key::Alt('k'), start);
+    // Leave and come back long after: the card isn't armed on arrival.
+    let later = start + Duration::from_secs(10);
+    panel.enter(later);
+    assert_eq!(panel.cursor, Some(Cursor::Item(0)));
+    assert_eq!(press(&mut panel, text("y"), later), Outcome::done());
+    assert!(panel.session().unwrap().waiting());
+}
+
+#[test]
+fn a_cancelled_card_no_longer_waits() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    shell_card(&mut panel, now);
+    assert!(panel.waiting());
+    panel.session_mut().unwrap().apply(
+        HostEvent::Exited {
+            status: fell_agent::ExitInfo::Code(1),
+            stderr_tail: String::new(),
+        },
+        now,
+    );
+    assert!(!panel.waiting());
+}

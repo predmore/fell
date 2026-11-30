@@ -239,6 +239,7 @@ impl Panel {
     /// with the prompt in insert mode, or on what needs the user.
     pub fn open_from_closed(&mut self, now: Instant) {
         self.open = true;
+        self.arrived = Some(now);
         if let Some(card) = self.waiting_card() {
             self.prompt.normal_mode();
             self.place(Cursor::Item(card), now);
@@ -253,6 +254,8 @@ impl Panel {
     /// A pane key or `Space a p` on an open panel: back where the cursor
     /// was, in normal mode, unless a card waits.
     pub fn enter(&mut self, now: Instant) {
+        // Coming back never finds a card already armed.
+        self.arrived = Some(now);
         self.prompt.normal_mode();
         if let Some(card) = self.waiting_card() {
             self.place(Cursor::Item(card), now);
@@ -380,7 +383,11 @@ impl Panel {
         };
         let busy = session.running() || !matches!(session.state, HostState::Ready);
         if steer && session.running() {
-            session.queue(&text, chips);
+            // Stop the turn; whatever is typed or queued goes as a steer.
+            if !text.trim().is_empty() {
+                session.queue(&text, chips);
+            }
+            session.steering = session.queue.is_some();
             return vec![Effect::Cancel];
         }
         if busy {
@@ -586,7 +593,7 @@ impl Panel {
             _ => false,
         };
         if changed {
-            session.revision += 1;
+            session.touch(index);
         }
         changed
     }
@@ -725,7 +732,7 @@ impl Panel {
             Some(Item::Thought { expanded, .. }) => *expanded = !*expanded,
             _ => return,
         }
-        session.revision += 1;
+        session.touch(index);
     }
 
     fn answer(&mut self, id: PermissionId, option: Option<OptionId>, now: Instant) -> Vec<Effect> {

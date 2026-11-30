@@ -5745,8 +5745,12 @@ impl Inbox {
         let page = self.page_rows();
         // `U` and `s` say what they did only when the row is not on screen.
         let width = f32::from(window.viewport_size().width);
-        let (show_list, _) =
-            present::visible_panes(width, self.session.pane, self.session.full_width);
+        let (show_list, _) = present::visible_panes(
+            width,
+            self.session.pane,
+            self.session.full_width,
+            self.session.agent_pair,
+        );
         self.session.rows_in_view = if show_list {
             self.whole_rows_in_view()
         } else {
@@ -5832,11 +5836,15 @@ impl Inbox {
 
     fn apply_step_with_input(
         &mut self,
-        step: Step,
+        mut step: Step,
         before: StepBefore,
         confirmed_with_enter: bool,
         cx: &mut Context<Self>,
     ) {
+        let agent = std::mem::take(&mut step.agent);
+        if !agent.is_empty() {
+            self.apply_agent_effects(agent, cx);
+        }
         let StepBefore {
             message: message_before,
             thread: thread_before,
@@ -6874,7 +6882,12 @@ impl Render for Inbox {
         if self.agent_animating(now) {
             window.request_animation_frame();
         }
-        let panes = present::visible_panes(width, self.session.pane, self.session.full_width);
+        let panes = present::visible_panes(
+            width,
+            self.session.pane,
+            self.session.full_width,
+            self.session.agent_pair,
+        );
         let picker_exiting = self.motion.motion.enabled()
             && self.session.search.is_none()
             && self
@@ -8302,7 +8315,8 @@ fn shell(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::Stateful<gpui::Div> {
-    let (show_list, show_conv) = present::visible_panes(width, session.pane, session.full_width);
+    let (show_list, show_conv) =
+        present::visible_panes(width, session.pane, session.full_width, session.agent_pair);
     let beside = show_conv && width >= present::NARROW_WIDTH;
     let list_entry = motion.pane_entry(Pane::List, now);
     let conv_entry = motion.pane_entry(Pane::Conversation, now);
