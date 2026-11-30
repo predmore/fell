@@ -531,7 +531,11 @@ impl Inbox {
         let Some(key) = key else {
             // A dead key composing the character a find or an object
             // waits for: keep waiting.
-            if matches!(pending, VisualPending::Find { .. }) && event.keystroke.key_char.is_none() {
+            if matches!(
+                pending,
+                VisualPending::Find { .. } | VisualPending::Object { .. }
+            ) && event.keystroke.key_char.is_none()
+            {
                 self.visual_pending = pending;
                 return true;
             }
@@ -571,20 +575,29 @@ impl Inbox {
         }
         // `i` or `a` then the object: `iw`, `a(`, `i"` and the rest.
         if let VisualPending::Object { around } = pending {
-            let count = std::mem::take(&mut self.visual_count).max(1);
             let object = typed_char(event)
                 .or(match key {
                     KeyId::Char(ch) => Some(ch),
                     _ => None,
                 })
                 .and_then(SelectionObject::from_key);
-            if let Some(object) = object
-                && let Some(line) = self.reader_selection.visual_object(object, around, count)
-            {
-                self.reveal_reader_line(line);
+            if let Some(object) = object {
+                let count = std::mem::take(&mut self.visual_count).max(1);
+                if let Some(line) = self.reader_selection.visual_object(object, around, count) {
+                    self.reveal_reader_line(line);
+                }
+                cx.notify();
+                return true;
             }
-            cx.notify();
-            return true;
+            // The leader, the palette and Ctrl keys (paging) drop the prefix
+            // and act as usual; any other key just drops it.
+            let passes = key == self.session.keymap.leader
+                || matches!(key, KeyId::Char(':') | KeyId::CtrlShiftP | KeyId::Ctrl(_));
+            if !passes {
+                self.visual_count = 0;
+                cx.notify();
+                return true;
+            }
         }
         // The leader opens which-key as usual, whatever key it is.
         if key == self.session.keymap.leader {

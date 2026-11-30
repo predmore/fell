@@ -1505,13 +1505,11 @@ fn quote_objects_take_straight_and_curly_quotes_on_the_line() {
     place(&mut window, &state, 0, "She said “me".len());
     object(&mut window, &state, '"', false, 1);
     assert_eq!(state.text().as_deref(), Some("meet at the pier"));
-    // Again: with the quotes.
+    // Again: with the quotes, and no blanks, as Vim's repeated `i"`.
     object(&mut window, &state, '"', false, 1);
-    assert_eq!(state.text().as_deref(), Some("“meet at the pier” "));
-    state.end_visual();
-    assert!(state.start_visual("message", whole()));
-    redraw(&mut window);
+    assert_eq!(state.text().as_deref(), Some("“meet at the pier”"));
     // Before the quotes: the first pair after the head.
+    place(&mut window, &state, 0, 0);
     object(&mut window, &state, '"', true, 1);
     assert_eq!(state.text().as_deref(), Some("“meet at the pier” "));
 }
@@ -1605,6 +1603,63 @@ fn a_motion_that_cannot_move_keeps_the_line_end_column() {
     // `k` still keeps to the line's end after `$`, not the column of "c".
     moved(&mut window, &state, Move::Up, 1);
     assert_eq!(head_of(&state).1, text.find('\n').unwrap() - 1);
+}
+
+#[test]
+fn objects_follow_vim_in_direction_units_and_kind() {
+    // `$v4h2iw` extends back by a blank and a word.
+    let text = "one two three";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    place(&mut window, &state, 0, text.len() - 1);
+    moved(&mut window, &state, Move::Left, 4);
+    object(&mut window, &state, 'w', false, 2);
+    assert_eq!(state.text().as_deref(), Some("two three"));
+    // `Viw` is characterwise.
+    place(&mut window, &state, 0, 1);
+    state.set_visual_kind(VisualKind::Line);
+    object(&mut window, &state, 'w', false, 1);
+    assert_eq!(state.visual(), Some(VisualKind::Char));
+    assert_eq!(state.text().as_deref(), Some("one"));
+    // `isis` steps over the blanks between sentences.
+    let text = "One. Two. Three.";
+    let (_app, mut window, state) = reader(&format!("<p>{text}</p>"));
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, 's', false, 1);
+    object(&mut window, &state, 's', false, 1);
+    assert_eq!(state.text().as_deref(), Some("One. "));
+    // `ipip` adds the blank line after the paragraph.
+    let (_app, mut window, state) = reader("<pre>one\ntwo\n\nthree</pre>");
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, 'p', false, 1);
+    object(&mut window, &state, 'p', false, 1);
+    assert_eq!(state.text().as_deref(), Some("one\ntwo\n"));
+    // An empty pair has nothing inside: no object.
+    let (_app, mut window, state) = reader("<pre>(())</pre>");
+    place(&mut window, &state, 0, 1);
+    object(&mut window, &state, '(', false, 1);
+    assert_eq!(state.text().as_deref(), Some("("));
+    // A contraction before the quotes does not throw off the pair, and a
+    // count takes the quotes.
+    let text = "it's 'hi' now.";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    place(&mut window, &state, 0, text.find("hi").unwrap());
+    object(&mut window, &state, '\'', false, 1);
+    assert_eq!(state.text().as_deref(), Some("hi"));
+    place(&mut window, &state, 0, text.find("hi").unwrap());
+    object(&mut window, &state, '\'', false, 2);
+    assert_eq!(state.text().as_deref(), Some("'hi'"));
+}
+
+#[test]
+fn counted_sentences_scan_their_element_once() {
+    let text = "Word. ".repeat(20_000);
+    let (_app, mut window, state) = reader(&format!("<p>{}</p>", text.trim_end()));
+    place(&mut window, &state, 0, 0);
+    object(&mut window, &state, 's', true, 10_000);
+    assert_eq!(
+        state.text().map(|text| text.len()),
+        Some(10_000 * "Word. ".len())
+    );
 }
 
 #[test]

@@ -96,8 +96,9 @@ pub(super) fn word_stops(
     })
 }
 
-/// The word (or WORD) at `offset` for `iw`, or its run of blanks, as a
-/// range of whole graphemes.
+/// The word (or WORD) at `offset`, or its run of blanks, as a range of
+/// whole graphemes.
+#[cfg(test)]
 pub(super) fn word_run(text: &str, offset: usize, big: bool) -> Range<usize> {
     let class_at = |at: usize| {
         text[at..]
@@ -138,59 +139,177 @@ pub(super) fn word_run(text: &str, offset: usize, big: bool) -> Range<usize> {
     start..end
 }
 
-/// `iw`/`aw` (or `iW`/`aW`) from `offset`: `count` words or runs of blanks
-/// each for `iw`; for `aw`, each word with the blanks after it, or the
-/// blanks before the first when none follow, as Vim takes them. Stays on
-/// the source line.
-pub(super) fn word_object(
-    text: &str,
-    offset: usize,
-    big: bool,
-    around: bool,
-    count: usize,
-) -> Range<usize> {
-    let first = word_run(text, offset, big);
-    if first.is_empty() {
-        return first;
-    }
-    let blank = |range: &Range<usize>| text[range.clone()].trim().is_empty();
-    let next = |end: usize| (end < text.len()).then(|| word_run(text, end, big));
-    let mut range = first.clone();
-    let mut trailing = false;
-    for step in 0..count.max(1) {
-        if step > 0 {
-            match next(range.end) {
-                Some(run) if !run.is_empty() => range.end = run.end,
-                _ => break,
-            }
-        }
-        if !around {
-            continue;
-        }
-        // A word takes the blanks after it; blanks take the word after.
-        let current = word_run(text, prev_grapheme_start(text, range.end), big);
-        match next(range.end) {
-            Some(run) if !run.is_empty() && blank(&run) != blank(&current) => {
-                trailing = blank(&run);
-                range.end = run.end;
-            }
-            _ => trailing = blank(&current),
-        }
-    }
-    if around && !trailing && !blank(&first) && first.start > 0 {
-        let before = word_run(text, prev_grapheme_start(text, first.start), big);
-        if !before.is_empty() && blank(&before) {
-            range.start = before.start;
-        }
-    }
-    range
+/// A run a text object counts: of words, WORDs, sentences or paragraphs,
+/// or of the blanks between them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Run {
+    pub range: Range<usize>,
+    pub blank: bool,
 }
 
-fn prev_grapheme_start(text: &str, offset: usize) -> usize {
-    text[..offset]
-        .grapheme_indices(true)
-        .next_back()
-        .map_or(0, |(at, _)| at)
+/// Add `range` to `runs`, joined to the last run when both are blank.
+fn push_run(runs: &mut Vec<Run>, range: Range<usize>, blank: bool) {
+    if range.is_empty() {
+        return;
+    }
+    match runs.last_mut() {
+        Some(last) if blank && last.blank && last.range.end == range.start => {
+            last.range.end = range.end;
+        }
+        _ => runs.push(Run { range, blank }),
+    }
+}
+
+/// The words (or WORDs) of `text` and the runs of blanks between them, in
+/// order. Line breaks are in neither, so a count goes on across them, as in
+/// Vim.
+pub(super) fn word_runs(text: &str, big: bool) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut previous: Option<Class> = None;
+    for (at, grapheme) in text.grapheme_indices(true) {
+        if grapheme == "\n" || grapheme == "\r\n" {
+            previous = None;
+            continue;
+        }
+        let class = class_of(grapheme, big);
+        let end = at + grapheme.len();
+        match (runs.last_mut(), previous) {
+            (Some(run), Some(before))
+                if run.range.end == at
+                    && (joined(before, class)
+                        || before == Class::Blank && class == Class::Blank) =>
+            {
+                run.range.end = end;
+            }
+            _ => runs.push(Run {
+                range: at..end,
+                blank: class == Class::Blank,
+            }),
+        }
+        previous = Some(class);
+    }
+    runs
+}
+
+/// The sentences of `text` and the blanks between them, in order.
+pub(super) fn sentence_runs(text: &str) -> Vec<Run> {
+    let starts = sentence_starts(text);
+    let mut runs = Vec::new();
+    push_run(
+        &mut runs,
+        0..starts.first().copied().unwrap_or(text.len()),
+        true,
+    );
+    for (index, &start) in starts.iter().enumerate() {
+        let next = starts.get(index + 1).copied().unwrap_or(text.len());
+        let body = start + text[start..next].trim_end().len();
+        push_run(&mut runs, start..body, false);
+        push_run(&mut runs, body..next, true);
+    }
+    runs
+}
+
+/// The paragraphs of `text` and the runs of blank lines between them, each
+/// with the break that ends its last line.
+pub(super) fn paragraph_runs(text: &str) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut at = 0;
+    loop {
+        let line = super::source_line(text, at);
+        let blank = text[line.clone()].trim().is_empty();
+        let end = (line.end + 1).min(text.len());
+        match runs.last_mut() {
+            Some(last) if last.blank == blank && last.range.end == line.start => {
+                last.range.end = end;
+            }
+            _ => push_run(&mut runs, line.start..end, blank),
+        }
+        if line.end >= text.len() {
+            return runs;
+        }
+        at = line.end + 1;
+    }
+}
+
+/// A text object over `runs` from `offset`, `count` times, forward or
+/// backward. Inside takes that many runs, blanks counting; around takes
+/// each run with the blanks after it (before it, going backward), or the
+/// blanks on the other side when there are none, as Vim does.
+pub(super) fn run_object(
+    runs: &[Run],
+    offset: usize,
+    around: bool,
+    count: usize,
+    forward: bool,
+) -> Option<Range<usize>> {
+    let last = runs.len().checked_sub(1)?;
+    let index = runs
+        .iter()
+        .position(|run| run.range.contains(&offset))
+        .or_else(|| {
+            if forward {
+                runs.iter().position(|run| run.range.start >= offset)
+            } else {
+                runs.iter().rposition(|run| run.range.end <= offset)
+            }
+        })?;
+    let count = count.max(1);
+    if !around {
+        return Some(if forward {
+            runs[index].range.start..runs[(index + count - 1).min(last)].range.end
+        } else {
+            runs[(index + 1).saturating_sub(count)].range.start..runs[index].range.end
+        });
+    }
+    let partner = |at: usize, next: Option<usize>| {
+        next.filter(|&other| other <= last && runs[other].blank != runs[at].blank)
+    };
+    let (mut start, mut end) = (runs[index].range.start, runs[index].range.end);
+    let mut at = index;
+    let mut beyond_blank = false;
+    for step in 0..count {
+        if step > 0 {
+            let Some(next) = (if forward {
+                at.checked_add(1)
+            } else {
+                at.checked_sub(1)
+            })
+            .filter(|&next| next <= last) else {
+                break;
+            };
+            at = next;
+        }
+        let next = if forward {
+            at.checked_add(1)
+        } else {
+            at.checked_sub(1)
+        };
+        if let Some(other) = partner(at, next) {
+            at = other;
+        }
+        beyond_blank = runs[at].blank;
+        if forward {
+            end = runs[at].range.end;
+        } else {
+            start = runs[at].range.start;
+        }
+    }
+    // No blanks beyond: take those on the other side.
+    if !runs[index].blank && !beyond_blank {
+        let other = if forward {
+            index.checked_sub(1)
+        } else {
+            Some(index + 1).filter(|&other| other <= last)
+        };
+        if let Some(other) = other.filter(|&other| runs[other].blank) {
+            if forward {
+                start = runs[other].range.start;
+            } else {
+                end = runs[other].range.end;
+            }
+        }
+    }
+    Some(start..end)
 }
 
 /// Characters that may close a sentence after its `.`, `!` or `?`.
@@ -235,21 +354,6 @@ pub(super) fn sentence_starts(text: &str) -> Vec<usize> {
     starts
 }
 
-/// The sentence at `offset` for `is` and `as`: from its start to the start
-/// of the next sentence, with or without the blanks before it.
-pub(super) fn sentence_at(text: &str, offset: usize, around: bool) -> Range<usize> {
-    let starts = sentence_starts(text);
-    let index = starts.partition_point(|&start| start <= offset);
-    let start = index.checked_sub(1).map_or(0, |index| starts[index]);
-    let next = starts.get(index).copied().unwrap_or(text.len());
-    let body = text[start..next].trim_end().len();
-    if around {
-        start..next.max(start + body)
-    } else {
-        start..start + body
-    }
-}
-
 /// The quotes `i"` and friends match: the straight quote and, for `"` and
 /// `'`, the curly pair mail often uses.
 fn quote_pairs(quote: char) -> &'static [(char, char)] {
@@ -261,49 +365,75 @@ fn quote_pairs(quote: char) -> &'static [(char, char)] {
     }
 }
 
-/// `i"`, `a"` and the other quotes on `line`: the pair around `offset`, or
-/// the first pair after it, as Vim finds it. Straight quotes pair up from
-/// the line's start. Inside is the text between; around adds the quotes and
-/// the blanks after them (or before, when none follow).
+/// The pair of quotes `open`…`close` for `offset` on `line`, as Vim finds
+/// it: on a straight quote, the pair it opens or closes, counting from the
+/// line's start; between quotes, the nearest on either side; before any,
+/// the first pair after it.
+fn quote_pair(
+    text: &str,
+    line: Range<usize>,
+    offset: usize,
+    (open, close): (char, char),
+) -> Option<(usize, usize)> {
+    let source = &text[line.clone()];
+    let before = |at: usize, ch: char| text[line.start..at].rfind(ch);
+    let after = |at: usize, ch: char| {
+        let from = at + text[at..].chars().next().map_or(0, char::len_utf8);
+        text[from..line.end].find(ch).map(|found| from + found)
+    };
+    let on = text[offset..line.end].chars().next();
+    if open == close && on == Some(open) {
+        let before_count = source[..offset - line.start].matches(open).count();
+        return if before_count % 2 == 0 {
+            Some((offset, after(offset, close)?))
+        } else {
+            Some((line.start + before(offset, open)?, offset))
+        };
+    }
+    if on == Some(open) {
+        return Some((offset, after(offset, close)?));
+    }
+    if on == Some(close) {
+        return Some((line.start + before(offset, open)?, offset));
+    }
+    match before(offset, open) {
+        Some(start) if after(offset, close).is_some() => {
+            Some((line.start + start, after(offset, close)?))
+        }
+        _ => {
+            let start = after(offset, open).or_else(|| (on == Some(open)).then_some(offset))?;
+            Some((start, after(start, close)?))
+        }
+    }
+}
+
+/// `i"`, `a"` and the other quotes on `line` at `offset`: inside is the
+/// text between; around adds the quotes and the blanks after them (or
+/// before, when none follow); `bare` adds only the quotes, as a counted or
+/// repeated `i"` does in Vim.
 pub(super) fn quote_object(
     text: &str,
     line: Range<usize>,
     offset: usize,
     quote: char,
-    around: bool,
+    (around, bare): (bool, bool),
 ) -> Option<Range<usize>> {
-    let source = &text[line.clone()];
-    let mut pairs = Vec::new();
-    for &(open, close) in quote_pairs(quote) {
-        let mut start = None;
-        for (at, ch) in source.char_indices() {
-            let at = line.start + at;
-            match start {
-                None if ch == open => start = Some(at),
-                Some(from) if ch == close => {
-                    pairs.push((from, at));
-                    start = None;
-                }
-                _ => {}
-            }
-        }
-    }
-    // The innermost pair around the offset, or else the first after it.
-    let around_offset = pairs
+    // The innermost pair holding the offset, else the first after it.
+    let pairs: Vec<(usize, usize)> = quote_pairs(quote)
+        .iter()
+        .filter_map(|&pair| quote_pair(text, line.clone(), offset, pair))
+        .collect();
+    let (open, close) = pairs
         .iter()
         .copied()
         .filter(|&(from, to)| from <= offset && offset <= to)
-        .max_by_key(|&(from, _)| from);
-    let best = around_offset.or_else(|| {
-        pairs
-            .iter()
-            .copied()
-            .filter(|&(from, _)| from > offset)
-            .min_by_key(|&(from, _)| from)
-    });
-    let (open, close) = best?;
+        .max_by_key(|&(from, _)| from)
+        .or_else(|| pairs.iter().copied().min_by_key(|&(from, _)| from))?;
     let close_end = close + text[close..].chars().next()?.len_utf8();
     let open_end = open + text[open..].chars().next()?.len_utf8();
+    if bare {
+        return Some(open..close_end);
+    }
     if !around {
         return Some(open_end..close);
     }
@@ -524,51 +654,107 @@ mod tests {
         assert_eq!(&text[word_run(text, flag, false)], "🇳🇿");
         assert_eq!(&text[word_run(text, flag, true)], "🇳🇿!");
         assert_eq!(&text[word_run(text, text.find(' ').unwrap(), false)], " ");
-        let object =
-            |offset, big, around, count| &text[word_object(text, offset, big, around, count)];
-        assert_eq!(object(1, false, false, 1), "café");
-        assert_eq!(object(1, false, true, 1), "café ");
+        let words = word_runs(text, false);
+        let object = |offset, around, count, forward| {
+            &text[run_object(&words, offset, around, count, forward).unwrap()]
+        };
+        assert_eq!(object(1, false, 1, true), "café");
+        assert_eq!(object(1, true, 1, true), "café ");
         // `3iw`: word, blank, word.
-        assert_eq!(object(1, false, false, 3), "café 👍🏽👍🏽");
-        assert_eq!(object(1, false, true, 2), "café 👍🏽👍🏽 ");
+        assert_eq!(object(1, false, 3, true), "café 👍🏽👍🏽");
+        assert_eq!(object(1, true, 2, true), "café 👍🏽👍🏽 ");
         // On blanks, `aw` takes the blanks and the word after.
-        assert_eq!(object(text.find(' ').unwrap(), false, true, 1), " 👍🏽👍🏽");
+        assert_eq!(object(text.find(' ').unwrap(), true, 1, true), " 👍🏽👍🏽");
         // The last word has no blanks after: `aw` takes those before.
         let end = text.find("end").unwrap();
-        assert_eq!(object(end, false, true, 1), " end");
-        assert_eq!(object(flag, true, true, 1), "🇳🇿! ");
-        // A word object stays on its line.
+        assert_eq!(object(end, true, 1, true), " end");
+        // Backward from the last word, two of them: blank and word before.
+        assert_eq!(object(end, false, 2, false), " end");
+        let big = word_runs(text, true);
         assert_eq!(
-            &"one\ntwo"[word_object("one\ntwo", 0, false, false, 3)],
-            "one"
+            &text[run_object(&big, flag, true, 1, true).unwrap()],
+            "🇳🇿! "
+        );
+        // A count goes on across a line break, as in Vim.
+        let lines = "one\ntwo three";
+        let runs = word_runs(lines, false);
+        assert_eq!(
+            &lines[run_object(&runs, 0, false, 2, true).unwrap()],
+            "one\ntwo"
+        );
+        // `aw` at a line's end takes the blanks before.
+        let runs = word_runs("one two\nthree", false);
+        assert_eq!(
+            &"one two\nthree"[run_object(&runs, 5, true, 1, true).unwrap()],
+            " two"
         );
     }
 
     #[test]
     fn sentence_and_quote_objects() {
         let text = "Hi there. Is it 3.5 now?\" she said.  Yes!";
+        let runs = sentence_runs(text);
+        let object = |offset, around, count, forward| {
+            &text[run_object(&runs, offset, around, count, forward).unwrap()]
+        };
         let is = text.find("Is").unwrap();
-        assert_eq!(&text[sentence_at(text, is + 3, false)], "Is it 3.5 now?\"");
-        assert_eq!(&text[sentence_at(text, is + 3, true)], "Is it 3.5 now?\" ");
+        assert_eq!(object(is + 3, false, 1, true), "Is it 3.5 now?\"");
+        assert_eq!(object(is + 3, true, 1, true), "Is it 3.5 now?\" ");
+        // `2is`: the sentence and the blanks after it.
+        assert_eq!(object(0, false, 2, true), "Hi there. ");
         let yes = text.find("Yes").unwrap();
-        assert_eq!(&text[sentence_at(text, yes, false)], "Yes!");
-        let line = "say \"hi there\" and “curly one” or 'it's'";
+        assert_eq!(object(yes, false, 1, true), "Yes!");
+        // The last sentence has no blanks after: `as` takes those before.
+        assert_eq!(object(yes, true, 1, true), "  Yes!");
+        let line = "say \"hi there\" and “curly one” or 'it's' too";
         let whole = 0..line.len();
-        let quote = |offset, quote, around| {
-            quote_object(line, whole.clone(), offset, quote, around).map(|range| &line[range])
+        let quote = |offset, quote, around, bare| {
+            quote_object(line, whole.clone(), offset, quote, (around, bare))
+                .map(|range| &line[range])
         };
         let hi = line.find("hi").unwrap();
-        assert_eq!(quote(hi, '"', false), Some("hi there"));
-        assert_eq!(quote(hi, '"', true), Some("\"hi there\" "));
+        assert_eq!(quote(hi, '"', false, false), Some("hi there"));
+        assert_eq!(quote(hi, '"', true, false), Some("\"hi there\" "));
+        assert_eq!(quote(hi, '"', false, true), Some("\"hi there\""));
         // Before any quote: the first pair after the head.
-        assert_eq!(quote(0, '"', false), Some("hi there"));
+        assert_eq!(quote(0, '"', false, false), Some("hi there"));
         let curly = line.find("curly").unwrap();
-        assert_eq!(quote(curly, '"', false), Some("curly one"));
-        assert_eq!(quote(curly, '"', true), Some("“curly one” "));
-        // Straight quotes pair from the line's start, as in Vim.
-        let it = line.find("it's").unwrap();
-        assert_eq!(quote(it, '\'', false), Some("it"));
-        assert_eq!(quote(0, '`', false), None);
+        assert_eq!(quote(curly, '"', false, false), Some("curly one"));
+        assert_eq!(quote(curly, '"', true, false), Some("“curly one” "));
+        // Between straight quotes, the nearest on either side, so a
+        // contraction before them does not throw off the pair.
+        let contraction = "it's 'hi' now.";
+        let near = |offset| {
+            quote_object(
+                contraction,
+                0..contraction.len(),
+                offset,
+                '\'',
+                (false, false),
+            )
+            .map(|range| &contraction[range])
+        };
+        assert_eq!(near(contraction.find("hi").unwrap()), Some("hi"));
+        assert_eq!(quote(0, '`', false, false), None);
+    }
+
+    #[test]
+    fn paragraph_runs_alternate_text_and_blank_lines() {
+        let text = "one\ntwo\n\nthree\n\n\nfour";
+        let runs: Vec<(&str, bool)> = paragraph_runs(text)
+            .into_iter()
+            .map(|run| (&text[run.range], run.blank))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                ("one\ntwo\n", false),
+                ("\n", true),
+                ("three\n", false),
+                ("\n\n", true),
+                ("four", false)
+            ]
+        );
     }
 
     #[test]

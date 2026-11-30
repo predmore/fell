@@ -670,6 +670,30 @@ impl State {
         let Some(&first) = ours.first() else {
             return false;
         };
+        // Where the last selection's end was, as Vim's cursor stays there,
+        // while that line is in this message and in view: `vf(`, `Esc`,
+        // then `vi(`.
+        let cursor = self.last_visual.as_ref().and_then(|last| {
+            let (at, offset) = self.resolve(&last.selection.head)?;
+            let leaf = &self.leaves[at];
+            let top = leaf.bounds.top() + leaf.line_height * leaf.line_of(offset).0 as f32;
+            (ours.contains(&at)
+                && top >= viewport.top()
+                && top + leaf.line_height <= viewport.bottom())
+            .then_some((at, offset))
+        });
+        if let Some((at, offset)) = cursor {
+            let point = self.point(at, offset);
+            self.clear_for_replacement();
+            self.select(Selection {
+                anchor: (point.clone(), point.clone()),
+                head: point,
+                unit: Unit::Char,
+                inclusive: true,
+            });
+            self.visual = Some(Visual::new(VisualKind::Char));
+            return true;
+        }
         // The first of its lines the viewport shows any of, as the reader
         // counts a line visible. Scrolled away from all of them, the
         // nearest line, which the reader then glides into view.
