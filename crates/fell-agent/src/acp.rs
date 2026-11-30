@@ -2,6 +2,7 @@ mod tool;
 mod transport;
 
 use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::File;
 use std::path::Path;
 use std::pin::pin;
@@ -359,11 +360,16 @@ pub(crate) enum ConnectionOutcome {
     NeedsAuth,
 }
 
+pub(crate) struct SessionConfig {
+    pub(crate) spec: SessionSpec,
+    pub(crate) mcp_runtime_dir: Option<OsString>,
+}
+
 pub(crate) async fn connect(
     stdin: Async<File>,
     stdout: Async<File>,
     cwd: &Path,
-    spec: SessionSpec,
+    config: SessionConfig,
     commands: &mut Commands,
     state: ConnectionState,
     transport_failed: Arc<AtomicBool>,
@@ -435,7 +441,7 @@ pub(crate) async fn connect(
                 );
                 let request = session_request(
                     cwd,
-                    spec,
+                    config,
                     init.agent_capabilities
                         .session_capabilities
                         .system_prompt
@@ -492,9 +498,13 @@ pub(crate) async fn connect(
 
 fn session_request(
     cwd: &Path,
-    spec: SessionSpec,
+    config: SessionConfig,
     standard_prompt: bool,
 ) -> sdk::Result<wire::NewSessionRequest> {
+    let SessionConfig {
+        spec,
+        mcp_runtime_dir,
+    } = config;
     let mut args = vec![
         "serve".into(),
         "--account".into(),
@@ -516,10 +526,15 @@ fn session_request(
         "systemPrompt".into(),
         serde_json::json!({"append": &spec.rules}),
     )]);
+    let mut mcp = wire::McpServerStdio::new("fell", spec.fell_mcp).args(args);
+    if let Some(runtime_dir) = mcp_runtime_dir {
+        let value = runtime_dir
+            .into_string()
+            .map_err(|_| protocol_error("fell-mcp runtime directory is not UTF-8"))?;
+        mcp = mcp.env(vec![wire::EnvVariable::new("XDG_RUNTIME_DIR", value)]);
+    }
     let mut request = wire::NewSessionRequest::new(cwd)
-        .mcp_servers(vec![wire::McpServer::Stdio(
-            wire::McpServerStdio::new("fell", spec.fell_mcp).args(args),
-        )])
+        .mcp_servers(vec![wire::McpServer::Stdio(mcp)])
         .meta(meta);
     if standard_prompt {
         request = request.system_prompt(wire::SystemPrompt::new(vec![spec.rules.into()]));

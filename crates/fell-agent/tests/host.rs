@@ -57,6 +57,7 @@ fn isolated(name: &str, runtime: bool, test: impl FnOnce(&Path)) {
         .env("PATH", "/usr/bin:/bin")
         .env("FELL_TEST_SECRET", "secret fixture")
         .env("DBUS_SESSION_BUS_ADDRESS", "private fixture")
+        .env("WAYLAND_DISPLAY", "wayland-fixture")
         .env("ACP_TEST_PASSED", "allowed fixture");
     if runtime {
         command.env("XDG_RUNTIME_DIR", run);
@@ -112,6 +113,7 @@ impl Fixture {
                 self.report.to_str().unwrap().into(),
             ],
             cwd: None,
+            session_access: false,
             pass_env: Vec::new(),
         }
     }
@@ -313,7 +315,7 @@ fn streams_turn_updates_and_sets_modes() {
                 "name": "fell",
                 "command": root.join("fell-mcp"),
                 "args": ["serve", "--account", "account-123", "--agent", "custom-harness", "--store", root.join("mail store.db")],
-                "env": [],
+                "env": [{"name": "XDG_RUNTIME_DIR", "value": root.join("run")}],
             }])
         );
         assert_eq!(session["_meta"]["systemPrompt"], json!({"append": RULES}));
@@ -409,6 +411,22 @@ fn streams_turn_updates_and_sets_modes() {
 }
 
 #[test]
+fn desktop_session_environment_is_opt_in() {
+    isolated("desktop_session_environment_is_opt_in", true, |root| {
+        let fixture = Fixture::new(root, json!({}));
+        let mut launch = fixture.launch();
+        launch.session_access = true;
+        let (mut host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
+        started(&mut events);
+        let boot = fixture.boot();
+        assert_eq!(boot["environment"]["runtime"], json!(root.join("run")));
+        assert_eq!(boot["environment"]["dbus"], "private fixture");
+        assert_eq!(boot["environment"]["wayland"], "wayland-fixture");
+        clean_exit(&mut host, &mut events);
+    });
+}
+
+#[test]
 fn allowlists_environment_and_passes_argv_literally() {
     isolated(
         "allowlists_environment_and_passes_argv_literally",
@@ -446,7 +464,9 @@ fn allowlists_environment_and_passes_argv_literally() {
             assert_eq!(boot["argv"], json!(args));
             assert_eq!(boot["cwd"], json!(root));
             assert!(boot["environment"]["secret"].is_null());
+            assert!(boot["environment"]["runtime"].is_null());
             assert!(boot["environment"]["dbus"].is_null());
+            assert!(boot["environment"]["wayland"].is_null());
             assert_eq!(boot["environment"]["explicit"], "allowed fixture");
             let path = boot["environment"]["path"].as_str().unwrap();
             assert_eq!(

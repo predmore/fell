@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, OsStr, c_char};
 use std::fs::File;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -69,14 +69,20 @@ pub(crate) async fn run(
         .program
         .parent()
         .expect("an executable has a directory");
-    let (env, ignored) =
-        child_environment(&environment, program_dir, &launch.pass_env).map_err(HostError::Spawn)?;
+    let (env, ignored) = child_environment(
+        &environment,
+        program_dir,
+        launch.session_access,
+        &launch.pass_env,
+    )
+    .map_err(HostError::Spawn)?;
     for name in ignored {
         events.send(HostEvent::IgnoredEnvironment { name });
     }
 
     let workspace = Workspace::prepare(launch.cwd.as_deref(), &session.rules, &environment)
         .map_err(HostError::Workspace)?;
+    let mcp_runtime_dir = environment.get(OsStr::new("XDG_RUNTIME_DIR")).cloned();
     drop(environment);
     if !matches!(stop.try_recv(), Ok(None)) {
         commands.finish(events, TurnEndReason::Cancelled).await;
@@ -98,7 +104,10 @@ pub(crate) async fn run(
                     stdin,
                     stdout,
                     &workspace.path,
-                    session,
+                    acp::SessionConfig {
+                        spec: session,
+                        mcp_runtime_dir,
+                    },
                     commands,
                     state.clone(),
                     transport_failed.clone(),

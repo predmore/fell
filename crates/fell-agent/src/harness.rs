@@ -114,6 +114,7 @@ impl HarnessId {
             program,
             args,
             cwd: None,
+            session_access: false,
             pass_env: Vec::new(),
         })
     }
@@ -127,6 +128,8 @@ pub struct LaunchSpec {
     /// An absolute directory owned by the current user or root and without
     /// world-write permission. Fell follows symlinks and leaves its files untouched.
     pub cwd: Option<PathBuf>,
+    /// Pass the desktop session's runtime directory, D-Bus address and Wayland display.
+    pub session_access: bool,
     /// Additional environment names to copy from Fell at start.
     pub pass_env: Vec<String>,
 }
@@ -136,6 +139,7 @@ pub(crate) type Environment = BTreeMap<OsString, OsString>;
 pub(crate) fn child_environment(
     parent: &Environment,
     program_dir: &Path,
+    session_access: bool,
     pass_env: &[String],
 ) -> io::Result<(Environment, Vec<String>)> {
     let mut env: Environment = parent
@@ -143,6 +147,17 @@ pub(crate) fn child_environment(
         .filter(|(key, _)| key.to_str().is_some_and(inherited_by_default))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
+    if session_access {
+        for name in [
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "WAYLAND_DISPLAY",
+        ] {
+            if let Some(value) = parent.get(OsStr::new(name)) {
+                env.insert(name.into(), value.clone());
+            }
+        }
+    }
     let mut ignored = Vec::new();
     for name in pass_env {
         if name.starts_with("FELL_") || !valid_env_name(name) {
@@ -187,7 +202,6 @@ fn inherited_by_default(name: &str) -> bool {
             | "XDG_DATA_HOME"
             | "XDG_CACHE_HOME"
             | "XDG_STATE_HOME"
-            | "XDG_RUNTIME_DIR"
             | "XDG_CONFIG_DIRS"
             | "XDG_DATA_DIRS"
             | "HTTP_PROXY"
@@ -231,6 +245,7 @@ mod tests {
         let (env, refused) = child_environment(
             &parent,
             program_dir.path(),
+            false,
             &[
                 "ANTHROPIC_API_KEY".into(),
                 "SSH_AUTH_SOCK".into(),
@@ -280,7 +295,7 @@ mod tests {
         )
         .unwrap();
         let parent = [("PATH".into(), path)].into();
-        let (env, _) = child_environment(&parent, Path::new("/usr/bin"), &[]).unwrap();
+        let (env, _) = child_environment(&parent, Path::new("/usr/bin"), false, &[]).unwrap();
         assert_eq!(
             std::env::split_paths(&env[OsStr::new("PATH")]).collect::<Vec<_>>(),
             [

@@ -160,7 +160,9 @@ fn main() -> sdk::Result<()> {
             "environment": {
                 "path": std::env::var("PATH").ok(),
                 "secret": std::env::var("FELL_TEST_SECRET").ok(),
+                "runtime": std::env::var("XDG_RUNTIME_DIR").ok(),
                 "dbus": std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
+                "wayland": std::env::var("WAYLAND_DISPLAY").ok(),
                 "explicit": std::env::var("ACP_TEST_PASSED").ok(),
             },
         }),
@@ -252,6 +254,7 @@ fn parent_mode(
             program: program.unwrap_or_else(|| helper.clone()),
             args: vec![script, report.clone()],
             cwd: None,
+            session_access: false,
             pass_env: vec!["ACP_TEST_PASSED".into()],
         },
         SessionSpec {
