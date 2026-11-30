@@ -79,7 +79,7 @@ fn store_err(err: fell_core::Error) -> CliError {
 pub(crate) struct Io<'a> {
     pub input: &'a mut dyn BufRead,
     /// Snippets and `list` output.
-    pub out: &'a mut dyn Write,
+    pub out: &'a mut (dyn Write + Send),
     /// Questions and progress.
     pub err: &'a mut dyn Write,
     pub tty: bool,

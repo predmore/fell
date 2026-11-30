@@ -4,6 +4,7 @@
 
 mod acp;
 mod events;
+mod fell_tool;
 mod harness;
 mod launch_path;
 mod process;
@@ -20,6 +21,7 @@ use futures::channel::{mpsc as async_mpsc, oneshot};
 use serde_json::Value;
 
 pub use events::HostEvents;
+pub use fell_tool::{FELL_MCP_TOOLS, fell_tool};
 pub use harness::{HarnessId, HarnessPreset, LaunchSpec};
 pub use launch_path::resolve_program;
 pub use supervisor::{SupervisorSpec, supervisor_main};

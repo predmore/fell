@@ -2211,8 +2211,11 @@ dependencies = [
 name = "fell-mcp"
 version = "0.1.0"
 dependencies = [
+ "async-io",
+ "fell-agent",
  "fell-core",
  "fell-version",
+ "futures",
  "libc",
  "rustix 1.1.6",
  "saphyr",

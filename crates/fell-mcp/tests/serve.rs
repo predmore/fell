@@ -8,6 +8,8 @@ use std::time::Duration;
 use fell_core::{Account, AccountId, AgentGrant, BackendKind, Store};
 use serde_json::{Value, json};
 
+const TIMEOUT: Duration = Duration::from_secs(10);
+
 struct Server {
     child: Child,
     input: ChildStdin,
@@ -78,10 +80,19 @@ impl Server {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         let response = self
             .output
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(TIMEOUT)
             .expect("fell-mcp did not answer");
         assert_eq!(response["id"], id, "{response}");
         response["result"].clone()
+    }
+
+    fn tools_changed(&self) {
+        assert_eq!(
+            self.output
+                .recv_timeout(TIMEOUT)
+                .expect("idle fell-mcp did not report a grant change"),
+            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        );
     }
 }
 
@@ -93,7 +104,7 @@ impl Drop for Server {
 }
 
 #[test]
-fn a_running_server_sees_revoke_and_undo_on_its_next_request() {
+fn an_idle_server_announces_grants_revocation_and_undo() {
     let sandbox = tempfile::tempdir().unwrap();
     let db = sandbox.path().join("data/fell/mail.db");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -107,35 +118,49 @@ fn a_running_server_sees_revoke_and_undo_on_its_next_request() {
             backend_kind: BackendKind::Bridge,
         })
         .unwrap();
-    let initial = AgentGrant::enabled(true, false, true);
+    let initial = AgentGrant::enabled(true, false, false);
     store.set_agent_grant(&account, "codex", initial).unwrap();
     let first = store.list_agent_grants().unwrap().pop().unwrap();
 
     let mut server = Server::start(sandbox.path());
     let init = server.request(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
     assert_eq!(init["protocolVersion"], "2025-06-18");
+    assert_eq!(init["capabilities"]["tools"]["listChanged"], true);
     server.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let tools = server.request(2, "tools/list", json!({}));
-    assert!(
-        tools["tools"]
+    let has_tool = |list: &Value, name: &str| {
+        list["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|tool| tool["name"] == "list_folders")
-    );
+            .any(|tool| tool["name"] == name)
+    };
+    assert!(has_tool(&tools, "list_folders"));
+    assert!(!has_tool(&tools, "archive"));
 
     // The UI uses this same revision-checked write on its own connection.
-    let revoked = store
-        .update_agent_grant(&first, AgentGrant::DISABLED)
+    let triage = store
+        .update_agent_grant(&first, AgentGrant::enabled(true, true, false))
         .unwrap()
         .unwrap();
+    server.tools_changed();
+    assert!(has_tool(
+        &server.request(3, "tools/list", json!({})),
+        "archive"
+    ));
+
+    let revoked = store
+        .update_agent_grant(&triage, AgentGrant::DISABLED)
+        .unwrap()
+        .unwrap();
+    server.tools_changed();
     assert_eq!(
-        server.request(3, "tools/list", json!({}))["tools"],
+        server.request(4, "tools/list", json!({}))["tools"],
         json!([])
     );
     let call = json!({"name": "list_folders", "arguments": {}});
     assert_eq!(
-        server.request(4, "tools/call", call.clone())["isError"],
+        server.request(5, "tools/call", call.clone())["isError"],
         true
     );
 
@@ -143,6 +168,7 @@ fn a_running_server_sees_revoke_and_undo_on_its_next_request() {
         .update_agent_grant(&revoked, initial)
         .unwrap()
         .unwrap();
-    assert_eq!(server.request(5, "tools/list", json!({})), tools);
-    assert_eq!(server.request(6, "tools/call", call)["isError"], false);
+    server.tools_changed();
+    assert_eq!(server.request(6, "tools/list", json!({})), tools);
+    assert_eq!(server.request(7, "tools/call", call)["isError"], false);
 }

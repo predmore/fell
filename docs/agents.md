@@ -25,14 +25,14 @@ Licensing: ACP's Rust crate (`agent-client-protocol`) is Apache-2.0, so it's fin
 
 ### Harnesses
 
-| Harness | Launch | Notes |
-|---|---|---|
-| Claude Code | `claude-agent-acp` | `npm i -g @agentclientprotocol/claude-agent-acp` |
-| Codex | `codex-acp` | `npm i -g @agentclientprotocol/codex-acp` |
-| Gemini CLI | `gemini --acp` | `npm i -g @google/gemini-cli` |
-| OpenCode | `opencode acp` | `npm i -g opencode-ai` |
-| Goose | `goose acp` | Goose's installer |
-| Custom | any command and arguments | any ACP speaker |
+| Harness | Launch | Install | Fell tool permission matching |
+|---|---|---|---|
+| Claude Code | `claude-agent-acp` | `npm i -g @agentclientprotocol/claude-agent-acp` | Verified with 0.113.0 |
+| Codex | `codex-acp` | `npm i -g @agentclientprotocol/codex-acp` | Permission cards with 2.12.1 |
+| Gemini CLI | `gemini --acp` | `npm i -g @google/gemini-cli` | Verified with 0.71.1 |
+| OpenCode | `opencode acp` | `npm i -g opencode-ai` | Permission cards with 1.19.6 |
+| Goose | `goose acp` | Goose's installer | Permission cards with 1.61.1 |
+| Custom | any command and arguments | any ACP speaker | Permission cards |
 
 Fell finds a preset's command on `PATH` and in the usual user bin folders (`~/.local/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.cargo/bin`) without running a shell, at every launch. For a preset it stores only the preset's name, so a version manager that moves the binary doesn't break it. A custom harness stores its absolute command path. Every harness on the list has an ACP adapter today, so no SDK host ships in this pass. Harness settings live in `agents.toml` beside `settings.toml`. It's held to the same rules as `settings.toml`: a regular file owned by the user, writable only by that user, and separate from account files. It stores the preset, or a custom command and its arguments, an optional working folder and the variable names to pass. A file that breaks those rules disables the panel with a notice instead of launching anything.
 
@@ -134,14 +134,14 @@ Each row has a palette entry. A harness change applies to the next session. A ru
 - Email content never goes into the prompt. Fell passes thread IDs, and the agent reads mail through fell-mcp's untrusted envelope.
 - The harness is treated as untrusted, but it isn't sandboxed: it runs as you. Fell launches it with argv and no shell, an environment built from an allowlist with none of Fell's secrets, a supervisor that kills everything it started when the session or Fell ends, bounded stderr, and no ACP file system or terminal capability. Fell rejects JSON-RPC lines over 8 MiB, caps tool details and queued events, and accepts up to eight pending permission requests per turn.
 - Agent output never loads remote images or follows links on its own.
-- The harness's own tools (shell, file edits, web fetch) run as you, on your machine, as they do in a terminal. Fell can't contain them. It shows each one as a permission card marked "outside Fell" whenever the harness asks, and never answers those cards for you. A prompt injection in an email could ask the agent to use them, which is why the harness's own permission prompts stay on.
+- The harness's own tools (shell, file edits, web fetch) run as you, on your machine, as they do in a terminal. Fell can't contain them. When the harness asks, Fell shows a permission card and leaves the decision to you. A prompt injection in an email could ask the agent to use them, which is why the harness's own permission prompts stay on.
 
 ### Build order
 
 1. `fell-agent`: the `AgentHost` trait, the ACP client, process lifecycle and presets, tested against a scripted fake ACP agent.
 2. `agents.toml`, the Settings rows and the per-agent scope card logic.
 3. The panel UI: the third pane, focus, transcript, prompt and motion.
-4. Wiring fell-mcp: per-session MCP server, `tools/list_changed`, scope prompts on denied tools, and end-to-end tests with the fake harness driving real fell-mcp. For each preset, a test with that adapter's recorded tool-call shape proves Fell recognises its own calls. A preset that hasn't passed stays off the list.
+4. Wire the per-session MCP server, `notifications/tools/list_changed` and scope prompts on denied tools. An end-to-end test runs a fake harness through ACP and drives real fell-mcp. Tests pin the permission request shapes for Claude Code and Gemini CLI. All presets remain available. Requests from presets without verified matching get a card labelled "Can't confirm this is Fell".
 
 CI can't install the real harnesses, so it uses a scripted fake ACP agent (`cargo test -p fell-agent --all-features`; the fixture binary needs the `test-agent` feature). Manual QA uses whichever real harness installs in the dev VM.
 
