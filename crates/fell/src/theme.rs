@@ -587,11 +587,13 @@ fn palette_name(path: &Path) -> String {
         .to_string()
 }
 
+pub(crate) const DEFAULT_UI_FAMILY: &str = "DejaVu Sans";
+
 fn load_fonts() -> Fonts {
     let mut fonts = Fonts {
         // A face with a real bold cut, so unread rows are heavier than read ones
         // even when Omarchy has not named a UI font.
-        ui_family: Some("DejaVu Sans".into()),
+        ui_family: Some(DEFAULT_UI_FAMILY.into()),
         ui_px: 15.0,
         mono_family: Some("DejaVu Sans Mono".into()),
         mono_px: 13.0,
