@@ -1626,7 +1626,17 @@ fn permission_card(
                 .flex()
                 .flex_row()
                 .gap(px(8.))
-                .child(div().text_color(rgb(tone)).child("Outside Fell"))
+                .child(
+                    div()
+                        .text_color(rgb(tone))
+                        .child(if looks_like_fell(&card.call) {
+                            // Named like Fell's own tool, but not matched exactly:
+                            // say so, rather than "outside Fell" or nothing.
+                            "Can't confirm this is Fell"
+                        } else {
+                            "Outside Fell"
+                        }),
+                )
                 .child(
                     div()
                         .text_color(rgb(theme.dimmed))
@@ -1700,6 +1710,15 @@ fn permission_card(
                     )
                 }),
         )
+}
+
+/// A call that presents itself as one of Fell's tools.
+fn looks_like_fell(call: &ToolCallInfo) -> bool {
+    call.mcp_tool
+        .as_ref()
+        .is_some_and(|mcp| mcp.server == "fell")
+        || call.title.starts_with("mcp__fell__")
+        || call.title.to_lowercase().starts_with("fell")
 }
 
 /// A permission request's input in one bounded line: the command or path
