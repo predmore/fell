@@ -384,6 +384,17 @@ pub(crate) fn paragraph_at(text: &str, offset: usize) -> Range<usize> {
     start..end
 }
 
+/// The source line of `text` at `offset`: up to the hard breaks on either
+/// side, not including them.
+pub(crate) fn source_line(text: &str, offset: usize) -> Range<usize> {
+    let offset = floor_char(text, offset.min(text.len()));
+    let start = text[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[offset..]
+        .find('\n')
+        .map_or(text.len(), |at| offset + at);
+    start..end
+}
+
 /// The nearest grapheme boundary at or before `offset` in `text`.
 fn grapheme_floor(text: &str, offset: usize) -> usize {
     let mut floor = 0;
@@ -663,6 +674,16 @@ impl Leaf {
         (line, self.line_range(line))
     }
 
+    /// The source line holding `offset`: between hard breaks, however many
+    /// screen lines it wraps onto. A break at `offset` ends its line. Web
+    /// view text is one line.
+    fn source_line(&self, offset: usize) -> Range<usize> {
+        if !self.keyed() {
+            return 0..self.text.len();
+        }
+        source_line(&self.text, offset)
+    }
+
     fn rtl(&self) -> bool {
         matches!(self.lines, Lines::Mail { rtl: true, .. })
     }
@@ -859,7 +880,8 @@ enum Unit {
     Char,
     Word,
     Paragraph,
-    /// Whole visual lines: keyboard `V`.
+    /// Whole source lines, as Vim's `V` takes them: up to hard breaks and
+    /// element ends, not where the window wraps.
     Line,
 }
 
@@ -947,11 +969,14 @@ struct State {
     menu_leaving: Option<(MenuTarget, f32, Option<Transition>)>,
     /// Keyboard visual mode, while on.
     visual: Option<visual::Visual>,
+    /// The selection visual mode last left, for `gv`.
+    last_visual: Option<visual::LastVisual>,
     /// `v` before the reader drew: start in this message once it is drawn,
     /// and the frames waited for it.
-    visual_request: Option<(SharedString, u8)>,
-    /// A `v` found no text in its message once it was drawn.
-    visual_missed: bool,
+    visual_request: Option<(SharedString, u8, visual::VisualStart)>,
+    /// A `v`, `V` or `gv` found nothing to select once its message was
+    /// drawn.
+    visual_missed: Option<visual::VisualStart>,
     /// A `v` started once its message was drawn: its line wants revealing.
     visual_reveal: bool,
     now: Option<Instant>,
@@ -1157,8 +1182,9 @@ impl ReaderSelection {
         state.menu = None;
         state.menu_leaving = None;
         state.visual = None;
+        state.last_visual = None;
         state.visual_request = None;
-        state.visual_missed = false;
+        state.visual_missed = None;
         state.visual_reveal = false;
     }
 
@@ -1261,8 +1287,17 @@ impl State {
         // whichever way round and wherever in their lines the ends are.
         if selection.unit == Unit::Line {
             let (first, last) = (a0.min(head), a1.max(head));
-            let start = self.leaves[first.0].line_of(first.1).1.start;
-            let end = self.leaves[last.0].line_of(last.1).1.end;
+            let mut start = self.leaves[first.0].source_line(first.1).start;
+            let mut end = self.leaves[last.0].source_line(last.1).end;
+            // A blank last line is its hard break, as Vim yanks it. At the
+            // end of the text it has none: alone, it takes the one before.
+            if self.leaves[last.0].source_line(last.1).is_empty() {
+                if end < self.leaves[last.0].text.len() {
+                    end += 1;
+                } else if (first.0, start) == (last.0, end) {
+                    start = start.saturating_sub(1);
+                }
+            }
             return Some(((first.0, start), (last.0, end)));
         }
         let (start, (last, end)) = if head < a0 {
@@ -1306,7 +1341,7 @@ impl State {
                 self.leaves[at].word_at(floor_char(text, probe))
             }
             Unit::Paragraph => self.leaves[at].paragraph_at(offset),
-            Unit::Line => self.leaves[at].line_of(offset).1,
+            Unit::Line => self.leaves[at].source_line(offset),
         };
         (at, if start { range.start } else { range.end })
     }
@@ -1432,7 +1467,7 @@ impl State {
                     .filter(|current| !keyed && current.unit == Unit::Line)
                     .and_then(|current| self.resolve(&current.anchor.0))
                     .map(|(leaf, offset)| {
-                        let line = self.leaves[leaf].line_of(offset).1;
+                        let line = self.leaves[leaf].source_line(offset);
                         (self.point(leaf, line.start), self.point(leaf, line.end))
                     });
                 if let Some(current) = self.current.as_mut() {
@@ -1752,6 +1787,8 @@ impl State {
             }
             return true;
         }
+        // A click leaves visual mode, and `gv` brings its selection back.
+        self.remember_visual();
         self.clear();
         self.visual = None;
         false
@@ -1827,20 +1864,21 @@ impl State {
         }
         // The message's text may take a frame or two to show. After that
         // it has none (an image, a web view): a miss, for a notice.
-        if let Some((group, waited)) = self.visual_request.take() {
+        if let Some((group, waited, start)) = self.visual_request.take() {
             let drawn = self
                 .leaves
                 .iter()
                 .any(|leaf| leaf.group.as_ref() == Some(&group));
             if drawn || waited >= VISUAL_WAIT_FRAMES {
-                self.visual_missed = !self.start_visual(&group, viewport);
-                self.visual_reveal = !self.visual_missed;
+                let started = self.begin_visual(&group, viewport, start);
+                self.visual_missed = (!started).then_some(start);
+                self.visual_reveal = started;
                 self.current_span = self
                     .current
                     .as_ref()
                     .and_then(|current| self.span_of(current));
             } else {
-                self.visual_request = Some((group, waited + 1));
+                self.visual_request = Some((group, waited + 1, start));
             }
             window.request_animation_frame();
         }
@@ -2696,7 +2734,7 @@ fn write_primary(state: &ReaderSelection, cx: &mut App) {
 }
 
 mod visual;
-pub(crate) use visual::{Move, VisualKind};
+pub(crate) use visual::{Move, VisualKind, VisualStart};
 
 #[cfg(test)]
 mod tests;

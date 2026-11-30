@@ -19,8 +19,8 @@ pub use native::{
 };
 pub(crate) use native::{
     BlockColumn, BlockColumns, PreText, ReaderSelection, SelectionMove, SelectionScope, TextCtx,
-    VisualKind, blocks_column_spaced, blocks_column_with_headings, plain_text, reading_measure,
-    selection_group, selection_release, without_selection_scope,
+    VisualKind, VisualStart, blocks_column_spaced, blocks_column_with_headings, plain_text,
+    reading_measure, selection_group, selection_release, without_selection_scope,
 };
 pub(crate) use native::{RemoteImageFrame, RemotePictures, remote_image_sources};
 pub use theme::{Palette, ThemeKind};
