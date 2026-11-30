@@ -196,6 +196,7 @@ impl RasterCache {
         job: &DownloadJob,
         agent: &ureq::Agent,
         bytes_read: &mut usize,
+        accept: impl FnOnce(&Raster) -> Result<(), Failure>,
     ) -> Result<Raster, Failure> {
         if !job.active() {
             return Err(Failure::Address);
@@ -208,7 +209,10 @@ impl RasterCache {
         let has_room = self.rasters.len() < PAGE_SOURCES && remaining >= MIN_DATA_URI_BYTES;
         match self.rasters.entry(source) {
             Entry::Occupied(entry) => match entry.get() {
-                Ok(raster) => Ok(raster.clone()),
+                Ok(raster) => {
+                    accept(raster)?;
+                    Ok(raster.clone())
+                }
                 Err((error, spent)) => {
                     *bytes_read = *spent;
                     Err(error.clone())
@@ -234,10 +238,18 @@ impl RasterCache {
                 if !job.active() {
                     return Err(Failure::Address);
                 }
+                let result = result.and_then(|(mime, bytes)| {
+                    let raster = (mime, Arc::from(bytes));
+                    accept(&raster)?;
+                    Ok(raster)
+                });
+                if !job.active() {
+                    return Err(Failure::Address);
+                }
                 let result = match result {
                     Ok((mime, bytes)) => {
                         self.encoded_bytes += encoded_len(mime, &bytes);
-                        Ok((mime, Arc::from(bytes)))
+                        Ok((mime, bytes))
                     }
                     Err(error) => {
                         self.failed_bytes += *bytes_read;
@@ -278,7 +290,7 @@ async fn inline_page_using(
         deadline,
         || requested() && job.active(),
         |url, limit, bytes_read| {
-            let (mime, bytes) = cache.raster(url, deadline, job, agent, bytes_read)?;
+            let (mime, bytes) = cache.raster(url, deadline, job, agent, bytes_read, |_| Ok(()))?;
             if encoded_len(mime, &bytes) > limit {
                 return Err(Failure::PageLimit);
             }
@@ -364,6 +376,7 @@ async fn native_page_with(
     let mut cache = job.cache().await;
     let active = || requested() && job.active();
     let mut unavailable = None;
+    let mut limited = false;
     let mut seen = HashSet::new();
     let deadline = Instant::now() + PAGE_TIME;
     for url in urls {
@@ -373,16 +386,21 @@ async fn native_page_with(
         if pictures.contains(url) || !seen.insert(url) {
             continue;
         }
-        let result = cache.raster(url, deadline, job, agent, &mut 0);
+        let result = cache.raster(url, deadline, job, agent, &mut 0, |(_, bytes)| {
+            if active() {
+                pictures.insert(url, bytes)
+            } else {
+                // The other renderer can still use an image already fetched.
+                Ok(())
+            }
+        });
         if !active() {
             break;
         }
-        if let Err(error) = result.and_then(|(_, bytes)| pictures.insert(url, &bytes)) {
-            let limited = error == Failure::PageLimit;
-            UnavailableImages::record(&mut unavailable, error);
-            if limited {
-                break;
-            }
+        match result {
+            Err(Failure::PageLimit) if std::mem::replace(&mut limited, true) => {}
+            Err(error) => UnavailableImages::record(&mut unavailable, error),
+            Ok(_) => {}
         }
     }
     (pictures, unavailable)
@@ -772,6 +790,139 @@ mod tests {
     const PNG_OK: &str = "200 OK\r\nContent-Type: image/png";
 
     #[test]
+    fn a_small_native_image_still_fits_after_a_larger_one_exceeds_the_budget() {
+        use futures::executor::block_on;
+
+        let (listener, client) = image_server();
+        let port = listener.local_addr().unwrap().port();
+        let urls = ["large.png", "small.png"].map(|file| format!("http://{HOST}:{port}/{file}"));
+        let job = Arc::new(Download::default()).job();
+        block_on(job.cache()).encoded_bytes = PAGE_BYTES - 1024;
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                respond(accept(&listener), "/large.png", PNG_OK, &[0; 2048]);
+                respond(accept(&listener), "/small.png", PNG_OK, &png_fixture());
+            });
+            let (pictures, failure) = block_on(native_page_with(
+                &urls,
+                Default::default(),
+                &job,
+                || true,
+                &client,
+            ));
+            assert!(!pictures.contains(&urls[0]));
+            assert!(pictures.contains(&urls[1]));
+            assert!(matches!(
+                failure,
+                Some(UnavailableImages {
+                    first: Failure::Limit,
+                    count: 1,
+                    ..
+                })
+            ));
+        });
+        no_request(&listener);
+    }
+
+    #[test]
+    fn an_exhausted_download_budget_still_displays_later_cached_images() {
+        use futures::executor::block_on;
+
+        let (listener, client) = image_server();
+        let port = listener.local_addr().unwrap().port();
+        let urls = ["large.png", "small.png"].map(|file| format!("http://{HOST}:{port}/{file}"));
+        let job = Arc::new(Download::default()).job();
+        let mut cache = block_on(job.cache());
+        cache.encoded_bytes = PAGE_BYTES;
+        cache
+            .rasters
+            .insert(urls[1].clone(), Ok(("image/png", Arc::from(png_fixture()))));
+        drop(cache);
+
+        let (pictures, failure) = block_on(native_page_with(
+            &urls,
+            Default::default(),
+            &job,
+            || true,
+            &client,
+        ));
+        assert!(!pictures.contains(&urls[0]));
+        assert!(pictures.contains(&urls[1]));
+        assert!(matches!(
+            failure,
+            Some(UnavailableImages {
+                first: Failure::PageLimit,
+                count: 1,
+                ..
+            })
+        ));
+        no_request(&listener);
+    }
+
+    #[test]
+    fn native_retry_does_not_keep_the_budget_of_a_rejected_raster() {
+        use futures::executor::block_on;
+
+        let (listener, client) = image_server();
+        let port = listener.local_addr().unwrap().port();
+        let urls = ["retry.png", "small.png"].map(|file| format!("http://{HOST}:{port}/{file}"));
+        let download = Arc::new(Download::default());
+        let job = download.job();
+        let png = png_fixture();
+        let mut damaged = png.clone();
+        let idat = damaged.windows(4).position(|kind| kind == b"IDAT").unwrap();
+        damaged[idat + 4] ^= 0xff;
+        assert!(check_raster(&damaged, image::ImageFormat::Png).is_ok());
+        let picture_bytes = encoded_len("image/png", &png);
+
+        let pictures = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                respond(accept(&listener), "/retry.png", PNG_OK, &damaged);
+                respond(accept(&listener), "/small.png", PNG_OK, &png);
+            });
+            let (pictures, failure) = block_on(native_page_with(
+                &urls,
+                Default::default(),
+                &job,
+                || true,
+                &client,
+            ));
+            assert!(!pictures.contains(&urls[0]));
+            assert!(pictures.contains(&urls[1]));
+            assert!(matches!(
+                failure,
+                Some(UnavailableImages {
+                    first: Failure::Damaged,
+                    count: 1,
+                    ..
+                })
+            ));
+            pictures
+        });
+        {
+            let cache = block_on(job.cache());
+            assert_eq!(cache.encoded_bytes, picture_bytes);
+            assert_eq!(cache.failed_bytes, damaged.len());
+        }
+
+        download.retry();
+        let retry = download.job();
+        std::thread::scope(|scope| {
+            scope.spawn(|| respond(accept(&listener), "/retry.png", PNG_OK, &png));
+            let (pictures, failure) =
+                block_on(native_page_with(&urls, pictures, &retry, || true, &client));
+            assert!(pictures.contains(&urls[0]));
+            assert!(pictures.contains(&urls[1]));
+            assert!(failure.is_none());
+        });
+        let cache = block_on(retry.cache());
+        assert_eq!(cache.encoded_bytes, 2 * picture_bytes);
+        assert_eq!(cache.failed_bytes, 0);
+        no_request(&listener);
+    }
+
+    #[test]
     fn an_untried_url_can_download_in_the_next_renderers_time_budget() {
         use futures::executor::block_on;
 
@@ -783,7 +934,7 @@ mod tests {
         let job = download.job();
         let mut cache = block_on(job.cache());
         assert!(matches!(
-            cache.raster(&map, Instant::now(), &job, &client, &mut 0),
+            cache.raster(&map, Instant::now(), &job, &client, &mut 0, |_| Ok(())),
             Err(Failure::TimedOut)
         ));
         assert!(cache.rasters.is_empty());
