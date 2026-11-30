@@ -2406,7 +2406,9 @@ impl Render for ComposeView {
         if let Some(frames) = &self.frames {
             frames.borrow_mut().render_started(
                 Instant::now(),
-                self.recipients.animating() || self.quote_glide.is_some(),
+                self.recipients.animating()
+                    || self.quote_glide.is_some()
+                    || self.quote_reveal.is_some(),
             );
         }
         self.sync_from_hub();
@@ -3291,9 +3293,9 @@ impl ComposeView {
             };
             let waiting = self.quote_open && self.quote_height.get() < 0.;
             let gentle = self.quote_height.get() > motion::LONG_GLIDE_PX;
-            self.quote_reveal = self
-                .motion
-                .start(duration, now)
+            self.quote_reveal = (from != to)
+                .then(|| self.motion.start(duration, now))
+                .flatten()
                 .map(|transition| QuoteReveal {
                     from,
                     to,
