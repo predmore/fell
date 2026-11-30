@@ -3,7 +3,8 @@
 //! Motions cross from one text element to the next within the message.
 
 use super::*;
-use std::collections::VecDeque;
+use smallvec::SmallVec;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Characters or whole visual lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,6 +604,7 @@ impl State {
         let (mut line, _) = self.leaves[at].line_of(offset);
         let goal = self.goal_x(at, offset, window);
         let start = (at, line);
+        let mut layout = None;
         loop {
             let remaining = if down {
                 self.leaves[at].line_count().saturating_sub(line + 1)
@@ -615,7 +617,8 @@ impl State {
             if count == 0 {
                 break;
             }
-            let Some(next) = self.line_beside(at, line, down, goal) else {
+            let geometry = layout.get_or_insert_with(|| VerticalLayout::new(self, at));
+            let Some(next) = geometry.beside(self, at, line, down, goal) else {
                 break;
             };
             (at, line) = next;
@@ -725,81 +728,9 @@ impl State {
         Some(self.on_line(leaf, index, goal, window))
     }
 
-    /// The nearest line below (or above) line `line` of leaf `at` in
-    /// another of the message's leaves, by where it is on screen: table
-    /// cells sit side by side, so the next leaf can be on the same row.
-    /// Among lines on the same row, the one nearest the column wins.
-    fn line_beside(
-        &self,
-        at: usize,
-        line: usize,
-        down: bool,
-        goal: Pixels,
-    ) -> Option<(usize, usize)> {
-        let from = &self.leaves[at];
-        let top = from.bounds.top() + from.line_height * line as f32;
-        let bottom = top + from.line_height;
-        let cell = from.ctx.cell;
-        let siblings = self.siblings(at);
-        // A table laid out as a grid: somewhere in it, two cells of one row
-        // sit side by side. Stacked on a narrow screen, its cells read top
-        // to bottom like paragraphs.
-        let grid = cell.is_some_and(|(table, ..)| {
-            // Each column's extent within each row, then a comparison of
-            // the columns of a row: one pass over the table's text.
-            let mut rows: std::collections::HashMap<
-                u32,
-                std::collections::HashMap<u32, (Pixels, Pixels)>,
-            > = std::collections::HashMap::new();
-            for &other in &siblings {
-                let leaf = &self.leaves[other];
-                if let Some((t, row, column)) = leaf.ctx.cell
-                    && t == table
-                {
-                    let span = rows
-                        .entry(row)
-                        .or_default()
-                        .entry(column)
-                        .or_insert((leaf.bounds.top(), leaf.bounds.bottom()));
-                    span.0 = span.0.min(leaf.bounds.top());
-                    span.1 = span.1.max(leaf.bounds.bottom());
-                }
-            }
-            rows.values().any(|columns| {
-                let spans: Vec<(Pixels, Pixels)> = columns.values().copied().collect();
-                spans.iter().enumerate().any(|(index, &(top, bottom))| {
-                    spans[index + 1..]
-                        .iter()
-                        .any(|&(other_top, other_bottom)| other_bottom > top && other_top < bottom)
-                })
-            })
-        });
-        let same_cell = |other: usize| cell.is_some() && self.leaves[other].ctx.cell == cell;
-        // Down the column in a grid: a taller cell beside this one must not
-        // pull the head across the row.
-        let same_column = |other: usize| {
-            grid && cell.zip(self.leaves[other].ctx.cell).is_some_and(
-                |((table, row, column), (other_table, other_row, other_column))| {
-                    table == other_table
-                        && column == other_column
-                        && if down {
-                            other_row > row
-                        } else {
-                            other_row < row
-                        }
-                },
-            )
-        };
-        // The rest of this cell first, then this column, then whatever is
-        // nearest on screen.
-        let tiers: [&dyn Fn(usize) -> bool; 3] = [&same_cell, &same_column, &|_| true];
-        tiers
-            .iter()
-            .find_map(|keep| self.nearest_line(&siblings, at, (top, bottom), down, goal, keep))
-    }
-
     /// The nearest line below (or above) the line from `top` to `bottom` of
     /// leaf `at`, among `candidates` that `keep` allows.
+    /// `LineBands` uses the reach and row tolerance of this search.
     fn nearest_line(
         &self,
         candidates: &[usize],
@@ -861,5 +792,185 @@ impl State {
             }
         }
         found.map(|(leaf, line, _, _)| (leaf, line))
+    }
+}
+
+/// One vertical motion's line ranges. Nearby ranges share a band when
+/// their lines could compete by column. Across bands, the closer one wins.
+struct LineBands {
+    leaves: Vec<usize>,
+    bands: Vec<LineBand>,
+}
+
+struct LineBand {
+    first: Pixels,
+    last: Pixels,
+    start: usize,
+}
+
+impl LineBands {
+    fn new(mut leaves: Vec<usize>, state: &State) -> Self {
+        let mut row_slack = px(0.);
+        leaves.retain(|&at| {
+            let leaf = &state.leaves[at];
+            row_slack = row_slack.max(leaf.line_height / 2.);
+            leaf.line_height > px(0.) && leaf.line_count() > 0
+        });
+        // Pixel offsets are signed when the reader is scrolled.
+        leaves.sort_unstable_by(|&a, &b| {
+            f32::from(state.leaves[a].bounds.top())
+                .total_cmp(&f32::from(state.leaves[b].bounds.top()))
+        });
+        let mut bands: Vec<LineBand> = Vec::new();
+        for (index, &at) in leaves.iter().enumerate() {
+            let leaf = &state.leaves[at];
+            let first = leaf.bounds.top();
+            let last = first + leaf.line_height * (leaf.line_count() - 1) as f32;
+            if let Some(band) = bands.last_mut()
+                && first - band.last < row_slack
+            {
+                band.last = band.last.max(last);
+            } else {
+                bands.push(LineBand {
+                    first,
+                    last,
+                    start: index,
+                });
+            }
+        }
+        // Keep the original tie-breaking order among candidates in each band.
+        for index in 0..bands.len() {
+            let end = bands.get(index + 1).map_or(leaves.len(), |band| band.start);
+            leaves[bands[index].start..end].sort_unstable();
+        }
+        Self { leaves, bands }
+    }
+
+    fn nearest(
+        &self,
+        state: &State,
+        at: usize,
+        bounds: (Pixels, Pixels),
+        down: bool,
+        goal: Pixels,
+        keep: impl Fn(usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        let find = |index: usize| {
+            let start = self.bands[index].start;
+            let end = self
+                .bands
+                .get(index + 1)
+                .map_or(self.leaves.len(), |band| band.start);
+            state.nearest_line(&self.leaves[start..end], at, bounds, down, goal, &keep)
+        };
+        // Leave a little room for the rounding in nearest_line's line math.
+        if down {
+            let start = self
+                .bands
+                .partition_point(|band| band.last < bounds.1 - px(2.));
+            (start..self.bands.len()).find_map(find)
+        } else {
+            let end = self
+                .bands
+                .partition_point(|band| band.first <= bounds.0 + px(2.));
+            (0..end).rev().find_map(find)
+        }
+    }
+}
+
+type TableCell = (u32, u32, u32);
+type CellLeaves = SmallVec<[usize; 2]>;
+type RowSpans = SmallVec<[(Pixels, Pixels); 4]>;
+
+struct VerticalLayout {
+    siblings: LineBands,
+    cells: HashMap<TableCell, LineBands>,
+    columns: HashMap<(u32, u32), LineBands>,
+}
+
+impl VerticalLayout {
+    fn new(state: &State, at: usize) -> Self {
+        let siblings = state.siblings(at);
+        let mut cells: HashMap<TableCell, CellLeaves> = HashMap::new();
+        for &at in &siblings {
+            if let Some(cell) = state.leaves[at].ctx.cell {
+                cells.entry(cell).or_default().push(at);
+            }
+        }
+        // A table is a grid if two cells in any row overlap vertically.
+        // Once a table qualifies there is no need to compare its other rows.
+        let mut rows: HashMap<(u32, u32), RowSpans> = HashMap::new();
+        let mut grids = HashSet::new();
+        for (&(table, row, _), leaves) in &cells {
+            if grids.contains(&table) {
+                continue;
+            }
+            let (top, bottom) = leaves.iter().map(|&at| state.leaves[at].bounds).fold(
+                (px(f32::INFINITY), px(f32::NEG_INFINITY)),
+                |(top, bottom), bounds| (top.min(bounds.top()), bottom.max(bounds.bottom())),
+            );
+            let spans = rows.entry((table, row)).or_default();
+            if spans
+                .iter()
+                .any(|&(other_top, other_bottom)| other_bottom > top && other_top < bottom)
+            {
+                grids.insert(table);
+            } else {
+                spans.push((top, bottom));
+            }
+        }
+        let mut columns: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for &at in &siblings {
+            if let Some((table, _, column)) = state.leaves[at].ctx.cell
+                && grids.contains(&table)
+            {
+                columns.entry((table, column)).or_default().push(at);
+            }
+        }
+        Self {
+            siblings: LineBands::new(siblings, state),
+            cells: cells
+                .into_iter()
+                .filter(|(_, leaves)| leaves.len() > 1)
+                .map(|(cell, leaves)| (cell, LineBands::new(leaves.into_vec(), state)))
+                .collect(),
+            columns: columns
+                .into_iter()
+                .map(|(column, leaves)| (column, LineBands::new(leaves, state)))
+                .collect(),
+        }
+    }
+
+    fn beside(
+        &self,
+        state: &State,
+        at: usize,
+        line: usize,
+        down: bool,
+        goal: Pixels,
+    ) -> Option<(usize, usize)> {
+        let from = &state.leaves[at];
+        let top = from.bounds.top() + from.line_height * line as f32;
+        let bounds = (top, top + from.line_height);
+        let find = |bands: &LineBands| bands.nearest(state, at, bounds, down, goal, |_| true);
+        if let Some(cell @ (table, row, column)) = from.ctx.cell {
+            // Finish the cell, then stay in its column if it is a grid.
+            if let Some(next) = self.cells.get(&cell).and_then(find) {
+                return Some(next);
+            }
+            if let Some(next) = self.columns.get(&(table, column)).and_then(|bands| {
+                bands.nearest(state, at, bounds, down, goal, |other| {
+                    let (_, other_row, _) = state.leaves[other].ctx.cell.expect("column leaf");
+                    if down {
+                        other_row > row
+                    } else {
+                        other_row < row
+                    }
+                })
+            }) {
+                return Some(next);
+            }
+        }
+        find(&self.siblings)
     }
 }
