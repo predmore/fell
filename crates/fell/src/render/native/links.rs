@@ -698,6 +698,7 @@ pub(super) mod tests {
                 }]),
                 text: None,
                 fallback_links: Arc::new([]),
+                remote_rasters: Arc::default(),
                 scroll_anchors: Arc::default(),
             }
         }

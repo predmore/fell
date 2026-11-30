@@ -13955,6 +13955,20 @@ fn web_message_body(
     let reveal = frame.disclosures().quotes.get(&message.id).copied();
     let colorless =
         web.body.is_colorless() || web.outgoing.as_ref().is_some_and(Body::is_colorless);
+    let native_images = web.native_image_frame();
+    let handoff = if web.image_consent
+        && web.steady_images
+        && native_images.is_some_and(|images| images.pictures.is_some())
+    {
+        match (&web.outgoing, &web.body) {
+            (Some(Body::Native), Body::Web(picture)) | (Some(Body::Web(picture)), Body::Native) => {
+                crate::render::ImageHandoff::new(picture)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut layer = |shown: &Body, live, probes: Option<&NativeBodyProbes>| match shown {
         Body::Placeholder => web_placeholder(theme, message, folds.columns, web.placeholder_height),
         Body::StoredText => native_link_scope(&message.id)
@@ -13975,7 +13989,10 @@ fn web_message_body(
                 .children(html_sections(
                     theme,
                     (body, web.continuation.as_ref(), false, probes),
-                    web.native_image_frame(),
+                    native_images.map(|mut images| {
+                        images.handoff = handoff.as_ref();
+                        images
+                    }),
                     FoldView { live, ..folds },
                     reveal,
                     markers,
@@ -14035,6 +14052,7 @@ fn web_message_body(
             });
             let snapshot = div()
                 .relative()
+                .children(handoff.as_ref().map(crate::render::ImageHandoff::web_probe))
                 .child(crate::render::web_snapshot(
                     picture,
                     folds.columns.card.width,
@@ -14115,7 +14133,11 @@ fn web_message_body(
                 .into_any_element()
         }
     };
-    let incoming = layer(&web.body, folds.live, web.native_probes.as_ref());
+    let incoming = layer(
+        &web.body,
+        folds.live && (handoff.is_none() || web.body_alpha[1] > 0.),
+        web.native_probes.as_ref(),
+    );
     let incoming = if let Some(batch) = &web.continuation_batch {
         let palette = mail_body::palette(theme);
         let gap = fell_render::reader_paragraph_gap(theme.ui_px);
@@ -14159,6 +14181,7 @@ fn web_message_body(
             web.web_probes
                 .as_ref()
                 .map(|probes| probes.layer_offsets.clone()),
+            handoff.clone(),
         )
     } else {
         incoming

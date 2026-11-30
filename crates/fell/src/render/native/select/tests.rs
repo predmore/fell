@@ -1275,6 +1275,7 @@ fn check_snapshot_selection(wide: bool) {
                 ]"#,
                 ))),
                 fallback_links: Arc::new([]),
+                remote_rasters: Arc::default(),
                 scroll_anchors: Arc::default(),
             },
         }
@@ -1471,6 +1472,7 @@ fn mixed_reader() -> (TestAppContext, VisualTestContext, ReaderSelection) {
                 ]}]"#,
             ))),
             fallback_links: Arc::new([]),
+            remote_rasters: Arc::default(),
             scroll_anchors: Arc::default(),
         },
     });
@@ -1799,6 +1801,7 @@ fn a_reply_keeps_the_depth_of_one_quoted_web_view_paragraph() {
             ]"#,
             ))),
             fallback_links: Arc::new([]),
+            remote_rasters: Arc::default(),
             scroll_anchors: Arc::default(),
         },
     });

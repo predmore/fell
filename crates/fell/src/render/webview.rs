@@ -42,6 +42,7 @@ pub(crate) struct Snapshot {
     pub text: Option<Arc<SnapshotText>>,
     pub fallback_links: Arc<[fell_render::Block]>,
     pub scroll_anchors: Arc<[WebAnchor]>,
+    pub remote_rasters: Arc<[WebRaster]>,
 }
 
 pub(crate) fn wide_display_scale(card: f32, document: f32) -> f32 {
@@ -76,6 +77,12 @@ pub(crate) struct WebAnchor {
 }
 
 #[derive(serde::Deserialize)]
+pub(crate) struct WebRaster {
+    pub source: String,
+    pub rect: [f32; 4],
+}
+
+#[derive(serde::Deserialize)]
 struct Document {
     height: i32,
     scroll_width: u32,
@@ -85,6 +92,7 @@ struct Document {
     paper: [Option<u32>; 2],
     links: Vec<WebLink>,
     scroll_anchors: Vec<WebAnchor>,
+    remote_rasters: Vec<WebRaster>,
     resume_heading: Option<String>,
     #[serde(skip)]
     text: Vec<selection::Block>,
@@ -521,6 +529,7 @@ fn wait_for_images(
             if (!clipped && width + leftGutter + rightGutter > readableWidth) return -1;
             const links = [];
             const scrollAnchors = [];
+            const remoteRasters = [];
             let resumeHeading = null;
             if (collectLinks && !losesColumns) {
                 const styles = new WeakMap();
@@ -552,6 +561,29 @@ fn wait_for_images(
                     // Shadows by themselves do not establish a text target.
                     return !transparent(style.color) && !transparent(style.webkitTextFillColor);
                 };
+                const plainImage = (element, rect) => {
+                    if (!element.hasAttribute('data-fell-reader-image')) return false;
+                    const own = styleOf(element);
+                    if (own.objectFit !== 'contain' || own.objectPosition !== '50% 50%' || own.borderRadius !== '0px') return false;
+                    for (let node = element; node; node = node.parentElement) {
+                        const style = styleOf(node);
+                        if (style.opacity !== '1' || style.filter !== 'none' || style.mixBlendMode !== 'normal' ||
+                            style.transform !== 'none' || style.clipPath !== 'none' ||
+                            (style.maskImage && style.maskImage !== 'none')) return false;
+                        if (node === element) continue;
+                        const clipX = style.overflowX !== 'visible';
+                        const clipY = style.overflowY !== 'visible';
+                        if (clipX || clipY) {
+                            const box = node.getBoundingClientRect();
+                            const left = box.left + node.clientLeft;
+                            const top = box.top + node.clientTop;
+                            if (style.borderRadius !== '0px' ||
+                                (clipX && (rect.left < left || rect.right > left + node.clientWidth)) ||
+                                (clipY && (rect.top < top || rect.bottom > top + node.clientHeight))) return false;
+                        }
+                    }
+                    return true;
+                };
                 if (body.hasAttribute('data-fell-remote-images')) {
                     const walker = document.createTreeWalker(body,
                         NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
@@ -567,6 +599,15 @@ fn wait_for_images(
                         if (visible(element) && (!text || hasTextInk(element))) {
                             if (text) range.selectNodeContents(node);
                             const rects = (text ? range : element).getClientRects();
+                            const source = !text && element.getAttribute('data-fell-remote-raster');
+                            if (source && remoteRasters.length < 48 && rects.length === 1 &&
+                                element.complete && element.naturalWidth > 0) {
+                                const rect = rects[0];
+                                if (rect.left >= 0 && rect.top >= 0 && rect.right <= captureWidth &&
+                                    rect.bottom <= viewportHeight && plainImage(element, rect)) {
+                                    remoteRasters.push({source, rect: [rect.left, rect.top, rect.width, rect.height]});
+                                }
+                            }
                             for (const rect of rects) {
                                 if (rect.width <= 0 || rect.height <= 0 ||
                                     rect.top >= viewportHeight || rect.bottom <= 0) continue;
@@ -653,7 +694,7 @@ fn wait_for_images(
             }
             return {height, scroll_width: width, capture_width: captureWidth,
                 pixel_ratio: window.devicePixelRatio, gutters: [leftGutter, rightGutter],
-                paper, links, scroll_anchors: scrollAnchors, resume_heading: resumeHeading};
+                paper, links, scroll_anchors: scrollAnchors, remote_rasters: remoteRasters, resume_heading: resumeHeading};
         })
     "#;
     if token.is_cancelled() {
@@ -1124,6 +1165,10 @@ fn surface_image(
                 .collect(),
         })
         .collect();
+    let remote_rasters: Vec<_> = std::mem::take(&mut document.remote_rasters)
+        .into_iter()
+        .filter_map(|image| map_rect(image.rect).map(|rect| WebRaster { rect, ..image }))
+        .collect();
     Some(Snapshot {
         image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
             pixels
@@ -1140,6 +1185,7 @@ fn surface_image(
         text,
         fallback_links: fallback_links.into(),
         scroll_anchors: scroll_anchors.into(),
+        remote_rasters: remote_rasters.into(),
     })
 }
 
@@ -1303,9 +1349,26 @@ mod tests {
                 };
                 assert!(above.text && below.text && !tile.text);
                 assert!(next_above.text && next_below.text && !image.text);
+                assert!(blocked.remote_rasters.is_empty());
+                let [raster] = loaded.remote_rasters.as_ref() else {
+                    panic!("one painted consented image");
+                };
+                assert_eq!(
+                    raster.source,
+                    fell_render::remote_image_key("https://example.test/map.png")
+                );
+                assert_eq!(raster.rect[1], image.lines[0][0]);
                 assert_eq!(above.lines, next_above.lines);
                 assert!(next_below.lines[0][0] - below.lines[0][0] > 120.);
                 assert!(contains_display_color(&loaded, [0x25, 0x79, 0x9d]));
+
+                let clipped = fell_render::WebMail::prepare(
+                    "<p style='height:40px;overflow:hidden'><img src='https://example.test/map.png' alt='Map'></p>",
+                );
+                let clipped =
+                    render(clipped.page_with_remote_images("light", None, |_| Some(src.clone())));
+                assert!(contains_display_color(&clipped, [0x25, 0x79, 0x9d]));
+                assert!(clipped.remote_rasters.is_empty());
             },
         );
     }

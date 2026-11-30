@@ -368,6 +368,7 @@ struct Shown {
     retry_until: Option<Instant>,
     reserves_tag: bool,
     image_consent: bool,
+    steady_images: bool,
     native_wrapping: Option<NativeWrapping>,
     native_images: Option<native_images::Frame>,
     native_position: Option<crate::scroll_anchor::NativeBodyPosition>,
@@ -442,6 +443,7 @@ impl Shown {
             retry_until: None,
             reserves_tag: false,
             image_consent: false,
+            steady_images: false,
             native_wrapping: None,
             native_images: None,
             native_position: None,
@@ -484,6 +486,12 @@ impl Shown {
             } else if incoming == 0. && self.outgoing.is_some() {
                 [outgoing, 0.]
             } else {
+                // Decide when the outgoing body changes. Reversals and
+                // unpainted snapshot replacements keep the existing underlay.
+                self.steady_images = incoming == 1.
+                    && self.native_images.as_ref().is_some_and(|images| {
+                        images.pictures.is_some() && images.at(now).progress == 1.
+                    });
                 self.outgoing = Some(previous);
                 [incoming, 0.]
             };
@@ -546,6 +554,7 @@ impl Shown {
     }
 
     fn finish_body_fade(&mut self) {
+        self.steady_images = false;
         self.fade = None;
         self.renderer_painted = None;
         self.body_painted = None;
@@ -756,6 +765,7 @@ impl Shown {
                     .placeholder_resize
                     .is_some_and(|(_, resize)| resize.running(now)),
             image_consent: self.image_consent,
+            steady_images: self.steady_images,
             native_images,
             native_probes,
             web_probes: None,
@@ -858,6 +868,7 @@ pub(super) struct Frame {
     pub placeholder_height: f32,
     placeholder_resizing: bool,
     pub image_consent: bool,
+    pub steady_images: bool,
     native_images: Option<native_images::Frame>,
     pub native_probes: Option<crate::scroll_anchor::NativeBodyProbes>,
     pub web_probes: Option<crate::scroll_anchor::WebBodyProbes>,
@@ -939,6 +950,7 @@ impl Frame {
             prior: images.prior.as_deref(),
             progress: images.progress,
             loading: images.loading,
+            handoff: None,
         })
     }
 
@@ -4082,6 +4094,7 @@ mod tests {
             links: Arc::default(),
             text: None,
             fallback_links: Arc::default(),
+            remote_rasters: Arc::default(),
             scroll_anchors: Arc::default(),
         }
     }
@@ -4981,6 +4994,61 @@ mod tests {
         shown.reserve_placeholder(500., Motion::new(false), middle);
         assert_eq!(shown.frame(middle).placeholder_height, 500.);
         assert!(!shown.frame(middle).body_animating());
+    }
+
+    #[test]
+    fn a_renderer_handoff_only_holds_an_image_that_was_ready_at_start() {
+        let mail = Arc::new(WebMail::prepare("<img src='https://example.test/map.png'>"));
+        let key = Key {
+            id: "map".into(),
+            sender: None,
+            mail: mail.clone(),
+            width: 440,
+            scheme: "dark",
+            background: None,
+            text: None,
+            images: true,
+            output: WebOutput::FITTED,
+            folds_open: false,
+        };
+        let mut downloads = native_images::Downloads::default();
+        downloads.install_test_pictures(&key, Default::default());
+        let ready = downloads.frame(&key, false);
+        let web = Body::Web(snapshot());
+        let motion = Motion::new(true);
+        let now = Instant::now();
+        let mut late = Shown::new(Arc::downgrade(&mail), None, false, false, None);
+        late.update(web.clone(), None, true, motion, now);
+        late.native_images = Some(ready.clone());
+        assert!(!late.frame(now + motion::QUICK).steady_images);
+
+        let mut settled = Shown::new(Arc::downgrade(&mail), None, false, false, None);
+        settled.native_images = Some(ready);
+        settled.update(web, None, true, motion, now);
+        assert!(settled.frame(now).steady_images);
+        settled.body_painted.as_ref().unwrap().set(Some(BodyPaint {
+            alpha: [0.6, 0.],
+            ..settled.body_start
+        }));
+        let recaptured = now + Duration::from_millis(30);
+        settled.update(Body::Web(snapshot()), None, true, motion, recaptured);
+        let frame = settled.frame(recaptured);
+        assert_eq!(frame.body_alpha, [0.6, 0.]);
+        assert!(frame.steady_images);
+        settled.body_painted.as_ref().unwrap().set(Some(BodyPaint {
+            alpha: [0., 0.6],
+            ..settled.body_start
+        }));
+        settled.update(Body::Native, None, false, motion, now + motion::QUICK);
+        assert!(settled.frame(now + motion::QUICK).steady_images);
+        settled.update(
+            Body::Native,
+            None,
+            false,
+            Motion::new(false),
+            now + motion::QUICK,
+        );
+        assert!(!settled.frame(now + motion::QUICK).steady_images);
     }
 
     #[test]
