@@ -32,6 +32,11 @@ pub(super) struct Visual {
     pub goal_row: Option<usize>,
     /// After `$`, `j` and `k` keep to the ends of lines.
     pub line_end: bool,
+    /// The head's element when the goal was last taken or kept: its left
+    /// edge, its width and its screen lines. Once the reader rewraps or
+    /// moves it (a resized window or pane split), the goal is taken again
+    /// from the head (#577).
+    goal_from: Option<(super::LeafId, Pixels, Pixels, usize)>,
 }
 
 impl Visual {
@@ -41,6 +46,7 @@ impl Visual {
             goal_x: None,
             goal_row: None,
             line_end: false,
+            goal_from: None,
         }
     }
 }
@@ -246,6 +252,11 @@ impl ReaderSelection {
         })
     }
 
+    /// The kind of selection `gv` would bring back.
+    pub(crate) fn last_visual_kind(&self) -> Option<VisualKind> {
+        self.0.borrow().last_visual.as_ref().map(|last| last.kind)
+    }
+
     /// What `gv` brings back next.
     pub(crate) fn set_last_visual(&self, last: LastVisual) {
         self.0.borrow_mut().last_visual = Some(last);
@@ -260,6 +271,15 @@ impl ReaderSelection {
     /// its line may be out of view.
     pub(crate) fn take_visual_reveal(&self) -> bool {
         std::mem::take(&mut self.0.borrow_mut().visual_reveal)
+    }
+
+    /// The `v`, `V` or `gv` waiting for its message to be drawn.
+    pub(crate) fn visual_requested(&self) -> Option<VisualStart> {
+        self.0
+            .borrow()
+            .visual_request
+            .as_ref()
+            .map(|request| request.2)
     }
 
     /// Forget a `v` still waiting for its message to be drawn.
@@ -398,10 +418,14 @@ impl ReaderSelection {
                 state.to_line(head.0, line).unwrap_or(head)
             }
             Move::Down | Move::Up => {
-                state.source_vertical(head, motion == Move::Down, count, window)
+                let head = state.source_vertical(head, motion == Move::Down, count, window);
+                state.keep_goal_from(head.0);
+                head
             }
             Move::ScreenDown | Move::ScreenUp => {
-                state.vertical(head, motion == Move::ScreenDown, count, window)
+                let head = state.vertical(head, motion == Move::ScreenDown, count, window);
+                state.keep_goal_from(head.0);
+                head
             }
             // `3$` and `3g$`: two lines on, then to the end.
             Move::LineEnd | Move::LastNonBlank | Move::ScreenLineEnd => {
@@ -716,9 +740,10 @@ impl State {
             return false;
         };
         // Where the cursor is, as Vim's stays where visual mode, a yank or
-        // a click left it, while that line is in this message and in view:
-        // `vf(`, `Esc`, then `vi(`. Scrolled up past it, the last line in
-        // view, as Vim moves the cursor into the window.
+        // a click left it, while that line is in this message and any of it
+        // is in view (the reader then glides it in whole): `vf(`, `Esc`,
+        // then `vi(`. Scrolled up past it, the last line in view, as Vim
+        // moves the cursor into the window.
         let cursor = self.cursor.as_ref().and_then(|cursor| {
             let (at, offset) = self.resolve(cursor)?;
             let leaf = &self.leaves[at];
@@ -726,7 +751,7 @@ impl State {
             if !ours.contains(&at) {
                 return None;
             }
-            if top >= viewport.top() && top + leaf.line_height <= viewport.bottom() {
+            if top < viewport.bottom() && top + leaf.line_height > viewport.top() {
                 // A caret past the text's last character is on it.
                 return Some((at, offset.min(last_char(&leaf.text))));
             }
@@ -1403,6 +1428,7 @@ impl State {
     /// The column `j`, `k` and paging keep: set by the first of a run of
     /// them from the head's glyph.
     pub(super) fn goal_x(&mut self, at: usize, offset: usize, window: &Window) -> Pixels {
+        self.forget_stale_goal();
         let (line, range) = self.leaves[at].line_of(offset);
         let count = self.leaves[at].line_count();
         match self.visual.and_then(|visual| visual.goal_x) {
@@ -1422,8 +1448,50 @@ impl State {
                 if let Some(visual) = self.visual.as_mut() {
                     visual.goal_x = Some(x);
                 }
+                self.keep_goal_from(at);
                 x
             }
+        }
+    }
+
+    /// The head's element as `j` and `k` leave it, with the goal they keep:
+    /// the next one checks it is still laid out the same.
+    fn keep_goal_from(&mut self, at: usize) {
+        let leaf = &self.leaves[at];
+        let from = (
+            leaf.id,
+            leaf.bounds.left(),
+            leaf.bounds.size.width,
+            leaf.line_count(),
+        );
+        if let Some(visual) = self.visual.as_mut() {
+            visual.goal_from = Some(from);
+        }
+    }
+
+    /// Drop a kept column once the head's element has been rewrapped or
+    /// moved since the last `j` or `k`: its x and screen row no longer mean
+    /// the same place. An element no longer drawn keeps the goal, as
+    /// nothing says it changed.
+    fn forget_stale_goal(&mut self) {
+        let Some(visual) = self.visual.as_mut() else {
+            return;
+        };
+        let Some((id, left, width, lines)) = visual.goal_from else {
+            return;
+        };
+        let Some(leaf) = self.index.get(&id).map(|&at| &self.leaves[at]) else {
+            return;
+        };
+        if (
+            leaf.bounds.left(),
+            leaf.bounds.size.width,
+            leaf.line_count(),
+        ) != (left, width, lines)
+        {
+            visual.goal_x = None;
+            visual.goal_row = None;
+            visual.goal_from = None;
         }
     }
 
