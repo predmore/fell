@@ -1513,14 +1513,14 @@ impl Default for CursorStyle {
 #[derive(Clone)]
 pub struct ClipboardCheckpoint {
     generation: Option<u64>,
-    item: Arc<std::sync::OnceLock<Option<ClipboardItem>>>,
+    contents: Arc<std::sync::OnceLock<Option<u64>>>,
 }
 
 impl ClipboardCheckpoint {
     pub(crate) fn ready(generation: Option<u64>, item: Option<ClipboardItem>) -> Self {
         Self {
             generation,
-            item: Arc::new(item.into()),
+            contents: Arc::new(item.as_ref().map(clipboard_fingerprint).into()),
         }
     }
 
@@ -1529,16 +1529,19 @@ impl ClipboardCheckpoint {
         executor: &BackgroundExecutor,
         read: impl FnOnce() -> Option<Option<ClipboardItem>> + Send + 'static,
     ) -> Self {
-        let item = Arc::new(std::sync::OnceLock::new());
-        let result = item.clone();
+        let contents = Arc::new(std::sync::OnceLock::new());
+        let result = contents.clone();
         executor
             .spawn(async move {
                 if let Some(value) = read() {
-                    let _ = result.set(value);
+                    let _ = result.set(value.as_ref().map(clipboard_fingerprint));
                 }
             })
             .detach();
-        Self { generation, item }
+        Self {
+            generation,
+            contents,
+        }
     }
 
     pub(crate) fn matches_generation(&self, generation: u64) -> bool {
@@ -1546,8 +1549,28 @@ impl ClipboardCheckpoint {
     }
 
     pub(crate) fn matches_item(&self, item: &Option<ClipboardItem>) -> bool {
-        self.item.get() == Some(item)
+        self.contents
+            .get()
+            .is_some_and(|known| *known == item.as_ref().map(clipboard_fingerprint))
     }
+}
+
+fn clipboard_fingerprint(item: &ClipboardItem) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for entry in item.entries() {
+        std::mem::discriminant(entry).hash(&mut hasher);
+        match entry {
+            ClipboardEntry::String(text) => {
+                text.text.hash(&mut hasher);
+                text.metadata.hash(&mut hasher);
+            }
+            ClipboardEntry::Image(image) => {
+                image.format.hash(&mut hasher);
+                image.id.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 /// A clipboard item that should be copied to the clipboard

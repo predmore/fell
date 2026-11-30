@@ -338,13 +338,12 @@ pub(super) fn operator_selection(
                 // An operator's final w stops at the previous line's end
                 // when the standalone motion would cross a line break.
                 if forward && step == count && next.0 > end.0 {
-                    if step == 1 && len == 0 {
-                        return Some(Selection::Lines {
-                            first: start.0,
-                            last: end.0,
-                        });
-                    }
-                    end.1 = editor.lines[end.0].chars().count();
+                    let line_len = editor.lines[end.0].chars().count();
+                    end = if line_len == 0 {
+                        (end.0 + 1, 0)
+                    } else {
+                        (end.0, line_len)
+                    };
                     break;
                 }
                 end = next;
@@ -354,7 +353,10 @@ pub(super) fn operator_selection(
         _ => return None,
     };
     let (start, mut end) = (start.min(end), start.max(end));
-    let starts_in_indent = start.1 <= first_nonblank(&editor.lines[start.0]);
+    let starts_in_indent = editor.lines[start.0]
+        .chars()
+        .take(start.1)
+        .all(|ch| matches!(ch, ' ' | '\t'));
     if motion != "$" && end.0 > start.0 && end.1 == 0 {
         end.0 -= 1;
         if starts_in_indent {
@@ -585,6 +587,25 @@ mod tests {
             let delete = operator_selection(&editor, Operator::Delete, motion, 2).unwrap();
             assert_eq!(delete, Selection::Lines { first: 0, last: 1 });
         }
+    }
+
+    #[test]
+    fn a_counted_word_motion_keeps_an_empty_line_in_its_range() {
+        let editor = Editor::from_body("foo\n\nbar\n");
+        for operator in [Operator::Delete, Operator::Yank] {
+            let range = operator_selection(&editor, operator, "w", 2).unwrap();
+            assert_eq!(range, Selection::Lines { first: 0, last: 1 });
+        }
+
+        let mut editor = Editor::from_body("x foo\n\nbar\n");
+        editor.col = 2;
+        let range = operator_selection(&editor, Operator::Delete, "w", 2).unwrap();
+        assert_eq!(
+            range.yank(&editor.lines),
+            Register::Characterwise("foo\n".into())
+        );
+        range.delete(&mut editor);
+        assert_eq!(editor.lines, ["x ", "bar"]);
     }
 
     #[test]

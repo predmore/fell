@@ -2938,7 +2938,10 @@ impl ComposeView {
                 "*" => Some(Source::Primary),
                 "\"" => Some(Source::Unnamed),
                 "_" => Some(Source::BlackHole),
-                _ => Some(Source::Unsupported),
+                _ => {
+                    self.status = format!("register {key} isn't available in compose").into();
+                    Some(Source::Unsupported)
+                }
             };
             return true;
         }
@@ -3361,6 +3364,7 @@ impl Render for ComposeView {
             _ if self.field != Field::Body => "insert",
             Mode::Normal => "normal",
             Mode::Insert => "insert",
+            Mode::Visual if self.editor.visual_line => "visual line",
             Mode::Visual => "visual",
         };
         // The mode word says it all; how to change mode is not news.
@@ -11205,6 +11209,32 @@ mod tests {
                 assert_eq!(view.editor.lines, ["abc", "debc", "f", "ghi"]);
             });
         }
+    }
+
+    #[test]
+    fn an_unsupported_register_reports_the_name_and_escape_cancels_a_prefix() {
+        let (_root, folder, hub) = compose_review_fixture("aaa\nbbb\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.field = super::Field::Body;
+            view
+        });
+        view.update(cx, |view, cx| {
+            for stroke in ["y", "y", "\"", "a", "d", "d"] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(view.editor.lines, ["aaa", "bbb"]);
+            assert_eq!(
+                view.status.as_ref(),
+                "register a isn't available in compose"
+            );
+
+            for stroke in ["\"", "escape", "p"] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(view.editor.lines, ["aaa", "aaa", "bbb"]);
+        });
     }
 
     #[test]

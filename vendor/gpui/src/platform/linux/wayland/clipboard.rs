@@ -13,7 +13,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 
 use crate::{
     BackgroundExecutor, ClipboardCheckpoint, ClipboardEntry, ClipboardItem, Image, ImageFormat,
-    WaylandClientStatePtr, hash,
+    WaylandClientStatePtr, hash, platform::linux::platform::read_fd,
 };
 
 /// Text mime types that we'll offer to other programs.
@@ -23,8 +23,9 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 /// Fell patch: rich text another app offers.
 const HTML_MIME_TYPE: &str = "text/html";
 /// Fell patch: how long a paste waits for the HTML before using plain text.
-const CLIPBOARD_READ_DEADLINE: Duration = Duration::from_millis(250);
-const CHECKPOINT_LIMIT: usize = 4 << 20;
+const HTML_READ_DEADLINE: Duration = Duration::from_millis(250);
+const CHECKPOINT_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const CHECKPOINT_LIMIT: usize = 64 << 20;
 
 /// Browsers write UTF-8, sometimes UTF-16 with a byte-order mark.
 fn decode_html(bytes: Vec<u8>) -> Option<String> {
@@ -125,7 +126,13 @@ impl<T: ReceiveData> DataOffer<T> {
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
         let fd = self.receive(connection, mime_type)?;
-        read_bounded(fd, usize::MAX)
+        match unsafe { read_fd(fd) } {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                log::error!("error reading clipboard pipe: {err:?}");
+                None
+            }
+        }
     }
 
     /// Fell patch: the offer's `text/html`, read up to `limit` bytes.
@@ -134,7 +141,7 @@ impl<T: ReceiveData> DataOffer<T> {
             return None;
         }
         let fd = self.receive(connection, HTML_MIME_TYPE)?;
-        decode_html(read_bounded(fd, limit)?)
+        decode_html(read_bounded(fd, limit, HTML_READ_DEADLINE, false)?)
     }
 
     fn checkpoint(
@@ -154,7 +161,7 @@ impl<T: ReceiveData> DataOffer<T> {
         };
         let fd = self.receive(connection, mime);
         ClipboardCheckpoint::deferred(Some(generation), executor, move || {
-            let bytes = read_bounded(fd?, CHECKPOINT_LIMIT)?;
+            let bytes = read_bounded(fd?, CHECKPOINT_LIMIT, CHECKPOINT_IDLE_TIMEOUT, true)?;
             let item = if let Some(format) = format {
                 ClipboardItem::new_image(&Image::from_bytes(format, bytes))
             } else {
@@ -204,9 +211,14 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 }
 
-fn read_bounded(mut fd: filedescriptor::FileDescriptor, limit: usize) -> Option<Vec<u8>> {
+fn read_bounded(
+    mut fd: filedescriptor::FileDescriptor,
+    limit: usize,
+    timeout: Duration,
+    idle_timeout: bool,
+) -> Option<Vec<u8>> {
     fd.set_non_blocking(true).ok()?;
-    let deadline = Instant::now() + CLIPBOARD_READ_DEADLINE;
+    let mut deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 16 * 1024];
     loop {
@@ -224,6 +236,9 @@ fn read_bounded(mut fd: filedescriptor::FileDescriptor, limit: usize) -> Option<
             Ok(0) => return Some(bytes),
             Ok(read) if read <= limit.saturating_sub(bytes.len()) => {
                 bytes.extend_from_slice(&chunk[..read]);
+                if idle_timeout {
+                    deadline = Instant::now() + timeout;
+                }
             }
             Ok(_) => return None,
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
