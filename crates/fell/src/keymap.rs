@@ -893,7 +893,8 @@ pub fn binding_text(keymap: &Keymap, action: Action) -> String {
             .bindings_for(Action::Visual)
             .iter()
             .filter_map(|binding| match binding.keys.as_slice() {
-                [key] => Some(format!(
+                // A leader on the same key takes it first.
+                [key] if *key != keymap.leader => Some(format!(
                     "{} in the reader",
                     key_label(*key, &keymap.leader_name)
                 )),

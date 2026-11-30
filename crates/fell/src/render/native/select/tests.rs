@@ -1080,6 +1080,73 @@ fn gv_reselects_the_last_selection_and_swaps_with_it_in_visual_mode() {
 }
 
 #[test]
+fn gv_from_normal_mode_keeps_the_selection_for_the_next_swap() {
+    // `vll Esc gv l gv`: the second `gv` brings back the shorter one.
+    let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::Right, 2);
+    state.end_visual();
+    assert!(state.start_visual_as("message", whole(), VisualStart::Reselect));
+    redraw(&mut window);
+    assert_eq!(state.text().as_deref(), Some("Shi"));
+    moved(&mut window, &state, Move::Right, 1);
+    assert_eq!(state.text().as_deref(), Some("Ship"));
+    assert!(state.start_visual_as("message", whole(), VisualStart::Reselect));
+    redraw(&mut window);
+    assert_eq!(state.text().as_deref(), Some("Shi"));
+    assert!(state.start_visual_as("message", whole(), VisualStart::Reselect));
+    redraw(&mut window);
+    assert_eq!(state.text().as_deref(), Some("Ship"));
+}
+
+#[test]
+fn a_counted_g_dollar_ends_that_many_screen_lines_on() {
+    let long = "word ".repeat(60);
+    let (_app, mut window, state) = reader(&format!("<p>{}</p>", long.trim_end()));
+    window.simulate_resize(gpui::size(px(300.), px(900.)));
+    redraw(&mut window);
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::ScreenLineEnd, 2);
+    assert_eq!(head_row(&state), 1);
+    let end = state.0.borrow().leaves[0].line_range(1).end;
+    assert!(head_of(&state).1 < end && head_of(&state).1 + 2 >= end.min(long.len()) - 1);
+}
+
+#[test]
+fn v_on_one_blank_line_takes_its_break() {
+    let (_app, mut window, state) = reader("<pre>One\n\nThree</pre>");
+    assert!(state.start_visual_as("message", whole(), VisualStart::Line));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::ToLine, 2);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    moved(&mut window, &state, Move::ToLine, 2);
+    assert_eq!(state.text().as_deref(), Some("\n"));
+}
+
+#[test]
+fn j_from_a_short_cell_skips_a_wrapped_cell_beside_it() {
+    let long = "word ".repeat(30);
+    let (_app, mut window, state) = reader(&format!(
+        "<table><tr><td>Hi</td><td>{}</td></tr></table><p>After.</p>",
+        long.trim_end()
+    ));
+    window.simulate_resize(gpui::size(px(320.), px(900.)));
+    redraw(&mut window);
+    let texts = state.leaf_texts();
+    let after = texts.iter().position(|text| text == "After.").unwrap();
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    assert_eq!(head_of(&state).0, 0);
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(head_of(&state).0, after);
+    // `k` takes the line above, which is the wrapped cell's.
+    moved(&mut window, &state, Move::Up, 1);
+    assert_eq!(head_of(&state), (1, 0));
+}
+
+#[test]
 fn gv_with_nothing_to_reselect_is_a_miss() {
     let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
     assert!(!state.start_visual_as("message", whole(), VisualStart::Reselect));

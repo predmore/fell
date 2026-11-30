@@ -1271,8 +1271,17 @@ impl State {
         // whichever way round and wherever in their lines the ends are.
         if selection.unit == Unit::Line {
             let (first, last) = (a0.min(head), a1.max(head));
-            let start = self.leaves[first.0].source_line(first.1).start;
-            let end = self.leaves[last.0].source_line(last.1).end;
+            let mut start = self.leaves[first.0].source_line(first.1).start;
+            let mut end = self.leaves[last.0].source_line(last.1).end;
+            // One blank line is its hard break, as Vim yanks it.
+            if (first.0, start) == (last.0, end) {
+                let text = &self.leaves[last.0].text;
+                if end < text.len() {
+                    end += 1;
+                } else if start > 0 {
+                    start -= 1;
+                }
+            }
             return Some(((first.0, start), (last.0, end)));
         }
         let (start, (last, end)) = if head < a0 {

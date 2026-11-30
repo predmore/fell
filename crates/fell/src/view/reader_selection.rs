@@ -35,7 +35,10 @@ impl Inbox {
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
         if stroke.key == "c" && modifiers.control && !modifiers.alt && !modifiers.platform {
+            // A count or prefix waiting in visual mode goes with it.
             self.visual_pending = VisualPending::None;
+            self.visual_count = 0;
+            cx.notify();
             return self.copy_reader_selection(cx);
         }
         if self.reader_selection.visual().is_some() && self.session.pane == Pane::Conversation {
@@ -481,6 +484,8 @@ impl Inbox {
             key_from(stroke)
         };
         let Some(key) = key else {
+            self.visual_count = 0;
+            cx.notify();
             return true;
         };
         // The leader opens which-key as usual, whatever key it is.

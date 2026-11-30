@@ -282,10 +282,14 @@ impl ReaderSelection {
             Move::ScreenDown | Move::ScreenUp => {
                 state.vertical(head, motion == Move::ScreenDown, count, window)
             }
-            // `3$`: two source lines on, then to the end.
-            Move::LineEnd | Move::LastNonBlank => {
+            // `3$` and `3g$`: two lines on, then to the end.
+            Move::LineEnd | Move::LastNonBlank | Move::ScreenLineEnd => {
                 if count > 1 {
-                    head = state.source_vertical(head, true, count - 1, window);
+                    head = if motion == Move::ScreenLineEnd {
+                        state.vertical(head, true, count - 1, window)
+                    } else {
+                        state.source_vertical(head, true, count - 1, window)
+                    };
                     if let Some(visual) = state.visual.as_mut() {
                         visual.goal_x = None;
                         visual.goal_row = None;
@@ -406,7 +410,7 @@ impl State {
         if self.press.is_some() {
             return false;
         }
-        let Some(last) = self.last_visual.take() else {
+        let Some(last) = self.last_visual.clone() else {
             return false;
         };
         let drawn = |point: &TextPoint| {
@@ -417,9 +421,9 @@ impl State {
             && drawn(&last.selection.anchor.1)
             && drawn(&last.selection.head))
         {
-            self.last_visual = Some(last);
             return false;
         }
+        // From visual mode the two swap; from normal mode it stays the last.
         self.remember_visual();
         self.clear_for_replacement();
         self.select(last.selection);
@@ -797,13 +801,32 @@ impl State {
             // Past the element's edge, from the source line's last (or
             // first) screen line.
             let edge = leaf.line_of(if down { line.end } else { line.start }).0;
+            let bottom = leaf.bounds.top() + leaf.line_height * (edge + 1) as f32;
             let geometry = layout.get_or_insert_with(|| VerticalLayout::new(self, at));
-            let Some((next, screen)) = geometry.beside(self, at, edge, down, goal) else {
+            // Going down, a source line that starts beside this one (a
+            // wrapped cell in the same table row) is not below it: look
+            // past its end.
+            let mut from = (at, edge);
+            let mut found = None;
+            for _ in 0..self.leaves.len() {
+                let Some((next, screen)) = geometry.beside(self, from.0, from.1, down, goal) else {
+                    break;
+                };
+                let leaf = &self.leaves[next];
+                let source = leaf.source_line(leaf.line_range(screen).start);
+                let first = leaf.line_of(source.start).0;
+                let top = leaf.bounds.top() + leaf.line_height * first as f32;
+                if !down || top >= bottom - px(1.) {
+                    found = Some((next, source));
+                    break;
+                }
+                from = (next, leaf.line_of(source.end).0);
+            }
+            let Some((next, source)) = found else {
                 break;
             };
             at = next;
-            let leaf = &self.leaves[at];
-            line = leaf.source_line(leaf.line_range(screen).start);
+            line = source;
         }
         if (at, line.start) == start {
             return (at, offset);
