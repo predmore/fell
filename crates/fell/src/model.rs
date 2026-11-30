@@ -4627,6 +4627,17 @@ mod tests {
         session.on_key(KeyId::Ctrl('w'), 10);
         session.on_key(KeyId::Char('p'), 10);
         assert_eq!(session.pane, Pane::Conversation);
+        // With Control held for the second key too, as Vim takes it.
+        for (key, pane) in [
+            ('h', Pane::List),
+            ('l', Pane::Conversation),
+            ('w', Pane::List),
+            ('p', Pane::Conversation),
+        ] {
+            session.on_key(KeyId::Ctrl('w'), 10);
+            session.on_key(KeyId::Ctrl(key), 10);
+            assert_eq!(session.pane, pane, "Ctrl-w Ctrl-{key}");
+        }
         // Left from the list, and right from the reader, stay put.
         session.on_key(KeyId::Alt('l'), 10);
         assert_eq!(session.pane, Pane::Conversation);

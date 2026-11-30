@@ -443,6 +443,8 @@ impl Inbox {
             && self.reader_selection.visual().is_some()
         {
             self.reader_selection.leave_visual();
+            // One visual mode at a time, as Back leaves it.
+            self.session.visual = false;
             cx.notify();
         }
         let Some((thread, start)) = self.pending_visual.clone() else {

@@ -763,6 +763,16 @@ pub enum SeqMatch {
 }
 
 pub fn match_seq(keymap: &Keymap, seq: &[KeyId]) -> SeqMatch {
+    let found = match_exact(keymap, seq);
+    // Control held through Vim's `Ctrl-w` chords: `Ctrl-w Ctrl-h` is
+    // `Ctrl-w h`, unless something binds it.
+    if let (SeqMatch::None, &[KeyId::Ctrl('w'), KeyId::Ctrl(key)]) = (found, seq) {
+        return match_exact(keymap, &[KeyId::Ctrl('w'), KeyId::Char(key)]);
+    }
+    found
+}
+
+fn match_exact(keymap: &Keymap, seq: &[KeyId]) -> SeqMatch {
     let mut prefix = false;
     for binding in &keymap.bindings {
         if binding.keys == seq {

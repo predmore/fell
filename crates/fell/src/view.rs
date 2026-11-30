@@ -5842,6 +5842,7 @@ impl Inbox {
         // once; the selection stays.
         if self.session.focused_attachment().is_some() && self.reader_selection.visual().is_some() {
             self.reader_selection.leave_visual();
+            self.session.visual = false;
         }
         let visual_start = match step.action {
             Some(Action::ReaderVisual) => Some(crate::render::VisualStart::Char),
@@ -20379,10 +20380,59 @@ mod tests {
             (Pane::Conversation, "", true, ships_on.clone())
         );
         // `Ctrl-w h` moves to the list; visual mode ends, the selection
-        // stays.
+        // stays, and so does no range: the list's flag, as `V` can leave
+        // it latched, goes too.
+        inbox
+            .update(&mut app, |inbox, _, _| inbox.session.visual = true)
+            .unwrap();
         press(&mut app, "w", true);
         press(&mut app, "h", false);
-        assert_eq!(state(&mut app), (Pane::List, "", false, ships_on));
+        assert_eq!(state(&mut app), (Pane::List, "", false, ships_on.clone()));
+        // List keys act on the list: no range was left armed.
+        press(&mut app, "j", false);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(!inbox.session.visual);
+                assert!(inbox.session.picked.is_empty());
+            })
+            .unwrap();
+        // `Alt-l` back: the selection is still there.
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                inbox.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers {
+                                alt: true,
+                                ..Modifiers::default()
+                            },
+                            key: "l".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        assert_eq!(state(&mut app), (Pane::Conversation, "", false, ships_on));
+        // Control held for the second key: `Ctrl-w Ctrl-h`, as Vim takes it.
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let everywhere = gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(10_000.), gpui::px(10_000.)),
+                };
+                assert!(inbox.reader_selection.start_visual(&id, everywhere));
+            })
+            .unwrap();
+        draw(&mut app);
+        press(&mut app, "w", true);
+        press(&mut app, "h", true);
+        let (pane, prefix, visual, _) = state(&mut app);
+        assert_eq!((pane, prefix, visual), (Pane::List, "", false));
     }
 
     #[test]
