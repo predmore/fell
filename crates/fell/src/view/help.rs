@@ -288,8 +288,17 @@ enum HelpRow {
 /// How far a mode's keys sit in from the action that enters the mode.
 const SUB_ROW_INSET: f32 = 12.;
 
-/// The keys inside reader visual mode, which have no actions of their own.
-const VISUAL_MODE_KEYS: &str = "hjkl w b e 0 $ {} gg G ^d ^u  o V y";
+/// The keys inside reader visual mode, which have no actions of their own,
+/// in rows short enough for a narrow window.
+/// Chords are written as Vim writes them (`gv`), with two spaces between
+/// keys.
+const VISUAL_MODE_KEYS: &[(&str, &str)] = &[
+    ("In visual mode", "o  v  ⇧V  gv  y  ⇧Y"),
+    ("Motions, with counts", "hjkl  w  b  e  {  }  gg  ⇧G"),
+    ("Source lines", "0  ^  $  g_"),
+    ("Screen lines", "gj  gk  g0  g$"),
+    ("Half pages", "ctrl-d  ctrl-u"),
+];
 
 fn help_rows(
     keymap: &Keymap,
@@ -304,8 +313,11 @@ fn help_rows(
                 (!keys.is_empty()).then_some(HelpRow::Action(action, keys))
             })
             .flat_map(|row| {
-                let mode = matches!(row, HelpRow::Action(Action::ReaderVisual, _))
-                    .then_some(HelpRow::Keys("In visual mode", VISUAL_MODE_KEYS));
+                let mode = matches!(row, HelpRow::Action(Action::ReselectText, _))
+                    .then_some(VISUAL_MODE_KEYS)
+                    .into_iter()
+                    .flatten()
+                    .map(|&(label, keys)| HelpRow::Keys(label, keys));
                 std::iter::once(row).chain(mode)
             })
             .peekable();

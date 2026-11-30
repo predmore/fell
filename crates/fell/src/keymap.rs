@@ -54,6 +54,10 @@ pub enum Action {
     Forward,
     FocusLinks,
     ReaderVisual,
+    /// `V` in the reader: select whole source lines.
+    ReaderVisualLine,
+    /// `gv`: select the text visual mode last left again.
+    ReselectText,
     CopySelection,
     CopySenderAddress,
     FocusAttachments,
@@ -142,6 +146,8 @@ impl Action {
             Self::Forward => "Forward",
             Self::FocusLinks => "Focus message links",
             Self::ReaderVisual => "Select text",
+            Self::ReaderVisualLine => "Select text by line",
+            Self::ReselectText => "Reselect text",
             Self::CopySelection => "Copy selection",
             Self::CopySenderAddress => "Copy sender's address",
             Self::FocusAttachments => "Focus attachments",
@@ -262,6 +268,8 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::BlockSenderImages,
             Action::FocusLinks,
             Action::ReaderVisual,
+            Action::ReaderVisualLine,
+            Action::ReselectText,
             Action::CopySelection,
             Action::CopySenderAddress,
         ],
@@ -489,6 +497,11 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('f')], Action::Forward, None);
     bind(&[KeyId::Tab], Action::FocusLinks, None);
     bind(&[KeyId::Char('v')], Action::ReaderVisual, None);
+    bind(
+        &[KeyId::Char('g'), KeyId::Char('v')],
+        Action::ReselectText,
+        None,
+    );
     bind(&[KeyId::Ctrl('c')], Action::CopySelection, None);
     bind(&[KeyId::Left], Action::PanWebLeft, None);
     bind(&[KeyId::Right], Action::PanWebRight, None);
@@ -518,6 +531,7 @@ fn default_bindings() -> Vec<Binding> {
         ('s', Action::SplitThread),
         ('m', Action::MergeThreads),
         ('v', Action::ReaderVisual),
+        ('V', Action::ReaderVisualLine),
         ('y', Action::CopySelection),
         ('a', Action::CopySenderAddress),
     ] {
@@ -858,6 +872,40 @@ pub fn binding_text(keymap: &Keymap, action: Action) -> String {
             .collect::<Vec<_>>();
         shortcuts.push(format!("{key} in wide view"));
         return shortcuts.join(" / ");
+    }
+    // `V` (whatever key selects a range) selects lines in the reader.
+    if action == Action::ReaderVisualLine {
+        let keys = |action| {
+            keymap
+                .bindings_for(action)
+                .iter()
+                .map(|binding| {
+                    binding
+                        .keys
+                        .iter()
+                        .map(|key| key_label(*key, &keymap.leader_name))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+        };
+        let in_reader = keymap
+            .bindings_for(Action::Visual)
+            .iter()
+            .filter_map(|binding| match binding.keys.as_slice() {
+                // A leader on the same key takes it first.
+                [key] if *key != keymap.leader => Some(format!(
+                    "{} in the reader",
+                    key_label(*key, &keymap.leader_name)
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        return in_reader
+            .into_iter()
+            .chain(keys(action))
+            .collect::<Vec<_>>()
+            .join(" · ");
     }
     if action == Action::SendDraft {
         return format!(

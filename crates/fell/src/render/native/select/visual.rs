@@ -1,12 +1,17 @@
 //! Keyboard visual mode over reader text: `v` starts it on a character,
 //! motions move the far end (the head) and `V` switches to whole lines.
 //! Motions cross from one text element to the next within the message.
+//!
+//! Lines follow Vim with `wrap` on. A source line runs between hard breaks
+//! (or the ends of a text element) however many screen lines it wraps
+//! onto: `j`, `k`, `0`, `^`, `$`, `g_`, `{count}G` and `V` work on source
+//! lines, and `gj`, `gk`, `g0`, `g$` and paging on screen lines.
 
 use super::*;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Characters or whole visual lines.
+/// Characters or whole source lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VisualKind {
     Char,
@@ -18,8 +23,29 @@ pub(super) struct Visual {
     pub kind: VisualKind,
     /// The column `j` and `k` keep, set by the first of a run of them.
     pub goal_x: Option<Pixels>,
+    /// With `goal_x`, the screen line within its source line `j` and `k`
+    /// keep: together, Vim's column on a line that wraps.
+    pub goal_row: Option<usize>,
     /// After `$`, `j` and `k` keep to the ends of lines.
     pub line_end: bool,
+}
+
+impl Visual {
+    fn new(kind: VisualKind) -> Self {
+        Self {
+            kind,
+            goal_x: None,
+            goal_row: None,
+            line_end: false,
+        }
+    }
+}
+
+/// The selection visual mode last left, for `gv`.
+#[derive(Clone, Debug)]
+pub(crate) struct LastVisual {
+    selection: Selection,
+    kind: VisualKind,
 }
 
 /// A visual-mode motion of the head.
@@ -30,10 +56,30 @@ pub(crate) enum Move {
     WordNext,
     WordBack,
     WordEnd,
+    /// `j`: the next source line.
     Down,
+    /// `k`: the source line before.
     Up,
+    /// `gj`: the next screen line.
+    ScreenDown,
+    /// `gk`: the screen line before.
+    ScreenUp,
+    /// `0`: the source line's first character.
     LineStart,
+    /// `^`: the source line's first character that is not a space.
+    FirstNonBlank,
+    /// `$`: the source line's last character. With a count, that many
+    /// lines on, counting this one.
     LineEnd,
+    /// `g_`: the source line's last character that is not a space.
+    LastNonBlank,
+    /// `g0`: the screen line's first character.
+    ScreenLineStart,
+    /// `g$`: the screen line's last character.
+    ScreenLineEnd,
+    /// `{count}G` and `{count}gg`: the first non-blank character of the
+    /// message's source line `count`.
+    ToLine,
     ParagraphNext,
     ParagraphBack,
     /// `o`: the other end becomes the head.
@@ -67,6 +113,23 @@ fn last_char(text: &str) -> usize {
     prev_grapheme(text, text.len())
 }
 
+/// The last character of `line` in `text`: its start when it is empty.
+pub(super) fn line_last(text: &str, line: Range<usize>) -> usize {
+    prev_grapheme(text, line.end).max(line.start)
+}
+
+/// `^`: the first character of `line` that is not a space, or its last
+/// when it is all spaces.
+pub(super) fn first_non_blank(text: &str, line: Range<usize>) -> usize {
+    let source = &text[line.clone()];
+    let lead = source.len() - source.trim_start().len();
+    if lead < source.len() {
+        line.start + lead
+    } else {
+        line_last(text, line)
+    }
+}
+
 /// Word starts or the starts of their last graphemes, skipping spaces.
 fn word_stops(text: &str, ends: bool) -> impl Iterator<Item = usize> + '_ {
     let mut graphemes = text.grapheme_indices(true).peekable();
@@ -97,6 +160,14 @@ pub(super) fn glyph_middle(spans: &[(Pixels, Pixels, usize)], index: usize) -> P
         .map_or(px(0.), |(left, right, _)| (*left + *right) / 2.)
 }
 
+/// How visual mode starts: `v`, `V`, or `gv` on the selection it last left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisualStart {
+    Char,
+    Line,
+    Reselect,
+}
+
 impl ReaderSelection {
     /// Keyboard visual mode, if it is on.
     pub(crate) fn visual(&self) -> Option<VisualKind> {
@@ -104,18 +175,30 @@ impl ReaderSelection {
     }
 
     /// `v`: start visual mode on the selection there is, or on the first
-    /// character of `group`'s text in view. Before the reader has drawn
-    /// that message, it starts on the next frame.
+    /// character of `group`'s text in view.
+    #[cfg(test)]
     pub(crate) fn start_visual(&self, group: &str, viewport: Bounds<Pixels>) -> bool {
+        self.start_visual_as(group, viewport, VisualStart::Char)
+    }
+
+    /// `v`, `V` or `gv` in message `group`. Before the reader has drawn
+    /// that message, it starts on the next frame. In visual mode, `gv`
+    /// swaps the selection with the one visual mode last left.
+    pub(crate) fn start_visual_as(
+        &self,
+        group: &str,
+        viewport: Bounds<Pixels>,
+        start: VisualStart,
+    ) -> bool {
         let mut state = self.0.borrow_mut();
         if state.leaves.iter().any(|leaf| {
             leaf.group
                 .as_ref()
                 .is_some_and(|known| known.as_ref() == group)
         }) {
-            state.start_visual(group, viewport)
+            state.begin_visual(group, viewport, start)
         } else {
-            state.visual_request = Some((group.to_owned().into(), 0));
+            state.visual_request = Some((group.to_owned().into(), 0, start));
             true
         }
     }
@@ -123,23 +206,33 @@ impl ReaderSelection {
     /// `v` and `V` within visual mode: switch between characters and lines.
     /// Both ends stay where they are; lines are worked out from them.
     pub(crate) fn set_visual_kind(&self, kind: VisualKind) {
-        let mut state = self.0.borrow_mut();
-        let Some(visual) = state.visual.as_mut() else {
-            return;
-        };
-        visual.kind = kind;
-        if let Some(current) = state.current.as_mut() {
-            current.unit = match kind {
-                VisualKind::Char => Unit::Char,
-                VisualKind::Line => Unit::Line,
-            };
-            current.inclusive = kind == VisualKind::Char;
-        }
+        self.0.borrow_mut().set_visual_kind(kind);
     }
 
-    /// Whether a `v` found no text in its message, once: for a notice.
-    pub(crate) fn take_visual_missed(&self) -> bool {
-        std::mem::take(&mut self.0.borrow_mut().visual_missed)
+    /// How a start found nothing to select once its message was drawn,
+    /// once: for a notice.
+    pub(crate) fn take_visual_missed(&self) -> Option<VisualStart> {
+        self.0.borrow_mut().visual_missed.take()
+    }
+
+    /// The selection as visual mode has it now, for `gv` to bring back
+    /// after `Y` widens it to lines.
+    pub(crate) fn visual_snapshot(&self) -> Option<LastVisual> {
+        let state = self.0.borrow();
+        Some(LastVisual {
+            selection: state.current.clone()?,
+            kind: state.visual?.kind,
+        })
+    }
+
+    /// What `gv` brings back next.
+    pub(crate) fn set_last_visual(&self, last: LastVisual) {
+        self.0.borrow_mut().last_visual = Some(last);
+    }
+
+    /// A mouse button is down on the reader's text.
+    pub(crate) fn pressed(&self) -> bool {
+        self.0.borrow().press.is_some()
     }
 
     /// Whether a `v` that waited for its message has just started, once:
@@ -153,9 +246,11 @@ impl ReaderSelection {
         self.0.borrow_mut().visual_request = None;
     }
 
-    /// Leave visual mode; the highlight fades out.
+    /// Leave visual mode; the highlight fades out and `gv` can bring it
+    /// back.
     pub(crate) fn end_visual(&self) {
         let mut state = self.0.borrow_mut();
+        state.remember_visual();
         state.visual = None;
         state.close_menu();
         state.clear();
@@ -175,13 +270,24 @@ impl ReaderSelection {
         if state.press.is_some() {
             return None;
         }
-        if !matches!(motion, Move::Down | Move::Up)
-            && let Some(visual) = state.visual.as_mut()
-        {
-            visual.goal_x = None;
-            visual.line_end = motion == Move::LineEnd;
+        if let Some(visual) = state.visual.as_mut() {
+            match motion {
+                Move::Down | Move::Up => {}
+                // The screen column stays; the row is the source line's.
+                Move::ScreenDown | Move::ScreenUp => visual.goal_row = None,
+                _ => {
+                    visual.goal_x = None;
+                    visual.goal_row = None;
+                    visual.line_end = motion == Move::LineEnd;
+                }
+            }
         }
-        let count = count.clamp(1, 10_000);
+        // A line number can be past any count of steps.
+        let count = if motion == Move::ToLine {
+            count.max(1)
+        } else {
+            count.clamp(1, 10_000)
+        };
         let mut head = state
             .current
             .as_ref()
@@ -190,7 +296,28 @@ impl ReaderSelection {
             Move::WordNext | Move::WordBack | Move::WordEnd => {
                 state.move_words(head, motion, count)
             }
-            Move::Down | Move::Up => state.vertical(head, motion == Move::Down, count, window),
+            Move::Down | Move::Up => {
+                state.source_vertical(head, motion == Move::Down, count, window)
+            }
+            Move::ScreenDown | Move::ScreenUp => {
+                state.vertical(head, motion == Move::ScreenDown, count, window)
+            }
+            // `3$` and `3g$`: two lines on, then to the end.
+            Move::LineEnd | Move::LastNonBlank | Move::ScreenLineEnd => {
+                if count > 1 {
+                    head = if motion == Move::ScreenLineEnd {
+                        state.vertical(head, true, count - 1, window)
+                    } else {
+                        state.source_vertical(head, true, count - 1, window)
+                    };
+                    if let Some(visual) = state.visual.as_mut() {
+                        visual.goal_x = None;
+                        visual.goal_row = None;
+                    }
+                }
+                state.moved(head, motion).unwrap_or(head)
+            }
+            Move::ToLine => state.to_line(head.0, count).unwrap_or(head),
             _ => {
                 for _ in 0..count {
                     let Some(next) = state.moved(head, motion) else {
@@ -227,6 +354,10 @@ impl ReaderSelection {
             return None;
         }
         let before = state.head_line()?;
+        // Paging keeps the screen column, as `gj` does.
+        if let Some(visual) = state.visual.as_mut() {
+            visual.goal_row = None;
+        }
         let (at, offset) = state.page(distance, window)?;
         let head = state.point(at, offset);
         if let Some(current) = state.current.as_mut() {
@@ -261,6 +392,65 @@ impl State {
         })
     }
 
+    pub(super) fn begin_visual(
+        &mut self,
+        group: &str,
+        viewport: Bounds<Pixels>,
+        start: VisualStart,
+    ) -> bool {
+        match start {
+            VisualStart::Reselect => self.reselect_visual(),
+            VisualStart::Char | VisualStart::Line => {
+                let started = self.start_visual(group, viewport);
+                if started && start == VisualStart::Line {
+                    self.set_visual_kind(VisualKind::Line);
+                }
+                started
+            }
+        }
+    }
+
+    fn set_visual_kind(&mut self, kind: VisualKind) {
+        let Some(visual) = self.visual.as_mut() else {
+            return;
+        };
+        visual.kind = kind;
+        if let Some(current) = self.current.as_mut() {
+            current.unit = match kind {
+                VisualKind::Char => Unit::Char,
+                VisualKind::Line => Unit::Line,
+            };
+            current.inclusive = kind == VisualKind::Char;
+        }
+    }
+
+    /// `gv`: the selection visual mode last left, while its text is still
+    /// drawn natively. In visual mode, it and the current one swap.
+    fn reselect_visual(&mut self) -> bool {
+        if self.press.is_some() {
+            return false;
+        }
+        let Some(last) = self.last_visual.clone() else {
+            return false;
+        };
+        let drawn = |point: &TextPoint| {
+            self.resolve(point)
+                .is_some_and(|(at, _)| self.leaves[at].keyed())
+        };
+        if !(drawn(&last.selection.anchor.0)
+            && drawn(&last.selection.anchor.1)
+            && drawn(&last.selection.head))
+        {
+            return false;
+        }
+        // From visual mode the two swap; from normal mode it stays the last.
+        self.remember_visual();
+        self.clear_for_replacement();
+        self.select(last.selection);
+        self.visual = Some(Visual::new(last.kind));
+        true
+    }
+
     pub(super) fn start_visual(&mut self, group: &str, viewport: Bounds<Pixels>) -> bool {
         let selected = self
             .current
@@ -293,11 +483,7 @@ impl State {
             && current.unit == Unit::Line
             && self.span_of(&current).is_some()
         {
-            self.visual = Some(Visual {
-                kind: VisualKind::Line,
-                goal_x: None,
-                line_end: false,
-            });
+            self.visual = Some(Visual::new(VisualKind::Line));
             return true;
         }
         if let Some(current) = self.current.clone()
@@ -327,11 +513,7 @@ impl State {
                 current.unit = Unit::Char;
                 current.inclusive = true;
             }
-            self.visual = Some(Visual {
-                kind: VisualKind::Char,
-                goal_x: None,
-                line_end: false,
-            });
+            self.visual = Some(Visual::new(VisualKind::Char));
             return true;
         }
         false
@@ -399,11 +581,7 @@ impl State {
             unit: Unit::Char,
             inclusive: true,
         });
-        self.visual = Some(Visual {
-            kind: VisualKind::Char,
-            goal_x: None,
-            line_end: false,
-        });
+        self.visual = Some(Visual::new(VisualKind::Char));
         true
     }
 
@@ -533,14 +711,29 @@ impl State {
                     })
                 }
             }
-            Move::WordNext | Move::WordBack | Move::WordEnd | Move::Down | Move::Up => {
+            Move::WordNext
+            | Move::WordBack
+            | Move::WordEnd
+            | Move::Down
+            | Move::Up
+            | Move::ScreenDown
+            | Move::ScreenUp
+            | Move::ToLine => {
                 unreachable!("word and line motions apply their count together")
             }
-            Move::LineStart => (at, self.leaves[at].line_of(offset).1.start),
-            Move::LineEnd => {
-                let range = self.leaves[at].line_of(offset).1;
-                (at, prev_grapheme(&text, range.end).max(range.start))
+            Move::LineStart => (at, self.leaves[at].source_line(offset).start),
+            Move::LineEnd => (at, line_last(&text, self.leaves[at].source_line(offset))),
+            Move::FirstNonBlank => (
+                at,
+                first_non_blank(&text, self.leaves[at].source_line(offset)),
+            ),
+            Move::LastNonBlank => {
+                let line = self.leaves[at].source_line(offset);
+                let trimmed = text[line.clone()].trim_end().len();
+                (at, line_last(&text, line.start..line.start + trimmed))
             }
+            Move::ScreenLineStart => (at, self.leaves[at].line_of(offset).1.start),
+            Move::ScreenLineEnd => (at, line_last(&text, self.leaves[at].line_of(offset).1)),
             Move::ParagraphNext => match text[offset..].find("\n\n") {
                 Some(gap) => {
                     // Past the gap, and any lines of only spaces or tabs
@@ -592,8 +785,149 @@ impl State {
         })
     }
 
-    /// `j` and `k`: the character on the line below or above, as near the
-    /// column the run of them started from as the line allows.
+    pub(super) fn remember_visual(&mut self) {
+        if let (Some(visual), Some(selection)) = (self.visual, self.current.clone()) {
+            self.last_visual = Some(LastVisual {
+                selection,
+                kind: visual.kind,
+            });
+        }
+    }
+
+    /// `j` and `k`: the source line below or above, `count` times. Within
+    /// an element that is the next hard line; past its end, the line
+    /// beside it on screen, as `gj` finds it, so a table keeps its column.
+    fn source_vertical(
+        &mut self,
+        (mut at, offset): (usize, usize),
+        down: bool,
+        count: usize,
+        window: &Window,
+    ) -> (usize, usize) {
+        let (goal_row, goal) = self.source_goal(at, offset, window);
+        let mut line = self.leaves[at].source_line(offset);
+        let start = (at, line.start);
+        let mut layout = None;
+        for _ in 0..count {
+            let leaf = &self.leaves[at];
+            if down && line.end < leaf.text.len() {
+                line = leaf.source_line(line.end + 1);
+                continue;
+            }
+            if !down && line.start > 0 {
+                line = leaf.source_line(line.start - 1);
+                continue;
+            }
+            // Past the element's edge, from the source line's last (or
+            // first) screen line.
+            let edge = leaf.line_of(if down { line.end } else { line.start }).0;
+            let bottom = leaf.bounds.top() + leaf.line_height * (edge + 1) as f32;
+            let geometry = layout.get_or_insert_with(|| VerticalLayout::new(self, at));
+            // Going down, a source line that starts beside this one (a
+            // wrapped cell in the same table row) is not below it: look
+            // past its end.
+            let mut from = (at, edge);
+            let mut found = None;
+            for _ in 0..self.leaves.len() {
+                let Some((next, screen)) = geometry.beside(self, from.0, from.1, down, goal) else {
+                    break;
+                };
+                let leaf = &self.leaves[next];
+                let mut source = leaf.source_line(leaf.line_range(screen).start);
+                // Its own next source line may already be below.
+                loop {
+                    let first = leaf.line_of(source.start).0;
+                    let top = leaf.bounds.top() + leaf.line_height * first as f32;
+                    if !down || top >= bottom - px(1.) {
+                        found = Some((next, source.clone()));
+                        break;
+                    }
+                    if source.end >= leaf.text.len() {
+                        break;
+                    }
+                    source = leaf.source_line(source.end + 1);
+                }
+                if found.is_some() {
+                    break;
+                }
+                from = (next, leaf.line_of(source.end).0);
+            }
+            let Some((next, source)) = found else {
+                break;
+            };
+            at = next;
+            line = source;
+        }
+        if (at, line.start) == start {
+            return (at, offset);
+        }
+        self.on_source_line(at, line, goal_row, goal, window)
+    }
+
+    /// The head's place on source line `line` of leaf `at`: on the goal's
+    /// screen line within it at the goal column, or at its end after `$`
+    /// or when it has fewer screen lines, as Vim keeps a column.
+    fn on_source_line(
+        &self,
+        at: usize,
+        line: Range<usize>,
+        goal_row: usize,
+        goal: Pixels,
+        window: &Window,
+    ) -> (usize, usize) {
+        let leaf = &self.leaves[at];
+        let first = leaf.line_of(line.start).0;
+        let last = leaf.line_of(line.end).0;
+        let row = first + goal_row;
+        if self.visual.is_some_and(|visual| visual.line_end) || row > last {
+            return (at, line_last(&leaf.text, line));
+        }
+        self.on_line(at, row, goal, window)
+    }
+
+    /// The column and the screen line within its source line that `j` and
+    /// `k` keep: set by the first of a run of them from the head.
+    fn source_goal(&mut self, at: usize, offset: usize, window: &Window) -> (usize, Pixels) {
+        let goal = self.goal_x(at, offset, window);
+        if let Some(row) = self.visual.and_then(|visual| visual.goal_row) {
+            return (row, goal);
+        }
+        let leaf = &self.leaves[at];
+        let start = leaf.source_line(offset).start;
+        let row = leaf.line_of(offset).0 - leaf.line_of(start).0;
+        if let Some(visual) = self.visual.as_mut() {
+            visual.goal_row = Some(row);
+        }
+        (row, goal)
+    }
+
+    /// `{count}G`: the first non-blank character of source line `number`
+    /// of `at`'s message, counting from 1, or of its last line.
+    fn to_line(&self, at: usize, number: usize) -> Option<(usize, usize)> {
+        let siblings = self.siblings(at);
+        let mut left = number.max(1) - 1;
+        for &leaf in &siblings {
+            let text = &self.leaves[leaf].text;
+            let lines = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
+            if left < lines {
+                let start = match left {
+                    0 => 0,
+                    _ => text
+                        .match_indices('\n')
+                        .nth(left - 1)
+                        .map_or(0, |(at, _)| at + 1),
+                };
+                return Some((leaf, first_non_blank(text, source_line(text, start))));
+            }
+            left -= lines;
+        }
+        let last = *siblings.last()?;
+        let text = &self.leaves[last].text;
+        Some((last, first_non_blank(text, source_line(text, text.len()))))
+    }
+
+    /// `gj` and `gk`: the character on the screen line below or above, as
+    /// near the column the run of them started from as the line allows.
     fn vertical(
         &mut self,
         (mut at, offset): (usize, usize),
@@ -648,7 +982,7 @@ impl State {
 
     /// The column `j`, `k` and paging keep: set by the first of a run of
     /// them from the head's glyph.
-    fn goal_x(&mut self, at: usize, offset: usize, window: &Window) -> Pixels {
+    pub(super) fn goal_x(&mut self, at: usize, offset: usize, window: &Window) -> Pixels {
         let (line, range) = self.leaves[at].line_of(offset);
         let count = self.leaves[at].line_count();
         match self.visual.and_then(|visual| visual.goal_x) {
