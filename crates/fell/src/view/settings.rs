@@ -138,8 +138,10 @@ impl HarnessSettings {
     }
 
     fn display(&self) -> (&str, Option<&'static str>) {
+        // An unreadable file reads as an error (dim, with a detail line), not
+        // as a working choice; the notice names the line to fix.
         let Ok(config) = &self.config else {
-            return ("Check agents.toml", None);
+            return ("agents.toml", Some("has an error"));
         };
         let choice = config
             .selected()
