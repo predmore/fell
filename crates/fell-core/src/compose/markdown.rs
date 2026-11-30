@@ -116,33 +116,30 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                         } else {
                             "- ".into()
                         };
-                        // The editor has one list level: a nested list's
-                        // items follow as sibling lines.
-                        let (lists, text): (Vec<_>, Vec<_>) = item
-                            .blocks
-                            .iter()
-                            .cloned()
-                            .partition(|block| matches!(block, Block::List { .. }));
-                        let body = document_to_markdown(&text);
-                        let mut out = format!(
-                            "{prefix}{}",
-                            body.split_whitespace().collect::<Vec<_>>().join(" ")
-                        );
-                        // Nested items are bullets, so they never repeat the
-                        // numbers of the list around them.
-                        for list in lists {
-                            let Block::List { items, .. } = list else {
-                                continue;
-                            };
-                            out.push('\n');
-                            out.push_str(&document_to_markdown(&[Block::List {
-                                ordered: false,
-                                start: 1,
-                                style: Default::default(),
-                                items,
-                            }]));
+                        // The editor has one list level: an item's text
+                        // stays on its line and a nested list's items follow
+                        // as sibling lines, in source order.
+                        let mut lines = Vec::new();
+                        let mut text = Vec::new();
+                        let flush = |text: &mut Vec<Block>, lines: &mut Vec<String>| {
+                            let body = document_to_markdown(&std::mem::take(text));
+                            let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if lines.is_empty() {
+                                lines.push(format!("{prefix}{body}"));
+                            } else if !body.is_empty() {
+                                lines.push(body);
+                            }
+                        };
+                        for block in &item.blocks {
+                            if matches!(block, Block::List { .. }) {
+                                flush(&mut text, &mut lines);
+                                lines.push(document_to_markdown(std::slice::from_ref(block)));
+                            } else {
+                                text.push(block.clone());
+                            }
                         }
-                        out
+                        flush(&mut text, &mut lines);
+                        lines.join("\n")
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),

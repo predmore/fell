@@ -65,6 +65,13 @@ pub fn paste(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<Past
     }
     let mut images_left_out = false;
     let blocks = paste_blocks(document.blocks, &mut images_left_out);
+    // The plain text leaves out the same images.
+    let copied_text = |text: Option<String>| {
+        copied_text(text).map(|pasted| Pasted {
+            images_left_out,
+            ..pasted
+        })
+    };
     if copied.is_some() && !blocks.iter().any(block_structured) {
         return copied_text(copied);
     }
@@ -125,7 +132,10 @@ fn paste_block(block: Block, left_out: &mut bool) -> Option<Block> {
             items: items
                 .into_iter()
                 .map(|item| ListItem {
-                    blocks: paste_blocks(item.blocks, left_out),
+                    blocks: paste_blocks(item.blocks, left_out)
+                        .into_iter()
+                        .map(bullets)
+                        .collect(),
                 })
                 .collect(),
         },
@@ -148,7 +158,24 @@ fn paste_block(block: Block, left_out: &mut bool) -> Option<Block> {
                 inlines: vec![Inline::Text(alt.to_string())],
             }
         }
-        block @ (Block::Code { .. } | Block::Table { .. } | Block::ThematicBreak) => block,
+        Block::Table {
+            header,
+            rows,
+            align,
+            colspans,
+        } => {
+            // Table text stays as it is; images in its cells count.
+            for cell in header.iter().chain(rows.iter().flatten()) {
+                let _ = paste_blocks(cell.clone(), left_out);
+            }
+            Block::Table {
+                header,
+                rows,
+                align,
+                colspans,
+            }
+        }
+        block @ (Block::Code { .. } | Block::ThematicBreak) => block,
     })
 }
 
@@ -185,6 +212,25 @@ fn paste_inlines(inlines: Vec<Inline>, left_out: &mut bool) -> Vec<Inline> {
         }
     }
     out
+}
+
+/// A list nested in a pasted item becomes bullets: the draft has one list
+/// level, and numbers there would read as the outer list's.
+fn bullets(block: Block) -> Block {
+    match block {
+        Block::List { start, items, .. } => Block::List {
+            ordered: false,
+            start,
+            style: fell_render::ListLabelStyle::Decimal,
+            items: items
+                .into_iter()
+                .map(|item| ListItem {
+                    blocks: item.blocks.into_iter().map(bullets).collect(),
+                })
+                .collect(),
+        },
+        block => block,
+    }
 }
 
 /// Whether the document holds images and nothing else.
@@ -314,6 +360,30 @@ mod tests {
         let html = "<meta charset=\"utf-8\"><img src=\"https://x.example/c.png\" alt=\"Chart\"/>";
         assert_eq!(paste(None, Some(html), true), None);
         assert_eq!(paste_text(None, Some(html), false), None);
+    }
+
+    #[test]
+    fn nested_items_keep_source_order_in_draft_recovery() {
+        // The shared writer keeps an item's text, nested list and later
+        // text in order, with the nested list's own labels.
+        let doc = fell_render::html_to_document(
+            "<ol start=\"4\"><li>Before<ol type=\"i\" start=\"4\"><li>Child</li></ol>After</li></ol>",
+        );
+        assert_eq!(
+            crate::compose::document_to_markdown(&doc.blocks),
+            "4. Before\niv. Child\nAfter"
+        );
+    }
+
+    #[test]
+    fn left_out_images_are_reported_on_every_path() {
+        // Plain text wins for unstructured HTML, and still leaves the chart out.
+        let html = "<p>Q3 <img alt=\"Chart\" src=\"https://c.example/q.png\"></p>";
+        let pasted = paste(Some("Q3"), Some(html), true).unwrap();
+        assert!(!pasted.converted && pasted.images_left_out);
+        // An image in a table cell counts.
+        let html = "<h2>Q3</h2><table><tr><td><img src=\"cid:c\" alt=\"Chart\"></td><td>x</td></tr></table>";
+        assert!(paste(Some("Q3"), Some(html), true).unwrap().images_left_out);
     }
 
     #[test]

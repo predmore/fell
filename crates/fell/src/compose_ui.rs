@@ -1135,10 +1135,8 @@ impl ComposeView {
             self.end_insert();
             self.field_key("paste", Some(&text));
             self.end_insert();
-            // The pasted text replaces what the notice was about.
-            if self.status.starts_with("invalid address") {
-                self.status = "".into();
-            }
+            // The pasted text replaces what an older notice was about.
+            self.status = "".into();
             return;
         }
         let count = count.clamp(1, (PASTE_MAX_BYTES / text.len().max(1)).max(1));
@@ -1168,9 +1166,32 @@ impl ComposeView {
             // heading, quote or code) keeps it on lines of its own, so it
             // cannot run into the text around the caret.
             let blocks = converted && (starts_block(&text) || ends_block(&text));
-            let text = vec![text.as_str(); count].join(if blocks { "\n" } else { "" });
-            let lead = blocks && !before.trim().is_empty() && starts_block(&text);
-            let trail = blocks && !after.trim().is_empty() && ends_block(&text);
+            // Copies of a block stay apart, so numbered copies do not run on.
+            let text = vec![text.as_str(); count].join(if blocks { "\n\n" } else { "" });
+            // A pasted list next to a list already in the draft would join
+            // it and take its numbering: a blank line keeps them apart.
+            let is_list = |line: Option<&str>| {
+                line.is_some_and(|line| fell_core::compose::list_marker(line).is_some())
+            };
+            let row = self.editor.row;
+            let lead = blocks
+                && starts_block(&text)
+                && (!before.trim().is_empty()
+                    || (is_list(text.lines().next())
+                        && is_list(
+                            row.checked_sub(1)
+                                .and_then(|row| self.editor.lines.get(row).map(String::as_str)),
+                        )));
+            let trail = blocks
+                && ends_block(&text)
+                && (!after.trim().is_empty()
+                    || (is_list(text.lines().next_back())
+                        && is_list(self.editor.lines.get(row + 1).map(String::as_str))));
+            let trail_break = if after.trim().is_empty() {
+                "\n"
+            } else {
+                "\n\n"
+            };
             if lead {
                 // The line the block leaves keeps no trailing space.
                 let kept = before.trim_end().to_string();
@@ -1182,7 +1203,7 @@ impl ComposeView {
                 .insert_text(&format!("{}{text}", if lead { "\n" } else { "" }));
             if trail {
                 let (row, col) = (self.editor.row, self.editor.col);
-                self.editor.insert_text("\n\n");
+                self.editor.insert_text(trail_break);
                 (self.editor.row, self.editor.col) = (row, col);
             }
             if normal {
@@ -10024,6 +10045,27 @@ mod tests {
             );
             assert_eq!((view.editor.row, view.editor.col), (2, 8));
             view.undo();
+            // A pasted numbered list keeps apart from a list already there,
+            // so neither takes the other's numbering.
+            view.editor.lines = vec!["".into(), "20. Existing".into()];
+            view.push_body();
+            view.editor.row = 0;
+            view.editor.col = 0;
+            view.insert_paste(
+                Some(fell_core::compose::Pasted {
+                    text: "7. A\n8. B".into(),
+                    converted: true,
+                    images_left_out: false,
+                }),
+                false,
+                super::Put::Caret,
+                1,
+            );
+            assert_eq!(view.editor.lines, ["7. A", "8. B", "", "20. Existing"]);
+            view.undo();
+            view.editor.lines = vec!["Notes: world".into()];
+            view.push_body();
+            view.editor.row = 0;
             // Plain text that only looks like Markdown stays inline.
             cx.write_to_clipboard(gpui::ClipboardItem::new_string("#526".into()));
             view.editor.col = 7;
