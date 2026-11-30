@@ -1595,6 +1595,38 @@ mod tests {
     }
 
     #[test]
+    fn webkit_selection_keeps_the_painted_reader_bullet() {
+        run_webkit_test(
+            "render::webview::tests::webkit_selection_keeps_the_painted_reader_bullet",
+            || {
+                let mail = fell_render::WebMail::prepare("<ul><li>Ferry updates</li></ul>");
+                let text = fell_render::WebTextStyle {
+                    family: None,
+                    size: 15.,
+                    foreground: 0x222222,
+                    link: 0x000080,
+                    border: 0x888888,
+                    inset: true,
+                };
+                let picture = futures::executor::block_on(render(WebRequest {
+                    html: mail.page_with_style("light", Some(&text), |_| None),
+                    width: 440,
+                    background: Some(0xffffff),
+                    output: WebOutput::FITTED,
+                }))
+                .unwrap()
+                .unwrap();
+                let map = picture.text.as_ref().expect("bulleted reader text");
+                assert_eq!(map.text.as_ref(), "Ferry updates");
+                assert_eq!(
+                    map.blocks[0].ctx.marker,
+                    Some(super::super::native::Marker::Bullet(0))
+                );
+            },
+        );
+    }
+
+    #[test]
     fn webkit_selection_keeps_large_list_ordinals() {
         run_webkit_test(
             "render::webview::tests::webkit_selection_keeps_large_list_ordinals",

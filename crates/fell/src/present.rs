@@ -86,7 +86,7 @@ pub struct ConvMessage {
 }
 
 impl ConvMessage {
-    pub fn grouping_marker(&self, split_key: Option<&str>) -> Option<String> {
+    pub fn grouping_marker(&self) -> Option<String> {
         let marker = if self.merged_by_you {
             "merged by you"
         } else if self.joined_by_subject {
@@ -94,7 +94,7 @@ impl ConvMessage {
         } else {
             return None;
         };
-        Some(split_key.map_or_else(|| marker.to_owned(), |key| format!("{marker} · {key}")))
+        Some(marker.to_owned())
     }
 
     pub fn needs_reader_parts(&self) -> bool {

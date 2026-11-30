@@ -1718,6 +1718,56 @@ fn one_line_cell(blocks: &[Block]) -> bool {
     }
 }
 
+fn received_table_layout<'a>(
+    rows: impl Iterator<Item = &'a Vec<Cell>>,
+    filled: &[bool],
+    columns: usize,
+) -> Option<crate::ReceivedTableLayout> {
+    if columns < 2 {
+        return None;
+    }
+    let mut align = vec![None; columns];
+    let mut starts = vec![false; columns];
+    let rows: Vec<_> = rows.collect();
+    let title_before_header = rows.first().is_some_and(|row| {
+        matches!(row.as_slice(), [cell] if cell.header && cell.quote_position.is_some_and(|position| position.colspan() > 1))
+    }) && rows.get(1).is_some_and(|row| row.len() > 1 && row.iter().all(|cell| cell.header));
+    let mut slots = vec![vec![None; columns]; rows.len()];
+    let mut displaced = false;
+    for (row, cells) in rows.into_iter().enumerate() {
+        for (index, (cell, _)) in cells
+            .iter()
+            .zip(filled)
+            .filter(|(_, filled)| **filled)
+            .enumerate()
+        {
+            let Some(position) = cell.quote_position else {
+                if cell.blocks.is_empty() {
+                    continue;
+                }
+                return None;
+            };
+            // The quote grid can preserve empty or decorative columns the
+            // reader doesn't paint. Keep the old shape when those diverge.
+            if row != position.row() {
+                return None;
+            }
+            let column = position.column();
+            starts[column] = true;
+            displaced |= !cell.blocks.is_empty() && index != column;
+            align[column] = align[column].or(cell.align);
+            for coverage in slots.get_mut(row..row + position.rowspan())? {
+                coverage[column..column + position.colspan()].fill(Some((row, index)));
+            }
+        }
+    }
+    (displaced && starts.iter().all(|started| *started)).then(|| crate::ReceivedTableLayout {
+        align: align.into_iter().map(Option::unwrap_or_default).collect(),
+        title_before_header,
+        slots,
+    })
+}
+
 /// Rows as a table. Each column takes the first alignment a cell in it
 /// sets, and a column with nothing in any row is dropped.
 fn data_table(
@@ -1763,6 +1813,11 @@ fn data_table(
     let quote = quote_layout.map(|(columns, preview)| crate::QuoteTableLayout {
         preview,
         columns,
+        reader: if preview {
+            None
+        } else {
+            received_table_layout(source_rows.clone(), &filled, columns)
+        },
         rows: source_rows
             .map(|row| {
                 row.iter()

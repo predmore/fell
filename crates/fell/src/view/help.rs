@@ -290,8 +290,8 @@ const SUB_ROW_INSET: f32 = 12.;
 
 /// The keys inside reader visual mode, which have no actions of their own,
 /// in rows short enough for a narrow window.
-/// Chords are written as Vim writes them (`gv`), with two spaces between
-/// keys.
+/// Chords are written as Vim writes them (`gv`), as `binding_text` writes
+/// them in the action rows, with two spaces between keys.
 const VISUAL_MODE_KEYS: &[(&str, &str)] = &[
     ("In visual mode", "o  v  ⇧V  gv  y  ⇧Y"),
     ("Motions, with counts", "hjkl  (  )  {  }  %  gg  ⇧G"),
@@ -623,6 +623,16 @@ mod tests {
             .map(|item| (item.action, item.binding))
             .collect();
         assert_eq!(actions, palette);
+        // Vim's `g` commands read as chords; leader chords keep their spaces.
+        let keys = |wanted| {
+            actions
+                .iter()
+                .find(|(action, _)| *action == wanted)
+                .map(|(_, keys)| keys.as_str())
+        };
+        assert_eq!(keys(Action::ReselectText), Some("gv"));
+        assert_eq!(keys(Action::Inbox), Some("gi · space f i"));
+        assert!(keys(Action::First).is_some_and(|keys| keys.starts_with("gg")));
     }
 
     #[test]

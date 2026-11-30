@@ -45,6 +45,17 @@ pub struct QuoteTableLayout {
     pub rows: Vec<Vec<Option<QuoteCellPosition>>>,
     /// The native quote preview uses coverage for its rules and stacked rows.
     pub preview: bool,
+    /// Received tables with independent columns and a displaced cell have
+    /// a native grid. Redundant spans and decorative cells use the usual reader.
+    pub reader: Option<ReceivedTableLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedTableLayout {
+    pub align: Vec<crate::Align>,
+    pub title_before_header: bool,
+    /// Source cell indices for each visible grid slot, including coverage.
+    pub slots: Vec<Vec<Option<(usize, usize)>>>,
 }
 
 #[derive(Debug)]

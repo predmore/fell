@@ -373,8 +373,8 @@ impl Inbox {
                 if let Some(&slot) = indices.get(old.id.as_str()) {
                     next_slot = slot;
                     retained.insert(old.id.as_str());
-                    let previous = old.grouping_marker(None);
-                    if previous != view[slot].grouping_marker(None) {
+                    let previous = old.grouping_marker();
+                    if previous != view[slot].grouping_marker() {
                         previous_markers.insert(old.id.clone(), previous);
                     }
                 } else if self.conv_layout_current
