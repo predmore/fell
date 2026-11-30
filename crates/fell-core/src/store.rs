@@ -479,6 +479,10 @@ pub struct SyncedDraftPreview {
 /// by compressed size and the Drafts list by decoded HTML bytes.
 pub const STORE_PREPARE_BYTES: u64 = 32 * 1024;
 
+/// The most cached draft text the Drafts list verifies a quote boundary
+/// over, per row.
+const LIST_QUOTE_VERIFY_BYTES: usize = 1 << 20;
+
 /// One page of FTS hits. `next_cursor` is passed back to [`Store::search_page`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchPage {
@@ -2531,6 +2535,9 @@ impl Store {
             )
         };
         if let (Some(plain), Some(html)) = (plain, html)
+            // The list hashes a quote only up to a budget; a bigger draft
+            // keeps the bounded path below. The reader checks it in full.
+            && limit.is_none_or(|_| plain.len() + html.len() <= LIST_QUOTE_VERIFY_BYTES)
             && let Some((_, header)) = parts
                 .bulk_headers
                 .iter()
