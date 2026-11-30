@@ -717,6 +717,70 @@ fn a_line_count_keeps_the_column_across_elements() {
 }
 
 #[test]
+fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
+    use std::fmt::Write as _;
+
+    const ROWS: usize = 2_000;
+    const LEFT: &str = "NorthwesternServicePoint";
+    const RIGHT: &str = "SoutheasternDeliveryPoint";
+    let mut html =
+        String::from("<table><thead><tr><th>Depot</th><th>Route</th></tr></thead><tbody>");
+    for row in 0..ROWS {
+        if row % 2 == 0 {
+            write!(html, "<tr><td><p>{LEFT} {row}</p><p>Ready</p></td><td>{RIGHT} {row}<br>First<br>Last</td></tr>").unwrap();
+        } else {
+            write!(html, "<tr><td>Depot {row}</td><td>Route {row}</td></tr>").unwrap();
+        }
+    }
+    html.push_str("</tbody></table>");
+    let (_app, mut window, selection) = reader(&html);
+    let head = || {
+        let state = selection.0.borrow();
+        let (at, _) = state
+            .resolve(&state.current.as_ref().unwrap().head)
+            .unwrap();
+        let (_, row, column) = state.leaves[at].ctx.cell.unwrap();
+        (row, column, state.leaves[at].text.clone())
+    };
+    let start = |window: &mut VisualTestContext| {
+        selection.end_visual();
+        let first = {
+            let state = selection.0.borrow();
+            state
+                .leaves
+                .iter()
+                .find(|leaf| leaf.text.starts_with(LEFT))
+                .unwrap()
+                .bounds
+        };
+        assert!(selection.start_visual("message", first));
+        moved(window, &selection, Move::LineStart, 1);
+    };
+    window.simulate_resize(gpui::size(px(980.), px(700.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    start(&mut window);
+    moved(&mut window, &selection, Move::Down, 1);
+    assert_eq!(head().1, 0);
+    assert_eq!(head().2.as_ref(), "Ready");
+    moved(&mut window, &selection, Move::Down, 9_999);
+    // The rest of each split first cell and the lower rows take priority;
+    // at the bottom, no further left cell can keep the head in its column.
+    assert_eq!(head().0 as usize, ROWS);
+    moved(&mut window, &selection, Move::Up, 9_999);
+    assert_eq!(head().0, 0);
+
+    window.simulate_resize(gpui::size(px(255.), px(700.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    start(&mut window);
+    moved(&mut window, &selection, Move::Down, 9_999);
+    assert_eq!(head().0 as usize, ROWS);
+    assert_eq!(head().1, 1);
+    moved(&mut window, &selection, Move::Up, 9_999);
+    assert_eq!(head().0, 1);
+    assert_eq!(head().1, 0);
+}
+
+#[test]
 fn visual_lines_and_paragraphs_cross_blocks_within_the_message() {
     let (_app, mut window, state) =
         reader("<p>First paragraph here.</p><p>Second one.</p><p>Third and last.</p>");
