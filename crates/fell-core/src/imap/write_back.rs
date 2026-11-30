@@ -196,6 +196,7 @@ pub(super) fn replay_bound(
             Stop::AppendRetry(message)
             | Stop::AppendRefused(message)
             | Stop::DraftCleanupRefused(message)
+            | Stop::DraftAppendUnavailable(message)
             | Stop::DraftCleanupBlocked(message)
             | Stop::AppendCheck(message)
             | Stop::AppendFolderReset(message),
@@ -402,6 +403,7 @@ enum Stop {
     AppendRetry(String),
     AppendRefused(String),
     DraftCleanupRefused(String),
+    DraftAppendUnavailable(String),
     DraftCleanupBlocked(String),
     DraftCleanupDisconnected(Error),
     /// Retry unrelated rows on a fresh session.
@@ -617,6 +619,9 @@ impl Pass<'_> {
             Err(Stop::DraftCleanupRefused(message)) => {
                 self.retry_append(index, &message, AppendRetry::CleanupRefused)
             }
+            Err(Stop::DraftAppendUnavailable(message)) => {
+                self.drop_row(index, DropReason::NoUidPlus, &message)
+            }
             Err(Stop::DraftCleanupBlocked(message)) => self.drop_draft_cleanup(index, &message),
             Err(Stop::AppendCheck(message)) => {
                 self.retry_append(index, &message, AppendRetry::Inconclusive { checks })
@@ -800,6 +805,11 @@ impl Pass<'_> {
         let Some(mime) = mime else {
             return Ok(None);
         };
+        if draft && !session.has_uid_expunge() {
+            return Err(Stop::DraftAppendUnavailable(
+                "Server cannot replace a single draft copy".into(),
+            ));
+        }
         // Never send without a bound that recovery can use if the reply is lost.
         if bound.1 == 0 {
             return Err(Stop::AppendRetry(

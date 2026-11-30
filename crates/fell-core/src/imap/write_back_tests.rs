@@ -5666,28 +5666,44 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
     assert_eq!(fx.replay().sent, 0);
     assert_eq!(draft_appends(&fx), 0);
     fx.store.set_write_back(&fx.account.id, true).unwrap();
+    queue("Server support required");
+    assert_eq!(
+        fx.replay_as_window().dropped[0].reason,
+        DropReason::NoUidPlus
+    );
+    assert_eq!(draft_appends(&fx), 0);
+
+    fx.server.writes.lock().unwrap().uidplus = true;
     queue("First server copy");
     assert_eq!(fx.replay().sent, 1);
     fx.deliver(SERVER_DRAFTS, 50, REPLY_MIME.to_vec());
-    fx.server.state.lock().unwrap().mailboxes[1].uidnext = Some(51);
+    fx.server.writes.lock().unwrap().uidplus = false;
+    fx.clear_commands();
     queue("Updated");
     let report = fx.replay_as_window();
+    assert_eq!(report.dropped[0].reason, DropReason::NoUidPlus);
+    assert!(!report.draft_copy_placed);
+    assert_eq!(draft_appends(&fx), 0);
+
+    fx.store
+        .discard_compose_drafts(&fx.account.id, &["draft-test".into()])
+        .unwrap();
+    let report = fx.replay_as_window();
     assert_eq!(report.dropped[0].reason, DropReason::DraftCleanup);
-    assert!(report.draft_copy_placed);
-    assert_eq!(fx.on_server(SERVER_DRAFTS).len(), 3);
-    assert!(
-        !fx.flags(SERVER_DRAFTS, 1)
-            .contains(&"\\Deleted".to_string())
-    );
-    assert!(
-        !fx.flags(SERVER_DRAFTS, 50)
-            .contains(&"\\Deleted".to_string())
-    );
+    assert_eq!(fx.on_server(SERVER_DRAFTS).len(), 2);
+    for uid in [1, 50] {
+        assert!(
+            !fx.flags(SERVER_DRAFTS, uid)
+                .contains(&"\\Deleted".to_string())
+        );
+    }
     assert!(
         !fx.commands()
             .iter()
             .any(|line| { line.contains(" UID STORE ") || line.contains(" EXPUNGE") })
     );
+    fx.sync();
+    assert!(fx.subjects(SERVER_DRAFTS).contains(&"Weekly notes".into()));
 }
 
 #[test]
