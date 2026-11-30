@@ -401,6 +401,9 @@ impl VisualPending {
     }
 }
 
+/// How many keys typed during a visual start's wait are kept for it.
+const QUEUED_VISUAL_KEYS: usize = 16;
+
 impl Inbox {
     /// `v`, `V` or `gv`: select text in the focused message from the
     /// keyboard.
@@ -443,9 +446,69 @@ impl Inbox {
         cx.notify();
     }
 
+    /// Whether a `v`, `V` or `gv` waits for its message's text: the reader
+    /// is still opening the thread, or has not drawn the message yet.
+    fn visual_start_waiting(&self) -> bool {
+        self.pending_visual.is_some() || self.reader_selection.visual_requested()
+    }
+
+    /// A key typed while a visual start waits: hold it for visual mode, as
+    /// Vim reads keys typed after `v` (#576), so a fast `vj`, `vgg` or
+    /// `viw` from the list selects once the text lands instead of acting on
+    /// the list. `Esc` and `Ctrl-[` cancel the start. Returns whether the
+    /// key was taken.
+    pub(super) fn queue_visual_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.visual_start_waiting() {
+            self.queued_visual_keys.clear();
+            return false;
+        }
+        let stroke = &event.keystroke;
+        let modifiers = stroke.modifiers;
+        let escape = key_from(stroke) == Some(KeyId::Escape)
+            || (stroke.key == "[" && modifiers.control && !modifiers.alt && !modifiers.platform);
+        if escape {
+            self.pending_visual = None;
+            self.reader_selection.cancel_visual_request();
+            self.queued_visual_keys.clear();
+        } else if self.queued_visual_keys.len() < QUEUED_VISUAL_KEYS {
+            self.queued_visual_keys.push(event.clone());
+        }
+        cx.notify();
+        true
+    }
+
+    /// Once a waiting start has landed, type what was held into visual
+    /// mode. A start that missed, or was dropped, drops the keys with it.
+    fn replay_visual_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.queued_visual_keys.is_empty() || self.visual_start_waiting() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.queued_visual_keys);
+        if self.reader_selection.visual().is_none() {
+            return;
+        }
+        // After this draw: the keys go through the usual dispatch, which
+        // has visual mode now.
+        cx.defer_in(window, move |inbox, window, cx| {
+            for key in &keys {
+                inbox.on_key_down(key, window, cx);
+            }
+            cx.notify();
+        });
+    }
+
     /// After a draw: start a `v` that waited for the reader to open, or
     /// leave visual mode once the conversation no longer has the keys.
-    pub(super) fn update_reader_visual(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn update_reader_visual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_pending_visual(cx);
+        self.replay_visual_keys(window, cx);
+    }
+
+    fn update_pending_visual(&mut self, cx: &mut Context<Self>) {
         // A `v` that waited for its text started on the last frame: glide
         // its line into view, as a motion does.
         if self.reader_selection.take_visual_reveal() {
@@ -892,12 +955,17 @@ impl Inbox {
             } else {
                 SelectionOnScreen::Bottom
             };
-            // No line of the message there (it was scrolled away, or an
-            // image fills the page): bring the head back into view instead.
+            // No line of the message on the new page. When an image or
+            // another block without text fills it, page anyway and keep the
+            // head, as Vim pages past a line taller than the window (#594):
+            // a later page that shows text takes the head there. When the
+            // page cannot move (the message was scrolled away), bring the
+            // head back into view instead.
             if self
                 .reader_selection
                 .visual_on_screen(place, 1, shown)
                 .is_none()
+                && target == offset
             {
                 self.reveal_reader_line(head);
                 return;
