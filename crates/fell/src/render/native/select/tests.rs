@@ -1009,6 +1009,36 @@ fn j_and_k_keep_the_screen_row_and_column_within_wrapped_source_lines() {
 }
 
 #[test]
+fn j_takes_its_column_again_after_the_reader_rewraps() {
+    // A column kept by `j` belongs to the wrapping it was taken in. After
+    // a resize rewraps the text, the next `j` keeps the head's column and
+    // screen row as they are now (#577).
+    let long = "word ".repeat(60);
+    let long = long.trim_end();
+    let (_app, mut window, state) = reader(&format!("<pre>{long}\n{long}\n{long}</pre>"));
+    window.simulate_resize(gpui::size(px(320.), px(900.)));
+    redraw(&mut window);
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::ScreenDown, 2);
+    moved(&mut window, &state, Move::Right, 2);
+    moved(&mut window, &state, Move::Down, 1);
+    let second = long.len() + 1;
+    let within = head_of(&state).1 - second;
+    let rows = |state: &ReaderSelection| state.0.borrow().leaves[0].line_count();
+    let narrow = rows(&state);
+    window.simulate_resize(gpui::size(px(900.), px(900.)));
+    redraw(&mut window);
+    assert!(
+        rows(&state) < narrow,
+        "the wider reader wraps into fewer rows"
+    );
+    moved(&mut window, &state, Move::Down, 1);
+    let third = 2 * (long.len() + 1);
+    assert_eq!(head_of(&state).1 - third, within);
+}
+
+#[test]
 fn line_motions_follow_vim_within_the_source_line() {
     let text = "  indented words here\nsecond";
     let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
@@ -1714,6 +1744,46 @@ fn v_starts_where_a_yank_or_a_click_left_the_cursor() {
     assert!(state.start_visual("message", whole()));
     redraw(&mut window);
     assert_eq!(head_of(&state), (0, 9));
+}
+
+#[test]
+fn v_starts_on_a_cursor_line_the_view_cuts_into() {
+    // The usual clipped line at the bottom (or top) of the reader: `v`
+    // starts on the cursor there, not on the first line in view (#595).
+    let text = "one\ntwo\nthree\nfour";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    let third = text.find("three").unwrap();
+    place(&mut window, &state, 0, third + 2);
+    state.end_visual();
+    redraw(&mut window);
+    let leaf = leaf_bounds(&state)[0];
+    let line = state.0.borrow().leaves[0].line_height;
+    let line_top = leaf.top() + line * 2.;
+    for (top, bottom) in [
+        // Cut off at the bottom: half the line shows.
+        (leaf.top(), line_top + line / 2.),
+        // Cut off at the top.
+        (line_top + line / 2., leaf.bottom() + line),
+    ] {
+        let viewport = Bounds::from_corners(point(px(0.), top), point(px(4000.), bottom));
+        assert!(state.start_visual("message", viewport));
+        redraw(&mut window);
+        assert_eq!(
+            head_of(&state),
+            (0, third + 2),
+            "view {top:?} to {bottom:?}"
+        );
+        state.end_visual();
+        redraw(&mut window);
+    }
+    // A cursor line out of view above still starts on the first line shown.
+    let viewport = Bounds::from_corners(
+        point(px(0.), line_top + line),
+        point(px(4000.), leaf.bottom() + line),
+    );
+    assert!(state.start_visual("message", viewport));
+    redraw(&mut window);
+    assert_eq!(head_of(&state), (0, text.find("four").unwrap()));
 }
 
 #[test]
@@ -3693,5 +3763,26 @@ fn paragraph_objects_finish_on_a_closing_break_and_skip_empty_text() {
             copied.starts_with("One.") && copied.ends_with("Three."),
             "{copied:?}"
         );
+        // Repeated `ip` and `ap` step over two elements with no text, both
+        // ways (#595).
+        for (around, forward) in [(false, true), (true, true), (false, false), (true, false)] {
+            let (_app, mut window, state) =
+                reader("<p>One.</p><p>Two.</p><p>Three.</p><p>Four.</p>");
+            place(&mut window, &state, if forward { 0 } else { 3 }, 0);
+            set_text(&state, 1, "");
+            set_text(&state, 2, "");
+            object(&mut window, &state, 'p', around, 1);
+            if !forward {
+                moved(&mut window, &state, Move::SwapEnds, 1);
+            }
+            let first = state.text();
+            object(&mut window, &state, 'p', around, 1);
+            let copied = state.text().unwrap_or_default();
+            assert_ne!(state.text(), first, "around {around}, forward {forward}");
+            assert!(
+                copied.contains("One.") && copied.contains("Four."),
+                "around {around}, forward {forward}: {copied:?}"
+            );
+        }
     });
 }
