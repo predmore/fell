@@ -2197,6 +2197,8 @@ impl ComposeView {
             let key = match (key, event.keystroke.modifiers.control) {
                 ("p", true) => "up",
                 ("n", true) => "down",
+                ("u", true) => "ctrl-u",
+                ("w", true) => "ctrl-w",
                 _ => key,
             };
             self.identity_key(key, typed, cx);
@@ -2208,7 +2210,7 @@ impl ComposeView {
             // Still a window: `:` and its commands work, so `:q` closes
             // it; `run_action` refuses the ones that would change the draft.
             if self.palette.is_some() {
-                self.palette_key(key, typed, cx);
+                self.palette_key(key, event.keystroke.modifiers.control, typed, cx);
             } else if key == ":" || palette_shortcut {
                 self.palette = Some(String::new());
             } else if self.leader.is_some() {
@@ -2223,7 +2225,7 @@ impl ComposeView {
             return;
         }
         if self.palette.is_some() {
-            self.palette_key(key, typed, cx);
+            self.palette_key(key, event.keystroke.modifiers.control, typed, cx);
             return;
         }
         if self.leader.is_some() {
@@ -2312,7 +2314,13 @@ impl ComposeView {
         }
     }
 
-    fn palette_key(&mut self, key: &str, typed: Option<&str>, cx: &mut Context<Self>) {
+    fn palette_key(
+        &mut self,
+        key: &str,
+        control: bool,
+        typed: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(query) = self.palette.as_mut() else {
             return;
         };
@@ -2325,6 +2333,11 @@ impl ComposeView {
             }
             "backspace" => {
                 query.pop();
+            }
+            "u" if control => query.clear(),
+            "w" if control => {
+                let end = query.len();
+                crate::text_field::delete_word_before(query, end);
             }
             _ => {
                 if let Some(ch) = typed {
@@ -7322,7 +7335,7 @@ fn send_feedback_view(
         ),
         (SendFeedback::Uncertain(detail), _) => (
             "Delivery uncertain",
-            "Close with :q, open Sent with g s, then sync with Space s.",
+            "Close with :q, open Sent with gs, then sync with Space s.",
             Some("A matching copy confirms the send. Until then, delivery is unknown."),
             if detail.is_some() {
                 ":details  ·  :unlock"
@@ -7332,7 +7345,7 @@ fn send_feedback_view(
         ),
         (SendFeedback::Confirmed, _) => (
             "Send confirmed",
-            "This draft is read-only. Open Sent with g s in the inbox.",
+            "This draft is read-only. Open Sent with gs in the inbox.",
             None,
             ":q close",
         ),

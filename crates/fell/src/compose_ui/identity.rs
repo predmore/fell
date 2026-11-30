@@ -508,6 +508,11 @@ impl ComposeView {
             _ => {
                 if key == "backspace" {
                     picker.query.pop();
+                } else if key == "ctrl-u" {
+                    picker.query.clear();
+                } else if key == "ctrl-w" {
+                    let end = picker.query.len();
+                    crate::text_field::delete_word_before(&mut picker.query, end);
                 } else if let Some(text) = typed {
                     picker.query.push_str(text);
                 } else {
