@@ -800,6 +800,22 @@ mod tests {
     }
 
     #[test]
+    fn before_launch_names_a_server_nothing_is_fells() {
+        let (mut session, now) = session(fell_tools);
+        session.fell_server.clear();
+        let follow = session.apply(
+            HostEvent::Permission {
+                id: PermissionId(7),
+                tool_call: call("1", "archive"),
+                options: allow(),
+            },
+            now,
+        );
+        assert_eq!(follow, [Follow::Notify]);
+        assert!(session.waiting());
+    }
+
+    #[test]
     fn other_calls_get_a_warning_card_until_answered_or_withdrawn() {
         let (mut session, now) = session(fell_tools);
         let mut shell = call("9", "Bash");
