@@ -164,22 +164,37 @@ impl Inbox {
         }
     }
 
+    /// `Space y r`: everyone the message went to openly, To and Cc. A Bcc
+    /// is left out, and the notice says so: pasted into another message it
+    /// would show who was blind-copied. The button, the menu and `Space y p`
+    /// still copy that person on purpose.
     pub(super) fn copy_recipients(&mut self, cx: &mut Context<Self>) {
-        let addresses: Vec<_> = self
+        let groups = self
             .reader_copy_target()
             .and_then(|message| message.recipients.as_ref())
-            .into_iter()
-            .flat_map(|line| &line.groups)
+            .map_or(&[][..], |line| line.groups.as_slice());
+        let (blind, open): (Vec<_>, Vec<_>) = groups.iter().partition(|group| group.label == "bcc");
+        let addresses: Vec<_> = open
+            .iter()
             .flat_map(|group| &group.addresses)
             .map(|address| {
                 crate::present::name_and_address(address.name.as_deref(), &address.email)
             })
             .filter(|address| !address.is_empty())
             .collect();
-        let notice = match addresses.len() {
+        let left_out = blind.iter().any(|group| !group.addresses.is_empty());
+        let copied = match addresses.len() {
+            0 if left_out => {
+                return self.nothing_to_copy("No To or Cc recipients · bcc left out", cx);
+            }
             0 => return self.nothing_to_copy("No recipients to copy", cx),
             1 => "Copied 1 address".to_owned(),
             count => format!("Copied {count} addresses"),
+        };
+        let notice = if left_out {
+            format!("{copied} · bcc left out")
+        } else {
+            copied
         };
         self.copy_text(addresses.join(", "), notice, cx);
     }

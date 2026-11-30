@@ -20301,9 +20301,9 @@ mod tests {
             &mut app,
             inbox,
             Some(
-                r#""Lovelace, Ada" <ada@example.test>, "Grace \"Amazing\" Hopper" <grace@example.test>, archive@example.test"#,
+                r#""Lovelace, Ada" <ada@example.test>, "Grace \"Amazing\" Hopper" <grace@example.test>"#,
             ),
-            "Copied 3 addresses",
+            "Copied 2 addresses · bcc left out",
         );
         inbox
             .update(&mut app, |inbox, _, _| {
