@@ -23,5 +23,5 @@ Each capture directory contains its per-frame luma CSV. The software-rendered VM
 ## Additional captures
 
 - Reversing the renderer change keeps the settled map steady. [Frames](after/reversal/dark/frames.png) · [Video](after/reversal/dark/flow.mp4)
-- Revoking consent during the fade removes the map and restores the blocked-image placeholder. [Frames](after/fade-revoke/dark/frames.png) · [Video](after/fade-revoke/dark/flow.mp4)
+- Revoking consent during the fade removes the map immediately and restores the blocked-image placeholder. Both builds briefly replace the unchanged body text with a loading skeleton. [Before frames](before/fade-revoke/dark/frames.png) · [After frames](after/fade-revoke/dark/frames.png) · [After video](after/fade-revoke/dark/flow.mp4)
 - With reduced motion, the renderer switches directly and the map stays steady. [Frames](after/reduced/dark/frames.png) · [Video](after/reduced/dark/flow.mp4)
