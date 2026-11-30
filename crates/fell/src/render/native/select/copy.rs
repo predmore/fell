@@ -14,13 +14,13 @@ use gpui::{BorderStyle, Corners, Edges, Hsla, PathBuilder, quad};
 
 /// The button's side, and its gap from the end of the text.
 const BUTTON_PX: f32 = 16.;
-const GAP_PX: f32 = 1.;
+const GAP_PX: f32 = 0.;
 
 /// The room a list of people keeps after each person for their button, so
 /// it never covers the next one.
 /// The button sits close to its own person, and the next person keeps the
 /// gap people had before.
-pub(crate) const COPY_SLOT_PX: f32 = GAP_PX + BUTTON_PX + 8.;
+pub(crate) const COPY_SLOT_PX: f32 = GAP_PX + BUTTON_PX + 9.;
 
 /// What a copy region copies whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
