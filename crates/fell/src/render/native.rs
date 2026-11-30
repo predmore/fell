@@ -1767,22 +1767,27 @@ impl Element for TableElement {
             .collect();
         let mut widths = column_widths(&lines, measure);
         if self.span_rules {
-            for (row, cells) in std::iter::once(&self.header).chain(&self.rows).enumerate() {
-                for (column, cell) in cells.iter().enumerate() {
-                    if cell.colspan <= 1 || cell.lines.is_empty() {
-                        continue;
-                    }
-                    let (word, line) =
-                        cell_text_widths(&cell.lines, row == 0 || cell.bold, &measure);
-                    let padding = TABLE_CELL_PAD_PX + TABLE_CELL_SLACK_PX;
-                    let span = &mut widths[column..column + cell.colspan];
-                    let min = span.iter().map(|width| width.min).sum::<f32>();
-                    let max = span.iter().map(|width| width.max).sum::<f32>();
-                    let last = span.last_mut().expect("a cell spans at least two columns");
-                    last.min += (word.min(TABLE_MAX_MIN_PX) + padding - min).max(0.);
-                    last.basis = last.basis.max(last.min);
-                    last.max = (last.max + (line + padding - max).max(0.)).max(last.basis);
-                }
+            let mut spans: Vec<_> = std::iter::once(&self.header)
+                .chain(&self.rows)
+                .enumerate()
+                .flat_map(|(row, cells)| {
+                    cells.iter().enumerate().filter_map(move |(column, cell)| {
+                        (cell.colspan > 1 && !cell.lines.is_empty()).then_some((row, column, cell))
+                    })
+                })
+                .collect();
+            // A wide span can reuse the width required by a smaller one.
+            spans.sort_by_key(|(_, _, cell)| cell.colspan);
+            for (row, column, cell) in spans {
+                let (word, line) = cell_text_widths(&cell.lines, row == 0 || cell.bold, &measure);
+                let padding = TABLE_CELL_PAD_PX + TABLE_CELL_SLACK_PX;
+                let span = &mut widths[column..column + cell.colspan];
+                let min = span.iter().map(|width| width.min).sum::<f32>();
+                let max = span.iter().map(|width| width.max).sum::<f32>();
+                let last = span.last_mut().expect("a cell spans at least two columns");
+                last.min += (word.min(TABLE_MAX_MIN_PX) + padding - min).max(0.);
+                last.basis = last.basis.max(last.min);
+                last.max = (last.max + (line + padding - max).max(0.)).max(last.basis);
             }
         }
         let intrinsic = widths.iter().map(|column| column.max).sum::<f32>() + 2. * TABLE_BORDER_PX;

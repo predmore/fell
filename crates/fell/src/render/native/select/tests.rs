@@ -2869,22 +2869,24 @@ fn a_received_table_fits_spanned_labels_when_the_pane_has_room() {
         "<tr><td colspan='2'>Shipping and handling</td><td>$5</td></tr></table>",
     );
     let (_app, mut window, state) = reader_with_scroll(html, Some(ScrollHandle::new()));
-    window.simulate_resize(gpui::size(px(980.), px(700.)));
-    window.update(|window, cx| window.draw(cx).clear());
-    let state = state.0.borrow();
-    let leaf = |text: &str| {
-        state
-            .leaves
-            .iter()
-            .find(|leaf| leaf.text.as_ref() == text)
-            .unwrap()
-    };
-    assert_eq!(
-        leaf("Workshop order receipt and payment details").line_count(),
-        1
-    );
-    assert_eq!(leaf("Shipping and handling").line_count(), 1);
-    assert_eq!(leaf("$5").bounds.left(), leaf("Price").bounds.left());
+    for width in [980., 500.] {
+        window.simulate_resize(gpui::size(px(width), px(700.)));
+        window.update(|window, cx| window.draw(cx).clear());
+        let state = state.0.borrow();
+        let leaf = |text: &str| {
+            state
+                .leaves
+                .iter()
+                .find(|leaf| leaf.text.as_ref() == text)
+                .unwrap()
+        };
+        assert_eq!(
+            leaf("Workshop order receipt and payment details").line_count(),
+            1
+        );
+        assert_eq!(leaf("Shipping and handling").line_count(), 1);
+        assert_eq!(leaf("$5").bounds.left(), leaf("Price").bounds.left());
+    }
 }
 
 #[test]
