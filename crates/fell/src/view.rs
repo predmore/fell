@@ -19871,6 +19871,9 @@ mod tests {
         // `Y` copies the selection's whole lines; `$` keeps to line ends.
         type_reader_keys(&mut app, inbox, "vwY");
         assert_eq!(clipboard_text(&app).as_deref(), Some("First line here"));
+        // `gv` brings back the characters `Y` copied whole lines of.
+        type_reader_keys(&mut app, inbox, "gvy");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("First l"));
         type_reader_keys(&mut app, inbox, "v$jy");
         assert_eq!(
             clipboard_text(&app).as_deref(),

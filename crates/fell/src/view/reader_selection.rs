@@ -592,9 +592,14 @@ impl Inbox {
             }
             // `Y` copies the selection's whole lines, as Vim's does.
             KeyId::Char('Y') => {
+                let kind = self.reader_selection.visual();
                 self.reader_selection.set_visual_kind(VisualKind::Line);
                 self.copy_reader_selection(cx);
                 self.reader_selection.end_visual();
+                // `gv` brings back the selection as it was, as in Vim.
+                if let Some(kind) = kind {
+                    self.reader_selection.set_last_visual_kind(kind);
+                }
             }
             KeyId::Escape => self.reader_selection.end_visual(),
             KeyId::Char('v') => match self.reader_selection.visual() {

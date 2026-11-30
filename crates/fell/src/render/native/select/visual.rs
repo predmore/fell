@@ -215,6 +215,19 @@ impl ReaderSelection {
         self.0.borrow_mut().visual_missed.take()
     }
 
+    /// The kind `gv` brings the last selection back as.
+    pub(crate) fn set_last_visual_kind(&self, kind: VisualKind) {
+        let mut state = self.0.borrow_mut();
+        if let Some(last) = state.last_visual.as_mut() {
+            last.kind = kind;
+            last.selection.unit = match kind {
+                VisualKind::Char => Unit::Char,
+                VisualKind::Line => Unit::Line,
+            };
+            last.selection.inclusive = kind == VisualKind::Char;
+        }
+    }
+
     /// A mouse button is down on the reader's text.
     pub(crate) fn pressed(&self) -> bool {
         self.0.borrow().press.is_some()
