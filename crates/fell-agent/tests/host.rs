@@ -961,6 +961,39 @@ fn reports_missing_and_non_executable_programs() {
 }
 
 #[test]
+fn rejects_writable_executables_and_symlink_targets() {
+    isolated(
+        "rejects_writable_executables_and_symlink_targets",
+        true,
+        |root| {
+            let fixture = Fixture::new(root, json!({}));
+            let program = root.join("agent");
+            let link = root.join("agent-link");
+            fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+            symlink(&program, &link).unwrap();
+
+            for (candidate, mode) in [(&program, 0o777), (&link, 0o777), (&program, 0o775)] {
+                fs::set_permissions(&program, fs::Permissions::from_mode(mode)).unwrap();
+                assert!(
+                    matches!(resolve_program(candidate), Err(HostError::NotExecutable(path)) if path == *candidate),
+                    "accepted {} with mode {mode:o}",
+                    candidate.display()
+                );
+
+                let mut launch = fixture.launch();
+                launch.program = candidate.clone();
+                let (_host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
+                assert!(
+                    matches!(next(&mut events), HostEvent::Error(HostError::NotExecutable(path)) if path == *candidate),
+                    "launched {} with mode {mode:o}",
+                    candidate.display()
+                );
+            }
+        },
+    );
+}
+
+#[test]
 fn resolves_a_preset_from_home_then_uses_its_executable_link() {
     isolated(
         "resolves_a_preset_from_home_then_uses_its_executable_link",
@@ -1259,5 +1292,66 @@ fn refuses_symlinked_runtime_directories() {
         ));
         assert!(fs::read_dir(other).unwrap().next().is_none());
         assert!(!fixture.report.exists());
+    });
+}
+
+#[test]
+fn refuses_unsafe_configured_workspaces() {
+    isolated("refuses_unsafe_configured_workspaces", true, |root| {
+        let fixture = Fixture::new(root, json!({}));
+        let actual = root.join("actual");
+        let linked = root.join("linked");
+        let writable = root.join("writable");
+        let sticky = root.join("sticky");
+        fs::create_dir_all(actual.join("nested")).unwrap();
+        symlink(&actual, &linked).unwrap();
+        for (dir, mode) in [(&writable, 0o777), (&sticky, 0o1777)] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        for (cwd, reason) in [
+            (linked.join("nested"), "without following symlinks"),
+            (linked, "without following symlinks"),
+            (writable, "must not be group- or world-writable"),
+            (sticky, "must not be group- or world-writable"),
+        ] {
+            let mut launch = fixture.launch();
+            launch.cwd = Some(cwd.clone());
+            let (_host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
+            match next(&mut events) {
+                HostEvent::Error(HostError::Workspace(error)) => {
+                    assert!(error.to_string().contains(cwd.to_str().unwrap()), "{error}");
+                    assert!(error.to_string().contains(reason), "{error}");
+                }
+                event => panic!(
+                    "expected workspace error for {}, got {event:?}",
+                    cwd.display()
+                ),
+            }
+        }
+        assert!(!fixture.report.exists());
+    });
+}
+
+#[test]
+fn configured_workspaces_keep_their_contents() {
+    isolated("configured_workspaces_keep_their_contents", true, |root| {
+        let fixture = Fixture::new(root, json!({}));
+        for mode in [0o700, 0o755] {
+            let cwd = root.join(format!("work-{mode:o}"));
+            fs::create_dir(&cwd).unwrap();
+            fs::set_permissions(&cwd, fs::Permissions::from_mode(mode)).unwrap();
+
+            let mut launch = fixture.launch();
+            launch.cwd = Some(cwd.clone());
+            let (mut host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
+            started(&mut events);
+            assert_eq!(fixture.boot()["cwd"], json!(cwd));
+            assert_eq!(fixture.records("new").last().unwrap()["cwd"], json!(cwd));
+            assert!(fs::read_dir(&cwd).unwrap().next().is_none());
+            clean_exit(&mut host, &mut events);
+            assert!(fs::read_dir(&cwd).unwrap().next().is_none());
+        }
     });
 }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use rustix::fd::{AsRawFd, OwnedFd};
 use rustix::fs::{Access, AtFlags, CWD, FileType, Mode, OFlags, accessat, fstat, open};
+use rustix::process::geteuid;
 
 use crate::HostError;
 
@@ -123,7 +124,9 @@ pub struct LaunchSpec {
     /// Absolute path to a regular executable file.
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// An explicit workspace. Fell leaves its files untouched.
+    /// An explicit workspace owned by the current user or root, without
+    /// symlink components or group or other write permissions on the directory.
+    /// Fell leaves its files untouched.
     pub cwd: Option<PathBuf>,
     /// Additional environment names to copy from Fell at start.
     pub pass_env: Vec<String>,
@@ -173,8 +176,12 @@ pub(crate) fn pin_program(path: &Path) -> Result<OwnedFd, HostError> {
     };
     let file = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
         .map_err(|error| classify(error.into()))?;
+    // Opening the path follows installation symlinks. Check the inode that
+    // the launch will use, including its ownership and write permissions.
     let stat = fstat(&file).map_err(|error| classify(error.into()))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || (stat.st_uid != 0 && stat.st_uid != geteuid().as_raw())
+        || stat.st_mode & 0o022 != 0
         || !path.parent().is_some_and(safe_search_dir)
     {
         return Err(HostError::NotExecutable(path.to_owned()));

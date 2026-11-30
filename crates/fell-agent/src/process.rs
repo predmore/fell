@@ -83,7 +83,7 @@ pub(crate) async fn run(
         commands.finish(events, TurnEndReason::Cancelled).await;
         return Ok(());
     }
-    let mut process = ChildProcess::spawn(&launch, &workspace.path, env, program)?;
+    let mut process = ChildProcess::spawn(&launch, &workspace.spawn_dir(), env, program)?;
     let stdin = pipe(process.child.stdin.take().expect("piped stdin"))?;
     let stdout = pipe(process.child.stdout.take().expect("piped stdout"))?;
     let stderr = pipe(process.child.stderr.take().expect("piped stderr"))?;
