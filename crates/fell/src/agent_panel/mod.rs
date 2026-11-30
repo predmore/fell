@@ -862,9 +862,11 @@ impl Panel {
             session.items = items;
             session.queue = old.queue;
         }
-        let empty = session.items.is_empty();
         self.sessions.push(session);
-        if empty {
+        // A session that starts while the harness list (or nothing) has the
+        // cursor gives the prompt the keyboard.
+        if self.open && matches!(self.cursor, None | Some(Cursor::Harness(_))) {
+            self.prompt.insert_mode();
             self.place(Cursor::Prompt, now);
         }
     }

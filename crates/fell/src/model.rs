@@ -1143,6 +1143,15 @@ impl Session {
     }
 
     pub fn mode_label(&self) -> &'static str {
+        if self.agent_focused && self.agent_panel.open && self.overlay == Overlay::None {
+            return match (self.agent_panel.cursor, self.agent_panel.prompt.mode) {
+                (Some(crate::agent_panel::Cursor::Prompt), crate::agent_panel::Mode::Insert) => {
+                    "insert"
+                }
+                (Some(crate::agent_panel::Cursor::Prompt), _) => "normal",
+                _ => "agent",
+            };
+        }
         if self.search.as_ref().is_some_and(|search| search.editing)
             && self.overlay == Overlay::None
         {

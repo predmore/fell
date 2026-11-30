@@ -864,7 +864,8 @@ impl Inbox {
                     .h_full()
                     .flex_none()
                     .flex()
-                    .justify_end()
+                    .justify_start()
+                    .bg(rgb(theme.background))
                     .cursor_col_resize()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1220,15 +1221,26 @@ fn render_item(
             }
             let markers =
                 crate::render::ListMarkerFont::new(window, style, theme.mono_family.as_deref());
-            div().max_w(px(measure)).child(crate::render::blocks_column(
-                &document.blocks,
-                &palette,
-                // Agent output never loads anything remote.
-                false,
-                &crate::render::ImageGallery::default(),
-                measure,
-                &markers,
-            ))
+            // As compose paints markdown: the reading column, no live links.
+            let column = crate::render::BlockColumn::reading(
+                (measure, 0.0),
+                (measure, 0.0, measure),
+                (measure, 0.0),
+                (measure, measure),
+                theme.background,
+            );
+            div().max_w(px(measure)).text_size(px(theme.ui_px)).child(
+                crate::render::blocks_column_spaced(
+                    &document.blocks,
+                    &palette,
+                    // Agent output never loads anything remote.
+                    false,
+                    &crate::render::ImageGallery::default(),
+                    crate::render::BlockColumns::from(column).with_links(false),
+                    8.0,
+                    &markers,
+                ),
+            )
         }
         Item::Thought {
             text,
