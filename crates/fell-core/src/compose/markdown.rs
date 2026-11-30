@@ -33,6 +33,9 @@ pub enum BlockBody {
     },
     List {
         ordered: bool,
+        /// The first item's number, for an ordered list that does not
+        /// start at 1.
+        start: u64,
         items: Vec<Vec<Inline>>,
     },
     Quote {
@@ -125,9 +128,19 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                             "{prefix}{}",
                             body.split_whitespace().collect::<Vec<_>>().join(" ")
                         );
-                        for list in &lists {
+                        // Nested items are bullets, so they never repeat the
+                        // numbers of the list around them.
+                        for list in lists {
+                            let Block::List { items, .. } = list else {
+                                continue;
+                            };
                             out.push('\n');
-                            out.push_str(&document_to_markdown(std::slice::from_ref(list)));
+                            out.push_str(&document_to_markdown(&[Block::List {
+                                ordered: false,
+                                start: 1,
+                                style: Default::default(),
+                                items,
+                            }]));
                         }
                         out
                     })
@@ -433,7 +446,11 @@ pub fn html_to_doc(html: &str) -> StyledDoc {
                 if let Some((ordered, items)) = list.take() {
                     blocks.push(Block {
                         source: None,
-                        body: BlockBody::List { ordered, items },
+                        body: BlockBody::List {
+                            ordered,
+                            start: 1,
+                            items,
+                        },
                     });
                 }
             }
@@ -763,6 +780,14 @@ fn take_list(lines: &[SrcLine<'_>], start: usize) -> (Block, usize) {
         .chars()
         .next()
         .is_some_and(|ch| ch.is_ascii_digit());
+    let first = ordered
+        .then(|| {
+            let text = lines[start].text.trim_start();
+            let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+            text[..digits].parse::<u64>().ok()
+        })
+        .flatten()
+        .unwrap_or(1);
     let mut items = Vec::new();
     let mut index = start;
     while index < lines.len() {
@@ -784,7 +809,11 @@ fn take_list(lines: &[SrcLine<'_>], start: usize) -> (Block, usize) {
     (
         Block {
             source: Some((lines[start].start, lines[index - 1].end)),
-            body: BlockBody::List { ordered, items },
+            body: BlockBody::List {
+                ordered,
+                start: first,
+                items,
+            },
         },
         index,
     )
@@ -1020,9 +1049,18 @@ fn block_html(block: &Block) -> String {
                 inner = inlines_html(inlines)
             )
         }
-        BlockBody::List { ordered, items } => {
+        BlockBody::List {
+            ordered,
+            start,
+            items,
+        } => {
             let tag = if *ordered { "ol" } else { "ul" };
-            let mut html = format!("<{tag} style=\"margin:0.4em 0;padding-left:1.2em\">");
+            let start = if *ordered && *start != 1 {
+                format!(" start=\"{start}\"")
+            } else {
+                String::new()
+            };
+            let mut html = format!("<{tag}{start} style=\"margin:0.4em 0;padding-left:1.2em\">");
             for item in items {
                 html.push_str("<li>");
                 html.push_str(&inlines_html(item));

@@ -111,12 +111,14 @@ fn paste_block(block: Block, left_out: &mut bool) -> Option<Block> {
         Block::List {
             ordered,
             start,
-            style,
+            style: _,
             items,
         } => Block::List {
             ordered,
             start,
-            style,
+            // The editor knows only numbered lists: a lettered or Roman
+            // list keeps its order as numbers.
+            style: fell_render::ListLabelStyle::Decimal,
             items: items
                 .into_iter()
                 .map(|item| ListItem {
@@ -256,8 +258,30 @@ mod tests {
     fn nested_lists_become_sibling_lines() {
         let html = "<ul><li>Parent<ul><li>child 1</li><li>child 2</li></ul></li><li>Next</li></ul>";
         assert_eq!(rich(html), "- Parent\n- child 1\n- child 2\n- Next");
-        let html = "<ol><li>One<ul><li>a</li></ul></li><li>Two</li></ol>";
-        assert_eq!(rich(html), "1. One\n- a\n2. Two");
+        // A numbered outline keeps its numbers in the draft and in the
+        // sent HTML; nested items, numbered or not, become bullets.
+        let html = "<ol><li>One<ol><li>a</li><li>b</li></ol></li><li>Two</li></ol>";
+        let text = rich(html);
+        assert_eq!(text, "1. One\n- a\n- b\n2. Two");
+        let sent = crate::compose::doc_to_html(&crate::compose::markdown_to_doc(&text));
+        assert!(sent.contains("<ol start=\"2\""), "{sent}");
+    }
+
+    #[test]
+    fn lettered_and_roman_lists_stay_lists() {
+        use crate::compose::{BlockBody, markdown_to_doc};
+        for html in [
+            "<ol type=\"a\"><li>One</li><li>Two</li></ol>",
+            "<ol type=\"i\"><li>One</li><li>Two</li></ol>",
+        ] {
+            let text = rich(html);
+            assert_eq!(text, "1. One\n2. Two", "{html}");
+            let doc = markdown_to_doc(&text);
+            assert!(
+                matches!(&doc.blocks[0].body, BlockBody::List { ordered: true, items, .. } if items.len() == 2),
+                "{doc:?}"
+            );
+        }
     }
 
     #[test]

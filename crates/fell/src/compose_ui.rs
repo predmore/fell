@@ -4985,11 +4985,15 @@ fn raw_source_block(
             (false, None, true) => Urls::Bare,
             (false, None, false) => Urls::Fold(links),
         };
-        let painted = if let BlockBody::List { ordered, items } = &block.body
+        let painted = if let BlockBody::List {
+            ordered,
+            start,
+            items,
+        } = &block.body
             && offset < items.len()
             && let Some(marker_end) = fell_core::compose::list_marker(line)
         {
-            let label = list_label(*ordered, offset);
+            let label = list_label(*ordered, *start, offset);
             let marker = list_bullet(&label, paint.text_px, colors);
             let measure = |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
             let label_width = measure(&label, paint.text_px * 1.125);
@@ -6249,8 +6253,13 @@ fn safe_doc(doc: &StyledDoc) -> StyledDoc {
             BlockBody::Paragraph { inlines: items } => BlockBody::Paragraph {
                 inlines: inlines(items),
             },
-            BlockBody::List { ordered, items } => BlockBody::List {
+            BlockBody::List {
+                ordered,
+                start,
+                items,
+            } => BlockBody::List {
                 ordered: *ordered,
+                start: *start,
                 items: items.iter().map(|item| inlines(item)).collect(),
             },
             BlockBody::Quote { blocks } => BlockBody::Quote {
@@ -6460,7 +6469,11 @@ fn render_block(
                 }),
             None => div().child(render_inlines(inlines, links, colors)),
         },
-        BlockBody::List { ordered, items } => {
+        BlockBody::List {
+            ordered,
+            start,
+            items,
+        } => {
             let mut list = div()
                 .flex()
                 .flex_col()
@@ -6470,7 +6483,7 @@ fn render_block(
                 });
             for (index, item) in items.iter().enumerate() {
                 list = list.child(list_row(
-                    list_bullet(&list_label(*ordered, index), paint.text_px, colors),
+                    list_bullet(&list_label(*ordered, *start, index), paint.text_px, colors),
                     render_inlines(item, links, colors),
                 ));
             }
@@ -6541,9 +6554,9 @@ fn body_line_height(text_px: f32) -> gpui::Pixels {
     px((text_px * 1.6).round())
 }
 
-fn list_label(ordered: bool, index: usize) -> String {
+fn list_label(ordered: bool, start: u64, index: usize) -> String {
     if ordered {
-        format!("{}.", index + 1)
+        format!("{}.", start.saturating_add(index as u64))
     } else {
         "•".into()
     }
