@@ -1454,24 +1454,21 @@ fn table_blocks(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Block> {
         .value()
         .as_element()
         .is_some_and(|element| element.attr("data-fell-quote").is_some());
-    let rows = table_cells(node, depth, quoted);
+    let rows = table_cells(node, depth);
     if rows.is_empty() {
         return children_of(node, depth);
     }
-    if quoted {
-        return quoted_data_table(rows);
-    }
-    if !table_is_data(node, depth, &rows) {
+    if !quoted && !table_is_data(node, depth, &rows) {
         return merge_image_runs(linearize(rows));
     }
-    data_table(rows, false)
+    data_table_with_spans(rows, quoted)
 }
 
-fn table_cells(node: ego_tree::NodeRef<'_, Node>, depth: u32, quoted: bool) -> Vec<Vec<Cell>> {
+fn table_cells(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Vec<Cell>> {
     let mut trs = Vec::new();
     table_rows(node, true, depth, &mut trs);
     trs.into_iter()
-        .map(|tr| row_cells(tr, depth + 1, quoted))
+        .map(|tr| row_cells(tr, depth + 1))
         .filter(|row| !row.is_empty())
         .collect()
 }
@@ -1491,11 +1488,11 @@ pub(crate) fn source_table_is_data(node: ego_tree::NodeRef<'_, Node>, depth: u32
     if table_count(node, depth) != 1 {
         return false;
     }
-    let rows = table_cells(node, depth, false);
+    let rows = table_cells(node, depth);
     table_is_data(node, depth, &rows)
 }
 
-fn quoted_data_table(mut rows: Vec<Vec<Cell>>) -> Vec<Block> {
+fn data_table_with_spans(mut rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or_default();
     let cells: usize = rows.iter().map(Vec::len).sum();
     let slots = |row: &[Cell]| row.iter().map(|cell| cell.colspan).sum::<usize>();
@@ -1527,7 +1524,7 @@ fn quoted_data_table(mut rows: Vec<Vec<Cell>>) -> Vec<Block> {
                 .collect();
         }
     }
-    data_table(rows, true)
+    data_table(rows, keep_empty_columns)
 }
 
 /// Columns with something in them. A one-column table (an Outlook
@@ -1724,7 +1721,7 @@ fn cell_align(element: &scraper::node::Element) -> Option<Align> {
     }
 }
 
-fn row_cells(row: ego_tree::NodeRef<'_, Node>, depth: u32, quoted: bool) -> Vec<Cell> {
+fn row_cells(row: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Cell> {
     row.children()
         .filter_map(|cell| {
             let element = cell.value().as_element()?;
@@ -1737,14 +1734,10 @@ fn row_cells(row: ego_tree::NodeRef<'_, Node>, depth: u32, quoted: bool) -> Vec<
                 blocks,
                 align: cell_align(element),
                 header: name == "th",
-                colspan: if quoted {
-                    element
-                        .attr("colspan")
-                        .and_then(crate::quote::column_span)
-                        .unwrap_or(1)
-                } else {
-                    1
-                },
+                colspan: element
+                    .attr("colspan")
+                    .and_then(crate::quote::column_span)
+                    .unwrap_or(1),
             })
         })
         .collect()

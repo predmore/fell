@@ -1667,6 +1667,27 @@ fn selected_table_cells_keep_empty_slots_without_copying_unselected_text() {
 }
 
 #[test]
+fn a_reply_to_a_selected_total_row_keeps_the_amount_under_price() {
+    let (_app, mut window, state) = reader(concat!(
+        "<table><tr><th>Item</th><th>Qty</th><th>Price</th></tr>",
+        "<tr><td colspan='2'>Total</td><td>$30</td></tr></table>",
+    ));
+    let leaves = leaf_bounds(&state);
+    let (first, last) = (leaves[0], *leaves.last().unwrap());
+    drag(
+        &mut window,
+        point(first.left(), first.top() + px(1.)),
+        point(last.right(), last.bottom() - px(2.)),
+    );
+    let (_, blocks) = state.reply_excerpt().unwrap();
+    assert!(matches!(
+        blocks.as_slice(),
+        [QuoteBlock::Table { header: true, rows, .. }]
+            if rows == &[vec!["Item", "Qty", "Price"], vec!["Total", "", "$30"]]
+    ));
+}
+
+#[test]
 fn a_selection_from_a_table_into_one_list_item_keeps_the_marker() {
     let cell = |column| TextCtx {
         cell: Some((1, 0, column)),
