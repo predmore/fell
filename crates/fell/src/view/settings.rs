@@ -732,6 +732,11 @@ impl Inbox {
                                             // Repaired in the editor since the cycle
                                             // read it: the old parse error is stale.
                                             Ok(_) if matches!(error, Problem::Invalid(_)) => None,
+                                            // A failed write names itself, with the
+                                            // OS's reason.
+                                            Ok(_) if matches!(error, Problem::Save(_)) => {
+                                                Some(error.to_string())
+                                            }
                                             Ok(_) => Some(format!(
                                                 "Could not save panel harness · {error}"
                                             )),

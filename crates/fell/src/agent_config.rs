@@ -76,6 +76,9 @@ pub enum Problem {
     },
     Invalid(String),
     Unsafe(String),
+    /// The file was read, but writing the change failed (with the OS's
+    /// reason): a save error, not a read error.
+    Save(String),
 }
 
 impl fmt::Display for Problem {
@@ -85,6 +88,7 @@ impl fmt::Display for Problem {
             Self::NotInstalled { preset, .. } => write!(out, "{} is not installed", preset.label),
             Self::Invalid(message) => write!(out, "Invalid in agents.toml · {message}"),
             Self::Unsafe(message) => write!(out, "Could not read agents.toml · {message}"),
+            Self::Save(message) => write!(out, "Could not save agents.toml · {message}"),
         }
     }
 }
@@ -404,7 +408,8 @@ fn edit_choice<T>(
     if config.selected.as_ref() != Some(&id) {
         let mut document = document.into_mut();
         set_selection(&mut document, &id);
-        file.write(&document.to_string())?;
+        file.write(&document.to_string())
+            .map_err(|error| Problem::Save(error.to_string()))?;
         config.selected = Some(id);
     }
     Ok((config, extra))
@@ -625,6 +630,43 @@ args = ["--acp", "one argument with spaces"]
             fs::read_to_string(&dotfile).unwrap(),
             inline.replace("codex", "goose")
         );
+    }
+
+    #[test]
+    fn a_failed_write_is_a_save_error_with_the_os_reason() {
+        // Fell keeps its own config folder private and writable, so the
+        // write fails where a dotfile setup links `agents.toml` into a
+        // folder Fell can read but not write.
+        let root = TempDir::new().unwrap();
+        let config = root.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let dotfiles = root.path().join("dotfiles");
+        fs::create_dir(&dotfiles).unwrap();
+        let real = dotfiles.join("agents.toml");
+        fs::write(&real, SETTINGS).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let path = config.join("agents.toml");
+        symlink(&real, &path).unwrap();
+        fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o500)).unwrap();
+        // A privileged runner writes through a read-only folder anyway.
+        let privileged = fs::write(dotfiles.join("probe"), "").is_ok();
+        let result = save_choice(&path, "my-agent");
+        fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o700)).unwrap();
+        if privileged {
+            return;
+        }
+        let error = result.unwrap_err();
+        let Problem::Save(reason) = &error else {
+            panic!("expected a save error, got {error:?}");
+        };
+        assert!(reason.contains("ermission denied"), "{reason}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("Could not save agents.toml · ")
+        );
+        // The file is as it was.
+        assert_eq!(fs::read_to_string(&real).unwrap(), SETTINGS);
     }
 
     #[test]
