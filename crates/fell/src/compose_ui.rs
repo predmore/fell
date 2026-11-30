@@ -5189,8 +5189,9 @@ fn raw_source_block_at(
     let mut column = div().flex().flex_col();
     let mut line_start = start;
     let mut announced = Vec::new();
-    let verbatim = matches!(block.body, BlockBody::Verbatim { .. })
-        || (paint.interactive && matches!(block.body, BlockBody::Code { .. }));
+    let code = paint.interactive && matches!(block.body, BlockBody::Code { .. });
+    let quoted = paint.interactive && matches!(block.body, BlockBody::Quote { .. });
+    let verbatim = code || matches!(block.body, BlockBody::Verbatim { .. });
     // The agent edit being painted: its lines and what they replaced share
     // one tinted block, so no seam of page colour shows between them.
     let mut tint: Option<(gpui::Div, bool)> = None;
@@ -5213,8 +5214,11 @@ fn raw_source_block_at(
                 paint.text_px *= if *level <= 1 { 1.75 } else { 1.375 };
                 paint.font.weight = FontWeight(680.);
             }
-            if verbatim {
+            if code {
                 paint.font.family = "monospace".into();
+            }
+            if quoted {
+                paint.colors.fg = colors.dim;
             }
         }
         let paint = &paint;
@@ -5319,10 +5323,26 @@ fn raw_source_block_at(
             let content = content.debug_selector(move || format!("compose-list-source-{row}"));
             list_row(marker, content).line_height(paint.line_height())
         } else {
-            raw_line(line, cursor, urls, editor.mode, tinted, paint)
-                .when(paint.interactive && verbatim, |row| {
-                    row.bg(rgb(colors.panel)).px_2()
-                })
+            let content = raw_line(line, cursor, urls, editor.mode, tinted, paint);
+            if code {
+                let first = item_index == 0
+                    || (item_index == 1 && (editor.caret_hidden || editor.row != row - 1));
+                let last = line_end + 1 >= block_end
+                    || editor
+                        .lines
+                        .get(row + 1)
+                        .is_some_and(|next| next.starts_with("```"))
+                        && (editor.caret_hidden || editor.row != row + 1);
+                code_surface(colors)
+                    .px_2()
+                    .when(first, |panel| panel.pt_2())
+                    .when(last, |panel| panel.pb_2())
+                    .child(content)
+            } else if quoted {
+                quote_surface(colors).child(content)
+            } else {
+                content
+            }
         };
         if !tinted {
             if let Some((block, _)) = tint.take() {
@@ -5521,7 +5541,7 @@ fn raw_line(
                 cursor: source_cursor_byte(content, cursor, mode),
                 mode,
             };
-            return clickable_source_line(source, styles, urls, tinted, paint, source_link);
+            return clickable_source_line(source, styles, urls, tinted, paint, source_link, None);
         }
     }
     let row = div()
@@ -5611,19 +5631,6 @@ fn clickable_source_text(
         let folded = folds(span.kind, urls == Urls::Source, urls);
         if folded {
             folds_at.push((text.len(), slice.len()));
-            if span.start == 0 && span.kind == StyleKind::Marker && line.starts_with('>') {
-                let start = text.len();
-                text.push_str("│ ");
-                notes.push(start..text.len());
-                runs.push(gpui::TextRun {
-                    len: text.len() - start,
-                    font: font.clone(),
-                    color: rgb(colors.dim).into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
         } else {
             text.push_str(slice);
         }
@@ -5806,6 +5813,7 @@ fn clickable_source_line(
     tinted: bool,
     paint: &SourcePaint,
     source_link: bool,
+    joined_rows: Option<body_list::JoinedRows>,
 ) -> gpui::Div {
     let line = source.line;
     let mode = source.mode;
@@ -5914,7 +5922,12 @@ fn clickable_source_line(
             let byte = byte - newlines.partition_point(|newline| *newline < byte);
             let col = source_col(&line, &notes, &folds, byte);
             let _ = view.update(cx, |this, cx| {
-                if this.place_source_cursor(row, &expected, prefix_len + col, cx) && middle {
+                let (row, expected, col) = joined_rows
+                    .as_ref()
+                    .map_or((row, expected.as_str(), prefix_len + col), |rows| {
+                        rows.position(col)
+                    });
+                if this.place_source_cursor(row, expected, col, cx) && middle {
                     this.paste_primary(cx);
                 }
             });
@@ -6861,11 +6874,7 @@ fn render_block(
             list
         }
         BlockBody::Quote { blocks } => render_blocks(
-            div()
-                .border_l(px(2.))
-                .border_color(rgb(colors.dim))
-                .pl_3()
-                .text_color(rgb(colors.dim)),
+            quote_surface(colors),
             blocks,
             folder,
             Paint {
@@ -6874,15 +6883,12 @@ fn render_block(
             },
             colors,
         ),
-        BlockBody::Code { text } => {
-            div()
-                .bg(rgb(colors.panel))
-                .p_2()
-                .child(crate::render::PreText::new(
-                    &expand_quote_tabs(text),
-                    paint.mono_family.map(SharedString::new),
-                ))
-        }
+        BlockBody::Code { text } => code_surface(colors)
+            .p_2()
+            .child(crate::render::PreText::new(
+                &expand_quote_tabs(text),
+                paint.mono_family.map(SharedString::new),
+            )),
         BlockBody::Verbatim { text } => text
             .split('\n')
             .fold(div().flex().flex_col(), |column, line| {
@@ -6890,6 +6896,18 @@ fn render_block(
             }),
         BlockBody::Image { alt, src } => image_block(alt, src, folder, colors),
     }
+}
+
+fn quote_surface(colors: Palette) -> gpui::Div {
+    div()
+        .border_l(px(2.))
+        .border_color(rgb(colors.dim))
+        .pl_3()
+        .text_color(rgb(colors.dim))
+}
+
+fn code_surface(colors: Palette) -> gpui::Div {
+    div().bg(rgb(colors.panel))
 }
 
 /// Expand tabs at the same eight-column stops as the HTML quote.

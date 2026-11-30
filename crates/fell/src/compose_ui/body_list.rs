@@ -10,7 +10,8 @@ use super::*;
 const OVERSCAN: Pixels = px(120.);
 const ESTIMATED_ROW_HEIGHT: Pixels = px(20.);
 const STYLE_CACHE_SIZE: usize = 256;
-const MAX_LINES_PER_ITEM: usize = 1;
+// Bound the work for a pasted paragraph with thousands of source lines.
+const PARAGRAPH_LINES_PER_ITEM: usize = 32;
 
 #[derive(Default)]
 pub(super) struct LineStyles(RefCell<HashMap<String, Rc<[StyleSpan]>>>);
@@ -51,6 +52,83 @@ impl Row {
             Self::Signature => signature,
         }
     }
+}
+
+pub(super) struct JoinedRows {
+    first: usize,
+    rows: Vec<JoinedRow>,
+}
+
+struct JoinedRow {
+    start: usize,
+    leading: usize,
+    source: String,
+}
+
+impl JoinedRows {
+    fn paragraph(lines: &[String], first: usize, quoted: bool) -> (String, Self) {
+        let mut text = String::new();
+        let mut start = 0;
+        let rows = lines
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                let body = if quoted {
+                    let body = source.strip_prefix('>').unwrap_or(source);
+                    body.strip_prefix(' ').unwrap_or(body)
+                } else {
+                    source
+                };
+                let content = if index == 0 {
+                    body
+                } else {
+                    text.push(' ');
+                    start += 1;
+                    body.trim()
+                };
+                let leading = (source.len() - body.len())
+                    + (body.len()
+                        - if index == 0 {
+                            body.len()
+                        } else {
+                            body.trim_start().len()
+                        });
+                let leading = source[..leading].chars().count();
+                let row = JoinedRow {
+                    start,
+                    leading,
+                    source: source.clone(),
+                };
+                text.push_str(content);
+                start += content.chars().count();
+                row
+            })
+            .collect();
+        (text, Self { first, rows })
+    }
+
+    pub(super) fn position(&self, column: usize) -> (usize, &str, usize) {
+        let index = self
+            .rows
+            .partition_point(|row| row.start <= column)
+            .saturating_sub(1);
+        let row = &self.rows[index];
+        (
+            self.first + index,
+            &row.source,
+            column - row.start + row.leading,
+        )
+    }
+}
+
+fn joined_quote(body: &BlockBody) -> bool {
+    matches!(
+        body,
+        BlockBody::Quote { blocks }
+            if matches!(blocks.as_slice(), [fell_core::compose::Block {
+                body: BlockBody::Paragraph { .. }, ..
+            }])
+    )
 }
 
 struct Document {
@@ -292,25 +370,31 @@ impl BodyList {
                     previous_blank = true;
                 }
                 next_line = document.row(end.saturating_sub(1)) + 1;
-                let split = next_line - first > MAX_LINES_PER_ITEM;
-                let raw = split
-                    || !matches!(block.body, BlockBody::Image { .. })
-                    || caret.is_some_and(|row| (first..next_line).contains(&row))
-                    || edits
-                        .iter()
-                        .any(|(from, to, _, _)| start < *to && end > *from);
+                let paragraph = matches!(block.body, BlockBody::Paragraph { .. });
+                let quoted = joined_quote(&block.body);
+                let chunk_size = if paragraph || quoted {
+                    PARAGRAPH_LINES_PER_ITEM
+                } else {
+                    1
+                };
+                let source =
+                    !(paragraph || quoted || matches!(block.body, BlockBody::Image { .. }))
+                        || edits
+                            .iter()
+                            .any(|(from, to, _, _)| start < *to && end > *from);
                 let body = Some(&block.body);
                 let gap = !rows.is_empty() && !previous_blank && !joins_previous(previous, body);
-                for chunk in (first..next_line).step_by(MAX_LINES_PER_ITEM) {
-                    let count = (next_line - chunk).min(MAX_LINES_PER_ITEM);
-                    if caret.is_some_and(|row| (chunk..chunk + count).contains(&row)) {
+                for chunk in (first..next_line).step_by(chunk_size) {
+                    let count = (next_line - chunk).min(chunk_size);
+                    let has_caret = caret.is_some_and(|row| (chunk..chunk + count).contains(&row));
+                    if has_caret {
                         caret_item = Some(rows.len());
                     }
                     rows.push(Row::Styled {
                         index,
                         first: chunk,
                         count,
-                        raw,
+                        raw: source || has_caret && (count > 1 || !paragraph),
                         gap: gap && chunk == first,
                     });
                 }
@@ -549,9 +633,8 @@ impl BodyList {
                     let state = compose.body_list.state.borrow();
                     let document = state.document.as_ref().unwrap();
                     let block = &document.doc.blocks[index];
-                    let painted = if edits.is_empty()
-                        && matches!(block.body, BlockBody::Paragraph { .. })
-                    {
+                    let paragraph = matches!(block.body, BlockBody::Paragraph { .. });
+                    let painted = if count == 1 && edits.is_empty() && paragraph {
                         let paint = SourcePaint {
                             row: first,
                             ..paint
@@ -570,6 +653,37 @@ impl BodyList {
                             false,
                             &paint,
                         )
+                    } else if !raw && (paragraph || joined_quote(&block.body)) {
+                        let quoted = joined_quote(&block.body);
+                        let (line, rows) = JoinedRows::paragraph(
+                            &editor.lines[first..first + count],
+                            first,
+                            quoted,
+                        );
+                        let styles = compose.body_list.styles.get(&line);
+                        let mut paint = paint;
+                        if quoted {
+                            paint.colors.fg = colors.dim;
+                        }
+                        let source = Source {
+                            line: &line,
+                            cursor: None,
+                            mode: editor.mode,
+                        };
+                        let row = clickable_source_line(
+                            source,
+                            &styles,
+                            Urls::Fold(links),
+                            false,
+                            &paint,
+                            false,
+                            Some(rows),
+                        );
+                        if quoted {
+                            quote_surface(colors).child(row)
+                        } else {
+                            row
+                        }
                     } else if raw {
                         let (start, end) = block.source.unwrap_or_default();
                         let chunk_start = document.starts[first];
@@ -675,10 +789,16 @@ impl BodyList {
 }
 
 fn row_slot(rows: &[Row], row: usize, signature: Option<usize>) -> Option<usize> {
-    rows.binary_search_by_key(&row, |item| {
-        item.source_row(signature).unwrap_or(usize::MAX)
-    })
-    .ok()
+    let index = rows
+        .partition_point(|item| item.source_row(signature).is_some_and(|first| first <= row))
+        .checked_sub(1)?;
+    let item = rows[index];
+    let first = item.source_row(signature)?;
+    let count = match item {
+        Row::Styled { count, .. } => count,
+        _ => 1,
+    };
+    (row - first < count).then_some(index)
 }
 
 fn row_clicks(
@@ -746,6 +866,16 @@ mod tests {
         let before = Document::new("One.\n\nTwo.\n\nThree.\n".into());
         let new = "New.\n\nOne.\n\nTwo.\n\nThree.\n";
         assert_eq!(before.transfer_row(4, new), 6);
+    }
+
+    #[test]
+    fn a_joined_paragraph_maps_each_visible_run_to_its_source_row() {
+        let lines = ["First **part**.".to_owned(), "  Second part.  ".to_owned()];
+        let (text, rows) = JoinedRows::paragraph(&lines, 7, false);
+        assert_eq!(text, "First **part**. Second part.");
+        assert_eq!(rows.position(6), (7, lines[0].as_str(), 6));
+        assert_eq!(rows.position(16), (8, lines[1].as_str(), 2));
+        assert_eq!(rows.position(23), (8, lines[1].as_str(), 9));
     }
 
     #[test]
