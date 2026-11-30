@@ -50,6 +50,8 @@ pub enum Action {
     FocusPaneUp,
     FocusPaneDown,
     FocusPaneOther,
+    /// `Ctrl-w p`: the pane focused before; with two panes, the other.
+    FocusPanePrevious,
     PageDown,
     PageUp,
     Inbox,
@@ -147,6 +149,7 @@ impl Action {
             Self::FocusPaneUp => "Focus pane up",
             Self::FocusPaneDown => "Focus pane down",
             Self::FocusPaneOther => "Focus the other pane",
+            Self::FocusPanePrevious => "Focus the previous pane",
             Self::PageDown => "Page down",
             Self::PageUp => "Page up",
             Self::Inbox => "Go to Inbox",
@@ -253,10 +256,11 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::Open,
             Action::Back,
             Action::FocusPaneLeft,
-            Action::FocusPaneRight,
-            Action::FocusPaneUp,
             Action::FocusPaneDown,
+            Action::FocusPaneUp,
+            Action::FocusPaneRight,
             Action::FocusPaneOther,
+            Action::FocusPanePrevious,
             Action::Inbox,
             Action::Sent,
             Action::Drafts,
@@ -541,7 +545,7 @@ fn default_bindings() -> Vec<Binding> {
     );
     bind(
         &[KeyId::Ctrl('w'), KeyId::Char('p')],
-        Action::FocusPaneOther,
+        Action::FocusPanePrevious,
         None,
     );
     bind(&[KeyId::Left], Action::PanWebLeft, None);

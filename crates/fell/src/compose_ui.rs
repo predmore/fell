@@ -2161,6 +2161,14 @@ impl ComposeView {
             self.status = "".into();
         }
         self.identity_display.settle();
+        // Alt chords move between the main window's panes; this window
+        // has one, so they do nothing here, and type nothing.
+        if matches!(
+            crate::view::key_from(&event.keystroke),
+            Some(crate::keymap::KeyId::Alt(_))
+        ) {
+            return;
+        }
         let key = compose_key(&event.keystroke);
         let key = key.as_str();
         let leader = crate::view::key_from(&event.keystroke) == Some(self.keymap.leader);
@@ -2177,14 +2185,10 @@ impl ComposeView {
         let id = self.draft_id.to_string();
         let palette_shortcut =
             key == "p" && event.keystroke.modifiers.control && event.keystroke.modifiers.shift;
-        // An Alt chord (a pane move in the main window) types nothing.
-        let alt_chord = matches!(
-            crate::view::key_from(&event.keystroke),
-            Some(crate::keymap::KeyId::Alt(_))
-        );
-        let typed = event.keystroke.key_char.as_deref().filter(|_| {
-            !event.keystroke.modifiers.control && !event.keystroke.modifiers.platform && !alt_chord
-        });
+        let typed =
+            event.keystroke.key_char.as_deref().filter(|_| {
+                !event.keystroke.modifiers.control && !event.keystroke.modifiers.platform
+            });
         if self
             .from_picker
             .as_ref()

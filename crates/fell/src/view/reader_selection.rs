@@ -46,6 +46,17 @@ impl Inbox {
         if self.reader_selection.visual().is_some() && self.session.pane == Pane::Conversation {
             return self.reader_visual_key(event, window, cx);
         }
+        // Esc in the list also lets go of a selection kept in the reader,
+        // and then acts in the list as usual.
+        if stroke.key == "escape"
+            && !modifiers.modified()
+            && self.session.pane == Pane::List
+            && self.reader_selection.is_active()
+        {
+            self.reader_selection.clear();
+            cx.notify();
+            return false;
+        }
         // Esc lets go of a selection while the reader has the keys.
         if stroke.key == "escape"
             && !modifiers.modified()

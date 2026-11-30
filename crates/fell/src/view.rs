@@ -16882,17 +16882,13 @@ pub(crate) fn key_from(stroke: &Keystroke) -> Option<KeyId> {
     {
         return Some(KeyId::Ctrl(ch));
     }
-    // Alt with a plain letter is a chord. A layout that composes another
-    // character with it (AltGr) is typing that character instead.
+    // Alt with a letter key is a chord, on any layout: AltGr arrives as a
+    // level shift, not Alt, so Alt never types a character here.
     if stroke.modifiers.alt
         && !stroke.modifiers.control
         && !stroke.modifiers.platform
         && !stroke.modifiers.shift
         && let Some(ch) = physical_letter(&stroke.key)
-        && stroke
-            .key_char
-            .as_deref()
-            .is_none_or(|typed| typed.eq_ignore_ascii_case(&stroke.key))
     {
         return Some(KeyId::Alt(ch.to_ascii_lowercase()));
     }
@@ -22347,7 +22343,7 @@ mod tests {
     }
 
     #[test]
-    fn alt_with_a_plain_letter_is_a_chord_but_altgr_text_is_typed() {
+    fn alt_with_a_letter_key_is_a_chord_on_any_layout() {
         let alt = |key: &str, typed: Option<&str>| Keystroke {
             modifiers: Modifiers {
                 alt: true,
@@ -22358,8 +22354,8 @@ mod tests {
         };
         assert_eq!(key_from(&alt("h", None)), Some(KeyId::Alt('h')));
         assert_eq!(key_from(&alt("l", Some("l"))), Some(KeyId::Alt('l')));
-        // A layout composing another character with it is typing that.
-        assert_eq!(key_from(&alt("l", Some("ł"))), None);
+        // On a non-Latin layout the letter key still makes the chord.
+        assert_eq!(key_from(&alt("h", Some("р"))), Some(KeyId::Alt('h')));
         assert_eq!(key_from(&alt("down", None)), None);
     }
 

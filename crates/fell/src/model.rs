@@ -1183,6 +1183,28 @@ impl Session {
             .collect()
     }
 
+    /// Whether `key` alone moves focus to another pane (left, right, the
+    /// other or the previous): it leaves a text field.
+    pub(crate) fn pane_move_key(&self, key: KeyId) -> bool {
+        matches!(
+            keymap::match_seq(&self.keymap, &[key]),
+            SeqMatch::Action(
+                Action::FocusPaneLeft
+                    | Action::FocusPaneRight
+                    | Action::FocusPaneOther
+                    | Action::FocusPanePrevious
+            )
+        )
+    }
+
+    /// Leave the search field as Enter does, keeping the query.
+    fn leave_search_field(&mut self) {
+        if let Some(search) = self.search.as_mut() {
+            search.editing = false;
+        }
+        self.remember_search();
+    }
+
     pub fn search_editing(&self) -> bool {
         self.overlay == Overlay::None && self.search.as_ref().is_some_and(|search| search.editing)
     }
@@ -2222,13 +2244,10 @@ impl Session {
         if self.overlay != Overlay::None {
             return self.overlay_key(key, page_rows);
         }
-        // An Alt chord (a pane move) leaves the search field as Enter
-        // does, keeping the query, and then acts.
-        if self.search_editing() && matches!(key, KeyId::Alt(_)) {
-            if let Some(search) = self.search.as_mut() {
-                search.editing = false;
-            }
-            self.remember_search();
+        // A pane move leaves the search field as Enter does, keeping the
+        // query, and then acts.
+        if self.search_editing() && self.pane_move_key(key) {
+            self.leave_search_field();
         }
         if self.search_editing() && key != KeyId::CtrlShiftP {
             return self.search_key(key);
@@ -3034,10 +3053,14 @@ impl Session {
         if !self.search_results_current()
             && !(matches!(
                 action,
-                Action::Open | Action::FocusPaneRight | Action::FocusPaneOther
+                Action::Open
+                    | Action::FocusPaneRight
+                    | Action::FocusPaneOther
+                    | Action::FocusPanePrevious
             ) && self.pane == Pane::List
                 && self.can_open_selection())
-            && !(action == Action::FocusPaneOther && self.pane == Pane::Conversation)
+            && !(matches!(action, Action::FocusPaneOther | Action::FocusPanePrevious)
+                && self.pane == Pane::Conversation)
             && !matches!(
                 action,
                 Action::Search
@@ -3172,8 +3195,15 @@ impl Session {
             }
             // A pane move changes focus only: marks and a range stay, and
             // there is nothing above or below the two panes.
-            Action::FocusPaneLeft | Action::FocusPaneRight | Action::FocusPaneOther => {
+            Action::FocusPaneLeft
+            | Action::FocusPaneRight
+            | Action::FocusPaneOther
+            | Action::FocusPanePrevious => {
                 self.count.clear();
+                // From the palette too, a move leaves the search field.
+                if self.search_editing() {
+                    self.leave_search_field();
+                }
                 let to_list = match action {
                     Action::FocusPaneLeft => true,
                     Action::FocusPaneRight => false,
@@ -3191,6 +3221,21 @@ impl Session {
                     self.pane = Pane::Conversation;
                     self.opened(&mut step);
                 }
+            }
+            // Below a message, its files; back up, the message.
+            Action::FocusPaneDown
+                if self.pane == Pane::Conversation
+                    && self.focused_attachment().is_none()
+                    && self
+                        .messages
+                        .get(self.message_cursor)
+                        .is_some_and(|message| !message.attachments.is_empty()) =>
+            {
+                return self.run(Action::FocusAttachments, page_rows);
+            }
+            Action::FocusPaneUp if self.focused_attachment().is_some() => {
+                self.count.clear();
+                self.leave_attachments();
             }
             Action::FocusPaneUp | Action::FocusPaneDown => self.count.clear(),
             Action::Back => {
@@ -4586,12 +4631,26 @@ mod tests {
         session.on_key(KeyId::Char('/'), 10);
         assert!(session.search_editing());
         type_picker(&mut session, "rope");
+        // An Alt chord that moves nothing stays in the field.
+        session.on_key(KeyId::Alt('j'), 10);
+        assert!(session.search_editing());
+        // Ctrl-w deletes the word before the caret, as readline does.
+        type_picker(&mut session, " knot");
+        session.on_key(KeyId::Ctrl('w'), 10);
+        assert_eq!(
+            session.search.as_ref().map(|search| search.query.as_str()),
+            Some("rope ")
+        );
         session.on_key(KeyId::Alt('l'), 10);
         assert!(!session.search_editing());
         assert_eq!(
             session.search.as_ref().map(|search| search.query.as_str()),
-            Some("rope")
+            Some("rope ")
         );
+        // From the palette, the move leaves the field too.
+        session.on_key(KeyId::Char('/'), 10);
+        session.perform(Action::FocusPaneLeft, 10);
+        assert!(!session.search_editing());
     }
 
     fn type_picker(session: &mut Session, text: &str) {
