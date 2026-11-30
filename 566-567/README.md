@@ -9,3 +9,5 @@ The Cabin weekend map runs against a private namespace image host. The reader us
 | Tokyo Night, 490 px | [Revoke](before/narrow/fade-revoke/sequence.png) · [Re-allow](before/narrow/reallow/sequence.png) | [Revoke](after/narrow/fade-revoke/sequence.png) · [Re-allow](after/narrow/reallow/sequence.png) |
 
 The updated bullets have one edge during the handoff, and a new grant leaves the outgoing caption and text at their painted opacity. The isolated host logged zero requests before consent, one for a single grant and two for a fresh grant after revocation.
+
+The final build also covers re-allow while the blocked Web page is still pending. The native blocked caption gives way to Loading in [Catppuccin Latte](after/light/reallow-early/sequence.png) and at [490 px](after/narrow/reallow-early/sequence.png).
