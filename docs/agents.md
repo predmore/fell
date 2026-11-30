@@ -4,10 +4,10 @@ Fell does not build its own agent, model loop, or prompt harness. It plugs into 
 
 ## How Fell connects
 
-1. **Fell exposes mail as tools over MCP** (`fell-mcp`, stdio). Any harness can add Fell as an MCP server and get search, read, triage, annotation, and draft tools within the scopes the user granted. This is the v1 surface (M4).
+1. **Fell exposes mail as tools over MCP** (`fell-mcp`, stdio). Any harness can add Fell as an MCP server and get search, read, triage, annotation, and draft tools within the scopes the user granted. It ships in v1 (M4).
 2. **Fell hosts harnesses over ACP** (Agent Client Protocol, the open protocol Zed uses for external agents). The in-app agent panel is an ACP client: it starts the user's chosen harness as a subprocess, streams its messages and tool calls into the panel, and passes `fell-mcp` to the session as its MCP server. Where a harness has no ACP adapter, use that harness's own SDK or app-server protocol behind the same internal `AgentHost` trait. Fell never calls a model API directly for agent work.
 3. Harness choice, binary path and auth belong to the harness. Fell stores only which harness to launch and the per-agent mail scopes. Fell never sees or stores model API keys.
-4. The owner moved the panel ahead of v1 (2026-11-30, issue #17). It is an ACP client plus fell-mcp, with no in-house agent loop. The `AgentHost` trait lives in the UI-free `fell-agent` crate so other front ends can reuse it. The design is under [The agent panel](#the-agent-panel).
+4. The panel is in v1 and gates its release (Jon, 2026-11-30, #17). It is an ACP client plus fell-mcp, with no in-house agent loop. The `AgentHost` trait lives in the UI-free `fell-agent` crate so other front ends can reuse it. The design is under [The agent panel](#the-agent-panel).
 
 Licensing: ACP's Rust crate (`agent-client-protocol`) is Apache-2.0, so it's fine to depend on. Do not copy GPL code from Zed's agent UI.
 
