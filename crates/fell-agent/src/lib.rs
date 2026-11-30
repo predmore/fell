@@ -42,6 +42,10 @@ pub struct SessionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TurnId(pub u64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("agent session is closed")]
+pub struct HostClosed;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PermissionId(pub u64);
 
@@ -289,7 +293,8 @@ pub enum HostEvent {
 
 pub trait AgentHost: Send {
     /// Submit a prompt. It starts when the session is ready and earlier turns have ended.
-    fn prompt(&mut self, prompt: Prompt) -> TurnId;
+    /// Each accepted ID gets a `TurnEnded` event, including on shutdown or failure.
+    fn prompt(&mut self, prompt: Prompt) -> Result<TurnId, HostClosed>;
     /// Cancel submitted turns and withdraw the active turn's permission requests.
     fn cancel(&mut self);
     /// Choose an offered option, or pass `None` to cancel the permission request.
@@ -382,11 +387,13 @@ impl AcpHost {
 }
 
 impl AgentHost for AcpHost {
-    fn prompt(&mut self, prompt: Prompt) -> TurnId {
-        self.next_turn += 1;
-        let turn = TurnId(self.next_turn);
-        let _ = self.commands.unbounded_send(Command::Prompt(turn, prompt));
-        turn
+    fn prompt(&mut self, prompt: Prompt) -> Result<TurnId, HostClosed> {
+        let turn = TurnId(self.next_turn + 1);
+        self.commands
+            .unbounded_send(Command::Prompt(turn, prompt))
+            .map_err(|_| HostClosed)?;
+        self.next_turn = turn.0;
+        Ok(turn)
     }
 
     fn cancel(&mut self) {

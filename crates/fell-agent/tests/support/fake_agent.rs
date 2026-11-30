@@ -357,7 +357,8 @@ fn parent_mode(
             host.prompt(Prompt {
                 text: "exit".into(),
                 context: vec![],
-            });
+            })
+            .unwrap();
         }
         _ => panic!("unexpected host fixture action {action}"),
     }

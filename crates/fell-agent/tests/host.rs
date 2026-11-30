@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer, block_on};
 use fell_agent::{
-    AcpHost, AgentHost, ContextRef, ExitInfo, HostError, HostEvent, HostEvents, LaunchSpec,
-    McpSource, McpTool, ModeId, OptionId, PermissionId, PermissionKind, PlanStatus, Prompt,
-    SessionSpec, ToolKind, ToolStatus, TurnEndReason, TurnId, resolve_program,
+    AcpHost, AgentHost, ContextRef, ExitInfo, HostClosed, HostError, HostEvent, HostEvents,
+    LaunchSpec, McpSource, McpTool, ModeId, OptionId, PermissionId, PermissionKind, PlanStatus,
+    Prompt, SessionSpec, ToolKind, ToolStatus, TurnEndReason, TurnId, resolve_program,
 };
 use futures::future::{Either, select};
 use futures::io::{AsyncBufReadExt, BufReader};
@@ -188,6 +188,7 @@ fn prompt(host: &mut AcpHost, text: &str) -> TurnId {
         text: text.into(),
         context: vec![],
     })
+    .unwrap()
 }
 
 fn clean_exit(host: &mut AcpHost, events: &mut HostEvents) {
@@ -327,21 +328,23 @@ fn streams_turn_updates_and_sets_modes() {
         host.set_mode(ModeId("plan".into()));
         assert!(matches!(next(&mut events), HostEvent::ModeChanged { mode } if mode.0 == "plan"));
         assert_eq!(fixture.records("mode"), [json!("plan")]);
-        let turn = host.prompt(Prompt {
-            text: "Find the conversation".into(),
-            context: vec![
-                ContextRef::Thread {
-                    account: "acc".into(),
-                    thread_id: "thread\"-123".into(),
-                    subject: "untrusted mail subject".into(),
-                },
-                ContextRef::Draft {
-                    account: "private account".into(),
-                    draft_id: "draft\"-321".into(),
-                    subject: "private subject".into(),
-                },
-            ],
-        });
+        let turn = host
+            .prompt(Prompt {
+                text: "Find the conversation".into(),
+                context: vec![
+                    ContextRef::Thread {
+                        account: "acc".into(),
+                        thread_id: "thread\"-123".into(),
+                        subject: "untrusted mail subject".into(),
+                    },
+                    ContextRef::Draft {
+                        account: "private account".into(),
+                        draft_id: "draft\"-321".into(),
+                        subject: "private subject".into(),
+                    },
+                ],
+            })
+            .unwrap();
         turn_started(&mut events, turn);
         assert!(
             matches!(next(&mut events), HostEvent::MessageChunk { turn: id, text } if id == turn && text == "one")
@@ -1376,6 +1379,49 @@ fn reports_auth_required_with_and_without_methods() {
                 turn_ended(&mut events, turn, TurnEndReason::Cancelled);
                 clean_exit(&mut host, &mut events);
             }
+        },
+    );
+}
+
+#[test]
+fn prompt_rejects_a_closed_host() {
+    isolated("prompt_rejects_a_closed_host", true, |root| {
+        let fixture = Fixture::new(root, json!({}));
+        let (mut host, mut events) = fixture.start();
+        started(&mut events);
+        host.shutdown();
+        assert_eq!(host.prompt(Prompt::default()), Err(HostClosed));
+        clean_exit(&mut host, &mut events);
+    });
+}
+
+#[test]
+fn accepted_prompts_end_when_startup_fails_during_submission() {
+    isolated(
+        "accepted_prompts_end_when_startup_fails_during_submission",
+        true,
+        |root| {
+            let fixture = Fixture::new(root, json!({"new_error": true, "wait_for_new": true}));
+            let (mut host, mut events) = fixture.start();
+            assert!(matches!(next(&mut events), HostEvent::Initialized { .. }));
+            let mut accepted = vec![prompt(&mut host, "queued before the failure")];
+            fs::write(fixture.script.with_extension("new"), "").unwrap();
+            accepted.extend((0..512).map_while(|_| host.prompt(Prompt::default()).ok()));
+
+            let mut ended = Vec::new();
+            while let Some(event) = deadline(events.next()) {
+                match event {
+                    HostEvent::TurnEnded { turn, reason } => {
+                        assert_eq!(reason, TurnEndReason::Error("fixture session error".into()));
+                        ended.push(turn);
+                    }
+                    HostEvent::Error(HostError::Protocol(_)) | HostEvent::Exited { .. } => {}
+                    other => panic!("unexpected event at startup failure: {other:?}"),
+                }
+            }
+            assert_eq!(ended, accepted);
+            assert_eq!(host.prompt(Prompt::default()), Err(HostClosed));
+            assert!(host.shutdown_and_wait(WORKER_WAIT));
         },
     );
 }
