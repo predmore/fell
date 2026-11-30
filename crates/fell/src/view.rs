@@ -20002,11 +20002,13 @@ mod tests {
             })
             .unwrap();
         let handle: gpui::AnyWindowHandle = inbox.into();
+        // Draws only: the held keys replay in each draw's deferred work,
+        // and parking would let the fixture's store load replace the
+        // thread under the test.
         let draw = |app: &mut gpui::TestAppContext| {
             handle
                 .update(app, |_, window, cx| window.draw(cx).clear())
                 .unwrap();
-            app.run_until_parked();
         };
         let reopen = |app: &mut gpui::TestAppContext| {
             inbox
