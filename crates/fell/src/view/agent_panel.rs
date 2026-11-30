@@ -1093,9 +1093,11 @@ impl Inbox {
             )
         });
         let chip = panel.chip(&self.agent_context());
-        let prompt = panel
-            .session()
-            .map(|session| prompt_area(theme, panel, session, chip, cursor, focused, &entity));
+        let prompt = panel.session().map(|session| {
+            prompt_area(
+                theme, panel, session, chip, cursor, focused, &entity, content,
+            )
+        });
         let enter = motion::lerp(motion::PANE_SLIDE_PX, 0., fade);
         let _ = window;
         // Over the pane it replaces, the two never paint text over each
@@ -1227,17 +1229,18 @@ impl Inbox {
         };
         // A mode that skips the harness's permission prompts always shows,
         // in the warning colour: Fell can only gate what the harness asks.
+        // The name, its state, `+` and × always stay; a bypassing mode
+        // stays too, shortened to the room they leave.
+        let fixed = text_px(&label) + state.map_or(0., text_px) + 2. * BUTTON_PX;
         let bypass = current_mode
             .filter(|mode| skips_prompts(mode))
-            .map(|mode| mode_label(&mode.name));
+            // `fit` counts narrower glyphs than the header's estimate, so
+            // leave it a margin: an ellipsis, never a clipped word.
+            .map(|mode| fit(theme, &mode.name, (avail - fixed - 10.) * 0.85));
+        let fixed = fixed + bypass.as_deref().map_or(0., text_px);
         let mode_name = current_mode
             .filter(|_| bypass.is_none())
             .map(|mode| mode.name.clone());
-        // The name, its state, a bypassing mode, `+` and × always stay.
-        let fixed = text_px(&label)
-            + state.map_or(0., text_px)
-            + bypass.as_deref().map_or(0., text_px)
-            + 2. * BUTTON_PX;
         let scope_text = |short: bool| {
             self.agent_grant().map(|grant| {
                 let on: Vec<&str> = Control::SCOPES
@@ -1306,7 +1309,9 @@ impl Inbox {
                 let tone =
                     crate::theme::ensure_all(theme.draft_pending_mark, &[theme.background], 4.5);
                 div()
-                    .flex_none()
+                    .flex_shrink()
+                    .min_w_0()
+                    .overflow_hidden()
                     .whitespace_nowrap()
                     .text_color(rgb(tone))
                     .child(mode)
@@ -2264,6 +2269,7 @@ fn keys_line(theme: &Theme, keys: &str) -> gpui::Div {
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prompt_area(
     theme: &Theme,
     panel: &agent_panel::Panel,
@@ -2272,6 +2278,7 @@ fn prompt_area(
     cursor: Option<Cursor>,
     focused: bool,
     entity: &Entity<Inbox>,
+    content: f32,
 ) -> AnyElement {
     let on = focused && cursor == Some(Cursor::Prompt);
     let text = panel.prompt.text().to_owned();
@@ -2367,9 +2374,13 @@ fn prompt_area(
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(format!(
-                            "Queued · {}",
-                            queued.text.lines().next().unwrap_or_default()
+                        .child(fit(
+                            theme,
+                            &format!(
+                                "Queued · {}",
+                                queued.text.lines().next().unwrap_or_default()
+                            ),
+                            content - if running { 120. } else { 30. },
                         )),
                 )
                 .when(running, |block| {
