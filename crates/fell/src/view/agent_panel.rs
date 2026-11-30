@@ -1143,7 +1143,7 @@ impl Inbox {
         let cursor = if focused { panel.cursor } else { None };
         let content = (width - 2. * PAD_PX - SPLITTER_PX).max(120.);
         let measure = crate::render::reading_measure(theme.ui_px).min(content);
-        let header = self.panel_header(theme, width, cx);
+        let header = self.panel_header(theme, width, window, cx);
         let grant = self.agent_grant().unwrap_or(AgentGrant::DISABLED);
         let body: AnyElement = match panel.session() {
             None => harness_list(theme, &self.agent.choices, cursor, &entity).into_any_element(),
@@ -1306,7 +1306,13 @@ impl Inbox {
             .into_any_element()
     }
 
-    fn panel_header(&self, theme: &Theme, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn panel_header(
+        &self,
+        theme: &Theme,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let panel = &self.session.agent_panel;
         let label = panel
             .session()
@@ -1321,9 +1327,11 @@ impl Inbox {
         });
         // When it doesn't fit, the mode goes first, then the scopes shorten
         // to letters, then the full-width button (docs/agents.md, "Header").
-        // Widths are estimated from the UI font; nothing is ever clipped.
-        let char_px = theme.ui_px * 0.58;
-        let text_px = |text: &str| text.chars().count() as f32 * char_px + 10.;
+        // Widths are measured in the UI font, with the header's 10 px gap
+        // and a little for the name's heavier weight; nothing is clipped.
+        let text_px = |text: &str| {
+            super::bar_px(window, text, theme.ui_px, theme.ui_family.as_ref()) + 10. + 2.
+        };
         // A button and the header's 10 px gap before it. Each text part's
         // estimate already carries its own gap.
         const BUTTON_PX: f32 = 24. + 10.;
@@ -1352,10 +1360,8 @@ impl Inbox {
             .map(|mode| {
                 // The whole name, else its first word ("Bypass"), never a
                 // word cut in half.
-                // A tenth spare on top of the estimate: the marker is the
-                // one part that must never clip.
                 let room = avail - fixed;
-                if text_px(&format!("{} ·", mode.name)) * 1.1 <= room {
+                if text_px(&format!("{} ·", mode.name)) <= room {
                     mode.name.clone()
                 } else {
                     mode.name
@@ -1368,7 +1374,7 @@ impl Inbox {
         let fixed = fixed
             + bypass
                 .as_deref()
-                .map_or(0., |name| text_px(&format!("{name} ·")) * 1.1);
+                .map_or(0., |name| text_px(&format!("{name} ·")));
         let mode_name = current_mode
             .filter(|_| bypass.is_none())
             .map(|mode| mode.name.clone());
