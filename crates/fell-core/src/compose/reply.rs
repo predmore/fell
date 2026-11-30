@@ -1564,7 +1564,7 @@ mod tests {
 
         let header = super::super::draft_quote::encode(&text, &html, false);
         let wrapped = format!("<body>{html}</body></html>");
-        let (_, reopened) = super::super::draft_quote::split(&header, &text, &wrapped).unwrap();
+        let (_, _, reopened) = super::super::draft_quote::split(&header, &text, &wrapped).unwrap();
         assert_eq!(reopened.quote_html, html);
     }
 

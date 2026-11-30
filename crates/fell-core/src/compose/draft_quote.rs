@@ -20,7 +20,11 @@ pub(super) fn encode(text: &str, html: &str, excerpt: bool) -> String {
 /// The wire bodies have already been normalized to LF. Check both suffixes
 /// before taking anything out of the editor, in case another client edited
 /// the draft and preserved its headers.
-pub(crate) fn split<'a>(header: &str, plain: &'a str, html: &str) -> Option<(&'a str, ReplyParts)> {
+pub(crate) fn split<'a>(
+    header: &str,
+    plain: &'a str,
+    html: &'a str,
+) -> Option<(&'a str, &'a str, ReplyParts)> {
     let mut fields = header.split_ascii_whitespace();
     if fields.next()? != "1" {
         return None;
@@ -43,7 +47,7 @@ pub(crate) fn split<'a>(header: &str, plain: &'a str, html: &str) -> Option<(&'a
         body.strip_suffix('\n')?
     };
     let html = html.strip_suffix("</body></html>")?;
-    let quote_html = html.get(html.len().checked_sub(html_len)?..)?;
+    let (body_html, quote_html) = html.split_at_checked(html.len().checked_sub(html_len)?)?;
     if !quote_text.ends_with('\n')
         || !safe_quote_html(quote_html)
         || fingerprint(quote_text, quote_html) != expected
@@ -52,6 +56,7 @@ pub(crate) fn split<'a>(header: &str, plain: &'a str, html: &str) -> Option<(&'a
     }
     Some((
         body,
+        body_html,
         ReplyParts {
             quote_text: quote_text.to_owned(),
             quote_html: quote_html.to_owned(),

@@ -5391,12 +5391,21 @@ fn a_reply_draft_keeps_its_quote_when_imported_into_a_fresh_mailbox() {
         &[],
         &crate::FolderRoles::default(),
     );
-    start.parts.quote_excerpt(
+    start.parts.set_quote_excerpt(
         &parent,
         0,
         &[crate::compose::QuoteLine {
             depth: 0,
-            text: "Plans for café & lunch".into(),
+            text: "Plans for café & lunch\t\tNoon".into(),
+        }],
+        &[crate::compose::QuoteBlock::Table {
+            depth: 0,
+            header: false,
+            rows: vec![vec![
+                "Plans for café & lunch".into(),
+                String::new(),
+                "Noon".into(),
+            ]],
         }],
     );
     let folder = DraftSession::start_reply_in(

@@ -131,13 +131,11 @@ pub(crate) fn parse_draft(
         .filter(|part| matches!(part.kind(), PartKind::Html))
         .peekable();
     let html = if html_parts.peek().is_some() {
-        let html = joined(html_parts, |_| true)
-            .unwrap_or_default()
-            .replace("\r\n", "\n");
-        if fell_render::html_has_uneditable_draft_formatting(&html) {
-            return Err(crate::Error::DraftFormattingUnavailable);
-        }
-        Some(html)
+        Some(
+            joined(html_parts, |_| true)
+                .unwrap_or_default()
+                .replace("\r\n", "\n"),
+        )
     } else {
         None
     };
@@ -186,7 +184,13 @@ pub(crate) fn parse_draft(
                 .as_text()?;
             draft_quote::split(header, plain, html)
         });
-    let (mut body, mut reply) = if let Some((body, reply)) = quote {
+    // A verified quote is stored and sent separately. Its tables do not
+    // enter the editor, where the same markup would lose its formatting.
+    let editable_html = quote.as_ref().map(|(_, body, _)| *body).or(html.as_deref());
+    if editable_html.is_some_and(fell_render::html_has_uneditable_draft_formatting) {
+        return Err(crate::Error::DraftFormattingUnavailable);
+    }
+    let (mut body, mut reply) = if let Some((body, _, reply)) = quote {
         // A verified quote can leave an empty editable body.
         (body.to_owned(), reply)
     } else {
