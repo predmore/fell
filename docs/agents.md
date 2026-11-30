@@ -94,13 +94,30 @@ Each is one calm line in the transcript, with a second dimmed line where there's
 
 ### Settings
 
-Settings › Agents gets these rows above **Manage agents**:
+Settings › Agents gets two rows above **Manage agents**:
 
-- **Panel harness** cycles through the presets and Custom with `h`/`l`, and says "not installed" beside any preset it can't find.
-- **Name** (Custom only) is the agent ID that scopes are granted to: lowercase letters, digits and `-`, and not a preset's ID. It defaults to the command's file name. Renaming starts the agent with no scopes, and the old name's grants stay in the Agents overlay to revoke or reuse.
-- **Command** and **Arguments** (Custom only) open a one-line editor. Arguments are split into a list when saved and shown as that list. The command must resolve to an executable file.
-- **Working folder** defaults to a private folder per session.
-- **Pass environment** takes variable names, such as `ANTHROPIC_API_KEY`. It shows a warning that the harness will see those values.
+- **Panel harness** cycles with `h`/`l` through the presets and any custom harnesses in `agents.toml`, and says "not installed" beside one it can't find.
+- **Edit agent harnesses** opens `agents.toml` in your editor, as **Edit keymap** opens the keymap. A new file starts with a commented example. Fell reloads it when it's saved, and a mistake shows as a notice with its line, as `settings.toml` does.
+
+`agents.toml` looks like this:
+
+```toml
+[panel]
+harness = "claude-code"         # a preset ID or a custom harness's name
+
+[harness.claude-code]           # optional, for a preset
+pass_env = ["ANTHROPIC_API_KEY"]
+
+[harness.my-agent]              # a custom harness
+command = "/home/me/bin/my-agent"
+args = ["--acp"]
+cwd = "/home/me/agent-work"     # optional; default is a private folder per session
+pass_env = []
+```
+
+- A table's name is the agent ID that scopes are granted to: lowercase letters, digits and `-`. A custom harness can't take a preset's ID. Renaming one starts it with no scopes, and the old name's grants stay in the Agents overlay to revoke or reuse.
+- `command` must be an absolute path to an executable file. `args` is a list, never split by a shell.
+- `pass_env` lists variable names whose values the harness gets from Fell's environment at launch. Fell stores the names only. The example file says the harness can read those values.
 
 Each row has a palette entry. A harness change applies to the next session. A running session keeps going, and its transcript gets a dimmed line, "Next session uses Codex".
 
