@@ -46,6 +46,7 @@ pub use quote::{
 };
 pub use quote_table::{
     QuoteCellPosition, QuoteTable, QuoteTableCell, QuoteTableLayout, QuoteTableSlot,
+    ReceivedTableLayout,
 };
 pub use typed_list::plain_list_runs;
 pub use webview_html::{
