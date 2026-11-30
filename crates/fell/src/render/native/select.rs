@@ -1417,7 +1417,6 @@ impl ReaderSelection {
         self.0.borrow_mut().close_menu();
     }
 
-    #[cfg(test)]
     /// The copy button on screen, and where.
     #[cfg(test)]
     pub(crate) fn copy_button(&self) -> Option<(CopyTarget, Bounds<Pixels>)> {
@@ -1430,6 +1429,7 @@ impl ReaderSelection {
         self.0.borrow().menu.as_ref()?.target.copy.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn leaf_texts(&self) -> Vec<String> {
         self.0
             .borrow()

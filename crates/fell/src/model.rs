@@ -1435,11 +1435,14 @@ impl Session {
                 if email.is_empty() || !seen.insert(email.to_lowercase()) {
                     return None;
                 }
-                let title = name.map(str::trim).filter(|name| !name.is_empty());
+                let title = name
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(email));
                 Some(PickerChoice {
                     name: email.to_owned(),
                     title: title.unwrap_or(email).to_owned(),
-                    detail: Some(email.to_owned()),
+                    // A bare address is its own title.
+                    detail: title.map(|_| email.to_owned()),
                     date: None,
                     mark: None,
                     divider: false,
@@ -4386,7 +4389,7 @@ mod tests {
             session
                 .picker_choices()
                 .into_iter()
-                .map(|choice| (choice.title, choice.detail.unwrap()))
+                .map(|choice| (choice.title, choice.detail.unwrap_or_default()))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -4394,7 +4397,7 @@ mod tests {
             [
                 ("Ada Lovelace".into(), "ada@example.test".into()),
                 ("Grace Hopper".into(), "grace@example.test".into()),
-                ("archive@lists.test".into(), "archive@lists.test".into()),
+                ("archive@lists.test".into(), String::new()),
                 ("Ada J".into(), "ada@elsewhere.test".into()),
             ]
         );
@@ -4406,7 +4409,7 @@ mod tests {
         session.folder_query = "@list".into();
         assert_eq!(
             entries(&session),
-            [("archive@lists.test".into(), "archive@lists.test".into())]
+            [("archive@lists.test".into(), String::new())]
         );
         session.folder_query = "ada".into();
         let ties = entries(&session);
