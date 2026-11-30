@@ -10,6 +10,7 @@ mod hub;
 mod markdown;
 mod merge;
 mod mime;
+mod paste;
 mod persist;
 mod reply;
 mod review;
@@ -35,6 +36,7 @@ pub use markdown::{
 };
 pub use merge::HunkKind;
 pub use mime::{Outgoing, ResolvedFile};
+pub use paste::{PASTE_HTML_LIMIT, paste_text};
 pub use persist::{
     DraftSummary, StoredCompose, ensure_draft_folder, mailbox_db_path, open_owned_draft,
     remember_compose_store, remembered_store_path, stored_compose_account, stored_compose_owner,

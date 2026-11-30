@@ -16,3 +16,10 @@ so Fell's `clippy -D warnings` would otherwise fail on upstream warnings
 
 Drop this patch once a gpui release sends a valid serial for
 pointer-initiated selections.
+
+Also (#526): `App::read_html_from_clipboard(limit)` returns the
+`text/html` another app offers on the Wayland clipboard, so compose can
+paste rich text as Markdown. It reads at most `limit` bytes, decodes UTF-8
+or BOM-marked UTF-16, and ignores the app's own selections. Other platforms
+return None (`src/app.rs`, `src/platform.rs`, `src/platform/linux/platform.rs`,
+`src/platform/linux/wayland/client.rs` and `clipboard.rs`).

@@ -1,7 +1,7 @@
 use std::{
     fs::File,
-    io::{ErrorKind, Write},
-    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    io::{ErrorKind, Read, Write},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
 };
 
 use calloop::{LoopHandle, PostAction};
@@ -19,6 +19,25 @@ use crate::{
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+/// Fell patch: rich text another app offers.
+const HTML_MIME_TYPE: &str = "text/html";
+
+/// Browsers write UTF-8, sometimes UTF-16 with a byte-order mark.
+fn decode_html(bytes: Vec<u8>) -> Option<String> {
+    let utf16 = |bytes: &[u8], read: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| read([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+        _ => String::from_utf8(bytes).ok(),
+    }
+}
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
@@ -95,6 +114,33 @@ impl<T: ReceiveData> DataOffer<T> {
                 None
             }
         }
+    }
+
+    /// Fell patch: the offer's `text/html`, read up to `limit` bytes.
+    fn read_html(&self, connection: &Connection, limit: usize) -> Option<String> {
+        if !self.has_mime_type(HTML_MIME_TYPE) {
+            return None;
+        }
+        let pipe = Pipe::new().ok()?;
+        self.inner.receive_data(HTML_MIME_TYPE.to_string(), unsafe {
+            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+        });
+        let fd = pipe.read;
+        drop(pipe.write);
+        connection.flush().ok()?;
+        // SAFETY: `into_raw_fd` hands over the pipe's only owner.
+        let mut file = unsafe { File::from_raw_fd(fd.into_raw_fd()) };
+        let mut bytes = Vec::new();
+        // One byte past the limit tells a larger offer from one that fits.
+        let limit = u64::try_from(limit).unwrap_or(u64::MAX);
+        if let Err(err) = (&mut file).take(limit.saturating_add(1)).read_to_end(&mut bytes) {
+            log::error!("error reading clipboard html: {err:?}");
+            return None;
+        }
+        if bytes.len() as u64 > limit {
+            return None;
+        }
+        decode_html(bytes)
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
@@ -211,6 +257,16 @@ impl Clipboard {
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    /// Fell patch: `text/html` from another app's clipboard offer. Not
+    /// cached: only an explicit paste asks for it.
+    pub fn read_html(&self, limit: usize) -> Option<String> {
+        let offer = self.current_offer.as_ref()?;
+        if offer.has_mime_type(&self.self_mime) {
+            return None;
+        }
+        offer.read_html(&self.connection, limit)
     }
 
     pub fn read_primary(&mut self) -> Option<ClipboardItem> {

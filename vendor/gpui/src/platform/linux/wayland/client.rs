@@ -847,6 +847,10 @@ impl LinuxClient for WaylandClient {
         self.0.borrow_mut().clipboard.read()
     }
 
+    fn read_html_from_clipboard(&self, limit: usize) -> Option<String> {
+        self.0.borrow_mut().clipboard.read_html(limit)
+    }
+
     fn active_window(&self) -> Option<AnyWindowHandle> {
         self.0
             .borrow_mut()

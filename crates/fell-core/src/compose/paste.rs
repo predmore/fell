@@ -1,0 +1,284 @@
+//! What a paste into the compose body inserts.
+//!
+//! The clipboard can hold `text/plain` and, from browsers and office apps,
+//! `text/html`. Plain text is the faithful source unless the HTML carries
+//! structure plain text cannot: links, lists, emphasis, headings, quotes or
+//! inline code. Then the HTML goes through the reader's sanitizer (no
+//! scripts, styles or hidden elements, only `http`, `https` and `mailto`
+//! links) and comes in as the draft's Markdown. Images become their
+//! description: a paste never adds a remote reference to the draft.
+
+use fell_render::{Block, Inline, ListItem};
+
+/// The largest `text/html` a paste converts. Beyond it the paste is the
+/// plain text, so a giant inline image cannot stall the key frame.
+pub const PASTE_HTML_LIMIT: usize = 1 << 20;
+
+/// The text to insert for a paste, or None when there is nothing to paste.
+/// `html` is what another app offered next to `plain`.
+pub fn paste_text(plain: Option<&str>, html: Option<&str>) -> Option<String> {
+    let plain = plain.map(clean_plain).filter(|text| !text.is_empty());
+    if let Some(html) = html.filter(|html| html.len() <= PASTE_HTML_LIMIT) {
+        let blocks = paste_blocks(fell_render::html_to_document(html).blocks);
+        if plain.is_none() || blocks.iter().any(block_structured) {
+            // A dropped image can leave the space before it.
+            let markdown = super::document_to_markdown(&blocks)
+                .split('\n')
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !markdown.trim().is_empty() {
+                return Some(markdown);
+            }
+        }
+    }
+    plain
+}
+
+/// Line endings as the editor keeps them, without control characters that
+/// would be invisible in the draft.
+fn clean_plain(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|ch| matches!(ch, '\n' | '\t') || !ch.is_control())
+        .collect()
+}
+
+fn paste_blocks(blocks: Vec<Block>) -> Vec<Block> {
+    blocks.into_iter().filter_map(paste_block).collect()
+}
+
+fn paste_block(block: Block) -> Option<Block> {
+    Some(match block {
+        Block::Heading { level, inlines } => Block::Heading {
+            level,
+            inlines: paste_inlines(inlines),
+        },
+        Block::Paragraph { inlines } => Block::Paragraph {
+            inlines: paste_inlines(inlines),
+        },
+        Block::List {
+            ordered,
+            start,
+            style,
+            items,
+        } => Block::List {
+            ordered,
+            start,
+            style,
+            items: items
+                .into_iter()
+                .map(|item| ListItem {
+                    blocks: paste_blocks(item.blocks),
+                })
+                .collect(),
+        },
+        Block::Quote { blocks } => Block::Quote {
+            blocks: paste_blocks(blocks),
+        },
+        Block::Small { blocks } => Block::Small {
+            blocks: paste_blocks(blocks),
+        },
+        Block::ReplyHeader { blocks } => Block::ReplyHeader {
+            blocks: paste_blocks(blocks),
+        },
+        Block::Image { alt, .. } => {
+            let alt = alt.trim();
+            if alt.is_empty() {
+                return None;
+            }
+            Block::Paragraph {
+                inlines: vec![Inline::Text(alt.to_string())],
+            }
+        }
+        block @ (Block::Code { .. } | Block::Table { .. } | Block::ThematicBreak) => block,
+    })
+}
+
+fn paste_inlines(inlines: Vec<Inline>) -> Vec<Inline> {
+    let mut out = Vec::new();
+    for inline in inlines {
+        match inline {
+            Inline::Emphasis(children) => out.push(Inline::Emphasis(paste_inlines(children))),
+            Inline::Strong(children) => out.push(Inline::Strong(paste_inlines(children))),
+            Inline::Strike(children) => out.push(Inline::Strike(paste_inlines(children))),
+            // The sanitizer empties a target it will not open.
+            Inline::Link { href, children } if href.is_empty() => {
+                out.extend(paste_inlines(children));
+            }
+            Inline::Link { href, children } => {
+                let children = paste_inlines(children);
+                if children.iter().any(has_text) {
+                    out.push(Inline::Link { href, children });
+                }
+            }
+            Inline::Image { alt, .. } => {
+                let alt = alt.trim();
+                if !alt.is_empty() {
+                    out.push(Inline::Text(alt.to_string()));
+                }
+            }
+            // Keep the copied line: Markdown joins it when it renders, as
+            // the editor shows.
+            Inline::LineBreak => out.push(Inline::Text("\n".into())),
+            inline @ (Inline::Text(_) | Inline::Code(_)) => out.push(inline),
+        }
+    }
+    out
+}
+
+fn has_text(inline: &Inline) -> bool {
+    match inline {
+        Inline::Text(text) | Inline::Code(text) => !text.trim().is_empty(),
+        Inline::Emphasis(children) | Inline::Strong(children) | Inline::Strike(children) => {
+            children.iter().any(has_text)
+        }
+        Inline::Link { children, .. } => children.iter().any(has_text),
+        Inline::Image { .. } | Inline::LineBreak => false,
+    }
+}
+
+/// Markup plain text would lose. A code block alone is not: its plain text
+/// is the same characters.
+fn block_structured(block: &Block) -> bool {
+    match block {
+        Block::Heading { .. } | Block::List { .. } | Block::Quote { .. } => true,
+        Block::Paragraph { inlines } => inlines.iter().any(inline_structured),
+        Block::Small { blocks } | Block::ReplyHeader { blocks } => {
+            blocks.iter().any(block_structured)
+        }
+        Block::Code { .. } | Block::Table { .. } | Block::Image { .. } | Block::ThematicBreak => {
+            false
+        }
+    }
+}
+
+fn inline_structured(inline: &Inline) -> bool {
+    match inline {
+        Inline::Emphasis(_) | Inline::Strong(_) | Inline::Code(_) | Inline::Link { .. } => true,
+        Inline::Strike(children) => children.iter().any(inline_structured),
+        Inline::Text(_) | Inline::Image { .. } | Inline::LineBreak => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rich(html: &str) -> String {
+        paste_text(Some("plain fallback"), Some(html)).unwrap()
+    }
+
+    #[test]
+    fn plain_text_pastes_as_is() {
+        assert_eq!(
+            paste_text(Some("one\r\ntwo\rthree *four*\u{7}"), None).as_deref(),
+            Some("one\ntwo\nthree *four*")
+        );
+        assert_eq!(paste_text(Some(""), None), None);
+        assert_eq!(paste_text(None, None), None);
+    }
+
+    #[test]
+    fn links_lists_emphasis_and_quotes_become_markdown() {
+        let html = "<meta charset='utf-8'><h2>Plan</h2>\
+            <p>See <a href=\"https://example.com/q3?a=1\">the note</a>, <b>soon</b> and <i>calmly</i> with <code>q3</code>.</p>\
+            <ul><li>Revenue</li><li>Margin</li></ul>\
+            <ol start=\"3\"><li>Third</li><li>Fourth</li></ol>\
+            <blockquote><p>Keep the margin.</p></blockquote>";
+        assert_eq!(
+            rich(html),
+            "## Plan\n\n\
+             See [the note](https://example.com/q3?a=1), **soon** and *calmly* with `q3`.\n\n\
+             - Revenue\n- Margin\n\n\
+             3. Third\n4. Fourth\n\n\
+             > Keep the margin."
+        );
+    }
+
+    #[test]
+    fn browser_and_office_wrappers_add_nothing() {
+        // Chromium's fragment markers and a Google Docs wrapper, whose `<b>`
+        // is not bold.
+        let chromium = "<html><body><!--StartFragment--><p>Hi <em>there</em></p><!--EndFragment--></body></html>";
+        assert_eq!(rich(chromium), "Hi *there*");
+        let docs = "<meta charset=\"utf-8\"><b style=\"font-weight:normal;\" id=\"docs-internal-guid-1\">\
+            <p dir=\"ltr\"><span style=\"font-weight:700\">Bold</span><span style=\"font-weight:400\"> and plain</span></p></b>";
+        assert_eq!(rich(docs), "**Bold** and plain");
+    }
+
+    #[test]
+    fn html_without_structure_keeps_the_plain_text() {
+        // A code editor's copy: coloured spans around the same characters.
+        let html = "<div style=\"color:#d4d4d4;white-space:pre\"><span style=\"color:#569cd6\">fn</span> main() {}</div>";
+        assert_eq!(
+            paste_text(Some("fn  main() {}\n"), Some(html)).as_deref(),
+            Some("fn  main() {}\n")
+        );
+    }
+
+    #[test]
+    fn html_alone_still_pastes_its_text() {
+        assert_eq!(
+            paste_text(None, Some("<p>Just words</p>")).as_deref(),
+            Some("Just words")
+        );
+    }
+
+    #[test]
+    fn scripts_styles_and_hidden_text_are_dropped() {
+        let html = "<style>p{color:red}</style><script>alert('x')</script>\
+            <p onclick=\"steal()\">Hello <b>there</b></p>\
+            <span style=\"display:none\">preheader junk</span>\
+            <div hidden>hidden junk</div>";
+        assert_eq!(rich(html), "Hello **there**");
+    }
+
+    #[test]
+    fn unsafe_links_keep_only_their_label() {
+        let html = "<p><a href=\"javascript:alert(1)\">click</a>, \
+            <a href=\"java&#10;script:alert(1)\">split</a>, \
+            <a href=\"data:text/html,<script>x</script>\">data</a>, \
+            <a href=\"file:///etc/passwd\">file</a> and \
+            <a href=\"mailto:ada@example.com\">mail</a></p>";
+        assert_eq!(
+            rich(html),
+            "click, split, data, file and [mail](mailto:ada@example.com)"
+        );
+    }
+
+    #[test]
+    fn images_become_their_description_and_never_a_reference() {
+        let pixel = "<img src=\"https://tracker.example/p.gif\" width=\"1\" height=\"1\">";
+        let big = format!(
+            "<img alt=\"Quarterly chart\" src=\"data:image/png;base64,{}\">",
+            "A".repeat(200_000)
+        );
+        let html = format!(
+            "<p>Before {pixel}<a href=\"https://example.com\"><img src=\"cid:logo\"></a></p>{big}\
+             <p><img src=\"https://cdn.example/x.png\" alt=\"inline\"> <b>after</b></p>"
+        );
+        let text = rich(&html);
+        assert_eq!(text, "Before\n\nQuarterly chart\n\ninline **after**");
+        assert!(!text.contains("http"), "{text}");
+    }
+
+    #[test]
+    fn oversized_html_falls_back_to_plain_text() {
+        let html = format!("<p><b>big</b>{}</p>", "x".repeat(PASTE_HTML_LIMIT));
+        assert_eq!(
+            paste_text(Some("big plain"), Some(&html)).as_deref(),
+            Some("big plain")
+        );
+    }
+
+    #[test]
+    fn line_breaks_and_markdown_characters_survive() {
+        let html = "<p><b>Ada</b><br>- not a list<br>1. not a number</p><p>a*b_c [x]</p>";
+        assert_eq!(
+            rich(html),
+            "**Ada**\n\\- not a list\n1\\. not a number\n\na\\*b\\_c \\[x\\]"
+        );
+    }
+}
