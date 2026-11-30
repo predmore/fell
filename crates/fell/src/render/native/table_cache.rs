@@ -151,7 +151,7 @@ struct CachedLayout {
 struct CachedRow {
     index: usize,
     bounds: Bounds<Pixels>,
-    leaves: Vec<select::Leaf>,
+    selection: select::RowSelection,
     links: Rc<[links::CachedLink]>,
 }
 
@@ -221,6 +221,7 @@ impl LargeTable {
 
     fn shell(&self) -> TableElement {
         TableElement {
+            id: self.source.cells().id(),
             header: Vec::new(),
             rows: Vec::new(),
             align: self.source.align.clone(),
@@ -372,8 +373,8 @@ impl Element for LargeTable {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let first_leaf = frame.cold.as_ref().map(|_| select::leaf_count());
         if let Some(cold) = frame.cold.take() {
+            let capture_start = select::row_capture_start();
             let links = links::capture_links(|| {
                 frame.table.prepaint(window, cx);
             });
@@ -382,10 +383,10 @@ impl Element for LargeTable {
             let Some(origin) = bounds.first().map(|row| row.origin) else {
                 return;
             };
-            if !select::active() {
+            let selection = select::capture_rows(capture_start, &bounds);
+            if selection.iter().all(|row| row.leaves.is_empty()) {
                 return;
             }
-            let leaves = select::capture_rows(first_leaf.expect("cold layout"), &bounds);
             let height = bounds.last().expect("recorded table rows").bottom() - origin.y;
             let table = frame
                 .table
@@ -395,9 +396,9 @@ impl Element for LargeTable {
             let has_header = measure.layout.grid && !self.source.header.is_empty();
             let rows = bounds
                 .into_iter()
-                .zip(leaves)
+                .zip(selection)
                 .enumerate()
-                .map(|(index, (mut bounds, leaves))| {
+                .map(|(index, (mut bounds, selection))| {
                     let mut row_links = Vec::new();
                     while let Some(mut link) =
                         links.next_if(|link| link.top < f32::from(bounds.bottom()))
@@ -409,7 +410,7 @@ impl Element for LargeTable {
                     CachedRow {
                         index: index + usize::from(!has_header),
                         bounds,
-                        leaves,
+                        selection,
                         links: row_links.into(),
                     }
                 })
@@ -496,9 +497,9 @@ impl Element for VisibleRows {
         let interactive = self.table.layout.links;
         let replay = |skip: &[CachedRow]| {
             if interactive {
-                select::replay_leaves(
+                select::replay_rows(
                     skip.iter()
-                        .map(|row| (row.leaves.as_slice(), bounds.origin + row.bounds.origin)),
+                        .map(|row| (&row.selection, bounds.origin + row.bounds.origin)),
                 );
             }
         };
@@ -535,7 +536,7 @@ impl Element for VisibleRows {
                 if measure.layout.grid {
                     shell.grid_row(row.index, cells, &measure.widths, bases.as_deref())
                 } else {
-                    shell.stacked_row(cells, measure)
+                    shell.stacked_row(row.index, cells, measure)
                 }
             }
             .w(row.bounds.size.width)

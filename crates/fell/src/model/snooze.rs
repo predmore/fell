@@ -60,6 +60,15 @@ impl Session {
                 self.snooze.query.pop();
                 self.snooze.error = false;
             }
+            KeyId::Ctrl('u') => {
+                self.snooze.query.clear();
+                self.snooze.error = false;
+            }
+            KeyId::Ctrl('w') => {
+                let end = self.snooze.query.len();
+                crate::text_field::delete_word_before(&mut self.snooze.query, end);
+                self.snooze.error = false;
+            }
             KeyId::Char(ch) if self.snooze.query.len() < 64 => {
                 self.snooze.query.push(ch);
                 self.snooze.error = false;

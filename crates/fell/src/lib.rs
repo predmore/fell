@@ -34,6 +34,7 @@ mod setup;
 mod store_actor;
 mod sync_worker;
 mod text_cut;
+mod text_field;
 mod text_render;
 mod theme;
 mod ui_trace;

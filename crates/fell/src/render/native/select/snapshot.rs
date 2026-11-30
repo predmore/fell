@@ -232,7 +232,11 @@ impl SnapshotLayout {
         // tint preserves the authored ink, with enough accent to show on
         // paper near the theme's selection colour.
         let ink = gpui::Hsla::from(gpui::rgb(crate::motion::mix(highlight.color, accent, 0.55)));
-        let ranges = disjoint_ranges(&highlight.ranges);
+        let ranges: Vec<_> = highlight
+            .ranges_on(0..usize::MAX)
+            .map(|(range, alpha)| (range.clone(), alpha))
+            .collect();
+        let ranges = disjoint_ranges(&ranges);
         self.for_visible_bands(
             window.content_mask().bounds,
             Some(&ranges),

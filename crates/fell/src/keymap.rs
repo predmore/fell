@@ -68,6 +68,8 @@ pub enum Action {
     ReaderVisual,
     /// `V` in the reader: select whole source lines.
     ReaderVisualLine,
+    /// `Ctrl-v`: select a block of screen lines in the reader.
+    ReaderVisualBlock,
     /// `gv`: select the text visual mode last left again.
     ReselectText,
     CopySelection,
@@ -165,6 +167,7 @@ impl Action {
             Self::FocusLinks => "Focus message links",
             Self::ReaderVisual => "Select text",
             Self::ReaderVisualLine => "Select text by line",
+            Self::ReaderVisualBlock => "Select text by block",
             Self::ReselectText => "Reselect text",
             Self::CopySelection => "Copy selection",
             Self::CopySenderAddress => "Copy sender's address",
@@ -293,6 +296,7 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::FocusLinks,
             Action::ReaderVisual,
             Action::ReaderVisualLine,
+            Action::ReaderVisualBlock,
             Action::ReselectText,
             Action::CopySelection,
             Action::CopySenderAddress,
@@ -521,6 +525,7 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('f')], Action::Forward, None);
     bind(&[KeyId::Tab], Action::FocusLinks, None);
     bind(&[KeyId::Char('v')], Action::ReaderVisual, None);
+    bind(&[KeyId::Ctrl('v')], Action::ReaderVisualBlock, None);
     bind(
         &[KeyId::Char('g'), KeyId::Char('v')],
         Action::ReselectText,
@@ -577,6 +582,7 @@ fn default_bindings() -> Vec<Binding> {
         ('m', Action::MergeThreads),
         ('v', Action::ReaderVisual),
         ('V', Action::ReaderVisualLine),
+        ('b', Action::ReaderVisualBlock),
         ('y', Action::CopySelection),
         ('a', Action::CopySenderAddress),
     ] {
@@ -934,14 +940,7 @@ pub fn binding_text(keymap: &Keymap, action: Action) -> String {
             keymap
                 .bindings_for(action)
                 .iter()
-                .map(|binding| {
-                    binding
-                        .keys
-                        .iter()
-                        .map(|key| key_label(*key, &keymap.leader_name))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
+                .map(|binding| prefix_text(&binding.keys, &keymap.leader_name))
                 .collect::<Vec<_>>()
         };
         let in_reader = keymap
@@ -994,18 +993,13 @@ pub fn binding_text(keymap: &Keymap, action: Action) -> String {
         .bindings_for(action)
         .iter()
         .map(|binding| {
-            binding
-                .keys
-                .iter()
-                .map(|key| {
-                    if action == Action::OpenDiagnosticLog {
-                        binding_key_label(*key, keymap)
-                    } else {
-                        key_label(*key, &keymap.leader_name)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
+            sequence_text(&binding.keys, |key| {
+                if action == Action::OpenDiagnosticLog {
+                    binding_key_label(key, keymap)
+                } else {
+                    key_label(key, &keymap.leader_name)
+                }
+            })
         })
         .chain(
             keymap
@@ -1050,12 +1044,21 @@ pub fn key_label(key: KeyId, leader_name: &str) -> String {
 }
 
 pub fn prefix_text(keys: &[KeyId], leader_name: &str) -> String {
+    sequence_text(keys, |key| key_label(key, leader_name))
+}
+
+/// A key sequence as help, the palette and which-key write it. Vim's own
+/// two-key commands that start with `g` or `z` read as one chord (`gv`,
+/// `gg`, `g⇧E`), as Vim's documentation writes them. Leader and `ctrl-w`
+/// chords keep a space between keys, since they read as separate presses.
+pub fn sequence_text(keys: &[KeyId], label: impl Fn(KeyId) -> String) -> String {
+    let chord = matches!(keys, [KeyId::Char('g' | 'z'), KeyId::Char(_)]);
     let mut out = String::new();
     for (index, key) in keys.iter().enumerate() {
-        if index > 0 {
+        if index > 0 && !chord {
             out.push(' ');
         }
-        let _ = write!(out, "{}", key_label(*key, leader_name));
+        let _ = write!(out, "{}", label(*key));
     }
     out
 }
@@ -1337,6 +1340,20 @@ mod tests {
     }
 
     #[test]
+    fn visual_block_is_in_which_key_and_the_palette() {
+        let keymap = Keymap::default();
+        assert!(
+            which_key(&keymap, &[KeyId::Leader, KeyId::Char('c')])
+                .iter()
+                .any(|item| item.key == "b" && item.label == "Select text by block")
+        );
+        let item = &palette_items(&keymap, "select text by block", &[])[0];
+        assert_eq!(item.action, Action::ReaderVisualBlock);
+        assert!(item.binding.contains("ctrl-v"));
+        assert!(item.binding.contains("space c b"));
+    }
+
+    #[test]
     fn palette_lists_bindings_and_recent_first() {
         let keymap = Keymap::default();
         let items = palette_items(&keymap, "", &[Action::Sent, Action::Inbox]);
@@ -1354,7 +1371,8 @@ mod tests {
         );
         let inbox = palette_items(&keymap, "inbox", &[]);
         assert_eq!(inbox[0].action, Action::Inbox);
-        assert!(inbox[0].binding.contains("g i"));
+        assert!(inbox[0].binding.contains("gi"));
+        assert!(!inbox[0].binding.contains("g i"));
         assert!(inbox[0].binding.contains("space f i"));
     }
 

@@ -12,8 +12,8 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::{
-    ClipboardEntry, ClipboardItem, Image, ImageFormat, WaylandClientStatePtr, hash,
-    platform::linux::platform::read_fd,
+    BackgroundExecutor, ClipboardCheckpoint, ClipboardEntry, ClipboardItem, Image, ImageFormat,
+    WaylandClientStatePtr, hash, platform::linux::platform::read_fd,
 };
 
 /// Text mime types that we'll offer to other programs.
@@ -24,6 +24,8 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 const HTML_MIME_TYPE: &str = "text/html";
 /// Fell patch: how long a paste waits for the HTML before using plain text.
 const HTML_READ_DEADLINE: Duration = Duration::from_millis(250);
+const CHECKPOINT_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const CHECKPOINT_LIMIT: usize = 64 << 20;
 
 /// Browsers write UTF-8, sometimes UTF-16 with a byte-order mark.
 fn decode_html(bytes: Vec<u8>) -> Option<String> {
@@ -63,6 +65,8 @@ pub(crate) struct Clipboard {
     // External clipboard
     cached_read: Option<ClipboardItem>,
     current_offer: Option<DataOffer<WlDataOffer>>,
+    generation: u64,
+    checkpoint: Option<ClipboardCheckpoint>,
     cached_primary_read: Option<ClipboardItem>,
     current_primary_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
 }
@@ -106,16 +110,22 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.iter().any(|t| t == mime_type)
     }
 
-    fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
-        let pipe = Pipe::new().unwrap();
+    fn receive(
+        &self,
+        connection: &Connection,
+        mime_type: &str,
+    ) -> Option<filedescriptor::FileDescriptor> {
+        let pipe = Pipe::new().ok()?;
         self.inner.receive_data(mime_type.to_string(), unsafe {
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
         });
-        let fd = pipe.read;
         drop(pipe.write);
+        connection.flush().ok()?;
+        Some(pipe.read)
+    }
 
-        connection.flush().unwrap();
-
+    fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
+        let fd = self.receive(connection, mime_type)?;
         match unsafe { read_fd(fd) } {
             Ok(bytes) => Some(bytes),
             Err(err) => {
@@ -130,46 +140,35 @@ impl<T: ReceiveData> DataOffer<T> {
         if !self.has_mime_type(HTML_MIME_TYPE) {
             return None;
         }
-        let pipe = Pipe::new().ok()?;
-        self.inner.receive_data(HTML_MIME_TYPE.to_string(), unsafe {
-            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
-        });
-        let mut fd = pipe.read;
-        drop(pipe.write);
-        connection.flush().ok()?;
-        fd.set_non_blocking(true).ok()?;
-        // A paste must not hang on a slow or stuck clipboard owner.
-        let deadline = Instant::now() + HTML_READ_DEADLINE;
-        let mut bytes = Vec::new();
-        let mut chunk = [0_u8; 16 * 1024];
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                log::warn!("clipboard html read timed out");
-                return None;
-            }
-            let mut ready = [pollfd {
-                fd: fd.as_raw_fd(),
-                events: POLLIN,
-                revents: 0,
-            }];
-            poll(&mut ready, Some(remaining)).ok()?;
-            match fd.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => {
-                    bytes.extend_from_slice(&chunk[..read]);
-                    if bytes.len() > limit {
-                        return None;
-                    }
-                }
-                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                Err(err) => {
-                    log::error!("error reading clipboard html: {err:?}");
-                    return None;
-                }
-            }
-        }
-        decode_html(bytes)
+        let fd = self.receive(connection, HTML_MIME_TYPE)?;
+        decode_html(read_bounded(fd, limit, HTML_READ_DEADLINE, false)?)
+    }
+
+    fn checkpoint(
+        &self,
+        connection: &Connection,
+        generation: u64,
+        executor: &BackgroundExecutor,
+    ) -> ClipboardCheckpoint {
+        let text_mime = ALLOWED_TEXT_MIME_TYPES
+            .iter()
+            .find(|mime| self.has_mime_type(mime));
+        let format = ImageFormat::iter().find(|format| self.has_mime_type(format.mime_type()));
+        let (mime, format) = match (text_mime, format) {
+            (Some(mime), _) => (*mime, None),
+            (None, Some(format)) => (format.mime_type(), Some(format)),
+            (None, None) => return ClipboardCheckpoint::ready(Some(generation), None),
+        };
+        let fd = self.receive(connection, mime);
+        ClipboardCheckpoint::deferred(Some(generation), executor, move || {
+            let bytes = read_bounded(fd?, CHECKPOINT_LIMIT, CHECKPOINT_IDLE_TIMEOUT, true)?;
+            let item = if let Some(format) = format {
+                ClipboardItem::new_image(&Image::from_bytes(format, bytes))
+            } else {
+                ClipboardItem::new_string(String::from_utf8(bytes).ok()?.replace("\r\n", "\n"))
+            };
+            Some(Some(item))
+        })
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
@@ -212,6 +211,42 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 }
 
+fn read_bounded(
+    mut fd: filedescriptor::FileDescriptor,
+    limit: usize,
+    timeout: Duration,
+    idle_timeout: bool,
+) -> Option<Vec<u8>> {
+    fd.set_non_blocking(true).ok()?;
+    let mut deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let mut ready = [pollfd {
+            fd: fd.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        }];
+        poll(&mut ready, Some(remaining)).ok()?;
+        match fd.read(&mut chunk) {
+            Ok(0) => return Some(bytes),
+            Ok(read) if read <= limit.saturating_sub(bytes.len()) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                if idle_timeout {
+                    deadline = Instant::now() + timeout;
+                }
+            }
+            Ok(_) => return None,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 impl Clipboard {
     pub fn new(
         connection: Connection,
@@ -227,12 +262,19 @@ impl Clipboard {
 
             cached_read: None,
             current_offer: None,
+            generation: 0,
+            checkpoint: None,
             cached_primary_read: None,
             current_primary_offer: None,
         }
     }
 
     pub fn set(&mut self, item: ClipboardItem) {
+        self.generation = self.generation.wrapping_add(1);
+        self.checkpoint = Some(ClipboardCheckpoint::ready(
+            Some(self.generation),
+            Some(item.clone()),
+        ));
         self.contents = Some(item);
     }
 
@@ -241,6 +283,8 @@ impl Clipboard {
     }
 
     pub fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.checkpoint = None;
         self.cached_read = None;
         self.current_offer = data_offer;
     }
@@ -286,6 +330,25 @@ impl Clipboard {
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    pub fn checkpoint(&mut self, executor: &BackgroundExecutor) -> ClipboardCheckpoint {
+        self.checkpoint
+            .get_or_insert_with(|| match &self.current_offer {
+                None => ClipboardCheckpoint::ready(Some(self.generation), None),
+                Some(offer) if offer.has_mime_type(&self.self_mime) => {
+                    ClipboardCheckpoint::ready(Some(self.generation), self.contents.clone())
+                }
+                Some(_) if self.cached_read.is_some() => {
+                    ClipboardCheckpoint::ready(Some(self.generation), self.cached_read.clone())
+                }
+                Some(offer) => offer.checkpoint(&self.connection, self.generation, executor),
+            })
+            .clone()
+    }
+
+    pub fn matches(&mut self, checkpoint: &ClipboardCheckpoint) -> bool {
+        checkpoint.matches_generation(self.generation) || checkpoint.matches_item(&self.read())
     }
 
     /// Fell patch: `text/html` from another app's clipboard offer. Not

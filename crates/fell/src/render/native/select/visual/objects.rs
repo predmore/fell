@@ -66,6 +66,7 @@ impl ReaderSelection {
             current.head = last_point;
             current.unit = if lines { Unit::Line } else { Unit::Char };
             current.inclusive = !lines;
+            current.block_to_end = false;
         }
         if let Some(visual) = state.visual.as_mut() {
             // `ip` and `ap` select whole lines, and the others characters,
@@ -210,10 +211,11 @@ impl State {
         forward: bool,
     ) -> Option<(Spot, Spot)> {
         let mut runs = text_motion::paragraph_runs(&self.leaves[at].text);
-        // Nothing here (past an element's last line): the next element's.
+        // Nothing here (past an element's last line, or an element with no
+        // text): the next element's, past any others with none (#595).
         let first = match text_motion::run_object(&runs, offset, around, 1, forward) {
             Some(first) => first,
-            None => {
+            None => loop {
                 at = if forward {
                     self.next_leaf(at)?
                 } else {
@@ -225,8 +227,10 @@ impl State {
                 } else {
                     self.leaves[at].text.len()
                 };
-                text_motion::run_object(&runs, edge, around, 1, forward)?
-            }
+                if let Some(first) = text_motion::run_object(&runs, edge, around, 1, forward) {
+                    break first;
+                }
+            },
         };
         let (mut start, mut end) = ((at, first.start), (at, first.end));
         // Where the walk is: the run at the far end.

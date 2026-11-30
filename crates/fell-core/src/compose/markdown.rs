@@ -56,11 +56,23 @@ pub enum BlockBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
     Text(String),
+    LineBreak,
     Em(Vec<Inline>),
     Strong(Vec<Inline>),
     Code(String),
     Link { text: String, href: String },
     Image { alt: String, src: String },
+}
+
+impl Inline {
+    pub fn has_line_break(&self) -> bool {
+        match self {
+            Self::LineBreak => true,
+            Self::Em(inner) | Self::Strong(inner) => inner.iter().any(Self::has_line_break),
+            Self::Link { text, .. } => text.contains('\n'),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,7 +481,7 @@ pub fn html_to_doc(html: &str) -> StyledDoc {
                 let href = attr(tag, "href").unwrap_or_default();
                 let (inner, next) = take_until(&cleaned, index, "a");
                 paragraph.push(Inline::Link {
-                    text: decode_entities(&strip_tags(inner)),
+                    text: decode_entities(&strip_tags(inner)).replace('\n', " "),
                     href,
                 });
                 index = next;
@@ -797,8 +809,20 @@ fn take_list(lines: &[SrcLine<'_>], start: usize) -> (Block, usize) {
     )
 }
 
+/// The content before an explicit Markdown hard break. This only applies
+/// when another source line continues the same paragraph.
+pub fn hard_break_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_end_matches(' ');
+    if line.len() - trimmed.len() >= 2 {
+        Some(trimmed)
+    } else if line.bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 == 1 {
+        line.strip_suffix('\\')
+    } else {
+        None
+    }
+}
+
 fn take_paragraph(lines: &[SrcLine<'_>], start: usize) -> (String, usize, usize) {
-    let mut text = lines[start].text.to_string();
     let mut index = start + 1;
     while index < lines.len() {
         let line = lines[index].text;
@@ -811,9 +835,23 @@ fn take_paragraph(lines: &[SrcLine<'_>], start: usize) -> (String, usize, usize)
         {
             break;
         }
-        text.push(' ');
-        text.push_str(line.trim());
         index += 1;
+    }
+    let mut text = String::new();
+    for (offset, line) in lines[start..index].iter().enumerate() {
+        let continues = start + offset + 1 < index;
+        let hard_break = continues && hard_break_prefix(line.text).is_some();
+        let content = if offset == 0 {
+            line.text
+        } else if hard_break {
+            line.text.trim_start()
+        } else {
+            line.text.trim()
+        };
+        text.push_str(content);
+        if continues {
+            text.push(if hard_break { '\n' } else { ' ' });
+        }
     }
     let end = lines[index - 1].end;
     (text, end, index)
@@ -830,6 +868,14 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
         }
     };
     while index < bytes.len() {
+        let escaped_break = bytes[index] == b'\\' && bytes.get(index + 1) == Some(&b'\n');
+        if escaped_break || bytes[index] == b'\n' {
+            buf.truncate(buf.trim_end_matches(' ').len());
+            flush(&mut buf, &mut out);
+            out.push(Inline::LineBreak);
+            index += 1 + usize::from(escaped_break);
+            continue;
+        }
         if bytes[index] == b'\\'
             && let Some(ch) = text[index + 1..]
                 .chars()
@@ -845,7 +891,7 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
         {
             flush(&mut buf, &mut out);
             let close = index + 1 + end;
-            out.push(Inline::Code(text[index + 1..close].to_string()));
+            out.push(Inline::Code(text[index + 1..close].replace('\n', " ")));
             index = close + 1;
             continue;
         }
@@ -879,7 +925,7 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
         {
             flush(&mut buf, &mut out);
             out.push(Inline::Image {
-                alt: alt.to_string(),
+                alt: label_with_breaks(alt, " "),
                 src: src.to_string(),
             });
             index += end;
@@ -890,7 +936,7 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
         {
             flush(&mut buf, &mut out);
             out.push(Inline::Link {
-                text: label.to_string(),
+                text: label_with_breaks(label, "\n"),
                 href: href.to_string(),
             });
             index += end;
@@ -906,6 +952,20 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
     out
 }
 
+/// Paragraph joining leaves an explicit break as a newline. Strip its
+/// marker inside labels, keeping the break only where text can render it.
+fn label_with_breaks(label: &str, separator: &str) -> String {
+    let mut label = label;
+    let mut text = String::new();
+    while let Some((line, rest)) = label.split_once('\n') {
+        text.push_str(hard_break_prefix(line).unwrap_or(line));
+        text.push_str(separator);
+        label = rest;
+    }
+    text.push_str(label);
+    text
+}
+
 fn image_at(text: &str) -> Option<(&str, &str, usize)> {
     if !text.starts_with("![") {
         return None;
@@ -914,11 +974,8 @@ fn image_at(text: &str) -> Option<(&str, &str, usize)> {
     let src_start = 2 + alt_end + 2;
     let src_end = text[src_start..].find(')')?;
     let end = src_start + src_end + 1;
-    Some((
-        &text[2..2 + alt_end],
-        &text[src_start..src_start + src_end],
-        end,
-    ))
+    let src = &text[src_start..src_start + src_end];
+    (!src.contains('\n')).then_some((&text[2..2 + alt_end], src, end))
 }
 
 fn link_at(text: &str) -> Option<(&str, &str, usize)> {
@@ -929,11 +986,8 @@ fn link_at(text: &str) -> Option<(&str, &str, usize)> {
     let href_start = 1 + label_end + 2;
     let href_end = text[href_start..].find(')')?;
     let end = href_start + href_end + 1;
-    Some((
-        &text[1..1 + label_end],
-        &text[href_start..href_start + href_end],
-        end,
-    ))
+    let href = &text[href_start..href_start + href_end];
+    (!href.contains('\n')).then_some((&text[1..1 + label_end], href, end))
 }
 
 pub fn is_heading(line: &str) -> bool {
@@ -1076,6 +1130,7 @@ fn inlines_html(inlines: &[Inline]) -> String {
     for inline in inlines {
         html.push_str(&match inline {
             Inline::Text(text) => escape(text),
+            Inline::LineBreak => "<br>".to_owned(),
             Inline::Em(inner) => format!("<em>{}</em>", inlines_html(inner)),
             Inline::Strong(inner) => format!("<strong>{}</strong>", inlines_html(inner)),
             Inline::Code(text) => format!(
@@ -1083,14 +1138,14 @@ fn inlines_html(inlines: &[Inline]) -> String {
                 escape(text)
             ),
             Inline::Link { text, href } => {
+                let label = escape(text).replace('\n', "<br>");
                 if is_link_url(href) {
                     format!(
-                        "<a href=\"{}\" style=\"color:#1a56db\">{}</a>",
+                        "<a href=\"{}\" style=\"color:#1a56db\">{label}</a>",
                         escape(href),
-                        escape(text)
                     )
                 } else {
-                    escape(text)
+                    label
                 }
             }
             Inline::Image { alt, src } => image_html(alt, src),
@@ -1316,6 +1371,53 @@ mod tests {
         assert_eq!(covered.len(), "**bold** and [a](https://example.com)".len());
         assert!(spans.iter().any(|span| span.kind == StyleKind::Marker));
         assert!(spans.iter().any(|span| span.kind == StyleKind::Strong));
+    }
+
+    #[test]
+    fn outgoing_html_keeps_explicit_markdown_breaks_inside_paragraphs() {
+        for marker in ["  ", "\\"] {
+            let doc = markdown_to_doc(&format!("First{marker}\n**second**\nsoft\n"));
+            let [block] = doc.blocks.as_slice() else {
+                panic!("a hard break belongs to the same paragraph");
+            };
+            let BlockBody::Paragraph { inlines } = &block.body else {
+                panic!("expected paragraph");
+            };
+            assert!(matches!(inlines[1], Inline::LineBreak));
+            assert!(doc_to_html(&doc).contains("First<br><strong>second</strong> soft"));
+        }
+        let doc = markdown_to_doc("First\\\\\nsecond\n");
+        assert!(!doc_to_html(&doc).contains("<br>"));
+
+        let doc = markdown_to_doc("`code\\\ncontinuation`\n");
+        let html = doc_to_html(&doc);
+        assert!(!html.contains("<br>"));
+        assert!(html.contains("code\\ continuation</code>"));
+    }
+
+    #[test]
+    fn outgoing_html_keeps_link_label_breaks_out_of_attributes() {
+        for marker in ["  ", "\\"] {
+            let body = format!("[the{marker}\nnotes](https://example.com)\n");
+            let html = doc_to_html(&markdown_to_doc(&body));
+            assert!(html.contains(
+                "<a href=\"https://example.com\" style=\"color:#1a56db\">the<br>notes</a>"
+            ));
+
+            let body = format!("![the{marker}\nnotes](./chart.png)\n");
+            let html = doc_to_html(&markdown_to_doc(&body));
+            assert!(html.contains("src=\"cid:chart.png\" alt=\"the notes\""));
+            assert_eq!(super::super::inline_image_paths(&body), ["./chart.png"]);
+
+            let body = format!(
+                "[notes](https://example.com/a{marker}\nb)\n\n![chart](./a{marker}\nb.png)\n\n![chart](./chart.png{marker}\n)\n"
+            );
+            let html = doc_to_html(&markdown_to_doc(&body));
+            assert!(html.contains("[notes](https://example.com/a<br>b)"));
+            assert!(html.contains("![chart](./a<br>b.png)"));
+            assert!(html.contains("![chart](./chart.png<br>)"));
+            assert!(super::super::inline_image_paths(&body).is_empty());
+        }
     }
 
     #[test]
