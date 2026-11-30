@@ -1054,6 +1054,16 @@ impl App {
         self.platform.read_from_clipboard()
     }
 
+    /// Remember the selection without waiting on its owner on Linux.
+    pub fn clipboard_checkpoint(&self) -> crate::ClipboardCheckpoint {
+        self.platform.clipboard_checkpoint()
+    }
+
+    /// Compare with a prior clipboard checkpoint, including after focus changes.
+    pub fn clipboard_matches(&self, checkpoint: &crate::ClipboardCheckpoint) -> bool {
+        self.platform.clipboard_matches(checkpoint)
+    }
+
     /// Fell patch: the `text/html` another app offers on the clipboard, up
     /// to `limit` bytes. None when there is none, it is larger, or it comes
     /// from this app. Only implemented on Wayland.

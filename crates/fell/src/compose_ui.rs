@@ -5,6 +5,7 @@ mod body_list;
 mod identity;
 mod recipient_rows;
 mod recipients;
+mod registers;
 pub(crate) use recipients::RecipientStore;
 
 use std::collections::{HashMap, HashSet};
@@ -192,6 +193,7 @@ struct Editor {
     /// A header field takes the typing, so the body draws no caret.
     caret_hidden: bool,
     anchor: Option<(usize, usize)>,
+    visual_line: bool,
     preferred: usize,
     count: usize,
 }
@@ -247,6 +249,7 @@ impl Editor {
             mode: Mode::Normal,
             caret_hidden: false,
             anchor: None,
+            visual_line: false,
             preferred: 0,
             count: 0,
         }
@@ -305,34 +308,6 @@ impl Editor {
         let count = self.count.max(1);
         self.count = 0;
         count
-    }
-
-    /// Visual `d`: remove the text from the selection's start up to its
-    /// end, across lines, leave visual mode, and put the cursor where it
-    /// began. False outside visual mode.
-    fn delete_visual(&mut self) -> bool {
-        let Some(anchor) = self.anchor.take() else {
-            return false;
-        };
-        self.clamp();
-        let last = self.lines.len() - 1;
-        let anchor = (anchor.0.min(last), anchor.1);
-        let (start, end) = if anchor <= (self.row, self.col) {
-            (anchor, (self.row, self.col))
-        } else {
-            ((self.row, self.col), anchor)
-        };
-        let head = &self.lines[start.0];
-        let head = head[..byte_index(head, start.1)].to_string();
-        // Inclusive, as in Vim: the character under the far end goes too.
-        let tail = &self.lines[end.0];
-        let tail = tail[byte_index(tail, end.1 + 1)..].to_string();
-        self.lines
-            .splice(start.0..=end.0, std::iter::once(head.clone() + &tail));
-        self.row = start.0;
-        self.col = head.chars().count();
-        self.mode = Mode::Normal;
-        true
     }
 
     /// Insert whole lines below the cursor's line, or above it, and put the
@@ -651,6 +626,7 @@ pub struct ComposeView {
     /// Counts pastes, so a background conversion lands only while it is
     /// still the latest paste, in the same draft and field.
     paste_generation: u64,
+    registers: registers::Registers,
     /// The background paste still converting, if any.
     paste_pending: Option<u64>,
     focus: FocusHandle,
@@ -761,6 +737,7 @@ impl ComposeView {
             quote_drawn_opacity: std::cell::Cell::new(0.),
             quote_clock: motion::Clock::default(),
             paste_generation: 0,
+            registers: registers::Registers::default(),
             paste_pending: None,
             focus: cx.focus_handle(),
             leader: None,
@@ -1064,11 +1041,22 @@ impl ComposeView {
     /// mode `after` puts the text after the cursor, as Vim's `p`, and the
     /// cursor ends on its last character; either way it is one undo step.
     fn paste(&mut self, paste: Paste, put: Put, cx: &mut Context<Self>) {
+        let count = self.editor.take_count();
+        self.paste_counted(paste, put, count, None, cx);
+    }
+
+    fn paste_counted(
+        &mut self,
+        paste: Paste,
+        put: Put,
+        count: usize,
+        repeat: Option<registers::Repeat>,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_pending_paste();
         if self.paste_locked() {
             return;
         }
-        let count = self.editor.take_count();
         let (plain, html, image) = paste.read(cx);
         let rich = paste == Paste::Rich && self.field == Field::Body;
         self.paste_generation += 1;
@@ -1102,7 +1090,7 @@ impl ComposeView {
                     if this.draft_revision() != revision || !this.pull_if_stale() {
                         this.status = STALE_PASTE.into();
                     } else if !this.paste_locked() {
-                        this.insert_paste(text, image, put, count);
+                        this.finish_clipboard_paste(text, image, put, count, repeat, cx);
                         this.arm_debounced_flush(cx);
                     }
                     cx.notify();
@@ -1112,8 +1100,53 @@ impl ComposeView {
             return;
         }
         let text = fell_core::compose::paste(plain.as_deref(), html.as_deref(), rich);
-        self.insert_paste(text, image, put, count);
+        self.finish_clipboard_paste(text, image, put, count, repeat, cx);
         self.arm_debounced_flush(cx);
+    }
+
+    fn finish_clipboard_paste(
+        &mut self,
+        pasted: Option<fell_core::compose::Pasted>,
+        image: bool,
+        put: Put,
+        count: usize,
+        repeat: Option<registers::Repeat>,
+        cx: &mut Context<Self>,
+    ) {
+        use registers::{Register, Selection, Source};
+        if let (Some(repeat), Some(pasted)) = (repeat, pasted.as_ref()) {
+            let selected = Selection::visual(&self.editor);
+            if let Some(selection) = selected.filter(|_| repeat.put == Put::After) {
+                let replaced = selection.yank(&self.editor.lines);
+                self.write_register(Source::Default, replaced, cx);
+            }
+            if !pasted.converted {
+                let value = pasted.text.strip_suffix('\n').map_or_else(
+                    || Register::Characterwise(pasted.text.clone()),
+                    |lines| Register::Linewise(lines.split('\n').map(str::to_owned).collect()),
+                );
+                self.end_insert();
+                if selected.is_none() {
+                    registers::clamp_normal(&mut self.editor);
+                }
+                let count = count.min((PASTE_MAX_BYTES / pasted.text.len().max(1)).max(1));
+                registers::put(&mut self.editor, &value, put, count, selected);
+                self.push_body();
+                self.end_insert();
+                self.status = if pasted.images_left_out {
+                    "pasted · images left out"
+                } else {
+                    ""
+                }
+                .into();
+                self.registers.record_put(repeat, selected);
+                return;
+            }
+            self.insert_paste(Some(pasted.clone()), image, put, count);
+            self.registers.record_put(repeat, selected);
+            return;
+        }
+        self.insert_paste(pasted, image, put, count);
     }
 
     fn draft_revision(&self) -> Option<u64> {
@@ -1184,7 +1217,28 @@ impl ComposeView {
         }
         let count = count.clamp(1, (PASTE_MAX_BYTES / text.len().max(1)).max(1));
         self.end_insert();
-        let visual = self.editor.delete_visual();
+        let selection = registers::Selection::visual(&self.editor);
+        if let Some(selection @ registers::Selection::Lines { .. }) = selection {
+            let lines = text.strip_suffix('\n').unwrap_or(&text);
+            let register =
+                registers::Register::Linewise(lines.split('\n').map(str::to_owned).collect());
+            registers::put(&mut self.editor, &register, put, count, Some(selection));
+            self.push_body();
+            self.end_insert();
+            self.status = if images_left_out {
+                "pasted · images left out"
+            } else {
+                ""
+            }
+            .into();
+            return;
+        }
+        let visual = selection.is_some();
+        if let Some(selection) = selection {
+            let (_, col) = selection.start();
+            selection.delete(&mut self.editor);
+            self.editor.col = col;
+        }
         let normal = self.editor.mode != Mode::Insert;
         self.editor.mode = if normal { Mode::Normal } else { Mode::Insert };
         self.editor.clamp();
@@ -1611,6 +1665,7 @@ impl ComposeView {
         self.draft_save_exit = None;
         self.discarding = false;
         self.editor = Editor::from_body(&snap.body);
+        self.registers.cancel_keys();
         self.applied_revision = snap.revision;
         self.field = Field::Body;
         self.recipient_errors = Default::default();
@@ -1667,7 +1722,11 @@ impl ComposeView {
             self.editor = Editor::from_body(&snap.body);
             self.editor.row = row;
             self.editor.col = col;
-            self.editor.mode = mode;
+            self.editor.mode = match mode {
+                Mode::Visual => Mode::Normal,
+                mode => mode,
+            };
+            self.registers.cancel_keys();
             self.editor.clamp();
             if let Some(old_line) = old_line {
                 self.editor.follow_line(&old_line);
@@ -1729,6 +1788,7 @@ impl ComposeView {
     }
 
     fn push_body(&mut self) {
+        self.registers.break_repeat();
         let body = self.editor.text();
         let mode = self.editor.mode;
         let id = self.draft_id.to_string();
@@ -2130,6 +2190,7 @@ impl ComposeView {
         self.editor.col = col.min(line.chars().count());
         self.editor.preferred = self.editor.col;
         self.editor.count = 0;
+        self.registers.cancel_keys();
         self.bracket = None;
         self.touched = true;
         self.identity_display.settle();
@@ -2224,6 +2285,8 @@ impl ComposeView {
             return;
         }
         if key == "escape" {
+            self.registers.cancel_keys();
+            self.editor.count = 0;
             if self.field != Field::Body {
                 if self.dismiss_recipient_menu() {
                     return;
@@ -2245,6 +2308,10 @@ impl ComposeView {
                     self.status = "normal".into();
                 }
                 return;
+            }
+            if self.editor.mode == Mode::Insert {
+                self.editor.col = self.editor.col.saturating_sub(1);
+                self.editor.preferred = self.editor.col;
             }
             self.editor.mode = Mode::Normal;
             self.editor.anchor = None;
@@ -2269,19 +2336,20 @@ impl ComposeView {
         if event.keystroke.modifiers.control && key == "enter" {
             return;
         }
+        if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.alt
+            && self.bracket.is_none()
+            && self.register_key(key, cx)
+        {
+            self.arm_debounced_flush(cx);
+            return;
+        }
         let paste = Paste::from_key(key, &event.keystroke.modifiers);
         match (self.editor.mode, paste) {
             (_, Some(paste)) => self.paste(paste, Put::Caret, cx),
             (Mode::Insert, None) => self.insert_key(key, typed),
             (Mode::Normal, None) if palette_shortcut => self.palette = Some(String::new()),
-            (Mode::Normal, None) if self.bracket.is_none() && matches!(typed, Some("p" | "P")) => {
-                let put = if typed == Some("p") {
-                    Put::After
-                } else {
-                    Put::Before
-                };
-                self.paste(Paste::Rich, put, cx);
-            }
             (Mode::Normal, None)
                 if self.quote_capped
                     && !self.preview
@@ -2295,9 +2363,6 @@ impl ComposeView {
             }
             (Mode::Normal, None) if leader => self.set_leader(Some(LeaderGroup::Root), cx),
             (Mode::Normal, None) => self.normal_key(key, typed),
-            (Mode::Visual, None) if matches!(typed, Some("p" | "P")) => {
-                self.paste(Paste::Rich, Put::Caret, cx);
-            }
             (Mode::Visual, None) => self.visual_key(key),
         }
         if self.flush_pending {
@@ -2583,6 +2648,7 @@ impl ComposeView {
     }
 
     fn focus_header(&mut self, field: Field) {
+        self.registers.cancel_keys();
         self.field = field;
         self.recipient_selection = field
             .recipient_index()
@@ -2733,6 +2799,284 @@ impl ComposeView {
         }
     }
 
+    fn write_register(
+        &mut self,
+        source: registers::Source,
+        value: registers::Register,
+        cx: &mut Context<Self>,
+    ) {
+        use registers::{Register, Source};
+        if matches!(source, Source::BlackHole | Source::Unsupported) {
+            return;
+        }
+        if matches!(source, Source::Clipboard | Source::Primary) {
+            let text = match &value {
+                Register::Characterwise(text) => text.clone(),
+                Register::Linewise(lines) => format!("{}\n", lines.join("\n")),
+            };
+            let item = gpui::ClipboardItem::new_string(text);
+            match source {
+                Source::Clipboard => {
+                    cx.write_to_clipboard(item);
+                    self.registers.clipboard = Some((cx.clipboard_checkpoint(), value.clone()));
+                }
+                Source::Primary => {
+                    cx.write_to_primary(item.clone());
+                    self.registers.primary = Some((item, value.clone()));
+                }
+                Source::Default | Source::Unnamed | Source::BlackHole | Source::Unsupported => {}
+            }
+        }
+        self.registers.clipboard_at_write = Some(cx.clipboard_checkpoint());
+        self.registers.unnamed = Some(value);
+    }
+
+    fn register_operator(
+        &mut self,
+        selection: registers::Selection,
+        operator: registers::Operator,
+        source: registers::Source,
+        motion: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        use registers::{Operator, Selection, Source};
+        if source == Source::Unsupported {
+            return;
+        }
+        let value = selection.yank(&self.editor.lines);
+        if matches!(&value, registers::Register::Characterwise(text) if text.is_empty()) {
+            self.editor.mode = Mode::Normal;
+            self.editor.anchor = None;
+            return;
+        }
+        self.write_register(source, value, cx);
+        if operator == Operator::Delete {
+            self.end_insert();
+            selection.delete(&mut self.editor);
+            self.push_body();
+            self.end_insert();
+        } else {
+            let anchor_row = self.editor.anchor.take().map(|(row, _)| row);
+            let (row, col) = match selection {
+                Selection::Characters { start, .. } => start,
+                Selection::Lines { first, .. } => {
+                    // Vim resets the column when the top line is the visual
+                    // anchor. When the cursor is already there, it keeps it.
+                    let col = if anchor_row == Some(first) {
+                        0
+                    } else if matches!(motion, Some("gg" | "G")) && first < self.editor.row {
+                        registers::first_nonblank(&self.editor.lines[first])
+                    } else {
+                        self.editor.col
+                    };
+                    (first, col)
+                }
+            };
+            (self.editor.row, self.editor.col) = (row, col);
+            registers::clamp_normal(&mut self.editor);
+            self.editor.preferred = self.editor.col;
+            self.editor.mode = Mode::Normal;
+        }
+    }
+
+    fn vim_put(&mut self, repeat: registers::Repeat, cx: &mut Context<Self>) {
+        use registers::{Register, Selection, Source};
+        if self.paste_locked() {
+            return;
+        }
+        let selected = Selection::visual(&self.editor);
+        let value = self.registers.internal(repeat.source, cx).cloned();
+        if let Some(value) = value {
+            let count = match &value {
+                Register::Characterwise(text) => text.len(),
+                Register::Linewise(lines) => lines.iter().map(|line| line.len() + 1).sum(),
+            };
+            let count = repeat.count.min((PASTE_MAX_BYTES / count.max(1)).max(1));
+            if let Some(selection) = selected.filter(|_| repeat.put == Put::After) {
+                let replaced = selection.yank(&self.editor.lines);
+                self.write_register(Source::Default, replaced, cx);
+            }
+            self.end_insert();
+            if selected.is_none() {
+                registers::clamp_normal(&mut self.editor);
+            }
+            registers::put(&mut self.editor, &value, repeat.put, count, selected);
+            self.push_body();
+            self.end_insert();
+            self.status = "".into();
+            self.registers.record_put(repeat, selected);
+            return;
+        }
+        let paste = match repeat.source {
+            Source::Default => Paste::Rich,
+            Source::Unnamed | Source::BlackHole => {
+                self.status = "nothing to put".into();
+                return;
+            }
+            Source::Unsupported => return,
+            Source::Clipboard => Paste::Plain,
+            Source::Primary => Paste::Primary,
+        };
+        self.paste_counted(paste, repeat.put, repeat.count, Some(repeat), cx);
+    }
+
+    fn register_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        use registers::{Operator, Pending, Repeat, Selection, Source};
+        if self.editor.mode == Mode::Insert {
+            return false;
+        }
+        if std::mem::take(&mut self.registers.goto) {
+            let count = std::mem::take(&mut self.editor.count);
+            if key == "g" {
+                self.go_to_body_row(registers::go_to_row(count, 0));
+            }
+            return true;
+        }
+        if self.registers.naming {
+            self.registers.naming = false;
+            self.registers.source = match key {
+                "+" => Some(Source::Clipboard),
+                "*" => Some(Source::Primary),
+                "\"" => Some(Source::Unnamed),
+                "_" => Some(Source::BlackHole),
+                _ => {
+                    self.status = format!("register {key} isn't available in compose").into();
+                    Some(Source::Unsupported)
+                }
+            };
+            return true;
+        }
+        if key == "\"" && self.registers.pending.is_none() {
+            self.registers.naming = true;
+            return true;
+        }
+        // Let the normal count handler collect decimal prefixes, including
+        // a second count after an operator.
+        if (key != "0" || self.editor.count > 0)
+            && key.len() == 1
+            && key.as_bytes()[0].is_ascii_digit()
+        {
+            return false;
+        }
+        if let Some(mut pending) = self.registers.pending.take() {
+            if !pending.g && key == "g" {
+                pending.g = true;
+                self.registers.pending = Some(pending);
+                return true;
+            }
+            let motion_count = std::mem::take(&mut self.editor.count);
+            let count = if pending.count == 0 && motion_count == 0 {
+                0
+            } else {
+                pending.count.max(1).saturating_mul(motion_count.max(1))
+            };
+            let motion = if pending.g && key == "g" { "gg" } else { key };
+            if !pending.g || key == "g" {
+                registers::clamp_normal(&mut self.editor);
+                if let Some(selection) =
+                    registers::operator_selection(&self.editor, pending.operator, motion, count)
+                {
+                    self.register_operator(
+                        selection,
+                        pending.operator,
+                        pending.source,
+                        Some(motion),
+                        cx,
+                    );
+                }
+            }
+            return true;
+        }
+        let source = self.registers.source.take().unwrap_or(Source::Default);
+        match key {
+            "p" | "P" => {
+                let count = self.editor.take_count();
+                self.vim_put(
+                    Repeat {
+                        source,
+                        put: if key == "p" { Put::After } else { Put::Before },
+                        count,
+                    },
+                    cx,
+                );
+            }
+            "g" => self.registers.goto = true,
+            "." if self.editor.mode == Mode::Normal => {
+                let count = self.editor.count;
+                self.editor.count = 0;
+                if let Some(visual) = self.registers.last_visual_put {
+                    registers::clamp_normal(&mut self.editor);
+                    let selection = visual.selection(&self.editor);
+                    if visual.keep {
+                        self.end_insert();
+                        selection.delete(&mut self.editor);
+                        self.push_body();
+                        self.end_insert();
+                    } else {
+                        self.register_operator(
+                            selection,
+                            Operator::Delete,
+                            Source::Default,
+                            None,
+                            cx,
+                        );
+                    }
+                    self.registers.last_visual_put = Some(visual);
+                } else if let Some(repeat) = self.registers.last_put {
+                    self.vim_put(
+                        Repeat {
+                            count: if count == 0 { repeat.count } else { count },
+                            ..repeat
+                        },
+                        cx,
+                    );
+                }
+            }
+            "y" | "d" | "x" => {
+                let operator = if key == "y" {
+                    Operator::Yank
+                } else {
+                    Operator::Delete
+                };
+                let count = std::mem::take(&mut self.editor.count);
+                if let Some(selection) = Selection::visual(&self.editor) {
+                    self.register_operator(selection, operator, source, None, cx);
+                } else if key == "x" {
+                    registers::clamp_normal(&mut self.editor);
+                    if let Some(selection) =
+                        registers::operator_selection(&self.editor, operator, key, count)
+                    {
+                        self.register_operator(selection, operator, source, Some(key), cx);
+                    }
+                } else {
+                    self.registers.pending = Some(Pending {
+                        operator,
+                        source,
+                        count,
+                        g: false,
+                    });
+                }
+            }
+            "v" | "V" => {
+                let linewise = key == "V";
+                if self.editor.mode == Mode::Visual && self.editor.visual_line == linewise {
+                    self.editor.mode = Mode::Normal;
+                    self.editor.anchor = None;
+                } else {
+                    if self.editor.mode != Mode::Visual {
+                        registers::clamp_normal(&mut self.editor);
+                        self.editor.anchor = Some((self.editor.row, self.editor.col));
+                        self.editor.preferred = self.editor.col;
+                    }
+                    self.editor.visual_line = linewise;
+                    self.editor.mode = Mode::Visual;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn normal_key(&mut self, key: &str, typed: Option<&str>) {
         if let Some(bracket) = self.bracket.take() {
             if typed == Some("h") || key == "h" {
@@ -2751,6 +3095,8 @@ impl ComposeView {
             self.editor.count = self.editor.count.saturating_mul(10).saturating_add(digit);
             return;
         }
+        let requested_count = std::mem::take(&mut self.editor.count);
+        let count = requested_count.max(1);
         match key {
             ":" => self.palette = Some(String::new()),
             "i" => {
@@ -2773,46 +3119,32 @@ impl ComposeView {
                 self.editor.mode = Mode::Insert;
                 self.push_body();
             }
-            "h" | "left" => self.move_col(-1),
-            "l" | "right" => self.move_col(1),
-            "j" | "down" => self.move_row(1),
-            "k" | "up" => self.move_row(-1),
+            "h" | "left" => self.move_col(count, false),
+            "l" | "right" => self.move_col(count, true),
+            "j" | "down" => self.move_row(count, true),
+            "k" | "up" => self.move_row(count, false),
             "0" => {
                 self.editor.col = 0;
                 self.editor.preferred = 0;
             }
+            "^" => self.go_to_body_row(self.editor.row),
             "$" => {
-                self.editor.clamp();
-                self.editor.col = self.editor.lines[self.editor.row].chars().count();
+                self.editor.row = self
+                    .editor
+                    .row
+                    .saturating_add(count - 1)
+                    .min(self.editor.lines.len() - 1);
+                let end = self.editor.lines[self.editor.row].chars().count();
+                self.editor.col = end.saturating_sub(usize::from(self.editor.mode == Mode::Normal));
                 self.editor.preferred = self.editor.col;
             }
-            "w" => self.word(true),
-            "b" => self.word(false),
-            "g" => {
-                self.editor.row = 0;
-                self.editor.col = 0;
-                self.editor.preferred = 0;
-            }
-            "G" => {
-                self.editor.row = self.editor.lines.len().saturating_sub(1);
-                self.editor.col = 0;
-                self.editor.preferred = 0;
-            }
-            "x" => {
-                self.editor.clamp();
-                let line = &mut self.editor.lines[self.editor.row];
-                if self.editor.col < line.chars().count() {
-                    let start = byte_index(line, self.editor.col);
-                    let end = byte_index(line, self.editor.col + 1);
-                    line.replace_range(start..end, "");
-                    self.push_body();
-                }
-            }
+            "w" => self.word(count, true),
+            "b" => self.word(count, false),
+            "G" => self.go_to_body_row(registers::go_to_row(
+                requested_count,
+                self.editor.lines.len() - 1,
+            )),
             "u" => self.undo(),
-            "v" => {
-                self.editor.anchor = Some((self.editor.row, self.editor.col));
-                self.editor.mode = Mode::Visual;
-            }
             "tab" => {
                 self.focus_header(Field::To);
                 self.status = "".into();
@@ -2825,57 +3157,54 @@ impl ComposeView {
 
     fn visual_key(&mut self, key: &str) {
         match key {
-            "escape" => {
-                self.editor.mode = Mode::Normal;
-                self.editor.anchor = None;
+            "h" | "l" | "j" | "k" | "left" | "right" | "up" | "down" | "0" | "w" | "b" | "g"
+            | "G" | "^" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                self.normal_key(key, None);
+                registers::clamp_normal(&mut self.editor);
             }
-            "h" | "l" | "j" | "k" => self.normal_key(key, None),
-            "d" | "x" if self.editor.delete_visual() => self.push_body(),
+            "$" => self.normal_key(key, None),
             _ => {}
         }
     }
 
-    fn move_col(&mut self, delta: isize) {
-        let count = self.editor.take_count() as isize;
-        self.editor.clamp();
-        let next = self.editor.col as isize + delta * count;
-        self.editor.col = next.max(0) as usize;
-        self.editor.clamp();
+    fn go_to_body_row(&mut self, row: usize) {
+        self.editor.row = row.min(self.editor.lines.len() - 1);
+        self.editor.col = registers::first_nonblank(&self.editor.lines[self.editor.row]);
         self.editor.preferred = self.editor.col;
     }
 
-    fn move_row(&mut self, delta: isize) {
-        let count = self.editor.take_count() as isize;
-        self.editor.clamp();
-        let next = self.editor.row as isize + delta * count;
-        self.editor.row = next.max(0) as usize;
-        self.editor.col = self.editor.preferred;
-        self.editor.clamp();
+    fn move_col(&mut self, count: usize, right: bool) {
+        self.editor.col = if right {
+            self.editor.col.saturating_add(count)
+        } else {
+            self.editor.col.saturating_sub(count)
+        };
+        registers::clamp_normal(&mut self.editor);
+        self.editor.preferred = self.editor.col;
     }
 
-    fn word(&mut self, forward: bool) {
-        self.editor.clamp();
-        let line = &self.editor.lines[self.editor.row];
-        let chars: Vec<char> = line.chars().collect();
-        if forward {
-            let mut index = self.editor.col.min(chars.len());
-            while index < chars.len() && chars[index].is_whitespace() {
-                index += 1;
+    fn move_row(&mut self, count: usize, down: bool) {
+        self.editor.row = if down {
+            self.editor.row.saturating_add(count)
+        } else {
+            self.editor.row.saturating_sub(count)
+        };
+        self.editor.col = self.editor.preferred;
+        registers::clamp_normal(&mut self.editor);
+    }
+
+    fn word(&mut self, count: usize, forward: bool) {
+        registers::clamp_normal(&mut self.editor);
+        let mut position = (self.editor.row, self.editor.col);
+        for _ in 0..count {
+            let next = registers::word(&self.editor.lines, position, forward);
+            if next == position {
+                break;
             }
-            while index < chars.len() && !chars[index].is_whitespace() {
-                index += 1;
-            }
-            self.editor.col = index;
-        } else if self.editor.col > 0 {
-            let mut index = self.editor.col - 1;
-            while index > 0 && chars[index].is_whitespace() {
-                index -= 1;
-            }
-            while index > 0 && !chars[index - 1].is_whitespace() {
-                index -= 1;
-            }
-            self.editor.col = index;
+            position = next;
         }
+        (self.editor.row, self.editor.col) = position;
+        registers::clamp_normal(&mut self.editor);
         self.editor.preferred = self.editor.col;
     }
 }
@@ -3036,6 +3365,7 @@ impl Render for ComposeView {
             _ if self.field != Field::Body => "insert",
             Mode::Normal => "normal",
             Mode::Insert => "insert",
+            Mode::Visual if self.editor.visual_line => "visual line",
             Mode::Visual => "visual",
         };
         // The mode word says it all; how to change mode is not news.
@@ -5192,6 +5522,12 @@ fn raw_source_block_at(
     let code = paint.interactive && matches!(block.body, BlockBody::Code { .. });
     let quoted = paint.interactive && matches!(block.body, BlockBody::Quote { .. });
     let verbatim = code || matches!(block.body, BlockBody::Verbatim { .. });
+    let fence_is_visible = |row| {
+        !editor.caret_hidden && editor.row == row
+            || paint
+                .selection
+                .is_some_and(|range| range.touches_rows(row, 1))
+    };
     // The agent edit being painted: its lines and what they replaced share
     // one tinted block, so no seam of page colour shows between them.
     let mut tint: Option<(gpui::Div, bool)> = None;
@@ -5240,7 +5576,7 @@ fn raw_source_block_at(
         if verbatim
             && line.starts_with("```")
             && (line_start == block_start || line_end + 1 >= block_end)
-            && cursor.is_none()
+            && !fence_is_visible(row)
             && !tinted
         {
             line_start = line_end + 1;
@@ -5281,6 +5617,9 @@ fn raw_source_block_at(
             );
             let prefix = &line[..marker_end];
             let marker_text = prefix.trim_end();
+            let marker_selected = paint
+                .selected_columns(line, 0)
+                .is_some_and(|columns| columns.start < prefix.chars().count());
             let source_width = measure(marker_text, paint.text_px);
             let gap = 8.;
             let separator = &prefix[marker_text.len()..];
@@ -5307,7 +5646,11 @@ fn raw_source_block_at(
                 source.paint(
                     &mut pieces,
                     (0, source_text.len()),
-                    colors.marker,
+                    if marker_selected {
+                        selected_foreground(colors)
+                    } else {
+                        colors.marker
+                    },
                     FontWeight::NORMAL,
                     StyleKind::Plain,
                 );
@@ -5324,7 +5667,16 @@ fn raw_source_block_at(
                 )
             } else {
                 marker.w(px(width))
-            };
+            }
+            .when(marker_selected, |marker| {
+                let marker = marker
+                    .bg(rgb(colors.selection))
+                    .text_color(rgb(selected_foreground(colors)));
+                #[cfg(test)]
+                let marker =
+                    marker.debug_selector(move || format!("compose-selected-marker-{row}"));
+                marker
+            });
             let paint = SourcePaint {
                 font: paint.font.clone(),
                 view: paint.view.clone(),
@@ -5344,19 +5696,24 @@ fn raw_source_block_at(
             };
             let content = raw_line(line, cursor, urls, editor.mode, tinted, &paint);
             #[cfg(test)]
-            let content = content.debug_selector(move || format!("compose-list-source-{row}"));
-            list_row(marker, content).line_height(paint.line_height())
+            let content = content.when(paint.selection.is_none(), |content| {
+                content.debug_selector(move || format!("compose-list-source-{row}"))
+            });
+            list_row(marker, content)
+                .line_height(paint.line_height())
+                .when(marker_selected && paint.linewise_selection(), |row| {
+                    row.bg(rgb(colors.selection))
+                })
         } else {
             let content = raw_line(line, cursor, urls, editor.mode, tinted, paint);
             if code {
-                let first = item_index == 0
-                    || (item_index == 1 && (editor.caret_hidden || editor.row != row - 1));
+                let first = item_index == 0 || item_index == 1 && !fence_is_visible(row - 1);
                 let last = line_end + 1 >= block_end
                     || editor
                         .lines
                         .get(row + 1)
                         .is_some_and(|next| next.starts_with("```"))
-                        && (editor.caret_hidden || editor.row != row + 1);
+                        && !fence_is_visible(row + 1);
                 code_surface(colors)
                     .when(edits.is_empty(), |panel| {
                         panel.w(compose_body_width(paint.window))
@@ -5518,6 +5875,7 @@ struct SourcePaint<'a> {
     line_styles: Option<&'a body_list::LineStyles>,
     interactive: bool,
     follow_caret: bool,
+    selection: Option<registers::Selection>,
 }
 
 impl SourcePaint<'_> {
@@ -5527,6 +5885,42 @@ impl SourcePaint<'_> {
         } else {
             body_line_height(self.text_px)
         }
+    }
+
+    fn selected_columns(&self, line: &str, prefix_len: usize) -> Option<Range<usize>> {
+        self.selection?
+            .selected_columns(self.row, prefix_len + line.chars().count())
+    }
+
+    fn linewise_selection(&self) -> bool {
+        matches!(self.selection, Some(registers::Selection::Lines { .. }))
+    }
+
+    /// Text runs already paint the character range. Fill the rest of a
+    /// linewise row, or give a selected empty line one visible cell.
+    fn paint_selection(&self, row: gpui::Div, empty: bool, height: Pixels) -> gpui::Div {
+        let color = rgb(self.colors.selection);
+        let row = if self.linewise_selection() {
+            row.bg(color)
+        } else if empty {
+            row.relative().child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(8.))
+                    .h(height)
+                    .bg(color),
+            )
+        } else {
+            row
+        };
+        #[cfg(test)]
+        let row = {
+            let source_row = self.row;
+            row.debug_selector(move || format!("compose-selected-{source_row}"))
+        };
+        row
     }
 }
 
@@ -5728,6 +6122,17 @@ fn source_col(
     folds: &[(usize, usize)],
     display_byte: usize,
 ) -> usize {
+    line[..source_byte(line.len(), notes, folds, display_byte)]
+        .chars()
+        .count()
+}
+
+fn source_byte(
+    line_len: usize,
+    notes: &[Range<usize>],
+    folds: &[(usize, usize)],
+    display_byte: usize,
+) -> usize {
     let added: usize = notes
         .iter()
         .take_while(|note| note.start < display_byte)
@@ -5738,9 +6143,41 @@ fn source_col(
         .take_while(|(at, _)| *at <= display_byte)
         .map(|(_, count)| count)
         .sum();
-    line[..(display_byte - added + removed).min(line.len())]
-        .chars()
-        .count()
+    (display_byte - added + removed).min(line_len)
+}
+
+fn selected_foreground(colors: Palette) -> u32 {
+    crate::theme::ensure_all(colors.fg, &[colors.selection], crate::theme::TEXT_CONTRAST)
+}
+
+fn mark_selected_runs(runs: &mut Vec<gpui::TextRun>, range: Range<usize>, colors: Palette) {
+    let foreground = rgb(selected_foreground(colors));
+    let mut start = 0;
+    let old = std::mem::take(runs);
+    for run in old {
+        let end = start + run.len;
+        let left = range.start.clamp(start, end);
+        let right = range.end.clamp(left, end);
+        for (bytes, selected) in [
+            (start..left, false),
+            (left..right, true),
+            (right..end, false),
+        ] {
+            if bytes.is_empty() {
+                continue;
+            }
+            let mut part = gpui::TextRun {
+                len: bytes.len(),
+                ..run.clone()
+            };
+            if selected {
+                part.background_color = Some(rgb(colors.selection).into());
+                part.color = foreground.into();
+            }
+            runs.push(part);
+        }
+        start = end;
+    }
 }
 
 /// Pick soft breaks from the shaped advances. Prefer a nearby separator,
@@ -5851,12 +6288,29 @@ fn clickable_source_line(
     let mode = source.mode;
     let ClickableSourceText {
         text,
-        runs,
+        mut runs,
         notes,
         folds,
         mut caret,
     } = clickable_source_text(source, styles, urls, tinted, &paint.font, paint.colors);
     let (prefix, indent) = paint.list_prefix;
+    let prefix_len = prefix.chars().count();
+    let selected = paint.selected_columns(line, prefix_len);
+    let selected_text = selected.as_ref().is_some_and(|range| {
+        let display_at = |col: usize| {
+            let byte = byte_index(line, col.saturating_sub(prefix_len));
+            text.char_indices()
+                .map(|(at, _)| at)
+                .find(|&at| source_byte(line.len(), &notes, &folds, at) >= byte)
+                .unwrap_or(text.len())
+        };
+        let bytes = display_at(range.start)..display_at(range.end);
+        if bytes.is_empty() {
+            return false;
+        }
+        mark_selected_runs(&mut runs, bytes, paint.colors);
+        true
+    });
     let width = (compose_body_width(paint.window) - px(indent)).max(px(1.));
     let breaks = source_link
         .then(|| {
@@ -5911,7 +6365,6 @@ fn clickable_source_line(
     let row = paint.row;
     let line = line.to_owned();
     let expected = format!("{prefix}{line}");
-    let prefix_len = prefix.chars().count();
     let colors = paint.colors;
     let block_caret = caret.filter(|_| mode != Mode::Insert && !empty).map(|at| {
         let start = newlines
@@ -5973,6 +6426,10 @@ fn clickable_source_line(
         .text_size(px(paint.text_px))
         .line_height(paint.line_height())
         .cursor_text()
+        .when(
+            selected.is_some() && (selected_text || empty || paint.linewise_selection()),
+            |row| paint.paint_selection(row, empty, paint.line_height()),
+        )
         .when(flat_wrap, |row| row.whitespace_nowrap())
         .on_mouse_down(gpui::MouseButton::Left, {
             let click = click.clone();
@@ -9499,6 +9956,7 @@ mod tests {
                     line_styles: None,
                     interactive: false,
                     follow_caret: false,
+                    selection: None,
                 };
                 styled_body(
                     &editor,
@@ -10567,6 +11025,10 @@ mod tests {
             view.editor.preferred = 4;
             key(view, "v", cx);
             key(view, "j", cx);
+            // The earlier visual put left the replaced text in the unnamed
+            // register. Use the clipboard explicitly for this paste.
+            key(view, "\"", cx);
+            key(view, "+", cx);
             key(view, "p", cx);
             assert_eq!(view.editor.lines, ["one NEW four"]);
             view.undo();
@@ -10744,6 +11206,341 @@ mod tests {
         cx.run_until_parked();
 
         assert!(cx.debug_bounds(marker).is_some());
+    }
+
+    #[test]
+    fn compose_register_puts_repeat_and_allow_explicit_clipboard_text() {
+        use super::registers::Register;
+
+        let (_root, folder, hub) = compose_review_fixture("aaaa\nbbbb\ncccc\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.field = super::Field::Body;
+            view
+        });
+        view.update(cx, |view, cx| {
+            for key in ["y", "y"] {
+                assert!(view.register_key(key, cx));
+            }
+            assert_eq!(
+                view.registers.unnamed,
+                Some(Register::Linewise(vec!["aaaa".into()]))
+            );
+            view.normal_key("j", None);
+            assert!(view.register_key("p", cx));
+            assert!(view.register_key(".", cx));
+            assert_eq!(view.editor.lines, ["aaaa", "bbbb", "aaaa", "aaaa", "cccc"]);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("clip".into()));
+            for key in ["\"", "+", "p"] {
+                assert!(view.register_key(key, cx));
+            }
+            assert_eq!(view.editor.lines[3], "aclipaaa");
+            assert_eq!(
+                view.registers.unnamed,
+                Some(Register::Linewise(vec!["aaaa".into()]))
+            );
+        });
+    }
+
+    #[test]
+    fn explicit_selection_put_preserves_a_characterwise_yank_ending_in_a_break() {
+        for register in ["+", "*"] {
+            let (_root, folder, hub) = compose_review_fixture("abc\ndef\nghi\n");
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+                view.field = super::Field::Body;
+                view
+            });
+            view.update(cx, |view, cx| {
+                for stroke in [
+                    "0", "l", "v", "$", "\"", register, "y", "j", "\"", register, "p",
+                ] {
+                    key(view, stroke, cx);
+                }
+                assert_eq!(view.editor.lines, ["abc", "debc", "f", "ghi"]);
+            });
+        }
+    }
+
+    #[test]
+    fn an_unsupported_register_reports_the_name_and_escape_cancels_a_prefix() {
+        let (_root, folder, hub) = compose_review_fixture("aaa\nbbb\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.field = super::Field::Body;
+            view
+        });
+        view.update(cx, |view, cx| {
+            for stroke in ["y", "y", "\"", "a", "d", "d"] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(view.editor.lines, ["aaa", "bbb"]);
+            assert_eq!(
+                view.status.as_ref(),
+                "register a isn't available in compose"
+            );
+
+            for stroke in ["\"", "escape", "p"] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(view.editor.lines, ["aaa", "aaa", "bbb"]);
+        });
+    }
+
+    #[test]
+    fn counted_jumps_do_not_leak_into_delete_and_black_hole_keeps_the_register() {
+        use super::registers::Register;
+
+        let (_root, folder, hub) = compose_review_fixture("aaa\nbbb\nccc\nddd\neee\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.field = super::Field::Body;
+            view
+        });
+        view.update(cx, |view, cx| {
+            for stroke in ["2", "g", "g", "y", "y", "3", "G", "\"", "_", "d", "d"] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(view.editor.lines, ["aaa", "bbb", "ddd", "eee"]);
+            assert_eq!(
+                view.registers.unnamed,
+                Some(Register::Linewise(vec!["bbb".into()]))
+            );
+
+            for stroke in ["p", "2", "g", "g", "d", "d"] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(view.editor.lines, ["aaa", "ddd", "bbb", "eee"]);
+        });
+    }
+
+    #[test]
+    fn visual_body_rows_paint_selection_in_source_coordinates() {
+        const HIGHLIGHTS: [&str; 5] = [
+            "compose-selected-0",
+            "compose-selected-1",
+            "compose-selected-2",
+            "compose-selected-3",
+            "compose-selected-4",
+        ];
+        let cases = [
+            ("plain", "Plain paragraph.\n", (0, 1), "v l", [0].as_slice()),
+            (
+                "padded and blank",
+                "  Plain paragraph.\n\nNext paragraph.\n",
+                (0, 2),
+                "v 2 j",
+                [0, 1, 2].as_slice(),
+            ),
+            (
+                "joined",
+                "First source line\ncontinuation.\n\nUnselected text\nand its continuation.\n",
+                (0, 1),
+                "v j",
+                [0, 1].as_slice(),
+            ),
+            (
+                "list",
+                "- First item\n- Second item\n",
+                (0, 2),
+                "v j",
+                [0, 1].as_slice(),
+            ),
+            ("list marker", "- Item\n", (0, 0), "v", [].as_slice()),
+            (
+                "quote",
+                "> First line\n> second line\n",
+                (0, 2),
+                "v j",
+                [0, 1].as_slice(),
+            ),
+            (
+                "nested quote",
+                "> First paragraph\n>\n> - Nested item\n",
+                (0, 2),
+                "v 2 j",
+                [0, 1, 2].as_slice(),
+            ),
+            (
+                "hard break",
+                "First  \nSecond\n",
+                (0, 1),
+                "v j",
+                [0, 1].as_slice(),
+            ),
+            (
+                "code and fences",
+                "```\nlet answer = 42;\n```\n",
+                (0, 0),
+                "v 2 j",
+                [0, 1, 2].as_slice(),
+            ),
+            (
+                "image",
+                "![Map](./map.png)\n",
+                (0, 2),
+                "v l",
+                [0].as_slice(),
+            ),
+            (
+                "signature",
+                "Body\n\n-- \nName\n",
+                (2, 0),
+                "v j",
+                [2, 3].as_slice(),
+            ),
+            ("raw", "<First>\nSecond\n", (0, 1), "V j", [0, 1].as_slice()),
+        ];
+        for (name, body, (row, col), keys, selected) in cases {
+            let (_root, folder, hub) = compose_review_fixture(body);
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+                view.field = super::Field::Body;
+                view.raw = name == "raw";
+                (view.editor.row, view.editor.col) = (row, col);
+                view
+            });
+            view.update(cx, |view, cx| {
+                for stroke in keys.split_ascii_whitespace() {
+                    key(view, stroke, cx);
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            for (row, highlight) in HIGHLIGHTS[..body.lines().count()].iter().enumerate() {
+                let bounds = cx.debug_bounds(highlight);
+                assert_eq!(
+                    bounds.is_some(),
+                    selected.contains(&row),
+                    "{name}, row {row}"
+                );
+            }
+            if name == "list marker" {
+                assert!(cx.debug_bounds("compose-selected-marker-0").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_yank_keeps_dot_repeat_and_supplies_the_new_put_text() {
+        let (_root, folder, hub) = compose_review_fixture("alpha\nbeta\ngamma\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.field = super::Field::Body;
+            (view.editor.row, view.editor.col) = (0, 0);
+            view
+        });
+        view.update(cx, |view, cx| {
+            for stroke in ["y", "y", "p", "j", "y", "y", "."] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(
+                view.editor.lines,
+                ["alpha", "alpha", "beta", "beta", "gamma"]
+            );
+            assert_eq!((view.editor.row, view.editor.col), (3, 0));
+        });
+    }
+
+    #[test]
+    fn a_visual_line_yank_uses_the_top_lines_vim_cursor_column() {
+        use super::registers::Register;
+
+        for (row, col, motion, expected_col) in [(0, 4, "j", 0), (1, 6, "k", 6)] {
+            let (_root, folder, hub) = compose_review_fixture("  alpha\n    beta\ngamma\n");
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+                view.field = super::Field::Body;
+                (view.editor.row, view.editor.col) = (row, col);
+                view
+            });
+            view.update(cx, |view, cx| {
+                for stroke in ["V", motion, "y"] {
+                    key(view, stroke, cx);
+                }
+                assert_eq!((view.editor.row, view.editor.col), (0, expected_col));
+                assert_eq!(
+                    view.registers.unnamed,
+                    Some(Register::Linewise(vec![
+                        "  alpha".into(),
+                        "    beta".into()
+                    ]))
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_linewise_visual_put_preserves_empty_characterwise_remnants() {
+        use super::registers::Register;
+
+        // Vim 9.1 keeps a line for each remnant, even when it is empty.
+        for (keys, expected_lines, replaced) in [
+            ("y y v 4 l p", ["", "hello world", " world"], "hello"),
+            ("y y 6 l v $ p", ["hello ", "hello world", ""], "world"),
+            ("y y v 1 0 l p", ["", "hello world", ""], "hello world"),
+            ("y y v $ p", ["", "hello world", ""], "hello world"),
+        ] {
+            let (_root, folder, hub) = compose_review_fixture("hello world\n");
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+                view.field = super::Field::Body;
+                view
+            });
+            view.update(cx, |view, cx| {
+                for stroke in keys.split_ascii_whitespace() {
+                    key(view, stroke, cx);
+                }
+                assert_eq!(view.editor.lines, expected_lines, "{keys}");
+                assert_eq!((view.editor.row, view.editor.col), (1, 0), "{keys}");
+                assert_eq!(
+                    view.registers.unnamed,
+                    Some(Register::Characterwise(replaced.into())),
+                    "{keys}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn lowercase_visual_put_replaces_the_register_and_uppercase_keeps_it() {
+        use super::registers::Register;
+
+        let (_root, folder, hub) = compose_review_fixture("abcd\nefgh\nijkl\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.field = super::Field::Body;
+            view
+        });
+        view.update(cx, |view, cx| {
+            view.registers.unnamed = Some(Register::Characterwise("ZZ".into()));
+            assert!(view.register_key("v", cx));
+            view.visual_key("l");
+            assert!(view.register_key("p", cx));
+            assert_eq!(view.editor.lines[0], "ZZcd");
+            assert_eq!(
+                view.registers.unnamed,
+                Some(Register::Characterwise("ab".into()))
+            );
+            view.normal_key("j", None);
+            assert!(view.register_key("V", cx));
+            assert!(view.register_key("P", cx));
+            assert_eq!(view.editor.lines[1], "ab");
+            assert_eq!(
+                view.registers.unnamed,
+                Some(Register::Characterwise("ab".into()))
+            );
+        });
     }
 
     #[test]

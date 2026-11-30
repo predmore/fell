@@ -847,6 +847,16 @@ impl LinuxClient for WaylandClient {
         self.0.borrow_mut().clipboard.read()
     }
 
+    fn clipboard_checkpoint(&self) -> crate::ClipboardCheckpoint {
+        let mut state = self.0.borrow_mut();
+        let executor = state.common.background_executor.clone();
+        state.clipboard.checkpoint(&executor)
+    }
+
+    fn clipboard_matches(&self, checkpoint: &crate::ClipboardCheckpoint) -> bool {
+        self.0.borrow_mut().clipboard.matches(checkpoint)
+    }
+
     fn read_html_from_clipboard(&self, limit: usize) -> Option<String> {
         self.0.borrow_mut().clipboard.read_html(limit)
     }

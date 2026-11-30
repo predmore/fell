@@ -70,6 +70,12 @@ pub trait LinuxClient {
     fn write_to_clipboard(&self, item: ClipboardItem);
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+    fn clipboard_checkpoint(&self) -> crate::ClipboardCheckpoint {
+        crate::ClipboardCheckpoint::ready(None, self.read_from_clipboard())
+    }
+    fn clipboard_matches(&self, checkpoint: &crate::ClipboardCheckpoint) -> bool {
+        checkpoint.matches_item(&self.read_from_clipboard())
+    }
     /// Fell patch: see `App::read_html_from_clipboard`.
     fn read_html_from_clipboard(&self, _limit: usize) -> Option<String> {
         None
@@ -591,6 +597,14 @@ impl<P: LinuxClient + 'static> Platform for P {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.read_from_clipboard()
+    }
+
+    fn clipboard_checkpoint(&self) -> crate::ClipboardCheckpoint {
+        self.clipboard_checkpoint()
+    }
+
+    fn clipboard_matches(&self, checkpoint: &crate::ClipboardCheckpoint) -> bool {
+        self.clipboard_matches(checkpoint)
     }
 
     fn read_html_from_clipboard(&self, limit: usize) -> Option<String> {
