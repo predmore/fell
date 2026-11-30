@@ -2636,12 +2636,22 @@ fn image_dimension(element: &scraper::node::Element, name: &str) -> Option<u32> 
     (value.is_finite() && value > 0.).then(|| value.round().max(1.) as u32)
 }
 
+/// The text under `node` as written, line breaks included. Script and
+/// style contents are code for a browser, never text to show.
 fn raw_text(node: ego_tree::NodeRef<'_, Node>) -> String {
     let mut out = String::new();
-    for node in node.descendants() {
-        match node.value() {
-            Node::Text(text) => out.push_str(text.deref()),
-            Node::Element(element) if element.name() == "br" => out.push('\n'),
+    let mut skipping = None;
+    for edge in node.traverse() {
+        match edge {
+            ego_tree::iter::Edge::Open(node) if skipping.is_none() => match node.value() {
+                Node::Text(text) => out.push_str(text.deref()),
+                Node::Element(element) if element.name() == "br" => out.push('\n'),
+                Node::Element(element) if matches!(element.name(), "script" | "style") => {
+                    skipping = Some(node.id());
+                }
+                _ => {}
+            },
+            ego_tree::iter::Edge::Close(node) if skipping == Some(node.id()) => skipping = None,
             _ => {}
         }
     }

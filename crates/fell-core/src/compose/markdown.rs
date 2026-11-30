@@ -126,12 +126,24 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                     .map(|line| format!("> {line}"))
                     .collect::<Vec<_>>()
                     .join("\n"),
-                Block::Code { text, .. } => format!("```\n{}\n```", text.trim_end_matches('\n')),
+                Block::Code { text, .. } => {
+                    let text = text.trim_end_matches('\n');
+                    // A line starting with a fence would close a plain one.
+                    if text.split('\n').any(|line| line.starts_with("```")) {
+                        verbatim_markdown(text).trim_end_matches('\n').to_string()
+                    } else {
+                        format!("```\n{text}\n```")
+                    }
+                }
                 Block::Image { source, alt } => markdown_image(source, alt),
                 Block::Small { blocks } | Block::ReplyHeader { blocks } => {
                     document_to_markdown(blocks)
                 }
-                Block::Table { .. } => StyledDocument::blocks_text(std::slice::from_ref(block)),
+                Block::Table { .. } => StyledDocument::blocks_text(std::slice::from_ref(block))
+                    .split('\n')
+                    .map(escape_markdown)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 Block::ThematicBreak => return None,
             };
             (!text.trim().is_empty()).then_some(text)
@@ -164,6 +176,7 @@ fn markdown_inlines(inlines: &[fell_render::Inline]) -> String {
             Inline::Code(value) if !value.contains('`') => text.push_str(&format!("`{value}`")),
             Inline::Code(value) => text.push_str(&escape_markdown(value)),
             Inline::Link { href, children } => {
+                escape_trailing_bang(&mut text);
                 let label = StyledDocument::blocks_text(&[fell_render::Block::Paragraph {
                     inlines: children.clone(),
                 }]);
@@ -173,7 +186,10 @@ fn markdown_inlines(inlines: &[fell_render::Inline]) -> String {
                     markdown_url(href)
                 ));
             }
-            Inline::Image { alt, source } => text.push_str(&markdown_image(source, alt)),
+            Inline::Image { alt, source } => {
+                escape_trailing_bang(&mut text);
+                text.push_str(&markdown_image(source, alt));
+            }
             Inline::LineBreak => text.push(' '),
         }
     }
@@ -215,8 +231,15 @@ fn escape_markdown(text: &str) -> String {
 fn markdown_escape(ch: char) -> bool {
     matches!(
         ch,
-        '\\' | '*' | '_' | '`' | '[' | ']' | '#' | '>' | '-' | '+' | '.'
+        '\\' | '*' | '_' | '`' | '[' | ']' | '#' | '>' | '-' | '+' | '.' | '!'
     )
+}
+
+/// Text ending in `!` before a link would read as an image reference.
+fn escape_trailing_bang(text: &mut String) {
+    if text.ends_with('!') {
+        text.insert(text.len() - 1, '\\');
+    }
 }
 
 fn markdown_url(url: &str) -> String {

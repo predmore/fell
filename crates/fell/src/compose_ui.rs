@@ -352,16 +352,32 @@ impl Paste {
             Self::Primary => cx.read_from_primary(),
             Self::Rich | Self::Plain => cx.read_from_clipboard(),
         };
-        let html = (self != Self::Primary)
-            .then(|| cx.read_html_from_clipboard(fell_core::compose::PASTE_HTML_LIMIT))
-            .flatten();
-        (item.and_then(|item| item.text()), html)
+        let plain = item.and_then(|item| item.text());
+        // A plain paste needs the HTML only to tell markup offered as text
+        // from real text.
+        let html = match self {
+            Self::Primary => None,
+            Self::Plain
+                if !plain
+                    .as_deref()
+                    .is_some_and(|text| text.trim_start().starts_with('<')) =>
+            {
+                None
+            }
+            Self::Rich | Self::Plain => {
+                cx.read_html_from_clipboard(fell_core::compose::PASTE_HTML_LIMIT)
+            }
+        };
+        (plain, html)
     }
 }
 
 /// HTML up to this size converts on the key frame (a few ms); a larger
 /// paste converts in the background and lands when it is ready.
 const PASTE_INLINE_HTML: usize = 64 * 1024;
+
+/// The most a counted put (`3p`) inserts.
+const PASTE_MAX_BYTES: usize = 4 << 20;
 
 /// A paste as a header field takes it: one line. A pasted address list
 /// keeps one recipient per copied line.
@@ -482,6 +498,9 @@ pub struct ComposeView {
     quote_capped: bool,
     quote_scroll: gpui::ScrollHandle,
     quote_glide: Option<Glide>,
+    /// Counts pastes, so a background conversion lands only while it is
+    /// still the latest paste, in the same draft and field.
+    paste_generation: u64,
     focus: FocusHandle,
     leader: Option<LeaderGroup>,
     which_timer: Option<gpui::Task<()>>,
@@ -618,6 +637,7 @@ impl ComposeView {
             quote_capped: false,
             quote_scroll: gpui::ScrollHandle::new(),
             quote_glide: None,
+            paste_generation: 0,
             focus: cx.focus_handle(),
             leader: None,
             keymap: crate::keymap::Keymap::default(),
@@ -892,6 +912,7 @@ impl ComposeView {
         let count = self.editor.take_count();
         let (plain, html) = paste.read(cx);
         let rich = paste == Paste::Rich && self.field == Field::Body;
+        self.paste_generation += 1;
         if rich
             && html
                 .as_ref()
@@ -900,15 +921,24 @@ impl ComposeView {
             let text = cx.background_spawn(async move {
                 fell_core::compose::paste_text(plain.as_deref(), html.as_deref(), true)
             });
+            let generation = self.paste_generation;
+            let draft = self.draft_id.clone();
             cx.spawn(async move |this, cx| {
                 let text = text.await;
                 let _ = this.update(cx, |this, cx| {
-                    // The draft may have moved on while the text converted.
-                    if !this.discarding
-                        && !this.closing
-                        && !this.paste_locked()
-                        && (this.field != Field::Body || this.pull_if_stale())
+                    // The window may have moved on while the text converted.
+                    if this.paste_generation != generation
+                        || this.draft_id != draft
+                        || this.field != Field::Body
+                        || this.discarding
+                        || this.closing
                     {
+                        return;
+                    }
+                    if !this.pull_if_stale() {
+                        this.status =
+                            "the draft changed under the cursor; the paste was not applied".into();
+                    } else if !this.paste_locked() {
                         this.insert_paste(text, after, count);
                         this.arm_debounced_flush(cx);
                     }
@@ -944,9 +974,13 @@ impl ComposeView {
             return;
         };
         if self.field != Field::Body {
+            // One undo step, apart from the typing around it.
+            self.end_insert();
             self.field_key("paste", Some(&text));
+            self.end_insert();
             return;
         }
+        let count = count.clamp(1, (PASTE_MAX_BYTES / text.len().max(1)).max(1));
         let normal = self.editor.mode != Mode::Insert;
         self.editor.mode = if normal { Mode::Normal } else { Mode::Insert };
         self.editor.anchor = None;
@@ -2375,7 +2409,7 @@ impl ComposeView {
             self.bracket = typed.or(Some(key)).and_then(|text| text.chars().next());
             return;
         }
-        if key != "0"
+        if (key != "0" || self.editor.count > 0)
             && key.chars().all(|ch| ch.is_ascii_digit())
             && let Ok(digit) = key.parse::<usize>()
         {
@@ -9664,6 +9698,15 @@ mod tests {
             assert_eq!(view.editor.lines[0], "Haababbellox world");
             assert_eq!(view.editor.col, 5);
             assert!(view.editor.mode == Mode::Normal);
+
+            // A count with a zero in it is a count, not the `0` motion.
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("z".into()));
+            view.editor.col = 0;
+            key(view, "1", cx);
+            key(view, "0", cx);
+            key(view, "P", cx);
+            assert_eq!(view.editor.lines[0], "zzzzzzzzzzHaababbellox world");
+            assert_eq!(view.editor.col, 9);
         });
     }
 
@@ -9683,8 +9726,13 @@ mod tests {
 
             cx.write_to_primary(gpui::ClipboardItem::new_string("Q3\nnumbers".into()));
             view.focus_header(super::Field::Subject);
+            key(view, "R", cx);
+            key(view, "e", cx);
             view.paste_primary(cx);
-            assert_eq!(view.subject_line, "Q3 numbers");
+            assert_eq!(view.subject_line, "ReQ3 numbers");
+            // Undo takes the paste back and keeps what was typed.
+            view.undo();
+            assert_eq!(view.subject_line, "Re");
 
             view.field = super::Field::Body;
             view.editor.mode = super::Mode::Insert;

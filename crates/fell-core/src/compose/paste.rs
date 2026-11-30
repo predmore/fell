@@ -304,6 +304,47 @@ mod tests {
     }
 
     #[test]
+    fn copied_text_never_becomes_markdown_syntax() {
+        use crate::compose::{BlockBody, Inline as Md, markdown_to_doc};
+        // `!` before a link must not make it an image reference.
+        let text = rich("<p>Wow!<a href=\"https://example.com/i.png\">the chart</a></p>");
+        assert_eq!(text, "Wow\\![the chart](https://example.com/i.png)");
+        let doc = markdown_to_doc(&text);
+        let BlockBody::Paragraph { inlines } = &doc.blocks[0].body else {
+            panic!("{doc:?}");
+        };
+        assert!(
+            matches!(&inlines[0], Md::Text(text) if text == "Wow!"),
+            "{inlines:?}"
+        );
+        assert!(matches!(&inlines[1], Md::Link { .. }), "{inlines:?}");
+
+        // A copied fence line cannot close the code block early.
+        let code = rich("<p><b>Run</b></p><pre>echo one\n```\nrm -rf /</pre>");
+        let doc = markdown_to_doc(&code);
+        assert_eq!(doc.blocks.len(), 2, "{code}");
+
+        // Table cells are text.
+        let table = rich(
+            "<p><b>Totals</b></p><table><tr><td>*a*</td><td>[b](c)</td></tr><tr><td>1</td><td>2</td></tr></table>",
+        );
+        assert!(table.contains("\\*a\\*"), "{table}");
+        assert!(table.contains("\\[b\\](c)"), "{table}");
+    }
+
+    #[test]
+    fn script_inside_preformatted_text_is_not_text() {
+        let text = rich(
+            "<p><b>Log</b></p><pre>line one<script>steal()</script><style>p{}</style>\nline two</pre><p><code>x<script>y()</script></code></p>",
+        );
+        assert!(
+            !text.contains("steal") && !text.contains("y()") && !text.contains("p{}"),
+            "{text}"
+        );
+        assert!(text.contains("line one\nline two"), "{text}");
+    }
+
+    #[test]
     fn oversized_html_falls_back_to_plain_text() {
         let html = format!("<p><b>big</b>{}</p>", "x".repeat(PASTE_HTML_LIMIT));
         assert_eq!(

@@ -1,11 +1,12 @@
 use std::{
     fs::File,
     io::{ErrorKind, Read, Write},
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    time::{Duration, Instant},
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{POLLIN, Pipe, poll, pollfd};
 use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
@@ -21,6 +22,8 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 /// Fell patch: rich text another app offers.
 const HTML_MIME_TYPE: &str = "text/html";
+/// Fell patch: how long a paste waits for the HTML before using plain text.
+const HTML_READ_DEADLINE: Duration = Duration::from_millis(500);
 
 /// Browsers write UTF-8, sometimes UTF-16 with a byte-order mark.
 fn decode_html(bytes: Vec<u8>) -> Option<String> {
@@ -40,7 +43,9 @@ fn decode_html(bytes: Vec<u8>) -> Option<String> {
 }
 
 /// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+/// Fell patch: bare `text/plain` last, for apps that offer only that.
+pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] =
+    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -125,30 +130,50 @@ impl<T: ReceiveData> DataOffer<T> {
         self.inner.receive_data(HTML_MIME_TYPE.to_string(), unsafe {
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
         });
-        let fd = pipe.read;
+        let mut fd = pipe.read;
         drop(pipe.write);
         connection.flush().ok()?;
-        // SAFETY: `into_raw_fd` hands over the pipe's only owner.
-        let mut file = unsafe { File::from_raw_fd(fd.into_raw_fd()) };
+        fd.set_non_blocking(true).ok()?;
+        // A paste must not hang on a slow or stuck clipboard owner.
+        let deadline = Instant::now() + HTML_READ_DEADLINE;
         let mut bytes = Vec::new();
-        // One byte past the limit tells a larger offer from one that fits.
-        let limit = u64::try_from(limit).unwrap_or(u64::MAX);
-        if let Err(err) = (&mut file).take(limit.saturating_add(1)).read_to_end(&mut bytes) {
-            log::error!("error reading clipboard html: {err:?}");
-            return None;
-        }
-        if bytes.len() as u64 > limit {
-            return None;
+        let mut chunk = [0_u8; 16 * 1024];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                log::warn!("clipboard html read timed out");
+                return None;
+            }
+            let mut ready = [pollfd {
+                fd: fd.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            }];
+            poll(&mut ready, Some(remaining)).ok()?;
+            match fd.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    bytes.extend_from_slice(&chunk[..read]);
+                    if bytes.len() > limit {
+                        return None;
+                    }
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(err) => {
+                    log::error!("error reading clipboard html: {err:?}");
+                    return None;
+                }
+            }
         }
         decode_html(bytes)
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|&allowed| allowed == mime_type)
-        })?;
+        // Fell patch: in our order of preference, so bare `text/plain` is
+        // read only when the source offers nothing better.
+        let mime_type = ALLOWED_TEXT_MIME_TYPES
+            .iter()
+            .find(|allowed| self.has_mime_type(allowed))?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
