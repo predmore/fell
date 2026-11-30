@@ -3,6 +3,7 @@
 mod accounts;
 mod activity;
 mod agent_notes;
+mod agent_panel;
 mod agents;
 mod all_inboxes;
 mod attachment_actions;
@@ -51,6 +52,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use fell_core::actions::LabelUndoTarget;
 use fell_core::compose::{DraftSummary, ReplyKind};
 
+use crate::agent_layout;
 use crate::attachments::{self, Download, Fetcher, Request as AttachmentRequest};
 use crate::compose_launch::ComposeLaunch;
 use crate::compose_ui::ComposeView;
@@ -877,6 +879,8 @@ struct Inbox {
     reveal_attachment: bool,
     forwarding_attachments: bool,
     note_view: agent_notes::NoteView,
+    /// The agent panel's harnesses and drawing state.
+    agent: agent_panel::AgentView,
     conv_note_slot: bool,
     instant_conversation_scroll: bool,
     reader_column_settle: ColumnSettle,
@@ -1194,6 +1198,7 @@ impl Inbox {
             reveal_attachment: false,
             forwarding_attachments: false,
             note_view: agent_notes::NoteView::default(),
+            agent: agent_panel::AgentView::default(),
             conv_note_slot: false,
             instant_conversation_scroll: false,
             reader_column_settle: ColumnSettle::default(),
@@ -5605,6 +5610,10 @@ impl Inbox {
             window.defer(cx, |window, cx| window.draw(cx).clear());
             return;
         }
+        if self.agent_panel_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.reader_selection_key(event, window, cx) {
             cx.stop_propagation();
             return;
@@ -6840,7 +6849,25 @@ impl Render for Inbox {
         let previous_reading = self.motion.reading_target();
         self.frame_now = now;
         self.reader_selection.frame_started();
-        let width = f32::from(window.viewport_size().width);
+        let window_width = f32::from(window.viewport_size().width);
+        // The agent panel takes its slot first; the mail panes lay out in
+        // what's left, as in a narrower window.
+        self.observe_agent_panel(now, cx);
+        let agent_arrangement =
+            self.agent_arrangement(window_width, list_width(window_width, self.split));
+        let agent_panel =
+            self.agent_panel_element(agent_arrangement, window_width, now, window, cx);
+        // Beside the mail panes the panel takes its slot; alone, or while it
+        // fades out, it lies over them.
+        let agent_beside = agent_arrangement.panel_visible()
+            && !matches!(agent_arrangement, agent_layout::Arrangement::AgentOnly);
+        let width = match &agent_panel {
+            Some((slot, _)) if agent_beside => (window_width - slot).max(0.0),
+            _ => window_width,
+        };
+        if self.agent_animating(now) {
+            window.request_animation_frame();
+        }
         let panes = present::visible_panes(width, self.session.pane, self.session.full_width);
         let picker_exiting = self.motion.motion.enabled()
             && self.session.search.is_none()
@@ -6910,7 +6937,12 @@ impl Render for Inbox {
             });
         }
         self.session.attachment_retry_notice = self.focused_attachment_retry_notice();
-        let list_width = list_width(width, self.split);
+        // Beside the panel, the list keeps the width it has without it.
+        let list_width = if matches!(agent_arrangement, agent_layout::Arrangement::Three { .. }) {
+            list_width(window_width, self.split).min((width - 400.0).max(280.0))
+        } else {
+            list_width(width, self.split)
+        };
         let split_width = if panes.1 && width >= present::NARROW_WIDTH {
             list_width + SPLITTER_PX
         } else {
@@ -7767,6 +7799,7 @@ impl Render for Inbox {
             .motion
             .list_glide
             .map(|glide| glide.landing_opacity(now));
+        let agent_mark = self.agent_mark(&theme, cx);
         let root = shell(
             theme,
             &self.session,
@@ -7834,6 +7867,10 @@ impl Render for Inbox {
             list_scroll,
             conv_scroll,
             focus,
+            (
+                agent_panel.map(|(_, element)| (!agent_beside, element)),
+                agent_mark,
+            ),
             window,
             cx,
         )
@@ -8248,6 +8285,9 @@ fn shell(
     list_scroll: UniformListScrollHandle,
     conv_scroll: ScrollHandle,
     focus: FocusHandle,
+    // The agent panel, and whether it lies over the mail panes (alone, or
+    // fading out) instead of beside them.
+    (agent_panel, agent_mark): (Option<(bool, gpui::AnyElement)>, gpui::AnyElement),
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -8378,6 +8418,13 @@ fn shell(
             {
                 inbox.recipient_click = None;
             }
+            if inbox.agent.dragging {
+                let width = f32::from(window.viewport_size().width).max(1.0);
+                let list = self::list_width(width, inbox.split);
+                inbox.drag_agent_divider(f32::from(event.position.x), width, list);
+                cx.notify();
+                return;
+            }
             if !inbox.dragging {
                 return;
             }
@@ -8398,6 +8445,10 @@ fn shell(
             inbox.recipient_press(event, window, cx);
         }))
         .capture_any_mouse_up(cx.listener(|inbox, event: &MouseUpEvent, _, cx| {
+            if inbox.agent.dragging && event.button == MouseButton::Left {
+                inbox.agent.dragging = false;
+                cx.notify();
+            }
             if inbox.dragging && event.button == MouseButton::Left {
                 inbox.end_divider_drag(cx);
             }
@@ -8440,19 +8491,29 @@ fn shell(
             )
         })
         .child(
-            match &session.search {
-                Some(search) => search::header(&theme, search, session, width, window, cx),
-                None => header(
-                    &theme,
-                    session,
-                    (&folder, label.as_deref()),
-                    motion,
-                    now,
-                    (width, window),
-                    account_header,
-                ),
-            }
-            .opacity(account_blend.unwrap_or(1.)),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    match &session.search {
+                        Some(search) => search::header(&theme, search, session, width, window, cx),
+                        None => header(
+                            &theme,
+                            session,
+                            (&folder, label.as_deref()),
+                            motion,
+                            now,
+                            (width, window),
+                            account_header,
+                        ),
+                    }
+                    .flex_1()
+                    .min_w_0()
+                    .opacity(account_blend.unwrap_or(1.)),
+                )
+                // The agent mark ends whichever top line shows.
+                .child(agent_mark),
         )
         .children(recipient_popup)
         .children(selection_menu)
@@ -8595,6 +8656,22 @@ fn shell(
                                 cx,
                             )),
                     )
+                })
+                .when_some(agent_panel, |row, (over, panel)| {
+                    if over {
+                        row.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .flex()
+                                .flex_row()
+                                .child(panel),
+                        )
+                    } else {
+                        row.child(panel)
+                    }
                 }),
         )
         .child(

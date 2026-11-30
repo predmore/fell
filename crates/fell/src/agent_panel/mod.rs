@@ -13,7 +13,6 @@ use crate::model::agents::Control;
 pub use prompt::{Edit, Mode, Prompt};
 pub use session::{CardOutcome, Chip, Follow, HostState, Item, Notice, Session};
 
-
 /// Cards and scope rows take keys and clicks only after the cursor (or the
 /// pointer) has rested on them this long.
 pub const ARMING: Duration = Duration::from_millis(500);
@@ -97,6 +96,8 @@ pub enum Effect {
     /// `Enter` on a stopped or not-started card: show or hide stderr.
     ToggleStderr,
     ChooseHarness(usize),
+    /// Back to the harness list from a harness that can't start.
+    ChooseAnother,
     OpenHarnessSettings,
     /// Leave the panel for the conversation (`h`).
     LeaveLeft,
@@ -294,6 +295,48 @@ impl Panel {
             Cursor::State => self.state_cursor() == Some(Cursor::State),
             Cursor::Harness(_) => self.session().is_none(),
         }
+    }
+
+    /// A click on a transcript item: the cursor goes there, and a click
+    /// expands what `Enter` would.
+    pub fn click_item(&mut self, index: usize, now: Instant) {
+        if !self.valid(Cursor::Item(index)) {
+            return;
+        }
+        self.prompt.normal_mode();
+        self.place(Cursor::Item(index), now);
+        self.expand(index);
+    }
+
+    /// A click in the prompt: the caret and insert mode.
+    pub fn focus_prompt_insert(&mut self) {
+        if self.has_prompt() {
+            self.cursor = Some(Cursor::Prompt);
+            self.prompt.insert_mode();
+        }
+    }
+
+    /// The send button.
+    pub fn send_click(&mut self, context: &Context) -> Vec<Effect> {
+        self.send(context, false)
+    }
+
+    /// A click on a permission option, already armed by the view.
+    pub fn answer_click(
+        &mut self,
+        id: PermissionId,
+        option: OptionId,
+        now: Instant,
+    ) -> Vec<Effect> {
+        self.answer(id, Some(option), now)
+    }
+
+    /// Back to the harness list: the account's session goes, transcript
+    /// and all, since it never started.
+    pub fn drop_session(&mut self, now: Instant) {
+        let account = self.account.clone();
+        self.sessions.retain(|session| session.account != account);
+        self.place(Cursor::Harness(0), now);
     }
 
     /// `Space a g` or a click on the header's scopes.
@@ -752,6 +795,9 @@ impl Panel {
             (_, "y") => Outcome::one(Effect::CopyState),
             (HostState::Stopped { .. } | HostState::NotStarted, "enter") => {
                 Outcome::one(Effect::ToggleStderr)
+            }
+            (HostState::NotInstalled { .. } | HostState::Failed(_), "enter") => {
+                Outcome::one(Effect::ChooseAnother)
             }
             (_, "r") => Outcome::one(Effect::Start),
             (_, "j") if self.has_prompt() => {

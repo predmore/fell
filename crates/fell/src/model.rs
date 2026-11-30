@@ -3084,6 +3084,25 @@ impl Session {
         }
     }
 
+    /// `h` in the panel: the conversation, as `Alt-h`.
+    pub fn agent_leave_left(&mut self) -> Step {
+        let mut step = Step::default();
+        self.agent_pane_move(Action::FocusPaneLeft, &mut step);
+        step
+    }
+
+    /// A thread a tool line names: open it in the conversation pane, as a
+    /// search hit opens. Focus stays in the panel.
+    pub fn open_thread_from_agent(&mut self, id: &str) -> Option<Step> {
+        if !self.select_if_present(id) {
+            return None;
+        }
+        let mut step = Step::default();
+        self.pane = Pane::Conversation;
+        self.opened(&mut step);
+        Some(step)
+    }
+
     /// The pane keys with the panel open: list, conversation, panel.
     fn agent_pane_move(&mut self, action: Action, step: &mut Step) {
         use crate::agent_layout::{Focus, pane_cycle, pane_move};

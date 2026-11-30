@@ -28,10 +28,10 @@ pub enum Focus {
     Agent,
 }
 
-/// One pane full width, from `z`.
+/// One pane full width, from `z` in the panel. (`z` in the mail panes is
+/// the session's own `full_width`.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Full {
-    Conversation,
     Agent,
 }
 
@@ -140,10 +140,8 @@ pub fn arrange(input: &Input) -> Arrangement {
     if !input.open {
         return Arrangement::Mail;
     }
-    match input.full {
-        Some(Full::Agent) => return Arrangement::AgentOnly,
-        Some(Full::Conversation) => return Arrangement::ListConversation,
-        None => {}
+    if input.full == Some(Full::Agent) {
+        return Arrangement::AgentOnly;
     }
     if width < NARROW_WIDTH {
         return if input.focus == Focus::Agent {
@@ -345,8 +343,6 @@ mod tests {
         let mut full = input(1600.0);
         full.full = Some(Full::Agent);
         assert_eq!(arrange(&full), Arrangement::AgentOnly);
-        full.full = Some(Full::Conversation);
-        assert_eq!(arrange(&full), Arrangement::ListConversation);
     }
 
     #[test]

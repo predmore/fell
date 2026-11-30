@@ -29,6 +29,12 @@ pub enum HostState {
         status: ExitInfo,
         stderr: String,
     },
+    /// The harness's command isn't there; how to install it.
+    NotInstalled {
+        hint: String,
+    },
+    /// `agents.toml` names something Fell won't launch.
+    Failed(String),
 }
 
 impl HostState {
@@ -48,10 +54,6 @@ pub enum Chip {
         ids: Vec<String>,
         subjects: Vec<String>,
     },
-    Draft {
-        id: String,
-        subject: String,
-    },
 }
 
 impl Chip {
@@ -59,7 +61,6 @@ impl Chip {
         match self {
             Self::Thread { subject, .. } => subject.clone(),
             Self::Threads { ids, .. } => format!("{} threads", ids.len()),
-            Self::Draft { subject, .. } => format!("Draft · {subject}"),
         }
     }
 }
@@ -155,13 +156,14 @@ impl PermissionCard {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
     NewSession,
-    NextHarness(String),
     TurnCancelled,
     TurnFailed(String),
     Stopped { label: String, status: ExitInfo },
     Error(String),
 }
 
+/// Items stay in one vector; a few large ones aren't worth a box each.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User {
@@ -440,10 +442,7 @@ impl Session {
             }
             HostEvent::Error(error) => match error {
                 HostError::NotFound(_) | HostError::NotExecutable(_) => {
-                    self.state = HostState::Stopped {
-                        status: ExitInfo::Unknown,
-                        stderr: error.to_string(),
-                    };
+                    self.state = HostState::Failed(error.to_string());
                 }
                 other => self.push_notice(Notice::Error(other.to_string())),
             },
