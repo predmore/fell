@@ -370,8 +370,9 @@ impl Inbox {
             .reader_selection
             .start_visual_as(&message.id, viewport, start);
         // Selecting text ends a range of conversations: one visual mode at
-        // a time, so `e` cannot act on a range left armed.
-        if started {
+        // a time, so `e` cannot act on a range left armed. A start still
+        // waiting for its text ends it once it lands.
+        if self.reader_selection.visual().is_some() {
             self.session.visual = false;
         }
         // A line the viewport cuts into, or a message scrolled out of view:
@@ -392,10 +393,11 @@ impl Inbox {
     pub(super) fn update_reader_visual(&mut self, cx: &mut Context<Self>) {
         // A `v` that waited for its text started on the last frame: glide
         // its line into view, as a motion does.
-        if self.reader_selection.take_visual_reveal()
-            && let Some(line) = self.reader_selection.head_line()
-        {
-            self.reveal_reader_line(line);
+        if self.reader_selection.take_visual_reveal() {
+            self.session.visual = false;
+            if let Some(line) = self.reader_selection.head_line() {
+                self.reveal_reader_line(line);
+            }
             cx.notify();
         }
         let reader_has_keys =
