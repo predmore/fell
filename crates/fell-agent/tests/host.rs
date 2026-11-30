@@ -639,9 +639,11 @@ fn queues_prompts_before_start_and_during_a_turn() {
                 prompts[0]["prompt"],
                 json!([{"type": "text", "text": RULES}, {"type": "text", "text": "one"}]),
             );
+            // The first turn failed, so it may never have reached the
+            // harness's history: the rules lead the next prompt too.
             assert_eq!(
                 prompts[1]["prompt"],
-                json!([{"type": "text", "text": "two"}])
+                json!([{"type": "text", "text": RULES}, {"type": "text", "text": "two"}])
             );
             clean_exit(&mut host, &mut events);
         },

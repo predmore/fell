@@ -177,7 +177,7 @@ enum ConnectionEnd {
 }
 
 impl ConnectionEnd {
-    fn classify(
+    async fn classify(
         result: sdk::Result<ConnectionOutcome>,
         process: &ChildProcess,
         transport_failed: &AtomicBool,
@@ -189,7 +189,10 @@ impl ConnectionEnd {
             Err(error)
                 if transport_failed.load(Relaxed) || sdk::is_connection_terminated(&error) =>
             {
-                match process.has_exited() {
+                // A dead harness breaks the pipe before the supervisor has
+                // swept and exited, so give it a moment: a crash mid-write
+                // is a crash, not a protocol error.
+                match process.exits_within(DRAIN_GRACE).await {
                     Ok(true) => Self::Closed,
                     Ok(false) => Self::Protocol(acp::error_text(error)),
                     Err(error) => Self::Process(error),
@@ -211,7 +214,7 @@ async fn supervise(
     let mut exited = pin!(process.exited().fuse());
     futures::select_biased! {
         _ = stop => ConnectionEnd::Shutdown,
-        result = connection => ConnectionEnd::classify(result, process, transport_failed),
+        result = connection => ConnectionEnd::classify(result, process, transport_failed).await,
         status = exited => {
             if let Err(error) = status.and_then(|()| process.cleanup_group()) {
                 return ConnectionEnd::Process(error);
@@ -220,7 +223,7 @@ async fn supervise(
             // has already closed any inherited pipe ends in its tree.
             futures::select_biased! {
                 _ = stop => ConnectionEnd::Shutdown,
-                result = connection => ConnectionEnd::classify(result, process, transport_failed),
+                result = connection => ConnectionEnd::classify(result, process, transport_failed).await,
                 _ = Timer::after(DRAIN_GRACE).fuse() => ConnectionEnd::Closed,
             }
         }
@@ -486,7 +489,11 @@ mod tests {
         let result = Err(sdk::Error::into_internal_error(io::Error::from(
             io::ErrorKind::BrokenPipe,
         )));
-        let end = ConnectionEnd::classify(result, &process, &AtomicBool::new(true));
+        let end = async_io::block_on(ConnectionEnd::classify(
+            result,
+            &process,
+            &AtomicBool::new(true),
+        ));
         assert!(matches!(end, ConnectionEnd::Closed));
         assert_eq!(
             async_io::block_on(process.shutdown()).unwrap().code(),

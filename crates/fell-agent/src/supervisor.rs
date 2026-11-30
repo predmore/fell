@@ -71,9 +71,25 @@ pub(crate) fn spawn_supervisor(
                 3u32,
                 u32::MAX,
                 libc::CLOSE_RANGE_CLOEXEC,
-            ) < 0
+            ) == 0
             {
+                return Ok(());
+            }
+            // Before Linux 5.11, or under a seccomp profile that predates
+            // close_range: mark each descriptor close-on-exec instead.
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            let end = limit.rlim_cur.min(65_536) as libc::c_int;
+            for fd in 3..end {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
             }
             Ok(())
         });

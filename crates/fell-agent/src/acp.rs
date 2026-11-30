@@ -552,7 +552,11 @@ async fn run_turns(
     state: ConnectionState,
     rules: String,
 ) -> sdk::Result<()> {
-    let mut first_prompt_rules = Some(rules);
+    // The rules lead each prompt until one ends normally: a first turn
+    // that errors or is cancelled may never reach the harness's history, and
+    // for a harness with no system prompt and a user's working folder this
+    // block is the only way the rules arrive. Sending them twice is harmless.
+    let mut rules_pending = true;
     let mut prompt_call: PendingCall<wire::PromptResponse> = Fuse::terminated();
     let mut mode_call: PendingCall<ModeId> = Fuse::terminated();
     let mut closed = pin!(cx.incoming_closed().fuse());
@@ -573,7 +577,7 @@ async fn run_turns(
                 state.start_turn(turn);
                 let request = wire::PromptRequest::new(
                     session_id.clone(),
-                    prompt_blocks(prompt, first_prompt_rules.take()),
+                    prompt_blocks(prompt, rules_pending.then(|| rules.clone())),
                 );
                 prompt_call = cx.send_request(request).block_task().boxed().fuse();
             }
@@ -598,6 +602,9 @@ async fn run_turns(
                     Err(error) if error.code == sdk::ErrorCode::REQUEST_CANCELLED => TurnEndReason::Cancelled,
                     Err(error) => TurnEndReason::Error(error_text(error)),
                 };
+                if !matches!(reason, TurnEndReason::Cancelled | TurnEndReason::Error(_)) {
+                    rules_pending = false;
+                }
                 state.finish_turn(reason);
             }
             result = mode_call => match result {
