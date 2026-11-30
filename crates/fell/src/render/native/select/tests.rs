@@ -1690,6 +1690,141 @@ fn a_reply_keeps_literal_quote_markers_as_text() {
             text: "Said.".into()
         }
     );
+    let (_, blocks) = state.reply_excerpt().unwrap();
+    assert!(matches!(
+        &blocks[0],
+        QuoteBlock::Code { depth: 0, text } if text == "> threshold\n    next"
+    ));
+}
+
+#[test]
+fn selected_table_cells_keep_empty_slots_without_copying_unselected_text() {
+    let cell = |row, column| TextCtx {
+        cell: Some((1, row, column)),
+        table_columns: 3,
+        ..TextCtx::default()
+    };
+    let pieces = [
+        piece("Name", 0..4, cell(0, 0)),
+        piece("Qty", 0..3, cell(0, 2)),
+        piece("Rope", 1..4, cell(1, 0)),
+        piece("Nails", 0..5, cell(3, 0)),
+    ];
+    let blocks = selection_blocks(&pieces);
+    let [
+        QuoteBlock::Table {
+            depth: 0,
+            header: true,
+            rows,
+            ..
+        },
+    ] = blocks.as_slice()
+    else {
+        panic!("expected one selected table");
+    };
+    assert_eq!(
+        rows,
+        &[
+            vec!["Name", "", "Qty"],
+            vec!["ope", "", ""],
+            vec![],
+            vec!["Nails", "", ""],
+        ]
+    );
+}
+
+#[test]
+fn a_reply_to_a_selected_total_row_keeps_the_amount_under_price() {
+    let store = fell_core::Store::open_in_memory().unwrap();
+    let account = crate::fixtures::fixture_account();
+    crate::fixtures::seed_if_empty(&store, &account).unwrap();
+    let parent = store
+        .message(&account.id, &fell_core::MessageId::new("rows@fell.test"))
+        .unwrap()
+        .unwrap();
+    for (tag, has_header) in [("th", true), ("td", false)] {
+        let html = format!(
+            "<table><tr><{tag}>Item</{tag}><{tag}>Qty</{tag}><{tag}>Price</{tag}></tr>\
+             <tr><td colspan='2'>Total</td><td>$30</td></tr></table>"
+        );
+        let (_app, mut window, state) = reader(&html);
+        let leaves = leaf_bounds(&state);
+        let (first, last) = (leaves[0], *leaves.last().unwrap());
+        drag(
+            &mut window,
+            point(first.left(), first.top() + px(1.)),
+            point(last.right(), last.bottom() - px(2.)),
+        );
+        let (lines, blocks) = state.reply_excerpt().unwrap();
+        assert!(matches!(
+            blocks.as_slice(),
+            [QuoteBlock::Table { header, rows, colspans, .. }]
+                if *header == has_header
+                    && rows == &[vec!["Item", "Qty", "Price"], vec!["Total", "$30"]]
+                    && colspans == &[vec![], vec![2]]
+        ));
+        let mut reply = fell_core::compose::ReplyParts::default();
+        reply.set_quote_excerpt(&parent, 0, &lines, &blocks);
+        assert!(
+            reply
+                .quote_html
+                .contains(r#"<tr><td colspan="2">Total</td><td>$30</td></tr>"#)
+        );
+    }
+}
+
+#[test]
+fn a_selection_from_a_table_into_one_list_item_keeps_the_marker() {
+    let cell = |column| TextCtx {
+        cell: Some((1, 0, column)),
+        table_columns: 2,
+        ..TextCtx::default()
+    };
+    let pieces = [
+        piece("Name", 0..4, cell(0)),
+        piece("Qty", 0..3, cell(1)),
+        piece(
+            "Order more",
+            0..10,
+            TextCtx {
+                list: 1,
+                marker: Some(Marker::Ordinal(ListLabelStyle::Decimal, 3)),
+                ..TextCtx::default()
+            },
+        ),
+    ];
+    assert!(matches!(
+        selection_blocks(&pieces).as_slice(),
+        [QuoteBlock::Table { .. }, QuoteBlock::Lines(lines)]
+            if lines.len() == 1 && lines[0].text == "3. Order more"
+    ));
+}
+
+#[test]
+fn selected_cells_keep_list_markers_and_join_leaves_like_plain_text() {
+    let cell = |column| TextCtx {
+        cell: Some((1, 1, column)),
+        table_columns: 2,
+        ..TextCtx::default()
+    };
+    let pieces = [
+        piece(
+            "Apple",
+            0..5,
+            TextCtx {
+                list: 1,
+                marker: Some(Marker::Ordinal(ListLabelStyle::Decimal, 1)),
+                ..cell(0)
+            },
+        ),
+        piece("pie", 0..3, cell(0)),
+        piece("2", 0..1, cell(1)),
+    ];
+    assert_eq!(plain_text(&pieces), "1. Apple pie\t2");
+    assert!(matches!(
+        selection_blocks(&pieces).as_slice(),
+        [QuoteBlock::Table { rows, .. }] if rows == &[vec!["1. Apple pie", "2"]]
+    ));
 }
 
 #[test]

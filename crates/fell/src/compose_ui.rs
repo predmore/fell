@@ -2415,7 +2415,9 @@ impl Render for ComposeView {
             .and_then(|theme| theme.ui_family.clone())
             .unwrap_or_else(|| "Liberation Sans".into());
         let wide = window.viewport_size().width > px(640.);
-        self.quote_capped = !wide && self.quote_open && stored_quote(&snap).is_some();
+        self.quote_capped = self.quote_open
+            && stored_quote(&snap).is_some()
+            && (!wide || snap.structured_quote.is_some());
         if !self.quote_capped {
             self.quote_glide = None;
         } else if let Some(glide) = self.quote_glide {
@@ -2610,13 +2612,8 @@ impl Render for ComposeView {
                     )
                     .child(body)
                     .children(
-                        self.quote_view(
-                            &snap,
-                            colors,
-                            (!wide).then(|| window.viewport_size().height * 0.3),
-                            cx,
-                        )
-                        .map(|quote| quote.flex_shrink_0()),
+                        self.quote_view(&snap, colors, window, cx)
+                            .map(|quote| quote.flex_shrink_0()),
                     )
                     .children(
                         self.preview
@@ -3026,7 +3023,7 @@ impl ComposeView {
         &self,
         snap: &Snapshot,
         colors: Palette,
-        narrow_height: Option<gpui::Pixels>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let html = stored_quote(snap)?;
@@ -3058,8 +3055,18 @@ impl ComposeView {
                 .look
                 .as_ref()
                 .and_then(|theme| theme.mono_family.as_deref());
-            let quote = render_doc(&html_to_doc(html), &self.folder, paint, colors);
-            block = block.child(if let Some(height) = narrow_height {
+            let quote = if let Some(document) = &snap.structured_quote {
+                render_structured_quote(document, window, paint, colors)
+            } else {
+                render_doc(&html_to_doc(html), &self.folder, paint, colors)
+            };
+            block = block.child(if self.quote_capped {
+                let fraction = if window.viewport_size().width > px(640.) {
+                    0.48
+                } else {
+                    0.3
+                };
+                let height = window.viewport_size().height * fraction;
                 let scroll = self.quote_scroll.clone();
                 div()
                     .relative()
@@ -3074,23 +3081,8 @@ impl ComposeView {
                             }))
                             .child(quote),
                     )
-                    .child(
-                        gpui::canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                if scroll.max_offset().height + scroll.offset().y > px(1.) {
-                                    window.paint_quad(gpui::fill(
-                                        bounds,
-                                        crate::theme::scroll_fade(colors.bg, false),
-                                    ));
-                                }
-                            },
-                        )
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(24.)),
+                    .children(
+                        [true, false].map(|top| quote_scroll_fade(scroll.clone(), colors.bg, top)),
                     )
             } else {
                 quote
@@ -5827,6 +5819,77 @@ fn render_doc(doc: &StyledDoc, folder: &Path, paint: Paint<'_>, colors: Palette)
     render_blocks(div(), &doc.blocks, folder, paint, colors)
 }
 
+fn quote_scroll_fade(scroll: gpui::ScrollHandle, background: u32, top: bool) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let offset = scroll.offset().y;
+            let hidden = if top {
+                -offset
+            } else {
+                scroll.max_offset().height + offset
+            };
+            if hidden > px(1.) {
+                window.paint_quad(gpui::fill(
+                    bounds,
+                    crate::theme::scroll_fade(background, top),
+                ));
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .right_0()
+    .when(top, |fade| fade.top_0())
+    .when(!top, |fade| fade.bottom_0())
+    .h(px(24.))
+}
+
+fn render_structured_quote(
+    doc: &fell_render::StyledDocument,
+    window: &Window,
+    paint: Paint<'_>,
+    colors: Palette,
+) -> gpui::Div {
+    use crate::render::{
+        BlockColumn, BlockColumns, ImageGallery, ListMarkerFont, blocks_column_spaced,
+        reading_measure,
+    };
+
+    let palette = crate::render::Palette {
+        background: colors.bg,
+        foreground: colors.fg,
+        dimmed: colors.dim,
+        accent: colors.accent,
+        quote: motion::mix(colors.bg, colors.fg, 0.42),
+        code_bg: colors.code,
+        border: motion::mix(colors.bg, colors.fg, 0.2),
+        surface: colors.panel,
+    };
+    let mut style = window.text_style();
+    style.font_size = px(paint.text_px).into();
+    let markers = ListMarkerFont::new(window, style, paint.mono_family);
+    let width = (f32::from(window.viewport_size().width) - 44.0).max(1.0);
+    let measure = width.min(reading_measure(paint.text_px));
+    let column = BlockColumn::reading(
+        (width, 0.0),
+        (measure, 0.0, measure),
+        (width, 0.0),
+        (width, width),
+        colors.bg,
+    );
+    blocks_column_spaced(
+        &doc.blocks,
+        &palette,
+        false,
+        &ImageGallery::default(),
+        BlockColumns::from(column).with_links(false),
+        12.0,
+        &markers,
+    )
+    .text_size(px(paint.text_px))
+}
+
 fn render_blocks(
     container: gpui::Div,
     blocks: &[fell_core::compose::Block],
@@ -7240,6 +7303,7 @@ fn empty_snapshot(id: &str) -> Snapshot {
         attachments: Vec::new(),
         unreviewed: 0,
         quoted: None,
+        structured_quote: None,
         quoted_excerpt: false,
         quoted_excerpt_lines: None,
         open: false,

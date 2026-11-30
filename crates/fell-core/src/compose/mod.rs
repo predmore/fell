@@ -45,9 +45,9 @@ pub(crate) use persist::{
 };
 pub(crate) use reply::format_address;
 pub use reply::{
-    ForwardSummary, MAX_REFERENCES, QuoteLine, ReplyKind, ReplyParts, ReplyStart, build_references,
-    configured_from, forward_subject, own_addresses, reply_identity, reply_recipients,
-    reply_subject, start_reply, start_reply_in_zone,
+    ForwardSummary, MAX_REFERENCES, QuoteBlock, QuoteLine, ReplyKind, ReplyParts, ReplyStart,
+    build_references, configured_from, forward_subject, own_addresses, reply_identity,
+    reply_recipients, reply_subject, start_reply, start_reply_in_zone,
 };
 pub(crate) use server::server_draft_payload;
 pub use server::{

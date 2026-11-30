@@ -493,6 +493,8 @@ body{{font-family:Georgia,'Iowan Old Style',serif;font-size:16px;line-height:1.4
 h1,h2,h3,h4{{font-family:-apple-system,'Segoe UI',sans-serif;line-height:1.2}}\
 a{{color:#1a56db}}blockquote{{margin:0.6em 0;padding-left:0.8em;border-left:3px solid #ccc;color:#444}}\
 code,pre{{font-family:ui-monospace,Consolas,monospace}}pre{{background:#f6f6f6;padding:0.6em}}\
+table[data-fell-quote]{{border-collapse:collapse}}\
+table[data-fell-quote] th,table[data-fell-quote] td{{border:1px solid #ddd;padding:0.25em 0.5em;text-align:start;vertical-align:top}}\
 img{{max-width:100%}}\
 </style></head><body>{body}</body></html>"
     )

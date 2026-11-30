@@ -3,7 +3,7 @@
 use sha2::{Digest as _, Sha256};
 
 use super::ReplyParts;
-use super::reply::{MAX_ORIGINAL_QUOTE_DEPTH, QUOTE_PRE, QUOTE_WRAPPED};
+use super::reply::{MAX_ORIGINAL_QUOTE_DEPTH, QUOTE_WRAPPED, STRUCTURED_QUOTE};
 
 pub(crate) const HEADER: &str = "X-Fell-Quote";
 
@@ -20,7 +20,11 @@ pub(super) fn encode(text: &str, html: &str, excerpt: bool) -> String {
 /// The wire bodies have already been normalized to LF. Check both suffixes
 /// before taking anything out of the editor, in case another client edited
 /// the draft and preserved its headers.
-pub(crate) fn split<'a>(header: &str, plain: &'a str, html: &str) -> Option<(&'a str, ReplyParts)> {
+pub(crate) fn split<'a>(
+    header: &str,
+    plain: &'a str,
+    html: &'a str,
+) -> Option<(&'a str, &'a str, ReplyParts)> {
     let mut fields = header.split_ascii_whitespace();
     if fields.next()? != "1" {
         return None;
@@ -43,7 +47,7 @@ pub(crate) fn split<'a>(header: &str, plain: &'a str, html: &str) -> Option<(&'a
         body.strip_suffix('\n')?
     };
     let html = html.strip_suffix("</body></html>")?;
-    let quote_html = html.get(html.len().checked_sub(html_len)?..)?;
+    let (body_html, quote_html) = html.split_at_checked(html.len().checked_sub(html_len)?)?;
     if !quote_text.ends_with('\n')
         || !safe_quote_html(quote_html)
         || fingerprint(quote_text, quote_html) != expected
@@ -52,6 +56,7 @@ pub(crate) fn split<'a>(header: &str, plain: &'a str, html: &str) -> Option<(&'a
     }
     Some((
         body,
+        body_html,
         ReplyParts {
             quote_text: quote_text.to_owned(),
             quote_html: quote_html.to_owned(),
@@ -80,9 +85,20 @@ fn safe_quote_html(html: &str) -> bool {
                 return false;
             };
             match tag {
-                "blockquote" if depth <= MAX_ORIGINAL_QUOTE_DEPTH => depth += 1,
-                "/blockquote" if depth > 0 => depth -= 1,
-                "p" | "/p" | "br" | QUOTE_WRAPPED | QUOTE_PRE | "/pre" => {}
+                "blockquote" | STRUCTURED_QUOTE => {
+                    if depth > MAX_ORIGINAL_QUOTE_DEPTH {
+                        return false;
+                    }
+                    depth += 1;
+                }
+                "/blockquote" => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                QUOTE_WRAPPED => {}
+                _ if fell_render::is_quote_source_tag(tag) => {}
                 _ => return false,
             }
             true
@@ -109,8 +125,15 @@ mod tests {
     #[test]
     fn the_boundary_does_not_reuse_untrusted_markup_even_with_a_matching_digest() {
         let text = "On a day, Ada wrote:\n> coffee\n";
-        let markup = "<blockquote><img src=x onerror=alert(1)></blockquote>";
-        let header = encode(text, markup, false);
-        assert!(split(&header, text, &format!("<body>{markup}</body></html>")).is_none());
+        for content in [
+            r#"<img src="https://example.test/pixel">"#,
+            r#"<td style="background:url(https://example.test/pixel)">x</td>"#,
+            r#"<table data-fell-quote background="https://example.test/pixel"></table>"#,
+            r#"<code onclick="alert(1)">coffee</code>"#,
+        ] {
+            let markup = format!("<blockquote>{content}</blockquote>");
+            let header = encode(text, &markup, false);
+            assert!(split(&header, text, &format!("<body>{markup}</body></html>")).is_none());
+        }
     }
 }

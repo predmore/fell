@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-use fell_core::compose::QuoteLine;
+use fell_core::compose::{QuoteBlock, QuoteLine};
 use fell_render::ListLabelStyle;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Element, ElementId,
@@ -72,6 +72,11 @@ pub(crate) struct TextCtx {
     pub marker: Option<Marker>,
     /// Table, row and column.
     pub cell: Option<(u32, u32, u32)>,
+    /// Columns in a native table, including empty trailing slots.
+    pub table_columns: usize,
+    /// The source cell span, used only when quoting the selection.
+    pub table_colspan: Option<usize>,
+    pub code: bool,
 }
 
 impl TextCtx {
@@ -110,11 +115,11 @@ pub(crate) fn plain_text(pieces: &[Piece]) -> String {
     if let [piece] = pieces {
         return clean(piece.text, piece.range.clone(), piece.skip);
     }
-    quote_lines_text(&selection_lines(pieces))
+    quote_lines_text(&selection_lines(pieces, false))
 }
 
-fn selection_lines(pieces: &[Piece]) -> Vec<QuoteLine> {
-    if let [piece] = pieces {
+fn selection_lines(pieces: &[Piece], whole_selection: bool) -> Vec<QuoteLine> {
+    if whole_selection && let [piece] = pieces {
         return clean(piece.text, piece.range.clone(), piece.skip)
             .split('\n')
             .map(|text| QuoteLine {
@@ -231,6 +236,88 @@ fn selection_lines(pieces: &[Piece]) -> Vec<QuoteLine> {
             }
         })
         .collect()
+}
+
+fn selection_blocks(pieces: &[Piece]) -> Vec<QuoteBlock> {
+    if !pieces
+        .iter()
+        .any(|piece| piece.ctx.code || piece.ctx.table_columns != 0)
+    {
+        return Vec::new();
+    }
+    let table = |piece: &Piece<'_>| {
+        piece
+            .ctx
+            .cell
+            .filter(|_| piece.ctx.table_columns != 0)
+            .map(|(table, _, _)| (table, piece.ctx.quote))
+    };
+    let mut blocks = Vec::new();
+    let mut structured = false;
+    for group in pieces.chunk_by(|a, b| match (table(a), table(b)) {
+        (Some(left), Some(right)) => left == right && a.ctx.cell <= b.ctx.cell,
+        (None, None) => !a.ctx.code && !b.ctx.code,
+        _ => false,
+    }) {
+        let first = &group[0];
+        let last = &group[group.len() - 1];
+        let depth = first.ctx.quote;
+        if let (Some((_, first_row, first_column)), Some((_, last_row, last_column))) =
+            (first.ctx.cell, last.ctx.cell)
+            && table(first).is_some()
+            && (first_row, first_column) != (last_row, last_column)
+        {
+            let start = if first_row == last_row {
+                first_column as usize
+            } else {
+                0
+            };
+            let mut rows = vec![Vec::new(); (last_row - first_row) as usize + 1];
+            let mut colspans = vec![Vec::new(); rows.len()];
+            for cell_pieces in group.chunk_by(|a, b| a.ctx.cell == b.ctx.cell) {
+                let piece = &cell_pieces[0];
+                let (_, row, column) = piece.ctx.cell.expect("grouped table cell");
+                let row_index = (row - first_row) as usize;
+                let column_index = column as usize - start;
+                let row = &mut rows[row_index];
+                let end = if first_row == last_row {
+                    last_column as usize + 1
+                } else {
+                    piece.ctx.table_columns
+                };
+                row.resize_with(end - start, String::new);
+                row[column_index] = selection_lines(cell_pieces, false)
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(span) = piece.ctx.table_colspan.filter(|&span| span > 1) {
+                    let spans = &mut colspans[row_index];
+                    spans.resize(column_index + 1, 1);
+                    spans[column_index] = span;
+                }
+            }
+            blocks.push(QuoteBlock::Table {
+                depth,
+                header: first_row == 0,
+                rows,
+                colspans,
+            });
+            structured = true;
+        } else if let [piece] = group
+            && piece.ctx.code
+        {
+            let text = clean(piece.text, piece.range.clone(), piece.skip);
+            blocks.push(QuoteBlock::Code { depth, text });
+            structured = true;
+        } else {
+            blocks.push(QuoteBlock::Lines(selection_lines(group, false)));
+        }
+    }
+    if !structured {
+        blocks.clear();
+    }
+    blocks
 }
 
 fn quote_lines_text(lines: &[QuoteLine]) -> String {
@@ -959,8 +1046,14 @@ impl ReaderSelection {
     }
 
     /// The selection to quote, with its original depth per line.
+    #[cfg(test)]
     pub(crate) fn reply_lines(&self) -> Option<Vec<QuoteLine>> {
-        self.with_pieces(selection_lines)
+        self.with_pieces(|pieces| selection_lines(pieces, true))
+    }
+
+    pub(crate) fn reply_excerpt(&self) -> Option<(Vec<QuoteLine>, Vec<QuoteBlock>)> {
+        self.with_pieces(|pieces| (selection_lines(pieces, true), selection_blocks(pieces)))
+            .filter(|(lines, _)| lines.iter().any(|line| !line.text.trim().is_empty()))
     }
 
     #[cfg(test)]

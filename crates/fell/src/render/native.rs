@@ -914,10 +914,19 @@ pub(crate) fn blocks_column_with_headings<'a>(
                 header,
                 rows,
                 align,
+                colspans,
             },
         ] = run
         {
-            render_table(header, rows, align, context, layout, descendants.as_ref())
+            render_table(
+                header,
+                rows,
+                align,
+                colspans,
+                context,
+                layout,
+                descendants.as_ref(),
+            )
         } else {
             layout.draw(run, |layout| {
                 if end - start == 2 {
@@ -1259,7 +1268,16 @@ fn render_block(
             header,
             rows,
             align,
-        } => render_table(header, rows, align, context, layout.into(), probes),
+            colspans,
+        } => render_table(
+            header,
+            rows,
+            align,
+            colspans,
+            context,
+            layout.into(),
+            probes,
+        ),
         Block::Image { source, alt } => {
             image_el(source, alt, palette, allow_remote, gallery, layout)
         }
@@ -1381,15 +1399,21 @@ fn render_table(
     header: &[Vec<Block>],
     rows: &[Vec<Vec<Block>>],
     align: &[Align],
+    colspans: &[Vec<usize>],
     context: BlockPaint,
     columns: BlockColumns,
     probes: Option<&NativeElementProbes<'_>>,
 ) -> AnyElement {
     // Tells adjacent tables apart when a copy joins their cells.
     let table = (rows.as_ptr() as usize ^ header.as_ptr() as usize) as u32;
+    // Geometry reserves row zero for the header. Spans only cover painted rows.
+    let span_row_offset = usize::from(header.is_empty());
     let make = |layout: BlockColumn, probes: Option<&NativeElementProbes<'_>>| {
         let row = |row: usize, cells: &[Vec<Block>]| {
             let row_probes = probes.map(|probes| probes.child(row));
+            let spans = row
+                .checked_sub(span_row_offset)
+                .and_then(|index| colspans.get(index));
             cells
                 .iter()
                 .enumerate()
@@ -1405,6 +1429,8 @@ fn render_table(
                         in_table_cell: true,
                         select: TextCtx {
                             cell: Some((table, row as u32, index as u32)),
+                            table_columns: cells.len(),
+                            table_colspan: spans.and_then(|row| row.get(index)).copied(),
                             ..layout.select
                         },
                         ..BlockColumn::full(layout.width)
@@ -3473,7 +3499,10 @@ impl PreText {
             id: layout
                 .links
                 .then(|| ElementId::NamedInteger("pre-text".into(), source.as_ptr() as u64)),
-            select: layout.select,
+            select: TextCtx {
+                code: true,
+                ..layout.select
+            },
             ..self
         }
     }
@@ -5450,6 +5479,7 @@ mod decode_tests {
                     .child(render_table(
                         &[],
                         &rows,
+                        &[],
                         &[],
                         BlockPaint {
                             palette: &palette,

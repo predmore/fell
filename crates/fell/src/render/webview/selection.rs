@@ -152,6 +152,7 @@ impl SnapshotText {
                         lead: if block.line { Lead::Line } else { Lead::Block },
                         marker: block.marker.map(|marker| marker.resolve(block.list)),
                         cell: block.cell,
+                        ..TextCtx::default()
                     },
                 });
             }

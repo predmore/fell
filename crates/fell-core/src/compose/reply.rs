@@ -9,6 +9,7 @@ use std::{collections::HashSet, fmt::Write as _};
 use crate::{FolderRole, FolderRoles};
 
 use crate::message::{Address, Message, MessageId};
+use fell_render::QUOTE_PRE;
 
 use super::frontmatter::DraftFields;
 use super::markdown::{Block, BlockBody, Inline, escape, html_to_doc};
@@ -28,6 +29,22 @@ pub enum ReplyKind {
 pub struct QuoteLine {
     pub depth: u8,
     pub text: String,
+}
+
+/// Structure the reader can supply for a selection. Its plain-text lines
+/// are carried separately so the two MIME parts use the same selected text.
+pub enum QuoteBlock {
+    Lines(Vec<QuoteLine>),
+    Code {
+        depth: u8,
+        text: String,
+    },
+    Table {
+        depth: u8,
+        header: bool,
+        rows: Vec<Vec<String>>,
+        colspans: Vec<Vec<usize>>,
+    },
 }
 
 /// What a reply or forward keeps beside its fields. Fell sets these; the
@@ -60,6 +77,16 @@ impl ReplyParts {
     /// Quote only `excerpt` of `parent`, text the person selected, under
     /// the same "On …, … wrote:" line. A blank excerpt keeps the whole quote.
     pub fn quote_excerpt(&mut self, parent: &Message, offset: i64, excerpt: &[QuoteLine]) {
+        self.set_quote_excerpt(parent, offset, excerpt, &[]);
+    }
+
+    pub fn set_quote_excerpt(
+        &mut self,
+        parent: &Message,
+        offset: i64,
+        excerpt: &[QuoteLine],
+        blocks: &[QuoteBlock],
+    ) {
         let Some(first) = excerpt.iter().position(|line| !line.text.trim().is_empty()) else {
             return;
         };
@@ -87,25 +114,50 @@ impl ReplyParts {
             text.push('\n');
         }
         self.quote_text = text;
-        self.quote_html = quote_html(
-            &escape(&intro),
-            excerpt
-                .iter()
-                .map(|line| (usize::from(line.depth), line.text.as_str())),
-        );
+        let intro = escape(&intro);
+        self.quote_html = if blocks.is_empty() {
+            quote_html(&intro, excerpt_depths(excerpt))
+        } else {
+            structured_quote(&intro, |out| write_excerpt_blocks(blocks, out))
+        };
         self.quote_excerpt = true;
     }
 
     /// Logical lines shown in the excerpt, including nested quoted text.
-    pub(super) fn excerpt_lines(&self) -> Option<usize> {
+    pub(super) fn excerpt_lines(
+        &self,
+        structured: Option<&fell_render::StyledDocument>,
+    ) -> Option<usize> {
         if !self.quote_excerpt {
             return None;
         }
         // The HTML keeps literal `>` lines distinct from quote prefixes.
-        let quote = html_to_doc(&self.quote_html);
-        let count = count_excerpt_lines(quote.blocks.get(1..)?);
+        let count = if let Some(quote) = structured {
+            structured_excerpt_lines(quote.blocks.get(1..)?)
+        } else {
+            let quote = html_to_doc(&self.quote_html);
+            count_excerpt_lines(quote.blocks.get(1..)?)
+        };
         (count != 0).then_some(count)
     }
+}
+
+fn structured_excerpt_lines(blocks: &[fell_render::Block]) -> usize {
+    use fell_render::Block;
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Quote { blocks } => structured_excerpt_lines(blocks),
+            Block::Table { header, rows, .. } => std::iter::once(header)
+                .chain(rows)
+                .filter(|row| row.iter().any(|cell| !cell.is_empty()))
+                .count(),
+            _ => fell_render::StyledDocument::blocks_text(std::slice::from_ref(block))
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count(),
+        })
+        .sum()
 }
 
 fn count_excerpt_lines(blocks: &[Block]) -> usize {
@@ -521,11 +573,58 @@ fn reply_intro(parent: &Message, offset: i64) -> String {
 
 /// "On <date>, <sender> wrote:" and the original with `> ` before each line.
 fn reply_quote(parent: &Message, offset: i64) -> (String, String) {
-    quote_body(&reply_intro(parent, offset), &original_text(parent))
+    let intro = reply_intro(parent, offset);
+    let body = original_text(parent);
+    if let Some(source) = parent
+        .parts
+        .as_ref()
+        .and_then(|parts| parts.html.as_deref())
+        .and_then(|html| complete_source_quote(html, &body))
+    {
+        let html = structured_quote(&escape(&intro), |out| out.push_str(&source));
+        return (quote_text(&intro, &body), html);
+    }
+    quote_body(&intro, &body)
+}
+
+fn complete_source_quote(source: &str, plain: &str) -> Option<String> {
+    let html = fell_render::quote_source_html(source)?;
+    // These tags come from the quote serializer. Literal angle brackets in
+    // the source text have already been escaped.
+    if !["<table ", "<pre ", "<code>", "<ul>", "<ol>", "<ol "]
+        .iter()
+        .any(|tag| html.contains(tag))
+    {
+        return None;
+    }
+
+    // A multipart message can have more text in its plain alternative.
+    // Only use the HTML when it contains the plain body's words in order,
+    // ignoring punctuation such as plain-text table and quote markers.
+    fn words(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+    }
+    let visible = fell_render::html_to_quote_document(&html).plain_text();
+    let mut visible_words = words(&visible);
+    let mut plain_words = words(plain).peekable();
+    let complete = if plain_words.peek().is_some() {
+        plain_words.all(|word| visible_words.any(|visible| word.eq_ignore_ascii_case(visible)))
+    } else {
+        plain.trim().is_empty()
+    };
+    complete.then_some(html)
 }
 
 /// `intro`, then `body` with `> ` before each line, as text and as HTML.
 fn quote_body(intro: &str, body: &str) -> (String, String) {
+    (
+        quote_text(intro, body),
+        quote_html(&escape(intro), original_lines(body)),
+    )
+}
+
+fn quote_text(intro: &str, body: &str) -> String {
     let mut text = format!("{intro}\n");
     for line in body.trim_end().lines() {
         if line.is_empty() {
@@ -536,48 +635,121 @@ fn quote_body(intro: &str, body: &str) -> (String, String) {
             text.push_str(&format!("> {line}\n"));
         }
     }
-    let html = quote_html(&escape(intro), original_lines(body));
-    (text, html)
+    text
 }
 
-pub(super) const QUOTE_PRE: &str = r#"pre style="white-space:pre-wrap;overflow-wrap:break-word""#;
 pub(super) const QUOTE_WRAPPED: &str = r#"p style="white-space:pre-wrap;overflow-wrap:break-word""#;
+pub(super) const STRUCTURED_QUOTE: &str = "blockquote data-fell-structured-quote";
 pub(super) const MAX_ORIGINAL_QUOTE_DEPTH: usize = u8::MAX as usize;
 
-/// Render the depths and line breaks independently of the text content.
-fn quote_html<'a>(intro: &str, lines: impl Iterator<Item = (usize, &'a str)>) -> String {
-    let mut out = format!("<p>{intro}</p><blockquote>");
-    quoted_paragraphs(lines, &mut out);
+pub(super) fn has_structured_quote(html: &str) -> bool {
+    html.contains("<blockquote data-fell-structured-quote>")
+}
+
+fn structured_quote(intro: &str, write_body: impl FnOnce(&mut String)) -> String {
+    let mut out = format!("<p>{intro}</p><{STRUCTURED_QUOTE}>");
+    write_body(&mut out);
     out.push_str("</blockquote>");
     out
 }
 
-fn quoted_paragraphs<'a>(lines: impl Iterator<Item = (usize, &'a str)>, out: &mut String) {
+fn excerpt_depths(lines: &[QuoteLine]) -> impl Iterator<Item = (usize, &str)> {
+    lines
+        .iter()
+        .map(|line| (usize::from(line.depth), line.text.as_str()))
+}
+
+fn write_excerpt_blocks(blocks: &[QuoteBlock], out: &mut String) {
     let mut depth = 0;
-    let mut paragraph = Vec::new();
+    for block in blocks {
+        match block {
+            QuoteBlock::Lines(lines) => quoted_paragraphs(excerpt_depths(lines), &mut depth, out),
+            QuoteBlock::Code { depth: level, text } => {
+                change_quote_depth(out, &mut depth, usize::from(*level));
+                // The parser discards the newline following the opening tag.
+                write!(out, "<{QUOTE_PRE}>\n{}</pre>", escape(text)).unwrap();
+            }
+            QuoteBlock::Table {
+                depth: level,
+                header,
+                rows,
+                colspans,
+            } => {
+                change_quote_depth(out, &mut depth, usize::from(*level));
+                write!(out, "<{}><tbody>", fell_render::QUOTE_TABLE).unwrap();
+                let max_span = rows
+                    .iter()
+                    .map(Vec::len)
+                    .max()
+                    .unwrap_or_default()
+                    .min(1000);
+                for (index, row) in rows.iter().enumerate() {
+                    out.push_str("<tr>");
+                    let tag = if index == 0 && *header { "th" } else { "td" };
+                    if row.is_empty() {
+                        out.push_str("<td></td>");
+                    }
+                    let spans = colspans.get(index).map_or(&[][..], Vec::as_slice);
+                    for (column, cell) in row.iter().enumerate() {
+                        write!(out, "<{tag}").unwrap();
+                        if let Some(span) = spans.get(column).map(|span| (*span).min(max_span))
+                            && span > 1
+                        {
+                            write!(out, " colspan=\"{span}\"").unwrap();
+                        }
+                        write!(out, ">{}</{tag}>", escape(cell).replace('\n', "<br>")).unwrap();
+                    }
+                    out.push_str("</tr>");
+                }
+                out.push_str("</tbody></table>");
+            }
+        }
+    }
+    change_quote_depth(out, &mut depth, 0);
+}
+
+/// Render the depths and line breaks independently of the text content.
+fn quote_html<'a>(intro: &str, lines: impl Iterator<Item = (usize, &'a str)>) -> String {
+    let mut out = format!("<p>{intro}</p><blockquote>");
+    let mut depth = 0;
+    quoted_paragraphs(lines, &mut depth, &mut out);
+    change_quote_depth(&mut out, &mut depth, 0);
+    out.push_str("</blockquote>");
+    out
+}
+
+fn quoted_paragraphs<'a>(
+    lines: impl Iterator<Item = (usize, &'a str)>,
+    depth: &mut usize,
+    out: &mut String,
+) {
+    let mut paragraph: Vec<&str> = Vec::new();
     let mut blank_lines = Vec::new();
     let mut preformatted = false;
-    for (level, text) in lines {
-        let blank = text.trim().is_empty();
-        if preformatted && blank && level == depth {
+    let mut lines = lines.peekable();
+    while let Some((level, text)) = lines.next() {
+        let whitespace = text.trim().is_empty();
+        if preformatted && whitespace && level == *depth {
             // Keep blank lines between indented lines at this depth.
             blank_lines.push(text);
             continue;
         }
-        let indented = text.starts_with("    ") || text.starts_with('\t');
-        if level != depth || blank || indented != preformatted {
+        let follows_tab_row =
+            level == *depth && paragraph.last().is_some_and(|line| line.contains('\t'));
+        let tab_row = whitespace
+            && text.contains('\t')
+            && (follows_tab_row
+                || lines
+                    .peek()
+                    .is_some_and(|(next_level, line)| *next_level == level && line.contains('\t')));
+        let blank = whitespace && !tab_row;
+        let indented = !tab_row && (text.starts_with("    ") || text.starts_with('\t'));
+        if level != *depth || blank || indented != preformatted || (tab_row && !follows_tab_row) {
             render_quote_paragraph(out, &paragraph, preformatted);
             paragraph.clear();
             blank_lines.clear();
         }
-        while depth < level {
-            out.push_str("<blockquote>");
-            depth += 1;
-        }
-        while depth > level {
-            out.push_str("</blockquote>");
-            depth -= 1;
-        }
+        change_quote_depth(out, depth, level);
         if !blank {
             paragraph.append(&mut blank_lines);
             paragraph.push(text);
@@ -585,9 +757,16 @@ fn quoted_paragraphs<'a>(lines: impl Iterator<Item = (usize, &'a str)>, out: &mu
         preformatted = !blank && indented;
     }
     render_quote_paragraph(out, &paragraph, preformatted);
-    for _ in 0..depth {
+}
+
+fn change_quote_depth(out: &mut String, depth: &mut usize, level: usize) {
+    for _ in *depth..level {
+        out.push_str("<blockquote>");
+    }
+    for _ in level..*depth {
         out.push_str("</blockquote>");
     }
+    *depth = level;
 }
 
 fn render_quote_paragraph(out: &mut String, lines: &[&str], preformatted: bool) {
@@ -609,7 +788,11 @@ fn render_quote_paragraph(out: &mut String, lines: &[&str], preformatted: bool) 
         if index > 0 {
             out.push_str(separator);
         }
-        out.push_str(&escape(if preformatted { line } else { line.trim_end() }));
+        out.push_str(&escape(if preformatted || line.contains('\t') {
+            line
+        } else {
+            line.trim_end()
+        }));
     }
     out.push_str(close);
 }
@@ -1190,7 +1373,9 @@ mod tests {
         let body =
             "Yes.\n\n-- \nJon\n\n> Can we?\n> Why not.\n>> One folder.\n> > Still here.\n<b>&";
         let mut html = String::new();
-        quoted_paragraphs(original_lines(body), &mut html);
+        let mut depth = 0;
+        quoted_paragraphs(original_lines(body), &mut depth, &mut html);
+        change_quote_depth(&mut html, &mut depth, 0);
         assert_eq!(
             html,
             "<p>Yes.</p><p>--<br>Jon</p>\
@@ -1274,8 +1459,8 @@ mod tests {
         );
         assert!(start.parts.quote_excerpt);
         assert!(!whole.parts.quote_excerpt);
-        assert_eq!(start.parts.excerpt_lines(), Some(3));
-        assert_eq!(whole.parts.excerpt_lines(), None);
+        assert_eq!(start.parts.excerpt_lines(None), Some(3));
+        assert_eq!(whole.parts.excerpt_lines(None), None);
         // Everything else is the reply's as before.
         assert_eq!(start.fields, whole.fields);
         assert_eq!(start.parts.references, whole.parts.references);
@@ -1385,6 +1570,107 @@ mod tests {
     }
 
     #[test]
+    fn tab_rows_keep_interior_trailing_and_all_empty_cells() {
+        let (_, html) = quote_body("On a day, Ada wrote:", "Cost\t12\t\n\t\t\nRoute\t\t\nEnd");
+        assert!(html.contains(&format!(
+            "<{QUOTE_WRAPPED}>Cost\t12\t<br>\t\t<br>Route\t\t<br>End</p>"
+        )));
+        assert!(!html.contains("<pre"));
+    }
+
+    #[test]
+    fn an_empty_tab_row_separates_prose_from_the_table_in_a_quote() {
+        let (_, html) = quote_body(
+            "On a day, Ada wrote:",
+            "Please see the totals.\n\t\nItem\tPrice",
+        );
+        assert!(html.contains(&format!(
+            "<p>Please see the totals.</p><{QUOTE_WRAPPED}>\t<br>Item\tPrice</p>"
+        )));
+    }
+
+    #[test]
+    fn html_replies_quote_source_tables_and_code_with_the_same_plain_part() {
+        let mut message = parent();
+        message.body_text = Some("Keep <this>\nOne\t\tThree\n> a & b\n  next".into());
+        let (plain, _) = reply_quote(&message, 0);
+        message.parts = Some(crate::MessageParts {
+            html: Some(concat!(
+                r#"<p>Keep &lt;this&gt;</p><table style="background:url(https://test.invalid/a)">"#,
+                r#"<tr><td>One</td><td></td><td>Three</td></tr></table>"#,
+                r#"<blockquote><pre><code>&gt; a &amp; b"#,
+                "\n  next",
+                r#"</code></pre></blockquote><script>hidden</script>"#,
+                r#"<img src="https://test.invalid/pixel" alt="Diagram">"#,
+            ).into()),
+            ..crate::MessageParts::default()
+        });
+        let (text, html) = reply_quote(&message, 0);
+        assert_eq!(text, plain);
+        assert!(html.contains("<tr><td>One</td><td></td><td>Three</td></tr>"));
+        assert!(html.contains(&format!(
+            "<blockquote><{QUOTE_PRE}>\n<code>&gt; a &amp; b\n  next</code></pre></blockquote>"
+        )));
+        assert!(html.contains("Keep &lt;this&gt;") && html.contains("Diagram"));
+        assert!(!html.contains("test.invalid") && !html.contains("hidden"));
+        let doc = fell_render::html_to_quote_document(&html);
+        let fell_render::Block::Quote { blocks } = &doc.blocks[1] else {
+            panic!("expected the original quote");
+        };
+        assert!(blocks.iter().any(|block| matches!(
+            block,
+            fell_render::Block::Table { rows, .. } if rows[0].len() == 3 && rows[0][1].is_empty()
+        )));
+        assert!(blocks.iter().any(|block| matches!(
+            block,
+            fell_render::Block::Quote { blocks } if matches!(&blocks[0], fell_render::Block::Code { text, .. } if text == "> a & b\n  next")
+        )));
+
+        let header = super::super::draft_quote::encode(&text, &html, false);
+        let wrapped = format!("<body>{html}</body></html>");
+        let (_, _, reopened) = super::super::draft_quote::split(&header, &text, &wrapped).unwrap();
+        assert_eq!(reopened.quote_html, html);
+    }
+
+    #[test]
+    fn a_promo_quotes_the_plain_announcement_when_html_is_images_and_a_link() {
+        let mut message = parent();
+        message.body_text =
+            Some("Our river ferry opens on Saturday. The first boat leaves at nine.".into());
+        let plain_quote = reply_quote(&message, 0);
+        message.parts = Some(crate::MessageParts {
+            html: Some(
+                concat!(
+                    r#"<img src="https://test.invalid/ferry.png" alt="River Ferry">"#,
+                    r#"<a href="https://test.invalid/announcement">View in browser</a>"#,
+                )
+                .into(),
+            ),
+            ..crate::MessageParts::default()
+        });
+        assert_eq!(reply_quote(&message, 0), plain_quote);
+    }
+
+    #[test]
+    fn a_structured_html_fragment_does_not_replace_a_longer_plain_quote() {
+        let mut message = parent();
+        message.body_text = Some(
+            concat!(
+                "Confirm the departure time.\n",
+                "Tell the other crews about the dock closure and use the west landing.\n",
+                "Bring the printed passenger list and call Ada before boarding.",
+            )
+            .into(),
+        );
+        let plain_quote = reply_quote(&message, 0);
+        message.parts = Some(crate::MessageParts {
+            html: Some("<ol><li>Confirm the departure time.</li></ol>".into()),
+            ..crate::MessageParts::default()
+        });
+        assert_eq!(reply_quote(&message, 0), plain_quote);
+    }
+
+    #[test]
     fn a_prose_introduction_stays_separate_from_indented_code() {
         let (_, html) = quote_body("On a day, Ada wrote:", "Please run:\n    npm test");
         assert!(html.contains(&format!(
@@ -1426,7 +1712,7 @@ mod tests {
             0,
             &excerpt([(0, ">"), (0, ""), (2, ">"), (2, "More.")]),
         );
-        assert_eq!(reply.excerpt_lines(), Some(3));
+        assert_eq!(reply.excerpt_lines(None), Some(3));
     }
 
     #[test]

@@ -5099,6 +5099,7 @@ impl Inbox {
         let excerpt = (!forwarding)
             .then(|| self.reply_excerpt(&target.id))
             .flatten();
+        let whole_reply = !forwarding && excerpt.is_none();
         let Some(hub) = cx
             .try_global::<crate::draft_host::AgentDrafts>()
             .map(|drafts| drafts.0.clone())
@@ -5125,7 +5126,17 @@ impl Inbox {
         let read = self.store.call({
             let account = account.clone();
             move |store| {
-                let parent = store.message(&account, &parent_id)?;
+                let mut parent = store.message(&account, &parent_id)?;
+                if whole_reply && let Some(parent) = parent.as_mut() {
+                    match store.message_body(&account, &parent.headers.message_id) {
+                        Ok(parts) => parent.parts = parts,
+                        Err(error) => fell_core::diagnostic!(
+                            DEBUG,
+                            "Could not read the formatted reply source",
+                            error = &error as &dyn std::error::Error
+                        ),
+                    }
+                }
                 let parts =
                     if forwarding && parent.as_ref().is_some_and(|parent| parent.has_attachment) {
                         store.message_attachments(&account, &parent_id)?
@@ -5168,15 +5179,22 @@ impl Inbox {
                     let from = fell_core::compose::reply_identity(&parent, &identities)
                         .map(fell_core::Identity::from_header)
                         .unwrap_or(email);
-                    let offset = crate::present::local_offset(parent.headers.date_unix);
-                    let mut start = fell_core::compose::start_reply_in_zone(
-                        kind, &parent, &from, &own, offset, &roles,
-                    );
-                    if let Some(excerpt) = &excerpt {
-                        start.parts.quote_excerpt(&parent, offset, excerpt);
-                    }
+                    let (start, id) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let offset = crate::present::local_offset(parent.headers.date_unix);
+                            let mut start = fell_core::compose::start_reply_in_zone(
+                                kind, &parent, &from, &own, offset, &roles,
+                            );
+                            if let Some((lines, blocks)) = &excerpt {
+                                start
+                                    .parts
+                                    .set_quote_excerpt(&parent, offset, lines, blocks);
+                            }
+                            (start, parent.headers.message_id)
+                        })
+                        .await;
                     if start.parts.reply_to_unverified {
-                        let id = parent.headers.message_id;
                         let _ = this.update(cx, |inbox, cx| {
                             if let Some(owner) = inbox
                                 .all_inboxes
@@ -19785,7 +19803,8 @@ mod tests {
         draw(&mut app);
         inbox
             .update(&mut app, |inbox, _, _| {
-                let excerpt = inbox.reply_excerpt(&id).unwrap();
+                let (excerpt, blocks) = inbox.reply_excerpt(&id).unwrap();
+                assert!(blocks.is_empty());
                 assert_eq!(
                     excerpt,
                     [fell_core::compose::QuoteLine {
@@ -19794,7 +19813,7 @@ mod tests {
                     }]
                 );
                 // A reply to another message quotes all of it.
-                assert_eq!(inbox.reply_excerpt("another message"), None);
+                assert!(inbox.reply_excerpt("another message").is_none());
             })
             .unwrap();
     }

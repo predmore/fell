@@ -297,11 +297,17 @@ impl Inbox {
 
     /// The selected text to quote in a reply to message `id`: only when
     /// the selection is in that message.
-    pub(super) fn reply_excerpt(&self, id: &str) -> Option<Vec<fell_core::compose::QuoteLine>> {
+    pub(super) fn reply_excerpt(
+        &self,
+        id: &str,
+    ) -> Option<(
+        Vec<fell_core::compose::QuoteLine>,
+        Vec<fell_core::compose::QuoteBlock>,
+    )> {
         self.reader_selection
             .group()
             .filter(|group| group.as_ref() == id)
-            .and_then(|_| self.reader_selection.reply_lines())
+            .and_then(|_| self.reader_selection.reply_excerpt())
     }
 }
 
