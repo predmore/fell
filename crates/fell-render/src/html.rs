@@ -211,6 +211,14 @@ pub fn html_to_document(html: &str) -> StyledDocument {
     StyledDocument { blocks }
 }
 
+/// A Fell quote supplies its nesting explicitly. In particular, a literal
+/// greater-than at the start of a line does not mark another quote.
+pub fn html_to_quote_document(html: &str) -> StyledDocument {
+    let mut blocks = split_blank_lines(native_blocks(html, 0));
+    blocks.retain(|block| !block_is_empty(block));
+    StyledDocument { blocks }
+}
+
 /// A divider can mark where top-level history begins. Inside a quote, table
 /// or other container it has no layout or folding role.
 fn remove_nested_reply_boundaries(blocks: &mut [Block]) {
@@ -1441,6 +1449,10 @@ struct Cell {
 /// one with no tables inside and at least two rows of two or more short
 /// cells (a receipt's items and prices) reads as the data it is.
 fn table_blocks(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Block> {
+    let quoted = node
+        .value()
+        .as_element()
+        .is_some_and(|element| element.attr("data-fell-quote").is_some());
     let presentation = node.value().as_element().is_some_and(|element| {
         element.attr("role").is_some_and(|role| {
             role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none")
@@ -1458,10 +1470,10 @@ fn table_blocks(node: ego_tree::NodeRef<'_, Node>, depth: u32) -> Vec<Block> {
         return children_of(node, depth);
     }
     let columns = filled_columns(&rows);
-    if columns < 2 || ((presentation || nested) && (nested || !reads_as_data(&rows))) {
+    if !quoted && (columns < 2 || ((presentation || nested) && (nested || !reads_as_data(&rows)))) {
         return merge_image_runs(linearize(rows));
     }
-    data_table(rows)
+    data_table(rows, quoted)
 }
 
 /// Columns with something in them. A one-column table (an Outlook
@@ -1591,7 +1603,7 @@ fn one_line_cell(blocks: &[Block]) -> bool {
 
 /// Rows as a table. Each column takes the first alignment a cell in it
 /// sets, and a column with nothing in any row is dropped.
-fn data_table(rows: Vec<Vec<Cell>>) -> Vec<Block> {
+fn data_table(rows: Vec<Vec<Cell>>, keep_empty_columns: bool) -> Vec<Block> {
     let mut header: Vec<Cell> = Vec::new();
     let mut body: Vec<Vec<Cell>> = Vec::new();
     for row in rows {
@@ -1609,7 +1621,7 @@ fn data_table(rows: Vec<Vec<Cell>>) -> Vec<Block> {
         .max()
         .unwrap_or(0);
     let mut align = vec![None; columns];
-    let mut filled = vec![false; columns];
+    let mut filled = vec![keep_empty_columns; columns];
     for row in std::iter::once(&header).chain(body.iter()) {
         for (column, cell) in row.iter().enumerate() {
             if align[column].is_none() {

@@ -1624,6 +1624,46 @@ fn a_reply_keeps_literal_quote_markers_as_text() {
             text: "Said.".into()
         }
     );
+    let (_, blocks) = state.reply_excerpt().unwrap();
+    assert!(matches!(
+        &blocks[0],
+        QuoteBlock::Code { depth: 0, text } if text == "> threshold\n    next"
+    ));
+}
+
+#[test]
+fn selected_table_cells_keep_empty_slots_without_copying_unselected_text() {
+    let cell = |row, column| TextCtx {
+        cell: Some((1, row, column)),
+        table_columns: 3,
+        ..TextCtx::default()
+    };
+    let pieces = [
+        piece("Name", 0..4, cell(0, 0)),
+        piece("Qty", 0..3, cell(0, 2)),
+        piece("Rope", 1..4, cell(1, 0)),
+        piece("Nails", 0..5, cell(3, 0)),
+    ];
+    let blocks = selection_blocks(&pieces);
+    let [
+        QuoteBlock::Table {
+            depth: 0,
+            header: true,
+            rows,
+        },
+    ] = blocks.as_slice()
+    else {
+        panic!("expected one selected table");
+    };
+    assert_eq!(
+        rows,
+        &[
+            vec!["Name", "", "Qty"],
+            vec!["ope", "", ""],
+            vec![],
+            vec!["Nails", "", ""],
+        ]
+    );
 }
 
 #[test]

@@ -1384,6 +1384,7 @@ fn render_table(
                         in_table_cell: true,
                         select: TextCtx {
                             cell: Some((table, row as u32, index as u32)),
+                            table_columns: cells.len(),
                             ..layout.select
                         },
                         ..BlockColumn::full(layout.width)
@@ -3449,7 +3450,10 @@ impl PreText {
             id: layout
                 .links
                 .then(|| ElementId::NamedInteger("pre-text".into(), source.as_ptr() as u64)),
-            select: layout.select,
+            select: TextCtx {
+                code: true,
+                ..layout.select
+            },
             ..self
         }
     }

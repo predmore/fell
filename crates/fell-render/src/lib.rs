@@ -15,6 +15,7 @@ mod history;
 mod html;
 mod markdown;
 mod plain_links;
+mod quote;
 mod typed_list;
 mod webview_html;
 
@@ -29,6 +30,7 @@ pub use fixtures::{Fixture, fixture, fixtures};
 pub use history::{
     Fold, FoldedDocument, Section, fold_history, is_forward_subject, is_quoted_from_line,
 };
+pub use html::html_to_quote_document;
 pub use html::{
     document_from_body, html_has_uneditable_draft_formatting, html_to_document, is_invisible,
     looks_like_html, plain_to_document,
@@ -37,6 +39,7 @@ pub use markdown::markdown_to_document;
 pub use plain_links::{
     UriComponentError, decode_uri_component, plain_link_targets, reader_link_target,
 };
+pub use quote::{QUOTE_PRE, QUOTE_TABLE, is_quote_source_tag, quote_source_html};
 pub use typed_list::plain_list_runs;
 pub use webview_html::{
     READER_LIST_GAP, READER_LIST_INDENT, READER_MARKER_GAP, WEB_SNAPSHOT_WIDTH_LIMIT,

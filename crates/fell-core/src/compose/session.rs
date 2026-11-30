@@ -136,6 +136,7 @@ pub struct Snapshot {
     pub attachments: Vec<AttachmentView>,
     pub unreviewed: usize,
     pub quoted: Option<String>,
+    pub structured_quote: Option<std::sync::Arc<fell_render::StyledDocument>>,
     /// The quote is a selected excerpt of the original.
     pub quoted_excerpt: bool,
     /// The excerpt's text lines, without the attribution or paragraph gaps.
@@ -285,6 +286,7 @@ pub struct DraftSession {
     /// References and the quoted original of a reply or forward. Fell sets
     /// these; the draft file does not carry them.
     reply: ReplyParts,
+    structured_quote: Option<std::sync::Arc<fell_render::StyledDocument>>,
     quoted_excerpt_lines: Option<usize>,
     /// Set before a send starts and kept after it may have gone out, so no
     /// second press or reopened view sends it again. The mailbox holds the
@@ -470,6 +472,7 @@ impl DraftSession {
             owner: String::new(),
             agent_seen: HashMap::new(),
             reply: ReplyParts::default(),
+            structured_quote: None,
             quoted_excerpt_lines: None,
             send_lock: None,
             send_guard: None,
@@ -554,7 +557,15 @@ impl DraftSession {
         session.owner = stored.owner;
         session.locked_reply = stored.fields.in_reply_to.clone();
         session.fields.in_reply_to = session.locked_reply.clone();
-        session.quoted_excerpt_lines = stored.reply.excerpt_lines();
+        let html = &stored.reply.quote_html;
+        if super::reply::has_structured_quote(html) {
+            session.structured_quote = Some(std::sync::Arc::new(
+                fell_render::html_to_quote_document(html),
+            ));
+        }
+        session.quoted_excerpt_lines = stored
+            .reply
+            .excerpt_lines(session.structured_quote.as_deref());
         session.reply = stored.reply;
         if session.reply.references.is_empty()
             && let Some(parent) = session
@@ -1466,6 +1477,7 @@ impl DraftSession {
             attachments,
             unreviewed: self.hunks.len(),
             quoted: Some(self.reply.quote_html.clone()).filter(|html| !html.trim().is_empty()),
+            structured_quote: self.structured_quote.clone(),
             quoted_excerpt: self.reply.quote_excerpt,
             quoted_excerpt_lines: self.quoted_excerpt_lines,
             open: self.open,

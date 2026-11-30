@@ -3,7 +3,7 @@
 use sha2::{Digest as _, Sha256};
 
 use super::ReplyParts;
-use super::reply::{MAX_ORIGINAL_QUOTE_DEPTH, QUOTE_PRE, QUOTE_WRAPPED};
+use super::reply::{MAX_ORIGINAL_QUOTE_DEPTH, QUOTE_WRAPPED, STRUCTURED_QUOTE};
 
 pub(crate) const HEADER: &str = "X-Fell-Quote";
 
@@ -80,9 +80,20 @@ fn safe_quote_html(html: &str) -> bool {
                 return false;
             };
             match tag {
-                "blockquote" if depth <= MAX_ORIGINAL_QUOTE_DEPTH => depth += 1,
-                "/blockquote" if depth > 0 => depth -= 1,
-                "p" | "/p" | "br" | QUOTE_WRAPPED | QUOTE_PRE | "/pre" => {}
+                "blockquote" | STRUCTURED_QUOTE => {
+                    if depth > MAX_ORIGINAL_QUOTE_DEPTH {
+                        return false;
+                    }
+                    depth += 1;
+                }
+                "/blockquote" => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                QUOTE_WRAPPED => {}
+                _ if fell_render::is_quote_source_tag(tag) => {}
                 _ => return false,
             }
             true
@@ -109,8 +120,15 @@ mod tests {
     #[test]
     fn the_boundary_does_not_reuse_untrusted_markup_even_with_a_matching_digest() {
         let text = "On a day, Ada wrote:\n> coffee\n";
-        let markup = "<blockquote><img src=x onerror=alert(1)></blockquote>";
-        let header = encode(text, markup, false);
-        assert!(split(&header, text, &format!("<body>{markup}</body></html>")).is_none());
+        for content in [
+            r#"<img src="https://example.test/pixel">"#,
+            r#"<td style="background:url(https://example.test/pixel)">x</td>"#,
+            r#"<table data-fell-quote background="https://example.test/pixel"></table>"#,
+            r#"<code onclick="alert(1)">coffee</code>"#,
+        ] {
+            let markup = format!("<blockquote>{content}</blockquote>");
+            let header = encode(text, &markup, false);
+            assert!(split(&header, text, &format!("<body>{markup}</body></html>")).is_none());
+        }
     }
 }
