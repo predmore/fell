@@ -387,17 +387,30 @@ impl ReaderSelection {
                 head
             }
         };
-        // A motion that cannot move keeps the column, as in Vim; `$` on a
-        // line's end still sets the line-end column.
+        // A motion that fails (nothing to move to) keeps the column, as in
+        // Vim. One that names a column (`$`, `0`, `^`, `gg`, `G`) sets it
+        // even where the head already is.
         if head == start
-            && !matches!(
+            && matches!(
                 motion,
-                Move::LineEnd
-                    | Move::ScreenLineEnd
-                    | Move::Down
-                    | Move::Up
-                    | Move::ScreenDown
-                    | Move::ScreenUp
+                Move::Left
+                    | Move::Right
+                    | Move::WordNext
+                    | Move::WordBack
+                    | Move::WordEnd
+                    | Move::WordEndBack
+                    | Move::BigNext
+                    | Move::BigBack
+                    | Move::BigEnd
+                    | Move::BigEndBack
+                    | Move::SentenceNext
+                    | Move::SentenceBack
+                    | Move::ParagraphNext
+                    | Move::ParagraphBack
+                    | Move::Find(_)
+                    | Move::RepeatFind { .. }
+                    | Move::MatchBracket
+                    | Move::Percent
             )
         {
             state.visual = goal_before;
@@ -1161,7 +1174,7 @@ impl State {
                         found = Some((next, source.clone()));
                         break;
                     }
-                    if source.end >= leaf.text.len() {
+                    if source.end >= source_end(&leaf.text) {
                         break;
                     }
                     source = leaf.source_line(source.end + 1);

@@ -1433,6 +1433,35 @@ fn a_text_ending_in_a_break_has_no_empty_line_after_it() {
 }
 
 #[test]
+fn a_motion_naming_a_column_sets_it_even_where_the_head_is() {
+    // `$` on "a", then `0` (no move): the next `j` keeps column 0.
+    let (_app, mut window, state) = reader("<pre>a\nbc</pre>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    moved(&mut window, &state, Move::LineStart, 1);
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(head_of(&state).1, 2);
+}
+
+#[test]
+fn j_from_a_short_cell_past_a_wrapped_cell_ending_in_a_break_moves_on() {
+    let long = "word ".repeat(30);
+    let (_app, mut window, state) = reader(&format!(
+        "<table><tr><td>Hi</td><td>{}<br></td></tr></table><p>After.</p>",
+        long.trim_end()
+    ));
+    window.simulate_resize(gpui::size(px(320.), px(900.)));
+    redraw(&mut window);
+    assert!(state.leaf_texts()[1].ends_with('\n'), "{:?}", state.leaf_texts());
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::Down, 1);
+    let texts = state.leaf_texts();
+    assert_eq!(texts[head_of(&state).0], "After.");
+}
+
+#[test]
 fn a_motion_that_cannot_move_keeps_the_line_end_column() {
     let text = "1234567890\nabc";
     let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
