@@ -8,8 +8,8 @@ use cssparser::{Delimiter, ParseError, Parser, ParserInput, Token};
 use crate::html;
 
 mod layout;
-pub(crate) use layout::LayoutStyles;
 use layout::style_applies;
+pub(crate) use layout::{LayoutStyles, VisibilityRules};
 
 /// Largest scroll width that can be captured in a single raster.
 pub const WEB_SNAPSHOT_WIDTH_LIMIT: i32 = 8192;

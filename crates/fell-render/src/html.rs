@@ -2433,6 +2433,8 @@ pub(crate) fn is_zero_length(value: &str) -> bool {
 /// and the depth fallback. Zero font size hides inherited text but can
 /// leave images and explicitly sized descendants visible.
 pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutStyles) {
+    use crate::webview_html::VisibilityRules;
+
     let mut todo = vec![(*dom.root_element(), false, None)];
     let mut remove = Vec::new();
     // Subtrees made invisible, and those a descendant makes visible again.
@@ -2442,19 +2444,21 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
             Node::Element(element) => {
                 let (style, uncertain) =
                     styles.visibility_declarations(scraper::ElementRef::wrap(node).unwrap());
-                let zero = !uncertain && has_zero_font_size(element, &style, inherited_zero);
-                let hidden = !uncertain
+                let zero = !uncertain.affects(VisibilityRules::FONT)
+                    && has_zero_font_size(element, &style, inherited_zero);
+                let hidden = !uncertain.affects(VisibilityRules::VISIBILITY)
                     && declared_value(&style, "all").is_none()
                     && match declared_value(&style, "visibility") {
                         Some("hidden") => true,
                         None | Some("inherit" | "unset") => hidden_root.is_some(),
                         Some(_) => false,
                     };
-                let removed = !uncertain
-                    && (hidden_display(element, &style)
-                        || zero_clipped_box(element, &style)
-                        || (zero || hidden) && element.name() == "br"
-                        || hidden && matches!(element.name(), "img" | "hr" | "iframe"));
+                let removed = !uncertain.affects(VisibilityRules::DISPLAY)
+                    && hidden_display(element, &style)
+                    || !uncertain.affects(VisibilityRules::BOX)
+                        && zero_clipped_box(element, &style)
+                    || (zero || hidden) && element.name() == "br"
+                    || hidden && matches!(element.name(), "img" | "hr" | "iframe");
                 let root = match (hidden, hidden_root) {
                     (true, None) => {
                         concealed.push(node);
@@ -2516,9 +2520,6 @@ fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> 
     {
         return false;
     }
-    if declared_value(style, "max-height").is_some_and(is_zero_length) {
-        return true;
-    }
     let block = match declared_value(style, "display") {
         Some(
             "block" | "flow-root" | "inline-block" | "flex" | "inline-flex" | "grid"
@@ -2527,7 +2528,10 @@ fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> 
         None => is_block_tag(element.name()) && !matches!(element.name(), "table" | "tr"),
         _ => false,
     };
-    block && declared_value(style, "height").is_some_and(is_zero_length)
+    block
+        && ["height", "max-height"]
+            .into_iter()
+            .any(|name| declared_value(style, name).is_some_and(is_zero_length))
 }
 
 pub(crate) fn clips_vertical_overflow(style: &[Declaration]) -> bool {
@@ -2937,6 +2941,34 @@ mod tests {
                 "main",
             ] {
                 assert!(output.contains(&format!("Keep {visible}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn responsive_font_rules_do_not_reveal_display_none() {
+        let source = concat!(
+            "<style>::-webkit-scrollbar {display:none}",
+            ".preheader {display:none}",
+            "@media (max-width:620px) {table.body span {font-size:16px !important}",
+            ".padded {padding-bottom:56%}}",
+            ".padded {height:0;overflow:hidden}",
+            ".inline {max-height:0;overflow:hidden}</style>",
+            "<table class=body><tr><td><span class=preheader>Hide one</span>",
+            "<span style='display:none'>Hide two</span>Keep body</td></tr></table>",
+            "<p class=padded>Keep conditional padding</p>",
+            "<span class=inline>Keep inline height</span>",
+        );
+        let plain = html_to_document(source).plain_text();
+        let quoted = crate::quote::quote_source_html(source).unwrap();
+        for output in [plain, quoted] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "Keep body",
+                "Keep conditional padding",
+                "Keep inline height",
+            ] {
+                assert!(output.contains(label), "{output}");
             }
         }
     }
