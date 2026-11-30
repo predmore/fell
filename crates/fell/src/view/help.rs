@@ -294,11 +294,11 @@ const SUB_ROW_INSET: f32 = 12.;
 /// keys.
 const VISUAL_MODE_KEYS: &[(&str, &str)] = &[
     ("In visual mode", "o  v  ⇧V  gv  y  ⇧Y"),
-    ("Motions, with counts", "hjkl  {  }  (  )  gg  ⇧G"),
+    ("Motions, all with counts", "hjkl  (  )  {  }  %  gg  ⇧G"),
     ("Words", "w  b  e  ge  ⇧W  ⇧B  ⇧E  g⇧E"),
     ("Source lines", "0  ^  $  g_"),
     ("Screen lines", "gj  gk  g0  g$"),
-    ("Find", "f  ⇧F  t  ⇧T  ;  ,  %"),
+    ("Find on the line", "f  ⇧F  t  ⇧T  ;  ,"),
     ("On screen", "⇧H  ⇧M  ⇧L"),
     ("Pages", "ctrl-d  ctrl-u  ctrl-f  ctrl-b"),
 ];

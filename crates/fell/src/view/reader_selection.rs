@@ -533,16 +533,26 @@ impl Inbox {
                 KeyId::Space => Some(' '),
                 _ => None,
             });
-            if let Some(target) = target {
-                let find = SelectionFind {
-                    target,
-                    forward,
-                    till,
-                };
-                self.visual_motion(Move::Find(find), count, window);
+            match target {
+                Some(target) => {
+                    let find = SelectionFind {
+                        target,
+                        forward,
+                        till,
+                    };
+                    self.visual_motion(Move::Find(find), count, window);
+                }
+                // A page key drops the find and still pages.
+                None if matches!(key, KeyId::Ctrl(_)) => {}
+                None => {
+                    cx.notify();
+                    return true;
+                }
             }
-            cx.notify();
-            return true;
+            if target.is_some() {
+                cx.notify();
+                return true;
+            }
         }
         // The leader opens which-key as usual, whatever key it is.
         if key == self.session.keymap.leader {
@@ -594,7 +604,8 @@ impl Inbox {
             }),
             _ => None,
         };
-        if let Some(prefix) = prefix {
+        // The mouse has the selection until it lets go: no prefix waits.
+        if let Some(prefix) = prefix.filter(|_| !self.reader_selection.pressed()) {
             self.visual_pending = prefix;
             cx.notify();
             return true;
@@ -613,31 +624,26 @@ impl Inbox {
             cx.notify();
             return true;
         }
-        // Half a page (`Ctrl-d`, `Ctrl-u`), as the reader pages, or a whole
-        // one less two lines (`Ctrl-f`, `Ctrl-b`), as Vim does: the head
-        // moves that far on screen and the reader scrolls with it, so the
-        // head keeps its row.
-        if let KeyId::Ctrl(page @ ('d' | 'u' | 'f' | 'b')) = key {
+        // Half a page, as the reader pages: the head moves that far on
+        // screen and the reader scrolls with it, so the head keeps its row.
+        if let KeyId::Ctrl(half @ ('d' | 'u')) = key {
             self.visual_count = 0;
-            let height = self.conv_scroll.bounds().size.height;
             let pages = count.min(MAX_VISUAL_PAGES) as f32;
-            let step = if matches!(page, 'd' | 'u') {
-                height / 2.
-            } else {
-                let line = self
-                    .reader_selection
-                    .head_line()
-                    .map_or(px(0.), |line| line.size.height);
-                (height - line * 2.).max(height / 2.)
-            };
-            let distance = if matches!(page, 'd' | 'f') {
-                step * pages
-            } else {
-                -(step * pages)
-            };
+            let half_page = self.conv_scroll.bounds().size.height / 2. * pages;
+            let distance = if half == 'd' { half_page } else { -half_page };
             if let Some((before, after)) = self.reader_selection.visual_page(distance, window) {
                 self.scroll_reader_with_head(after.top() - before.top(), after);
             }
+            cx.notify();
+            return true;
+        }
+        // A page less two lines, as Vim scrolls it. A head that scrolls out
+        // of view goes to the first line shown whole (`Ctrl-f`) or the last
+        // (`Ctrl-b`), on its first character that is not blank, as Vim's
+        // default `startofline` puts it.
+        if let KeyId::Ctrl(page @ ('f' | 'b')) = key {
+            self.visual_count = 0;
+            self.page_visual(page == 'f', count.min(MAX_VISUAL_PAGES));
             cx.notify();
             return true;
         }
@@ -724,6 +730,42 @@ impl Inbox {
         }
         cx.notify();
         true
+    }
+
+    /// `Ctrl-f` and `Ctrl-b`: scroll `pages` pages less two lines, and keep
+    /// the head in view.
+    fn page_visual(&mut self, forward: bool, pages: usize) {
+        let view = self.conv_scroll.bounds();
+        let Some(head) = self.reader_selection.head_line() else {
+            return;
+        };
+        let step = (view.size.height - head.size.height * 2.).max(view.size.height / 2.);
+        let offset = f32::from(self.conv_scroll.offset().y);
+        let max = f32::from(self.conv_scroll.max_offset().height);
+        let distance = f32::from(step) * pages as f32;
+        let target = if forward {
+            offset - distance
+        } else {
+            offset + distance
+        }
+        .clamp(-max, 0.);
+        // Where the viewport will be, in this frame's coordinates.
+        let shown = gpui::Bounds {
+            origin: gpui::point(view.left(), view.top() + px(offset - target)),
+            size: view.size,
+        };
+        if head.top() < shown.top() || head.bottom() > shown.bottom() {
+            let place = if forward {
+                SelectionOnScreen::Top
+            } else {
+                SelectionOnScreen::Bottom
+            };
+            self.reader_selection.visual_on_screen(place, 1, shown);
+        }
+        if target != offset {
+            self.release_landing();
+            self.glide_conversation(offset, target);
+        }
     }
 
     /// Move the visual head and glide its line into view.

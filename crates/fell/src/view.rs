@@ -19774,7 +19774,7 @@ mod tests {
     }
 
     /// Type `keys`, one keystroke per character, drawing after each as the
-    /// app does. `^[` is `Ctrl-[`.
+    /// app does. `^[` is `Ctrl-[`, and `^f` is `Ctrl-f`.
     fn type_reader_keys(
         app: &mut gpui::TestAppContext,
         inbox: gpui::WindowHandle<super::Inbox>,
@@ -19782,13 +19782,16 @@ mod tests {
     ) {
         let mut chars = keys.chars().peekable();
         while let Some(ch) = chars.next() {
-            let keystroke = if ch == '^' && chars.next_if_eq(&'[').is_some() {
+            let control = (ch == '^')
+                .then(|| chars.next_if(|next| *next == '[' || next.is_ascii_lowercase()))
+                .flatten();
+            let keystroke = if let Some(key) = control {
                 Keystroke {
                     modifiers: Modifiers {
                         control: true,
                         ..Modifiers::default()
                     },
-                    key: "[".into(),
+                    key: key.to_string(),
                     key_char: None,
                 }
             } else if ch.is_ascii_alphabetic() {
@@ -19975,12 +19978,29 @@ mod tests {
         );
         type_reader_keys(&mut app, inbox, "v3Wgey");
         assert_eq!(clipboard_text(&app).as_deref(), Some("Ships (on Monday)"));
+        // A find takes Space before the leader does.
+        type_reader_keys(&mut app, inbox, "vf y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("Ships "));
         // In visual mode `f` finds; it does not forward the message.
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert_eq!(inbox.session.overlay, super::Overlay::None);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn ctrl_f_takes_the_head_to_the_top_of_the_next_page_as_vim_does() {
+        let lines: Vec<String> = (1..=200).map(|n| format!("line {n}")).collect();
+        let text = lines.join("\n");
+        let (mut app, inbox, _) = visual_reader(&[text.as_str()]);
+        type_reader_keys(&mut app, inbox, "v^fy");
+        let copied = clipboard_text(&app).unwrap();
+        let last = copied.lines().last().unwrap().to_owned();
+        // The head left its row for the first line of the next page, on its
+        // first character, as Vim's `startofline` puts it.
+        assert!(copied.lines().count() > 5, "{copied:?}");
+        assert_eq!(last, "l");
     }
 
     #[test]

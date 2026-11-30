@@ -1372,6 +1372,49 @@ fn h_m_and_l_take_lines_on_screen_with_counts() {
 }
 
 #[test]
+fn motions_at_the_message_edges_follow_vim() {
+    // `W` past the last word goes to the end.
+    let (_app, mut window, state) = reader("<p>Ships</p>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::BigNext, 1);
+    assert_eq!(state.text().as_deref(), Some("Ships"));
+    // `%` carries its count of brackets into the next element.
+    let (_app, mut window, state) = reader("<p>(start</p><p>end)</p>");
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::MatchBracket, 1);
+    assert_eq!(head_of(&state), (1, 3));
+    moved(&mut window, &state, Move::MatchBracket, 1);
+    assert_eq!(head_of(&state), (0, 0));
+    // Past 100% nothing moves.
+    moved(&mut window, &state, Move::Percent, 101);
+    assert_eq!(head_of(&state), (0, 0));
+}
+
+#[test]
+fn a_find_that_fails_keeps_the_column() {
+    let text = "1234567890\nabc\n1234567890";
+    let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+    assert!(state.start_visual("message", whole()));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    moved(&mut window, &state, Move::Down, 1);
+    let find = Find {
+        target: 'z',
+        forward: true,
+        till: false,
+    };
+    moved(&mut window, &state, Move::Find(find), 1);
+    moved(&mut window, &state, Move::Down, 1);
+    assert_eq!(
+        head_of(&state).1,
+        text.len() - 1,
+        "still at line ends after `$`"
+    );
+}
+
+#[test]
 fn gv_with_nothing_to_reselect_is_a_miss() {
     let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
     assert!(!state.start_visual_as("message", whole(), VisualStart::Reselect));
