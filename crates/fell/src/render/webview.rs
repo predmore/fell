@@ -561,7 +561,7 @@ fn wait_for_images(
                     // Shadows by themselves do not establish a text target.
                     return !transparent(style.color) && !transparent(style.webkitTextFillColor);
                 };
-                const plainImage = element => {
+                const plainImage = (element, rect) => {
                     if (!element.hasAttribute('data-fell-reader-image')) return false;
                     const own = styleOf(element);
                     if (own.objectFit !== 'contain' || own.objectPosition !== '50% 50%' || own.borderRadius !== '0px') return false;
@@ -570,6 +570,17 @@ fn wait_for_images(
                         if (style.opacity !== '1' || style.filter !== 'none' || style.mixBlendMode !== 'normal' ||
                             style.transform !== 'none' || style.clipPath !== 'none' ||
                             (style.maskImage && style.maskImage !== 'none')) return false;
+                        if (node === element) continue;
+                        const clipX = style.overflowX !== 'visible';
+                        const clipY = style.overflowY !== 'visible';
+                        if (clipX || clipY) {
+                            const box = node.getBoundingClientRect();
+                            const left = box.left + node.clientLeft;
+                            const top = box.top + node.clientTop;
+                            if (style.borderRadius !== '0px' ||
+                                (clipX && (rect.left < left || rect.right > left + node.clientWidth)) ||
+                                (clipY && (rect.top < top || rect.bottom > top + node.clientHeight))) return false;
+                        }
                     }
                     return true;
                 };
@@ -590,9 +601,10 @@ fn wait_for_images(
                             const rects = (text ? range : element).getClientRects();
                             const source = !text && element.getAttribute('data-fell-remote-raster');
                             if (source && remoteRasters.length < 48 && rects.length === 1 &&
-                                element.complete && element.naturalWidth > 0 && plainImage(element)) {
+                                element.complete && element.naturalWidth > 0) {
                                 const rect = rects[0];
-                                if (rect.left >= 0 && rect.top >= 0 && rect.right <= captureWidth && rect.bottom <= viewportHeight) {
+                                if (rect.left >= 0 && rect.top >= 0 && rect.right <= captureWidth &&
+                                    rect.bottom <= viewportHeight && plainImage(element, rect)) {
                                     remoteRasters.push({source, rect: [rect.left, rect.top, rect.width, rect.height]});
                                 }
                             }
@@ -1349,6 +1361,14 @@ mod tests {
                 assert_eq!(above.lines, next_above.lines);
                 assert!(next_below.lines[0][0] - below.lines[0][0] > 120.);
                 assert!(contains_display_color(&loaded, [0x25, 0x79, 0x9d]));
+
+                let clipped = fell_render::WebMail::prepare(
+                    "<p style='height:40px;overflow:hidden'><img src='https://example.test/map.png' alt='Map'></p>",
+                );
+                let clipped =
+                    render(clipped.page_with_remote_images("light", None, |_| Some(src.clone())));
+                assert!(contains_display_color(&clipped, [0x25, 0x79, 0x9d]));
+                assert!(clipped.remote_rasters.is_empty());
             },
         );
     }

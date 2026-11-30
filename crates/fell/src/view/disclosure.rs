@@ -352,7 +352,13 @@ impl Element for Layered {
                 window.with_content_mask(
                     self.clipped[index].then_some(ContentMask { bounds }),
                     |window| {
-                        layer.prepaint_at(origin, window, cx);
+                        if self.alpha[index] > 0.0 {
+                            layer.prepaint_at(origin, window, cx);
+                        } else {
+                            crate::render::without_selection_scope(|| {
+                                layer.prepaint_at(origin, window, cx);
+                            });
+                        }
                     },
                 );
             }

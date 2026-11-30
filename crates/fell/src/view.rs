@@ -13957,6 +13957,7 @@ fn web_message_body(
         web.body.is_colorless() || web.outgoing.as_ref().is_some_and(Body::is_colorless);
     let native_images = web.native_image_frame();
     let handoff = if web.image_consent
+        && web.steady_images
         && native_images.is_some_and(|images| images.pictures.is_some())
     {
         match (&web.outgoing, &web.body) {
@@ -14132,7 +14133,11 @@ fn web_message_body(
                 .into_any_element()
         }
     };
-    let incoming = layer(&web.body, folds.live, web.native_probes.as_ref());
+    let incoming = layer(
+        &web.body,
+        folds.live && (handoff.is_none() || web.body_alpha[1] > 0.),
+        web.native_probes.as_ref(),
+    );
     let incoming = if let Some(batch) = &web.continuation_batch {
         let palette = mail_body::palette(theme);
         let gap = fell_render::reader_paragraph_gap(theme.ui_px);
