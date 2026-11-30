@@ -871,10 +871,19 @@ impl Panel {
         }
         self.sessions.push(session);
         // A session that starts while the harness list (or nothing) has the
-        // cursor gives the prompt the keyboard.
+        // cursor gives the keyboard to its state card if it has one (not
+        // installed, can't start), else to the prompt.
         if self.open && matches!(self.cursor, None | Some(Cursor::Harness(_))) {
-            self.prompt.insert_mode();
-            self.place(Cursor::Prompt, now);
+            match self.state_cursor() {
+                Some(card) => {
+                    self.prompt.normal_mode();
+                    self.place(card, now);
+                }
+                None => {
+                    self.prompt.insert_mode();
+                    self.place(Cursor::Prompt, now);
+                }
+            }
         }
     }
 }

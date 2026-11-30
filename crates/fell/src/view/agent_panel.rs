@@ -1187,14 +1187,11 @@ impl Inbox {
             .map(|session| session.label.clone())
             .or_else(|| self.agent.harness.as_ref().map(|h| h.label.clone()))
             .unwrap_or_else(|| "Agent".into());
+        // States with their own card below aren't repeated up here.
         let state = panel.session().and_then(|session| match &session.state {
             HostState::Starting { .. } => Some("Starting…"),
-            HostState::NotStarted => Some("Not started"),
-            HostState::NeedsAuth(_) => Some("Sign-in needed"),
-            HostState::Stopped { .. } | HostState::Failed(_) => Some("Stopped"),
-            HostState::NotInstalled { .. } => Some("Not installed"),
             HostState::Ready if session.waiting() => Some("Waiting on you"),
-            HostState::Ready => None,
+            _ => None,
         });
         // When it doesn't fit, the mode goes first, then the scopes shorten
         // to letters, then the full-width button (docs/agents.md, "Header").
@@ -1729,8 +1726,9 @@ fn permission_card(
         // Answered: one tool line, with its mark.
         // The decision first; the command is what shortens.
         let (mark, color, word) = match outcome {
+            // A decision, not a result: a quiet mark, not a tool's green ✓.
             CardOutcome::Chosen(name) if name.to_lowercase().contains("allow") => {
-                ("✓", theme.success, name.clone())
+                ("✓", theme.dimmed, name.clone())
             }
             CardOutcome::Chosen(name) => ("✗", theme.dimmed, name.clone()),
             CardOutcome::Cancelled => ("✗", theme.dimmed, "Cancelled".to_owned()),
@@ -2155,8 +2153,8 @@ fn state_card(
         ),
         HostState::NotInstalled { hint } => (
             format!("{label} isn't installed"),
-            Some(format!("{hint} · y copies it · r checks again")),
-            None,
+            Some("y copies the install command · r checks again".into()),
+            Some(hint.clone()),
         ),
         HostState::Failed(reason) => (
             format!("{label} can't start"),
@@ -2170,7 +2168,10 @@ fn state_card(
         ),
     };
     let on = cursor == Some(Cursor::State);
-    let tail = stderr.filter(|_| stderr_open).map(|stderr| {
+    // The install command always shows, on its own line; a stderr tail
+    // only once asked for.
+    let always = matches!(session.state, HostState::NotInstalled { .. });
+    let tail = stderr.filter(|_| stderr_open || always).map(|stderr| {
         let lines: Vec<&str> = stderr.lines().collect();
         lines[lines.len().saturating_sub(20)..].join("\n")
     });
