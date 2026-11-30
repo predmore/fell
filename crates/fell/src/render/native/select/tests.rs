@@ -176,6 +176,8 @@ struct Reader {
     state: ReaderSelection,
     gallery: ImageGallery,
     scroll: Option<ScrollHandle>,
+    links: bool,
+    table_fill: Option<u32>,
 }
 
 impl gpui::Render for Reader {
@@ -189,7 +191,7 @@ impl gpui::Render for Reader {
                 (width, 0., width),
                 (width, 0.),
                 (width, width),
-                palette.background,
+                self.table_fill.unwrap_or(palette.background),
             );
             div()
                 .size_full()
@@ -201,7 +203,7 @@ impl gpui::Render for Reader {
                     &palette,
                     false,
                     &self.gallery,
-                    layout,
+                    super::super::BlockColumns::from(layout).with_links(self.links),
                     super::super::BLOCK_GAP,
                     &markers,
                 ))
@@ -236,6 +238,8 @@ fn reader_with_scroll(
         doc,
         state: shared,
         scroll,
+        links: true,
+        table_fill: None,
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
     window.update(|window, cx| window.draw(cx).clear());
@@ -811,6 +815,24 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
         window.draw(cx).clear();
         assert_eq!(window.focused(cx).as_ref(), Some(&last));
         last
+    });
+    window.update(|window, cx| {
+        let reader = window.root::<Reader>().flatten().unwrap();
+        window.blur();
+        reader.update(cx, |reader, _| {
+            reader.links = false;
+            reader.table_fill = Some(0x991122);
+        });
+        window.draw(cx).clear();
+        assert!(selection.0.borrow().leaves.is_empty());
+        window.focus_prev();
+        assert!(window.focused(cx).is_none());
+
+        reader.update(cx, |reader, _| reader.links = true);
+        window.draw(cx).clear();
+        window.focus_prev();
+        assert_eq!(window.focused(cx).as_ref(), Some(&last));
+        window.draw(cx).clear();
     });
     window.simulate_keystrokes("y");
     assert_eq!(

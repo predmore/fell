@@ -201,6 +201,7 @@ impl LargeTable {
                 pictures: self.pictures.as_ref(),
                 prior: None,
                 progress: 1.,
+                caption_opacity: u8::MAX,
                 loading: false,
                 handoff: None,
             }),
@@ -237,7 +238,11 @@ impl LargeTable {
 
     fn key(&self, window: &Window) -> LayoutKey {
         LayoutKey {
-            reader: self.layout.reader,
+            // Focus changes the card fill while the row bounds stay put.
+            reader: self
+                .layout
+                .reader
+                .map(|reader| ReaderTable { fill: 0, ..reader }),
             width: self.layout.width,
             prose: self.layout.prose,
             wide_inset: self.layout.wide_inset,
@@ -340,16 +345,19 @@ impl Element for LargeTable {
                 self.columns(),
                 None,
             );
-            let capture = RowCapture::default();
-            table.capture = Some(capture.clone());
-            (
-                table.into_any_element(),
-                Some(ColdLayout {
+            // A held preview can reuse the live geometry. Keep it until
+            // links return, including when a passive frame has a different
+            // width and needs its own layout.
+            let cold = self.layout.links.then(|| {
+                let capture = RowCapture::default();
+                table.capture = Some(capture.clone());
+                ColdLayout {
                     key,
                     capture,
                     state,
-                }),
-            )
+                }
+            });
+            (table.into_any_element(), cold)
         };
         let layout = table.request_layout(window, cx);
         (layout, LargeTableFrame { table, cold })
@@ -485,23 +493,29 @@ impl Element for VisibleRows {
         let shell = self.table.shell();
         let measure = &self.cached.measure;
         let bases = shell.grid_bases(measure);
-        let mut visible = Vec::with_capacity(end - first);
-        let mut skipped = 0;
-        for (index, row) in rows.iter().enumerate() {
-            let origin = bounds.origin + row.bounds.origin;
-            if !(first..end).contains(&index) && !row.links.iter().any(|link| link.focused(window))
-            {
-                for link in row.links.iter() {
-                    link.locate(origin.y.into());
-                }
-                continue;
-            }
-            let replay = |skip: &[CachedRow]| {
+        let interactive = self.table.layout.links;
+        let replay = |skip: &[CachedRow]| {
+            if interactive {
                 select::replay_leaves(
                     skip.iter()
                         .map(|row| (row.leaves.as_slice(), bounds.origin + row.bounds.origin)),
                 );
-            };
+            }
+        };
+        let mut visible = Vec::with_capacity(end - first);
+        let mut skipped = 0;
+        for (index, row) in rows.iter().enumerate() {
+            let origin = bounds.origin + row.bounds.origin;
+            if !((first..end).contains(&index)
+                || interactive && row.links.iter().any(|link| link.focused(window)))
+            {
+                if interactive {
+                    for link in row.links.iter() {
+                        link.locate(origin.y.into());
+                    }
+                }
+                continue;
+            }
             replay(&rows[skipped..index]);
             skipped = index + 1;
             let mut row_element = {
@@ -535,11 +549,7 @@ impl Element for VisibleRows {
             });
             visible.push((index, row_element));
         }
-        select::replay_leaves(
-            rows[skipped..]
-                .iter()
-                .map(|row| (row.leaves.as_slice(), bounds.origin + row.bounds.origin)),
-        );
+        replay(&rows[skipped..]);
         visible
     }
 
@@ -553,6 +563,12 @@ impl Element for VisibleRows {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if !self.table.layout.links {
+            for (_, row) in rows {
+                row.paint(window, cx);
+            }
+            return;
+        }
         let mut rendered = rows.iter_mut().peekable();
         for (index, cached) in self.cached.rows.iter().enumerate() {
             if let Some((_, row)) = rendered.next_if(|(shown, _)| *shown == index) {

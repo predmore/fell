@@ -1422,11 +1422,13 @@ fn render_table(
     if let Some(source) = source
         && let BlockColumns::Fixed(layout) = columns
         && layout.reader.is_some()
-        && layout.links
         && probes.is_none()
         && (!source.has_remote
             || layout.remote_images.is_none_or(|frame| {
-                !frame.loading && frame.progress == 1. && frame.handoff.is_none()
+                !frame.loading
+                    && frame.progress == 1.
+                    && frame.caption_opacity == u8::MAX
+                    && frame.handoff.is_none()
             }))
     {
         return table_cache::LargeTable::new(source.clone(), layout, context).into_any_element();
