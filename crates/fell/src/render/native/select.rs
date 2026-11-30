@@ -271,9 +271,9 @@ fn selection_blocks(pieces: &[Piece]) -> Vec<QuoteBlock> {
                 0
             };
             let mut rows = vec![Vec::new(); (last_row - first_row) as usize + 1];
-            for piece in group {
+            for cell_pieces in group.chunk_by(|a, b| a.ctx.cell == b.ctx.cell) {
+                let piece = &cell_pieces[0];
                 let (_, row, column) = piece.ctx.cell.expect("grouped table cell");
-                let text = clean(piece.text, piece.range.clone(), piece.skip);
                 let row = &mut rows[(row - first_row) as usize];
                 let end = if first_row == last_row {
                     last_column as usize + 1
@@ -281,11 +281,11 @@ fn selection_blocks(pieces: &[Piece]) -> Vec<QuoteBlock> {
                     piece.ctx.table_columns
                 };
                 row.resize_with(end - start, String::new);
-                let cell = &mut row[column as usize - start];
-                if !cell.is_empty() && !text.is_empty() {
-                    cell.push('\n');
-                }
-                cell.push_str(&text);
+                row[column as usize - start] = selection_lines(cell_pieces, false)
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
             }
             blocks.push(QuoteBlock::Table {
                 depth,
