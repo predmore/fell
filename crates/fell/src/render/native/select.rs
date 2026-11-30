@@ -799,10 +799,10 @@ impl Leaf {
     }
 
     fn on_text(&self, position: Point<Pixels>, window: &Window) -> bool {
-        let hovered = match &self.hitbox {
-            Some(hitbox) => hitbox.is_hovered(window),
-            None => self.bounds.contains(&position),
-        };
+        let hovered = self
+            .hitbox
+            .as_ref()
+            .is_some_and(|hitbox| hitbox.is_hovered(window));
         hovered
             && match &self.lines {
                 Lines::Snapshot(layout) => layout.hit(position, true).is_some(),

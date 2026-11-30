@@ -821,14 +821,26 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     scroll.set_offset(point(px(0.), -bottom.top()));
     window.update(|window, cx| window.draw(cx).clear());
     assert!(selection.0.borrow().leaves.last().unwrap().hitbox.is_some());
+    window.update(|window, _| {
+        let state = selection.0.borrow();
+        let hidden = &state.leaves[0];
+        assert!(hidden.hitbox.is_none());
+        assert!(!hidden.on_text(hidden.bounds.center(), window));
+    });
     assert!(selection.text().unwrap().contains("Depot 1997"));
     moved(&mut window, &selection, Move::Up, 9_999);
     scroll.set_offset(point(px(0.), px(0.)));
     assert_eq!(head().0, 0);
 
+    window.update(|window, cx| window.draw(cx).clear());
+    start(&mut window);
+    moved(&mut window, &selection, Move::Right, 3);
+    let before_resize = selection.text().expect("selected part of the first depot");
+
     window.simulate_resize(gpui::size(px(255.), px(700.)));
     window.update(|window, cx| window.draw(cx).clear());
     assert_warm(&mut window);
+    assert_eq!(selection.text().as_deref(), Some(before_resize.as_str()));
     start(&mut window);
     moved(&mut window, &selection, Move::Down, 9_999);
     assert_eq!(head().0 as usize, ROWS);
