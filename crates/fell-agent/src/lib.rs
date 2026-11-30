@@ -3,20 +3,21 @@
 #![deny(unsafe_code)]
 
 mod acp;
+mod events;
 mod harness;
 mod process;
 mod workspace;
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use serde_json::Value;
 
+pub use events::HostEvents;
 pub use harness::{HarnessId, HarnessPreset, LaunchSpec, resolve_program};
 
 /// Configuration for a single ACP session and its Fell MCP server.
@@ -71,6 +72,25 @@ pub enum ContextRef {
         /// The UI's chip label. Fell keeps mail subjects out of ACP prompts.
         subject: String,
     },
+    Draft {
+        account: String,
+        draft_id: String,
+        /// The UI's chip label. Fell keeps draft subjects out of ACP prompts.
+        subject: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSource {
+    Meta,
+    Name,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTool {
+    pub server: String,
+    pub tool: String,
+    pub source: McpSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,12 +99,13 @@ pub struct ToolCallInfo {
     pub title: String,
     pub kind: ToolKind,
     pub status: ToolStatus,
-    /// Oversized JSON is represented as JSON null.
+    /// Oversized JSON is represented as a string preview of the serialized value.
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
     pub content: String,
-    /// Harness-reported MCP identity, for display only.
-    pub mcp_tool: Option<(String, String)>,
+    pub truncated: bool,
+    /// Harness-reported MCP identity and the field it came from.
+    pub mcp_tool: Option<McpTool>,
 }
 
 /// Patches only the supplied fields of the tool call with this ID.
@@ -97,7 +118,9 @@ pub struct ToolCallDelta {
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
     pub content: Option<String>,
-    pub mcp_tool: Option<(String, String)>,
+    /// Whether any details supplied in this update were cut short.
+    pub truncated: bool,
+    pub mcp_tool: Option<McpTool>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +227,11 @@ pub enum HostError {
 
 #[derive(Debug)]
 pub enum HostEvent {
+    Initialized {
+        agent_name: Option<String>,
+        agent_version: Option<String>,
+        auth_methods: Vec<AuthMethod>,
+    },
     Started {
         agent_name: Option<String>,
         agent_version: Option<String>,
@@ -255,7 +283,7 @@ pub enum HostEvent {
 pub trait AgentHost: Send {
     /// Submit a prompt. It starts when the session is ready and earlier turns have ended.
     fn prompt(&mut self, prompt: Prompt) -> TurnId;
-    /// Cancel the active turn and withdraw its permission requests.
+    /// Cancel submitted turns and withdraw the active turn's permission requests.
     fn cancel(&mut self);
     /// Choose an offered option, or pass `None` to cancel the permission request.
     fn answer_permission(&mut self, id: PermissionId, option: Option<OptionId>);
@@ -275,7 +303,7 @@ pub struct AcpHost {
     commands: async_mpsc::UnboundedSender<Command>,
     stop: Option<oneshot::Sender<()>>,
     done: mpsc::Receiver<()>,
-    active_turn: Arc<AtomicU64>,
+    stderr: process::StderrTail,
     next_turn: u64,
 }
 
@@ -284,29 +312,36 @@ impl AcpHost {
     pub fn start(
         launch: LaunchSpec,
         session: SessionSpec,
-    ) -> Result<(Self, async_mpsc::UnboundedReceiver<HostEvent>), HostError> {
+    ) -> Result<(Self, HostEvents), HostError> {
         let (commands, command_rx) = async_mpsc::unbounded();
-        let (events, event_rx) = async_mpsc::unbounded();
+        let (events, event_rx) = events::channel();
         let (stop, stop_rx) = oneshot::channel();
         let (done_tx, done) = mpsc::channel();
         let environment = std::env::vars_os().collect();
-        let active_turn = Arc::new(AtomicU64::new(0));
-        let worker_turn = active_turn.clone();
+        let stderr = process::StderrTail::default();
+        let worker_stderr = stderr.clone();
 
         thread::Builder::new()
             .name("fell-agent-acp".into())
             .spawn(move || {
-                if let Err(error) = async_io::block_on(process::run(
-                    launch,
-                    session,
-                    environment,
-                    command_rx,
-                    &events,
-                    stop_rx,
-                    worker_turn,
-                )) {
-                    let _ = events.unbounded_send(HostEvent::Error(error));
-                }
+                let mut commands = acp::Commands::new(command_rx);
+                async_io::block_on(async {
+                    if let Err(error) = process::run(
+                        launch,
+                        session,
+                        environment,
+                        &mut commands,
+                        &events,
+                        stop_rx,
+                        &worker_stderr,
+                    )
+                    .await
+                    {
+                        let reason = TurnEndReason::Error(error.to_string());
+                        events.send_terminal(HostEvent::Error(error));
+                        commands.finish(&events, reason).await;
+                    }
+                });
                 drop(events);
                 let _ = done_tx.send(());
             })
@@ -317,11 +352,16 @@ impl AcpHost {
                 commands,
                 stop: Some(stop),
                 done,
-                active_turn,
+                stderr,
                 next_turn: 0,
             },
             event_rx,
         ))
+    }
+
+    /// The latest stderr from the harness, even while it is still starting.
+    pub fn stderr_tail(&self) -> String {
+        self.stderr.snapshot()
     }
 
     /// Begin shutdown and wait up to `timeout` for process reaping and directory cleanup.
@@ -343,9 +383,10 @@ impl AgentHost for AcpHost {
     }
 
     fn cancel(&mut self) {
-        let turn = self.active_turn.load(Ordering::Relaxed);
-        if turn != 0 {
-            let _ = self.commands.unbounded_send(Command::Cancel(TurnId(turn)));
+        if self.next_turn != 0 {
+            let _ = self
+                .commands
+                .unbounded_send(Command::Cancel(TurnId(self.next_turn)));
         }
     }
 

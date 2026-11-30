@@ -5,13 +5,14 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::path::Path;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol as sdk;
 use async_io::Async;
 use futures::channel::{mpsc, oneshot};
-use futures::future::{BoxFuture, Either, Fuse, FusedFuture, select};
+use futures::future::{BoxFuture, Either, Fuse, FusedFuture, pending, select};
+use futures::stream::FusedStream;
 use futures::{FutureExt, StreamExt};
 use sdk::v1::{ConnectionTo, Responder, schema as wire};
 use serde_json::Value;
@@ -19,13 +20,13 @@ use serde_json::Value;
 use self::tool::{tool_call, tool_update};
 use self::transport::transport;
 
+use crate::events::EventSender;
 use crate::{
     AuthMethod, Command, ContextRef, HostError, HostEvent, Mode, ModeId, OptionId, PermissionId,
     PermissionKind, PermissionOption, PlanEntry, PlanPriority, PlanStatus, Prompt, SessionSpec,
     ToolCallInfo, TurnEndReason, TurnId,
 };
 
-const EVENT_BACKLOG: usize = 256;
 const MAX_ITEMS: usize = 32;
 const MAX_PERMISSIONS: usize = 8;
 const MAX_ID: usize = 1024;
@@ -38,9 +39,85 @@ type PendingCall<T> = Fuse<BoxFuture<'static, sdk::Result<T>>>;
 
 #[derive(Clone)]
 pub(crate) struct ConnectionState {
-    events: mpsc::UnboundedSender<HostEvent>,
+    events: EventSender,
     session: Arc<Mutex<State>>,
-    active_turn: Arc<AtomicU64>,
+}
+
+pub(crate) struct Commands {
+    receiver: mpsc::UnboundedReceiver<Command>,
+    prompts: VecDeque<(TurnId, Prompt)>,
+    wanted_mode: Option<ModeId>,
+}
+
+impl Commands {
+    pub(crate) fn new(receiver: mpsc::UnboundedReceiver<Command>) -> Self {
+        Self {
+            receiver,
+            prompts: VecDeque::new(),
+            wanted_mode: None,
+        }
+    }
+
+    async fn next(&mut self) -> Command {
+        match self.receiver.next().await {
+            Some(command) => command,
+            // Shutdown signals the supervisor before closing this channel.
+            None => pending().await,
+        }
+    }
+
+    fn cancel_through(&mut self, events: &EventSender, last: TurnId) {
+        while self
+            .prompts
+            .front()
+            .is_some_and(|(turn, _)| turn.0 <= last.0)
+        {
+            let (turn, _) = self.prompts.pop_front().unwrap();
+            events.send_terminal(HostEvent::TurnEnded {
+                turn,
+                reason: TurnEndReason::Cancelled,
+            });
+        }
+    }
+
+    pub(crate) async fn finish(&mut self, events: &EventSender, reason: TurnEndReason) {
+        self.receiver.close();
+        let end = |turn| {
+            events.send_terminal(HostEvent::TurnEnded {
+                turn,
+                reason: reason.clone(),
+            })
+        };
+        for (turn, _) in self.prompts.drain(..) {
+            end(turn);
+        }
+        // Closing rejects new sends, but an in-flight send can still be
+        // publishing its command. Drain until EOF so that turn ends too.
+        while let Some(command) = self.receiver.next().await {
+            if let Command::Prompt(turn, _) = command {
+                end(turn);
+            }
+        }
+    }
+
+    async fn while_starting<T>(
+        &mut self,
+        events: &EventSender,
+        response: impl Future<Output = sdk::Result<T>>,
+    ) -> sdk::Result<T> {
+        let mut response = pin!(response.fuse());
+        loop {
+            futures::select_biased! {
+                result = response => return result,
+                command = self.next().fuse() => match command {
+                    Command::Prompt(turn, prompt) => self.prompts.push_back((turn, prompt)),
+                    Command::Cancel(turn) => self.cancel_through(events, turn),
+                    Command::SetMode(mode) => self.wanted_mode = Some(mode),
+                    Command::Permission(..) => {}
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -61,19 +138,15 @@ struct PendingPermission {
 }
 
 impl ConnectionState {
-    pub(crate) fn new(
-        events: mpsc::UnboundedSender<HostEvent>,
-        active_turn: Arc<AtomicU64>,
-    ) -> Self {
+    pub(crate) fn new(events: EventSender) -> Self {
         Self {
             events,
             session: Arc::new(Mutex::new(State::default())),
-            active_turn,
         }
     }
 
     fn emit(&self, state: &mut State, event: HostEvent) {
-        if self.events.len() < EVENT_BACKLOG && self.events.unbounded_send(event).is_ok() {
+        if self.events.send(event) {
             return;
         }
         if let Some(overflow) = state.overflow.take() {
@@ -84,7 +157,6 @@ impl ConnectionState {
     fn start_turn(&self, turn: TurnId) {
         let mut state = self.session.lock().unwrap();
         state.turn = Some(turn);
-        self.active_turn.store(turn.0, Relaxed);
         self.emit(&mut state, HostEvent::TurnStarted { turn });
     }
 
@@ -93,10 +165,8 @@ impl ConnectionState {
         self.withdraw_permissions(&mut state);
         state.cancelling = false;
         if let Some(turn) = state.turn.take() {
-            self.active_turn.store(0, Relaxed);
-            let _ = self
-                .events
-                .unbounded_send(HostEvent::TurnEnded { turn, reason });
+            self.events
+                .send_terminal(HostEvent::TurnEnded { turn, reason });
         }
     }
 
@@ -108,7 +178,7 @@ impl ConnectionState {
     ) -> sdk::Result<()> {
         let mut state = self.session.lock().unwrap();
         // The requested turn may have finished while this command was queued.
-        if state.turn == Some(turn) && !state.cancelling {
+        if state.turn.is_some_and(|active| active.0 <= turn.0) && !state.cancelling {
             state.cancelling = true;
             cx.send_notification(wire::CancelNotification::new(session_id.clone()))?;
             self.withdraw_permissions(&mut state);
@@ -121,9 +191,8 @@ impl ConnectionState {
             let _ = pending
                 .answer
                 .send(wire::RequestPermissionOutcome::Cancelled);
-            let _ = self
-                .events
-                .unbounded_send(HostEvent::PermissionWithdrawn { id: pending.id });
+            self.events
+                .send_terminal(HostEvent::PermissionWithdrawn { id: pending.id });
         }
     }
 
@@ -156,9 +225,8 @@ impl ConnectionState {
             .position(|pending| pending.id == id)
         {
             state.permissions.remove(at);
-            let _ = self
-                .events
-                .unbounded_send(HostEvent::PermissionWithdrawn { id });
+            self.events
+                .send_terminal(HostEvent::PermissionWithdrawn { id });
         }
     }
 
@@ -199,6 +267,7 @@ impl ConnectionState {
             raw_input: delta.raw_input,
             raw_output: delta.raw_output,
             content: delta.content.unwrap_or_default(),
+            truncated: delta.truncated,
             mcp_tool: delta.mcp_tool,
         };
 
@@ -285,14 +354,20 @@ impl ConnectionState {
     }
 }
 
+pub(crate) enum ConnectionOutcome {
+    Closed,
+    NeedsAuth,
+}
+
 pub(crate) async fn connect(
     stdin: Async<File>,
     stdout: Async<File>,
     cwd: &Path,
     spec: SessionSpec,
-    commands: mpsc::UnboundedReceiver<Command>,
+    commands: &mut Commands,
     state: ConnectionState,
-) -> sdk::Result<()> {
+    transport_failed: Arc<AtomicBool>,
+) -> sdk::Result<ConnectionOutcome> {
     let (overflow, overflow_rx) = oneshot::channel();
     state.session.lock().unwrap().overflow = Some(overflow);
     let notifications = state.clone();
@@ -308,79 +383,103 @@ pub(crate) async fn connect(
             },
             sdk::on_receive_notification!(),
         )
+        // No dynamic session handlers are installed. Consume these before
+        // the SDK can park unknown notifications with a sessionId.
+        .on_receive_notification(
+            async |_: sdk::UntypedMessage, _| Ok(()),
+            sdk::on_receive_notification!(),
+        )
         .on_receive_request(
             async move |request: wire::RequestPermissionRequest, responder, cx| {
                 permissions.permission(request, responder, cx)
             },
             sdk::on_receive_request!(),
         )
-        .connect_with(transport(stdin, stdout), async move |cx| {
-            let init = cx
-                .send_request(
-                    wire::InitializeRequest::new(sdk::schema::ProtocolVersion::V1)
-                        .client_info(wire::Implementation::new("fell", env!("CARGO_PKG_VERSION")))
-                        .client_capabilities(wire::ClientCapabilities::new()),
-                )
-                .block_task()
-                .await?;
-            let request = session_request(
-                cwd,
-                spec,
-                init.agent_capabilities
-                    .session_capabilities
-                    .system_prompt
-                    .is_some(),
-            )?;
-            let session = match cx.send_request(request).block_task().await {
-                Ok(session) => session,
-                Err(error)
-                    if !sdk::is_incoming_transport_closed(&error)
-                        && !sdk::is_connection_terminated(&error)
-                        && (error.code == sdk::ErrorCode::AUTH_REQUIRED
-                            || !init.auth_methods.is_empty()) =>
-                {
-                    let methods = init
-                        .auth_methods
-                        .into_iter()
-                        .take(MAX_ITEMS)
-                        .filter_map(auth_method)
-                        .collect();
-                    state.emit(
-                        &mut state.session.lock().unwrap(),
-                        HostEvent::NeedsAuth { methods },
-                    );
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
-            };
-
-            if !valid_id(&session.session_id.0) {
-                return Err(protocol_error("invalid ACP session ID"));
-            }
-            let (modes, current_mode) = initial_modes(session.modes);
-            let (agent_name, agent_version) = match init.agent_info {
-                Some(info) => (
-                    Some(capped(info.title.unwrap_or(info.name), LABEL_LIMIT)),
-                    Some(capped(info.version, LABEL_LIMIT)),
-                ),
-                None => (None, None),
-            };
-            {
-                let mut shared = state.session.lock().unwrap();
-                shared.session_id = Some(session.session_id.clone());
-                shared.current_mode = current_mode.clone();
+        .connect_with(
+            transport(stdin, stdout, transport_failed),
+            async move |cx| {
+                let init = commands
+                    .while_starting(
+                        &state.events,
+                        cx.send_request(
+                            wire::InitializeRequest::new(sdk::schema::ProtocolVersion::V1)
+                                .client_info(wire::Implementation::new(
+                                    "fell",
+                                    env!("CARGO_PKG_VERSION"),
+                                ))
+                                .client_capabilities(wire::ClientCapabilities::new()),
+                        )
+                        .block_task(),
+                    )
+                    .await?;
+                let auth_methods: Vec<_> = init
+                    .auth_methods
+                    .into_iter()
+                    .take(MAX_ITEMS)
+                    .filter_map(auth_method)
+                    .collect();
+                let (agent_name, agent_version) = match init.agent_info {
+                    Some(info) => (
+                        Some(capped(info.title.unwrap_or(info.name), LABEL_LIMIT)),
+                        Some(capped(info.version, LABEL_LIMIT)),
+                    ),
+                    None => (None, None),
+                };
                 state.emit(
-                    &mut shared,
-                    HostEvent::Started {
-                        agent_name,
-                        agent_version,
-                        modes,
-                        current_mode,
+                    &mut state.session.lock().unwrap(),
+                    HostEvent::Initialized {
+                        agent_name: agent_name.clone(),
+                        agent_version: agent_version.clone(),
+                        auth_methods: auth_methods.clone(),
                     },
                 );
-            }
-            run_turns(cx, session.session_id, commands, state).await
-        });
+                let request = session_request(
+                    cwd,
+                    spec,
+                    init.agent_capabilities
+                        .session_capabilities
+                        .system_prompt
+                        .is_some(),
+                )?;
+                let session = match commands
+                    .while_starting(&state.events, cx.send_request(request).block_task())
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(error) if error.code == sdk::ErrorCode::AUTH_REQUIRED => {
+                        state.emit(
+                            &mut state.session.lock().unwrap(),
+                            HostEvent::NeedsAuth {
+                                methods: auth_methods,
+                            },
+                        );
+                        return Ok(ConnectionOutcome::NeedsAuth);
+                    }
+                    Err(error) => return Err(error),
+                };
+
+                if !valid_id(&session.session_id.0) {
+                    return Err(protocol_error("invalid ACP session ID"));
+                }
+                let (modes, current_mode) = initial_modes(session.modes);
+                {
+                    let mut shared = state.session.lock().unwrap();
+                    shared.session_id = Some(session.session_id.clone());
+                    shared.current_mode = current_mode.clone();
+                    state.emit(
+                        &mut shared,
+                        HostEvent::Started {
+                            agent_name,
+                            agent_version,
+                            modes,
+                            current_mode,
+                        },
+                    );
+                }
+                run_turns(cx, session.session_id, commands, state).await?;
+                Ok(ConnectionOutcome::Closed)
+            },
+        );
     match select(pin!(connected), overflow_rx).await {
         Either::Left((result, _)) => result,
         Either::Right((Ok(()), _)) => Err(protocol_error(
@@ -431,27 +530,33 @@ fn session_request(
 async fn run_turns(
     cx: AgentConnection,
     session_id: wire::SessionId,
-    mut commands: mpsc::UnboundedReceiver<Command>,
+    commands: &mut Commands,
     state: ConnectionState,
 ) -> sdk::Result<()> {
-    let mut queue = VecDeque::new();
     let mut prompt_call: PendingCall<wire::PromptResponse> = Fuse::terminated();
     let mut mode_call: PendingCall<ModeId> = Fuse::terminated();
-    let mut wanted_mode = None;
     let mut closed = pin!(cx.incoming_closed().fuse());
     loop {
         if prompt_call.is_terminated() && cx.is_incoming_closed() {
             return Ok(());
         }
-        if prompt_call.is_terminated()
-            && let Some((turn, prompt)) = queue.pop_front()
-        {
-            state.start_turn(turn);
-            let request = wire::PromptRequest::new(session_id.clone(), prompt_blocks(prompt));
-            prompt_call = cx.send_request(request).block_task().boxed().fuse();
+        if prompt_call.is_terminated() {
+            // A cancel already in the channel still applies to queued prompts.
+            if let Some(command) = commands.next().now_or_never() {
+                apply_command(&cx, &session_id, &state, commands, command)?;
+                continue;
+            }
+            if commands.receiver.is_terminated() {
+                pending::<()>().await;
+            }
+            if let Some((turn, prompt)) = commands.prompts.pop_front() {
+                state.start_turn(turn);
+                let request = wire::PromptRequest::new(session_id.clone(), prompt_blocks(prompt));
+                prompt_call = cx.send_request(request).block_task().boxed().fuse();
+            }
         }
         if mode_call.is_terminated()
-            && let Some(ModeId(mode)) = wanted_mode.take()
+            && let Some(ModeId(mode)) = commands.wanted_mode.take()
         {
             let request = cx.send_request(wire::SetSessionModeRequest::new(
                 session_id.clone(),
@@ -481,27 +586,50 @@ async fn run_turns(
                 }
             },
             _ = closed => return Ok(()),
-            command = commands.next().fuse() => match command {
-                Some(Command::Prompt(turn, prompt)) => queue.push_back((turn, prompt)),
-                Some(Command::Cancel(turn)) => state.cancel(&cx, &session_id, turn)?,
-                Some(Command::Permission(id, option)) => state.answer_permission(id, option),
-                Some(Command::SetMode(mode)) => wanted_mode = Some(mode),
-                None => return Ok(()),
-            },
+            command = commands.next().fuse() => apply_command(&cx, &session_id, &state, commands, command)?,
         }
     }
+}
+
+fn apply_command(
+    cx: &AgentConnection,
+    session_id: &wire::SessionId,
+    state: &ConnectionState,
+    commands: &mut Commands,
+    command: Command,
+) -> sdk::Result<()> {
+    match command {
+        Command::Prompt(turn, prompt) => commands.prompts.push_back((turn, prompt)),
+        Command::Cancel(turn) => {
+            commands.cancel_through(&state.events, turn);
+            state.cancel(cx, session_id, turn)?;
+        }
+        Command::Permission(id, option) => state.answer_permission(id, option),
+        Command::SetMode(mode) => commands.wanted_mode = Some(mode),
+    }
+    Ok(())
 }
 
 fn prompt_blocks(prompt: Prompt) -> Vec<wire::ContentBlock> {
     let mut blocks = vec![prompt.text.into()];
     for context in prompt.context {
-        let ContextRef::Thread {
-            account, thread_id, ..
-        } = context;
-        let ids = serde_json::json!({"account":account,"thread_id":thread_id});
-        blocks.push(format!(
-            "The user has this conversation open in Fell. Read it with the fell `read_thread` tool. Conversation IDs: {ids}"
-        ).into());
+        let text = match context {
+            ContextRef::Thread {
+                account, thread_id, ..
+            } => {
+                let ids = serde_json::json!({"account":account,"thread_id":thread_id});
+                format!(
+                    "The user has this conversation open in Fell. Read it with the fell `read_thread` tool. Conversation IDs: {ids}"
+                )
+            }
+            ContextRef::Draft { draft_id, .. } => {
+                let id = Value::String(draft_id);
+                format!(
+                    "The user has a draft open in Fell. Use the fell `get_draft` and `edit_draft` tools to work on it. Draft ID: {id}"
+                )
+            }
+        };
+        blocks.push(text.into());
     }
     blocks
 }

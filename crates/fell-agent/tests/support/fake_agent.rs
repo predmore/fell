@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use agent_client_protocol as sdk;
 use blocking::Unblock;
@@ -28,6 +29,9 @@ struct Script {
     list_auth_method: bool,
     new_error: bool,
     standard_prompt: bool,
+    wait_for_initialize: bool,
+    wait_for_new: bool,
+    startup_stderr: usize,
     ignore_term_and_eof: bool,
     grandchild: bool,
     turns: Vec<Vec<Action>>,
@@ -49,6 +53,12 @@ enum Action {
     },
     WaitForCancel,
     RequestFsAndTerminal,
+    Burst {
+        count: usize,
+    },
+    JunkNotifications {
+        count: usize,
+    },
     OversizedLine,
     Crash {
         code: i32,
@@ -94,7 +104,8 @@ fn main() -> sdk::Result<()> {
         return parent_mode(args.next().unwrap(), args.next().unwrap());
     }
     let report = Report::open(args.next().expect("report path"));
-    let script: Script = serde_json::from_reader(File::open(first).unwrap()).unwrap();
+    let script_path = PathBuf::from(first);
+    let script: Script = serde_json::from_reader(File::open(&script_path).unwrap()).unwrap();
     let _signals = script.ignore_term_and_eof.then(ignore_term);
     let grandchild = script.grandchild.then(start_grandchild);
     report.log(
@@ -114,7 +125,10 @@ fn main() -> sdk::Result<()> {
     );
 
     let ignore_eof = script.ignore_term_and_eof;
-    let result = async_io::block_on(serve(script, Arc::new(report)));
+    if script.startup_stderr != 0 {
+        write_stderr(script.startup_stderr);
+    }
+    let result = async_io::block_on(serve(script, Arc::new(report), &script_path));
     if ignore_eof {
         park_forever();
     }
@@ -185,10 +199,25 @@ fn parent_mode(script: String, report: String) -> sdk::Result<()> {
     park_forever()
 }
 
-async fn serve(script: Script, report: Arc<Report>) -> sdk::Result<()> {
+async fn wait_for_gate(path: &Path) {
+    while !path.exists() {
+        async_io::Timer::after(Duration::from_millis(10)).await;
+    }
+}
+
+fn write_stderr(count: usize) {
+    let mut stderr = std::io::stderr().lock();
+    stderr.write_all(&vec![b'e'; count]).unwrap();
+    stderr.write_all(b"\nlast stderr line\n").unwrap();
+    stderr.flush().unwrap();
+}
+
+async fn serve(script: Script, report: Arc<Report>, script_path: &Path) -> sdk::Result<()> {
     let initialize_log = report.clone();
     let session_log = report.clone();
     let mode_log = report.clone();
+    let initialize_gate = script_path.with_extension("initialize");
+    let new_gate = script_path.with_extension("new");
     let (cancel_tx, cancel_rx) = mpsc::unbounded();
     let cancels = Arc::new(Mutex::new(cancel_rx));
     let mut turns = script.turns.into_iter();
@@ -199,6 +228,9 @@ async fn serve(script: Script, report: Arc<Report>) -> sdk::Result<()> {
         .on_receive_request(
             async move |request: wire::InitializeRequest, responder, _| {
                 initialize_log.log("initialize", serde_json::to_value(&request).unwrap());
+                if script.wait_for_initialize {
+                    wait_for_gate(&initialize_gate).await;
+                }
                 let capabilities = if script.standard_prompt {
                     wire::SessionCapabilities::new()
                         .system_prompt(wire::SessionSystemPromptCapabilities::new())
@@ -227,11 +259,17 @@ async fn serve(script: Script, report: Arc<Report>) -> sdk::Result<()> {
         .on_receive_request(
             async move |request: wire::NewSessionRequest, responder, _| {
                 session_log.log("new", serde_json::to_value(&request).unwrap());
+                if script.wait_for_new {
+                    wait_for_gate(&new_gate).await;
+                }
                 if script.auth_required {
                     return responder.respond_with_error(sdk::Error::auth_required());
                 }
                 if script.new_error {
-                    return responder.respond_with_error(sdk::Error::internal_error());
+                    return responder.respond_with_error(sdk::Error::new(
+                        sdk::ErrorCode::INTERNAL_ERROR,
+                        "fixture session error",
+                    ));
                 }
                 responder.respond(wire::NewSessionResponse::new(SESSION_ID).modes(
                     wire::SessionModeState::new(
@@ -366,6 +404,27 @@ async fn run_turn(
                     ]),
                 );
             }
+            Action::Burst { count } => {
+                write_notifications(
+                    count,
+                    "session/update",
+                    json!({
+                        "sessionId": SESSION_ID,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "x"}}
+                    }),
+                )?;
+                report.log("burst", json!(count));
+            }
+            Action::JunkNotifications { count } => {
+                write_notifications(
+                    count,
+                    "fixture/unknown",
+                    json!({
+                        "sessionId": SESSION_ID,
+                        "junk": "x".repeat(32 * 1024)
+                    }),
+                )?;
+            }
             Action::OversizedLine => {
                 // Deliberately break framing after the typed prompt was received.
                 let mut stdout = std::io::stdout().lock();
@@ -378,10 +437,7 @@ async fn run_turn(
                 let _ = stdout.flush();
             }
             Action::Crash { code, stderr_bytes } => {
-                let mut stderr = std::io::stderr().lock();
-                stderr.write_all(&vec![b'e'; stderr_bytes]).unwrap();
-                stderr.write_all(b"\nlast stderr line\n").unwrap();
-                stderr.flush().unwrap();
+                write_stderr(stderr_bytes);
                 std::process::exit(code);
             }
             Action::End { reason } => {
@@ -399,4 +455,19 @@ async fn run_turn(
     }
     running.store(false, Ordering::SeqCst);
     responder.respond(wire::PromptResponse::new(wire::StopReason::EndTurn))
+}
+
+fn write_notifications(count: usize, method: &str, params: Value) -> sdk::Result<()> {
+    // Write straight to the pipe so the fixture itself never queues the burst.
+    let line = format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": method, "params": params})
+    );
+    let mut stdout = std::io::stdout().lock();
+    for _ in 0..count {
+        stdout
+            .write_all(line.as_bytes())
+            .map_err(sdk::Error::into_internal_error)?;
+    }
+    Ok(())
 }

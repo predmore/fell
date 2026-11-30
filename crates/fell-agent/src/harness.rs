@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Access, AtFlags, CWD, accessat};
+use rustix::fd::{AsRawFd, OwnedFd};
+use rustix::fs::{Access, AtFlags, CWD, FileType, Mode, OFlags, accessat, fstat, open};
 
 use crate::HostError;
 
@@ -132,7 +134,7 @@ pub fn resolve_program(name: impl AsRef<Path>) -> Result<PathBuf, HostError> {
     let name = name.as_ref();
     if name.as_os_str().as_encoded_bytes().contains(&b'/') {
         let path = std::path::absolute(name).map_err(HostError::Spawn)?;
-        check_program(&path)?;
+        pin_program(&path)?;
         return Ok(path);
     }
 
@@ -148,10 +150,10 @@ pub fn resolve_program(name: impl AsRef<Path>) -> Result<PathBuf, HostError> {
     paths.push(PathBuf::from("/usr/local/bin"));
 
     let mut refused = None;
-    for dir in paths {
-        let candidate = std::path::absolute(dir.join(name)).map_err(HostError::Spawn)?;
-        match check_program(&candidate) {
-            Ok(()) => return Ok(candidate),
+    for dir in paths.into_iter().filter(|dir| dir.is_absolute()) {
+        let candidate = dir.join(name);
+        match pin_program(&candidate) {
+            Ok(_) => return Ok(candidate),
             Err(HostError::NotFound(_)) => {}
             Err(error) => {
                 refused.get_or_insert(error);
@@ -161,7 +163,7 @@ pub fn resolve_program(name: impl AsRef<Path>) -> Result<PathBuf, HostError> {
     Err(refused.unwrap_or_else(|| HostError::NotFound(name.to_owned())))
 }
 
-pub(crate) fn check_program(path: &Path) -> Result<(), HostError> {
+pub(crate) fn pin_program(path: &Path) -> Result<OwnedFd, HostError> {
     let classify = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
             HostError::NotFound(path.to_owned())
@@ -169,10 +171,26 @@ pub(crate) fn check_program(path: &Path) -> Result<(), HostError> {
         io::ErrorKind::PermissionDenied => HostError::NotExecutable(path.to_owned()),
         _ => HostError::Spawn(error),
     };
-    if !std::fs::metadata(path).map_err(classify)?.is_file() {
+    let file = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|error| classify(error.into()))?;
+    let stat = fstat(&file).map_err(|error| classify(error.into()))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || !path.parent().is_some_and(safe_search_dir)
+    {
         return Err(HostError::NotExecutable(path.to_owned()));
     }
-    accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).map_err(|error| classify(error.into()))
+    // Check access to the pinned inode through procfs. Rustix's accessat
+    // rejects AT_EMPTY_PATH even on kernels that support it.
+    let pinned_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    accessat(CWD, pinned_path, Access::EXEC_OK, AtFlags::EACCESS)
+        .map_err(|error| classify(error.into()))?;
+    Ok(file)
+}
+
+fn safe_search_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o022 == 0)
 }
 
 pub(crate) type Environment = BTreeMap<OsString, OsString>;
@@ -198,10 +216,17 @@ pub(crate) fn child_environment(
 
     let mut paths: Vec<_> = env
         .get(OsStr::new("PATH"))
-        .map(|path| std::env::split_paths(path).collect())
-        .unwrap_or_default();
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|path| safe_search_dir(path))
+        .collect();
+    // Keep an existing system directory in its original position. Move a
+    // user-owned program directory behind the other PATH entries.
+    if !std::fs::metadata(program_dir).is_ok_and(|metadata| metadata.uid() == 0) {
+        paths.retain(|path| path != program_dir);
+    }
     if !paths.iter().any(|path| path == program_dir) {
-        paths.insert(0, program_dir.to_owned());
+        paths.push(program_dir.to_owned());
     }
     let path = std::env::join_paths(paths).map_err(io::Error::other)?;
     env.insert("PATH".into(), path);
@@ -289,7 +314,7 @@ mod tests {
         .unwrap();
         let expected: Environment = [
             ("HOME", "/home/test"),
-            ("PATH", "/home/test/.local/bin:/usr/bin"),
+            ("PATH", "/usr/bin:/home/test/.local/bin"),
             ("LC_COLLATE", "C"),
             ("LANGUAGE", "en"),
             ("HTTP_PROXY", "http://proxy:80"),
@@ -308,9 +333,9 @@ mod tests {
     }
 
     #[test]
-    fn keeps_path_order_when_program_directory_is_present() {
-        let parent = [("PATH".into(), "/usr/bin:/usr/local/bin".into())].into();
-        let (env, _) = child_environment(&parent, Path::new("/usr/local/bin"), &[]).unwrap();
-        assert_eq!(env[OsStr::new("PATH")], "/usr/bin:/usr/local/bin");
+    fn filters_path_without_moving_existing_system_directories() {
+        let parent = [("PATH".into(), ":.:relative:/usr/bin:/bin".into())].into();
+        let (env, _) = child_environment(&parent, Path::new("/usr/bin"), &[]).unwrap();
+        assert_eq!(env[OsStr::new("PATH")], "/usr/bin:/bin");
     }
 }

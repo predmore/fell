@@ -17,6 +17,7 @@ const MAX_INPUT_WHILE_WRITING: usize = 32;
 pub(super) fn transport(
     stdin: Async<File>,
     stdout: Async<File>,
+    transport_failed: Arc<AtomicBool>,
 ) -> impl sdk::ConnectTo<sdk::Client> {
     #[derive(Default)]
     struct Flow {
@@ -26,8 +27,8 @@ pub(super) fn transport(
 
     let flow = Arc::new(Flow::default());
     let output = sink::unfold(
-        (stdin, flow.clone()),
-        |(mut stdin, flow), line: String| async move {
+        (stdin, flow.clone(), transport_failed.clone()),
+        |(mut stdin, flow, transport_failed), line: String| async move {
             flow.incoming_while_writing.store(0, Relaxed);
             flow.writing.store(true, Relaxed);
             // Limit the outgoing backlog when the agent keeps sending requests
@@ -46,14 +47,17 @@ pub(super) fn transport(
                 )),
             };
             flow.writing.store(false, Relaxed);
+            if result.is_err() {
+                transport_failed.store(true, Relaxed);
+            }
             result?;
-            Ok((stdin, flow))
+            Ok((stdin, flow, transport_failed))
         },
     );
 
     let input = stream::try_unfold(
-        (BufReader::new(stdout), flow),
-        |(mut stdout, flow)| async move {
+        (BufReader::new(stdout), flow, transport_failed),
+        |(mut stdout, flow, transport_failed)| async move {
             // Lines feeds an unbounded SDK channel. Let its consumer run after
             // each frame, including when a busy agent keeps stdout readable.
             futures_lite::future::yield_now().await;
@@ -69,7 +73,8 @@ pub(super) fn transport(
             if (&mut stdout)
                 .take((LINE_LIMIT + 2) as u64)
                 .read_until(b'\n', &mut line)
-                .await?
+                .await
+                .inspect_err(|_| transport_failed.store(true, Relaxed))?
                 == 0
             {
                 return Ok(None);
@@ -88,7 +93,7 @@ pub(super) fn transport(
             }
             let line = String::from_utf8(line)
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-            Ok(Some((line, (stdout, flow))))
+            Ok(Some((line, (stdout, flow, transport_failed))))
         },
     );
     sdk::Lines::new(output, input)

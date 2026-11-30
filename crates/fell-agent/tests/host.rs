@@ -10,14 +10,13 @@ use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer, block_on};
 use fell_agent::{
-    AcpHost, AgentHost, ContextRef, ExitInfo, HostError, HostEvent, LaunchSpec, ModeId, OptionId,
-    PermissionId, PermissionKind, PlanStatus, Prompt, SessionSpec, ToolKind, ToolStatus,
-    TurnEndReason, TurnId, resolve_program,
+    AcpHost, AgentHost, ContextRef, ExitInfo, HostError, HostEvent, HostEvents, LaunchSpec,
+    McpSource, McpTool, ModeId, OptionId, PermissionId, PermissionKind, PlanStatus, Prompt,
+    SessionSpec, ToolKind, ToolStatus, TurnEndReason, TurnId, resolve_program,
 };
-use futures::StreamExt;
-use futures::channel::mpsc::UnboundedReceiver;
 use futures::future::{Either, select};
 use futures::io::{AsyncBufReadExt, BufReader};
+use futures::{FutureExt, StreamExt};
 use rustix::fd::OwnedFd;
 use rustix::io::Errno;
 use rustix::process::{
@@ -62,6 +61,20 @@ fn isolated(name: &str, runtime: bool, test: impl FnOnce(&Path)) {
         command.env("XDG_RUNTIME_DIR", run);
     } else {
         command.env_remove("XDG_RUNTIME_DIR");
+    }
+    if name == "skips_unsafe_search_paths" {
+        command.current_dir(root.path()).env("HOME", "home").env(
+            "PATH",
+            std::env::join_paths([
+                PathBuf::new(),
+                PathBuf::from("."),
+                PathBuf::from("relative"),
+                root.path().join("writable"),
+                PathBuf::from("/usr/bin"),
+                root.path().join("safe"),
+            ])
+            .unwrap(),
+        );
     }
     let output = command.output().unwrap();
     assert!(
@@ -111,7 +124,7 @@ impl Fixture {
         }
     }
 
-    fn start(&self) -> (AcpHost, UnboundedReceiver<HostEvent>) {
+    fn start(&self) -> (AcpHost, HostEvents) {
         AcpHost::start(self.launch(), self.session()).unwrap()
     }
 
@@ -137,19 +150,28 @@ fn deadline<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-fn next(events: &mut UnboundedReceiver<HostEvent>) -> HostEvent {
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    deadline(async {
+        while !ready() {
+            Timer::after(Duration::from_millis(10)).await;
+        }
+    });
+}
+
+fn next(events: &mut HostEvents) -> HostEvent {
     deadline(events.next()).expect("ACP event stream closed")
 }
 
-fn started(events: &mut UnboundedReceiver<HostEvent>) {
+fn started(events: &mut HostEvents) {
+    assert!(matches!(next(events), HostEvent::Initialized { .. }));
     assert!(matches!(next(events), HostEvent::Started { .. }));
 }
 
-fn turn_started(events: &mut UnboundedReceiver<HostEvent>, expected: TurnId) {
+fn turn_started(events: &mut HostEvents, expected: TurnId) {
     assert!(matches!(next(events), HostEvent::TurnStarted { turn } if turn == expected));
 }
 
-fn turn_ended(events: &mut UnboundedReceiver<HostEvent>, expected: TurnId, end: TurnEndReason) {
+fn turn_ended(events: &mut HostEvents, expected: TurnId, end: TurnEndReason) {
     match next(events) {
         HostEvent::TurnEnded { turn, reason } => assert_eq!((turn, reason), (expected, end)),
         event => panic!("expected turn end, got {event:?}"),
@@ -163,7 +185,7 @@ fn prompt(host: &mut AcpHost, text: &str) -> TurnId {
     })
 }
 
-fn clean_exit(host: &mut AcpHost, events: &mut UnboundedReceiver<HostEvent>) {
+fn clean_exit(host: &mut AcpHost, events: &mut HostEvents) {
     assert!(host.shutdown_and_wait(WORKER_WAIT));
     match next(events) {
         HostEvent::Exited {
@@ -196,7 +218,7 @@ fn permission() -> Value {
     })
 }
 
-fn read_permission(events: &mut UnboundedReceiver<HostEvent>) -> PermissionId {
+fn read_permission(events: &mut HostEvents) -> PermissionId {
     match next(events) {
         HostEvent::Permission {
             id,
@@ -226,12 +248,13 @@ fn streams_turn_updates_and_sets_modes() {
                     message("one"),
                     update(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}})),
                     message(" two"),
-                    update(json!({"sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "mcp__fell__search",
+                    update(json!({"sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "Search", "name": "mcp__fell__search",
                         "kind": "search", "status": "in_progress", "rawInput": {"query": "subject:test"}})),
                     update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "tool-1", "status": "completed",
                         "rawOutput": {"count": 1}, "content": [{"type": "content", "content": {"type": "text", "text": "one thread"}}]})),
                     update(json!({"sessionUpdate": "tool_call", "toolCallId": "tool-2", "title": "Read thread",
                         "_meta": {"gemini-cli": {"mcp": {"server_name": "fell", "tool_name": "read_thread"}}}})),
+                    update(json!({"sessionUpdate": "tool_call", "toolCallId": "unverified", "title": "mcp__fell__archive"})),
                     update(json!({"sessionUpdate": "plan", "entries": [{"content": "Read mail", "priority": "high", "status": "completed"}]})),
                     update(json!({"sessionUpdate": "current_mode_update", "currentModeId": "read"})),
                     {"action":"end", "reason":"end_turn"}
@@ -239,6 +262,13 @@ fn streams_turn_updates_and_sets_modes() {
             }),
         );
         let (mut host, mut events) = fixture.start();
+        assert!(matches!(
+            next(&mut events),
+            HostEvent::Initialized { agent_name, agent_version, auth_methods }
+                if agent_name.as_deref() == Some("fake-acp")
+                    && agent_version.as_deref() == Some("1.2.3")
+                    && auth_methods.is_empty()
+        ));
         match next(&mut events) {
             HostEvent::Started {
                 agent_name,
@@ -294,11 +324,18 @@ fn streams_turn_updates_and_sets_modes() {
         assert_eq!(fixture.records("mode"), [json!("plan")]);
         let turn = host.prompt(Prompt {
             text: "Find the conversation".into(),
-            context: vec![ContextRef::Thread {
-                account: "acc".into(),
-                thread_id: "thread\"-123".into(),
-                subject: "untrusted mail subject".into(),
-            }],
+            context: vec![
+                ContextRef::Thread {
+                    account: "acc".into(),
+                    thread_id: "thread\"-123".into(),
+                    subject: "untrusted mail subject".into(),
+                },
+                ContextRef::Draft {
+                    account: "private account".into(),
+                    draft_id: "draft\"-321".into(),
+                    subject: "private subject".into(),
+                },
+            ],
         });
         turn_started(&mut events, turn);
         assert!(
@@ -315,7 +352,15 @@ fn streams_turn_updates_and_sets_modes() {
                 assert_eq!(call.id, "tool-1");
                 assert_eq!(call.kind, ToolKind::Search);
                 assert_eq!(call.status, ToolStatus::InProgress);
-                assert_eq!(call.mcp_tool, Some(("fell".into(), "search".into())));
+                assert_eq!(
+                    call.mcp_tool,
+                    Some(McpTool {
+                        server: "fell".into(),
+                        tool: "search".into(),
+                        source: McpSource::Name,
+                    })
+                );
+                assert!(!call.truncated);
                 assert_eq!(call.raw_input, Some(json!({"query": "subject:test"})));
             }
             event => panic!("expected tool call, got {event:?}"),
@@ -331,7 +376,12 @@ fn streams_turn_updates_and_sets_modes() {
             event => panic!("expected tool update, got {event:?}"),
         }
         assert!(
-            matches!(next(&mut events), HostEvent::ToolCall(call) if call.mcp_tool == Some(("fell".into(), "read_thread".into())))
+            matches!(next(&mut events), HostEvent::ToolCall(call) if call.mcp_tool == Some(McpTool {
+                server: "fell".into(), tool: "read_thread".into(), source: McpSource::Meta,
+            }))
+        );
+        assert!(
+            matches!(next(&mut events), HostEvent::ToolCall(call) if call.id == "unverified" && call.mcp_tool.is_none())
         );
         assert!(
             matches!(next(&mut events), HostEvent::Plan(entries) if entries.len() == 1 && entries[0].status == PlanStatus::Completed)
@@ -347,6 +397,10 @@ fn streams_turn_updates_and_sets_modes() {
             "{context}"
         );
         assert!(!context.contains("untrusted mail subject"));
+        let draft = prompt["prompt"][2]["text"].as_str().unwrap();
+        assert!(draft.contains("get_draft") && draft.contains("edit_draft"));
+        assert!(draft.contains(r#""draft\"-321""#));
+        assert!(!draft.contains("private account") && !draft.contains("private subject"));
         clean_exit(&mut host, &mut events);
     });
 }
@@ -393,7 +447,7 @@ fn allowlists_environment_and_passes_argv_literally() {
             assert_eq!(boot["environment"]["explicit"], "allowed fixture");
             let path = boot["environment"]["path"].as_str().unwrap();
             assert_eq!(
-                std::env::split_paths(path).next().as_deref(),
+                std::env::split_paths(path).last().as_deref(),
                 fake_agent().parent()
             );
 
@@ -541,6 +595,175 @@ fn queues_prompts_before_start_and_during_a_turn() {
 }
 
 #[test]
+fn cancels_prompts_while_starting_and_behind_an_active_turn() {
+    isolated(
+        "cancels_prompts_while_starting_and_behind_an_active_turn",
+        true,
+        |root| {
+            let fixture = Fixture::new(
+                root,
+                json!({
+                    "wait_for_new": true,
+                    "turns": [
+                        [{"action":"wait_for_cancel"}, {"action":"end","reason":"cancelled"}],
+                        [message("kept")]
+                    ]
+                }),
+            );
+            let (mut host, mut events) = fixture.start();
+            assert!(matches!(next(&mut events), HostEvent::Initialized { .. }));
+            let early = prompt(&mut host, "cancel before session/new");
+            host.cancel();
+            turn_ended(&mut events, early, TurnEndReason::Cancelled);
+            fs::write(fixture.script.with_extension("new"), "").unwrap();
+            assert!(matches!(next(&mut events), HostEvent::Started { .. }));
+
+            let active = prompt(&mut host, "active");
+            turn_started(&mut events, active);
+            let queued = prompt(&mut host, "cancel while queued");
+            host.cancel();
+            let kept = prompt(&mut host, "kept");
+            turn_ended(&mut events, queued, TurnEndReason::Cancelled);
+            turn_ended(&mut events, active, TurnEndReason::Cancelled);
+            turn_started(&mut events, kept);
+            assert!(
+                matches!(next(&mut events), HostEvent::MessageChunk { turn, text } if turn == kept && text == "kept")
+            );
+            turn_ended(&mut events, kept, TurnEndReason::EndTurn);
+            assert_eq!(fixture.records("prompt").len(), 2);
+            clean_exit(&mut host, &mut events);
+        },
+    );
+}
+
+#[test]
+fn shutdown_cancels_active_and_queued_turns() {
+    isolated("shutdown_cancels_active_and_queued_turns", true, |root| {
+        let fixture = Fixture::new(root, json!({"turns": [[{"action":"wait_for_cancel"}]]}));
+        let (mut host, mut events) = fixture.start();
+        started(&mut events);
+        let active = prompt(&mut host, "active");
+        turn_started(&mut events, active);
+        let queued = prompt(&mut host, "queued");
+        host.shutdown();
+        turn_ended(&mut events, active, TurnEndReason::Cancelled);
+        turn_ended(&mut events, queued, TurnEndReason::Cancelled);
+        assert!(matches!(next(&mut events), HostEvent::Exited { .. }));
+        assert!(host.shutdown_and_wait(WORKER_WAIT));
+    });
+}
+
+#[test]
+fn keeps_a_burst_of_small_chunks_for_a_slow_consumer() {
+    isolated(
+        "keeps_a_burst_of_small_chunks_for_a_slow_consumer",
+        true,
+        |root| {
+            let count = 8_000;
+            let fixture = Fixture::new(root, json!({"turns":[[{"action":"burst","count":count}]]}));
+            let (mut host, mut events) = fixture.start();
+            started(&mut events);
+            let turn = prompt(&mut host, "burst");
+            turn_started(&mut events, turn);
+            wait_until(|| {
+                fs::read_to_string(&fixture.report)
+                    .unwrap()
+                    .contains(r#""what":"burst""#)
+            });
+            let mut text = String::new();
+            let mut chunks = 0;
+            loop {
+                match next(&mut events) {
+                    HostEvent::MessageChunk {
+                        turn: id,
+                        text: chunk,
+                    } if id == turn => {
+                        text.push_str(&chunk);
+                        chunks += 1;
+                    }
+                    HostEvent::TurnEnded {
+                        turn: id,
+                        reason: TurnEndReason::EndTurn,
+                    } if id == turn => break,
+                    event => panic!("unexpected event {event:?}"),
+                }
+            }
+            assert_eq!(text, "x".repeat(count));
+            assert!(chunks < count, "queued message chunks should coalesce");
+            clean_exit(&mut host, &mut events);
+        },
+    );
+}
+
+#[test]
+fn drops_unknown_session_notifications_without_parking_them() {
+    isolated(
+        "drops_unknown_session_notifications_without_parking_them",
+        true,
+        |root| {
+            let fixture = Fixture::new(
+                root,
+                json!({"turns":[[
+                    {"action":"junk_notifications","count":2_000},
+                    message("still connected"),
+                ]]}),
+            );
+            let (mut host, mut events) = fixture.start();
+            started(&mut events);
+            let peak_kib = || -> usize {
+                fs::read_to_string("/proc/self/status")
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("VmHWM:"))
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let before = peak_kib();
+            let turn = prompt(&mut host, "unknown notifications");
+            turn_started(&mut events, turn);
+            assert!(
+                matches!(next(&mut events), HostEvent::MessageChunk { text, .. } if text == "still connected")
+            );
+            turn_ended(&mut events, turn, TurnEndReason::EndTurn);
+            let growth = peak_kib().saturating_sub(before);
+            // Parking 1024 of these notifications would retain at least 32 MiB.
+            assert!(
+                growth < 16 * 1024,
+                "peak resident memory grew by {growth} KiB"
+            );
+            clean_exit(&mut host, &mut events);
+        },
+    );
+}
+
+#[test]
+fn reads_bounded_stderr_before_initialize() {
+    isolated("reads_bounded_stderr_before_initialize", true, |root| {
+        let fixture = Fixture::new(
+            root,
+            json!({
+                "wait_for_initialize": true,
+                "startup_stderr": 200_000,
+            }),
+        );
+        let (mut host, mut events) = fixture.start();
+        wait_until(|| host.stderr_tail().ends_with("\nlast stderr line\n"));
+        assert_eq!(host.stderr_tail().len(), 64 * 1024);
+        assert!(events.next().now_or_never().is_none());
+        fs::write(fixture.script.with_extension("initialize"), "").unwrap();
+        started(&mut events);
+        assert!(host.shutdown_and_wait(WORKER_WAIT));
+        assert!(
+            matches!(next(&mut events), HostEvent::Exited { stderr_tail, .. } if stderr_tail == host.stderr_tail())
+        );
+    });
+}
+
+#[test]
 fn captures_bounded_stderr_and_crash_status() {
     isolated("captures_bounded_stderr_and_crash_status", true, |root| {
         let fixture = Fixture::new(
@@ -555,8 +778,10 @@ fn captures_bounded_stderr_and_crash_status() {
             matches!(next(&mut events), HostEvent::MessageChunk { text, .. } if text == "partial")
         );
         let id = read_permission(&mut events);
+        let queued = prompt(&mut host, "queued at crash");
         host.answer_permission(id, Some(OptionId("allow".into())));
         turn_ended(&mut events, turn, TurnEndReason::Crashed);
+        turn_ended(&mut events, queued, TurnEndReason::Crashed);
         match next(&mut events) {
             HostEvent::Exited {
                 status: ExitInfo::Code(42),
@@ -667,7 +892,10 @@ fn dropping_host_cleans_up_if_the_leader_exits_first() {
 fn kills_harness_when_parent_is_sigkilled() {
     isolated("kills_harness_when_parent_is_sigkilled", true, |root| {
         set_child_subreaper(Some(getpid())).unwrap();
-        let fixture = Fixture::new(root, json!({"ignore_term_and_eof": true}));
+        let fixture = Fixture::new(
+            root,
+            json!({"ignore_term_and_eof": true, "grandchild": true}),
+        );
         let mut parent = Command::new(fake_agent())
             .arg("--parent")
             .arg(&fixture.script)
@@ -687,8 +915,13 @@ fn kills_harness_when_parent_is_sigkilled() {
         assert!(arrived, "parent fixture failed to start the harness");
         kill.unwrap();
         let harness = Pid::from_raw(ready.trim().parse().unwrap()).unwrap();
+        let grandchild = pid(&fixture.boot()["grandchild"]);
         assert_eq!(
             wait_for_adopted(harness).terminating_signal(),
+            Some(Signal::KILL.as_raw())
+        );
+        assert_eq!(
+            wait_for_adopted(grandchild).terminating_signal(),
             Some(Signal::KILL.as_raw())
         );
     });
@@ -747,18 +980,73 @@ fn resolves_a_preset_from_home_then_uses_its_executable_link() {
 }
 
 #[test]
+fn skips_unsafe_search_paths() {
+    isolated("skips_unsafe_search_paths", true, |root| {
+        for dir in ["relative", "writable", "safe", "home/.local/bin"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            symlink(fake_agent(), root.join(dir).join("codex-acp")).unwrap();
+        }
+        fs::set_permissions(root.join("writable"), fs::Permissions::from_mode(0o770)).unwrap();
+        symlink(fake_agent(), root.join("codex-acp")).unwrap();
+        let safe = root.join("safe/codex-acp");
+        assert_eq!(resolve_program("codex-acp").unwrap(), safe);
+
+        let fixture = Fixture::new(root, json!({}));
+        let mut launch = fixture.launch();
+        launch.program = root.join("writable/codex-acp");
+        let (_host, mut events) = AcpHost::start(launch.clone(), fixture.session()).unwrap();
+        assert!(
+            matches!(next(&mut events), HostEvent::Error(HostError::NotExecutable(path)) if path == launch.program)
+        );
+        // Use a shebang wrapper to exercise the path-verified exec fallback.
+        let script = root.join("safe/wrapper");
+        fs::write(&script, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        launch.program = script;
+        launch
+            .args
+            .insert(0, fake_agent().into_os_string().into_string().unwrap());
+        let (mut host, mut events) = AcpHost::start(launch, fixture.session()).unwrap();
+        started(&mut events);
+        let boot = fixture.boot();
+        let path = boot["environment"]["path"].as_str().unwrap();
+        assert_eq!(
+            std::env::split_paths(path).collect::<Vec<_>>(),
+            [PathBuf::from("/usr/bin"), root.join("safe")]
+        );
+        clean_exit(&mut host, &mut events);
+
+        fs::remove_file(safe).unwrap();
+        assert!(
+            matches!(resolve_program("codex-acp"), Err(HostError::NotExecutable(path)) if path == root.join("writable/codex-acp"))
+        );
+    });
+}
+
+#[test]
 fn reports_auth_required_with_and_without_methods() {
     isolated(
         "reports_auth_required_with_and_without_methods",
         true,
         |root| {
             for (script, expected_methods) in [
-                (json!({"auth_required": true}), 0),
-                (json!({"auth_required": true, "list_auth_method": true}), 1),
-                (json!({"new_error": true, "list_auth_method": true}), 1),
+                (json!({"auth_required": true, "wait_for_new": true}), 0),
+                (
+                    json!({"auth_required": true, "list_auth_method": true, "wait_for_new": true}),
+                    1,
+                ),
             ] {
                 let fixture = Fixture::new(root, script);
+                let gate = fixture.script.with_extension("new");
+                if gate.exists() {
+                    fs::remove_file(&gate).unwrap();
+                }
                 let (mut host, mut events) = fixture.start();
+                assert!(
+                    matches!(next(&mut events), HostEvent::Initialized { auth_methods, .. } if auth_methods.len() == expected_methods)
+                );
+                let turn = prompt(&mut host, "queued before auth");
+                fs::write(gate, "").unwrap();
                 match next(&mut events) {
                     HostEvent::NeedsAuth { methods } => {
                         assert_eq!(methods.len(), expected_methods);
@@ -772,8 +1060,42 @@ fn reports_auth_required_with_and_without_methods() {
                     }
                     event => panic!("expected auth request, got {event:?}"),
                 }
+                turn_ended(&mut events, turn, TurnEndReason::Cancelled);
                 clean_exit(&mut host, &mut events);
             }
+        },
+    );
+}
+
+#[test]
+fn reports_non_auth_session_errors_even_with_auth_methods() {
+    isolated(
+        "reports_non_auth_session_errors_even_with_auth_methods",
+        true,
+        |root| {
+            let fixture = Fixture::new(
+                root,
+                json!({
+                    "new_error": true,
+                    "list_auth_method": true,
+                    "wait_for_new": true,
+                }),
+            );
+            let (mut host, mut events) = fixture.start();
+            assert!(
+                matches!(next(&mut events), HostEvent::Initialized { auth_methods, .. } if auth_methods.len() == 1)
+            );
+            let turn = prompt(&mut host, "queued before error");
+            fs::write(fixture.script.with_extension("new"), "").unwrap();
+            assert!(
+                matches!(next(&mut events), HostEvent::Error(HostError::Protocol(error)) if error == "fixture session error")
+            );
+            turn_ended(
+                &mut events,
+                turn,
+                TurnEndReason::Error("fixture session error".into()),
+            );
+            clean_exit(&mut host, &mut events);
         },
     );
 }
@@ -834,6 +1156,10 @@ fn tool_payloads_are_capped_at_utf8_boundaries() {
                     "sessionUpdate":"tool_call", "toolCallId":"large", "title":"Large tool call",
                     "rawInput": {"detail": &large}, "rawOutput": {"detail": &large},
                     "content":[{"type":"content", "content":{"type":"text", "text": &large}}],
+                })), update(json!({
+                    "sessionUpdate":"tool_call_update", "toolCallId":"large",
+                    "rawOutput": {"under_cap": "x".repeat(40 * 1024)},
+                    "content":[{"type":"content", "content":{"type":"text", "text": &large}}],
                 }))]]}),
             );
             let (mut host, mut events) = fixture.start();
@@ -842,13 +1168,22 @@ fn tool_payloads_are_capped_at_utf8_boundaries() {
             turn_started(&mut events, turn);
             match next(&mut events) {
                 HostEvent::ToolCall(call) => {
-                    assert_eq!(call.raw_input, Some(Value::Null));
-                    assert_eq!(call.raw_output, Some(Value::Null));
+                    assert!(call.truncated);
+                    let full = json!({"detail": &large}).to_string();
+                    for preview in [call.raw_input, call.raw_output] {
+                        let preview = preview.as_ref().and_then(Value::as_str).unwrap();
+                        assert!(preview.len() <= 64 * 1024 && preview.len() >= 64 * 1024 - 3);
+                        assert!(full.starts_with(preview));
+                    }
                     assert!(call.content.len() <= 64 * 1024 && large.starts_with(&call.content));
                     assert!(call.content.len() >= 64 * 1024 - 3);
                 }
                 event => panic!("expected tool call, got {event:?}"),
             }
+            assert!(
+                matches!(next(&mut events), HostEvent::ToolCallUpdate(update)
+                if update.truncated && update.raw_output.as_ref().unwrap()["under_cap"].as_str().unwrap().len() == 40 * 1024)
+            );
             turn_ended(&mut events, turn, TurnEndReason::EndTurn);
             clean_exit(&mut host, &mut events);
         },
