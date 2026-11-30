@@ -1199,12 +1199,14 @@ impl RevokeScroll {
             } => (*bounds, *distance, *applied),
             _ => return None,
         };
-        let next = distance * frame.progress;
-        frame.layer_offsets.set([next, next - distance]);
+        // Land the incoming raster at its final position on first paint.
+        // Moving scroll and layer offsets separately can round to different
+        // pixels while their fractional corrections cancel each other out.
+        frame.layer_offsets.set([distance, px(0.)]);
         *position = RevokeLayout::Shifting {
             bounds,
             distance,
-            applied: next,
+            applied: distance,
         };
         if !keep || top <= old.0 {
             return None;
@@ -1213,7 +1215,7 @@ impl RevokeScroll {
             let delta = old.1 - old.0 - (bounds.1 - bounds.0);
             return (delta != px(0.)).then_some(BodyShift::Above(delta));
         }
-        let delta = old.0 - bounds.0 + applied - next;
+        let delta = old.0 - bounds.0 + applied - distance;
         (delta != px(0.)).then_some(BodyShift::Within(delta))
     }
 }
@@ -1731,15 +1733,16 @@ mod tests {
             .frame(&blocked, None, 600., false, 0.5)
             .with_revocation(Some(revoked.clone()));
         let adjustment = half.update_layout(view, offset, true, Some(outgoing));
-        assert!(matches!(adjustment, Some(BodyShift::Within(delta)) if delta == px(2.5)));
-        assert_eq!(half.layer_offsets.get(), [px(-2.5), px(2.5)]);
+        assert!(matches!(adjustment, Some(BodyShift::Within(delta)) if delta == px(5.)));
+        assert_eq!(half.layer_offsets.get(), [px(-5.), px(0.)]);
         let final_frame = position
             .frame(&blocked, None, 600., false, 1.)
             .with_revocation(Some(revoked));
-        assert!(matches!(
-            final_frame.update_layout(view, offset + px(2.5), true, Some(outgoing)),
-            Some(BodyShift::Within(delta)) if delta == px(2.5)
-        ));
+        assert!(
+            final_frame
+                .update_layout(view, offset + px(5.), true, Some(outgoing))
+                .is_none()
+        );
 
         position
             .frame(&before, None, 600., false, 1.)
