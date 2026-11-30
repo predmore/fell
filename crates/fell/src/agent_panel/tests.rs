@@ -766,3 +766,92 @@ fn an_answered_card_says_what_was_decided() {
         Item::Permission(card) if card.outcome == Some(CardOutcome::Chosen("Allowed once".into()))
     )));
 }
+
+#[test]
+fn a_click_on_an_old_sessions_card_never_answers_the_new_one() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    shell_card(&mut panel, now);
+    let old = panel
+        .session()
+        .unwrap()
+        .items
+        .iter()
+        .position(|item| matches!(item, Item::Permission(_)))
+        .unwrap();
+    let session = Session::new(
+        "acct".into(),
+        "claude-code".into(),
+        "Claude Code".into(),
+        never,
+        now,
+    );
+    panel.begin_session(session, now);
+    // The new harness asks with the same request ID.
+    shell_card(&mut panel, now);
+    let effects = panel.answer_click(old, PermissionId(1), OptionId("once".into()), now);
+    assert!(effects.is_empty());
+    assert!(panel.waiting());
+    // The new card, clicked where it's drawn, answers.
+    let new = panel.session().unwrap().items.len() - 1;
+    assert_eq!(
+        panel.answer_click(new, PermissionId(1), OptionId("no".into()), now),
+        vec![Effect::Answer {
+            id: PermissionId(1),
+            option: Some(OptionId("no".into())),
+        }]
+    );
+    // And it records the new card's decision, not the old card's options.
+    assert!(matches!(
+        panel.session().unwrap().items.last(),
+        Some(Item::Permission(card)) if card.outcome == Some(CardOutcome::Chosen("Denied".into()))
+    ));
+}
+
+#[test]
+fn a_start_failure_survives_the_exit_that_follows() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    let session = panel.session_mut().unwrap();
+    session.state = HostState::Starting { since: now };
+    session.apply(
+        HostEvent::Error(fell_agent::HostError::Protocol(
+            "session/new rejected".into(),
+        )),
+        now,
+    );
+    session.apply(
+        HostEvent::Exited {
+            status: fell_agent::ExitInfo::Code(1),
+            stderr_tail: String::new(),
+        },
+        now,
+    );
+    assert!(matches!(session.state, HostState::Failed(_)));
+}
+
+#[test]
+fn up_on_the_queue_drops_a_pending_send_now_and_shows_every_chip() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    let chip = |id: &str| Chip::Thread {
+        id: id.into(),
+        subject: id.into(),
+    };
+    for id in ["t1", "t2"] {
+        let context = Context {
+            chip: Some(chip(id)),
+            ..Context::default()
+        };
+        panel.key(text(id), &context, now);
+        panel.key(enter(), &context, now);
+    }
+    panel.send_now();
+    panel.key(Key::Up, &Context::default(), now);
+    assert!(!panel.session().unwrap().steering);
+    assert!(matches!(
+        panel.chip(&Context::default()),
+        Some(Chip::Threads { ids, .. }) if ids == ["t1", "t2"]
+    ));
+}

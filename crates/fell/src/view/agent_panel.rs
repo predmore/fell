@@ -1077,12 +1077,10 @@ impl Inbox {
         if !closing {
             self.agent.last_width = width;
         }
-        // Wherever the cursor was placed from (opening on a waiting card
-        // included), it's on screen before anything can arm.
-        let cursor = self.session.agent_panel.cursor;
-        if self.session.agent_focused && cursor != self.agent.revealed {
-            self.reveal_agent_cursor();
-            self.agent.revealed = cursor;
+        // Unfocused, nothing is revealed: entering again (opening, a pane
+        // key) reveals the cursor even if it didn't move.
+        if !self.session.agent_focused {
+            self.agent.revealed = None;
         }
         let theme = self.theme.clone();
         // Alone in the window, the panel lies over the pane it replaces.
@@ -1136,6 +1134,14 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.sync_list();
+        // Wherever the cursor was placed from (opening on a waiting card
+        // included), it's on screen before anything can arm: revealed
+        // against the list just synced.
+        let cursor_now = self.session.agent_panel.cursor;
+        if self.session.agent_focused && cursor_now != self.agent.revealed {
+            self.reveal_agent_cursor();
+            self.agent.revealed = cursor_now;
+        }
         let entity = cx.entity();
         let focused = self.session.agent_focused;
         let panel = &self.session.agent_panel;
@@ -1353,32 +1359,30 @@ impl Inbox {
         // stays too, shortened to the room they leave.
         // The spacer's gap counts too.
         let fixed = text_px(&label) + state.map_or(0., text_px) + 2. * BUTTON_PX + 10.;
-        let bypass = current_mode
-            .filter(|mode| skips_prompts(mode))
-            // `fit` counts narrower glyphs than the header's estimate, so
-            // leave it a margin: an ellipsis, never a clipped word.
-            .map(|mode| {
-                // The whole name, else its first word ("Bypass"), never a
-                // word cut in half.
-                // Measured without its " ·", which shows only when the scopes
-                // fit after it (they carry that width below).
-                let room = avail - fixed;
-                if text_px(&mode.name) <= room {
-                    mode.name.clone()
-                } else {
-                    mode.name
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or(&mode.name)
-                        .to_owned()
-                }
-            });
+        // A harness names its modes: one line of text, however it's sent.
+        let one_line = |name: &str| name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let bypass = current_mode.filter(|mode| skips_prompts(mode)).map(|mode| {
+            // The whole name, else its first word ("Bypass"), else that
+            // word shortened with an ellipsis: `+` and × always keep
+            // their room. Measured without its " ·", which shows only
+            // when the scopes fit after it (they carry that width).
+            let name = one_line(&mode.name);
+            let room = (avail - fixed).max(0.);
+            let first = name.split(' ').next().unwrap_or_default().to_owned();
+            if text_px(&name) <= room {
+                name
+            } else if text_px(&first) <= room {
+                first
+            } else {
+                fit(theme, &first, room - 12.)
+            }
+        });
         let fixed = fixed + bypass.as_deref().map_or(0., text_px);
         // The " ·" after a bypass marker goes with the scopes it separates.
         let dot = if bypass.is_some() { 8. } else { 0. };
         let mode_name = current_mode
             .filter(|_| bypass.is_none())
-            .map(|mode| mode.name.clone());
+            .map(|mode| one_line(&mode.name));
         let scope_text = |short: bool| {
             self.agent_grant().map(|grant| {
                 let on: Vec<&str> = Control::SCOPES
@@ -2064,6 +2068,7 @@ fn permission_card(
                             entity.update(cx, |inbox, cx| {
                                 if rested(&rest, &rest_key) {
                                     let effects = inbox.session.agent_panel.answer_click(
+                                        ix,
                                         id,
                                         choice,
                                         Instant::now(),

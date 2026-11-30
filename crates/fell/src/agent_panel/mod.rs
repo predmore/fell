@@ -343,12 +343,22 @@ impl Panel {
     }
 
     /// A click on a permission option, already armed by the view.
+    /// A click on a card's option row. It counts only if the card drawn at
+    /// `item` is still the waiting card with that request ID: a card left
+    /// from an earlier session never answers the new one's request.
     pub fn answer_click(
         &mut self,
+        item: usize,
         id: PermissionId,
         option: OptionId,
         now: Instant,
     ) -> Vec<Effect> {
+        let current = self.session().is_some_and(|session| {
+            matches!(session.items.get(item), Some(Item::Permission(card)) if card.id == id && card.waiting())
+        });
+        if !current {
+            return Vec::new();
+        }
         self.answer(id, Some(option), now)
     }
 
@@ -378,7 +388,8 @@ impl Panel {
             .before_grants
             .take()
             .filter(|cursor| self.valid(*cursor));
-        self.place(back.unwrap_or(Cursor::Prompt), now);
+        let fallback = self.state_cursor().unwrap_or(Cursor::Prompt);
+        self.place(back.unwrap_or(fallback), now);
     }
 
     /// The chips for the next message: those taken back with a queued
@@ -391,9 +402,31 @@ impl Panel {
         }
     }
 
-    /// The chip shown above the prompt.
+    /// The chip shown above the prompt. Several (a recalled queue from
+    /// more than one conversation) show as one chip naming them all, so
+    /// nothing is sent that the prompt doesn't show.
     pub fn chip(&self, context: &Context) -> Option<Chip> {
-        self.chips(context).into_iter().next()
+        let chips = self.chips(context);
+        if chips.len() < 2 {
+            return chips.into_iter().next();
+        }
+        let (mut ids, mut subjects) = (Vec::new(), Vec::new());
+        for chip in chips {
+            match chip {
+                Chip::Thread { id, subject } => {
+                    ids.push(id);
+                    subjects.push(subject);
+                }
+                Chip::Threads {
+                    ids: more,
+                    subjects: titles,
+                } => {
+                    ids.extend(more);
+                    subjects.extend(titles);
+                }
+            }
+        }
+        Some(Chip::Threads { ids, subjects })
     }
 
     /// The chip's ×, or `Backspace` at the start of an empty prompt.
@@ -405,6 +438,11 @@ impl Panel {
     /// Send what the prompt holds: now, or queued behind a running turn or
     /// a starting harness.
     fn send(&mut self, context: &Context, steer: bool) -> Vec<Effect> {
+        // No prompt on screen (a harness that never ran failed): nothing
+        // to send, and the draft stays where it is.
+        if !self.has_prompt() {
+            return Vec::new();
+        }
         let chips = self.chips(context);
         let text = self.prompt.take();
         self.chip_dropped = false;
@@ -581,6 +619,11 @@ impl Panel {
                 {
                     self.prompt.restore(&queued.text);
                     self.held_chips = Some(queued.chips);
+                    // Taken back to edit: an earlier Send now no longer
+                    // applies to it.
+                    if let Some(session) = self.session_mut() {
+                        session.steering = false;
+                    }
                 } else if !self.prompt.vertical(false) {
                     return self.up_from_prompt(now);
                 }
@@ -822,9 +865,11 @@ impl Panel {
     }
 
     fn answer(&mut self, id: PermissionId, option: Option<OptionId>, now: Instant) -> Vec<Effect> {
+        // The waiting card with that ID (as `mark_answered` finds it), so an
+        // old answered card with the same ID never names the decision.
         let name = self.session().and_then(|session| {
-            session.items.iter().find_map(|item| match item {
-                Item::Permission(card) if card.id == id => card
+            session.items.iter().rev().find_map(|item| match item {
+                Item::Permission(card) if card.id == id && card.waiting() => card
                     .options
                     .iter()
                     .find(|choice| Some(&choice.id) == option.as_ref())
@@ -972,6 +1017,9 @@ impl Panel {
             session.items = items;
             session.queue = old.queue;
             session.ever_ready = old.ever_ready;
+            // Redraw the carried transcript: its cancelled cards must not
+            // keep the waiting cards' click handlers from the old draw.
+            session.touch(0);
         }
         self.sessions.push(session);
         // A session that starts while the harness list (or nothing) has the

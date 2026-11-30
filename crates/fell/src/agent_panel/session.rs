@@ -491,8 +491,9 @@ impl Session {
                 self.steering = false;
                 self.cancel_waiting_cards();
                 // A harness that asked for sign-in and quit stays on the
-                // sign-in card.
-                if !matches!(self.state, HostState::NeedsAuth(_)) {
+                // sign-in card, and one that failed to start keeps its
+                // reason.
+                if !matches!(self.state, HostState::NeedsAuth(_) | HostState::Failed(_)) {
                     self.push_notice(Notice::Stopped {
                         label: self.label.clone(),
                         status,
