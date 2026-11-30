@@ -1068,7 +1068,7 @@ impl Inbox {
         let panel = &self.session.agent_panel;
         let arrived = panel.arming_since();
         let cursor = if focused { panel.cursor } else { None };
-        let content = (width - 2. * PAD_PX - SPLITTER_PX - 10.).max(120.);
+        let content = (width - 2. * PAD_PX - SPLITTER_PX).max(120.);
         let measure = crate::render::reading_measure(theme.ui_px).min(content);
         let header = self.panel_header(theme, width, cx);
         let grant = self.agent_grant().unwrap_or(AgentGrant::DISABLED);
@@ -1280,7 +1280,7 @@ impl Inbox {
                     .flex_none()
                     .whitespace_nowrap()
                     .text_color(rgb(theme.dimmed))
-                    .child(mode)
+                    .child(format!("{mode} ·"))
             }))
             .children(scopes.map(|scopes| {
                 div()
@@ -1357,9 +1357,13 @@ impl Inbox {
                 }),
             )
             .child(glyph)
-            .when(waiting, |mark| {
-                mark.child(div().size(px(5.)).rounded_full().bg(rgb(theme.accent)))
-            })
+            // The dot's slot is always there, so the top line never shifts.
+            .child(
+                div()
+                    .size(px(5.))
+                    .rounded_full()
+                    .when(waiting, |dot| dot.bg(rgb(theme.accent))),
+            )
             .into_any_element()
     }
 
@@ -1628,6 +1632,7 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                     div()
                         .flex_1()
                         .min_w_0()
+                        .ml(px(-4.))
                         .truncate()
                         .text_color(rgb(theme.dimmed))
                         .child(detail)
@@ -1711,12 +1716,13 @@ fn permission_card(
     let rest_key = format!("card:{}", card.id.0);
     if let Some(outcome) = &card.outcome {
         // Answered: one tool line, with its mark.
+        // The decision first; the command is what shortens.
         let (mark, color, word) = match outcome {
             CardOutcome::Chosen(name) if name.to_lowercase().contains("allow") => {
-                ("✓", theme.success, name.as_str())
+                ("✓", theme.success, name.clone())
             }
-            CardOutcome::Chosen(name) => ("✗", theme.dimmed, name.as_str()),
-            CardOutcome::Cancelled => ("✗", theme.dimmed, "Cancelled"),
+            CardOutcome::Chosen(name) => ("✗", theme.dimmed, name.clone()),
+            CardOutcome::Cancelled => ("✗", theme.dimmed, "Cancelled".to_owned()),
         };
         return div()
             .w_full()
@@ -1725,20 +1731,23 @@ fn permission_card(
             .flex_row()
             .gap(px(8.))
             .child(div().flex_none().text_color(rgb(color)).child(mark))
+            .child(div().flex_none().whitespace_nowrap().child(word))
             .child(
                 div()
-                    .flex_shrink_0()
-                    .max_w(px(260.))
-                    .truncate()
-                    .child(card.call.title.clone()),
+                    .flex_none()
+                    .ml(px(-4.))
+                    .whitespace_nowrap()
+                    .text_color(rgb(theme.dimmed))
+                    .child("· outside Fell ·"),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .ml(px(-4.))
                     .truncate()
                     .text_color(rgb(theme.dimmed))
-                    .child(format!("· {word} · Outside Fell")),
+                    .child(card.call.title.clone()),
             );
     }
     let warn = card.warn();
@@ -1803,7 +1812,9 @@ fn permission_card(
                 .relative()
                 .flex()
                 .flex_col()
-                .opacity(motion::lerp(0.45, 1.0, armed))
+                // Unarmed rows use the theme's dimmed text colour (AA on
+                // every theme) and warm to the foreground as they arm.
+                .text_color(rgb(motion::mix(theme.dimmed, theme.foreground, armed)))
                 .child(rest_probe(rest, rest_key.clone()))
                 .children(card.options.iter().enumerate().map(|(row, option)| {
                     let key = match option.kind {
@@ -1969,6 +1980,7 @@ fn access_rows(
             block.child(
                 div()
                     .pb(px(4.))
+                    .font_weight(FontWeight::MEDIUM)
                     .child(format!("{label} can't see your mail")),
             )
         })
@@ -1977,7 +1989,7 @@ fn access_rows(
                 .relative()
                 .flex()
                 .flex_col()
-                .opacity(motion::lerp(0.45, 1.0, armed))
+                .text_color(rgb(motion::mix(theme.dimmed, theme.foreground, armed)))
                 .child(rest_probe(rest, rest_key.clone()))
                 .children(ACCESS_ROWS.iter().enumerate().map(|(row, control)| {
                     let on = control.scope(grant) == Some(true);
