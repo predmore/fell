@@ -6875,7 +6875,8 @@ impl Render for Inbox {
         // Beside the mail panes the panel takes its slot; alone, or while it
         // fades out, it lies over them.
         let agent_beside = agent_arrangement.panel_visible()
-            && !matches!(agent_arrangement, agent_layout::Arrangement::AgentOnly);
+            && !matches!(agent_arrangement, agent_layout::Arrangement::AgentOnly)
+            && !self.agent_entering_pair();
         let width = match &agent_panel {
             Some((slot, _)) if agent_beside => (window_width - slot).max(0.0),
             _ => window_width,
@@ -8695,16 +8696,7 @@ fn shell(
                 // panel itself stays where it is.
                 .when(mail_shift != 0.0, |row| row.left(px(mail_shift)))
                 .when_some(beside_panel, |row, panel| {
-                    // Held in place while the row around it slides.
-                    row.child(
-                        div()
-                            .relative()
-                            .h_full()
-                            .flex_none()
-                            .flex()
-                            .left(px(-mail_shift))
-                            .child(panel),
-                    )
+                    row.child(div().relative().h_full().flex_none().flex().child(panel))
                 });
             div()
                 .relative()

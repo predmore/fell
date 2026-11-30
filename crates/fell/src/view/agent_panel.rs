@@ -32,7 +32,8 @@ use crate::theme::Theme;
 
 use super::{FontOpt, Inbox, SPLITTER_PX};
 
-const HEADER_PX: f32 = 34.;
+/// The panel's header lines up with the conversation's subject band.
+const HEADER_PX: f32 = 68.;
 const PAD_PX: f32 = 14.;
 const ITEM_GAP_PX: f32 = 10.;
 
@@ -178,10 +179,12 @@ pub(super) struct AgentView {
     /// Where each clickable card was painted and since when, for click
     /// arming: a click counts once it has sat still for [`agent_panel::ARMING`].
     rest: Rest,
-    /// The mail panes sliding as the pair changes: where they start, in px.
-    shift: Option<(Transition, f32)>,
+    /// The mail panes sliding as the pair changes.
+    shift: Option<Shift>,
     /// The panel's slot the last time it showed beside the mail panes.
     pair_slot: f32,
+    /// The panel's width as last drawn, for a panel that is leaving.
+    last_width: f32,
 }
 
 impl Default for AgentView {
@@ -206,6 +209,7 @@ impl Default for AgentView {
             rest: Rest::default(),
             shift: None,
             pair_slot: 0.0,
+            last_width: 0.0,
         }
     }
 }
@@ -222,6 +226,20 @@ impl Drop for AgentView {
 }
 
 type Docs = Rc<std::cell::RefCell<HashMap<usize, (usize, Rc<fell_render::StyledDocument>)>>>;
+
+/// The mail row sliding as the conversation-and-panel pair starts or ends.
+#[derive(Clone, Copy)]
+struct Shift {
+    transition: Transition,
+    /// Where the row is drawn at the start and the end, in px.
+    from: f32,
+    to: f32,
+    /// The pair is arriving: the old layout slides left and the panel rides
+    /// in over the space it leaves; the pair layout takes over at the end.
+    entering: bool,
+    /// The panel's slot.
+    slot: f32,
+}
 
 /// Painted bounds of the panel's clickable cards, and since when.
 type Rest = Rc<std::cell::RefCell<HashMap<String, (gpui::Bounds<gpui::Pixels>, Instant)>>>;
@@ -864,36 +882,66 @@ impl Inbox {
         now: Instant,
     ) {
         let pair = matches!(arrangement, Arrangement::ConversationAgent { .. });
-        if pair != self.session.agent_pair {
-            self.session.agent_pair = pair;
-            // The conversation starts where it was drawn and slides to its
-            // new place.
-            let from = if pair { list_slot } else { -list_slot };
+        let slot = arrangement.panel_width(0.0) + SPLITTER_PX;
+        if let Some(shift) = self.agent.shift
+            && !shift.transition.running(now)
+        {
+            self.agent.shift = None;
+            if shift.entering {
+                self.session.agent_pair = true;
+            }
+        }
+        let entering = self.agent.shift.is_some_and(|shift| shift.entering);
+        if pair && !self.session.agent_pair && !entering {
+            // The old layout (list and conversation) slides left by the
+            // list's slot; at the end the conversation is exactly where the
+            // pair layout draws it.
+            self.agent.pair_slot = slot;
+            match self.motion.motion.start(motion::PANE, now) {
+                Some(transition) => {
+                    self.agent.shift = Some(Shift {
+                        transition,
+                        from: 0.0,
+                        to: -list_slot,
+                        entering: true,
+                        slot,
+                    });
+                }
+                None => self.session.agent_pair = true,
+            }
+        } else if !pair && entering {
+            // Gone back before the slide finished: the old layout is still
+            // what's drawn, so let it settle where it is.
+            self.agent.shift = None;
+        } else if !pair && self.session.agent_pair {
+            self.session.agent_pair = false;
+            let slot = self.agent.pair_slot;
             self.agent.shift = self
                 .motion
                 .motion
                 .start(motion::PANE, now)
-                .map(|transition| (transition, from));
-        }
-        if self
-            .agent
-            .shift
-            .as_ref()
-            .is_some_and(|(transition, _)| !transition.running(now))
-        {
-            self.agent.shift = None;
+                .map(|transition| Shift {
+                    transition,
+                    from: -list_slot,
+                    to: 0.0,
+                    entering: false,
+                    slot,
+                });
         }
     }
 
-    /// How far the panel is drawn from its place this frame: held still
-    /// while the pair arrives, slid out to the right as it leaves.
+    /// The pair is arriving: the panel lies over the old layout until the
+    /// slide ends.
+    pub(super) fn agent_entering_pair(&self) -> bool {
+        self.agent.shift.is_some_and(|shift| shift.entering)
+    }
+
+    /// How far the panel is drawn from its place this frame: in from the
+    /// right as the pair arrives, out to the right as it leaves.
     pub(super) fn agent_panel_dx(&self, now: Instant) -> f32 {
-        match &self.agent.shift {
-            // Leaving the pair: out to the right by the list's slot.
-            Some((transition, from)) if *from < 0.0 => -from * transition.progress(now),
-            // Arriving, it rides in beside the conversation as that slides
-            // left, so the two never overlap.
-            Some((transition, from)) => from * (1.0 - transition.progress(now)),
+        match self.agent.shift {
+            Some(shift) if shift.entering => shift.slot * (1.0 - shift.transition.progress(now)),
+            Some(shift) => shift.slot * shift.transition.progress(now),
             None => 0.0,
         }
     }
@@ -901,14 +949,13 @@ impl Inbox {
     fn leaving_pair(&self, now: Instant) -> bool {
         self.agent
             .shift
-            .as_ref()
-            .is_some_and(|(transition, from)| *from < 0.0 && transition.running(now))
+            .is_some_and(|shift| !shift.entering && shift.transition.running(now))
     }
 
     /// How far the mail panes are drawn from their place this frame.
     pub(super) fn agent_mail_shift(&self, now: Instant) -> f32 {
-        self.agent.shift.as_ref().map_or(0.0, |(transition, from)| {
-            from * (1.0 - transition.progress(now))
+        self.agent.shift.map_or(0.0, |shift| {
+            motion::lerp(shift.from, shift.to, shift.transition.progress(now))
         })
     }
 
@@ -950,8 +997,7 @@ impl Inbox {
             || self
                 .agent
                 .shift
-                .as_ref()
-                .is_some_and(|(transition, _)| transition.running(now))
+                .is_some_and(|shift| shift.transition.running(now))
             || self
                 .session
                 .agent_panel
@@ -993,11 +1039,12 @@ impl Inbox {
         } else if leaving_pair {
             self.agent.pair_slot
         } else {
-            self.agent
-                .width
-                .unwrap_or(agent_layout::PANEL_MIN_PX)
-                .min(window_width)
+            // Leaving: drawn at its last width, never reflowed.
+            self.agent.last_width.max(agent_layout::PANEL_MIN_PX)
         };
+        if !closing {
+            self.agent.last_width = width;
+        }
         let theme = self.theme.clone();
         Some((width, self.panel(&theme, width, fade, window, cx)))
     }
@@ -1183,11 +1230,10 @@ impl Inbox {
         // When it doesn't fit, the mode goes first, then the scopes shorten
         // to letters, then the full-width button (docs/agents.md, "Header").
         // Widths are estimated from the UI font; nothing is ever clipped.
-        let char_px = theme.ui_px * 0.58;
-        let text_px = |text: &str| text.chars().count() as f32 * char_px;
-        let room = width - SPLITTER_PX - 2. * PAD_PX - 3. * 22.;
-        let label_px = text_px(&label) + 10.;
-        let state_px = state.map_or(0., |state| text_px(state) + 10.);
+        let char_px = theme.ui_px * 0.62;
+        let text_px = |text: &str| text.chars().count() as f32 * char_px + 10.;
+        const BUTTON_PX: f32 = 24.;
+        let avail = width - SPLITTER_PX - 2. * PAD_PX;
         let mode_name = panel.session().and_then(|session| {
             let id = session.mode.as_ref()?;
             session
@@ -1196,31 +1242,44 @@ impl Inbox {
                 .find(|mode| &mode.id == id)
                 .map(|mode| mode.name.clone())
         });
-        let mode_px = mode_name.as_deref().map_or(0., |mode| text_px(mode) + 10.);
-        let full_scopes_px =
-            text_px("Read · Triage · Draft · Annotate").min(text_px("No mail access")) + 10.;
-        let fixed = label_px + state_px;
-        let roomy = fixed + mode_px + full_scopes_px <= room;
-        let short = fixed + full_scopes_px > room;
-        let full_button = fixed + text_px("R · T · D · A") + 32. <= room;
-        let scopes = panel.session().and(self.agent_grant()).map(|grant| {
-            let on: Vec<&str> = Control::SCOPES
-                .iter()
-                .filter(|control| control.scope(grant) == Some(true))
-                .map(|control| control.label())
-                .collect();
-            match (on.is_empty(), short) {
-                (true, false) => "No mail access".to_owned(),
-                (true, true) => "No access".to_owned(),
-                (false, false) => on.join(" · "),
-                (false, true) => on
+        // The name, its state, `+` and × always stay.
+        let fixed = text_px(&label) + state.map_or(0., text_px) + 2. * BUTTON_PX;
+        let scope_text = |short: bool| {
+            self.agent_grant().map(|grant| {
+                let on: Vec<&str> = Control::SCOPES
                     .iter()
-                    .map(|label| &label[..1])
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-            }
-        });
-        let mode = mode_name.filter(|_| roomy);
+                    .filter(|control| control.scope(grant) == Some(true))
+                    .map(|control| control.label())
+                    .collect();
+                match (on.is_empty(), short) {
+                    (true, false) => "No mail access".to_owned(),
+                    (true, true) => "No access".to_owned(),
+                    (false, false) => on.join(" · "),
+                    (false, true) => on
+                        .iter()
+                        .map(|label| &label[..1])
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                }
+            })
+        };
+        let full_scopes = scope_text(false);
+        let short_scopes = scope_text(true);
+        let width_of = |text: &Option<String>| text.as_deref().map_or(0., text_px);
+        let mode_px = mode_name.as_deref().map_or(0., text_px);
+        // What doesn't fit goes in order: the mode, then the scopes shorten
+        // to letters, then the scopes and the full-width button together.
+        let (mode, scopes, full_button) =
+            if fixed + width_of(&full_scopes) + BUTTON_PX + mode_px <= avail {
+                (mode_name, full_scopes, true)
+            } else if fixed + width_of(&full_scopes) + BUTTON_PX <= avail {
+                (None, full_scopes, true)
+            } else if fixed + width_of(&short_scopes) + BUTTON_PX <= avail {
+                (None, short_scopes, true)
+            } else {
+                (None, None, false)
+            };
+        let scopes = scopes.filter(|_| panel.session().is_some());
         div()
             .h(px(HEADER_PX))
             .flex_none()
@@ -1230,6 +1289,8 @@ impl Inbox {
             .items_center()
             .gap(px(10.))
             .overflow_hidden()
+            .border_b_1()
+            .border_color(rgb(theme.border))
             .child(
                 div()
                     .flex_none()
@@ -1582,13 +1643,19 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                 .flex_row()
                 .gap(px(8.))
                 .child(div().flex_none().text_color(rgb(color)).child(mark))
-                .child(div().flex_none().whitespace_nowrap().child(title))
+                // The title wins the space; the detail ends in "…".
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(measure * 0.7))
+                        .truncate()
+                        .child(title),
+                )
                 .children(detail.map(|detail| {
                     div()
+                        .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
+                        .truncate()
                         .text_color(rgb(theme.dimmed))
                         .child(detail)
                 })),
@@ -1685,16 +1752,16 @@ fn permission_card(
             .child(div().flex_none().text_color(rgb(color)).child(mark))
             .child(
                 div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .child(card.call.title.chars().take(80).collect::<String>()),
+                    .flex_shrink_0()
+                    .max_w(px(260.))
+                    .truncate()
+                    .child(card.call.title.clone()),
             )
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
+                    .truncate()
                     .text_color(rgb(theme.dimmed))
                     .child(format!("· {word} · Outside Fell")),
             );
@@ -1805,14 +1872,15 @@ fn permission_card(
                         .child(option.name.clone())
                         .children(key.map(|key| div().text_color(rgb(theme.dimmed)).child(key)))
                 }))
-                .when(armed < 0.5, |rows| {
-                    rows.child(
-                        div()
-                            .pt(px(2.))
-                            .text_color(rgb(theme.dimmed))
-                            .child("Read the request first"),
-                    )
-                }),
+                // The hint keeps its line as the card arms, so nothing above
+                // the pinned card moves; it fades out instead.
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .text_color(rgb(theme.dimmed))
+                        .opacity(1.0 - armed)
+                        .child("Read the request first"),
+                ),
         );
     div()
         .p(px(2.))
