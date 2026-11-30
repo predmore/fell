@@ -183,6 +183,7 @@ pub(crate) struct RemoteImageFrame<'a> {
     pub prior: Option<&'a RemotePictures>,
     /// Fade of the loaded image, or of the blocked tile after revocation.
     pub progress: f32,
+    pub caption_opacity: u8,
     pub loading: bool,
     pub handoff: Option<&'a super::ImageHandoff>,
 }
@@ -1468,6 +1469,10 @@ impl TableCells<'_> {
         self.quote.is_some_and(|quote| quote.preview)
     }
 
+    fn received(&self) -> Option<&fell_render::ReceivedTableLayout> {
+        self.quote?.reader.as_ref()
+    }
+
     fn render_row(
         &self,
         row: usize,
@@ -1484,7 +1489,10 @@ impl TableCells<'_> {
         let positions = self.quote.and_then(|quote| quote.rows.get(source_index));
         let preview = self.preview();
         let source = self.quote.filter(|quote| !quote.preview);
-        cells
+        let received = self
+            .received()
+            .and_then(|grid| grid.slots.get(source_index));
+        let rendered = cells
             .iter()
             .enumerate()
             .map(|(index, blocks)| {
@@ -1497,12 +1505,17 @@ impl TableCells<'_> {
                 // the actual source placement, even where those differ.
                 let placement = positions.and_then(|row| row.get(index)).copied().flatten();
                 let quote_cell = placement.filter(|_| !preview);
+                let column_index = if received.is_some() {
+                    placement.map_or(index, |at| at.column())
+                } else {
+                    index
+                };
                 let column = BlockColumn {
                     links: layout.links,
                     remote_images: layout.remote_images,
                     in_table_cell: true,
                     select: TextCtx {
-                        cell: Some((table, row as u32, index as u32)),
+                        cell: Some((table, row as u32, column_index as u32)),
                         table_columns: match (source, quote_cell) {
                             (Some(quote), Some(_)) => quote.columns,
                             (Some(_), None) => 0,
@@ -1542,7 +1555,10 @@ impl TableCells<'_> {
                 TableCell {
                     content,
                     stacked_continuation,
-                    continues_below: preview
+                    colspan: placement
+                        .filter(|_| received.is_some())
+                        .map_or(1, |at| at.colspan()),
+                    continues_below: (preview || received.is_some())
                         && placement.is_some_and(|at| at.row() + at.rowspan() > source_index + 1),
                     probe: cell_probes
                         .as_ref()
@@ -1550,6 +1566,45 @@ impl TableCells<'_> {
                     lines,
                     bold: measure && blocks_are_bold(blocks),
                 }
+            })
+            .collect::<Vec<_>>();
+        let Some(slots) = received.filter(|_| row != 0 || !self.header.is_empty()) else {
+            return rendered;
+        };
+        let quote = self.quote.expect("received grid has source placement");
+        let mut rendered: Vec<_> = rendered.into_iter().map(Some).collect();
+        slots
+            .iter()
+            .enumerate()
+            .map(|(column, source)| {
+                let Some((origin, cell)) = source else {
+                    return TableCell::empty(1, false);
+                };
+                let at = quote.rows[*origin][*cell].expect("occupied grid slot has a source");
+                let first = at.column() == column;
+                if first && *origin == source_index {
+                    return rendered[*cell].take().expect("each cell has one start");
+                }
+                let span = if first { at.colspan() } else { 0 };
+                let continues = at.row() + at.rowspan() > source_index + 1;
+                let mut slot = TableCell::empty(span, continues);
+                if first && *origin + row_offset != 0 {
+                    let blocks = &self.row(*origin + row_offset)[*cell];
+                    let palette = Palette {
+                        foreground: context.palette.dimmed,
+                        ..*context.palette
+                    };
+                    slot.stacked_continuation = Some(table_cell_content(
+                        blocks,
+                        BlockPaint {
+                            palette: &palette,
+                            ..context
+                        },
+                        BlockColumn::full(layout.width).with_links(false),
+                        None,
+                    ));
+                }
+                slot
             })
             .collect()
     }
@@ -1566,8 +1621,13 @@ fn make_table(
     TableElement {
         header: row(0),
         rows: (1..=cells.rows.len()).map(row).collect(),
-        align: align.to_vec(),
-        span_rules: cells.preview(),
+        align: cells
+            .received()
+            .map_or_else(|| align.to_vec(), |grid| grid.align.clone()),
+        span_rules: cells.preview() || cells.received().is_some(),
+        title_before_header: cells
+            .received()
+            .is_some_and(|grid| grid.title_before_header),
         palette: *context.palette,
         layout: layout.without_images(),
         alternate: None,
@@ -1595,10 +1655,25 @@ fn table_cell_content(
 struct TableCell {
     content: AnyElement,
     stacked_continuation: Option<AnyElement>,
+    colspan: usize,
     continues_below: bool,
     probe: Option<crate::scroll_anchor::LayoutSlot>,
     lines: Vec<String>,
     bold: bool,
+}
+
+impl TableCell {
+    fn empty(colspan: usize, continues_below: bool) -> Self {
+        Self {
+            content: div().into_any_element(),
+            stacked_continuation: None,
+            colspan,
+            continues_below,
+            probe: None,
+            lines: Vec::new(),
+            bold: false,
+        }
+    }
 }
 
 struct TableMeasure {
@@ -1614,6 +1689,7 @@ struct TableElement {
     rows: Vec<Vec<TableCell>>,
     align: Vec<Align>,
     span_rules: bool,
+    title_before_header: bool,
     palette: Palette,
     layout: BlockColumn<'static>,
     alternate: Option<(Box<TableElement>, crate::motion::ReadingReflow)>,
@@ -1676,18 +1752,56 @@ impl Element for TableElement {
                     row == 0,
                     cells
                         .iter()
-                        .map(|cell| (cell.lines.as_slice(), row == 0 || cell.bold))
+                        .map(|cell| {
+                            (
+                                if cell.colspan > 1 {
+                                    &[]
+                                } else {
+                                    cell.lines.as_slice()
+                                },
+                                row == 0 || cell.bold,
+                            )
+                        })
                         .collect(),
                 )
             })
             .collect();
-        let widths = column_widths(&lines, measure);
+        let mut widths = column_widths(&lines, measure);
+        if self.span_rules {
+            let mut spans: Vec<_> = std::iter::once(&self.header)
+                .chain(&self.rows)
+                .enumerate()
+                .flat_map(|(row, cells)| {
+                    cells.iter().enumerate().filter_map(move |(column, cell)| {
+                        (cell.colspan > 1 && !cell.lines.is_empty()).then_some((row, column, cell))
+                    })
+                })
+                .collect();
+            // A wide span can reuse the width required by a smaller one.
+            spans.sort_by_key(|(_, _, cell)| cell.colspan);
+            for (row, column, cell) in spans {
+                let (word, line) = cell_text_widths(&cell.lines, row == 0 || cell.bold, &measure);
+                let padding = TABLE_CELL_PAD_PX + TABLE_CELL_SLACK_PX;
+                let span = &mut widths[column..column + cell.colspan];
+                let min = span.iter().map(|width| width.min).sum::<f32>();
+                let max = span.iter().map(|width| width.max).sum::<f32>();
+                let last = span.last_mut().expect("a cell spans at least two columns");
+                last.min += (word.min(TABLE_MAX_MIN_PX) + padding - min).max(0.);
+                last.basis = last.basis.max(last.min);
+                last.max = (last.max + (line + padding - max).max(0.)).max(last.basis);
+            }
+        }
         let intrinsic = widths.iter().map(|column| column.max).sum::<f32>() + 2. * TABLE_BORDER_PX;
         let mut layout = self.layout.table(intrinsic, &widths);
         let mut alternate = self.alternate.take().map(|(table, frame)| {
             let layout = table.layout.table(intrinsic, &widths);
             (table, frame, layout)
         });
+        let headings = if self.title_before_header {
+            self.rows.first().unwrap_or(&self.header)
+        } else {
+            &self.header
+        };
         let labels: Vec<_> = if self.rows.is_empty()
             || layout.grid && alternate.as_ref().is_none_or(|(_, _, layout)| layout.grid)
         {
@@ -1695,8 +1809,7 @@ impl Element for TableElement {
         } else {
             (0..widths.len())
                 .map(|column| {
-                    let label = self
-                        .header
+                    let label = headings
                         .get(column)
                         .map_or_else(String::new, |cell| cell.lines.join(" "));
                     if label.trim().is_empty() {
@@ -1929,9 +2042,21 @@ impl TableElement {
                 .font_weight(FontWeight::BOLD)
                 .bg(paint(self.palette.surface));
         }
-        for (column, width) in widths.iter().enumerate() {
-            let basis = bases.map_or(width.basis, |bases| bases[column]);
+        for column in 0..widths.len() {
             let cell = cells.next();
+            let span = cell.as_ref().map_or(1, |cell| cell.colspan);
+            if span == 0 {
+                continue;
+            }
+            let range = column..column + span;
+            let basis = bases.map_or_else(
+                || widths[range.clone()].iter().map(|width| width.basis).sum(),
+                |bases| bases[range.clone()].iter().sum(),
+            );
+            let flex = widths[range]
+                .iter()
+                .map(|width| width.max - width.basis + 1.)
+                .sum();
             let mut slot = div()
                 .flex_basis(px(basis))
                 .min_w(px(0.))
@@ -1940,7 +2065,7 @@ impl TableElement {
                 .py_2()
                 .flex()
                 .flex_col();
-            slot.style().flex_grow = Some(width.max - width.basis + 1.0);
+            slot.style().flex_grow = Some(flex);
             slot = match self.align.get(column).copied().unwrap_or_default() {
                 Align::Start => slot,
                 Align::Center => slot.text_align(TextAlign::Center),
@@ -1987,7 +2112,26 @@ impl TableElement {
                     .children(header.into_iter().map(|cell| cell.content)),
             );
         }
-        table.children(rows.into_iter().map(|row| self.stacked_row(row, measure)))
+        table
+            .when(self.title_before_header, |table| {
+                table.child(
+                    self.row()
+                        .px(px(TABLE_CELL_PAD_PX / 2.))
+                        .py_2()
+                        .font_weight(FontWeight::BOLD)
+                        .children(
+                            header
+                                .into_iter()
+                                .filter(|cell| cell.colspan != 0)
+                                .map(|cell| cell.content),
+                        ),
+                )
+            })
+            .children(
+                rows.into_iter()
+                    .skip(usize::from(self.title_before_header))
+                    .map(|row| self.stacked_row(row, measure)),
+            )
     }
 
     fn stacked_row(&self, row: Vec<TableCell>, measure: &TableMeasure) -> gpui::Div {
@@ -2006,7 +2150,12 @@ impl TableElement {
             .gap(px(4.))
             .px(px(TABLE_CELL_PAD_PX / 2.))
             .py_2()
-            .children(measure.labels.iter().map(|label| {
+            .children(measure.labels.iter().filter_map(|label| {
+                let cell = cells.next();
+                if cell.as_ref().is_some_and(|cell| cell.colspan == 0) {
+                    return None;
+                }
+                let show_label = cell.as_ref().is_none_or(|cell| cell.colspan <= 1);
                 let label = div()
                     .font_weight(FontWeight::BOLD)
                     .text_color(paint(self.palette.dimmed))
@@ -2017,20 +2166,18 @@ impl TableElement {
                     .flex()
                     .flex_col()
                     .when(beside, |value| value.flex_1())
-                    .children(
-                        cells
-                            .next()
-                            .map(|cell| cell.stacked_continuation.unwrap_or(cell.content)),
-                    );
-                div()
-                    .flex()
-                    .when_else(
-                        beside,
-                        |field| field.gap(px(TABLE_CELL_PAD_PX)),
-                        |field| field.flex_col(),
-                    )
-                    .child(label)
-                    .child(value)
+                    .children(cell.map(|cell| cell.stacked_continuation.unwrap_or(cell.content)));
+                Some(
+                    div()
+                        .flex()
+                        .when_else(
+                            beside,
+                            |field| field.gap(px(TABLE_CELL_PAD_PX)),
+                            |field| field.flex_col(),
+                        )
+                        .children(show_label.then_some(label))
+                        .child(value),
+                )
             }))
     }
 
@@ -2133,6 +2280,23 @@ const TABLE_MAX_MIN_PX: f32 = 180.;
 /// A column whose body cells all fit in this keeps them on one line.
 const TABLE_SHORT_PX: f32 = 140.;
 
+fn cell_text_widths(
+    lines: &[String],
+    bold: bool,
+    measure: &impl Fn(&str, bool) -> f32,
+) -> (f32, f32) {
+    let word = lines
+        .iter()
+        .flat_map(|line| line.split_whitespace())
+        .map(|word| measure(word, bold))
+        .fold(0., f32::max);
+    let line = lines
+        .iter()
+        .map(|line| measure(line.trim(), bold))
+        .fold(0., f32::max);
+    (word, line)
+}
+
 /// Each column's widths from its cells' lines (`rows` holds whether each
 /// row is the header, then each cell's lines and whether it is set bold;
 /// `measure` takes text and that flag). Grid sizing distributes available
@@ -2147,15 +2311,7 @@ fn column_widths(
     let mut body_max = vec![0f32; columns];
     for (header, cells) in rows {
         for (column, (lines, bold)) in cells.iter().enumerate() {
-            let word = lines
-                .iter()
-                .flat_map(|line| line.split_whitespace())
-                .map(|word| measure(word, *bold))
-                .fold(0.0, f32::max);
-            let line = lines
-                .iter()
-                .map(|line| measure(line.trim(), *bold))
-                .fold(0.0, f32::max);
+            let (word, line) = cell_text_widths(lines, *bold, &measure);
             min[column] = min[column].max(word.min(TABLE_MAX_MIN_PX));
             max[column] = max[column].max(line);
             if !header {
@@ -4067,7 +4223,11 @@ fn remote_image_el(
         .then_some(state.pictures)
         .flatten()
         .and_then(|pictures| pictures.decoded.get(url));
-    let blocked_alpha = if allowed { 1. } else { state.progress };
+    let caption_alpha = if allowed {
+        f32::from(state.caption_opacity) / 255.
+    } else {
+        state.progress
+    };
     let progress = if state.prior.is_some_and(|prior| prior.contains(url)) {
         1.
     } else {
@@ -4129,7 +4289,7 @@ fn remote_image_el(
             .is_some_and(|(width, height)| summarizes_sized_image(width, height))
     {
         return layout
-            .prose(describe(caption().opacity(blocked_alpha), 0., 0.))
+            .prose(describe(caption().opacity(caption_alpha), 0., 0.))
             .into_any_element();
     }
 
@@ -4148,7 +4308,7 @@ fn remote_image_el(
         .or(reserved);
     let Some((width, height)) = size else {
         return layout
-            .prose(describe(caption().opacity(blocked_alpha), 0., 0.))
+            .prose(describe(caption().opacity(caption_alpha), 0., 0.))
             .into_any_element();
     };
     let wide = layout.reader.is_some_and(|reader| width > reader.measure);
@@ -4177,12 +4337,10 @@ fn remote_image_el(
         0.
     };
     let tile_height = drawn_height - caption_height;
-    let placeholder_alpha = if !allowed {
-        blocked_alpha
-    } else if picture.is_some() {
-        1. - progress
+    let placeholder_alpha = if picture.is_some() {
+        caption_alpha * (1. - progress)
     } else {
-        1.
+        caption_alpha
     };
     let mut caption = (drawn_height >= REMOTE_CAPTION_HEIGHT as f32 && placeholder_alpha > 0.)
         .then(|| {
@@ -5585,6 +5743,7 @@ mod decode_tests {
                                     pictures,
                                     prior: None,
                                     progress,
+                                    caption_opacity: u8::MAX,
                                     loading: false,
                                     handoff: None,
                                 },
@@ -5674,6 +5833,7 @@ mod decode_tests {
                                 pictures: allow_remote.then_some(&self.pictures),
                                 prior: None,
                                 progress,
+                                caption_opacity: u8::MAX,
                                 loading: false,
                                 handoff: None,
                             },
