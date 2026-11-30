@@ -35,6 +35,7 @@ pub(crate) use select::{
 ///
 /// Built once when the message is prepared. Rendering only looks up an entry,
 /// and [`ImageGallery::release`] drops the GPU textures.
+#[derive(Clone)]
 struct CachedImage {
     on_light: Arc<RenderImage>,
     on_dark: Arc<RenderImage>,
@@ -87,7 +88,7 @@ impl ImageGallery {
             );
         };
         walk_sources(&document.blocks, &mut visit);
-        gallery.tables.prepare(&document.blocks);
+        gallery.tables.prepare(&document.blocks, &gallery.decoded);
         gallery
     }
 
@@ -123,7 +124,7 @@ impl ImageGallery {
 /// Rasters fetched for one message, held only while that consent is valid.
 #[derive(Clone, Default)]
 pub(crate) struct RemotePictures {
-    decoded: HashMap<String, RemotePicture>,
+    decoded: Arc<HashMap<String, RemotePicture>>,
     bytes: u64,
 }
 
@@ -156,7 +157,7 @@ impl RemotePictures {
                 None
             };
         self.bytes += size;
-        self.decoded.insert(
+        Arc::make_mut(&mut self.decoded).insert(
             url.to_owned(),
             RemotePicture {
                 image: render_frame(rgba),
@@ -1421,12 +1422,16 @@ fn render_table(
     if let Some(source) = source
         && let BlockColumns::Fixed(layout) = columns
         && layout.reader.is_some()
-        && layout.links
-        && layout.remote_images.is_none()
         && probes.is_none()
+        && (!source.has_remote
+            || layout.remote_images.is_none_or(|frame| {
+                !frame.loading
+                    && frame.progress == 1.
+                    && frame.caption_opacity == u8::MAX
+                    && frame.handoff.is_none()
+            }))
     {
-        return table_cache::LargeTable::new(source.clone(), layout.without_images(), context)
-            .into_any_element();
+        return table_cache::LargeTable::new(source.clone(), layout, context).into_any_element();
     }
     // Reflow and the cached layout borrow the same blocks so text leaf
     // IDs survive switching between grid and stacked rows.
@@ -1435,8 +1440,15 @@ fn render_table(
         rows,
         quote: quote.as_ref(),
     };
-    let (cells, align) = source.map_or((cells, align), |source| {
-        (source.cells(), source.align.as_slice())
+    let (cells, align, context) = source.map_or((cells, align, context), |source| {
+        (
+            source.cells(),
+            source.align.as_slice(),
+            BlockPaint {
+                gallery: &source.gallery,
+                ..context
+            },
+        )
     });
     let make = |layout, probes| make_table(cells, align, context, layout, probes);
     match columns {
@@ -5777,7 +5789,7 @@ mod decode_tests {
         for (width, height) in [(600, 12), (1, 1)] {
             let mut app = gpui::TestAppContext::single();
             let mut pictures = RemotePictures::default();
-            pictures.decoded.insert(
+            Arc::make_mut(&mut pictures.decoded).insert(
                 "https://images.example.test/figure.png".into(),
                 RemotePicture {
                     image: render_frame(image::RgbaImage::new(width, height)),
@@ -5866,7 +5878,7 @@ mod decode_tests {
 
         let mut app = gpui::TestAppContext::single();
         let mut pictures = RemotePictures::default();
-        pictures.decoded.insert(
+        Arc::make_mut(&mut pictures.decoded).insert(
             URL.into(),
             RemotePicture {
                 image: render_frame(image::RgbaImage::new(600, 400)),

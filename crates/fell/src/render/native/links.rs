@@ -82,10 +82,67 @@ pub(super) struct LinkControls {
     pub focused: Option<Range<usize>>,
 }
 
+#[derive(Clone)]
 struct LinkState {
     target: Arc<str>,
     handle: FocusHandle,
     place: Rc<Placement>,
+}
+
+/// A link keeps its focus handle and line address when its row is offscreen.
+#[derive(Clone)]
+pub(super) struct CachedLink {
+    scope: ElementId,
+    index: usize,
+    state: LinkState,
+    pub top: f32,
+    bottom: f32,
+}
+
+thread_local! {
+    static CAPTURE: RefCell<Option<Vec<CachedLink>>> = const { RefCell::new(None) };
+    static CACHED_ROW: RefCell<Option<Rc<[CachedLink]>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn capture_links(paint: impl FnOnce()) -> Vec<CachedLink> {
+    let previous = CAPTURE.replace(Some(Vec::new()));
+    paint();
+    CAPTURE.replace(previous).unwrap_or_default()
+}
+
+pub(super) fn with_cached_links<T>(links: Rc<[CachedLink]>, paint: impl FnOnce() -> T) -> T {
+    let previous = CACHED_ROW.replace(Some(links));
+    let result = paint();
+    CACHED_ROW.replace(previous);
+    result
+}
+
+impl CachedLink {
+    pub fn make_relative(&mut self, row_top: f32) {
+        self.top -= row_top;
+        self.bottom -= row_top;
+    }
+
+    pub fn locate(&self, row_top: f32) {
+        self.state
+            .place
+            .line
+            .set((self.top + row_top, self.bottom + row_top));
+        self.state.place.visible.set(false);
+    }
+
+    pub fn focused(&self, window: &Window) -> bool {
+        self.state.handle.is_focused(window)
+    }
+
+    pub fn register(&self, window: &mut Window) {
+        window.register_tab_stop(&self.state.handle);
+    }
+
+    #[cfg(test)]
+    pub(super) fn placement(&self) -> &Placement {
+        &self.state.place
+    }
 }
 
 fn link_preview(label: &str, target: &str) -> Option<LinkPreview> {
@@ -207,7 +264,21 @@ pub(super) fn link_controls(
     });
 
     let mut controls = LinkControls::default();
+    let scope = mail.id.as_ref().expect("interactive mail text has an ID");
     for (index, (link, rects)) in mail.links.iter().zip(fragments).enumerate() {
+        if focus.handles[index].is_none() {
+            focus.handles[index] = CACHED_ROW.with_borrow(|cached| {
+                cached
+                    .as_ref()?
+                    .iter()
+                    .find(|entry| {
+                        entry.scope == *scope
+                            && entry.index == index
+                            && entry.state.target == link.target
+                    })
+                    .map(|entry| entry.state.clone())
+            });
+        }
         let state = link_state(
             &mut focus.handles[index],
             &link.target,
@@ -228,7 +299,17 @@ pub(super) fn link_controls(
         if state.handle.is_focused(window) {
             controls.focused = Some(link.range.clone());
         }
-        let scope = mail.id.as_ref().expect("interactive mail text has an ID");
+        CAPTURE.with_borrow_mut(|capture| {
+            if let Some(capture) = capture {
+                capture.push(CachedLink {
+                    scope: scope.clone(),
+                    index,
+                    state: state.clone(),
+                    top: top.into(),
+                    bottom: (top + mail.line_height).into(),
+                });
+            }
+        });
         let mut control = positioned_link(
             (scope, index),
             state,

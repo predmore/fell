@@ -2735,6 +2735,13 @@ impl Window {
         }
     }
 
+    /// Register a focusable control whose element is currently virtualized.
+    /// Call in paint order so Tab follows its logical position in the view.
+    pub fn register_tab_stop(&mut self, handle: &FocusHandle) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.tab_stops.insert(handle);
+    }
+
     /// Executes the given closure within the context of a tab group.
     #[inline]
     pub fn with_tab_group<R>(&mut self, index: Option<isize>, f: impl FnOnce(&mut Self) -> R) -> R {
