@@ -5335,6 +5335,16 @@ fn raw_source_block_at(
                 list_prefix: (prefix, width + gap),
                 ..*paint
             };
+            let marker = if paint.interactive {
+                body_list::row_clicks(
+                    marker.cursor_text(),
+                    paint.view.clone(),
+                    row,
+                    line.to_owned(),
+                )
+            } else {
+                marker
+            };
             let content = raw_line(line, cursor, urls, editor.mode, tinted, &paint);
             #[cfg(test)]
             let content = content.debug_selector(move || format!("compose-list-source-{row}"));

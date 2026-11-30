@@ -376,16 +376,20 @@ impl BodyList {
                 next_line = document.row(end.saturating_sub(1)) + 1;
                 let paragraph = matches!(block.body, BlockBody::Paragraph { .. });
                 let quoted = joined_quote(&block.body);
+                let image_rows = next_line - first;
+                let preview_image = matches!(block.body, BlockBody::Image { .. })
+                    && image_rows <= PARAGRAPH_LINES_PER_ITEM;
                 let chunk_size = if paragraph || quoted {
                     PARAGRAPH_LINES_PER_ITEM
+                } else if preview_image {
+                    image_rows.max(1)
                 } else {
                     1
                 };
-                let source =
-                    !(paragraph || quoted || matches!(block.body, BlockBody::Image { .. }))
-                        || edits
-                            .iter()
-                            .any(|(from, to, _, _)| start < *to && end > *from);
+                let source = !(paragraph || quoted || preview_image)
+                    || edits
+                        .iter()
+                        .any(|(from, to, _, _)| start < *to && end > *from);
                 let body = Some(&block.body);
                 let gap = !rows.is_empty() && !previous_blank && !joins_previous(previous, body);
                 for chunk in (first..next_line).step_by(chunk_size) {
@@ -809,7 +813,7 @@ fn row_slot(rows: &[Row], row: usize, signature: Option<usize>) -> Option<usize>
     (row - first < count).then_some(index)
 }
 
-fn row_clicks(
+pub(super) fn row_clicks(
     element: gpui::Div,
     view: gpui::WeakEntity<ComposeView>,
     row: usize,
