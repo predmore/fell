@@ -5361,6 +5361,9 @@ fn raw_source_block_at(
                         .is_some_and(|next| next.starts_with("```"))
                         && (editor.caret_hidden || editor.row != row + 1);
                 code_surface(colors)
+                    .when(edits.is_empty(), |panel| {
+                        panel.w(compose_body_width(paint.window))
+                    })
                     .px_2()
                     .when(first, |panel| panel.pt_2())
                     .when(last, |panel| panel.pb_2())
@@ -5831,6 +5834,11 @@ fn wrap_focused_link(
     (wrapped, wrapped_runs, newlines)
 }
 
+fn compose_body_width(window: &Window) -> Pixels {
+    // The compose body fills the window, less its two px_5 gutters.
+    (window.viewport_size().width - window.rem_size() * 2.5).max(px(1.))
+}
+
 /// Shape the whole source line so style and caret boundaries cannot split
 /// it into flex columns. The same layout supplies the click and caret positions.
 fn clickable_source_line(
@@ -5851,10 +5859,8 @@ fn clickable_source_line(
         folds,
         mut caret,
     } = clickable_source_text(source, styles, urls, tinted, &paint.font, paint.colors);
-    // The compose body fills the window, less its two px_5 gutters.
     let (prefix, indent) = paint.list_prefix;
-    let width = (paint.window.viewport_size().width - paint.window.rem_size() * 2.5 - px(indent))
-        .max(px(1.));
+    let width = (compose_body_width(paint.window) - px(indent)).max(px(1.));
     let breaks = source_link
         .then(|| {
             paint
