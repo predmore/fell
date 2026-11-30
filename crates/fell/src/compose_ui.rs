@@ -345,34 +345,39 @@ impl Paste {
         }
     }
 
-    /// The text to insert: Markdown for the body, one line for a header.
-    fn read(self, field: Field, cx: &gpui::App) -> Option<String> {
+    /// What the clipboard or primary selection holds: its plain text, and
+    /// for the clipboard any HTML another app offered beside it.
+    fn read(self, cx: &gpui::App) -> (Option<String>, Option<String>) {
         let item = match self {
             Self::Primary => cx.read_from_primary(),
             Self::Rich | Self::Plain => cx.read_from_clipboard(),
         };
-        let plain = item.and_then(|item| item.text());
-        let html = (self == Self::Rich && field == Field::Body)
+        let html = (self != Self::Primary)
             .then(|| cx.read_html_from_clipboard(fell_core::compose::PASTE_HTML_LIMIT))
             .flatten();
-        let text = fell_core::compose::paste_text(plain.as_deref(), html.as_deref())?;
-        if field == Field::Body {
-            return Some(text);
-        }
-        // A pasted address list keeps one recipient per copied line.
-        let separator = if field.recipient_index().is_some() {
-            ", "
-        } else {
-            " "
-        };
-        let line = text
-            .split(['\n', '\t'])
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(separator);
-        (!line.is_empty()).then_some(line)
+        (item.and_then(|item| item.text()), html)
     }
+}
+
+/// HTML up to this size converts on the key frame (a few ms); a larger
+/// paste converts in the background and lands when it is ready.
+const PASTE_INLINE_HTML: usize = 64 * 1024;
+
+/// A paste as a header field takes it: one line. A pasted address list
+/// keeps one recipient per copied line.
+fn header_paste(field: Field, text: &str) -> Option<String> {
+    let separator = if field.recipient_index().is_some() {
+        ", "
+    } else {
+        " "
+    };
+    let line = text
+        .split(['\n', '\t'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(separator);
+    (!line.is_empty()).then_some(line)
 }
 
 /// Tab or Enter on a header field: the next field. Leaving Subject, the
@@ -881,15 +886,60 @@ impl ComposeView {
     /// mode `after` puts the text after the cursor, as Vim's `p`, and the
     /// cursor ends on its last character; either way it is one undo step.
     fn paste(&mut self, paste: Paste, after: bool, cx: &mut Context<Self>) {
-        if let Some(Some(lock)) = self
-            .hub
-            .with_session(self.draft_id.as_ref(), |session| session.send_lock())
-        {
-            self.status = lock.reason().into();
+        if self.paste_locked() {
             return;
         }
         let count = self.editor.take_count();
-        let Some(text) = paste.read(self.field, cx) else {
+        let (plain, html) = paste.read(cx);
+        let rich = paste == Paste::Rich && self.field == Field::Body;
+        if rich
+            && html
+                .as_ref()
+                .is_some_and(|html| html.len() > PASTE_INLINE_HTML)
+        {
+            let text = cx.background_spawn(async move {
+                fell_core::compose::paste_text(plain.as_deref(), html.as_deref(), true)
+            });
+            cx.spawn(async move |this, cx| {
+                let text = text.await;
+                let _ = this.update(cx, |this, cx| {
+                    // The draft may have moved on while the text converted.
+                    if !this.discarding
+                        && !this.closing
+                        && !this.paste_locked()
+                        && (this.field != Field::Body || this.pull_if_stale())
+                    {
+                        this.insert_paste(text, after, count);
+                        this.arm_debounced_flush(cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let text = fell_core::compose::paste_text(plain.as_deref(), html.as_deref(), rich);
+        self.insert_paste(text, after, count);
+    }
+
+    /// A send in flight or done keeps the draft as it went out.
+    fn paste_locked(&mut self) -> bool {
+        let lock = self
+            .hub
+            .with_session(self.draft_id.as_ref(), |session| session.send_lock())
+            .flatten();
+        if let Some(lock) = lock {
+            self.status = lock.reason().into();
+        }
+        lock.is_some()
+    }
+
+    fn insert_paste(&mut self, text: Option<String>, after: bool, count: usize) {
+        let text = match self.field {
+            Field::Body => text,
+            field => text.and_then(|text| header_paste(field, &text)),
+        };
+        let Some(text) = text else {
             self.status = "nothing to paste".into();
             return;
         };

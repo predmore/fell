@@ -15,24 +15,40 @@ use fell_render::{Block, Inline, ListItem};
 pub const PASTE_HTML_LIMIT: usize = 1 << 20;
 
 /// The text to insert for a paste, or None when there is nothing to paste.
-/// `html` is what another app offered next to `plain`.
-pub fn paste_text(plain: Option<&str>, html: Option<&str>) -> Option<String> {
-    let plain = plain.map(clean_plain).filter(|text| !text.is_empty());
-    if let Some(html) = html.filter(|html| html.len() <= PASTE_HTML_LIMIT) {
-        let blocks = paste_blocks(fell_render::html_to_document(html).blocks);
-        if plain.is_none() || blocks.iter().any(block_structured) {
-            // A dropped image can leave the space before it.
-            let markdown = super::document_to_markdown(&blocks)
-                .split('\n')
-                .map(str::trim_end)
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !markdown.trim().is_empty() {
-                return Some(markdown);
-            }
-        }
+/// `html` is what another app offered next to `plain`. Unless `rich`, the
+/// paste is plain text.
+pub fn paste_text(plain: Option<&str>, html: Option<&str>, rich: bool) -> Option<String> {
+    let html = html.filter(|html| html.len() <= PASTE_HTML_LIMIT);
+    let plain = plain
+        .map(clean_plain)
+        .filter(|text| !text.is_empty())
+        // Some sources (`wl-copy --type text/html`) offer the markup itself
+        // as text/plain too. That is not the text the person copied.
+        .filter(|text| html.is_none_or(|html| clean_plain(html).trim() != text.trim()));
+    let Some(html) = html else {
+        return plain;
+    };
+    if !rich {
+        return plain.or_else(|| {
+            let text = fell_render::html_to_document(html).plain_text();
+            (!text.trim().is_empty()).then(|| clean_plain(text.trim_end()))
+        });
     }
-    plain
+    let blocks = paste_blocks(fell_render::html_to_document(html).blocks);
+    if plain.is_some() && !blocks.iter().any(block_structured) {
+        return plain;
+    }
+    // A dropped image can leave the space before it.
+    let markdown = super::document_to_markdown(&blocks)
+        .split('\n')
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if markdown.trim().is_empty() {
+        plain
+    } else {
+        Some(markdown)
+    }
 }
 
 /// Line endings as the editor keeps them, without control characters that
@@ -167,17 +183,17 @@ mod tests {
     use super::*;
 
     fn rich(html: &str) -> String {
-        paste_text(Some("plain fallback"), Some(html)).unwrap()
+        paste_text(Some("plain fallback"), Some(html), true).unwrap()
     }
 
     #[test]
     fn plain_text_pastes_as_is() {
         assert_eq!(
-            paste_text(Some("one\r\ntwo\rthree *four*\u{7}"), None).as_deref(),
+            paste_text(Some("one\r\ntwo\rthree *four*\u{7}"), None, true).as_deref(),
             Some("one\ntwo\nthree *four*")
         );
-        assert_eq!(paste_text(Some(""), None), None);
-        assert_eq!(paste_text(None, None), None);
+        assert_eq!(paste_text(Some(""), None, true), None);
+        assert_eq!(paste_text(None, None, true), None);
     }
 
     #[test]
@@ -213,15 +229,38 @@ mod tests {
         // A code editor's copy: coloured spans around the same characters.
         let html = "<div style=\"color:#d4d4d4;white-space:pre\"><span style=\"color:#569cd6\">fn</span> main() {}</div>";
         assert_eq!(
-            paste_text(Some("fn  main() {}\n"), Some(html)).as_deref(),
+            paste_text(Some("fn  main() {}\n"), Some(html), true).as_deref(),
             Some("fn  main() {}\n")
+        );
+    }
+
+    #[test]
+    fn markup_offered_as_plain_text_is_not_the_text() {
+        let html = "<p>Hello <b>there</b></p>";
+        assert_eq!(
+            paste_text(Some(html), Some(html), true).as_deref(),
+            Some("Hello **there**")
+        );
+        assert_eq!(
+            paste_text(Some(html), Some(html), false).as_deref(),
+            Some("Hello there")
+        );
+        // A real plain alternative stays the plain paste.
+        assert_eq!(
+            paste_text(Some("Hello *there*"), Some(html), false).as_deref(),
+            Some("Hello *there*")
+        );
+        let plain_only = "<p>words</p>";
+        assert_eq!(
+            paste_text(Some(plain_only), Some(plain_only), true).as_deref(),
+            Some("words")
         );
     }
 
     #[test]
     fn html_alone_still_pastes_its_text() {
         assert_eq!(
-            paste_text(None, Some("<p>Just words</p>")).as_deref(),
+            paste_text(None, Some("<p>Just words</p>"), true).as_deref(),
             Some("Just words")
         );
     }
@@ -268,7 +307,7 @@ mod tests {
     fn oversized_html_falls_back_to_plain_text() {
         let html = format!("<p><b>big</b>{}</p>", "x".repeat(PASTE_HTML_LIMIT));
         assert_eq!(
-            paste_text(Some("big plain"), Some(&html)).as_deref(),
+            paste_text(Some("big plain"), Some(&html), true).as_deref(),
             Some("big plain")
         );
     }
