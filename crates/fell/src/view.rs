@@ -6869,6 +6869,7 @@ impl Render for Inbox {
             now,
         );
         let mail_shift = self.agent_mail_shift(now);
+        let panel_dx = self.agent_panel_dx(now);
         let agent_panel =
             self.agent_panel_element(agent_arrangement, window_width, now, window, cx);
         // Beside the mail panes the panel takes its slot; alone, or while it
@@ -7889,7 +7890,7 @@ impl Render for Inbox {
             (
                 agent_panel.map(|(_, element)| (!agent_beside, element)),
                 agent_mark,
-                mail_shift,
+                (mail_shift, panel_dx),
             ),
             window,
             cx,
@@ -8307,10 +8308,10 @@ fn shell(
     focus: FocusHandle,
     // The agent panel, and whether it lies over the mail panes (alone, or
     // fading out) instead of beside them.
-    (agent_panel, agent_mark, mail_shift): (
+    (agent_panel, agent_mark, (mail_shift, panel_dx)): (
         Option<(bool, gpui::AnyElement)>,
         gpui::AnyElement,
-        f32,
+        (f32, f32),
     ),
     window: &Window,
     cx: &mut Context<Inbox>,
@@ -8691,7 +8692,7 @@ fn shell(
                         .h_full()
                         .flex_none()
                         .flex()
-                        .left(px(-mail_shift))
+                        .left(px(panel_dx - mail_shift))
                         .child(panel);
                     if over {
                         row.child(

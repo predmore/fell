@@ -185,6 +185,8 @@ pub(super) struct AgentView {
     rest: Rest,
     /// The mail panes sliding as the pair changes: where they start, in px.
     shift: Option<(Transition, f32)>,
+    /// The panel's slot the last time it showed beside the mail panes.
+    pair_slot: f32,
 }
 
 impl Default for AgentView {
@@ -208,6 +210,7 @@ impl Default for AgentView {
             grants: HashMap::new(),
             rest: Rest::default(),
             shift: None,
+            pair_slot: 0.0,
         }
     }
 }
@@ -855,6 +858,24 @@ impl Inbox {
         }
     }
 
+    /// How far the panel is drawn from its place this frame: held still
+    /// while the pair arrives, slid out to the right as it leaves.
+    pub(super) fn agent_panel_dx(&self, now: Instant) -> f32 {
+        match &self.agent.shift {
+            // Leaving the pair: out to the right by the list's slot.
+            Some((transition, from)) if *from < 0.0 => -from * transition.progress(now),
+            // Arriving, it stays put and fades in on its own.
+            _ => 0.0,
+        }
+    }
+
+    fn leaving_pair(&self, now: Instant) -> bool {
+        self.agent
+            .shift
+            .as_ref()
+            .is_some_and(|(transition, from)| *from < 0.0 && transition.running(now))
+    }
+
     /// How far the mail panes are drawn from their place this frame.
     pub(super) fn agent_mail_shift(&self, now: Instant) -> f32 {
         self.agent.shift.as_ref().map_or(0.0, |(transition, from)| {
@@ -925,7 +946,8 @@ impl Inbox {
             }
             None => (1.0, false),
         };
-        if !arrangement.panel_visible() && !closing {
+        let leaving_pair = self.leaving_pair(now);
+        if !arrangement.panel_visible() && !closing && !leaving_pair {
             return None;
         }
         if let Some(pair) = arrangement.pair() {
@@ -935,7 +957,11 @@ impl Inbox {
             window_width
         } else if arrangement.panel_visible() {
             // The slot holds the panel and its divider.
-            arrangement.panel_width(window_width) + SPLITTER_PX
+            let slot = arrangement.panel_width(window_width) + SPLITTER_PX;
+            self.agent.pair_slot = slot;
+            slot
+        } else if leaving_pair {
+            self.agent.pair_slot
         } else {
             self.agent
                 .width
