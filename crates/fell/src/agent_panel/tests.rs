@@ -572,3 +572,147 @@ fn send_now_steers_the_queue_and_its_x_drops_it() {
     assert!(panel.session().unwrap().queue.is_none());
     assert!(panel.send_now().is_empty());
 }
+
+#[test]
+fn a_new_session_cancels_the_old_harness_cards() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    shell_card(&mut panel, now);
+    assert!(panel.waiting());
+    // `+`: the old host's permission IDs restart in the new one, so its
+    // card can't stay answerable.
+    let session = Session::new(
+        "acct".into(),
+        "claude-code".into(),
+        "Claude Code".into(),
+        never,
+        now,
+    );
+    panel.begin_session(session, now);
+    assert!(!panel.waiting());
+    assert!(panel.session().unwrap().items.iter().any(|item| matches!(
+        item,
+        Item::Permission(card) if card.outcome == Some(CardOutcome::Cancelled)
+    )));
+}
+
+#[test]
+fn only_the_active_turn_settles_a_steer() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    type_text(&mut panel, "and Bo", now);
+    press(&mut panel, enter(), now);
+    assert_eq!(panel.send_now(), vec![Effect::Cancel]);
+    // A turn the host had queued behind the active one is cancelled first:
+    // the steer waits for the active turn.
+    let session = panel.session_mut().unwrap();
+    let follow = session.apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(2),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    assert!(follow.is_empty());
+    let follow = session.apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(1),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    assert_eq!(follow, [Follow::SendQueue]);
+}
+
+#[test]
+fn stop_and_dropping_the_queue_undo_a_pending_send_now() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    let cancelled = |panel: &mut Panel| {
+        panel.session_mut().unwrap().apply(
+            HostEvent::TurnEnded {
+                turn: TurnId(1),
+                reason: TurnEndReason::Cancelled,
+            },
+            now,
+        )
+    };
+    // Send now, then a plain stop before the turn has stopped: nothing goes.
+    start_turn(&mut panel, now);
+    type_text(&mut panel, "and Bo", now);
+    press(&mut panel, enter(), now);
+    panel.send_now();
+    assert_eq!(panel.stop(), vec![Effect::Cancel]);
+    assert!(cancelled(&mut panel).is_empty());
+    assert!(panel.session().unwrap().queue.is_some());
+    // Send now, then ×, then fresh text queued: it doesn't inherit the steer.
+    start_turn(&mut panel, now);
+    panel.send_now();
+    panel.drop_queue();
+    type_text(&mut panel, "later", now);
+    press(&mut panel, enter(), now);
+    assert!(cancelled(&mut panel).is_empty());
+}
+
+#[test]
+fn the_keyboard_reaches_the_first_run_scope_rows() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.session_mut().unwrap().items.insert(0, Item::Access);
+    panel
+        .session_mut()
+        .unwrap()
+        .push_user("hi".into(), Vec::new());
+    press(&mut panel, Key::Escape, now);
+    press(&mut panel, text("k"), now);
+    press(&mut panel, text("k"), now);
+    assert_eq!(panel.cursor, Some(Cursor::Item(0)));
+    press(&mut panel, text("j"), now);
+    assert_eq!(
+        panel.cursor,
+        Some(Cursor::Access {
+            item: Some(0),
+            row: 0
+        })
+    );
+    assert_eq!(
+        press(&mut panel, enter(), now),
+        Outcome::Handled(vec![Effect::Grant(Control::Read)])
+    );
+    press(&mut panel, text("k"), now);
+    assert_eq!(panel.cursor, Some(Cursor::Item(0)));
+    for _ in 0..4 {
+        press(&mut panel, text("j"), now);
+    }
+    // Past the last row: on to the next item.
+    press(&mut panel, text("j"), now);
+    assert_eq!(panel.cursor, Some(Cursor::Item(1)));
+}
+
+#[test]
+fn a_launch_error_before_start_means_it_cant_start() {
+    let now = Instant::now();
+    let mut panel = Panel {
+        account: "acct".into(),
+        ..Panel::default()
+    };
+    let session = Session::new(
+        "acct".into(),
+        "my-agent".into(),
+        "My agent".into(),
+        never,
+        now,
+    );
+    panel.begin_session(session, now);
+    panel.session_mut().unwrap().apply(
+        HostEvent::Error(fell_agent::HostError::Workspace(std::io::Error::other(
+            "no such folder",
+        ))),
+        now,
+    );
+    assert!(matches!(
+        panel.session().unwrap().state,
+        HostState::Failed(_)
+    ));
+}

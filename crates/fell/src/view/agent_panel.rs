@@ -131,6 +131,9 @@ pub(super) struct AgentView {
     /// The panel arriving (true) or leaving.
     fade: Option<(Transition, bool)>,
     was_open: bool,
+    /// The cursor last scrolled into view, so a cursor placed from
+    /// outside the panel's keys (opening, a pane key) is revealed too.
+    revealed: Option<Cursor>,
     /// The harness list, before a harness is chosen.
     choices: Vec<Choice>,
     harness: Option<Harness>,
@@ -161,6 +164,7 @@ impl Default for AgentView {
             width: None,
             dragging: false,
             fade: None,
+            revealed: None,
             was_open: false,
             choices: Vec::new(),
             harness: None,
@@ -748,9 +752,26 @@ impl Inbox {
                     cx.notify();
                 });
                 if alive.is_err() {
-                    break;
+                    return;
                 }
             }
+            // The stream ended. If the session never started (the worker
+            // gave up before `Exited`), it can't start: don't leave it on
+            // "Starting…".
+            let _ = this.update(cx, |inbox, cx| {
+                if let Some(session) = inbox
+                    .session
+                    .agent_panel
+                    .sessions
+                    .iter_mut()
+                    .find(|session| session.generation == generation)
+                    && matches!(session.state, HostState::Starting { .. })
+                {
+                    session.state =
+                        HostState::Failed(format!("{} closed before it started", session.label));
+                }
+                cx.notify();
+            });
         })
         .detach();
         cx.spawn(async move |this, cx| {
@@ -918,6 +939,12 @@ impl Inbox {
             // Gone back before the slide finished: the old layout is still
             // what's drawn, so let it settle where it is.
             self.agent.shift = None;
+        } else if !pair && matches!(arrangement, Arrangement::AgentOnly) && self.session.agent_pair
+        {
+            // Full width (`z`): the panel takes the window at once and covers
+            // the mail panes, so nothing slides out from under it.
+            self.session.agent_pair = false;
+            self.agent.shift = None;
         } else if !pair && self.session.agent_pair {
             self.session.agent_pair = false;
             let slot = self.agent.pair_slot;
@@ -1050,6 +1077,13 @@ impl Inbox {
         if !closing {
             self.agent.last_width = width;
         }
+        // Wherever the cursor was placed from (opening on a waiting card
+        // included), it's on screen before anything can arm.
+        let cursor = self.session.agent_panel.cursor;
+        if self.session.agent_focused && cursor != self.agent.revealed {
+            self.reveal_agent_cursor();
+            self.agent.revealed = cursor;
+        }
         let theme = self.theme.clone();
         // Alone in the window, the panel lies over the pane it replaces.
         let alone = width >= window_width - 0.5;
@@ -1118,12 +1152,24 @@ impl Inbox {
                 let theme = theme.clone();
                 let entity = entity.clone();
                 let label = session.label.clone();
+                let server = session.fell_server.clone();
                 let rest = self.agent.rest.clone();
                 let docs = self.agent.docs.clone();
                 list(self.agent.list.clone(), move |ix, window, cx| {
                     render_item(
-                        &theme, &items, ix, cursor, arrived, measure, &label, grant, &entity,
-                        &rest, &docs, window, cx,
+                        &theme,
+                        &items,
+                        ix,
+                        cursor,
+                        arrived,
+                        measure,
+                        (&label, &server),
+                        grant,
+                        &entity,
+                        &rest,
+                        &docs,
+                        window,
+                        cx,
                     )
                 })
                 .flex_1()
@@ -1549,7 +1595,7 @@ fn render_item(
     cursor: Option<Cursor>,
     arrived: Option<Instant>,
     measure: f32,
-    label: &str,
+    (label, server): (&str, &str),
     grant: AgentGrant,
     entity: &Entity<Inbox>,
     rest: &Rest,
@@ -1645,7 +1691,7 @@ fn render_item(
                     thought.child(div().pt(px(4.)).max_w(px(measure)).child(text.clone()))
                 })
         }
-        Item::Tools(group) => tool_line(theme, group, measure),
+        Item::Tools(group) => tool_line(theme, group, measure, server),
         Item::Plan(entries) => div()
             .flex()
             .flex_col()
@@ -1686,7 +1732,12 @@ fn render_item(
         .into_any_element()
 }
 
-fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f32) -> gpui::Div {
+fn tool_line(
+    theme: &Theme,
+    group: &agent_panel::session::ToolGroup,
+    measure: f32,
+    server: &str,
+) -> gpui::Div {
     let (mark, color) = match group.status() {
         ToolStatus::Pending => ("○", theme.dimmed),
         ToolStatus::InProgress => ("◐", theme.accent),
@@ -1694,7 +1745,7 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
         ToolStatus::Failed => ("✗", theme.error),
     };
     let first = &group.calls[0].call;
-    let title = describe(first, group.calls.len());
+    let title = describe(first, group.calls.len(), server);
     let detail_room = measure - (title.chars().count() + 4) as f32 * theme.ui_px * 0.56 - 24.;
     let detail = if group.failed() > 0 && group.calls.len() > 1 {
         Some(format!("· {} failed", group.failed()))
@@ -1759,7 +1810,9 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
 
 /// A tool line's words: Fell's tools as actions on mail, others as the
 /// harness titles them.
-fn describe(call: &ToolCallInfo, count: usize) -> String {
+/// A tool line's words. Only calls to this session's own fell-mcp read as
+/// actions on mail; a server merely named like Fell's keeps its raw name.
+fn describe(call: &ToolCallInfo, count: usize, server: &str) -> String {
     let times = |word: &str| {
         if count > 1 {
             format!("{word} ×{count}")
@@ -1767,7 +1820,11 @@ fn describe(call: &ToolCallInfo, count: usize) -> String {
             word.to_owned()
         }
     };
-    match call.mcp_tool.as_ref().filter(|mcp| mcp.server == "fell") {
+    match call
+        .mcp_tool
+        .as_ref()
+        .filter(|mcp| !server.is_empty() && mcp.server == server)
+    {
         Some(mcp) => match mcp.tool.as_str() {
             "search" => times("Searched mail"),
             "read_thread" if count > 1 => format!("Read {count} threads"),
@@ -1977,8 +2034,8 @@ fn permission_card(
 fn looks_like_fell(call: &ToolCallInfo) -> bool {
     call.mcp_tool
         .as_ref()
-        .is_some_and(|mcp| mcp.server == "fell")
-        || call.title.starts_with("mcp__fell__")
+        .is_some_and(|mcp| mcp.server.to_lowercase().starts_with("fell"))
+        || call.title.starts_with("mcp__fell")
         || call.title.to_lowercase().starts_with("fell")
 }
 
@@ -2519,7 +2576,7 @@ fn prompt_area(
                                     .session()
                                     .is_some_and(Session::running)
                                 {
-                                    vec![Effect::Cancel]
+                                    inbox.session.agent_panel.stop()
                                 } else {
                                     let context = inbox.agent_context();
                                     inbox.session.agent_panel.send_click(&context)
@@ -2594,12 +2651,20 @@ mod tests {
 
     #[test]
     fn tool_lines_read_as_mail_actions() {
-        assert_eq!(describe(&call("fell", "archive"), 3), "Archived ×3");
-        assert_eq!(describe(&call("fell", "read_thread"), 2), "Read 2 threads");
+        let server = "fell_0123456789abcdef";
+        assert_eq!(describe(&call(server, "archive"), 3, server), "Archived ×3");
+        assert_eq!(
+            describe(&call(server, "read_thread"), 2, server),
+            "Read 2 threads"
+        );
+        // A server merely named like Fell's, or before the session has a
+        // name, keeps the harness's words.
+        assert_ne!(describe(&call("fell", "archive"), 1, server), "Archived");
+        assert_ne!(describe(&call(server, "archive"), 1, ""), "Archived");
         let mut shell = call("x", "y");
         shell.mcp_tool = None;
         shell.truncated = false;
         shell.title = "Run ls".into();
-        assert_eq!(describe(&shell, 1), "Run ls");
+        assert_eq!(describe(&shell, 1, "fell_0123456789abcdef"), "Run ls");
     }
 }

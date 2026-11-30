@@ -3877,9 +3877,7 @@ impl Session {
             }
             Action::StopAgent => {
                 self.count.clear();
-                if self.agent_panel.session().is_some_and(|s| s.running()) {
-                    step.agent.push(crate::agent_panel::Effect::Cancel);
-                }
+                step.agent.extend(self.agent_panel.stop());
             }
             Action::NewAgentSession => {
                 self.count.clear();

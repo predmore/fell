@@ -427,10 +427,24 @@ impl Panel {
         self.send_queue().into_iter().collect()
     }
 
-    /// The queued block's ×.
+    /// The queued block's ×. An earlier Send now goes with it, so text
+    /// queued afterwards never inherits that steer.
     pub fn drop_queue(&mut self) {
         if let Some(session) = self.session_mut() {
             session.queue = None;
+            session.steering = false;
+        }
+    }
+
+    /// A plain stop (`Ctrl-c`, `Space a c`, the stop button): never sends,
+    /// even after a Send now that hasn't landed yet.
+    pub fn stop(&mut self) -> Vec<Effect> {
+        match self.session_mut() {
+            Some(session) if session.running() => {
+                session.steering = false;
+                vec![Effect::Cancel]
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -480,7 +494,7 @@ impl Panel {
             }
             // In the prompt's normal mode, like Esc: nothing.
             if cursor != Cursor::Prompt && self.session().is_some_and(Session::running) {
-                return Outcome::one(Effect::Cancel);
+                return Outcome::Handled(self.stop());
             }
             return Outcome::done();
         }
@@ -653,6 +667,20 @@ impl Panel {
             Key::Tab { shift } => return Outcome::one(Effect::FocusLink { back: *shift }),
             _ => return Outcome::Pass,
         };
+        // The first-run access card: `j` or `Enter` steps into its rows.
+        if choice.is_none()
+            && matches!(session.items.get(item), Some(Item::Access))
+            && matches!(name.as_str(), "j" | "enter")
+        {
+            self.place(
+                Cursor::Access {
+                    item: Some(item),
+                    row: 0,
+                },
+                now,
+            );
+            return Outcome::done();
+        }
         // A waiting card's own keys, once armed.
         if let Some(card) = &card {
             let options = card.options.len();
@@ -793,16 +821,25 @@ impl Panel {
         let rows = ACCESS_ROWS.len();
         match key {
             Key::Text(text) if text == "j" => {
+                let items = self.session().map_or(0, |session| session.items.len());
                 if row + 1 < rows {
                     self.place(Cursor::Access { item, row: row + 1 }, now);
-                } else if item.is_some() && self.has_prompt() {
-                    self.place(Cursor::Prompt, now);
+                } else if let Some(index) = item {
+                    // Past the last row: on to the next item, or the prompt.
+                    if index + 1 < items {
+                        self.place(Cursor::Item(index + 1), now);
+                    } else if self.has_prompt() {
+                        self.place(Cursor::Prompt, now);
+                    }
                 }
             }
             Key::Down => return self.access_key(Key::Text("j".into()), item, row, now),
             Key::Text(text) if text == "k" => {
                 if row > 0 {
                     self.place(Cursor::Access { item, row: row - 1 }, now);
+                } else if let Some(index) = item {
+                    // Above the first row: back to the card itself.
+                    self.place(Cursor::Item(index), now);
                 }
             }
             Key::Up => return self.access_key(Key::Text("k".into()), item, row, now),
@@ -887,7 +924,11 @@ impl Panel {
             .iter()
             .position(|old| old.account == session.account)
         {
-            let old = self.sessions.remove(index);
+            let mut old = self.sessions.remove(index);
+            // The old harness's requests die with it. Its permission IDs
+            // restart in the new host, so a card carried over still
+            // answerable could approve the new session's request.
+            old.cancel_waiting_cards();
             let mut items = old.items;
             if !items.is_empty() {
                 items.push(Item::Notice(Notice::NewSession));

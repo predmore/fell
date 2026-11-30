@@ -276,6 +276,23 @@ impl Session {
         }
     }
 
+    /// Every card still waiting shrinks to "Cancelled": its harness is gone.
+    pub fn cancel_waiting_cards(&mut self) {
+        let mut first = None;
+        for (index, item) in self.items.iter_mut().enumerate() {
+            if let Item::Permission(card) = item
+                && card.outcome.is_none()
+            {
+                card.outcome = Some(CardOutcome::Cancelled);
+                first.get_or_insert(index);
+            }
+        }
+        if let Some(first) = first {
+            self.touch(first);
+        }
+        self.pending = 0;
+    }
+
     /// Mark item `index` (and everything after it) as changed.
     pub fn touch(&mut self, index: usize) {
         self.changed_from = Some(self.changed_from.map_or(index, |from| from.min(index)));
@@ -426,12 +443,16 @@ impl Session {
             HostEvent::ModeChanged { mode } => self.mode = Some(mode),
             HostEvent::TurnEnded { turn, reason } => {
                 self.end_thought(now);
-                if self.turn == Some(turn) {
+                // A turn the host had queued behind the active one can end
+                // (cancelled) first: only the active turn's end settles a
+                // steer, so the queue still goes once that turn stops.
+                let active = self.turn == Some(turn);
+                if active {
                     self.turn = None;
                 }
                 // The queue goes when a turn ends on its own or is stopped to
                 // steer; a plain stop or a crash keeps it for the user.
-                let steering = std::mem::take(&mut self.steering);
+                let steering = active && std::mem::take(&mut self.steering);
                 let send_queue = match &reason {
                     TurnEndReason::EndTurn
                     | TurnEndReason::MaxTokens
@@ -463,19 +484,7 @@ impl Session {
             } => {
                 self.turn = None;
                 self.steering = false;
-                let mut first = None;
-                for (index, item) in self.items.iter_mut().enumerate() {
-                    if let Item::Permission(card) = item
-                        && card.outcome.is_none()
-                    {
-                        card.outcome = Some(CardOutcome::Cancelled);
-                        first.get_or_insert(index);
-                    }
-                }
-                if let Some(first) = first {
-                    self.touch(first);
-                }
-                self.pending = 0;
+                self.cancel_waiting_cards();
                 // A harness that asked for sign-in and quit stays on the
                 // sign-in card.
                 if !matches!(self.state, HostState::NeedsAuth(_)) {
@@ -492,6 +501,12 @@ impl Session {
             HostEvent::Error(error) => match error {
                 HostError::NotFound(_) | HostError::NotExecutable(_) => {
                     self.state = HostState::Failed(error.to_string());
+                }
+                // A launch that fails before the session starts (a missing
+                // working folder, a spawn error) can't start: say so now,
+                // rather than waiting out the start timeout.
+                other if matches!(self.state, HostState::Starting { .. }) => {
+                    self.state = HostState::Failed(other.to_string());
                 }
                 other => self.push_notice(Notice::Error(other.to_string())),
             },
