@@ -207,7 +207,7 @@ impl WriteSession {
                 // excludes the CRLF that terminates the APPEND command.
                 session.write_all(b"\r\n").map_err(WriteError::Connection)?;
                 let reply = write_reply("APPEND", session.read_reply(&tag, "APPEND"))?;
-                return Ok(appenduid(&reply.ok)
+                return Ok(appenduid(&reply.status)
                     .or_else(|| reply.untagged.iter().find_map(|line| appenduid(&line.text))));
             }
             if text_starts_with_tag(&line, &tag) {
@@ -336,7 +336,7 @@ impl WriteSession {
             }
             Err(err) => return Err(err),
         };
-        if modseq.is_some() && has_code(&reply.ok, "MODIFIED") {
+        if modseq.is_some() && has_code(&reply.status, "MODIFIED") {
             return Ok(FlagReply::Modified);
         }
         let revision = reply.untagged.iter().find_map(|line| {
@@ -348,14 +348,21 @@ impl WriteSession {
         Ok(FlagReply::Stored(revision))
     }
 
-    /// `UID MOVE` the UIDs into `target`. UIDs the mailbox no longer has are
-    /// skipped by the server, not an error.
+    /// MOVE may complete for part of a set even when the tagged reply is
+    /// NO. Keep any COPYUID the server reported before the tagged status.
     pub(in crate::imap) fn uid_move(
         &mut self,
         uids: &[u32],
         target: &str,
-    ) -> Result<Placed, WriteError> {
-        self.transfer("UID MOVE", uids, target)
+    ) -> Result<(Placed, Option<String>), WriteError> {
+        let target = quote_imap(target).map_err(WriteError::Refused)?;
+        crate::diagnostic!(INFO, "IMAP UID MOVE dispatched", copies = uids.len() as u64);
+        let reply = self
+            .session
+            .command_any_status("UID MOVE", &format!("UID MOVE {} {target}", uid_set(uids)))
+            .map_err(WriteError::Connection)?;
+        let refusal = (!reply.is_ok()).then(|| format!("imap: UID MOVE failed: {}", reply.status));
+        Ok((placement(&reply), refusal))
     }
 
     pub(in crate::imap) fn uid_copy(
@@ -363,29 +370,10 @@ impl WriteSession {
         uid: u32,
         target: &str,
     ) -> Result<Placed, WriteError> {
-        self.transfer("UID COPY", &[uid], target)
-    }
-
-    fn transfer(
-        &mut self,
-        command: &str,
-        uids: &[u32],
-        target: &str,
-    ) -> Result<Placed, WriteError> {
         let target = quote_imap(target).map_err(WriteError::Refused)?;
-        if command == "UID MOVE" {
-            crate::diagnostic!(INFO, "IMAP UID MOVE dispatched", copies = uids.len() as u64);
-        } else {
-            crate::diagnostic!(INFO, "IMAP UID COPY dispatched");
-        }
-        let reply = self.run(command, &format!("{command} {} {target}", uid_set(uids)))?;
-        Ok(reply
-            .untagged
-            .iter()
-            .map(|line| line.text.as_str())
-            .chain(std::iter::once(reply.ok.as_str()))
-            .find_map(copyuid)
-            .unwrap_or_default())
+        crate::diagnostic!(INFO, "IMAP UID COPY dispatched");
+        let reply = self.run("UID COPY", &format!("UID COPY {uid} {target}"))?;
+        Ok(placement(&reply))
     }
 
     /// `STATUS` of a mailbox that is not selected: its UIDVALIDITY and
@@ -597,16 +585,37 @@ fn appenduid(text: &str) -> Option<(u32, u32)> {
 }
 
 /// `[COPYUID <uidvalidity> <source set> <new set>]` anywhere in a reply line.
+fn placement(reply: &Reply) -> Placed {
+    reply
+        .untagged
+        .iter()
+        .map(|line| line.text.as_str())
+        .chain(std::iter::once(reply.status.as_str()))
+        .find_map(copyuid)
+        .unwrap_or_default()
+}
+
 fn copyuid(text: &str) -> Option<Placed> {
+    if !has_code(text, "COPYUID") {
+        return None;
+    }
     let upper = text.to_ascii_uppercase();
     let at = upper.find("[COPYUID ")?;
     let rest = &text[at + "[COPYUID ".len()..];
     let rest = &rest[..rest.find(']')?];
     let mut words = rest.split_whitespace();
-    let uidvalidity: u32 = words.next()?.parse().ok()?;
+    let uidvalidity = words
+        .next()?
+        .parse::<u32>()
+        .ok()
+        .filter(|value| *value != 0)?;
     let from = expand(words.next()?)?;
     let to = expand(words.next()?)?;
-    if from.len() != to.len() {
+    if from.len() != to.len()
+        || words.next().is_some()
+        || from.iter().collect::<std::collections::HashSet<_>>().len() != from.len()
+        || to.iter().collect::<std::collections::HashSet<_>>().len() != to.len()
+    {
         return None;
     }
     Some(Placed {

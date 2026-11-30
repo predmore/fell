@@ -22,10 +22,9 @@
 //! retry on its own. A STORE with an unknown outcome holds its copy until
 //! replay can check what reached the server.
 //!
-//! Undo's reverse of a row that was sent but not settled waits behind it,
-//! then moves the copy that row placed. If replay gave up finding that copy,
-//! the reverse can use a destination UID recorded by the read-only sync
-//! within the persisted recovery window.
+//! An undo or dependent move uses the placement reported by the server
+//! for its predecessor. Sync reconciles an uncertain move without using
+//! the observed destination as authority for another write.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
@@ -34,8 +33,8 @@ use crate::Error;
 use crate::account::AccountId;
 use crate::folders::{FolderRole, FolderRoles};
 use crate::outbox::{
-    self, Capability, DropReason, DroppedWrite, MoveSource, OutboxEntry, OutboxKind, Outcome,
-    ReplayReport, Reversed, Settled, drafts,
+    self, Capability, DropReason, DroppedWrite, MoveDependency, MoveSource, OutboxEntry,
+    OutboxKind, Outcome, ReplayReport, Settled, drafts,
     flags::{self, FetchReason, Observation, Progress},
 };
 use crate::store::{Store, copies::CopyFlags};
@@ -335,15 +334,22 @@ pub(crate) fn requeue_held_writes(
     };
     let mut queued = Vec::new();
     for row in rows {
-        let original = row.source_message_id.as_deref().unwrap_or(&row.message_id);
         if row.error == outbox::UNIDENTIFIED_SPLIT_MOVE
-            || is_synthetic_message_id(original)
             || row.reverses.is_some()
+            || row.follows_move.is_some()
             || !matches!(
                 row.kind,
                 OutboxKind::Move | OutboxKind::Seen | OutboxKind::Flagged | OutboxKind::Keyword
             )
         {
+            continue;
+        }
+        let original = if row.kind == OutboxKind::Move {
+            outbox::move_message_id(store.connection(), &account, &row)?
+        } else {
+            row.message_id.clone()
+        };
+        if is_synthetic_message_id(&original) {
             continue;
         }
         let Some(source) = mailbox(&row.source_folder, None) else {
@@ -355,7 +361,7 @@ pub(crate) fn requeue_held_writes(
         if row.kind == OutboxKind::Move && (target.is_none() || target == Some(source)) {
             continue;
         }
-        match locate_for_resend(&mut session, source, original) {
+        match locate_for_resend(&mut session, source, &original) {
             Ok(Some((validity, uid))) => {
                 if outbox::endpoint::requeue(
                     store,
@@ -363,7 +369,7 @@ pub(crate) fn requeue_held_writes(
                     &row,
                     (source, validity, uid),
                     target,
-                    original,
+                    &original,
                 )? {
                     queued.push(row.id);
                 }
@@ -437,12 +443,6 @@ enum MoveHold {
     EarlierMove,
     /// A MOVE needs the copy with an unconfirmed STORE. Other copies can write.
     StoreRecovery,
-}
-
-enum Transfer {
-    Placed((u32, u32)),
-    Absent,
-    Unknown,
 }
 
 impl From<Error> for Stop {
@@ -1289,68 +1289,60 @@ impl Pass<'_> {
         if entry.error == outbox::UNIDENTIFIED_SPLIT_MOVE {
             return self.drop_row(index, DropReason::UnconfirmedReverse, &entry.error);
         }
-        // Undo's reverse of a row that had not settled: the copy to move
-        // back is the one that row placed.
         let recorded_copy = entry.uidvalidity.zip(entry.uid);
-        let reversal = entry
-            .reverses
-            .filter(|_| recorded_copy.is_none())
-            .map(|id| outbox::reversed(self.store, self.account_id, id))
-            .transpose()?;
-        match reversal {
-            Some(Reversed::Waiting) => {
-                self.held_moves
-                    .insert(entry.message_id.clone(), MoveHold::EarlierMove);
-                return Ok(());
+        let parent = entry.reverses.or(entry.follows_move);
+        let (source, queued_copy) = if let Some(parent) = parent {
+            match outbox::move_dependency(self.store, self.account_id, parent)? {
+                MoveDependency::Waiting => {
+                    self.held_moves
+                        .insert(entry.message_id.clone(), MoveHold::EarlierMove);
+                    return Ok(());
+                }
+                MoveDependency::Placed {
+                    mailbox,
+                    validity,
+                    uid,
+                } if recorded_copy.is_none_or(|copy| copy == (validity, uid))
+                    && entry
+                        .source_mailbox
+                        .as_ref()
+                        .is_none_or(|raw| raw == &mailbox) =>
+                {
+                    (Some(mailbox), Some((validity, uid)))
+                }
+                MoveDependency::NeverApplied if entry.reverses.is_some() => {
+                    self.drop_quietly(index, "the forward move did not reach the server")?;
+                    return Ok(());
+                }
+                _ => return self.drop_unverified_move(index),
             }
-            Some(Reversed::Gone) => {
-                self.drop_quietly(index, "no confirmed destination for the move it reverses")?;
-                return Ok(());
+        } else {
+            if entry.action_id.is_none() || recorded_copy.is_none() {
+                return self.drop_unverified_move(index);
             }
-            _ => {}
-        }
-        let source = self.mailbox(
-            session,
-            entry.source_mailbox.as_deref(),
-            &entry.source_folder,
-        )?;
+            let source = self.mailbox(
+                session,
+                entry.source_mailbox.as_deref(),
+                &entry.source_folder,
+            )?;
+            (source, recorded_copy)
+        };
         let target = self.mailbox(
             session,
             entry.target_mailbox.as_deref(),
             &entry.target_folder,
         )?;
         if entry.sent {
-            let source = source.as_deref().zip(recorded_copy);
-            let target = target.as_deref().zip(entry.target_bound);
-            return self
-                .recover_move(session, index, source, target, &[])
-                .map(|_| ());
+            return self.recover_move(
+                session,
+                index,
+                source.as_deref().zip(queued_copy),
+                target.as_deref().zip(entry.target_bound),
+                None,
+            );
         }
-        let queued_copy = match reversal {
-            Some(Reversed::Placed(validity, uid)) => Some((validity, uid)),
-            Some(Reversed::Unconfirmed { source, placed }) => {
-                let original = target.as_deref().zip(source);
-                let message = "Sync did not identify a unique copy to move back";
-                match self.move_source(session, original) {
-                    Ok(MoveSource::Present) => {
-                        self.drop_quietly(index, "the original copy is still on the server")?;
-                        return Ok(());
-                    }
-                    Ok(_) => {}
-                    Err(Stop::Connection(error @ Error::ImapLineLimit { .. })) => {
-                        self.retry(index, DropReason::UnconfirmedReverse, message)?;
-                        return Err(Stop::Connection(error));
-                    }
-                    Err(stop) => return Err(stop),
-                }
-                if placed.is_none() {
-                    return self.retry(index, DropReason::UnconfirmedReverse, message);
-                }
-                placed
-            }
-            _ => recorded_copy,
-        };
-        let Some((source, target)) = source.zip(target) else {
+        let Some(((source, (queued_validity, uid)), target)) = source.zip(queued_copy).zip(target)
+        else {
             return self.retry(index, DropReason::NotFound, "folder is not on the server");
         };
         let roles = self.store.folder_roles(self.account_id)?;
@@ -1376,26 +1368,9 @@ impl Pass<'_> {
             Ok(uidvalidity) => uidvalidity,
             Err(message) => return self.retry(index, DropReason::Refused, &message),
         };
-        let uid = match queued_copy {
-            Some((queued, uid)) if queued == uidvalidity => uid,
-            Some(_) => {
-                return self.drop_row(index, DropReason::FolderReset, "UIDVALIDITY changed");
-            }
-            None => {
-                let found =
-                    outbox::find_copy(self.store, self.account_id, entry.id, &source, uidvalidity)?;
-                match found {
-                    Some(uid) => uid,
-                    None => {
-                        return self.retry(
-                            index,
-                            DropReason::NotFound,
-                            "message is not on the server there yet",
-                        );
-                    }
-                }
-            }
-        };
+        if queued_validity != uidvalidity {
+            return self.drop_row(index, DropReason::FolderReset, "UIDVALIDITY changed");
+        }
         if self.store_unconfirmed(&source, uidvalidity, uid) {
             // Moving this copy would replace the UID and revision needed
             // to confirm the earlier STORE.
@@ -1414,6 +1389,9 @@ impl Pass<'_> {
             let other = &entries[later];
             let fits = !self.held_moves.contains_key(&other.message_id)
                 && !other.sent
+                && other.action_id.is_some()
+                && other.reverses.is_none()
+                && other.follows_move.is_none()
                 && !waiting.contains(other.message_id.as_str())
                 && !batch
                     .iter()
@@ -1433,8 +1411,8 @@ impl Pass<'_> {
                 waiting.insert(other.message_id.as_str());
             }
         }
-        // What the target holds now, so a later look for the moved copy
-        // there trusts only mail that arrived after this.
+        // An unchanged UIDNEXT in this epoch can establish that an
+        // uncertain command didn't place a copy in the target.
         let before = match session.status(&target) {
             Ok(before) => before,
             Err(WriteError::Refused(message)) => return self.retry_all(&batch, &message, false),
@@ -1470,8 +1448,21 @@ impl Pass<'_> {
         self.send_move(session, &batch, (&source, uidvalidity), &target, before)
     }
 
-    /// `UID MOVE` the batch. A row the reply does not place is looked for
-    /// in the target; one not found there waits for another try.
+    fn drop_unverified_move(&mut self, index: usize) -> Result<(), Stop> {
+        let reason = if self.entries[index].action_id.is_none() {
+            DropReason::UnconfirmedReverse
+        } else {
+            DropReason::UnconfirmedMove
+        };
+        self.drop_row(
+            index,
+            reason,
+            "the previous MOVE did not report a verified placement",
+        )
+    }
+
+    /// Keep COPYUID placements even if the command moves only part of
+    /// the set and ends with NO. Verify that the rest can safely retry.
     fn send_move(
         &mut self,
         session: &mut WriteSession,
@@ -1481,19 +1472,18 @@ impl Pass<'_> {
         bound: outbox::Bound,
     ) -> Result<(), Stop> {
         let uids: Vec<u32> = batch.iter().map(|(_, uid)| *uid).collect();
-        let placed = match session.uid_move(&uids, target) {
-            Ok(placed) => placed,
-            // Not moved: the next try is a first send again.
+        let (placed, refusal) = match session.uid_move(&uids, target) {
+            Ok(reply) => reply,
             Err(WriteError::Refused(message)) => return self.retry_all(batch, &message, true),
             Err(WriteError::Connection(err)) => return Err(Stop::Connection(err)),
         };
-        let mut placements: Vec<Option<(u32, u32)>> = batch
-            .iter()
-            .map(|(_, uid)| placed_for(&placed, *uid))
-            .collect();
-        // Keep confirmed COPYUIDs even if a lookup for another row disconnects.
-        for (&(row, uid), &placed) in batch.iter().zip(&placements) {
-            if let Some(placed) = placed {
+        let mut remaining = Vec::new();
+        let mut allocated = Vec::new();
+        for &(row, uid) in batch {
+            if let Some(placed) = placed_for(&placed, uid) {
+                if placed.0 == bound.0 {
+                    allocated.push(placed.1);
+                }
                 self.finish_move(
                     row,
                     (source, uidvalidity, uid),
@@ -1501,18 +1491,32 @@ impl Pass<'_> {
                     placed,
                     session.has_uidplus(),
                 )?;
+            } else {
+                remaining.push((row, uid));
             }
         }
-        for (at, &(row, uid)) in batch.iter().enumerate() {
-            if placements[at].is_none() {
-                placements[at] = self.recover_move(
-                    session,
-                    row,
-                    Some((source, (uidvalidity, uid))),
-                    Some((target, bound)),
-                    &placements,
-                )?;
-            }
+        // A partial response can account for every newly allocated UID.
+        // Allow the other UIDs to retry only when that span is complete
+        // and their original copies are still present.
+        allocated.sort_unstable();
+        let proven_next = allocated
+            .iter()
+            .try_fold(bound.1, |next, uid| {
+                if next == *uid {
+                    next.checked_add(1)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(bound.1);
+        for (row, uid) in remaining {
+            self.recover_move(
+                session,
+                row,
+                Some((source, (uidvalidity, uid))),
+                Some((target, (bound.0, proven_next))),
+                refusal.as_deref(),
+            )?;
         }
         Ok(())
     }
@@ -1523,84 +1527,39 @@ impl Pass<'_> {
         row: usize,
         source: Option<(&str, (u32, u32))>,
         target: Option<(&str, outbox::Bound)>,
-        taken: &[Option<(u32, u32)>],
-    ) -> Result<Option<(u32, u32)>, Stop> {
+        refusal: Option<&str>,
+    ) -> Result<(), Stop> {
         let entry = &self.entries[row];
         let last = entry.attempts + 1 >= MAX_ATTEMPTS;
-        // On the last check, read the source first. An oversized target
-        // reply closes the session, but must still use the observation.
-        let observed = if last {
-            match self.move_source(session, source) {
-                Ok(observed) => observed,
-                Err(Stop::Connection(error @ Error::ImapLineLimit { .. })) => {
-                    self.give_up_move(row, MoveSource::Unknown, source)?;
-                    return Err(Stop::Connection(error));
+        let unchanged = if let Some((target, (validity, next))) = target {
+            self.selected = None;
+            match session.select_with_next(target) {
+                Ok((selected_validity, selected_next)) => {
+                    self.selected = Some((target.to_string(), selected_validity));
+                    selected_validity == validity && next != 0 && selected_next == Some(next)
                 }
-                Err(stop) => return Err(stop),
+                Err(WriteError::Refused(_)) => false,
+                Err(WriteError::Connection(error)) => return Err(Stop::Connection(error)),
             }
         } else {
-            MoveSource::Unknown
+            false
         };
-        let outcome = match (source, target) {
-            (Some(_), Some((target, bound))) => self.locate(
-                session,
-                &outbox::move_message_id(self.store.connection(), self.account_id, entry)?,
-                target,
-                Some(bound),
-                taken,
-                Some(entry.id),
-            ),
-            _ => Ok(Transfer::Unknown),
-        };
-        match outcome {
-            Ok(Transfer::Placed(placed)) => {
-                if let (Some((source, (validity, uid))), Some((target, _))) = (source, target) {
-                    self.finish_move(
-                        row,
-                        (source, validity, uid),
-                        target,
-                        placed,
-                        session.has_uidplus(),
-                    )?;
-                }
-                return Ok(Some(placed));
+
+        if last || unchanged {
+            let observed = self.move_source(session, source)?;
+            if unchanged && observed == MoveSource::Present {
+                return self.retry_as(
+                    row,
+                    DropReason::Refused,
+                    refusal.unwrap_or("MOVE did not reach the target"),
+                    true,
+                );
             }
-            Ok(Transfer::Absent) if !last => match self.move_source(session, source) {
-                Ok(MoveSource::Present) => {
-                    // Consume a normal retry and clear sent. If undo has
-                    // already queued a reverse, neither command is needed.
-                    self.retry_as(
-                        row,
-                        DropReason::Refused,
-                        "MOVE did not reach the target",
-                        true,
-                    )?;
-                    return Ok(None);
-                }
-                Ok(_) => {}
-                Err(Stop::Connection(error @ Error::ImapLineLimit { .. })) => {
-                    self.retry(row, DropReason::UnconfirmedMove, UNCONFIRMED_MOVE)?;
-                    return Err(Stop::Connection(error));
-                }
-                Err(stop) => return Err(stop),
-            },
-            Ok(_) => {}
-            Err(Stop::Connection(error @ Error::ImapLineLimit { .. })) => {
-                if last {
-                    self.give_up_move(row, observed, source)?;
-                } else {
-                    self.retry(row, DropReason::UnconfirmedMove, UNCONFIRMED_MOVE)?;
-                }
-                return Err(Stop::Connection(error));
+            if last {
+                return self.give_up_move(row, observed, source);
             }
-            Err(stop) => return Err(stop),
         }
-        if last {
-            self.give_up_move(row, observed, source)?;
-        } else {
-            self.retry(row, DropReason::UnconfirmedMove, UNCONFIRMED_MOVE)?;
-        }
-        Ok(None)
+        self.retry(row, DropReason::UnconfirmedMove, UNCONFIRMED_MOVE)
     }
 
     fn move_source(
@@ -1662,134 +1621,6 @@ impl Pass<'_> {
         }
         self.settled[row] = true;
         Ok(())
-    }
-
-    /// The copy of the row's message the move put in `target`, when the
-    /// server did not say. Only the bounded UID range allocated since
-    /// the first write counts, under the same UIDVALIDITY, and only
-    /// when its fetched Message-ID header is exactly the row's: `HEADER`
-    /// search is a substring match and ignores case. The lowest such UID no
-    /// other row moves is taken. For MOVE, proving absence also requires
-    /// checking every existing UID in the span, even if SEARCH missed it.
-    fn locate(
-        &mut self,
-        session: &mut WriteSession,
-        message_id: &str,
-        target: &str,
-        bound: Option<outbox::Bound>,
-        taken: &[Option<(u32, u32)>],
-        move_id: Option<i64>,
-    ) -> Result<Transfer, Stop> {
-        let check_absence = move_id.is_some();
-        let synthetic = is_synthetic_message_id(message_id);
-        if synthetic && !check_absence {
-            return Ok(Transfer::Unknown);
-        }
-        let Some((bound_validity, first)) = bound else {
-            return Ok(Transfer::Unknown);
-        };
-        // Refresh UIDNEXT before searching, and use a closed upper bound so
-        // new arrivals cannot extend the range during the check.
-        self.selected = None;
-        let selected = session.select_with_next(target);
-        let next = match &selected {
-            Ok((validity, next)) if *validity == bound_validity => *next,
-            _ => None,
-        };
-        let range = next
-            .filter(|_| !synthetic)
-            .and_then(|next| recovery_uid_range(first, next));
-        if let Some(id) = move_id {
-            // Undo can use sync only for a span recovery could search in full.
-            // A failed SELECT keeps whatever an earlier check recorded.
-            match &selected {
-                Ok((validity, _)) if *validity != bound_validity => {
-                    outbox::clear_move_recovery_end(self.store, id, first)?;
-                }
-                Ok(_) => {
-                    let observed = range.as_ref().map(|range| range.end() + 1);
-                    outbox::record_move_recovery_end(self.store, id, first, observed)?;
-                }
-                Err(_) => {}
-            }
-        }
-        let uidvalidity = match selected {
-            Ok((validity, _)) => validity,
-            Err(WriteError::Refused(_)) => return Ok(Transfer::Unknown),
-            Err(WriteError::Connection(error)) => return Err(Stop::Connection(error)),
-        };
-        self.selected = Some((target.to_string(), uidvalidity));
-        if check_absence && first != 0 && next == Some(first) {
-            return Ok(Transfer::Absent);
-        }
-        let Some(range) = range else {
-            return Ok(Transfer::Unknown);
-        };
-        let found =
-            match session.search_message_id(message_id, RECOVERY_UID_LIMIT, Some(range.clone())) {
-                // search_uids refuses a reply past the limit, so a list is whole.
-                Ok(found) => found,
-                Err(WriteError::Refused(_)) => return Ok(Transfer::Unknown),
-                Err(WriteError::Connection(err)) => return Err(Stop::Connection(err)),
-            };
-        let mut candidates = Vec::new();
-        for uid in found {
-            if taken.contains(&Some((uidvalidity, uid)))
-                || outbox::is_claimed(self.store, self.account_id, target, uidvalidity, uid)?
-            {
-                continue;
-            }
-            candidates.push(uid);
-        }
-        // Filtering the sorted search_uids result preserves ascending order.
-        for batch in candidates.chunks(RECOVERY_HEADER_BATCH) {
-            let headers = match session.uid_fetch_message_ids(batch) {
-                Ok(headers) => headers,
-                Err(WriteError::Refused(_)) => return Ok(Transfer::Unknown),
-                Err(WriteError::Connection(err)) => return Err(Stop::Connection(err)),
-            };
-            let exact = headers
-                .into_iter()
-                .filter(|(uid, header)| {
-                    batch.binary_search(uid).is_ok()
-                        && copy_message_id(target, uidvalidity, *uid, header, false).as_str()
-                            == message_id
-                })
-                .map(|(uid, _)| uid)
-                .min();
-            if let Some(uid) = exact {
-                return Ok(Transfer::Placed((uidvalidity, uid)));
-            }
-        }
-        if !check_absence {
-            return Ok(Transfer::Unknown);
-        }
-        let uids = match session.search_uid_range(*range.start(), *range.end(), RECOVERY_UID_LIMIT)
-        {
-            // The span holds at most RECOVERY_UID_LIMIT UIDs, so a full list is whole.
-            Ok(uids) => uids,
-            Err(WriteError::Refused(_)) => return Ok(Transfer::Unknown),
-            Err(WriteError::Connection(error)) => return Err(Stop::Connection(error)),
-        };
-        // search_uids already sorted these UIDs, so sort the headers to match.
-        for batch in uids.chunks(RECOVERY_HEADER_BATCH) {
-            let mut headers = match session.uid_fetch_message_ids(batch) {
-                Ok(headers) => headers,
-                Err(WriteError::Refused(_)) => return Ok(Transfer::Unknown),
-                Err(WriteError::Connection(error)) => return Err(Stop::Connection(error)),
-            };
-            headers.sort_unstable_by_key(|(uid, _)| *uid);
-            if headers.len() != batch.len()
-                || headers.iter().zip(batch).any(|((uid, header), expected)| {
-                    uid != expected
-                        || copy_message_id(target, uidvalidity, *uid, header, false).as_str()
-                            == message_id
-                })
-            {
-                return Ok(Transfer::Unknown);
-            }
-        }
-        Ok(Transfer::Absent)
     }
 
     /// `refused`: the server answered the MOVE itself with NO or BAD.

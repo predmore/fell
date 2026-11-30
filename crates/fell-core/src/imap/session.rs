@@ -230,7 +230,7 @@ impl Session {
         let logged_in = session.login(&config.username, &config.password)?;
         // RFC 5161: ENABLE is only valid after authentication. A pre-login
         // CAPABILITY is not repeated here unless LOGIN omitted one.
-        if let Some(caps) = capability_from_ok(&logged_in.ok) {
+        if let Some(caps) = capability_from_ok(&logged_in.status) {
             session.caps = caps;
         } else {
             session.read_capabilities()?;
@@ -883,13 +883,21 @@ impl Session {
     }
 
     fn command(&mut self, label: &str, cmd: &str) -> Result<Reply, Error> {
+        self.command_any_status(label, cmd)?.require_ok(label)
+    }
+
+    fn command_any_status(&mut self, label: &str, cmd: &str) -> Result<Reply, Error> {
         self.tag += 1;
         let tag = format!("a{}", self.tag);
         self.write_all(format!("{tag} {cmd}\r\n").as_bytes())?;
-        self.read_reply(&tag, label)
+        self.read_tagged(&tag, label)
     }
 
     fn read_reply(&mut self, tag: &str, label: &str) -> Result<Reply, Error> {
+        self.read_tagged(tag, label)?.require_ok(label)
+    }
+
+    fn read_tagged(&mut self, tag: &str, label: &str) -> Result<Reply, Error> {
         let mut untagged = Vec::new();
         let mut stored_bytes = 0usize;
         let mut overflow = false;
@@ -911,11 +919,14 @@ impl Session {
                         untagged_limit()
                     )));
                 }
-                let upper = rest.to_ascii_uppercase();
-                if upper.starts_with("OK") {
+                let status = rest.split_ascii_whitespace().next().unwrap_or("");
+                if ["OK", "NO", "BAD"]
+                    .iter()
+                    .any(|value| status.eq_ignore_ascii_case(value))
+                {
                     return Ok(Reply {
                         untagged,
-                        ok: rest.to_string(),
+                        status: rest.to_string(),
                     });
                 }
                 return Err(imap_err(format!("{label} failed: {rest}")));
@@ -1189,7 +1200,24 @@ struct Logical {
 
 struct Reply {
     untagged: Vec<Logical>,
-    ok: String,
+    status: String,
+}
+
+impl Reply {
+    fn is_ok(&self) -> bool {
+        self.status
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("OK"))
+    }
+
+    fn require_ok(self, label: &str) -> Result<Self, Error> {
+        if self.is_ok() {
+            Ok(self)
+        } else {
+            Err(imap_err(format!("{label} failed: {}", self.status)))
+        }
+    }
 }
 
 /// Largest RFC 822 payload this client will store. A bigger literal is discarded

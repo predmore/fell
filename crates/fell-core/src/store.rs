@@ -10408,10 +10408,6 @@ mod tests {
             assert!(stale.error.is_empty());
             echo_delta(&store, vec![other]);
             assert_eq!(alias_target(&store, "echo@x"), None);
-            assert_eq!(
-                crate::outbox::find_copy(&store, &account.id, stale.id, "INBOX", 1).unwrap(),
-                None
-            );
             assert!(
                 crate::outbox::mark_moves_sent(
                     &store,
