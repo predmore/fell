@@ -80,7 +80,7 @@ use crate::scroll_anchor::{
     MessageProbes, NativeBodyProbes, NativeElementProbes, ReaderLanding, Reveal, RevealPhase,
     ScrollAnchor, clamped_offset,
 };
-use crate::store_actor::StoreClient;
+use crate::store_actor::{MaintenanceError, StoreClient};
 use crate::sync_worker::{self, SyncEvent, SyncHandle};
 use crate::text_cut;
 use crate::text_render::{BodyBlock, RenderedBody};
@@ -1547,7 +1547,15 @@ impl Inbox {
                         retry = true;
                         continue;
                     }
-                    Err(_) => return,
+                    Err(error @ MaintenanceError::BackgroundUnavailable(_)) => {
+                        fell_core::diagnostic!(
+                            WARN,
+                            "Could not repair cached CID roles",
+                            error = &error as &dyn std::error::Error
+                        );
+                        return;
+                    }
+                    Err(MaintenanceError::Canceled) => return,
                 };
                 progress = batch.progress;
                 retry = false;
@@ -3742,7 +3750,7 @@ impl Inbox {
             .map(|(id, load, _)| (id.clone(), *load))
             .collect();
         let account = self.account_id.clone();
-        let reply = self.store.call_maintenance(move |store| {
+        let reply = self.store.call_body_read(move |store| {
             read.into_iter()
                 .map(|(id, load, headers)| {
                     mail_body::read_job_at_stamp(store, &account, &id, load.stamp, &headers)

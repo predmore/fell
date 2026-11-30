@@ -8,8 +8,9 @@
 //! that sync asks for and full live queries. SQLite's WAL lets the two read
 //! at once, so holding `j` during a first sync never waits behind a refresh.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,12 +21,47 @@ use crate::worker::{Restart, Worker, WorkerEvent};
 
 type Job = Box<dyn FnOnce(&Store) + Send>;
 
+#[derive(Default)]
+struct BackgroundState {
+    ready: AtomicBool,
+    open_error: OnceLock<Arc<fell_core::Error>>,
+}
+
+#[derive(Debug)]
+pub(crate) enum MaintenanceError {
+    Canceled,
+    BackgroundUnavailable(Arc<fell_core::Error>),
+}
+
+impl std::fmt::Display for MaintenanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Canceled => f.write_str("mailbox job canceled"),
+            Self::BackgroundUnavailable(error) => {
+                write!(
+                    f,
+                    "could not open the mailbox background connection: {error}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for MaintenanceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BackgroundUnavailable(error) => Some(error.as_ref()),
+            Self::Canceled => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct StoreClient {
     interactive: mpsc::Sender<Job>,
     /// Set once the second connection is open. Until then, and for an
     /// in-memory mailbox, background jobs run on the interactive lane.
-    background_ready: Arc<AtomicBool>,
+    background_state: Arc<BackgroundState>,
     file_backed: Arc<AtomicBool>,
     background: mpsc::Sender<Job>,
     stopping: Arc<AtomicBool>,
@@ -40,11 +76,25 @@ impl StoreClient {
         open: impl Fn() -> (Store, T) + Send + 'static,
         notices: UnboundedSender<WorkerEvent>,
     ) -> (Self, oneshot::Receiver<T>) {
+        Self::spawn_with_background(
+            open,
+            notices,
+            |path| Store::open_existing(path),
+            &BACKGROUND_RETRIES,
+        )
+    }
+
+    fn spawn_with_background<T: Send + 'static>(
+        open: impl Fn() -> (Store, T) + Send + 'static,
+        notices: UnboundedSender<WorkerEvent>,
+        open_background: impl Fn(&Path) -> fell_core::Result<Store> + Send + 'static,
+        retries: &'static [Duration],
+    ) -> (Self, oneshot::Receiver<T>) {
         let (jobs, rx) = mpsc::channel::<Job>();
         let (ready_tx, ready) = oneshot::channel();
         let (background, background_jobs) = mpsc::channel();
-        let background_ready = Arc::new(AtomicBool::new(false));
-        let lane = Arc::clone(&background_ready);
+        let background_state = Arc::new(BackgroundState::default());
+        let lane = Arc::clone(&background_state);
         let file_backed = Arc::new(AtomicBool::new(false));
         let has_file = Arc::clone(&file_backed);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -67,8 +117,17 @@ impl StoreClient {
                 // the file, so the second one never races it for the lock.
                 let background_thread =
                     if let Some(path) = store.db_path().map(std::path::Path::to_path_buf) {
+                        let thread = spawn_background(
+                            path,
+                            lane,
+                            background_jobs,
+                            notices.clone(),
+                            stop.clone(),
+                            open_background,
+                            retries,
+                        );
                         has_file.store(true, Ordering::Release);
-                        spawn_background(path, lane, background_jobs, notices.clone(), stop.clone())
+                        thread
                     } else {
                         drop(background_jobs);
                         None
@@ -92,7 +151,7 @@ impl StoreClient {
         (
             Self {
                 interactive: jobs,
-                background_ready,
+                background_state,
                 file_backed,
                 background,
                 stopping,
@@ -124,7 +183,7 @@ impl StoreClient {
         &self,
         job: impl FnOnce(&Store) -> R + Send + 'static,
     ) -> oneshot::Receiver<R> {
-        if self.background_ready.load(Ordering::Acquire) {
+        if self.background_state.ready.load(Ordering::Acquire) {
             send(&self.background, job, None)
         } else {
             send(&self.interactive, job, None)
@@ -137,7 +196,7 @@ impl StoreClient {
         &self,
         job: impl FnOnce(&Store) -> R + Send + 'static,
     ) -> oneshot::Receiver<R> {
-        if self.background_ready.load(Ordering::Acquire) {
+        if self.background_state.ready.load(Ordering::Acquire) {
             send(&self.background, job, Some(&self.interactive))
         } else {
             self.call(job)
@@ -160,20 +219,76 @@ impl StoreClient {
 
     /// Queue maintenance on the file-backed background connection even
     /// while it opens. An in-memory mailbox runs jobs on its only connection.
-    pub fn call_maintenance<R: Send + 'static>(
+    pub(crate) fn call_maintenance<R, F>(
         &self,
-        job: impl FnOnce(&Store) -> R + Send + 'static,
-    ) -> oneshot::Receiver<R> {
+        job: F,
+    ) -> impl Future<Output = Result<R, MaintenanceError>> + use<R, F>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Store) -> R + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let job: Job = Box::new(move |store| {
+            let _ = tx.send(job(store));
+        });
         if self.file_backed.load(Ordering::Acquire) {
-            send(&self.background, job, None)
+            let _ = self.background.send(job);
         } else {
-            self.call(job)
+            // Store startup may still be in progress. Route after it has
+            // opened so pre-start maintenance cannot run on a file's UI lane.
+            let background = self.background.clone();
+            let _ = self.interactive.send(Box::new(move |store| {
+                if store.db_path().is_some() {
+                    let _ = background.send(job);
+                } else {
+                    job(store);
+                }
+            }));
+        }
+        let background = self.background_state.clone();
+        let stopping = self.stopping.clone();
+        async move {
+            rx.await.map_err(|_| {
+                if !stopping.load(Ordering::Acquire)
+                    && let Some(error) = background.open_error.get()
+                {
+                    return MaintenanceError::BackgroundUnavailable(error.clone());
+                }
+                MaintenanceError::Canceled
+            })
+        }
+    }
+
+    /// A stamped local body read can use the first connection once if the
+    /// second one could not open. Interrupted jobs and shutdown stay canceled.
+    pub(crate) fn call_body_read<R, F>(
+        &self,
+        read: F,
+    ) -> impl Future<Output = Result<R, MaintenanceError>> + use<R, F>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Store) -> R + Clone + Send + 'static,
+    {
+        let reply = self.call_maintenance(read.clone());
+        let client = self.clone();
+        async move {
+            match reply.await {
+                Err(MaintenanceError::BackgroundUnavailable(_))
+                    if !client.stopping.load(Ordering::Acquire) =>
+                {
+                    client
+                        .call(read)
+                        .await
+                        .map_err(|_| MaintenanceError::Canceled)
+                }
+                result => result,
+            }
         }
     }
 
     #[cfg(test)]
     fn has_background_lane(&self) -> bool {
-        self.background_ready.load(Ordering::Acquire)
+        self.background_state.ready.load(Ordering::Acquire)
     }
 }
 
@@ -252,28 +367,31 @@ const PART_CACHE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const CORRESPONDENT_RECHECK: Duration = Duration::from_secs(1);
 const CORRESPONDENT_BATCH_GAP: Duration = Duration::from_millis(2);
 
-/// Open the second connection on its own thread, retrying a few times. If
-/// it never opens, background jobs keep using the interactive lane.
+/// Open the second connection on its own thread, retrying a few times.
+/// Publish the final open error before dropping the queued jobs.
 fn spawn_background(
-    path: std::path::PathBuf,
-    ready: Arc<AtomicBool>,
+    path: PathBuf,
+    state: Arc<BackgroundState>,
     jobs: mpsc::Receiver<Job>,
     notices: UnboundedSender<WorkerEvent>,
     stop: Arc<AtomicBool>,
+    open: impl Fn(&Path) -> fell_core::Result<Store> + Send + 'static,
+    retries: &'static [Duration],
 ) -> Option<JoinHandle<()>> {
-    std::thread::Builder::new()
+    let lane = state.clone();
+    let thread = std::thread::Builder::new()
         .name("fell-store-background".into())
         .spawn(move || {
             let mut restart = Restart::new(Worker::BackgroundStore, |worker| {
                 notices.unbounded_send(worker).is_ok()
             });
             let Some(Some(store)) = restart.run(|recovered| {
-                let mut waits = BACKGROUND_RETRIES.iter();
+                let mut waits = retries.iter();
                 loop {
                     if stop.load(Ordering::Acquire) {
                         break None;
                     }
-                    match Store::open_existing(&path) {
+                    match open(&path) {
                         Ok(store) => {
                             store.warm_search();
                             recovered();
@@ -287,9 +405,12 @@ fn spawn_background(
                             );
                             match waits.next() {
                                 // Nobody is left to serve once the window is gone.
-                                Some(_) if Arc::strong_count(&ready) == 1 => break None,
+                                Some(_) if Arc::strong_count(&lane) == 1 => break None,
                                 Some(wait) => std::thread::sleep(*wait),
-                                None => break None,
+                                None => {
+                                    let _ = lane.open_error.set(Arc::new(err));
+                                    break None;
+                                }
                             }
                         }
                     }
@@ -298,11 +419,17 @@ fn spawn_background(
                 return;
             };
             diagnostic!(DEBUG, "Mailbox background connection opened");
-            ready.store(true, Ordering::Release);
-            drop(ready);
+            lane.ready.store(true, Ordering::Release);
+            drop(lane);
             restart.run(|recovered| run_background(&store, &jobs, recovered, &stop));
-        })
-        .ok()
+        });
+    match thread {
+        Ok(thread) => Some(thread),
+        Err(error) => {
+            let _ = state.open_error.set(Arc::new(error.into()));
+            None
+        }
+    }
 }
 
 fn run_background(
@@ -418,7 +545,10 @@ mod tests {
                 restarts.next().await,
                 Some(WorkerEvent::Restarted(Worker::Store))
             );
-            assert!(client.call_maintenance(job).await.is_err());
+            assert!(matches!(
+                client.call_maintenance(job).await,
+                Err(MaintenanceError::Canceled)
+            ));
             assert_eq!(
                 restarts.next().await,
                 Some(WorkerEvent::Restarted(Worker::BackgroundStore))
@@ -496,12 +626,71 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_background_open_answers_queued_and_later_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let (enter, entered) = mpsc::sync_channel(0);
+        let (release, gate) = mpsc::channel();
+        let (client, ready) = StoreClient::spawn_with_background(
+            move || {
+                gate.recv().unwrap();
+                (Store::open(&path).unwrap(), std::thread::current().id())
+            },
+            futures::channel::mpsc::unbounded().0,
+            move |_| {
+                enter.send(()).unwrap();
+                Err(fell_core::Error::Invalid(
+                    "test background open failed".into(),
+                ))
+            },
+            &[Duration::ZERO],
+        );
+        fn should_not_run(_: &Store) {
+            panic!("ran file-backed maintenance");
+        }
+        let before_ready = client.call_maintenance(should_not_run);
+        release.send(()).unwrap();
+        let reader = futures::executor::block_on(ready).unwrap();
+        let queued = client.call_maintenance(should_not_run);
+        let body = client.call_body_read(|_| std::thread::current().id());
+        entered.recv().unwrap();
+        entered.recv().unwrap();
+
+        futures::executor::block_on(async {
+            for result in [
+                before_ready.await,
+                queued.await,
+                client.call_maintenance(should_not_run).await,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(MaintenanceError::BackgroundUnavailable(error))
+                        if matches!(&*error, fell_core::Error::Invalid(reason) if reason == "test background open failed")
+                ));
+            }
+            assert_eq!(body.await.unwrap(), reader);
+            assert_eq!(
+                client
+                    .call_body_read(|_| std::thread::current().id())
+                    .await
+                    .unwrap(),
+                reader
+            );
+        });
+        client.stop().unwrap().join().unwrap();
+        assert!(matches!(
+            futures::executor::block_on(client.call_maintenance(should_not_run)),
+            Err(MaintenanceError::Canceled)
+        ));
+    }
+
+    #[test]
     fn search_uses_the_open_connection_when_the_background_lane_is_unavailable() {
         let (interactive, reader_jobs) = mpsc::channel();
         let (background, background_jobs) = mpsc::channel();
         let client = StoreClient {
             interactive,
-            background_ready: Arc::new(AtomicBool::new(false)),
+            background_state: Arc::new(BackgroundState::default()),
             file_backed: Arc::new(AtomicBool::new(true)),
             background,
             stopping: Arc::new(AtomicBool::new(false)),
@@ -519,7 +708,7 @@ mod tests {
         assert_eq!(futures::executor::block_on(search).unwrap(), 1);
 
         // A disconnected lane must also fall back, even if readiness was set.
-        client.background_ready.store(true, Ordering::Release);
+        client.background_state.ready.store(true, Ordering::Release);
         drop(background_jobs);
         let search = client.call_search(|_| 2);
         reader_jobs.try_recv().unwrap()(&store);
@@ -550,7 +739,7 @@ mod tests {
         let (background, background_jobs) = mpsc::channel();
         let client = StoreClient {
             interactive,
-            background_ready: Arc::new(AtomicBool::new(false)),
+            background_state: Arc::new(BackgroundState::default()),
             file_backed: Arc::new(AtomicBool::new(true)),
             background,
             stopping: Arc::new(AtomicBool::new(false)),
@@ -630,7 +819,7 @@ mod tests {
             assert!(Instant::now() < deadline, "background lane never opened");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let lane = Arc::clone(&client.background_ready);
+        let lane = Arc::clone(&client.background_state);
         drop(client);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Arc::strong_count(&lane) > 1 {
