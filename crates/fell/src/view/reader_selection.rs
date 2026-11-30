@@ -402,18 +402,7 @@ impl VisualPending {
 }
 
 /// How many keys typed during a visual start's wait are kept for it.
-const QUEUED_VISUAL_KEYS: usize = 16;
-
-/// Keys typed while a visual start waits for its text (#576).
-#[derive(Default)]
-pub(super) struct HeldKeys {
-    pub(super) keys: std::collections::VecDeque<KeyDownEvent>,
-    /// The start landed: the keys are being typed into visual mode, one a
-    /// frame, and new keys wait behind them.
-    landed: bool,
-    /// A held key is being typed now: it goes through the usual dispatch.
-    replaying: bool,
-}
+pub(super) const QUEUED_VISUAL_KEYS: usize = 32;
 
 impl Inbox {
     /// `v`, `V` or `gv`: select text in the focused message from the
@@ -428,6 +417,7 @@ impl Inbox {
         self.visual_count = 0;
         self.visual_pending = VisualPending::None;
         self.pending_visual = None;
+        self.visual_start_thread = self.session.cursor_id.clone();
         // From the list the reader is still opening: start once it shows
         // this thread's message.
         let message = self
@@ -475,45 +465,31 @@ impl Inbox {
     fn cancel_visual_start(&mut self) {
         self.pending_visual = None;
         self.reader_selection.cancel_visual_request();
-        // Keys of a start that landed are being typed already, and go on
-        // even when one of them leaves the reader (`:` opens the palette,
-        // and the rest is its query).
-        if !self.held_visual_keys.landed {
-            self.held_visual_keys = HeldKeys::default();
-        }
+        self.visual_start_thread = None;
+        self.held_visual_keys.clear();
     }
 
     /// A key typed while a visual start waits: hold it for visual mode, as
     /// Vim reads keys typed after `v` (#576), so a fast `vj`, `vgg` or
     /// `viw` from the list selects once the text lands instead of acting on
-    /// the list. `Esc` and `Ctrl-[` cancel the start, and a pane move
-    /// cancels it and moves. While held keys are still being typed into
-    /// visual mode, a new key waits behind them. Returns whether the key
-    /// was taken.
+    /// the list. At most [`QUEUED_VISUAL_KEYS`] are held; a held-down key
+    /// stops repeating there. `Esc` and `Ctrl-[` cancel the start, and a
+    /// pane move cancels it and moves. Keys held for a start that has
+    /// landed are typed first, all at once, and the new key then acts as
+    /// usual: nothing is held once visual mode is on. Returns whether the
+    /// key was taken.
     pub(super) fn queue_visual_key(
         &mut self,
         event: &KeyDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.held_visual_keys.replaying {
-            return false;
-        }
         if self.visual_start_waiting().is_none() {
-            if self.held_visual_keys.keys.is_empty() {
+            self.type_held_visual_keys(window, cx);
+            // A held key may have asked for another start.
+            if self.visual_start_waiting().is_none() {
                 return false;
             }
-            // The start may have landed in the draw just before this key:
-            // the held keys go first. One that missed drops them.
-            if !self.held_visual_keys.landed {
-                if self.reader_selection.visual().is_none() {
-                    self.held_visual_keys = HeldKeys::default();
-                    return false;
-                }
-                self.held_visual_keys.landed = true;
-            }
-            self.held_visual_keys.keys.push_back(event.clone());
-            cx.notify();
-            return true;
         }
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
@@ -530,8 +506,8 @@ impl Inbox {
         }
         if escape {
             self.cancel_visual_start();
-        } else if self.held_visual_keys.keys.len() < QUEUED_VISUAL_KEYS {
-            self.held_visual_keys.keys.push_back(event.clone());
+        } else if self.held_visual_keys.len() < QUEUED_VISUAL_KEYS {
+            self.held_visual_keys.push_back(event.clone());
         }
         cx.notify();
         true
@@ -540,48 +516,47 @@ impl Inbox {
     /// Drop the keys still held for a visual start; the start itself
     /// still lands.
     pub(super) fn drop_held_visual_keys(&mut self) {
-        if !self.held_visual_keys.keys.is_empty() {
-            self.held_visual_keys = HeldKeys::default();
-        }
+        self.held_visual_keys.clear();
     }
 
-    /// Type the next held key, through the usual dispatch, with this
-    /// frame's layout, as if it had just been typed.
-    fn replay_visual_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.visual_start_waiting().is_some() || !self.held_visual_keys.landed {
+    /// Once the start has landed, type every held key in order, through
+    /// the usual dispatch, before anything else happens: the next frame
+    /// shows them all, and none is left to act after the keys went up. A
+    /// start that missed drops them.
+    fn type_held_visual_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.held_visual_keys.is_empty() || self.visual_start_waiting().is_some() {
             return;
         }
-        let Some(key) = self.held_visual_keys.keys.pop_front() else {
+        let keys = std::mem::take(&mut self.held_visual_keys);
+        if self.reader_selection.visual().is_none() {
             return;
-        };
-        self.held_visual_keys.replaying = true;
-        self.on_key_down(&key, window, cx);
-        self.held_visual_keys.replaying = false;
-        if self.held_visual_keys.keys.is_empty() && self.visual_start_waiting().is_none() {
-            self.held_visual_keys.landed = false;
+        }
+        for key in &keys {
+            // A held key may ask for another start: the rest wait for it.
+            if self.visual_start_waiting().is_some() {
+                self.held_visual_keys.push_back(key.clone());
+            } else {
+                self.on_key_down(key, window, cx);
+            }
         }
         cx.notify();
     }
 
     /// After a draw: start a `v` that waited for the reader to open, or
     /// leave visual mode once the conversation no longer has the keys.
-    /// Once the start has landed, the held keys are typed one a frame, so
-    /// each sees the layout the one before it left.
+    /// Keys held for a start that landed are typed right after this draw.
     pub(super) fn update_reader_visual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conv_drawn_y = f32::from(self.conv_scroll.offset().y);
         self.update_pending_visual(cx);
-        if self.held_visual_keys.keys.is_empty() || self.visual_start_waiting().is_some() {
+        if self.held_visual_keys.is_empty() || self.visual_start_waiting().is_some() {
             return;
         }
-        if !self.held_visual_keys.landed {
-            // A start that missed, or was dropped, drops its keys.
-            if self.reader_selection.visual().is_none() {
-                self.held_visual_keys = HeldKeys::default();
-                return;
-            }
-            self.held_visual_keys.landed = true;
+        if self.reader_selection.visual().is_none() {
+            self.held_visual_keys.clear();
+            return;
         }
         cx.defer_in(window, |inbox, window, cx| {
-            inbox.replay_visual_key(window, cx)
+            inbox.type_held_visual_keys(window, cx)
         });
     }
 
@@ -612,13 +587,17 @@ impl Inbox {
             self.cancel_visual_start();
             return;
         }
-        let Some((thread, start)) = self.pending_visual.clone() else {
-            return;
-        };
-        if Some(&thread) != self.session.cursor_id.as_ref() {
+        // Another thread under the cursor drops a start at either stage:
+        // waiting for the thread to open, or for its message to be drawn.
+        if self.visual_start_waiting().is_some()
+            && self.visual_start_thread != self.session.cursor_id
+        {
             self.cancel_visual_start();
             return;
         }
+        let Some((thread, start)) = self.pending_visual.clone() else {
+            return;
+        };
         let ready = self.open_thread.as_ref() == Some(&thread)
             && self.search_conversation_live()
             && self
@@ -1016,11 +995,9 @@ impl Inbox {
             .conv_glide
             .as_ref()
             .map_or(seen, |glide| glide.to);
-        let drawn = self
-            .motion
-            .conv_glide
-            .as_ref()
-            .map_or(offset, |glide| glide.value(self.frame_now));
+        // Lines are where the last frame drew them, at this offset, even
+        // when held keys page twice before another frame.
+        let drawn = self.conv_drawn_y;
         let max = f32::from(self.conv_scroll.max_offset().height);
         let distance = f32::from(step) * pages as f32;
         // No further than the message's last line at the top, as Vim pages
