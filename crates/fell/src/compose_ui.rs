@@ -2860,6 +2860,8 @@ impl ComposeView {
             let (row, col) = match selection {
                 Selection::Characters { start, .. } => start,
                 Selection::Lines { first, .. } => {
+                    // Vim resets the column when the top line is the visual
+                    // anchor. When the cursor is already there, it keeps it.
                     let col = if anchor_row == Some(first) {
                         0
                     } else if matches!(motion, Some("gg" | "G")) && first < self.editor.row {
@@ -2875,7 +2877,6 @@ impl ComposeView {
             self.editor.preferred = self.editor.col;
             self.editor.mode = Mode::Normal;
         }
-        self.registers.break_repeat();
     }
 
     fn vim_put(&mut self, repeat: registers::Repeat, cx: &mut Context<Self>) {
@@ -5521,6 +5522,12 @@ fn raw_source_block_at(
     let code = paint.interactive && matches!(block.body, BlockBody::Code { .. });
     let quoted = paint.interactive && matches!(block.body, BlockBody::Quote { .. });
     let verbatim = code || matches!(block.body, BlockBody::Verbatim { .. });
+    let fence_is_visible = |row| {
+        !editor.caret_hidden && editor.row == row
+            || paint
+                .selection
+                .is_some_and(|range| range.touches_rows(row, 1))
+    };
     // The agent edit being painted: its lines and what they replaced share
     // one tinted block, so no seam of page colour shows between them.
     let mut tint: Option<(gpui::Div, bool)> = None;
@@ -5569,7 +5576,7 @@ fn raw_source_block_at(
         if verbatim
             && line.starts_with("```")
             && (line_start == block_start || line_end + 1 >= block_end)
-            && cursor.is_none()
+            && !fence_is_visible(row)
             && !tinted
         {
             line_start = line_end + 1;
@@ -5610,6 +5617,9 @@ fn raw_source_block_at(
             );
             let prefix = &line[..marker_end];
             let marker_text = prefix.trim_end();
+            let marker_selected = paint
+                .selected_columns(line, 0)
+                .is_some_and(|columns| columns.start < prefix.chars().count());
             let source_width = measure(marker_text, paint.text_px);
             let gap = 8.;
             let separator = &prefix[marker_text.len()..];
@@ -5636,7 +5646,11 @@ fn raw_source_block_at(
                 source.paint(
                     &mut pieces,
                     (0, source_text.len()),
-                    colors.marker,
+                    if marker_selected {
+                        selected_foreground(colors)
+                    } else {
+                        colors.marker
+                    },
                     FontWeight::NORMAL,
                     StyleKind::Plain,
                 );
@@ -5653,7 +5667,16 @@ fn raw_source_block_at(
                 )
             } else {
                 marker.w(px(width))
-            };
+            }
+            .when(marker_selected, |marker| {
+                let marker = marker
+                    .bg(rgb(colors.selection))
+                    .text_color(rgb(selected_foreground(colors)));
+                #[cfg(test)]
+                let marker =
+                    marker.debug_selector(move || format!("compose-selected-marker-{row}"));
+                marker
+            });
             let paint = SourcePaint {
                 font: paint.font.clone(),
                 view: paint.view.clone(),
@@ -5673,19 +5696,24 @@ fn raw_source_block_at(
             };
             let content = raw_line(line, cursor, urls, editor.mode, tinted, &paint);
             #[cfg(test)]
-            let content = content.debug_selector(move || format!("compose-list-source-{row}"));
-            list_row(marker, content).line_height(paint.line_height())
+            let content = content.when(paint.selection.is_none(), |content| {
+                content.debug_selector(move || format!("compose-list-source-{row}"))
+            });
+            list_row(marker, content)
+                .line_height(paint.line_height())
+                .when(marker_selected && paint.linewise_selection(), |row| {
+                    row.bg(rgb(colors.selection))
+                })
         } else {
             let content = raw_line(line, cursor, urls, editor.mode, tinted, paint);
             if code {
-                let first = item_index == 0
-                    || (item_index == 1 && (editor.caret_hidden || editor.row != row - 1));
+                let first = item_index == 0 || item_index == 1 && !fence_is_visible(row - 1);
                 let last = line_end + 1 >= block_end
                     || editor
                         .lines
                         .get(row + 1)
                         .is_some_and(|next| next.starts_with("```"))
-                        && (editor.caret_hidden || editor.row != row + 1);
+                        && !fence_is_visible(row + 1);
                 code_surface(colors)
                     .when(edits.is_empty(), |panel| {
                         panel.w(compose_body_width(paint.window))
@@ -5857,6 +5885,42 @@ impl SourcePaint<'_> {
         } else {
             body_line_height(self.text_px)
         }
+    }
+
+    fn selected_columns(&self, line: &str, prefix_len: usize) -> Option<Range<usize>> {
+        self.selection?
+            .selected_columns(self.row, prefix_len + line.chars().count())
+    }
+
+    fn linewise_selection(&self) -> bool {
+        matches!(self.selection, Some(registers::Selection::Lines { .. }))
+    }
+
+    /// Text runs already paint the character range. Fill the rest of a
+    /// linewise row, or give a selected empty line one visible cell.
+    fn paint_selection(&self, row: gpui::Div, empty: bool, height: Pixels) -> gpui::Div {
+        let color = rgb(self.colors.selection);
+        let row = if self.linewise_selection() {
+            row.bg(color)
+        } else if empty {
+            row.relative().child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(8.))
+                    .h(height)
+                    .bg(color),
+            )
+        } else {
+            row
+        };
+        #[cfg(test)]
+        let row = {
+            let source_row = self.row;
+            row.debug_selector(move || format!("compose-selected-{source_row}"))
+        };
+        row
     }
 }
 
@@ -6082,7 +6146,12 @@ fn source_byte(
     (display_byte - added + removed).min(line_len)
 }
 
+fn selected_foreground(colors: Palette) -> u32 {
+    crate::theme::ensure_all(colors.fg, &[colors.selection], crate::theme::TEXT_CONTRAST)
+}
+
 fn mark_selected_runs(runs: &mut Vec<gpui::TextRun>, range: Range<usize>, colors: Palette) {
+    let foreground = rgb(selected_foreground(colors));
     let mut start = 0;
     let old = std::mem::take(runs);
     for run in old {
@@ -6103,12 +6172,7 @@ fn mark_selected_runs(runs: &mut Vec<gpui::TextRun>, range: Range<usize>, colors
             };
             if selected {
                 part.background_color = Some(rgb(colors.selection).into());
-                part.color = rgb(crate::theme::ensure_all(
-                    colors.fg,
-                    &[colors.selection],
-                    crate::theme::TEXT_CONTRAST,
-                ))
-                .into();
+                part.color = foreground.into();
             }
             runs.push(part);
         }
@@ -6231,12 +6295,8 @@ fn clickable_source_line(
     } = clickable_source_text(source, styles, urls, tinted, &paint.font, paint.colors);
     let (prefix, indent) = paint.list_prefix;
     let prefix_len = prefix.chars().count();
-    let selected = paint.selection.and_then(|selection| {
-        selection.selected_columns(paint.row, prefix_len + line.chars().count())
-    });
-    let linewise =
-        matches!(paint.selection, Some(registers::Selection::Lines { .. })) && selected.is_some();
-    if let Some(range) = selected.as_ref() {
+    let selected = paint.selected_columns(line, prefix_len);
+    let selected_text = selected.as_ref().is_some_and(|range| {
         let display_at = |col: usize| {
             let byte = byte_index(line, col.saturating_sub(prefix_len));
             text.char_indices()
@@ -6244,12 +6304,13 @@ fn clickable_source_line(
                 .find(|&at| source_byte(line.len(), &notes, &folds, at) >= byte)
                 .unwrap_or(text.len())
         };
-        mark_selected_runs(
-            &mut runs,
-            display_at(range.start)..display_at(range.end),
-            paint.colors,
-        );
-    }
+        let bytes = display_at(range.start)..display_at(range.end);
+        if bytes.is_empty() {
+            return false;
+        }
+        mark_selected_runs(&mut runs, bytes, paint.colors);
+        true
+    });
     let width = (compose_body_width(paint.window) - px(indent)).max(px(1.));
     let breaks = source_link
         .then(|| {
@@ -6365,18 +6426,10 @@ fn clickable_source_line(
         .text_size(px(paint.text_px))
         .line_height(paint.line_height())
         .cursor_text()
-        .when(linewise, |row| row.bg(rgb(colors.selection)))
-        .when(empty && selected.is_some() && !linewise, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w(px(8.))
-                    .h(paint.line_height())
-                    .bg(rgb(colors.selection)),
-            )
-        })
+        .when(
+            selected.is_some() && (selected_text || empty || paint.linewise_selection()),
+            |row| paint.paint_selection(row, empty, paint.line_height()),
+        )
         .when(flat_wrap, |row| row.whitespace_nowrap())
         .on_mouse_down(gpui::MouseButton::Left, {
             let click = click.clone();
@@ -11263,6 +11316,166 @@ mod tests {
             }
             assert_eq!(view.editor.lines, ["aaa", "ddd", "bbb", "eee"]);
         });
+    }
+
+    #[test]
+    fn visual_body_rows_paint_selection_in_source_coordinates() {
+        const HIGHLIGHTS: [&str; 5] = [
+            "compose-selected-0",
+            "compose-selected-1",
+            "compose-selected-2",
+            "compose-selected-3",
+            "compose-selected-4",
+        ];
+        let cases = [
+            ("plain", "Plain paragraph.\n", (0, 1), "v l", [0].as_slice()),
+            (
+                "padded and blank",
+                "  Plain paragraph.\n\nNext paragraph.\n",
+                (0, 2),
+                "v 2 j",
+                [0, 1, 2].as_slice(),
+            ),
+            (
+                "joined",
+                "First source line\ncontinuation.\n\nUnselected text\nand its continuation.\n",
+                (0, 1),
+                "v j",
+                [0, 1].as_slice(),
+            ),
+            (
+                "list",
+                "- First item\n- Second item\n",
+                (0, 2),
+                "v j",
+                [0, 1].as_slice(),
+            ),
+            ("list marker", "- Item\n", (0, 0), "v", [].as_slice()),
+            (
+                "quote",
+                "> First line\n> second line\n",
+                (0, 2),
+                "v j",
+                [0, 1].as_slice(),
+            ),
+            (
+                "nested quote",
+                "> First paragraph\n>\n> - Nested item\n",
+                (0, 2),
+                "v 2 j",
+                [0, 1, 2].as_slice(),
+            ),
+            (
+                "hard break",
+                "First  \nSecond\n",
+                (0, 1),
+                "v j",
+                [0, 1].as_slice(),
+            ),
+            (
+                "code and fences",
+                "```\nlet answer = 42;\n```\n",
+                (0, 0),
+                "v 2 j",
+                [0, 1, 2].as_slice(),
+            ),
+            (
+                "image",
+                "![Map](./map.png)\n",
+                (0, 2),
+                "v l",
+                [0].as_slice(),
+            ),
+            (
+                "signature",
+                "Body\n\n-- \nName\n",
+                (2, 0),
+                "v j",
+                [2, 3].as_slice(),
+            ),
+            ("raw", "<First>\nSecond\n", (0, 1), "V j", [0, 1].as_slice()),
+        ];
+        for (name, body, (row, col), keys, selected) in cases {
+            let (_root, folder, hub) = compose_review_fixture(body);
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+                view.field = super::Field::Body;
+                view.raw = name == "raw";
+                (view.editor.row, view.editor.col) = (row, col);
+                view
+            });
+            view.update(cx, |view, cx| {
+                for stroke in keys.split_ascii_whitespace() {
+                    key(view, stroke, cx);
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            for (row, highlight) in HIGHLIGHTS[..body.lines().count()].iter().enumerate() {
+                let bounds = cx.debug_bounds(highlight);
+                assert_eq!(
+                    bounds.is_some(),
+                    selected.contains(&row),
+                    "{name}, row {row}"
+                );
+            }
+            if name == "list marker" {
+                assert!(cx.debug_bounds("compose-selected-marker-0").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_yank_keeps_dot_repeat_and_supplies_the_new_put_text() {
+        let (_root, folder, hub) = compose_review_fixture("alpha\nbeta\ngamma\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+            view.field = super::Field::Body;
+            (view.editor.row, view.editor.col) = (0, 0);
+            view
+        });
+        view.update(cx, |view, cx| {
+            for stroke in ["y", "y", "p", "j", "y", "y", "."] {
+                key(view, stroke, cx);
+            }
+            assert_eq!(
+                view.editor.lines,
+                ["alpha", "alpha", "beta", "beta", "gamma"]
+            );
+            assert_eq!((view.editor.row, view.editor.col), (3, 0));
+        });
+    }
+
+    #[test]
+    fn a_visual_line_yank_uses_the_top_lines_vim_cursor_column() {
+        use super::registers::Register;
+
+        for (row, col, motion, expected_col) in [(0, 4, "j", 0), (1, 6, "k", 6)] {
+            let (_root, folder, hub) = compose_review_fixture("  alpha\n    beta\ngamma\n");
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut view = super::ComposeView::new(hub, "draft", folder, cx);
+                view.field = super::Field::Body;
+                (view.editor.row, view.editor.col) = (row, col);
+                view
+            });
+            view.update(cx, |view, cx| {
+                for stroke in ["V", motion, "y"] {
+                    key(view, stroke, cx);
+                }
+                assert_eq!((view.editor.row, view.editor.col), (0, expected_col));
+                assert_eq!(
+                    view.registers.unnamed,
+                    Some(Register::Linewise(vec![
+                        "  alpha".into(),
+                        "    beta".into()
+                    ]))
+                );
+            });
+        }
     }
 
     #[test]

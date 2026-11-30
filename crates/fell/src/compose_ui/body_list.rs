@@ -522,7 +522,8 @@ impl BodyList {
                         count,
                         display: if edit_whole_block
                             || touched
-                            || (has_caret || selected) && (count > 1 || !paragraph)
+                            || selected
+                            || has_caret && (count > 1 || !paragraph)
                         {
                             StyledRow::Source
                         } else {
@@ -742,16 +743,14 @@ impl BodyList {
                         && paint.signature_swap.is_none() =>
                 {
                     let line = editor.lines[row].clone();
-                    let selected = selection.is_some_and(|selection| {
-                        selection
-                            .selected_columns(row, line.chars().count())
-                            .is_some()
-                    });
+                    let paint = SourcePaint { row, ..paint };
                     row_clicks(
                         div()
                             .h(px(8.))
                             .cursor_text()
-                            .when(selected, |row| row.bg(rgb(colors.selection))),
+                            .when(paint.selected_columns(&line, 0).is_some(), |row| {
+                                paint.paint_selection(row, true, px(8.))
+                            }),
                         view.clone(),
                         row,
                         line,
@@ -822,6 +821,9 @@ impl BodyList {
                         );
                         let styles = compose.body_list.styles.get(&line);
                         let mut paint = paint;
+                        // Selected chunks take the source path, where every
+                        // displayed line has its own source coordinates.
+                        paint.selection = None;
                         if quoted {
                             paint.colors.fg = colors.dim;
                         }
