@@ -388,9 +388,9 @@ impl ReaderSelection {
             }
         };
         if head == start
-            && !matches!(
+            && matches!(
                 motion,
-                Move::Down | Move::Up | Move::ScreenDown | Move::ScreenUp
+                Move::Find(_) | Move::RepeatFind { .. } | Move::MatchBracket | Move::Percent
             )
         {
             state.visual = goal_before;
@@ -430,6 +430,30 @@ impl ReaderSelection {
             current.head = head;
         }
         state.head_line()
+    }
+
+    /// The bottom of the first line and the top of the last line of the
+    /// head's message, as last drawn: where `Ctrl-f` and `Ctrl-b` stop.
+    pub(crate) fn message_extent(&self) -> Option<(Pixels, Pixels)> {
+        let state = self.0.borrow();
+        let (at, _) = state
+            .current
+            .as_ref()
+            .and_then(|current| state.resolve(&current.head))?;
+        let mut extent: Option<(Pixels, Pixels)> = None;
+        for leaf in state.siblings(at) {
+            let leaf = &state.leaves[leaf];
+            if leaf.line_count() == 0 {
+                continue;
+            }
+            let first_bottom = leaf.bounds.top() + leaf.line_height;
+            let last_top = leaf.bounds.top() + leaf.line_height * (leaf.line_count() - 1) as f32;
+            extent = Some(match extent {
+                None => (first_bottom, last_top),
+                Some((first, last)) => (first.min(first_bottom), last.max(last_top)),
+            });
+        }
+        extent
     }
 
     /// `Ctrl-d` and `Ctrl-u`: move the head about `distance` down (or up,

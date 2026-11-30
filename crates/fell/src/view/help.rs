@@ -294,7 +294,7 @@ const SUB_ROW_INSET: f32 = 12.;
 /// keys.
 const VISUAL_MODE_KEYS: &[(&str, &str)] = &[
     ("In visual mode", "o  v  ⇧V  gv  y  ⇧Y"),
-    ("Motions, all with counts", "hjkl  (  )  {  }  %  gg  ⇧G"),
+    ("Motions, with counts", "hjkl  (  )  {  }  %  gg  ⇧G"),
     ("Words", "w  b  e  ge  ⇧W  ⇧B  ⇧E  g⇧E"),
     ("Source lines", "0  ^  $  g_"),
     ("Screen lines", "gj  gk  g0  g$"),

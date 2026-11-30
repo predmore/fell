@@ -510,6 +510,12 @@ impl Inbox {
             key_from(stroke)
         };
         let Some(key) = key else {
+            // A dead key composing the character a find or an object
+            // waits for: keep waiting.
+            if matches!(pending, VisualPending::Find { .. }) && event.keystroke.key_char.is_none() {
+                self.visual_pending = pending;
+                return true;
+            }
             self.visual_count = 0;
             cx.notify();
             return true;
@@ -735,23 +741,37 @@ impl Inbox {
     /// `Ctrl-f` and `Ctrl-b`: scroll `pages` pages less two lines, and keep
     /// the head in view.
     fn page_visual(&mut self, forward: bool, pages: usize) {
+        // The mouse has the selection until it lets go.
+        if self.reader_selection.pressed() {
+            return;
+        }
         let view = self.conv_scroll.bounds();
         let Some(head) = self.reader_selection.head_line() else {
             return;
         };
+        let Some((first_bottom, last_top)) = self.reader_selection.message_extent() else {
+            return;
+        };
         let step = (view.size.height - head.size.height * 2.).max(view.size.height / 2.);
+        // A second page key before the glide is drawn goes on from where
+        // the first one is headed, while positions are as last drawn.
         let offset = f32::from(self.conv_scroll.offset().y);
+        let drawn = self.motion.conversation_drawn(offset);
         let max = f32::from(self.conv_scroll.max_offset().height);
         let distance = f32::from(step) * pages as f32;
+        // No further than the message's last line at the top, or its first
+        // line at the bottom, as Vim stops at the end of a file.
         let target = if forward {
-            offset - distance
+            let limit = (drawn - f32::from(last_top - view.top())).min(offset);
+            (offset - distance).max(limit)
         } else {
-            offset + distance
+            let limit = (drawn + f32::from(view.bottom() - first_bottom)).max(offset);
+            (offset + distance).min(limit)
         }
         .clamp(-max, 0.);
-        // Where the viewport will be, in this frame's coordinates.
+        // Where the viewport will be, in the last frame's coordinates.
         let shown = gpui::Bounds {
-            origin: gpui::point(view.left(), view.top() + px(offset - target)),
+            origin: gpui::point(view.left(), view.top() + px(drawn - target)),
             size: view.size,
         };
         if head.top() < shown.top() || head.bottom() > shown.bottom() {

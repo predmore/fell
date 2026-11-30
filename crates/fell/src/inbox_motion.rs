@@ -846,6 +846,12 @@ impl InboxMotion {
         self.list_from.map(|(offset, _)| offset)
     }
 
+    /// Where the conversation was drawn at the key's start, for a key
+    /// that maps the last frame's positions: `offset` when nothing glides.
+    pub fn conversation_drawn(&self, offset: f32) -> f32 {
+        self.conv_from.unwrap_or(offset)
+    }
+
     pub fn glide_from_conversation(&mut self, offset: f32) -> f32 {
         self.conv_from.take().unwrap_or(offset)
     }

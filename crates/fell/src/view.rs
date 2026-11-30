@@ -20004,6 +20004,62 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_f_stops_where_the_head_keeps_its_message_in_view() {
+        use super::{BodyBlock, Pane, Rich};
+
+        let (mut app, inbox) = pending_inbox();
+        let long: Vec<String> = (1..=300).map(|n| format!("later {n}")).collect();
+        let first = inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.motion.motion = motion::Motion::new(false);
+                // A second message after the fixture's one.
+                let mut second = inbox.session.messages.last().unwrap().clone();
+                second.id = "second-message@fell.test".into();
+                inbox.session.messages.push(second);
+                let count = inbox.session.messages.len();
+                for (index, message) in inbox.session.messages.iter_mut().enumerate() {
+                    message.expanded = true;
+                    message.body_state = fell_core::BodyState::Stored;
+                    message.reader_parts = fell_core::ReaderParts::Ready;
+                    message.rich = Rich::Plain;
+                    let text = if index + 1 == count {
+                        long.join("\n")
+                    } else {
+                        "Short first message.".to_owned()
+                    };
+                    message.body.blocks = vec![BodyBlock::Text(text.as_str().into())];
+                }
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = count - 2;
+                cx.notify();
+                inbox.session.messages[count - 2].id.clone()
+            })
+            .unwrap();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        handle
+            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "v^f^f");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(
+                    inbox
+                        .reader_selection
+                        .group()
+                        .map(|group| group.to_string()),
+                    Some(first.clone())
+                );
+                let head = inbox.reader_selection.head_line().unwrap();
+                let view = inbox.conv_scroll.bounds();
+                assert!(
+                    head.top() >= view.top() && head.bottom() <= view.bottom(),
+                    "{head:?} in {view:?}"
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn capital_v_in_the_list_still_selects_a_range_of_conversations() {
         let (mut app, inbox, _) = visual_reader(&["Ships on Monday."]);
         inbox
