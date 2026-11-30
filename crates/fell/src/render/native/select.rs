@@ -113,11 +113,11 @@ pub(crate) fn plain_text(pieces: &[Piece]) -> String {
     if let [piece] = pieces {
         return clean(piece.text, piece.range.clone(), piece.skip);
     }
-    quote_lines_text(&selection_lines(pieces))
+    quote_lines_text(&selection_lines(pieces, false))
 }
 
-fn selection_lines(pieces: &[Piece]) -> Vec<QuoteLine> {
-    if let [piece] = pieces {
+fn selection_lines(pieces: &[Piece], whole_selection: bool) -> Vec<QuoteLine> {
+    if whole_selection && let [piece] = pieces {
         return clean(piece.text, piece.range.clone(), piece.skip)
             .split('\n')
             .map(|text| QuoteLine {
@@ -237,6 +237,12 @@ fn selection_lines(pieces: &[Piece]) -> Vec<QuoteLine> {
 }
 
 fn selection_blocks(pieces: &[Piece]) -> Vec<QuoteBlock> {
+    if !pieces
+        .iter()
+        .any(|piece| piece.ctx.code || piece.ctx.table_columns != 0)
+    {
+        return Vec::new();
+    }
     let table = |piece: &Piece<'_>| {
         piece
             .ctx
@@ -294,7 +300,7 @@ fn selection_blocks(pieces: &[Piece]) -> Vec<QuoteBlock> {
             blocks.push(QuoteBlock::Code { depth, text });
             structured = true;
         } else {
-            blocks.push(QuoteBlock::Lines(selection_lines(group)));
+            blocks.push(QuoteBlock::Lines(selection_lines(group, false)));
         }
     }
     if !structured {
@@ -1031,11 +1037,11 @@ impl ReaderSelection {
     /// The selection to quote, with its original depth per line.
     #[cfg(test)]
     pub(crate) fn reply_lines(&self) -> Option<Vec<QuoteLine>> {
-        self.with_pieces(selection_lines)
+        self.with_pieces(|pieces| selection_lines(pieces, true))
     }
 
     pub(crate) fn reply_excerpt(&self) -> Option<(Vec<QuoteLine>, Vec<QuoteBlock>)> {
-        self.with_pieces(|pieces| (selection_lines(pieces), selection_blocks(pieces)))
+        self.with_pieces(|pieces| (selection_lines(pieces, true), selection_blocks(pieces)))
             .filter(|(lines, _)| lines.iter().any(|line| !line.text.trim().is_empty()))
     }
 

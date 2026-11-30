@@ -1667,6 +1667,33 @@ fn selected_table_cells_keep_empty_slots_without_copying_unselected_text() {
 }
 
 #[test]
+fn a_selection_from_a_table_into_one_list_item_keeps_the_marker() {
+    let cell = |column| TextCtx {
+        cell: Some((1, 0, column)),
+        table_columns: 2,
+        ..TextCtx::default()
+    };
+    let pieces = [
+        piece("Name", 0..4, cell(0)),
+        piece("Qty", 0..3, cell(1)),
+        piece(
+            "Order more",
+            0..10,
+            TextCtx {
+                list: 1,
+                marker: Some(Marker::Ordinal(ListLabelStyle::Decimal, 3)),
+                ..TextCtx::default()
+            },
+        ),
+    ];
+    assert!(matches!(
+        selection_blocks(&pieces).as_slice(),
+        [QuoteBlock::Table { .. }, QuoteBlock::Lines(lines)]
+            if lines.len() == 1 && lines[0].text == "3. Order more"
+    ));
+}
+
+#[test]
 fn a_reply_keeps_quote_depth_from_a_quote_into_plain_text() {
     let text = reply_of_all("<blockquote><p>Can you send it?</p></blockquote><p>Yes, today.</p>");
     assert_eq!(text.as_deref(), Some("> Can you send it?\n\nYes, today."));
