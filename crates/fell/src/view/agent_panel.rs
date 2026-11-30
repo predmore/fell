@@ -2190,8 +2190,18 @@ fn state_card(
                     .flex_col()
                     .gap(px(2.))
                     .child(line)
+                    // The install command reads before the keys that act on it.
+                    .when(always, |card| {
+                        card.children(tail.clone().map(|tail| {
+                            div()
+                                .text_size(px(theme.mono_px))
+                                .font_family_opt(theme.mono_family.clone())
+                                .text_color(rgb(theme.dimmed))
+                                .child(tail)
+                        }))
+                    })
                     .children(fix.map(|fix| div().text_color(rgb(theme.dimmed)).child(fix)))
-                    .children(tail.map(|tail| {
+                    .children(tail.filter(|_| !always).map(|tail| {
                         div()
                             .pt(px(6.))
                             .text_size(px(theme.mono_px))
