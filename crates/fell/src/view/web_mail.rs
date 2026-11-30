@@ -2276,10 +2276,18 @@ impl Reader {
                     || leaving_loading_native;
                 images
             });
-            // The reader may find the column before allowing the image.
-            if !web || failed {
+            // If the blocked raster failed, let the offline text use the
+            // old geometry once before releasing the anchor.
+            if !web
+                || failed
+                    && shown
+                        .revoke_scroll
+                        .as_ref()
+                        .is_some_and(|scroll| !scroll.needs_native_layout())
+            {
                 shown.revoke_scroll = None;
             }
+            // The reader may find the column before allowing the image.
             if shown.revoke_scroll.is_some()
                 || body.has_unsized_remote_images
                     && (key.images || body.track_blocked_table_position)

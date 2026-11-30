@@ -1105,6 +1105,10 @@ impl WebRasterGeometry {
 }
 
 impl RevokeScroll {
+    pub fn needs_native_layout(&self) -> bool {
+        matches!(*self.0.borrow(), RevokeLayout::Web(_))
+    }
+
     fn native(
         &self,
         width: Pixels,
@@ -1833,6 +1837,24 @@ mod tests {
             check(2, &second, Some(outgoing), 600., true, 0.25);
             check(3, &second, Some(outgoing), 600., false, 0.75);
             check(4, &second, None, 600., false, 1.);
+        }
+    }
+
+    #[test]
+    fn web_paragraph_origin_accounts_for_reader_line_leading() {
+        for (font_height, expected) in [(18, 28.), (24, 30.)] {
+            let text = crate::render::webview::SnapshotText::fixture(&format!(
+                r#"[{{"quote":0,"list":0,"line":false,"runs":[{{"before":"","text":"Waypoint","rects":[[5,30,60,{font_height}]],"rtl":false}}]}}]"#
+            ));
+            let raster = WebRasterGeometry {
+                image: Weak::new(),
+                anchors: Arc::new([]),
+                text: Some(Arc::new(text)),
+                reader_line: Some(px(22.)),
+                scale: 1.,
+                height: px(300.),
+            };
+            assert_eq!(raster.paragraphs().next().unwrap().top, px(expected));
         }
     }
 
