@@ -15,8 +15,11 @@ const TEMPLATE: &str = r#"# Choose a preset ID or a custom harness below.
 # [panel]
 # harness = "claude-code"
 
-# For presets, only cwd and pass_env can be set.
+# For presets, only cwd, pass_env and session_access can be set.
 # A harness can read the values of the variables named in pass_env.
+# session_access = true also passes the desktop session (XDG_RUNTIME_DIR,
+# DBUS_SESSION_BUS_ADDRESS, WAYLAND_DISPLAY), for a harness that keeps its
+# sign-in in the system keyring, as Goose does by default. Off by default.
 # [harness.claude-code]
 # pass_env = ["ANTHROPIC_API_KEY"]
 
@@ -25,6 +28,7 @@ const TEMPLATE: &str = r#"# Choose a preset ID or a custom harness below.
 # args = ["--acp"]
 # cwd = "/home/me/agent-work" # Optional. Omit for a private session folder.
 # pass_env = []
+# session_access = false
 "#;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,6 +64,7 @@ struct Harness {
     args: Vec<String>,
     cwd: Option<PathBuf>,
     pass_env: Vec<String>,
+    session_access: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,11 +231,20 @@ fn parse_harness(text: &str, id: &str, item: &Item) -> Result<Harness, Problem> 
             }
             "cwd" => harness.cwd = Some(absolute_path(text, key, value)?),
             "pass_env" => harness.pass_env = string_list(text, key, value, valid_env_name)?,
+            "session_access" => {
+                harness.session_access = value.as_bool().ok_or_else(|| {
+                    invalid(
+                        text,
+                        value.span(),
+                        format_args!("session_access must be true or false"),
+                    )
+                })?;
+            }
             "command" | "args" => {
                 return Err(invalid(
                     text,
                     value.span(),
-                    format_args!("Preset {id} can only set cwd and pass_env"),
+                    format_args!("Preset {id} can only set cwd, pass_env and session_access"),
                 ));
             }
             _ => {
@@ -314,6 +328,7 @@ pub fn resolve(config: &Config, id: Option<&str>) -> Result<LaunchSpec, Problem>
         program,
         args,
         cwd: settings.and_then(|harness| harness.cwd.clone()),
+        session_access: settings.is_some_and(|harness| harness.session_access),
         pass_env: settings.map_or_else(Vec::new, |harness| harness.pass_env.clone()),
     })
 }
@@ -432,6 +447,9 @@ harness  =  "claude-code" # keep this comment
 cwd = "/home/me/work"
 pass_env = ["ANTHROPIC_API_KEY", "_TEST2"]
 
+[harness.goose]
+session_access = true
+
 [harness.my-agent]
 command = "/home/me/bin/my-agent"
 args = ["--acp", "one argument with spaces"]
@@ -449,6 +467,9 @@ args = ["--acp", "one argument with spaces"]
         let claude = config.harness("claude-code").unwrap();
         assert_eq!(claude.cwd.as_deref(), Some(Path::new("/home/me/work")));
         assert_eq!(claude.pass_env, ["ANTHROPIC_API_KEY", "_TEST2"]);
+        // The desktop session is an opt-in, off unless a table says so.
+        assert!(!claude.session_access);
+        assert!(config.harness("goose").unwrap().session_access);
         let custom = config.harness("my-agent").unwrap();
         assert_eq!(
             custom.command.as_deref(),
@@ -496,12 +517,17 @@ args = ["--acp", "one argument with spaces"]
             (
                 "\n[harness.goose]\ncommand = '/bin/true'",
                 3,
-                "can only set cwd and pass_env",
+                "can only set cwd, pass_env and session_access",
             ),
             (
                 "\n[harness.codex]\nargs = []",
                 3,
-                "can only set cwd and pass_env",
+                "can only set cwd, pass_env and session_access",
+            ),
+            (
+                "\n[harness.goose]\nsession_access = 'yes'",
+                3,
+                "session_access must be true or false",
             ),
             (
                 "\n[harness.gemini]\npass_env = [\n  'OK',\n  'bad-key',\n]",

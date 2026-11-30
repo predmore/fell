@@ -109,6 +109,9 @@ harness = "claude-code"         # a preset ID or a custom harness's name
 [harness.claude-code]           # optional, for a preset
 pass_env = ["ANTHROPIC_API_KEY"]
 
+[harness.goose]
+session_access = true           # Goose keeps its keys in the system keyring
+
 [harness.my-agent]              # a custom harness
 command = "/home/me/bin/my-agent"
 args = ["--acp"]
@@ -117,8 +120,9 @@ pass_env = []
 ```
 
 - A table's name is the agent ID that scopes are granted to: lowercase letters, digits and `-`. A custom harness can't take a preset's ID. Renaming one starts it with no scopes, and the old name's grants stay in the Agents overlay to revoke or reuse.
-- Preset tables accept only `cwd` and `pass_env`. A custom harness requires `command`, an absolute path to an executable file that Fell checks at launch. Fell passes each `args` string as one argument. When set, `cwd` must be an absolute path.
+- Preset tables accept only `cwd`, `pass_env` and `session_access`. A custom harness requires `command`, an absolute path to an executable file that Fell checks at launch. Fell passes each `args` string as one argument. When set, `cwd` must be an absolute path.
 - `pass_env` lists variable names whose values the harness gets from Fell's environment at launch. Fell stores the names only. The host omits `FELL_*` variables from the child environment. The example file says the harness can read the values of variables it receives.
+- `session_access = true` also passes the desktop session (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`), for a harness that keeps its sign-in in the system keyring. It's off unless the table says so.
 
 Each row has a palette entry. A harness change applies to the next session. A running session keeps going, and its transcript gets a dimmed line, "Next session uses Codex".
 
