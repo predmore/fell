@@ -728,12 +728,15 @@ impl Inbox {
                                         // line, not a failed save.
                                         let current = HarnessSettings::read(agents_path);
                                         let message = match &current.config {
-                                            Err(problem) => problem.to_string(),
-                                            Ok(_) => {
-                                                format!("Could not save panel harness · {error}")
-                                            }
+                                            Err(problem) => Some(problem.to_string()),
+                                            // Repaired in the editor since the cycle
+                                            // read it: the old parse error is stale.
+                                            Ok(_) if matches!(error, Problem::Invalid(_)) => None,
+                                            Ok(_) => Some(format!(
+                                                "Could not save panel harness · {error}"
+                                            )),
                                         };
-                                        (Some(current), Some(message))
+                                        (Some(current), message)
                                     }
                                 }
                             }
