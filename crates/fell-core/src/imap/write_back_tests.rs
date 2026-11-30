@@ -6283,6 +6283,161 @@ fn a_large_uneditable_html_alternative_keeps_the_stored_preview() {
     ));
 }
 
+fn quoted_server_draft(
+    fx: &Fixture,
+    subject: &str,
+    body: &str,
+    cell: &str,
+) -> crate::compose::Outgoing {
+    use crate::compose::{DraftFields, ReplyParts, StoredCompose, server_draft_payload};
+
+    let draft = StoredCompose {
+        id: "quoted".into(),
+        account_id: fx.account.id.clone(),
+        fields: DraftFields {
+            from: fx.account.email.clone(),
+            subject: subject.into(),
+            ..DraftFields::default()
+        },
+        body: body.into(),
+        files: Vec::new(),
+        identities: vec![fx.account.email.clone()],
+        managed_signature: None,
+        owner: String::new(),
+        reply: ReplyParts {
+            quote_text: format!("On a day, Ada wrote:\n> Route\t{cell}\n"),
+            quote_html: format!(
+                "<p>On a day, Ada wrote:</p><blockquote data-fell-structured-quote>\
+                 <table data-fell-quote><tbody><tr><td>Route</td><td>{cell}</td></tr></tbody></table>\
+                 </blockquote>"
+            ),
+            ..ReplyParts::default()
+        },
+    };
+    server_draft_payload(&draft, &[]).1
+}
+
+#[test]
+fn synced_reply_draft_previews_only_verified_editable_markdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mail.db");
+    let fx = draft_fixture(Store::open(&db).unwrap());
+    let limit = crate::store::STORE_PREPARE_BYTES as usize;
+    let long_reply = format!(
+        "# Heading {}é\n",
+        "x".repeat(limit - "# Heading ".len() - 1)
+    );
+    let long_cell = "z".repeat(limit);
+    for (uid, subject, body, cell) in [
+        (1, "Ordinary reply", "Thanks for the **table**.\n", "East"),
+        (2, "Large quote", "# Noted\n", long_cell.as_str()),
+        (3, "Large reply", long_reply.as_str(), "East"),
+        (4, "Quote only", "", "East"),
+    ] {
+        let outgoing = quoted_server_draft(&fx, subject, body, cell);
+        fx.deliver(SERVER_DRAFTS, uid, outgoing.mime);
+        fx.sync();
+        let thread = fx.thread(SERVER_DRAFTS, subject);
+        let reopened = Store::open_existing(&db).unwrap();
+        let previews = reopened
+            .synced_draft_previews(&fx.account.id, SERVER_DRAFTS, std::slice::from_ref(&thread))
+            .unwrap();
+        assert_eq!(previews[&thread].html_snippet, None, "{subject}");
+        assert_eq!(
+            previews[&thread].body,
+            body[..body.floor_char_boundary(limit)],
+            "{subject}"
+        );
+        assert_eq!(
+            reopened
+                .editable_draft_body(&fx.account.id, outgoing.message_id.as_str(), None)
+                .unwrap()
+                .as_deref(),
+            Some(body),
+            "{subject}"
+        );
+    }
+}
+
+#[test]
+fn synced_reply_draft_previews_keep_html_for_rich_editable_content_or_unverified_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+    let body = "Thanks for the **table**.\n";
+    let outgoing = quoted_server_draft(&fx, "Quoted table", body, "East");
+    let headers = mail_parser::MessageParser::new()
+        .parse_headers(&outgoing.mime)
+        .unwrap();
+    let header = headers
+        .headers()
+        .get("X-Fell-Quote")
+        .unwrap()
+        .value()
+        .as_text()
+        .unwrap();
+    let rich = outgoing
+        .html
+        .replace("<strong>table</strong>", "<del>table</del>");
+    assert_ne!(rich, outgoing.html);
+    let changed_html = outgoing.html.replace(">East<", ">West<");
+    let changed_plain = outgoing.plain.replace("\tEast", "\tWest");
+    for (uid, header, plain, html) in [
+        (1, Some(header), outgoing.plain.as_str(), rich.as_str()),
+        (
+            2,
+            Some(header),
+            outgoing.plain.as_str(),
+            changed_html.as_str(),
+        ),
+        (
+            3,
+            Some(header),
+            changed_plain.as_str(),
+            outgoing.html.as_str(),
+        ),
+        (4, None, outgoing.plain.as_str(), outgoing.html.as_str()),
+    ] {
+        let subject = format!("Edited reply {uid}");
+        let id = format!("edited-reply-{uid}@x");
+        let boundary_header =
+            header.map_or_else(String::new, |value| format!("X-Fell-Quote: {value}\r\n"));
+        let mime = format!(
+            "From: Reader <c@x>\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\n{boundary_header}\
+             Content-Type: multipart/alternative; boundary=alt\r\n\r\n\
+             --alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{plain}\r\n\
+             --alt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n--alt--\r\n",
+            plain = plain.replace('\n', "\r\n"),
+        );
+        if uid == 1 {
+            let identities = [crate::Identity {
+                address: fx.account.email.clone(),
+                name: String::new(),
+                signature: None,
+            }];
+            assert!(matches!(
+                super::rfc822::parse_draft(&fx.account.id, &identities, "rich", mime.as_bytes()),
+                Err(crate::Error::DraftFormattingUnavailable)
+            ));
+        }
+        fx.deliver(SERVER_DRAFTS, uid, mime.into_bytes());
+        fx.sync();
+        let thread = fx.thread(SERVER_DRAFTS, &subject);
+        let previews = fx
+            .store
+            .synced_draft_previews(&fx.account.id, SERVER_DRAFTS, std::slice::from_ref(&thread))
+            .unwrap();
+        assert!(previews[&thread].body.is_empty(), "{subject}");
+        assert!(previews[&thread].html_snippet.is_some(), "{subject}");
+        assert_eq!(
+            fx.store
+                .editable_draft_body(&fx.account.id, &id, Some(body))
+                .unwrap(),
+            None,
+            "{subject}"
+        );
+    }
+}
+
 #[test]
 fn clearing_a_failed_server_draft_which_never_uploaded_removes_the_warning() {
     let dir = tempfile::tempdir().unwrap();

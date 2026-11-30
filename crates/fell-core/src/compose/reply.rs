@@ -1628,7 +1628,9 @@ mod tests {
 
         let header = super::super::draft_quote::encode(&text, &html, false);
         let wrapped = format!("<body>{html}</body></html>");
-        let (_, _, reopened) = super::super::draft_quote::split(&header, &text, &wrapped).unwrap();
+        let reopened = super::super::draft_quote::split(&header, &text, &wrapped)
+            .unwrap()
+            .into_reply();
         assert_eq!(reopened.quote_html, html);
     }
 

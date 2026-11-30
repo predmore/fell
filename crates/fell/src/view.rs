@@ -12134,9 +12134,8 @@ pub fn read_conversation(
                 stored.headers.message_id.as_str(),
                 stored.body_text.as_deref(),
             )?
-            && let Some(preview) = present::draft_reader_body(&body, &stored.headers.subject, false)
         {
-            message.body = preview;
+            message.body = present::draft_reader_body(&body, &stored.headers.subject);
             message.snippet = present::markdown_snippet(&body, &stored.headers.subject);
         }
         if stored.has_attachment

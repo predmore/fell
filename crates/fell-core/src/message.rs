@@ -104,10 +104,8 @@ pub enum BodyState {
 
 pub(crate) const VERIFIED_SENDER_HEADER: &str = "X-Fell-Verified-Sender";
 
-/// What a received message shows in the conversation view: its HTML and
-/// plain-text parts, decoded and otherwise as sent, plus the few headers the
-/// renderer uses to spot bulk mail. HTML is untrusted and is sanitized when
-/// it is rendered, never here.
+/// A received message's HTML and plain-text parts, decoded and otherwise as
+/// sent, plus selected MIME headers. The renderer sanitizes the untrusted HTML.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MessageParts {
     /// The `text/html` body parts, in reading order. `None` when there is none.
@@ -115,8 +113,9 @@ pub struct MessageParts {
     /// The `text/plain` body parts, in reading order. `None` for HTML-only
     /// mail; `body_text` then holds the HTML flattened to text.
     pub plain: Option<String>,
-    /// Bulk-mail signals (`List-Unsubscribe`, `Precedence`, ESP markers) as
-    /// `(name, value)`, unfolded, in header order.
+    /// Bulk-mail signals (`List-Unsubscribe`, `Precedence`, ESP markers) and
+    /// headers used for sender attestation and draft quotes. Each entry is an
+    /// unfolded `(name, value)` pair.
     pub bulk_headers: Vec<(String, String)>,
     /// A trusted receiving gateway supplied this source, so the absence of
     /// its sender attestation is authoritative. Never set on a store read.

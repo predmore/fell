@@ -1,11 +1,43 @@
 //! Boundary information for the quote appended to the two IMAP draft bodies.
 
+use std::borrow::Cow;
+
 use sha2::{Digest as _, Sha256};
 
 use super::ReplyParts;
 use super::reply::{MAX_ORIGINAL_QUOTE_DEPTH, QUOTE_WRAPPED, STRUCTURED_QUOTE};
 
 pub(crate) const HEADER: &str = "X-Fell-Quote";
+// Version, excerpt flag, two byte counts and a SHA-256 digest in hex.
+pub(crate) const MAX_HEADER_BYTES: usize = 128;
+
+/// The wire format uses LF for the lengths and fingerprint.
+pub(crate) fn normalize(text: &str) -> Cow<'_, str> {
+    if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+pub(crate) struct DraftQuote<'a> {
+    pub body: &'a str,
+    pub body_html: &'a str,
+    quote_text: &'a str,
+    quote_html: &'a str,
+    quote_excerpt: bool,
+}
+
+impl DraftQuote<'_> {
+    pub(crate) fn into_reply(self) -> ReplyParts {
+        ReplyParts {
+            quote_text: self.quote_text.to_owned(),
+            quote_html: self.quote_html.to_owned(),
+            quote_excerpt: self.quote_excerpt,
+            ..ReplyParts::default()
+        }
+    }
+}
 
 pub(super) fn encode(text: &str, html: &str, excerpt: bool) -> String {
     format!(
@@ -20,11 +52,10 @@ pub(super) fn encode(text: &str, html: &str, excerpt: bool) -> String {
 /// The wire bodies have already been normalized to LF. Check both suffixes
 /// before taking anything out of the editor, in case another client edited
 /// the draft and preserved its headers.
-pub(crate) fn split<'a>(
-    header: &str,
-    plain: &'a str,
-    html: &'a str,
-) -> Option<(&'a str, &'a str, ReplyParts)> {
+pub(crate) fn split<'a>(header: &str, plain: &'a str, html: &'a str) -> Option<DraftQuote<'a>> {
+    if header.len() > MAX_HEADER_BYTES {
+        return None;
+    }
     let mut fields = header.split_ascii_whitespace();
     if fields.next()? != "1" {
         return None;
@@ -54,16 +85,13 @@ pub(crate) fn split<'a>(
     {
         return None;
     }
-    Some((
+    Some(DraftQuote {
         body,
         body_html,
-        ReplyParts {
-            quote_text: quote_text.to_owned(),
-            quote_html: quote_html.to_owned(),
-            quote_excerpt,
-            ..ReplyParts::default()
-        },
-    ))
+        quote_text,
+        quote_html,
+        quote_excerpt,
+    })
 }
 
 fn fingerprint(text: &str, html: &str) -> String {
@@ -117,7 +145,7 @@ mod tests {
         let header = encode(text, html, false);
         let plain = format!("My reply.\n\n{text}");
         let html = format!("<body><p>My reply.</p>{html}</body></html>");
-        assert_eq!(split(&header, &plain, &html).unwrap().0, "My reply.\n");
+        assert_eq!(split(&header, &plain, &html).unwrap().body, "My reply.\n");
         assert!(split(&header, &plain.replace("coffee", "coffee!"), &html).is_none());
         assert!(split(&header, &plain, &html.replace("coffee", "coffee!")).is_none());
     }
