@@ -17,20 +17,21 @@ use futures::future::{Either, select};
 use futures::{AsyncReadExt, FutureExt};
 use rustix::fd::OwnedFd;
 use rustix::process::{
-    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, getpid, getppid, kill_process_group,
-    pidfd_open, set_parent_process_death_signal, waitid,
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, getpid, getppid, kill_process,
+    kill_process_group, pidfd_open, set_parent_process_death_signal, waitid,
 };
 
 use crate::acp::{self, Commands, ConnectionOutcome, ConnectionState};
 use crate::events::EventSender;
 use crate::harness::{Environment, child_environment};
 use crate::launch_path::{require_absolute, validate_program};
-use crate::supervisor::{PreparedSupervisor, errno};
+use crate::supervisor::{SupervisorSpec, spawn_supervisor};
 use crate::workspace::Workspace;
 use crate::{ExitInfo, HostError, HostEvent, LaunchSpec, SessionSpec, TurnEndReason};
 
 const STDIN_GRACE: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(2);
+const SUPERVISOR_GRACE: Duration = Duration::from_secs(3);
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 const STDERR_LIMIT: usize = 64 * 1024;
 
@@ -64,13 +65,6 @@ pub(crate) async fn run(
 ) -> Result<(), HostError> {
     validate_program(&launch.program)?;
     require_absolute("fell-mcp", &session.fell_mcp)?;
-    let supervisor = session
-        .supervisor
-        .as_ref()
-        .map(PreparedSupervisor::new)
-        .transpose()
-        .map_err(HostError::Spawn)?;
-
     let program_dir = launch
         .program
         .parent()
@@ -88,8 +82,9 @@ pub(crate) async fn run(
         commands.finish(events, TurnEndReason::Cancelled).await;
         return Ok(());
     }
-    let mut process = ChildProcess::spawn(&launch, &workspace.path, env, supervisor)?;
-    let stdin = pipe(process.child.stdin.take().expect("piped stdin"))?;
+    let (mut process, stdin) =
+        ChildProcess::spawn(&launch, &workspace.path, env, session.supervisor.as_ref())?;
+    let stdin = pipe(stdin)?;
     let stdout = pipe(process.child.stdout.take().expect("piped stdout"))?;
     let stderr = pipe(process.child.stderr.take().expect("piped stderr"))?;
 
@@ -132,7 +127,7 @@ pub(crate) async fn run(
         let drain = pin!(drain_stderr(stderr, tail));
         match select(supervise, drain).await {
             Either::Left((status, drain)) => {
-                // Group members that inherited this pipe may have escaped the group.
+                // Bound the drain even if a process outside our tree holds this pipe.
                 let _ = select(drain, Timer::after(DRAIN_GRACE)).await;
                 status
             }
@@ -209,11 +204,11 @@ async fn supervise(
         _ = stop => ConnectionEnd::Shutdown,
         result = connection => ConnectionEnd::classify(result, process, transport_failed),
         status = exited => {
-            if let Err(error) = status.and_then(|()| process.signal(Signal::KILL)) {
+            if let Err(error) = status.and_then(|()| process.cleanup_group()) {
                 return ConnectionEnd::Process(error);
             }
-            // The leader has exited. Consume its buffered stdout before ending
-            // the turn. Killing group members closes any inherited pipe ends.
+            // Consume buffered stdout before ending the turn. The supervisor
+            // has already closed any inherited pipe ends in its tree.
             futures::select_biased! {
                 _ = stop => ConnectionEnd::Shutdown,
                 result = connection => ConnectionEnd::classify(result, process, transport_failed),
@@ -240,6 +235,7 @@ struct ChildProcess {
     child: Child,
     pid: Pid,
     pidfd: Option<Async<OwnedFd>>,
+    supervised: bool,
     reaped: bool,
 }
 
@@ -265,69 +261,79 @@ impl ExecVector {
     }
 }
 
+/// Exec the already-resolved absolute path and propagate the original exec error.
+#[allow(unsafe_code)]
+pub(crate) fn spawn_harness(
+    command: &mut ProcessCommand,
+    signal_mask: Option<libc::sigset_t>,
+) -> io::Result<Child> {
+    command.process_group(0);
+    let argv = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| CString::new(arg.as_encoded_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let envp = command
+        .get_envs()
+        .filter_map(|(name, value)| value.map(|value| (name, value)))
+        .map(|(name, value)| {
+            let mut var = name.as_encoded_bytes().to_vec();
+            var.push(b'=');
+            var.extend_from_slice(value.as_encoded_bytes());
+            CString::new(var)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let argv = ExecVector::new(argv);
+    let envp = ExecVector::new(envp);
+
+    // The supervisor or the host's dedicated worker stays alive through child reaping.
+    let parent = getpid();
+    // SAFETY: The callback runs after fork and only uses async-signal-safe
+    // operations. Both vectors and their strings stay alive and null terminated.
+    unsafe {
+        command.pre_exec(move || {
+            set_parent_process_death_signal(Some(Signal::KILL))?;
+            if getppid() != Some(parent) {
+                return Err(rustix::io::Errno::SRCH.into());
+            }
+            if let Some(mask) = &signal_mask
+                && libc::sigprocmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            // Direct execve accepts shebang scripts and avoids execvp's shell fallback.
+            libc::execve(argv.strings[0].as_ptr(), argv.as_ptr(), envp.as_ptr());
+            Err(io::Error::last_os_error())
+        });
+    }
+    command.spawn()
+}
+
 impl ChildProcess {
-    #[allow(unsafe_code)]
     fn spawn(
         launch: &LaunchSpec,
         cwd: &Path,
         env: Environment,
-        supervisor: Option<PreparedSupervisor>,
-    ) -> Result<Self, HostError> {
-        let mut command = ProcessCommand::new(&launch.program);
-        command
-            .args(&launch.args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env)
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let bad_nul = |_| HostError::Spawn(io::ErrorKind::InvalidInput.into());
-        let argv = std::iter::once(command.get_program())
-            .chain(command.get_args())
-            .map(|arg| CString::new(arg.as_encoded_bytes()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(bad_nul)?;
-        let envp = command
-            .get_envs()
-            .filter_map(|(name, value)| value.map(|value| (name, value)))
-            .map(|(name, value)| {
-                let mut var = name.as_encoded_bytes().to_vec();
-                var.push(b'=');
-                var.extend_from_slice(value.as_encoded_bytes());
-                CString::new(var)
+        supervisor: Option<&SupervisorSpec>,
+    ) -> Result<(Self, OwnedFd), HostError> {
+        let started = if let Some(spec) = supervisor {
+            spawn_supervisor(spec, launch, cwd, env)
+        } else {
+            let mut command = ProcessCommand::new(&launch.program);
+            command
+                .args(&launch.args)
+                .current_dir(cwd)
+                .env_clear()
+                .envs(env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            spawn_harness(&mut command, None).map(|mut child| {
+                let stdin = child.stdin.take().expect("piped stdin").into();
+                (child, stdin)
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(bad_nul)?;
-        let argv = ExecVector::new(argv);
-        let envp = ExecVector::new(envp);
-
-        // Linux sends PDEATHSIG when the thread that forked exits. The host's
-        // dedicated worker spawns here and stays alive through child reaping.
-        let parent = getpid();
-        // SAFETY: after fork the callback only calls async-signal-safe kernel
-        // operations and constructs an errno-backed error without allocating.
-        // Both vectors and their C strings are kept alive and null terminated.
-        unsafe {
-            command.pre_exec(move || {
-                set_parent_process_death_signal(Some(Signal::KILL))?;
-                if getppid() != Some(parent) {
-                    return Err(rustix::io::Errno::SRCH.into());
-                }
-                if let Some(supervisor) = &supervisor {
-                    supervisor.start()?;
-                }
-
-                // Invoke the resolved path directly, including for shebang
-                // scripts. Returning ENOEXEC here avoids the execvp shell fallback.
-                libc::execve(argv.strings[0].as_ptr(), argv.as_ptr(), envp.as_ptr());
-                Err(io::Error::from_raw_os_error(errno()))
-            });
-        }
-
-        let child = command.spawn().map_err(|error| {
+        };
+        let (child, stdin) = started.map_err(|error| {
             if error.raw_os_error() == Some(libc::ENOEXEC) {
                 HostError::NotExecutable(launch.program.clone())
             } else {
@@ -338,16 +344,20 @@ impl ChildProcess {
         let pidfd = pidfd_open(pid, PidfdFlags::empty())
             .ok()
             .and_then(|fd| Async::new(fd).ok());
-        Ok(Self {
-            child,
-            pid,
-            pidfd,
-            reaped: false,
-        })
+        Ok((
+            Self {
+                child,
+                pid,
+                pidfd,
+                supervised: supervisor.is_some(),
+                reaped: false,
+            },
+            stdin,
+        ))
     }
 
-    // Observe exit without reaping: the leader's PID reserves the group ID
-    // until the final signal, even if a descendant has closed all its pipes.
+    // Keep the PID reserved until the final signal. For unsupervised harnesses
+    // the leader's PID also reserves the process group ID.
     fn has_exited(&self) -> io::Result<bool> {
         loop {
             match waitid(
@@ -372,18 +382,50 @@ impl ChildProcess {
     }
 
     fn signal(&self, signal: Signal) -> io::Result<()> {
-        match kill_process_group(self.pid, signal) {
+        let result = if self.supervised {
+            kill_process(self.pid, signal)
+        } else {
+            kill_process_group(self.pid, signal)
+        };
+        match result {
             Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
 
-    async fn shutdown(&mut self) -> io::Result<ExitStatus> {
-        if let Either::Right(_) = select(pin!(self.exited()), Timer::after(STDIN_GRACE)).await {
-            self.signal(Signal::TERM)?;
-            let _ = select(pin!(self.exited()), Timer::after(TERM_GRACE)).await;
+    fn cleanup_group(&self) -> io::Result<()> {
+        if !self.supervised {
+            self.signal(Signal::KILL)?;
         }
-        self.signal(Signal::KILL)?;
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> io::Result<ExitStatus> {
+        if self.exits_within(STDIN_GRACE).await? {
+            self.cleanup_group()?;
+            return self.reap();
+        }
+        self.terminate().await
+    }
+
+    async fn exits_within(&self, grace: Duration) -> io::Result<bool> {
+        match select(pin!(self.exited()), Timer::after(grace)).await {
+            Either::Left((status, _)) => status.map(|()| true),
+            Either::Right(_) => Ok(false),
+        }
+    }
+
+    async fn terminate(&mut self) -> io::Result<ExitStatus> {
+        self.signal(Signal::TERM)?;
+        let grace = if self.supervised {
+            SUPERVISOR_GRACE
+        } else {
+            TERM_GRACE
+        };
+        let exited = self.exits_within(grace).await;
+        if !self.supervised || !matches!(exited, Ok(true)) {
+            self.signal(Signal::KILL)?;
+        }
         self.reap()
     }
 
@@ -401,6 +443,12 @@ impl ChildProcess {
 impl Drop for ChildProcess {
     fn drop(&mut self) {
         if !self.reaped {
+            if self.supervised && async_io::block_on(self.terminate()).is_ok() {
+                return;
+            }
+            if self.reaped {
+                return;
+            }
             let _ = self.signal(Signal::KILL);
             let _ = self.child.kill();
             let _ = self.reap();
@@ -422,6 +470,7 @@ mod tests {
             pid: Pid::from_child(&child),
             child,
             pidfd: None,
+            supervised: false,
             reaped: false,
         };
         async_io::block_on(process.exited()).unwrap();

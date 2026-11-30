@@ -34,8 +34,8 @@ pub struct SessionSpec {
     pub store: Option<PathBuf>,
     /// Fell's untrusted-mail and sending rules, with the currently granted scopes.
     pub rules: String,
-    /// Optional in-group cleanup after sudden host death. Without it, Linux
-    /// kills the harness leader on host death and its descendants may survive.
+    /// Optional Linux subreaper that cleans up the harness and its descendants.
+    /// Without it, the harness leads a process group for best-effort cleanup.
     pub supervisor: Option<SupervisorSpec>,
 }
 

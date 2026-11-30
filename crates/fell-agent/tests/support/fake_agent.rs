@@ -12,10 +12,14 @@ use std::time::Duration;
 
 use agent_client_protocol as sdk;
 use blocking::Unblock;
-use fell_agent::{AcpHost, HostEvent, LaunchSpec, SessionSpec, SupervisorSpec, supervisor_main};
+use fell_agent::{
+    AcpHost, AgentHost, HostEvent, LaunchSpec, Prompt, SessionSpec, SupervisorSpec, supervisor_main,
+};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use futures::lock::Mutex;
+use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::process::{Signal, getpid, kill_process};
 use sdk::v1::{ConnectionTo, Responder, schema as wire};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,7 +38,8 @@ struct Script {
     startup_stderr: usize,
     ignore_term_and_eof: bool,
     grandchild: bool,
-    exit_main_thread: bool,
+    term_notice: Option<PathBuf>,
+    detached_pid: Option<PathBuf>,
     turns: Vec<Vec<Action>>,
 }
 
@@ -65,6 +70,7 @@ enum Action {
         code: i32,
         stderr_bytes: usize,
     },
+    Terminate,
     End {
         reason: wire::StopReason,
     },
@@ -94,29 +100,61 @@ impl Report {
 }
 
 fn main() -> sdk::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let first = args.next().expect("script path or fixture mode");
+    let mut os_args = std::env::args_os().skip(1);
+    let first = os_args.next().expect("script path or fixture mode");
     if first == "--supervisor" {
-        supervisor_main(args);
+        supervisor_main(os_args);
     }
+    if first == "--detached" {
+        detach(Path::new(&os_args.next().unwrap()));
+    }
+    let mut args = os_args.map(|arg| arg.into_string().unwrap());
     if first == "--grandchild" {
-        let _signals = ignore_term();
+        let mut signals = ignore_term();
         println!("{}", std::process::id());
+        if let Some(path) = args.next() {
+            assert!(async_io::block_on(signals.next()).unwrap().is_ok());
+            fs::write(path, "SIGTERM").unwrap();
+        }
         park_forever();
     }
     if first == "--parent" {
-        return parent_mode(args.next().unwrap(), args.next().unwrap());
+        return parent_mode(
+            args.next().unwrap(),
+            args.next().unwrap(),
+            &args.next().unwrap(),
+            args.next().map(PathBuf::from),
+        );
     }
     let report = Report::open(args.next().expect("report path"));
     let script_path = PathBuf::from(first);
     let script: Script = serde_json::from_reader(File::open(&script_path).unwrap()).unwrap();
     let signals = script.ignore_term_and_eof.then(ignore_term);
-    let grandchild = script.grandchild.then(start_grandchild);
+    let grandchild = script
+        .grandchild
+        .then(|| start_grandchild(script.term_notice.as_deref()));
+    if let Some(path) = &script.detached_pid {
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .arg("--detached")
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     report.log(
         "boot",
         json!({
             "pid": std::process::id(),
             "grandchild": grandchild,
+            "fds": fs::read_dir("/proc/self/fd").unwrap().flatten()
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .filter_map(|path| path.into_os_string().into_string().ok())
+                .collect::<Vec<_>>(),
             "cwd": std::env::current_dir().unwrap(),
             "argv": args.collect::<Vec<_>>(),
             "environment": {
@@ -128,12 +166,6 @@ fn main() -> sdk::Result<()> {
         }),
     );
 
-    if script.exit_main_thread {
-        let gate = script_path.with_extension("exit-main-thread");
-        std::thread::spawn(move || run(script, report, script_path, signals));
-        async_io::block_on(wait_for_gate(&gate));
-        exit_current_thread();
-    }
     run(script, report, script_path, signals)
 }
 
@@ -155,12 +187,24 @@ fn run(
 }
 
 #[allow(unsafe_code)]
-fn exit_current_thread() -> ! {
-    // SAFETY: The Linux exit syscall terminates only this thread. The worker
-    // owns the ACP state. Using the syscall avoids unwinding Rust frames
-    // through pthread_exit and still delivers the kernel's parent-death signal.
-    unsafe { libc::syscall(libc::SYS_exit, 0) };
-    unreachable!("the thread exit syscall returned")
+fn detach(pid_file: &Path) -> ! {
+    // SAFETY: This dedicated fixture mode is single-threaded. Each fork
+    // parent exits immediately, and the final child starts a new session.
+    unsafe {
+        for _ in 0..2 {
+            match libc::fork() {
+                -1 => libc::_exit(1),
+                0 => {}
+                _ => libc::_exit(0),
+            }
+        }
+        assert!(libc::setsid() > 0);
+    }
+    let _signals = ignore_term();
+    let ready = pid_file.with_extension("ready");
+    fs::write(&ready, std::process::id().to_string()).unwrap();
+    fs::rename(ready, pid_file).unwrap();
+    park_forever()
 }
 
 fn ignore_term() -> async_signal::Signals {
@@ -177,9 +221,10 @@ fn park_forever() -> ! {
     clippy::zombie_processes,
     reason = "the test process adopts and reaps the grandchild"
 )]
-fn start_grandchild() -> u32 {
+fn start_grandchild(term_notice: Option<&Path>) -> u32 {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .arg("--grandchild")
+        .args(term_notice)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -193,19 +238,26 @@ fn start_grandchild() -> u32 {
     child.id()
 }
 
-fn parent_mode(script: String, report: String) -> sdk::Result<()> {
-    let program = std::env::current_exe().unwrap();
-    let (_host, mut events) = AcpHost::start(
+fn parent_mode(
+    script: String,
+    report: String,
+    action: &str,
+    program: Option<PathBuf>,
+) -> sdk::Result<()> {
+    let helper = std::env::current_exe().unwrap();
+    let host_only = File::create(Path::new(&report).with_extension("host-only")).unwrap();
+    fcntl_setfd(&host_only, FdFlags::empty()).unwrap();
+    let (mut host, mut events) = AcpHost::start(
         LaunchSpec {
-            program: program.clone(),
+            program: program.unwrap_or_else(|| helper.clone()),
             args: vec![script, report.clone()],
             cwd: None,
-            pass_env: vec![],
+            pass_env: vec!["ACP_TEST_PASSED".into()],
         },
         SessionSpec {
             account: "parent-test".into(),
             agent_id: "fake".into(),
-            fell_mcp: program,
+            fell_mcp: helper,
             store: None,
             rules: "rules".into(),
             supervisor: Some(SupervisorSpec {
@@ -214,20 +266,63 @@ fn parent_mode(script: String, report: String) -> sdk::Result<()> {
         },
     )
     .unwrap();
-    async_io::block_on(async {
+    let started = async_io::block_on(async {
         while let Some(event) = events.next().await {
             match event {
-                HostEvent::Started { .. } => return,
+                HostEvent::Started { .. } => return true,
+                HostEvent::Error(error) if action == "start-error" => {
+                    println!("{error}");
+                    return false;
+                }
                 HostEvent::Error(error) => panic!("{error}"),
+                HostEvent::Exited {
+                    status,
+                    stderr_tail,
+                } => {
+                    panic!("harness exited during handshake with {status:?}: {stderr_tail}");
+                }
                 _ => {}
             }
         }
         panic!("worker exited during handshake");
     });
-    let first = fs::read_to_string(report).unwrap();
+    if !started {
+        return Ok(());
+    }
+    let first = fs::read_to_string(&report).unwrap();
     let boot: Value = serde_json::from_str(first.lines().next().unwrap()).unwrap();
     println!("{}", boot["data"]["pid"]);
-    park_forever()
+    if action == "crash" {
+        park_forever();
+    }
+    let mut command = String::new();
+    std::io::stdin().read_line(&mut command).unwrap();
+    assert_eq!(command.trim_end(), action);
+    match action {
+        "stop" => host.shutdown(),
+        "exit" => {
+            host.prompt(Prompt {
+                text: "exit".into(),
+                context: vec![],
+            });
+        }
+        _ => panic!("unexpected host fixture action {action}"),
+    }
+    async_io::block_on(async {
+        while let Some(event) = events.next().await {
+            match event {
+                HostEvent::TurnEnded { reason, .. } => println!("{reason:?}"),
+                HostEvent::Exited { status, .. } => {
+                    println!("{status:?}");
+                    return;
+                }
+                HostEvent::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        panic!("worker closed without reporting harness status");
+    });
+    Ok(())
 }
 
 async fn wait_for_gate(path: &Path) {
@@ -470,6 +565,10 @@ async fn run_turn(
             Action::Crash { code, stderr_bytes } => {
                 write_stderr(stderr_bytes);
                 std::process::exit(code);
+            }
+            Action::Terminate => {
+                kill_process(getpid(), Signal::TERM).unwrap();
+                park_forever();
             }
             Action::End { reason } => {
                 running.store(false, Ordering::SeqCst);

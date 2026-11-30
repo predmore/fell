@@ -15,7 +15,7 @@ blocking = { version = "1", optional = true }
 futures = "0.3"
 futures-lite = "2"
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "net", "process"] }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json.workspace = true
 tempfile = "3"

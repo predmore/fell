@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer, block_on};
@@ -20,7 +20,8 @@ use futures::{FutureExt, StreamExt};
 use rustix::fd::OwnedFd;
 use rustix::io::Errno;
 use rustix::process::{
-    Pid, Signal, WaitOptions, WaitStatus, getpid, kill_process, set_child_subreaper, waitpid,
+    Pid, Signal, WaitOptions, WaitStatus, getpgid, getpid, getsid, kill_process,
+    set_child_subreaper, waitpid,
 };
 use serde_json::{Value, json};
 
@@ -890,142 +891,223 @@ fn dropping_host_cleans_up_if_the_leader_exits_first() {
     );
 }
 
-#[test]
-fn kills_harness_when_parent_is_sigkilled() {
-    isolated("kills_harness_when_parent_is_sigkilled", true, |root| {
-        check_parent_death(root, false);
-    });
+struct SupervisedHost {
+    child: Child,
+    output: BufReader<Async<fs::File>>,
 }
 
-#[test]
-fn supervisor_survives_main_thread_exit_until_harness_death() {
-    isolated(
-        "supervisor_survives_main_thread_exit_until_harness_death",
-        true,
-        |root| check_parent_death(root, true),
-    );
+impl SupervisedHost {
+    fn start(fixture: &Fixture, action: &str, program: Option<&Path>) -> Self {
+        let mut child = Command::new(fake_agent())
+            .arg("--parent")
+            .arg(&fixture.script)
+            .arg(&fixture.report)
+            .arg(action)
+            .args(program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let fd = OwnedFd::from(child.stdout.take().unwrap());
+        let output = BufReader::new(Async::new(fs::File::from(fd)).unwrap());
+        Self { child, output }
+    }
+
+    fn line(&mut self) -> String {
+        let mut line = String::new();
+        assert_ne!(deadline(self.output.read_line(&mut line)).unwrap(), 0);
+        line.trim_end().to_owned()
+    }
+
+    fn command(&mut self, action: &str) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{action}").unwrap();
+    }
 }
 
-fn check_parent_death(root: &Path, exit_main_thread: bool) {
-    set_child_subreaper(Some(getpid())).unwrap();
-    let fixture = Fixture::new(
-        root,
-        json!({
-            "ignore_term_and_eof": true,
-            "grandchild": true,
-            "exit_main_thread": exit_main_thread,
-        }),
-    );
-    let mut parent = Command::new(fake_agent())
-        .arg("--parent")
-        .arg(&fixture.script)
-        .arg(&fixture.report)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let fd = OwnedFd::from(parent.stdout.take().unwrap());
-    let mut stdout = BufReader::new(Async::new(fs::File::from(fd)).unwrap());
-    let mut ready = String::new();
-    let arrived = matches!(
-        block_on(select(pin!(stdout.read_line(&mut ready)), Timer::after(GUARD))),
-        Either::Left((Ok(bytes), _)) if bytes != 0
-    );
-    let observation = arrived.then(|| -> io::Result<_> {
-        let harness = ready.trim();
-        let grandchild = fixture.boot()["grandchild"].as_u64().unwrap().to_string();
-        let children = fs::read_to_string(format!("/proc/{harness}/task/{harness}/children"))?;
-        let supervisor = children
-            .split_whitespace()
-            .find(|child| *child != grandchild)
-            .ok_or(io::ErrorKind::NotFound)?;
-        let argv = fs::read(format!("/proc/{supervisor}/cmdline"))?;
-        let environ = fs::read(format!("/proc/{supervisor}/environ"));
-        let fds = fs::read_dir(format!("/proc/{supervisor}/fd")).and_then(|entries| {
-            entries
-                .map(|entry| entry.map(|entry| entry.file_name()))
-                .collect::<io::Result<Vec<_>>>()
-        });
-        let survived = if exit_main_thread {
-            fs::write(fixture.script.with_extension("exit-main-thread"), "")?;
-            matches!(
-                block_on(select(
-                    pin!(wait_for_supervisor_after_thread_exit(harness, supervisor)),
-                    Timer::after(GUARD),
-                )),
-                Either::Left((Ok(true), _))
-            )
-        } else {
-            true
-        };
-        Ok((
-            supervisor.parse::<i32>().unwrap(),
-            argv,
-            environ,
-            fds,
-            survived,
-        ))
-    });
-    let kill = parent.kill();
-    parent.wait().unwrap();
-    assert!(arrived, "parent fixture failed to start the harness");
-    kill.unwrap();
-    let harness = Pid::from_raw(ready.trim().parse().unwrap()).unwrap();
-    let grandchild = pid(&fixture.boot()["grandchild"]);
-    let (supervisor, argv, environ, fds, survived) = observation.unwrap().unwrap();
-    let supervisor = Pid::from_raw(supervisor).unwrap();
-    let statuses = [harness, grandchild, supervisor].map(wait_for_adopted);
+impl Drop for SupervisedHost {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
+fn proc_ppid(pid: Pid) -> Option<Pid> {
+    let status = fs::read_to_string(format!("/proc/{}/status", pid.as_raw_pid())).ok()?;
+    let ppid = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
+    Pid::from_raw(ppid.trim().parse().unwrap())
+}
+
+fn detached_tree(host: &mut SupervisedHost, pid_file: &Path) -> (Pid, Pid, Pid) {
+    let harness = Pid::from_raw(host.line().parse().unwrap()).unwrap();
+    let supervisor = proc_ppid(harness).unwrap();
+    assert_eq!(proc_ppid(supervisor), Some(Pid::from_child(&host.child)));
+    assert_eq!(getpgid(Some(supervisor)).unwrap(), supervisor);
+    assert_eq!(getpgid(Some(harness)).unwrap(), harness);
+
+    wait_until(|| pid_file.exists());
+    let detached = Pid::from_raw(fs::read_to_string(pid_file).unwrap().parse().unwrap()).unwrap();
+    assert_eq!(getsid(Some(detached)).unwrap(), detached);
+    wait_until(|| proc_ppid(detached) == Some(supervisor));
+    (harness, detached, supervisor)
+}
+
+fn assert_reaped(pid: Pid) {
+    let path = PathBuf::from(format!("/proc/{}", pid.as_raw_pid()));
+    let gone = async {
+        while path.exists() {
+            Timer::after(Duration::from_millis(10)).await;
+        }
+    };
     assert!(
-        survived,
-        "the supervisor did not wait past main thread exit"
-    );
-    let mut argv = argv.split(|byte| *byte == 0);
-    assert_eq!(argv.next(), Some(b"/proc/self/exe".as_slice()));
-    assert_eq!(argv.next(), Some(b"--supervisor".as_slice()));
-    // Reading these proc files requires ptrace access to a non-dumpable
-    // process. Privileged runners can also inspect the environment and fds.
-    match environ {
-        Ok(env) => assert!(env.is_empty()),
-        Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
-    }
-    match fds {
-        Ok(fds) => assert!(
-            fds.iter()
-                .all(|fd| ["0", "1", "2"].iter().any(|n| fd == *n)),
-            "{fds:?}"
+        matches!(
+            block_on(select(pin!(gone), Timer::after(Duration::from_secs(4)))),
+            Either::Left(_)
         ),
-        Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
-    }
-    assert_eq!(
-        statuses.map(|status| status.terminating_signal()),
-        [Some(Signal::KILL.as_raw()); 3]
+        "{pid:?} is still present after cleanup (including zombies)"
     );
 }
 
-async fn wait_for_supervisor_after_thread_exit(
-    harness: &str,
-    supervisor: &str,
-) -> io::Result<bool> {
-    let leader_status = format!("/proc/{harness}/task/{harness}/status");
-    let supervisor_status = format!("/proc/{supervisor}/status");
-    let parent_death_signal = 1u64 << (Signal::USR1.as_raw() - 1);
-    loop {
-        let leader = fs::read_to_string(&leader_status)?;
-        let supervisor = fs::read_to_string(&supervisor_status)?;
-        if supervisor.contains("State:\tZ") {
-            return Ok(false);
-        }
-        let pending = supervisor
-            .lines()
-            .filter_map(|line| line.strip_prefix("ShdPnd:\t"))
-            .any(|mask| u64::from_str_radix(mask, 16).unwrap() & parent_death_signal != 0);
-        // The main thread is a zombie only after the kernel reparented the
-        // supervisor and sent PDEATHSIG. The supervisor must consume it and sleep again.
-        if leader.contains("State:\tZ") && supervisor.contains("State:\tS") && !pending {
-            return Ok(true);
-        }
-        Timer::after(Duration::from_millis(10)).await;
-    }
+#[test]
+fn supervised_stop_reaps_double_forked_session() {
+    isolated(
+        "supervised_stop_reaps_double_forked_session",
+        true,
+        |root| {
+            let pid_file = root.join("detached.pid");
+            let term_notice = root.join("grandchild.term");
+            let fixture = Fixture::new(
+                root,
+                json!({
+                    "ignore_term_and_eof": true,
+                    "detached_pid": pid_file,
+                    "grandchild": true,
+                    "term_notice": term_notice,
+                }),
+            );
+            let mut host = SupervisedHost::start(&fixture, "stop", None);
+            let (harness, detached, supervisor) = detached_tree(&mut host, &pid_file);
+            let grandchild = pid(&fixture.boot()["grandchild"]);
+            assert_eq!(proc_ppid(grandchild), Some(harness));
+            // A parent-death notification can come from the spawning thread alone.
+            kill_process(supervisor, Signal::USR1).unwrap();
+            host.command("stop");
+            assert_eq!(host.line(), "Signal(9)");
+            assert!(host.child.wait().unwrap().success());
+            assert_eq!(fs::read_to_string(term_notice).unwrap(), "SIGTERM");
+            for pid in [harness, grandchild, detached, supervisor] {
+                assert_reaped(pid);
+            }
+        },
+    );
+}
+
+#[test]
+fn supervised_host_sigkill_reaps_double_forked_session() {
+    isolated(
+        "supervised_host_sigkill_reaps_double_forked_session",
+        true,
+        |root| {
+            set_child_subreaper(Some(getpid())).unwrap();
+            let pid_file = root.join("detached.pid");
+            let fixture = Fixture::new(
+                root,
+                json!({"ignore_term_and_eof": true, "detached_pid": pid_file}),
+            );
+            let mut host = SupervisedHost::start(&fixture, "crash", None);
+            let (harness, detached, supervisor) = detached_tree(&mut host, &pid_file);
+            let argv = fs::read(format!("/proc/{}/cmdline", supervisor.as_raw_pid())).unwrap();
+            let mut argv = argv.split(|byte| *byte == 0);
+            assert_eq!(argv.next(), Some(b"/proc/self/exe".as_slice()));
+            assert_eq!(argv.next(), Some(b"--supervisor".as_slice()));
+
+            let boot = fixture.boot();
+            assert_eq!(boot["environment"]["explicit"], "allowed fixture");
+            assert!(boot["environment"]["secret"].is_null());
+            let host_only = fixture.report.with_extension("host-only");
+            assert!(!boot["fds"].as_array().unwrap().contains(&json!(host_only)));
+
+            host.child.kill().unwrap();
+            host.child.wait().unwrap();
+            for pid in [harness, detached] {
+                assert_reaped(pid);
+            }
+            assert_eq!(
+                wait_for_adopted(supervisor).terminating_signal(),
+                Some(Signal::KILL.as_raw())
+            );
+        },
+    );
+}
+
+#[test]
+fn supervised_harness_exit_reaps_double_forked_session_and_preserves_code() {
+    isolated(
+        "supervised_harness_exit_reaps_double_forked_session_and_preserves_code",
+        true,
+        |root| {
+            let pid_file = root.join("detached.pid");
+            let fixture = Fixture::new(
+                root,
+                json!({
+                    "detached_pid": pid_file,
+                    "turns": [[{"action": "crash", "code": 1, "stderr_bytes": 0}]],
+                }),
+            );
+            let mut host = SupervisedHost::start(&fixture, "exit", None);
+            let (harness, detached, supervisor) = detached_tree(&mut host, &pid_file);
+            host.command("exit");
+            assert_eq!(host.line(), "Crashed");
+            assert_eq!(host.line(), "Code(1)");
+            assert!(host.child.wait().unwrap().success());
+            for pid in [harness, detached, supervisor] {
+                assert_reaped(pid);
+            }
+        },
+    );
+}
+
+#[test]
+fn supervised_harness_signal_stays_a_signal() {
+    isolated("supervised_harness_signal_stays_a_signal", true, |root| {
+        let fixture = Fixture::new(root, json!({"turns": [[{"action": "terminate"}]]}));
+        let mut host = SupervisedHost::start(&fixture, "exit", None);
+        host.line().parse::<u32>().unwrap();
+        host.command("exit");
+        assert_eq!(host.line(), "Crashed");
+        assert_eq!(host.line(), format!("Signal({})", Signal::TERM.as_raw()));
+        assert!(host.child.wait().unwrap().success());
+    });
+}
+
+#[test]
+fn supervised_harness_sees_stdin_eof_on_stop() {
+    isolated("supervised_harness_sees_stdin_eof_on_stop", true, |root| {
+        let fixture = Fixture::new(root, json!({}));
+        let mut host = SupervisedHost::start(&fixture, "stop", None);
+        host.line().parse::<u32>().unwrap();
+        host.command("stop");
+        assert_eq!(host.line(), "Code(0)");
+        assert!(host.child.wait().unwrap().success());
+    });
+}
+
+#[test]
+fn supervised_launch_reports_exec_errors_without_a_shell() {
+    isolated(
+        "supervised_launch_reports_exec_errors_without_a_shell",
+        true,
+        |root| {
+            let fixture = Fixture::new(root, json!({}));
+            let program = root.join("bad-agent");
+            let marker = root.join("shell-executed");
+            fs::write(&program, format!("touch '{}'", marker.display())).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut host = SupervisedHost::start(&fixture, "start-error", Some(&program));
+            assert_eq!(host.line(), HostError::NotExecutable(program).to_string());
+            assert!(host.child.wait().unwrap().success());
+            assert!(!marker.exists());
+        },
+    );
 }
 
 #[test]
