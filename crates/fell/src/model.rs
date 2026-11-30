@@ -484,6 +484,8 @@ pub struct Step {
     pub reveal_search_hit: bool,
     pub agents: Option<agents::Request>,
     pub activity: Option<activity::Request>,
+    /// What the agent panel asks the window to do.
+    pub agent: Vec<crate::agent_panel::Effect>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -541,6 +543,14 @@ pub struct Session {
     pub pane: Pane,
     pub full_width: bool,
     reading_return_pane: Pane,
+    /// The agent panel, and whether it has the keyboard. The mail panes
+    /// keep `pane` while it does.
+    pub agent_panel: crate::agent_panel::Panel,
+    pub agent_focused: bool,
+    /// `z` in the panel: the panel full width.
+    pub agent_full: bool,
+    /// The pane before the last pane key, for `Ctrl-w p`.
+    previous_focus: crate::agent_layout::Focus,
     pub messages: Vec<ConvMessage>,
     pub agent_notes: AgentNotes,
     pub message_cursor: usize,
@@ -666,6 +676,10 @@ impl Session {
             pane: Pane::List,
             full_width: false,
             reading_return_pane: Pane::List,
+            agent_panel: crate::agent_panel::Panel::default(),
+            agent_focused: false,
+            agent_full: false,
+            previous_focus: crate::agent_layout::Focus::List,
             messages: Vec::new(),
             agent_notes: AgentNotes::default(),
             message_cursor: 0,
@@ -3028,7 +3042,94 @@ impl Session {
         self.apply_input(|session| session.run(action, page_rows))
     }
 
+    /// Which pane has the keyboard.
+    pub fn pane_focus(&self) -> crate::agent_layout::Focus {
+        use crate::agent_layout::Focus;
+        if self.agent_focused {
+            Focus::Agent
+        } else if self.pane == Pane::Conversation {
+            Focus::Conversation
+        } else {
+            Focus::List
+        }
+    }
+
+    /// `Space a p`: open and focus, focus, or close (docs/agents.md).
+    pub fn toggle_agent_panel(&mut self) {
+        let now = std::time::Instant::now();
+        if !self.agent_panel.open {
+            self.previous_focus = self.pane_focus();
+            self.agent_panel.open_from_closed(now);
+            self.agent_focused = true;
+        } else if !self.agent_focused {
+            self.previous_focus = self.pane_focus();
+            self.agent_panel.enter(now);
+            self.agent_focused = true;
+        } else {
+            self.close_agent_panel();
+        }
+    }
+
+    pub fn close_agent_panel(&mut self) {
+        self.agent_panel.open = false;
+        self.agent_panel.grants_open = false;
+        self.agent_full = false;
+        if self.agent_focused {
+            self.agent_focused = false;
+            // Back to the pane the panel was opened from.
+            if self.previous_focus == crate::agent_layout::Focus::List {
+                self.leave_attachments();
+                self.pane = Pane::List;
+            }
+        }
+    }
+
+    /// The pane keys with the panel open: list, conversation, panel.
+    fn agent_pane_move(&mut self, action: Action, step: &mut Step) {
+        use crate::agent_layout::{Focus, pane_cycle, pane_move};
+        let from = self.pane_focus();
+        let can_open =
+            !self.in_drafts() && self.cursor_id.is_some() && self.cursor_draft().is_none();
+        let target = match action {
+            Action::FocusPaneLeft => pane_move(from, false, true, can_open),
+            Action::FocusPaneRight => pane_move(from, true, true, can_open),
+            Action::FocusPaneOther => pane_cycle(from, true, can_open),
+            _ => Some(self.previous_focus).filter(|focus| *focus != from),
+        };
+        let Some(target) = target else {
+            return;
+        };
+        // Pane keys first leave a full-width pane.
+        self.agent_full = false;
+        self.previous_focus = from;
+        match target {
+            Focus::Agent => {
+                self.agent_focused = true;
+                self.agent_panel.enter(std::time::Instant::now());
+            }
+            Focus::Conversation => {
+                self.agent_focused = false;
+                if self.pane == Pane::List && can_open {
+                    self.pane = Pane::Conversation;
+                    self.opened(step);
+                }
+            }
+            Focus::List => {
+                self.agent_focused = false;
+                self.leave_attachments();
+                self.pane = Pane::List;
+            }
+        }
+    }
+
     fn run(&mut self, action: Action, page_rows: usize) -> Step {
+        // `gg` in the panel goes to its first item; the panel handles the
+        // rest of its own motions before they reach the keymap.
+        if self.agent_focused && self.overlay == Overlay::None && action == Action::First {
+            self.count.clear();
+            self.agent_panel.first(std::time::Instant::now());
+            return Step::default();
+        }
         if self.all_inboxes
             && matches!(
                 action,
@@ -3262,8 +3363,18 @@ impl Session {
             Action::FocusPaneLeft
             | Action::FocusPaneRight
             | Action::FocusPaneOther
+            | Action::FocusPanePrevious
+                if self.agent_panel.open =>
+            {
+                self.count.clear();
+                self.agent_pane_move(action, &mut step);
+            }
+            Action::FocusPaneLeft
+            | Action::FocusPaneRight
+            | Action::FocusPaneOther
             | Action::FocusPanePrevious => {
                 self.count.clear();
+                self.previous_focus = self.pane_focus();
                 let to_list = match action {
                     Action::FocusPaneLeft => true,
                     Action::FocusPaneRight => false,
@@ -3700,6 +3811,35 @@ impl Session {
                 self.count.clear();
                 self.overlay = Overlay::Agents;
                 step.agents = self.agents.open();
+            }
+            Action::AgentPanel => {
+                self.count.clear();
+                self.toggle_agent_panel();
+            }
+            Action::StopAgent => {
+                self.count.clear();
+                if self.agent_panel.session().is_some_and(|s| s.running()) {
+                    step.agent.push(crate::agent_panel::Effect::Cancel);
+                }
+            }
+            Action::NewAgentSession => {
+                self.count.clear();
+                if !self.agent_panel.open {
+                    self.toggle_agent_panel();
+                }
+                step.agent.push(crate::agent_panel::Effect::NewSession);
+            }
+            Action::AgentGrants => {
+                self.count.clear();
+                if !self.agent_panel.open {
+                    self.toggle_agent_panel();
+                }
+                self.agent_focused = true;
+                self.agent_panel.toggle_grants(std::time::Instant::now());
+            }
+            Action::AgentMode => {
+                self.count.clear();
+                step.agent.push(crate::agent_panel::Effect::PickMode);
             }
             Action::AgentActivity => {
                 let filter = if self.overlay == Overlay::Agents {

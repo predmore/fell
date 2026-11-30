@@ -202,6 +202,7 @@ pub enum Follow {
 /// by the panel from the harness's preset; the session only applies it.
 pub type FellMatcher = fn(&ToolCallInfo) -> bool;
 
+#[derive(Clone, Debug)]
 pub struct Session {
     pub account: String,
     pub agent_id: String,

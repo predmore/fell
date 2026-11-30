@@ -13,6 +13,7 @@ use crate::model::agents::Control;
 pub use prompt::{Edit, Mode, Prompt};
 pub use session::{CardOutcome, Chip, Follow, HostState, Item, Notice, Session};
 
+
 /// Cards and scope rows take keys and clicks only after the cursor (or the
 /// pointer) has rested on them this long.
 pub const ARMING: Duration = Duration::from_millis(500);
@@ -69,7 +70,7 @@ pub enum Cursor {
 }
 
 /// What the window must do for a key or an event.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Launch the account's harness.
     Start,
@@ -141,7 +142,7 @@ pub struct Context {
 /// The first-run access rows and the pinned block, in order.
 pub const ACCESS_ROWS: [Control; 4] = Control::SCOPES;
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Panel {
     pub open: bool,
     /// Sessions, one per account, in the order they started.
