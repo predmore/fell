@@ -57,6 +57,8 @@ Fell also vendors `vendor/gpui` (gpui 0.2.2, Apache-2.0, source only) with one c
 
 The MCP server is MIT like the rest of the workspace. It speaks stdio only. Agent tools may search, read threads, list labels, triage, and save drafts for review. Sending mail is not an MCP capability; it always needs explicit UI confirmation (`UserSendConfirmation`). Scopes stay off until a person enables them. `fell-mcp` does not depend on `fell-confirm` and cannot mint a send token. A future network transport would have to bind to `127.0.0.1`, use a token file mode `0600`, and check `Origin`.
 
+`fell-agent` uses the Apache-2.0 `agent-client-protocol` Rust SDK for stable ACP v1 messages and dispatch. Fell owns subprocess launch and connects the SDK to the harness over stdio.
+
 ## WebKitGTK stays on the system
 
 The newsletter view links WebKitGTK dynamically via `wry`. `readelf -d` on `fell` has a `NEEDED` entry for `libwebkit2gtk-4.1.so.0`. The dynamic loader resolves that before `main`, so the distro package is required to launch: `libwebkit2gtk-4.1-0` on Debian/Ubuntu, `webkit2gtk-4.1` on Arch. The crate graph stays MIT/Apache; cargo-deny still rejects LGPL. The tarball and the AppImage do not bundle the library.

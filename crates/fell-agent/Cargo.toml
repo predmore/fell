@@ -1,0 +1,37 @@
+[package]
+name = "fell-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "UI-free ACP harness host for Fell"
+
+[dependencies]
+agent-client-protocol = "5.6"
+async-io = "2"
+async-signal = { version = "0.2", optional = true }
+blocking = { version = "1", optional = true }
+futures = "0.3"
+futures-lite = "2"
+getrandom = "0.4"
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "net", "process"] }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json.workspace = true
+tempfile = "3"
+thiserror.workspace = true
+
+[[bin]]
+# Scripted ACP fixture for integration tests. Fell never launches this in production.
+name = "fell-fake-acp-agent"
+path = "tests/support/fake_agent.rs"
+required-features = ["test-agent"]
+test = false
+
+[features]
+test-agent = ["dep:async-signal", "dep:blocking", "dep:serde"]
+
+[[test]]
+name = "host"
+required-features = ["test-agent"]

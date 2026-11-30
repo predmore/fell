@@ -24,6 +24,7 @@ Fell is a native Proton Mail client. The UI never talks to the network; it reads
 | `fell-confirm` | Sealed `InteractiveUi` (private field, not `Default`). Required to mint a send confirmation. The GPUI app depends on it; `fell-mcp` must not. |
 | `fell` | GPUI application. Opens a Wayland window and paints one message with `fell::render::MessageBody`. Does not own the thread list, keymap, or command palette. Depends on `fell-core` for data, not the other way around. Mints send confirmations. |
 | `fell-mcp` | Stdio MCP server. Search, read threads, list labels, triage, and review drafts. No send tool. Scopes stay off until enabled. |
+| `fell-agent` | UI-free ACP v1 client. Resolves harnesses, owns the subprocess and session, and streams Fell-owned turn, tool, and permission events. |
 
 ## Backends
 

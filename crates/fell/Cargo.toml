@@ -17,6 +17,7 @@ test = false
 required-features = ["bench-store"]
 
 [dependencies]
+fell-agent.workspace = true
 fell-confirm.workspace = true
 fell-core = { workspace = true, features = ["ui-confirm"] }
 fell-render.workspace = true
