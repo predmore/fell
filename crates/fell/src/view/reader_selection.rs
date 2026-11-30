@@ -350,6 +350,12 @@ impl Inbox {
     /// `v`, `V` or `gv`: select text in the focused message from the
     /// keyboard.
     pub(super) fn start_reader_visual(&mut self, start: VisualStart, cx: &mut Context<Self>) {
+        // Selecting text ends a range of conversations as soon as it is
+        // asked for, while it may still wait for the reader: one visual mode
+        // at a time, so `e` during the wait cannot act on a range left
+        // armed. A start that then finds no text has lost the range too;
+        // that is the safer trade.
+        self.session.visual = false;
         self.visual_count = 0;
         self.visual_pending = VisualPending::None;
         self.pending_visual = None;
@@ -369,12 +375,6 @@ impl Inbox {
         let started = self
             .reader_selection
             .start_visual_as(&message.id, viewport, start);
-        // Selecting text ends a range of conversations: one visual mode at
-        // a time, so `e` cannot act on a range left armed. A start still
-        // waiting for its text ends it once it lands.
-        if self.reader_selection.visual().is_some() {
-            self.session.visual = false;
-        }
         // A line the viewport cuts into, or a message scrolled out of view:
         // glide the start into view.
         if started && let Some(line) = self.reader_selection.head_line() {
@@ -394,7 +394,6 @@ impl Inbox {
         // A `v` that waited for its text started on the last frame: glide
         // its line into view, as a motion does.
         if self.reader_selection.take_visual_reveal() {
-            self.session.visual = false;
             if let Some(line) = self.reader_selection.head_line() {
                 self.reveal_reader_line(line);
             }

@@ -19922,6 +19922,36 @@ mod tests {
     }
 
     #[test]
+    fn a_text_selection_waiting_for_its_thread_ends_a_list_range_at_once() {
+        let (mut app, inbox, _) = visual_reader(&["Ships on Monday."]);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                // A range armed, and the thread not open yet: `V` waits.
+                inbox.session.visual = true;
+                inbox.session.anchor_id = inbox.session.cursor_id.clone();
+                inbox.open_thread = None;
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "V");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.pending_visual.is_some(), "the start waits");
+                assert!(!inbox.session.visual, "the range ends at once");
+                // `e` now would act on the conversation, not a range.
+                assert_eq!(
+                    inbox.session.action_targets(),
+                    inbox
+                        .session
+                        .cursor_id
+                        .clone()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn capital_v_in_the_list_still_selects_a_range_of_conversations() {
         let (mut app, inbox, _) = visual_reader(&["Ships on Monday."]);
         inbox

@@ -1289,12 +1289,12 @@ impl State {
             let (first, last) = (a0.min(head), a1.max(head));
             let mut start = self.leaves[first.0].source_line(first.1).start;
             let mut end = self.leaves[last.0].source_line(last.1).end;
-            // One blank line is its hard break, as Vim yanks it.
-            if (first.0, start) == (last.0, end) {
-                let text = &self.leaves[last.0].text;
-                if end < text.len() {
+            // A blank last line is its hard break, as Vim yanks it. At the
+            // end of the text it has none: alone, it takes the one before.
+            if self.leaves[last.0].source_line(last.1).is_empty() {
+                if end < self.leaves[last.0].text.len() {
                     end += 1;
-                } else {
+                } else if (first.0, start) == (last.0, end) {
                     start = start.saturating_sub(1);
                 }
             }

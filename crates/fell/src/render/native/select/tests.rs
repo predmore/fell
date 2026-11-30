@@ -1233,6 +1233,18 @@ fn j_from_a_short_cell_takes_the_next_source_line_of_the_cell_beside_it() {
 }
 
 #[test]
+fn whole_lines_ending_on_a_blank_line_keep_its_break() {
+    for (text, lines, copied) in [("a\n\nb", 1, "a\n\n"), ("a\n\n\nb", 2, "a\n\n\n")] {
+        let (_app, mut window, state) = reader(&format!("<pre>{text}</pre>"));
+        assert_eq!(state.leaf_texts(), [text]);
+        assert!(state.start_visual_as("message", whole(), VisualStart::Line));
+        redraw(&mut window);
+        moved(&mut window, &state, Move::Down, lines);
+        assert_eq!(state.text().as_deref(), Some(copied), "{text:?}");
+    }
+}
+
+#[test]
 fn gv_with_nothing_to_reselect_is_a_miss() {
     let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
     assert!(!state.start_visual_as("message", whole(), VisualStart::Reselect));
