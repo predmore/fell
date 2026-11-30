@@ -7005,7 +7005,7 @@ fn styled_list_item(
     list_row(marker, render_inlines(item, paint.links, colors))
 }
 
-/// Split an explicit break while retaining emphasis on both sides.
+/// Split an explicit break while retaining inline styling on both sides.
 fn split_hard_breaks(
     inlines: &[fell_core::compose::Inline],
 ) -> Option<Vec<Vec<fell_core::compose::Inline>>> {
@@ -7017,6 +7017,20 @@ fn split_hard_breaks(
     for inline in inlines {
         if matches!(inline, Inline::LineBreak) {
             rows.push(Vec::new());
+            continue;
+        }
+        if let Inline::Link { text, href } = inline
+            && text.contains('\n')
+        {
+            for (index, label) in text.split('\n').enumerate() {
+                if index > 0 {
+                    rows.push(Vec::new());
+                }
+                rows.last_mut().unwrap().push(Inline::Link {
+                    text: label.to_owned(),
+                    href: href.clone(),
+                });
+            }
             continue;
         }
         if let Inline::Em(inner) | Inline::Strong(inner) = inline

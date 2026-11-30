@@ -1174,6 +1174,17 @@ mod tests {
     }
 
     #[test]
+    fn an_inactive_link_label_keeps_its_hard_break_and_source_rows() {
+        assert_parsed_rendering_matches_main(
+            "[the\\\nnotes](https://example.com)\n",
+            0,
+            None,
+            &[],
+            &["compose-styled-source-0", "compose-styled-source-1"],
+        );
+    }
+
+    #[test]
     fn inactive_quotes_keep_reflow_and_lists_in_the_shared_layout() {
         assert_parsed_rendering_matches_main(
             "> A first paragraph long enough to wrap in a narrow window.\n> Its continuation stays in flow.\n>\n> The second paragraph comes before the list.\n> 3. Check the route.\n> 4. Confirm the date.\n",

@@ -69,6 +69,7 @@ impl Inline {
         match self {
             Self::LineBreak => true,
             Self::Em(inner) | Self::Strong(inner) => inner.iter().any(Self::has_line_break),
+            Self::Link { text, .. } => text.contains('\n'),
             _ => false,
         }
     }
@@ -480,7 +481,7 @@ pub fn html_to_doc(html: &str) -> StyledDoc {
                 let href = attr(tag, "href").unwrap_or_default();
                 let (inner, next) = take_until(&cleaned, index, "a");
                 paragraph.push(Inline::Link {
-                    text: decode_entities(&strip_tags(inner)),
+                    text: decode_entities(&strip_tags(inner)).replace('\n', " "),
                     href,
                 });
                 index = next;
@@ -924,7 +925,7 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
         {
             flush(&mut buf, &mut out);
             out.push(Inline::Image {
-                alt: alt.to_string(),
+                alt: label_with_breaks(alt, " "),
                 src: src.to_string(),
             });
             index += end;
@@ -935,7 +936,7 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
         {
             flush(&mut buf, &mut out);
             out.push(Inline::Link {
-                text: label.to_string(),
+                text: label_with_breaks(label, "\n"),
                 href: href.to_string(),
             });
             index += end;
@@ -951,6 +952,20 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
     out
 }
 
+/// Paragraph joining leaves an explicit break as a newline. Strip its
+/// marker inside labels, keeping the break only where text can render it.
+fn label_with_breaks(label: &str, separator: &str) -> String {
+    let mut label = label;
+    let mut text = String::new();
+    while let Some((line, rest)) = label.split_once('\n') {
+        text.push_str(hard_break_prefix(line).unwrap_or(line));
+        text.push_str(separator);
+        label = rest;
+    }
+    text.push_str(label);
+    text
+}
+
 fn image_at(text: &str) -> Option<(&str, &str, usize)> {
     if !text.starts_with("![") {
         return None;
@@ -959,11 +974,8 @@ fn image_at(text: &str) -> Option<(&str, &str, usize)> {
     let src_start = 2 + alt_end + 2;
     let src_end = text[src_start..].find(')')?;
     let end = src_start + src_end + 1;
-    Some((
-        &text[2..2 + alt_end],
-        &text[src_start..src_start + src_end],
-        end,
-    ))
+    let src = &text[src_start..src_start + src_end];
+    (!src.contains('\n')).then_some((&text[2..2 + alt_end], src, end))
 }
 
 fn link_at(text: &str) -> Option<(&str, &str, usize)> {
@@ -974,11 +986,8 @@ fn link_at(text: &str) -> Option<(&str, &str, usize)> {
     let href_start = 1 + label_end + 2;
     let href_end = text[href_start..].find(')')?;
     let end = href_start + href_end + 1;
-    Some((
-        &text[1..1 + label_end],
-        &text[href_start..href_start + href_end],
-        end,
-    ))
+    let href = &text[href_start..href_start + href_end];
+    (!href.contains('\n')).then_some((&text[1..1 + label_end], href, end))
 }
 
 pub fn is_heading(line: &str) -> bool {
@@ -1129,14 +1138,14 @@ fn inlines_html(inlines: &[Inline]) -> String {
                 escape(text)
             ),
             Inline::Link { text, href } => {
+                let label = escape(text).replace('\n', "<br>");
                 if is_link_url(href) {
                     format!(
-                        "<a href=\"{}\" style=\"color:#1a56db\">{}</a>",
+                        "<a href=\"{}\" style=\"color:#1a56db\">{label}</a>",
                         escape(href),
-                        escape(text)
                     )
                 } else {
-                    escape(text)
+                    label
                 }
             }
             Inline::Image { alt, src } => image_html(alt, src),
@@ -1384,6 +1393,28 @@ mod tests {
         let html = doc_to_html(&doc);
         assert!(!html.contains("<br>"));
         assert!(html.contains("code\\ continuation</code>"));
+    }
+
+    #[test]
+    fn outgoing_html_keeps_link_label_breaks_out_of_attributes() {
+        for marker in ["  ", "\\"] {
+            let body = format!("[the{marker}\nnotes](https://example.com)\n");
+            let html = doc_to_html(&markdown_to_doc(&body));
+            assert!(html.contains(
+                "<a href=\"https://example.com\" style=\"color:#1a56db\">the<br>notes</a>"
+            ));
+
+            let body = format!("![the{marker}\nnotes](./chart.png)\n");
+            let html = doc_to_html(&markdown_to_doc(&body));
+            assert!(html.contains("src=\"cid:chart.png\" alt=\"the notes\""));
+
+            let body = format!(
+                "[notes](https://example.com/a{marker}\nb)\n\n![chart](./a{marker}\nb.png)\n"
+            );
+            let html = doc_to_html(&markdown_to_doc(&body));
+            assert!(html.contains("[notes](https://example.com/a<br>b)"));
+            assert!(html.contains("![chart](./a<br>b.png)"));
+        }
     }
 
     #[test]
