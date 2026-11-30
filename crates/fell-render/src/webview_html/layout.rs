@@ -689,6 +689,7 @@ struct StyleRule {
     uncertain: bool,
     conditional: bool,
     has_layout: bool,
+    affects_visibility: bool,
     order: usize,
 }
 
@@ -802,6 +803,9 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
         let has_layout = declarations
             .as_ref()
             .map_or(true, |rules| rules.iter().any(|rule| !neutral(rule)));
+        let affects_visibility = declarations
+            .as_ref()
+            .map_or(true, |rules| rules.iter().any(affects_visibility));
         let declarations = declarations.unwrap_or_default();
         let invalid_selector = selectors
             .iter()
@@ -818,6 +822,7 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
                 uncertain,
                 conditional: self.uncertain || invalid_selector,
                 has_layout,
+                affects_visibility,
                 order: self.styles.order,
             };
             match key {
@@ -895,6 +900,14 @@ impl LayoutStyles {
         self.cascade(node, None).0
     }
 
+    pub(crate) fn visibility_declarations(
+        &self,
+        node: scraper::ElementRef<'_>,
+    ) -> (Vec<Declaration>, bool) {
+        let (declarations, _, uncertain) = self.cascade(node, None);
+        (declarations, uncertain)
+    }
+
     fn has_body_spacing(&self, body: scraper::ElementRef<'_>) -> bool {
         let has_spacing = |declarations: &[Declaration]| {
             declarations.iter().any(|rule| is_body_spacing(&rule.name))
@@ -912,7 +925,7 @@ impl LayoutStyles {
         &self,
         node: scraper::ElementRef<'_>,
         width: Option<(i32, i32)>,
-    ) -> (Vec<Declaration>, bool) {
+    ) -> (Vec<Declaration>, bool, bool) {
         let element = node.value();
         let keys = std::iter::once(SelectorAtom::Tag(element.name().into()))
             .chain(element.id().map(|id| SelectorAtom::Id(id.into())))
@@ -927,6 +940,7 @@ impl LayoutStyles {
             .chain(&self.unindexed);
         let mut author = Vec::new();
         let mut incomplete = self.incomplete;
+        let mut visibility_uncertain = self.incomplete;
         for rule in candidates.filter(|rule| rule.selector.matches(node)) {
             let applies = rule
                 .media
@@ -943,11 +957,9 @@ impl LayoutStyles {
             if applies == Applicability::No {
                 continue;
             }
-            incomplete |= rule.has_layout
-                && (rule.uncertain
-                    || rule.conditional
-                    || applies == Applicability::Uncertain
-                    || matches!(rule.selector, Selector::Complex(Err(_))));
+            let conditional = rule.conditional || applies == Applicability::Uncertain;
+            incomplete |= rule.has_layout && (rule.uncertain || conditional);
+            visibility_uncertain |= rule.affects_visibility && conditional;
             if applies == Applicability::Yes
                 && matches!(
                     rule.selector,
@@ -970,14 +982,32 @@ impl LayoutStyles {
                 Ok(inline) => inline,
                 Err(_) => {
                     incomplete = true;
+                    visibility_uncertain = true;
                     html::style_declarations(element)
                 }
             }
         });
         incomplete |= inline.iter().any(|rule| !can_model(rule));
         declarations.extend(inline);
-        (declarations, incomplete)
+        (declarations, incomplete, visibility_uncertain)
     }
+}
+
+fn affects_visibility(declaration: &Declaration) -> bool {
+    matches!(
+        declaration.name.as_str(),
+        "all"
+            | "display"
+            | "visibility"
+            | "font"
+            | "font-size"
+            | "height"
+            | "min-height"
+            | "max-height"
+            | "overflow"
+            | "overflow-x"
+            | "overflow-y"
+    )
 }
 
 fn can_model(declaration: &Declaration) -> bool {
@@ -1833,7 +1863,7 @@ impl Layout {
         {
             return None;
         }
-        let (style, incomplete) = styles.cascade(scraper::ElementRef::wrap(node)?, width);
+        let (style, incomplete, _) = styles.cascade(scraper::ElementRef::wrap(node)?, width);
         let uncertain = inherited_uncertainty || incomplete;
         let display = html::declared_value(&style, "display");
         if !uncertain

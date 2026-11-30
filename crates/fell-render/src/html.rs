@@ -310,8 +310,9 @@ fn plain_paragraphs(body: &str, blocks: &mut Vec<Block>) {
 }
 
 fn native_blocks(mut dom: Html, depth: u32) -> Vec<Block> {
-    prune_hidden(&mut dom);
-    separate_flex_items(&mut dom);
+    let styles = crate::webview_html::LayoutStyles::from_document(&dom);
+    prune_hidden(&mut dom, &styles);
+    separate_flex_items(&mut dom, &styles);
     dom.tree
         .root()
         .children()
@@ -319,8 +320,7 @@ fn native_blocks(mut dom: Html, depth: u32) -> Vec<Block> {
         .map_or_else(Vec::new, |root| children_of(root, depth))
 }
 
-fn separate_flex_items(dom: &mut Html) {
-    let styles = crate::webview_html::LayoutStyles::from_document(dom);
+fn separate_flex_items(dom: &mut Html, styles: &crate::webview_html::LayoutStyles) {
     let separators: Vec<_> = dom
         .root_element()
         .descendants()
@@ -2432,15 +2432,28 @@ pub(crate) fn is_zero_length(value: &str) -> bool {
 /// Prune once before the native walk, including text used by code blocks
 /// and the depth fallback. Zero font size hides inherited text but can
 /// leave images and explicitly sized descendants visible.
-pub(crate) fn prune_hidden(dom: &mut Html) {
-    let mut todo = vec![(*dom.root_element(), false)];
+pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutStyles) {
+    let mut todo = vec![(*dom.root_element(), false, false)];
     let mut remove = Vec::new();
-    while let Some((node, inherited_zero)) = todo.pop() {
+    while let Some((node, inherited_zero, inherited_hidden)) = todo.pop() {
         match node.value() {
             Node::Element(element) => {
-                let style = style_declarations(element);
-                let zero = has_zero_font_size(element, &style, inherited_zero);
-                if is_hidden(element, &style) || (zero && element.name() == "br") {
+                let (style, uncertain) =
+                    styles.visibility_declarations(scraper::ElementRef::wrap(node).unwrap());
+                let zero = !uncertain && has_zero_font_size(element, &style, inherited_zero);
+                let hidden = !uncertain
+                    && declared_value(&style, "all").is_none()
+                    && match declared_value(&style, "visibility") {
+                        Some("hidden") => true,
+                        None | Some("inherit" | "unset") => inherited_hidden,
+                        Some(_) => false,
+                    };
+                let removed = !uncertain
+                    && (hidden_display(element, &style)
+                        || zero_clipped_box(element, &style)
+                        || (zero || hidden) && element.name() == "br"
+                        || hidden && matches!(element.name(), "img" | "hr" | "iframe"));
+                if removed {
                     if matches!(element.name(), "td" | "th") {
                         // The table reader keeps an empty slot for hidden cells.
                         remove.extend(node.children().map(|child| child.id()));
@@ -2448,11 +2461,11 @@ pub(crate) fn prune_hidden(dom: &mut Html) {
                         remove.push(node.id());
                     }
                 } else if element.name() != "iframe" {
-                    // Iframe fallback is raw HTML and is pruned after parsing it.
-                    todo.extend(node.children().map(|child| (child, zero)));
+                    // Visibility is inherited, but a child can make itself visible.
+                    todo.extend(node.children().map(|child| (child, zero, hidden)));
                 }
             }
-            Node::Text(_) if inherited_zero => remove.push(node.id()),
+            Node::Text(_) if inherited_zero || inherited_hidden => remove.push(node.id()),
             _ => {}
         }
     }
@@ -2461,20 +2474,33 @@ pub(crate) fn prune_hidden(dom: &mut Html) {
     }
 }
 
-pub(crate) fn is_hidden(element: &scraper::node::Element, style: &[Declaration]) -> bool {
-    is_hidden_from_layout(element, style) || declared_value(style, "visibility") == Some("hidden")
-}
-
-pub(crate) fn is_hidden_from_layout(
-    element: &scraper::node::Element,
-    style: &[Declaration],
-) -> bool {
+fn hidden_display(element: &scraper::node::Element, style: &[Declaration]) -> bool {
     // mso-hide is Outlook-specific. Its ordinary HTML fallback is visible here.
     let display = declared_value(style, "display");
-    (element.attr("hidden").is_some() && display.is_none())
-        || display == Some("none")
-        || (declared_value(style, "max-height").is_some_and(is_zero_length)
-            && clips_vertical_overflow(style))
+    let all = declared_value(style, "all");
+    all.is_none()
+        && (display == Some("none") || (element.attr("hidden").is_some() && display.is_none()))
+}
+
+fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> bool {
+    if !clips_vertical_overflow(style)
+        || declared_value(style, "min-height").is_some_and(|value| !is_zero_length(value))
+        || declared_value(style, "all").is_some()
+    {
+        return false;
+    }
+    if declared_value(style, "max-height").is_some_and(is_zero_length) {
+        return true;
+    }
+    let block = match declared_value(style, "display") {
+        Some(
+            "block" | "flow-root" | "inline-block" | "flex" | "inline-flex" | "grid"
+            | "inline-grid" | "block flex" | "inline flex",
+        ) => true,
+        None => is_block_tag(element.name()) && !matches!(element.name(), "table" | "tr"),
+        _ => false,
+    };
+    block && declared_value(style, "height").is_some_and(is_zero_length)
 }
 
 pub(crate) fn clips_vertical_overflow(style: &[Declaration]) -> bool {
@@ -2497,7 +2523,11 @@ pub(crate) fn has_zero_font_size(
     style: &[Declaration],
     inherited: bool,
 ) -> bool {
-    let Some(size) = declared_value(style, "font-size") else {
+    let font = style
+        .iter()
+        .filter(|declaration| matches!(declaration.name.as_str(), "font" | "font-size"))
+        .max_by_key(|declaration| declaration.important);
+    let Some(font) = font else {
         // Legacy HTML can set an absolute font size without a style.
         let absolute = element.name() == "font"
             && element
@@ -2505,6 +2535,10 @@ pub(crate) fn has_zero_font_size(
                 .is_some_and(|size| matches!(size.trim(), "1" | "2" | "3" | "4" | "5" | "6" | "7"));
         return inherited && !absolute;
     };
+    if font.name == "font" || declared_value(style, "all").is_some() {
+        return false;
+    }
+    let size = font.value.as_str();
     is_zero_length(size)
         || (inherited
             && (matches!(size, "inherit" | "unset" | "smaller" | "larger")
@@ -2840,6 +2874,44 @@ mod tests {
         assert!(text.contains("THE LAKESIDE DISPATCH No. 42"), "{text}");
         assert!(text.contains("First Second"), "{text}");
         assert!(text.contains("unbreakable"), "{text}");
+    }
+
+    #[test]
+    fn stylesheet_pruning_keeps_conditionally_visible_mail() {
+        let html = concat!(
+            "<style>.preheader {display:none}.mobile {display:none}",
+            "@media (max-width: 540px) {.mobile {display:block}.height{min-height:1em}}",
+            "@media (prefers-color-scheme: dark) {.dark {visibility:visible}}",
+            ".concealed {visibility:hidden}.shown {visibility:visible}",
+            ".height, .clip {height:0;overflow:hidden}",
+            ".protected {max-height:0;min-height:2em;overflow:hidden}",
+            ".zero {font-size:0}.reset {font:16px serif}</style>",
+            "<div class=preheader>Discard preheader</div>",
+            "<p class=mobile>Keep mobile</p><p class='dark concealed'>Keep dark</p>",
+            "<div class=height>Keep responsive height</div>",
+            "<div class=protected>Keep minimum height</div>",
+            "<div class=clip>Discard clipped block</div><span class=clip>Keep inline</span>",
+            "<div class=concealed>Discard concealed <span class=shown>Keep child</span></div>",
+            "<div class=zero>Discard zero <span class=reset>Keep resized</span></div>",
+            "<p>Keep main</p>",
+        );
+        let renderer = html_to_document(html).plain_text();
+        let reply = crate::quote::quote_source_html(html).unwrap();
+        for output in [renderer, reply] {
+            assert!(!output.contains("Discard"), "{output}");
+            for visible in [
+                "mobile",
+                "dark",
+                "responsive height",
+                "minimum height",
+                "inline",
+                "child",
+                "resized",
+                "main",
+            ] {
+                assert!(output.contains(&format!("Keep {visible}")), "{output}");
+            }
+        }
     }
 
     #[test]
