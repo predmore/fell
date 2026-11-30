@@ -910,7 +910,9 @@ mod tests {
     #[test]
     fn tools_list_records_the_grant_it_served() {
         let (mut session, _) = session_with(AgentGrant::DISABLED, "bot");
+        // `init` sends `notifications/initialized`: the watcher is live.
         init(&mut session);
+        assert!(session.client_ready);
         let read = AgentGrant::enabled(true, false, false);
         session
             .store
@@ -919,6 +921,7 @@ mod tests {
         // The client lists tools before the watcher polls: that list already
         // told it about Read, so the poll has nothing new to announce.
         assert!(!tool_names(&mut session).is_empty());
+        assert_eq!(session.last_grant, Some(read));
         assert!(!session.grant_changed());
         // Read on and off again between polls: what the client was last
         // told (Read) differs, so the revocation is announced.
