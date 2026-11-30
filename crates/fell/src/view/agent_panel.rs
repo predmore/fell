@@ -1709,9 +1709,16 @@ fn render_item(
                     .child(div().text_color(rgb(theme.dimmed)).child(mark))
                     .child(entry.content.clone())
             })),
-        Item::Permission(card) => {
-            permission_card(theme, card, ix, cursor, arrived, entity, rest, measure)
-        }
+        Item::Permission(card) => permission_card(
+            theme,
+            card,
+            ix,
+            cursor,
+            arrived,
+            entity,
+            rest,
+            (measure, server),
+        ),
         Item::Notice(notice) => notice_line(theme, notice, label),
         Item::Access => access_rows(theme, Some(ix), cursor, grant, label, entity),
     };
@@ -1863,7 +1870,7 @@ fn permission_card(
     arrived: Option<Instant>,
     entity: &Entity<Inbox>,
     rest: &Rest,
-    measure: f32,
+    (measure, server): (f32, &str),
 ) -> gpui::Div {
     let rest_key = format!("card:{}", card.id.0);
     if let Some(outcome) = &card.outcome {
@@ -1936,17 +1943,15 @@ fn permission_card(
                 .flex_wrap()
                 .gap_x(px(8.))
                 .gap_y(px(2.))
-                .child(
-                    div()
-                        .text_color(rgb(tone))
-                        .child(if looks_like_fell(&card.call) {
-                            // Named like Fell's own tool, but not matched exactly:
-                            // say so, rather than "outside Fell" or nothing.
-                            "Can't confirm this is Fell"
-                        } else {
-                            "Outside Fell"
-                        }),
-                )
+                .child(div().text_color(rgb(tone)).child(
+                    if names_fell_server(&card.call, server) {
+                        // Named like Fell's own tool, but not matched exactly:
+                        // say so, rather than "outside Fell" or nothing.
+                        "Can't confirm this is Fell"
+                    } else {
+                        "Outside Fell"
+                    },
+                ))
                 .child(
                     div()
                         .text_color(rgb(theme.dimmed))
@@ -2030,13 +2035,17 @@ fn permission_card(
         .child(body)
 }
 
-/// A call that presents itself as one of Fell's tools.
-fn looks_like_fell(call: &ToolCallInfo) -> bool {
-    call.mcp_tool
-        .as_ref()
-        .is_some_and(|mcp| mcp.server.to_lowercase().starts_with("fell"))
-        || call.title.starts_with("mcp__fell")
-        || call.title.to_lowercase().starts_with("fell")
+/// A card for a call that names this session's own fell-mcp server (only
+/// Fell and the harness know the name), but through an adapter whose naming
+/// Fell hasn't verified. Anything else, a server merely called `fell`
+/// included, is plainly outside Fell.
+fn names_fell_server(call: &ToolCallInfo, server: &str) -> bool {
+    !server.is_empty()
+        && (call
+            .mcp_tool
+            .as_ref()
+            .is_some_and(|mcp| mcp.server == server)
+            || call.title.contains(server))
 }
 
 /// `text` cut to about `room` px of UI text with a trailing "…" (GPUI only
@@ -2612,6 +2621,18 @@ mod tests {
             }),
             truncated: false,
         }
+    }
+
+    #[test]
+    fn only_this_sessions_server_reads_as_possibly_fell() {
+        let server = "fell_0123456789abcdef";
+        assert!(names_fell_server(&call(server, "archive"), server));
+        // A server merely named like Fell's is plainly outside Fell.
+        assert!(!names_fell_server(&call("fell", "archive"), server));
+        let mut titled = call("other", "x");
+        titled.title = "fell: search".into();
+        assert!(!names_fell_server(&titled, server));
+        assert!(!names_fell_server(&call(server, "archive"), ""));
     }
 
     #[test]
