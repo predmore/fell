@@ -19837,6 +19837,21 @@ mod tests {
         }
     }
 
+    /// Forget where the last selection ended, so `v` starts on the first
+    /// line in view again.
+    fn forget_reader_cursor(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+    ) {
+        inbox
+            .update(app, |inbox, _, _| inbox.reader_selection.reset())
+            .unwrap();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        handle
+            .update(app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+    }
+
     fn clipboard_text(app: &gpui::TestAppContext) -> Option<String> {
         app.read_from_clipboard()
             .and_then(|clipboard| clipboard.text())
@@ -19855,11 +19870,13 @@ mod tests {
             Some("First line here\nSecond line")
         );
         // `Y` copies the selection's whole lines; `$` keeps to line ends.
+        forget_reader_cursor(&mut app, inbox);
         type_reader_keys(&mut app, inbox, "vwY");
         assert_eq!(clipboard_text(&app).as_deref(), Some("First line here"));
         // `gv` brings back the characters `Y` copied whole lines of.
         type_reader_keys(&mut app, inbox, "gvy");
         assert_eq!(clipboard_text(&app).as_deref(), Some("First l"));
+        forget_reader_cursor(&mut app, inbox);
         type_reader_keys(&mut app, inbox, "v$jy");
         assert_eq!(
             clipboard_text(&app).as_deref(),
@@ -19982,18 +19999,23 @@ mod tests {
         // `2fo`: the second "o".
         type_reader_keys(&mut app, inbox, "oy");
         assert_eq!(clipboard_text(&app).as_deref(), Some("Ships (on Mo"));
+        forget_reader_cursor(&mut app, inbox);
         type_reader_keys(&mut app, inbox, "vt(;y");
         assert_eq!(clipboard_text(&app).as_deref(), Some("Ships "));
+        forget_reader_cursor(&mut app, inbox);
         type_reader_keys(&mut app, inbox, "v%y");
         assert_eq!(clipboard_text(&app).as_deref(), Some("Ships (on Monday)"));
+        forget_reader_cursor(&mut app, inbox);
         type_reader_keys(&mut app, inbox, "v)y");
         assert_eq!(
             clipboard_text(&app).as_deref(),
             Some("Ships (on Monday) from the harbour. T")
         );
+        forget_reader_cursor(&mut app, inbox);
         type_reader_keys(&mut app, inbox, "v3Wgey");
         assert_eq!(clipboard_text(&app).as_deref(), Some("Ships (on Monday)"));
         // A find takes Space before the leader does.
+        forget_reader_cursor(&mut app, inbox);
         type_reader_keys(&mut app, inbox, "vf y");
         assert_eq!(clipboard_text(&app).as_deref(), Some("Ships "));
         // In visual mode `f` finds; it does not forward the message.
@@ -20142,6 +20164,43 @@ mod tests {
             })
             .unwrap();
         assert!(first_top >= gpui::px(-1.), "{first_top:?}");
+    }
+
+    #[test]
+    fn reader_visual_text_objects_through_the_keymap() {
+        let (mut app, inbox, _) = visual_reader(&[
+            "(on Monday) said \"bring lanterns\" now. Then lunch.",
+            "Second paragraph here.",
+        ]);
+        type_reader_keys(&mut app, inbox, "va");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.visual_pending.label(), "a");
+            })
+            .unwrap();
+        type_reader_keys(&mut app, inbox, "(y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("(on Monday)"));
+        type_reader_keys(&mut app, inbox, "vi(y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("on Monday"));
+        type_reader_keys(&mut app, inbox, "vi\"y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("bring lanterns"));
+        type_reader_keys(&mut app, inbox, "va\"y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("\"bring lanterns\" "));
+        // `v` starts where `y` left the cursor, at the selection's start
+        // as in Vim: on the opening quote.
+        type_reader_keys(&mut app, inbox, "v2iwy");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("\"bring"));
+        type_reader_keys(&mut app, inbox, "visy");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("(on Monday) said \"bring lanterns\" now.")
+        );
+        // `ip` selects whole lines; `y` copies the paragraph.
+        type_reader_keys(&mut app, inbox, "vipy");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("(on Monday) said \"bring lanterns\" now. Then lunch.")
+        );
     }
 
     #[test]
