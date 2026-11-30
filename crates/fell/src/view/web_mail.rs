@@ -25,6 +25,7 @@ use crate::render::webview::{self, RenderError, Snapshot, WebOutput, WebRequest}
 use crate::scroll_anchor::ScrollAnchor;
 use crate::settings::ReadingDefaults;
 
+mod image_downloads;
 mod native_images;
 
 const CACHE_SIZE: usize = 12;
@@ -55,6 +56,7 @@ pub(super) struct Reader {
     pub preferences: HashMap<String, (Option<bool>, bool)>,
     allowed_once: HashMap<String, (Option<String>, Weak<WebMail>)>,
     show_web_for: HashMap<String, Weak<WebMail>>,
+    image_downloads: image_downloads::Downloads,
     native_images: native_images::Downloads,
     image_feedback: Option<ImageFeedback>,
     show_native_for: HashSet<String>,
@@ -1215,7 +1217,15 @@ impl Reader {
 
     pub(super) fn close_thread(&mut self) {
         self.image_feedback = None;
+        self.image_downloads.cancel_unshown(|_| false);
         self.native_images.cancel();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.key.images)
+        {
+            self.pending = None;
+        }
         self.show_native_for.clear();
         self.wide_for.clear();
         self.pans.clear();
@@ -1407,6 +1417,7 @@ impl Reader {
     }
 
     fn evict_sender(&mut self, sender: &str, cx: &mut Context<Inbox>) {
+        self.image_downloads.revoke(sender);
         self.native_images.evict_sender(sender, cx);
         if self.pending.as_ref().is_some_and(|pending| {
             pending.key.images && pending.key.sender.as_deref() == Some(sender)
@@ -1428,6 +1439,7 @@ impl Reader {
 
     fn retry_images(&mut self, id: &str, images: bool) {
         if images {
+            self.image_downloads.retry(id);
             self.native_images.retry(id);
         }
         self.cache.retain(|cached| {
@@ -1465,6 +1477,7 @@ impl Reader {
 
     pub(super) fn stop(&mut self) {
         self.image_feedback = None;
+        self.image_downloads.cancel_unshown(|_| false);
         self.native_images.cancel();
         self.pending = None;
         self.shown.clear();
@@ -1560,6 +1573,7 @@ impl Reader {
     }
 
     pub(super) fn release(&mut self, app: &mut gpui::App) {
+        self.image_downloads = Default::default();
         self.native_images.release(app);
         self.pending.take();
         self.shown.clear();
@@ -1595,7 +1609,7 @@ impl Reader {
         self.pending = None;
         let allowed = Arc::new(AtomicBool::new(key.images));
         let permission = allowed.clone();
-        let reuse = self.native_images.rasters_for(&key);
+        let download = self.image_downloads.job(&key);
         let fetch = key.clone();
         let install = key.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -1614,14 +1628,15 @@ impl Reader {
             }
             let (html, image_failure) = cx
                 .background_spawn(async move {
-                    if fetch.images {
+                    if let Some(download) = download {
                         let (html, result) = remote_images::inline_page(
                             &fetch.mail,
                             fetch.scheme,
                             fetch.text.as_ref(),
-                            reuse.as_deref(),
+                            &download,
                             || permission.load(Ordering::Acquire),
-                        );
+                        )
+                        .await;
                         (html, result.err())
                     } else {
                         (
@@ -1697,6 +1712,8 @@ impl Reader {
         cx: &mut Context<Inbox>,
     ) {
         self.shown.clear();
+        self.image_downloads.cancel_unshown(|_| false);
+        self.native_images.cancel();
         let width = width.round().clamp(1., 1600.) as i32;
         let key = message
             .and_then(|message| self.snapshot_key(message, theme, width))
@@ -2210,10 +2227,19 @@ impl Reader {
             if let Some((_, _, key, urls)) = native_requests
                 .iter()
                 .find(|(_, visible, key, _)| *visible && self.native_images.needs_download(key))
+                && let Some(download) = self.image_downloads.job(key)
             {
-                self.native_images.request(key, urls, cx);
+                self.native_images.request(key, urls, download, cx);
             }
         }
+        self.image_downloads.cancel_unshown(|message| {
+            self.shown.get(&message.id).is_some_and(|shown| {
+                shown.image_consent
+                    && shown.sender == message.sender
+                    && Weak::ptr_eq(&shown.mail, &message.mail)
+            })
+        });
+        self.image_downloads.prune();
         self.native_images.prune(cx);
         // Keep a one-time snapshot eligible for reuse while its card is native.
         keys.extend(native_keys);
@@ -2983,6 +3009,17 @@ fn prompt_layer(
 mod tests {
     use super::*;
 
+    fn malformed_native_image() -> remote_images::UnavailableImages {
+        let download: Arc<remote_images::Download> = Arc::default();
+        let (_, failure) = futures::executor::block_on(remote_images::native_page(
+            &["not a URL".into()],
+            Default::default(),
+            &download.job(),
+            || true,
+        ));
+        failure.expect("malformed image URL was rejected")
+    }
+
     #[test]
     fn a_search_preview_refresh_keeps_the_current_web_request_only() {
         use gpui::VisualTestContext;
@@ -3649,12 +3686,10 @@ mod tests {
             );
 
             // A malformed URL produces a retryable failure before any fetch.
-            let (_, _, failure) =
-                remote_images::native_page(&["not a URL".into()], Default::default(), || true);
             shown.prompt = Some(Prompt::NativeUnavailable {
                 verified: true,
                 always: false,
-                failure: failure.expect("malformed image URL was rejected"),
+                failure: malformed_native_image(),
                 retried: false,
             });
             frames.insert("newer".into(), shown.frame(now));
@@ -3689,8 +3724,6 @@ mod tests {
                 .unwrap()
                 .banner_visible
                 .set(Some(false));
-            let (_, _, failure) =
-                remote_images::native_page(&["not a URL".into()], Default::default(), || true);
             let mut shown = Shown::new(
                 Weak::new(),
                 None,
@@ -3699,7 +3732,7 @@ mod tests {
                 Some(Prompt::NativeUnavailable {
                     verified: true,
                     always: false,
-                    failure: failure.expect("malformed image URL was rejected"),
+                    failure: malformed_native_image(),
                     retried: false,
                 }),
             );
@@ -3885,7 +3918,7 @@ mod tests {
     }
 
     #[test]
-    fn revoking_loaded_native_images_before_switching_to_web_drops_the_rasters() {
+    fn downloads_share_only_the_consented_body_and_revoke_replaces_the_cache() {
         super::super::tests::with_pending_inbox(|inbox, cx| {
             split_view(inbox);
             let key = |inbox: &Inbox| {
@@ -3895,41 +3928,36 @@ mod tests {
                 };
                 inbox.web_mail.key(message, body, &inbox.theme, 500, false)
             };
+            assert!(inbox.web_mail.image_downloads.job(&key(inbox)).is_none());
             inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
             let allowed = key(inbox);
-            inbox
-                .web_mail
-                .native_images
-                .install_test_pictures(&allowed, Default::default());
-            let downloads = &inbox.web_mail.native_images;
-            let rasters = downloads.rasters_for(&allowed).unwrap();
-            assert!(
-                downloads
-                    .rasters_for(&Key {
-                        images: false,
-                        ..allowed.clone()
-                    })
-                    .is_none()
-            );
-            assert!(
-                downloads
-                    .rasters_for(&Key {
-                        mail: Arc::new(WebMail::prepare("<img src='https://example.test/image'>")),
-                        ..allowed.clone()
-                    })
-                    .is_none()
-            );
-            assert!(
-                Reader::default()
-                    .native_images
-                    .rasters_for(&allowed)
-                    .is_none()
-            );
-            let retained = Arc::downgrade(&rasters);
-            drop(rasters);
+            let downloads = &mut inbox.web_mail.image_downloads;
+            let native = downloads.job(&allowed).unwrap();
+            let web = downloads
+                .job(&Key {
+                    width: 450,
+                    ..allowed.clone()
+                })
+                .unwrap();
+            assert!(native.shares_cache(&web));
+            let other = downloads
+                .job(&Key {
+                    mail: Arc::new(WebMail::prepare("<img src='https://example.test/image'>")),
+                    ..allowed.clone()
+                })
+                .unwrap();
+            assert!(!native.shares_cache(&other));
+            let other_account = Reader::default().image_downloads.job(&allowed).unwrap();
+            assert!(!native.shares_cache(&other_account));
+
+            inbox.web_mail.close_thread();
+            assert!(!native.active());
+            let reopened = inbox.web_mail.image_downloads.job(&allowed).unwrap();
+            assert!(reopened.active());
+            assert!(reopened.shares_cache(&native));
 
             inbox.html_reading_action("newer", Action::BlockSenderImages, cx);
-            assert!(retained.upgrade().is_none());
+            assert!(!reopened.active());
             inbox.html_reading_action("newer", Action::ToggleWebView, cx);
             let blocked = key(inbox);
             assert!(!blocked.images);
@@ -3937,14 +3965,9 @@ mod tests {
             let pending = inbox.web_mail.pending.as_ref().unwrap();
             assert!(!pending.allowed.load(Ordering::Acquire));
             inbox.html_reading_action("newer", Action::AllowMessageImages, cx);
-            assert!(key(inbox).images);
-            assert!(
-                inbox
-                    .web_mail
-                    .native_images
-                    .rasters_for(&key(inbox))
-                    .is_none()
-            );
+            let fresh = inbox.web_mail.image_downloads.job(&key(inbox)).unwrap();
+            assert!(fresh.active());
+            assert!(!fresh.shares_cache(&reopened));
         });
     }
 
@@ -5552,12 +5575,10 @@ mod tests {
             assert!(reader.image_notice(session, &mut frames, now, cx).is_none());
             assert!(frames[&id].prompt.as_ref().unwrap().raster_limited);
 
-            let (_, _, failure) =
-                remote_images::native_page(&["not a URL".into()], Default::default(), || true);
             reader.shown.get_mut(&id).unwrap().prompt = Some(Prompt::NativeUnavailable {
                 verified: false,
                 always: false,
-                failure: failure.expect("malformed image URL was rejected"),
+                failure: malformed_native_image(),
                 retried: false,
             });
             inbox.html_reading_action(&id, Action::AllowMessageImages, cx);

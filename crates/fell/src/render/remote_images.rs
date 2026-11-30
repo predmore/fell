@@ -2,10 +2,12 @@
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::{ErrorKind, Read};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use futures::lock::Mutex;
 use ureq::unversioned::{
     resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
     transport::{DefaultConnector, NextTimeout},
@@ -14,6 +16,7 @@ use url::Url;
 
 const IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const PAGE_BYTES: usize = 12 * 1024 * 1024;
+const PAGE_SOURCES: usize = 256;
 // Allow at least one Base64 group after the longest supported MIME prefix.
 const MIN_DATA_URI_BYTES: usize = "data:image/jpeg;base64,AAAA".len();
 const FETCH_TIME: Duration = Duration::from_secs(3);
@@ -121,32 +124,151 @@ impl UnavailableImages {
     }
 }
 
-/// Compressed originals of the images the native reader successfully decoded.
-/// Their owner ties them to one message and discards them on revocation.
-#[derive(Clone, Default)]
-pub(crate) struct RasterCache {
-    rasters: HashMap<String, (&'static str, Arc<[u8]>)>,
+/// One message's bounded downloads. The UI only changes the generation;
+/// background jobs wait asynchronously for earlier work on the same mail.
+#[derive(Default)]
+pub(crate) struct Download {
+    cache: Mutex<RasterCache>,
+    generation: AtomicUsize,
+    retry: AtomicUsize,
+}
+
+impl Download {
+    pub(crate) fn job(self: &Arc<Self>) -> DownloadJob {
+        DownloadJob {
+            download: Arc::clone(self),
+            generation: self.generation.load(Ordering::Acquire),
+            retry: self.retry.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn retry(&self) {
+        self.retry.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) struct DownloadJob {
+    download: Arc<Download>,
+    generation: usize,
+    retry: usize,
+}
+
+impl DownloadJob {
+    #[cfg(test)]
+    pub(crate) fn shares_cache(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.download, &other.download)
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.generation == self.download.generation.load(Ordering::Acquire)
+    }
+
+    async fn cache(&self) -> futures::lock::MutexGuard<'_, RasterCache> {
+        let mut cache = self.download.cache.lock().await;
+        if self.active() && self.retry > cache.retry {
+            cache.retry = self.retry;
+            cache.rasters.retain(|_, raster| raster.is_ok());
+            cache.failed_bytes = 0;
+        }
+        cache
+    }
+}
+
+type Raster = (&'static str, Arc<[u8]>);
+
+#[derive(Default)]
+struct RasterCache {
+    rasters: HashMap<String, Result<Raster, (Failure, usize)>>,
     encoded_bytes: usize,
+    failed_bytes: usize,
+    retry: usize,
 }
 
-pub(crate) fn inline_page(
+impl RasterCache {
+    fn raster(
+        &mut self,
+        url: &str,
+        deadline: Instant,
+        job: &DownloadJob,
+        agent: &ureq::Agent,
+        bytes_read: &mut usize,
+    ) -> Result<Raster, Failure> {
+        if !job.active() {
+            return Err(Failure::Address);
+        }
+        let mut source = fell_render::remote_image_url(url).ok_or(Failure::Address)?;
+        if let Some(fragment) = source.find('#') {
+            source.truncate(fragment);
+        }
+        let remaining = PAGE_BYTES.saturating_sub(self.encoded_bytes + self.failed_bytes);
+        let has_room = self.rasters.len() < PAGE_SOURCES && remaining >= MIN_DATA_URI_BYTES;
+        match self.rasters.entry(source) {
+            Entry::Occupied(entry) => match entry.get() {
+                Ok(raster) => Ok(raster.clone()),
+                Err((error, spent)) => {
+                    *bytes_read = *spent;
+                    Err(error.clone())
+                }
+            },
+            Entry::Vacant(entry) => {
+                if Instant::now() >= deadline {
+                    return Err(Failure::TimedOut);
+                }
+                if !has_room {
+                    return Err(Failure::PageLimit);
+                }
+                // An image already on the wire belongs to the message, even
+                // if the renderer that started it is being replaced.
+                let result = fetch_raster(
+                    agent,
+                    entry.key(),
+                    remaining,
+                    deadline,
+                    &|| job.active(),
+                    bytes_read,
+                );
+                if !job.active() {
+                    return Err(Failure::Address);
+                }
+                let result = match result {
+                    Ok((mime, bytes)) => {
+                        self.encoded_bytes += encoded_len(mime, &bytes);
+                        Ok((mime, Arc::from(bytes)))
+                    }
+                    Err(error) => {
+                        self.failed_bytes += *bytes_read;
+                        Err((error, *bytes_read))
+                    }
+                };
+                entry.insert(result).clone().map_err(|(error, _)| error)
+            }
+        }
+    }
+}
+
+pub(crate) async fn inline_page(
     mail: &fell_render::WebMail,
     scheme: &str,
     text: Option<&fell_render::WebTextStyle>,
-    reuse: Option<&RasterCache>,
-    allowed: impl Fn() -> bool,
+    job: &DownloadJob,
+    requested: impl Fn() -> bool,
 ) -> (String, Result<(), UnavailableImages>) {
-    inline_page_using(mail, scheme, text, reuse, allowed, AGENT.get_or_init(agent))
+    inline_page_using(mail, scheme, text, job, requested, AGENT.get_or_init(agent)).await
 }
 
-fn inline_page_using(
+async fn inline_page_using(
     mail: &fell_render::WebMail,
     scheme: &str,
     text: Option<&fell_render::WebTextStyle>,
-    reuse: Option<&RasterCache>,
-    allowed: impl Fn() -> bool,
+    job: &DownloadJob,
+    requested: impl Fn() -> bool,
     agent: &ureq::Agent,
 ) -> (String, Result<(), UnavailableImages>) {
+    let mut cache = job.cache().await;
     let deadline = Instant::now() + PAGE_TIME;
     inline_page_with(
         mail,
@@ -154,16 +276,13 @@ fn inline_page_using(
         text,
         PAGE_BYTES,
         deadline,
-        &allowed,
+        || requested() && job.active(),
         |url, limit, bytes_read| {
-            if let Some((mime, bytes)) = reuse.and_then(|cache| cache.rasters.get(url)) {
-                return if encoded_len(mime, bytes) <= limit {
-                    Ok(data_uri(mime, bytes))
-                } else {
-                    Err(Failure::PageLimit)
-                };
+            let (mime, bytes) = cache.raster(url, deadline, job, agent, bytes_read)?;
+            if encoded_len(mime, &bytes) > limit {
+                return Err(Failure::PageLimit);
             }
-            fetch(agent, url, limit, deadline, &allowed, bytes_read)
+            Ok(data_uri(mime, &bytes))
         },
     )
 }
@@ -225,75 +344,48 @@ fn inline_page_with(
     (html, unavailable.map_or(Ok(()), Err))
 }
 
-/// Fetch the same validated rasters without building a WebKit page. URLs
-/// stay scoped to a single consented message, including duplicate sources.
-pub(crate) fn native_page(
+/// Decode the same validated rasters without building a WebKit page.
+pub(crate) async fn native_page(
     urls: &[String],
-    previous: (super::native::RemotePictures, RasterCache),
-    allowed: impl Fn() -> bool,
-) -> (
-    super::native::RemotePictures,
-    RasterCache,
-    Option<UnavailableImages>,
-) {
-    native_page_with(urls, previous, allowed, AGENT.get_or_init(agent))
+    previous: super::native::RemotePictures,
+    job: &DownloadJob,
+    requested: impl Fn() -> bool,
+) -> (super::native::RemotePictures, Option<UnavailableImages>) {
+    native_page_with(urls, previous, job, requested, AGENT.get_or_init(agent)).await
 }
 
-fn native_page_with(
+async fn native_page_with(
     urls: &[String],
-    (mut pictures, mut reuse): (super::native::RemotePictures, RasterCache),
-    allowed: impl Fn() -> bool,
+    mut pictures: super::native::RemotePictures,
+    job: &DownloadJob,
+    requested: impl Fn() -> bool,
     agent: &ureq::Agent,
-) -> (
-    super::native::RemotePictures,
-    RasterCache,
-    Option<UnavailableImages>,
-) {
+) -> (super::native::RemotePictures, Option<UnavailableImages>) {
+    let mut cache = job.cache().await;
+    let active = || requested() && job.active();
     let mut unavailable = None;
     let mut seen = HashSet::new();
-    let mut remaining = PAGE_BYTES - reuse.encoded_bytes;
     let deadline = Instant::now() + PAGE_TIME;
     for url in urls {
-        if !allowed() {
+        if !active() {
             break;
         }
         if pictures.contains(url) || !seen.insert(url) {
             continue;
         }
-        if remaining < MIN_DATA_URI_BYTES {
-            UnavailableImages::record(&mut unavailable, Failure::PageLimit);
+        let result = cache.raster(url, deadline, job, agent, &mut 0);
+        if !active() {
             break;
         }
-        let mut bytes_read = 0;
-        let result = fetch_raster(agent, url, remaining, deadline, &allowed, &mut bytes_read);
-        if !allowed() {
-            break;
-        }
-        match result {
-            Ok((mime, bytes)) => {
-                let encoded = encoded_len(mime, &bytes);
-                remaining -= encoded;
-                match pictures.insert(url, &bytes) {
-                    Ok(()) => {
-                        // WebMail canonicalizes image sources while the native
-                        // document retains the original spelling for display.
-                        if let Some(source) = fell_render::remote_image_url(url)
-                            && let Entry::Vacant(entry) = reuse.rasters.entry(source)
-                        {
-                            reuse.encoded_bytes += encoded;
-                            entry.insert((mime, bytes.into()));
-                        }
-                    }
-                    Err(error) => UnavailableImages::record(&mut unavailable, error),
-                }
-            }
-            Err(error) => {
-                remaining = remaining.saturating_sub(bytes_read);
-                UnavailableImages::record(&mut unavailable, error);
+        if let Err(error) = result.and_then(|(_, bytes)| pictures.insert(url, &bytes)) {
+            let limited = error == Failure::PageLimit;
+            UnavailableImages::record(&mut unavailable, error);
+            if limited {
+                break;
             }
         }
     }
-    (pictures, reuse, unavailable)
+    (pictures, unavailable)
 }
 
 fn agent() -> ureq::Agent {
@@ -352,6 +444,7 @@ fn unreachable(url: Option<&Url>) -> Failure {
     Failure::Unreachable(url.and_then(Url::host_str).unwrap_or_default().to_owned())
 }
 
+#[cfg(test)]
 fn fetch(
     agent: &ureq::Agent,
     source: &str,
@@ -632,6 +725,10 @@ mod tests {
 
     fn respond(mut stream: impl Read + Write, path: &str, headers: &str, body: &[u8]) {
         read_request(&mut stream, path);
+        send_response(stream, headers, body);
+    }
+
+    fn send_response(mut stream: impl Write, headers: &str, body: &[u8]) {
         write!(
             stream,
             "HTTP/1.1 {headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -649,70 +746,245 @@ mod tests {
         }
     }
 
-    #[test]
-    fn web_uses_the_loaded_native_image_and_only_fetches_missing_urls() {
+    fn png_fixture() -> Vec<u8> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        png.into_inner()
+    }
+
+    fn image_server() -> (TcpListener, ureq::Agent) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
         let client = ureq::Agent::with_parts(
             agent_config(ureq::tls::TlsConfig::default()),
             DefaultConnector::default(),
             LoopbackResolver,
         );
-        let map = format!("http://{}:{port}/map.png", HOST.to_ascii_uppercase());
-        let other = format!("http://{HOST}:{port}/other.gif");
-        let mail = fell_render::WebMail::prepare(&format!(
-            r#"<img src="{map}"><img src="{map}"><img src="{other}">"#
+        (listener, client)
+    }
+
+    fn no_request(listener: &TcpListener) {
+        assert!(matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
+    }
+
+    const PNG_OK: &str = "200 OK\r\nContent-Type: image/png";
+
+    #[test]
+    fn an_untried_url_can_download_in_the_next_renderers_time_budget() {
+        use futures::executor::block_on;
+
+        let (listener, client) = image_server();
+        let port = listener.local_addr().unwrap().port();
+        let map = format!("http://{HOST}:{port}/map.png");
+        let mail = fell_render::WebMail::prepare(&format!(r#"<img src="{map}">"#));
+        let download = Arc::new(Download::default());
+        let job = download.job();
+        let mut cache = block_on(job.cache());
+        assert!(matches!(
+            cache.raster(&map, Instant::now(), &job, &client, &mut 0),
+            Err(Failure::TimedOut)
         ));
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgba8(2, 2)
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        let png = png.into_inner();
-        let render =
-            |reuse, allowed| inline_page_using(&mail, "light", None, reuse, || allowed, &client);
-        let no_request = || {
-            assert!(
-                matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock)
-            )
-        };
-        assert!(!render(None, false).0.contains("data:image/png"));
-        no_request();
-        let reuse = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                respond(
-                    accept(&listener),
-                    "/map.png",
-                    "200 OK\r\nContent-Type: image/png",
-                    &png,
-                )
-            });
-            let (pictures, reuse, failure) = native_page_with(
-                &[map.clone(), map.clone()],
-                Default::default(),
+        assert!(cache.rasters.is_empty());
+        drop(cache);
+        no_request(&listener);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| respond(accept(&listener), "/map.png", PNG_OK, &png_fixture()));
+            let (html, result) = block_on(inline_page_using(
+                &mail,
+                "light",
+                None,
+                &download.job(),
                 || true,
                 &client,
-            );
-            assert!(failure.is_none());
-            assert!(pictures.contains(&map));
-            reuse
+            ));
+            assert!(result.is_ok());
+            assert!(html.contains("data:image/png"));
         });
-        assert!(!render(Some(&reuse), false).0.contains("data:image/png"));
-        no_request();
+        no_request(&listener);
+    }
+
+    #[test]
+    fn an_in_flight_native_image_survives_the_switch_to_web() {
+        use futures::executor::block_on;
+        use std::future::Future;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Waker};
+
+        let (listener, client) = image_server();
+        let port = listener.local_addr().unwrap().port();
+        let native_url = format!(
+            "http://{}:{port}/path/../map.png",
+            HOST.to_ascii_uppercase()
+        );
+        let mail = fell_render::WebMail::prepare(&format!(r#"<img src="{native_url}">"#));
+        let urls = [native_url];
+        let download = Arc::new(Download::default());
+        let native = download.job();
+        let web = download.job();
+        let requested = AtomicBool::new(true);
+
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                block_on(native_page_with(
+                    &urls,
+                    Default::default(),
+                    &native,
+                    || requested.load(Ordering::Acquire),
+                    &client,
+                ))
+            });
+            let mut stream = accept(&listener);
+            read_request(&mut stream, "/map.png");
+            requested.store(false, Ordering::Release);
+            let mut render = std::pin::pin!(inline_page_using(
+                &mail,
+                "light",
+                None,
+                &web,
+                || true,
+                &client
+            ));
+            assert!(matches!(
+                render
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Pending
+            ));
+            no_request(&listener);
+            send_response(stream, PNG_OK, &png_fixture());
+            assert!(!worker.join().unwrap().0.contains(&urls[0]));
+            let (html, result) = block_on(render);
+            assert!(result.is_ok());
+            assert_eq!(html.matches("data:image/png").count(), 1);
+        });
+        no_request(&listener);
+    }
+
+    #[test]
+    fn web_first_downloads_are_reused_by_native_and_retry_only_fetches_failures() {
+        use futures::executor::block_on;
+
+        let (listener, client) = image_server();
+        let port = listener.local_addr().unwrap().port();
+        let map = format!("http://{HOST}:{port}/map.png");
+        let missing = format!("http://{HOST}:{port}/missing.png");
+        let mail =
+            fell_render::WebMail::prepare(&format!(r#"<img src="{map}"><img src="{missing}">"#));
+        let urls = [map, missing];
+        let download = Arc::new(Download::default());
+        let web = download.job();
+
+        let (html, result) = block_on(inline_page_using(
+            &mail,
+            "light",
+            None,
+            &web,
+            || false,
+            &client,
+        ));
+        assert!(result.is_ok());
+        assert!(!html.contains("data:image/png"));
+        no_request(&listener);
+
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                respond(
-                    accept(&listener),
-                    "/other.gif",
-                    "200 OK\r\nContent-Type: image/png",
-                    &png,
-                )
+                let png = png_fixture();
+                respond(accept(&listener), "/map.png", PNG_OK, &png);
+                respond(accept(&listener), "/missing.png", "404 Not Found", b"");
             });
-            let (html, result) = render(Some(&reuse), true);
-            assert!(result.is_ok());
-            assert_eq!(html.matches("data:image/png").count(), 3);
+            let (html, result) = block_on(inline_page_using(
+                &mail,
+                "light",
+                None,
+                &web,
+                || true,
+                &client,
+            ));
+            assert!(result.is_err());
+            assert_eq!(html.matches("data:image/png").count(), 1);
         });
-        no_request();
+        let native = download.job();
+        let (pictures, failure) = block_on(native_page_with(
+            &urls,
+            Default::default(),
+            &native,
+            || true,
+            &client,
+        ));
+        assert!(pictures.contains(&urls[0]));
+        assert!(failure.is_some());
+        no_request(&listener);
+
+        download.retry();
+        std::thread::scope(|scope| {
+            scope.spawn(|| respond(accept(&listener), "/missing.png", PNG_OK, &png_fixture()));
+            let (pictures, failure) = block_on(native_page_with(
+                &urls,
+                pictures,
+                &download.job(),
+                || true,
+                &client,
+            ));
+            assert!(pictures.contains(&urls[0]));
+            assert!(pictures.contains(&urls[1]));
+            assert!(failure.is_none());
+        });
+        no_request(&listener);
+    }
+
+    #[test]
+    fn revoking_an_in_flight_download_discards_its_result_and_stops_remaining_requests() {
+        use futures::executor::block_on;
+
+        let (listener, client) = image_server();
+        let port = listener.local_addr().unwrap().port();
+        let map = format!("http://{HOST}:{port}/map.png");
+        let next = format!("http://{HOST}:{port}/next.png");
+        let mail =
+            fell_render::WebMail::prepare(&format!(r#"<img src="{map}"><img src="{next}">"#));
+        let urls = [map];
+        let download = Arc::new(Download::default());
+        let old = download.job();
+
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                block_on(inline_page_using(
+                    &mail,
+                    "light",
+                    None,
+                    &old,
+                    || true,
+                    &client,
+                ))
+            });
+            let mut stream = accept(&listener);
+            read_request(&mut stream, "/map.png");
+            download.cancel();
+            no_request(&listener);
+            send_response(stream, PNG_OK, &png_fixture());
+            let (html, _) = worker.join().unwrap();
+            assert!(!html.contains("data:image/png"));
+        });
+        no_request(&listener);
+        assert!(block_on(download.cache.lock()).rasters.is_empty());
+
+        let fresh = Arc::new(Download::default()).job();
+        std::thread::scope(|scope| {
+            scope.spawn(|| respond(accept(&listener), "/map.png", PNG_OK, &png_fixture()));
+            let (pictures, failure) = block_on(native_page_with(
+                &urls,
+                Default::default(),
+                &fresh,
+                || true,
+                &client,
+            ));
+            assert!(pictures.contains(&urls[0]));
+            assert!(failure.is_none());
+        });
+        no_request(&listener);
     }
 
     #[test]
