@@ -42,7 +42,7 @@ The move action itself ships in M3. PR3 only leaves room for it.
 Direct Proton API backend; third-party providers and their quirks (Gmail labels and All Mail semantics, provider presets, Gmail and Outlook OAuth sign-in, #88); calendar, contacts, rules/filters; a WYSIWYG toolbar or HTML-source compose (v1 composes styled Markdown with inline images, see docs/ux.md); in-app agent panel; mobile/Windows/macOS builds (core stays portable; Linux on Hyprland is the supported target); PGP for non-Proton recipients beyond what Bridge does.
 
 ## Packaging
-Flatpak, .deb, and .rpm are skipped for now. AUR (`fell-git` and `fell-bin`) is out of scope. The owner dropped it on 2026-11-18 (#132). WebKitGTK stays dynamically linked and is not bundled.
+Flatpak, .deb, and .rpm are skipped for now. AUR (`fell-git` and `fell-bin`) is out of scope. The owner dropped it on 2026-11-18 (#132). WebKitGTK stays dynamically linked and is not bundled: native rendering needs none, and the Web view fallback needs the distro's WebKitGTK package.
 
 - **GitHub Release**, on each `v*` tag: a tarball, an AppImage, and a signed pacman package for x86_64 and for aarch64, plus `SHA256SUMS` and `fell.asc`. A stable tag deploys the signed `[fell]` pacman repository to GitHub Pages, unless a newer stable release is already current. A release candidate ships the same packages and leaves the repository alone. See [docs/releasing.md](releasing.md).
 - **Push to `main`**: `.github/workflows/linux-artifacts.yml` builds `fell-x86_64-linux.tar.gz` and `fell-x86_64.AppImage` on x86_64 and uploads them as Actions artifacts. It runs on each push to `main`. It is not a nightly.
