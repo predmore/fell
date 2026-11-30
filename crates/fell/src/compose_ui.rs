@@ -300,6 +300,57 @@ impl Editor {
     }
 }
 
+/// The quote panel's height and opacity easing between `from` and `to`
+/// (0 shut, 1 open). A toggle mid-way starts from where it is drawn.
+#[derive(Clone, Copy, Debug)]
+struct QuoteReveal {
+    from: f32,
+    to: f32,
+    /// The content's opacity when the toggle came, so a reversal fades on
+    /// from what was drawn.
+    from_opacity: f32,
+    duration: Duration,
+    transition: Transition,
+    /// Opening a quote that has not been laid out yet: it holds at `from`
+    /// until a frame has measured it.
+    waiting: bool,
+    /// A tall panel eases on the gentler quadratic curve.
+    gentle: bool,
+}
+
+impl QuoteReveal {
+    fn running(self, now: Instant) -> bool {
+        self.waiting || self.transition.running(now)
+    }
+
+    /// The panel's share of its natural height, eased out.
+    fn fraction(self, now: Instant) -> f32 {
+        if self.waiting {
+            return self.from;
+        }
+        let t = self.transition.linear(now);
+        let eased = if self.gentle {
+            motion::ease_out_quad(t)
+        } else {
+            motion::ease_out(t)
+        };
+        motion::lerp(self.from, self.to, eased)
+    }
+
+    /// The content's opacity: it rises with the height, and leaving fades
+    /// on the gentler exit curve.
+    fn opacity(self, now: Instant) -> f32 {
+        if self.waiting {
+            return self.from_opacity;
+        }
+        if self.to > self.from {
+            let open = (self.fraction(now) - self.from) / (self.to - self.from);
+            return motion::lerp(self.from_opacity, 1., open);
+        }
+        self.from_opacity * motion::fade_out(self.transition.linear(now))
+    }
+}
+
 /// Tab or Enter on a header field: the next field. Leaving Subject, the
 /// typing carries on in the body in insert mode, as it did in the field, so
 /// the next keys are text and not commands.
@@ -402,6 +453,19 @@ pub struct ComposeView {
     quote_capped: bool,
     quote_scroll: gpui::ScrollHandle,
     quote_glide: Option<Glide>,
+    /// The quote panel easing open or shut; input never waits for it.
+    quote_reveal: Option<QuoteReveal>,
+    /// The open panel's natural height, measured as it paints, so a reveal
+    /// knows how far to grow.
+    quote_height: std::rc::Rc<std::cell::Cell<f32>>,
+    /// How far open the quote panel was last drawn, so a toggle mid-way
+    /// reverses from what is on screen.
+    quote_drawn: std::cell::Cell<f32>,
+    /// The content's opacity last drawn, for the same reason.
+    quote_drawn_opacity: std::cell::Cell<f32>,
+    /// Motion time for the quote reveal: a late frame moves it at most
+    /// [`motion::MAX_STEP`], so it never lands most of the way in one step.
+    quote_clock: motion::Clock,
     focus: FocusHandle,
     leader: Option<LeaderGroup>,
     which_timer: Option<gpui::Task<()>>,
@@ -538,6 +602,11 @@ impl ComposeView {
             quote_capped: false,
             quote_scroll: gpui::ScrollHandle::new(),
             quote_glide: None,
+            quote_reveal: None,
+            quote_height: std::rc::Rc::default(),
+            quote_drawn: std::cell::Cell::new(0.),
+            quote_drawn_opacity: std::cell::Cell::new(0.),
+            quote_clock: motion::Clock::default(),
             focus: cx.focus_handle(),
             leader: None,
             keymap: crate::keymap::Keymap::default(),
@@ -818,6 +887,9 @@ impl ComposeView {
             return false;
         }
         self.motion = next;
+        if !next.enabled() {
+            self.quote_reveal = None;
+        }
         true
     }
 
@@ -1147,6 +1219,9 @@ impl ComposeView {
         self.which_exit = None;
         self.quote_open = false;
         self.quote_glide = None;
+        self.quote_reveal = None;
+        self.quote_drawn.set(0.);
+        self.quote_drawn_opacity.set(0.);
         self.status = "".into();
         self.agent_edit_notice = None;
         self.focused_hunk = None;
@@ -2331,7 +2406,9 @@ impl Render for ComposeView {
         if let Some(frames) = &self.frames {
             frames.borrow_mut().render_started(
                 Instant::now(),
-                self.recipients.animating() || self.quote_glide.is_some(),
+                self.recipients.animating()
+                    || self.quote_glide.is_some()
+                    || self.quote_reveal.is_some(),
             );
         }
         self.sync_from_hub();
@@ -2415,7 +2492,12 @@ impl Render for ComposeView {
             .and_then(|theme| theme.ui_family.clone())
             .unwrap_or_else(|| "Liberation Sans".into());
         let wide = window.viewport_size().width > px(640.);
-        self.quote_capped = self.quote_open
+        let now = self.advance_quote_reveal(Instant::now());
+        if self.quote_reveal.is_some() {
+            window.request_animation_frame();
+        }
+        // A closing panel keeps its open layout while it eases shut.
+        self.quote_capped = (self.quote_open || self.quote_reveal.is_some())
             && stored_quote(&snap).is_some()
             && (!wide || snap.structured_quote.is_some());
         if !self.quote_capped {
@@ -2612,7 +2694,7 @@ impl Render for ComposeView {
                     )
                     .child(body)
                     .children(
-                        self.quote_view(&snap, colors, window, cx)
+                        self.quote_view(&snap, colors, window, now, cx)
                             .map(|quote| quote.flex_shrink_0()),
                     )
                     .children(
@@ -3024,6 +3106,7 @@ impl ComposeView {
         snap: &Snapshot,
         colors: Palette,
         window: &Window,
+        now: Instant,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let html = stored_quote(snap)?;
@@ -3049,7 +3132,8 @@ impl ComposeView {
             .border_t_1()
             .border_color(rgb(colors.rule))
             .child(label);
-        if self.quote_open {
+        let revealing = self.quote_reveal.filter(|reveal| reveal.running(now));
+        if self.quote_open || revealing.is_some() {
             let mut paint = Paint::compose(Links::Target, self.ui_px);
             paint.mono_family = self
                 .look
@@ -3060,7 +3144,7 @@ impl ComposeView {
             } else {
                 render_doc(&html_to_doc(html), &self.folder, paint, colors)
             };
-            block = block.child(if self.quote_capped {
+            let content = if self.quote_capped {
                 let fraction = if window.viewport_size().width > px(640.) {
                     0.48
                 } else {
@@ -3086,6 +3170,30 @@ impl ComposeView {
                     )
             } else {
                 quote
+            };
+            let measured = self.quote_height.clone();
+            let content = div().relative().flex_shrink_0().child(content).child(
+                gpui::canvas(
+                    move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
+                    |_, (), _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            );
+            block = block.child(match revealing {
+                // Grow or shrink from the label down, fading with it. The
+                // editor above gives up or takes back the same space.
+                Some(reveal) => {
+                    let fraction = reveal.fraction(now);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .h(px(self.quote_height.get().max(0.) * fraction))
+                        .opacity(reveal.opacity(now))
+                        .child(content)
+                }
+                None => content,
             });
         }
         Some(block)
@@ -3111,6 +3219,55 @@ impl ComposeView {
         }
     }
 
+    /// Motion time for this frame. A reveal waiting on its first
+    /// measurement starts on the first frame that has one; one that has
+    /// finished ends.
+    fn advance_quote_reveal(&mut self, real: Instant) -> Instant {
+        let now = if let Some(reveal) = &mut self.quote_reveal {
+            let now = self.quote_clock.frame(real);
+            let height = self.quote_height.get();
+            if reveal.waiting {
+                if height < 0. {
+                    // This frame lays the quote out unseen; the reveal
+                    // counts from here, and the clock caps how far the next
+                    // frame gets.
+                    reveal.transition = Transition::new(now, reveal.duration);
+                } else {
+                    reveal.waiting = false;
+                    reveal.gentle = height > motion::LONG_GLIDE_PX;
+                }
+            }
+            if !reveal.running(now) {
+                self.quote_reveal = None;
+                self.quote_clock.idle();
+            }
+            now
+        } else {
+            self.quote_clock.idle();
+            real
+        };
+        // What this frame draws, so a toggle starts from it.
+        let (fraction, opacity) = match self.quote_reveal {
+            Some(reveal) => (reveal.fraction(now), reveal.opacity(now)),
+            None => {
+                let open = f32::from(u8::from(self.quote_open));
+                (open, open)
+            }
+        };
+        self.quote_drawn.set(fraction);
+        self.quote_drawn_opacity.set(opacity);
+        now
+    }
+
+    /// How far the quote panel is open: 0 shut, 1 open.
+    #[cfg(test)]
+    fn quote_fraction(&self, now: Instant) -> f32 {
+        match self.quote_reveal {
+            Some(reveal) if reveal.running(now) => reveal.fraction(now),
+            _ => f32::from(u8::from(self.quote_open)),
+        }
+    }
+
     fn toggle_quote(&mut self) {
         let id = self.draft_id.to_string();
         let quoted = self
@@ -3119,10 +3276,35 @@ impl ComposeView {
             .unwrap_or(false);
         self.quote_glide = None;
         if quoted {
+            let now = self.quote_clock.now();
+            // From what is on screen, whether or not a reveal is running.
+            let from = self.quote_drawn.get();
+            let from_opacity = self.quote_drawn_opacity.get();
             self.quote_open = !self.quote_open;
-            if self.quote_open {
+            if self.quote_open && from == 0. {
                 self.quote_scroll = gpui::ScrollHandle::new();
+                // Measure this quote before it starts to grow.
+                self.quote_height.set(-1.);
             }
+            let (to, duration) = if self.quote_open {
+                (1., motion::SLIDE)
+            } else {
+                (0., motion::FADE)
+            };
+            let waiting = self.quote_open && self.quote_height.get() < 0.;
+            let gentle = self.quote_height.get() > motion::LONG_GLIDE_PX;
+            self.quote_reveal = (from != to)
+                .then(|| self.motion.start(duration, now))
+                .flatten()
+                .map(|transition| QuoteReveal {
+                    from,
+                    to,
+                    from_opacity,
+                    duration,
+                    transition,
+                    waiting,
+                    gentle,
+                });
             self.status = if self.quote_open {
                 "quote shown"
             } else {
@@ -9767,6 +9949,76 @@ Original detail
             super::open_demo(root.join("demo"), super::ThemeKind::Dark).expect("demo draft");
         let demo = hub.with_session(&id, |session| session.snapshot()).unwrap();
         assert_eq!(super::stored_quote(&demo), Some(super::demo_quote()));
+    }
+
+    #[test]
+    fn the_quote_eases_open_and_shut_and_reverses_from_where_it_is() {
+        use std::time::{Duration, Instant};
+        let (_root, folder, hub) = compose_review_fixture("Reply\n");
+        hub.with_session("draft", |session| {
+            session.set_quote(Some("<p>Original</p>".into()));
+        });
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub, "draft", folder, cx));
+        view.update(cx, |view, _| {
+            view.motion = super::Motion::new(true);
+            view.toggle_quote();
+            assert!(view.quote_open);
+            // Unmeasured: it holds shut until a frame has laid the quote
+            // out; then it starts.
+            let held = view.advance_quote_reveal(Instant::now());
+            assert_eq!(view.quote_fraction(held), 0.);
+            view.quote_height.set(200.);
+            let start = view.advance_quote_reveal(Instant::now());
+            let reveal = view.quote_reveal.expect("opening eases");
+            assert!(!reveal.waiting);
+            assert!(view.quote_fraction(start) < 0.05);
+            let mid = start + super::motion::SLIDE / 2;
+            let part = view.quote_fraction(mid);
+            assert!(part > 0.3 && part < 1., "{part}");
+            assert!(!reveal.running(start + super::motion::SLIDE + Duration::from_millis(1)));
+
+            // Shut again half way: it starts from where it is drawn.
+            view.quote_reveal = Some(super::QuoteReveal {
+                transition: super::Transition::new(
+                    start - super::motion::SLIDE / 2,
+                    super::motion::SLIDE,
+                ),
+                ..reveal
+            });
+            let drawn = view.quote_fraction(Instant::now());
+            view.quote_drawn.set(drawn);
+            view.quote_drawn_opacity.set(drawn);
+            view.toggle_quote();
+            assert!(!view.quote_open);
+            let closing = view.quote_reveal.expect("closing eases");
+            assert!(
+                (closing.from - drawn).abs() < 0.05,
+                "{} vs {drawn}",
+                closing.from
+            );
+            assert_eq!(closing.to, 0.);
+            // Leaving, the content fades on the gentler exit curve.
+            let at = view.quote_clock.now() + super::motion::FADE / 2;
+            assert!(closing.opacity(at) > closing.fraction(at));
+            // Reopening part way through the close starts both the height
+            // and the opacity from what is drawn: no dip.
+            view.quote_drawn.set(closing.fraction(at));
+            view.quote_drawn_opacity.set(closing.opacity(at));
+            view.toggle_quote();
+            let reopening = view.quote_reveal.expect("reopening eases");
+            let begun = view.quote_clock.now();
+            assert!((reopening.opacity(begun) - closing.opacity(at)).abs() < 0.02);
+            assert!((reopening.fraction(begun) - closing.fraction(at)).abs() < 0.02);
+            view.toggle_quote();
+
+            // Reduced motion: the panel is simply open or shut.
+            view.motion = super::Motion::new(false);
+            view.toggle_quote();
+            assert!(view.quote_open && view.quote_reveal.is_none());
+            assert_eq!(view.quote_fraction(Instant::now()), 1.);
+        });
     }
 
     #[test]

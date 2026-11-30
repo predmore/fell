@@ -215,6 +215,10 @@ pub fn fade_out(t: f32) -> f32 {
     (1.0 - t.clamp(0.0, 1.0)).powi(2)
 }
 
+/// A move longer than this (about four rows) eases on [`ease_out_quad`]:
+/// on the steeper cubic curve one late frame would cover most of it.
+pub const LONG_GLIDE_PX: f32 = 272.0;
+
 /// Ease-out quadratic: the curve of a long glide ([`Glide::gentle_beyond`]).
 /// It leads the clock less than [`ease_out`] early on, so one late frame
 /// (up to [`MAX_STEP`] of a [`SLIDE`]) covers 48 % of the way, not 63 %.
