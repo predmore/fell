@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use fell_agent::{
-    AcpHost, AgentHost, ContextRef, ExitInfo, HostEvent, LaunchSpec, McpSource, PermissionKind,
+    AcpHost, AgentHost, ContextRef, ExitInfo, HarnessId, HostEvent, LaunchSpec, PermissionKind,
     Prompt, ToolCallInfo, ToolKind, ToolStatus,
 };
 use fell_core::AgentGrant;
@@ -37,47 +37,8 @@ const HEADER_PX: f32 = 68.;
 const PAD_PX: f32 = 14.;
 const ITEM_GAP_PX: f32 = 10.;
 
-/// Fell's tools, as fell-mcp names them. Fell answers a permission request
-/// for its own tool only when the harness names one of these exactly.
-const FELL_TOOLS: &[&str] = &[
-    "search",
-    "read_thread",
-    "list_folders",
-    "list_threads",
-    "list_labels",
-    "label",
-    "move",
-    "archive",
-    "star",
-    "mark_read",
-    "mark_unread",
-    "snooze",
-    "unsnooze",
-    "undo",
-    "create_draft",
-    "list_drafts",
-    "annotate_thread",
-    "get_draft",
-    "edit_draft",
-    "replace_draft_body",
-    "request_send",
-    "get_compose_context",
-];
-
-/// Fell's own tool, as one adapter names it: the server `fell` and a tool
-/// in fell-mcp's list, from the one field that adapter fills (never the
-/// title, which the model can write).
-fn fell_tool_from(call: &ToolCallInfo, source: McpSource) -> bool {
-    call.mcp_tool.as_ref().is_some_and(|mcp| {
-        mcp.source == source && mcp.server == "fell" && FELL_TOOLS.contains(&mcp.tool.as_str())
-    })
-}
-
-/// Claude Code's adapter: the raw tool name `mcp__fell__<tool>`.
-fn claude_fell_tool(call: &ToolCallInfo) -> bool {
-    fell_tool_from(call, McpSource::Name)
-}
-
+/// For harnesses whose naming isn't pinned down: never Fell's, so every
+/// request gets a card.
 fn never_fell(_: &ToolCallInfo) -> bool {
     false
 }
@@ -759,6 +720,11 @@ impl Inbox {
             // isn't passed to the harness: name the store instead.
             store: std::env::var_os("FELL_STORE").and_then(|_| crate::mailbox::store_path().ok()),
             rules: rules(grant),
+            // `fell agent-supervisor`, run as /proc/self/exe: cleans up the
+            // harness's process group if Fell dies suddenly.
+            supervisor: Some(fell_agent::SupervisorSpec {
+                subcommand: Some("agent-supervisor".into()),
+            }),
         };
         self.agent.harness = Some(harness);
         self.session.agent_panel.begin_session(session, now);
@@ -803,13 +769,16 @@ impl Inbox {
     }
 
     fn new_agent_session(&self, harness: &Harness, now: Instant) -> Session {
-        // Only adapters whose naming is pinned down get the automatic
-        // answer; every other harness, custom ones included, gets cards.
+        // Only adapters whose naming is pinned down (fell_agent::fell_tool)
+        // get the automatic answer; every other harness, custom ones
+        // included, gets cards.
         let matcher: agent_panel::session::FellMatcher = match harness.id.as_str() {
             _ if harness.custom => never_fell,
-            "claude-code" => claude_fell_tool,
-            // Gemini CLI trims server names, so a look-alike server can't be
-            // told apart: its calls get cards, as other presets' do.
+            "claude-code" => |call| fell_agent::fell_tool(&HarnessId::ClaudeCode, call).is_some(),
+            "codex" => |call| fell_agent::fell_tool(&HarnessId::Codex, call).is_some(),
+            "gemini" => |call| fell_agent::fell_tool(&HarnessId::Gemini, call).is_some(),
+            "opencode" => |call| fell_agent::fell_tool(&HarnessId::OpenCode, call).is_some(),
+            "goose" => |call| fell_agent::fell_tool(&HarnessId::Goose, call).is_some(),
             _ => never_fell,
         };
         Session::new(
@@ -2352,7 +2321,7 @@ fn prompt_area(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fell_agent::McpTool;
+    use fell_agent::{McpSource, McpTool};
 
     fn call(server: &str, tool: &str) -> ToolCallInfo {
         ToolCallInfo {
@@ -2374,19 +2343,21 @@ mod tests {
 
     #[test]
     fn only_fell_tools_by_their_exact_names_are_fell() {
-        assert!(claude_fell_tool(&call("fell", "archive")));
-        assert!(!claude_fell_tool(&call("fell", "Bash")));
-        assert!(!claude_fell_tool(&call("felll", "archive")));
+        assert!(fell_agent::fell_tool(&HarnessId::ClaudeCode, &call("fell", "archive")).is_some());
+        assert!(!fell_agent::fell_tool(&HarnessId::ClaudeCode, &call("fell", "Bash")).is_some());
+        assert!(
+            !fell_agent::fell_tool(&HarnessId::ClaudeCode, &call("felll", "archive")).is_some()
+        );
         // Claude's adapter names tools in `name`; `_meta` is another
         // adapter's field, and the title never counts.
         let mut meta = call("fell", "archive");
         if let Some(mcp) = meta.mcp_tool.as_mut() {
             mcp.source = McpSource::Meta;
         }
-        assert!(!claude_fell_tool(&meta));
+        assert!(fell_agent::fell_tool(&HarnessId::ClaudeCode, &meta).is_none());
         let mut titled = call("fell", "archive");
         titled.mcp_tool = None;
-        assert!(!claude_fell_tool(&titled));
+        assert!(fell_agent::fell_tool(&HarnessId::ClaudeCode, &titled).is_none());
         assert!(!never_fell(&call("fell", "archive")));
     }
 
