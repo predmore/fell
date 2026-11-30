@@ -15,7 +15,7 @@ use std::{
     ops::Range,
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use fell_core::compose::{QuoteBlock, QuoteLine};
@@ -700,6 +700,12 @@ impl Leaf {
         self.ctx.header.map(HeaderPart::field) == Some(HeaderField::Subject)
     }
 
+    fn is_recipient(&self) -> bool {
+        self.ctx
+            .header
+            .is_some_and(|part| part.field().is_recipient())
+    }
+
     fn copy_piece(&self, range: Range<usize>) -> Piece<'_> {
         let (text, range) = match &self.lines {
             Lines::Header {
@@ -1015,11 +1021,6 @@ struct GapPress {
     anchored: bool,
 }
 
-struct PendingTextClick {
-    group: Option<SharedString>,
-    active: Rc<Cell<bool>>,
-}
-
 struct NonText {
     bounds: Bounds<Pixels>,
     /// Index of the following text leaf in document order.
@@ -1070,8 +1071,6 @@ struct State {
     arrive: bool,
     leave: Option<(Selection, f32, Option<Block>)>,
     press: Option<Press>,
-    pending_text_click: Option<PendingTextClick>,
-    last_left_press: Option<Instant>,
     pointer: Option<Point<Pixels>>,
     menu: Option<Menu>,
     menu_leaving: Option<(MenuTarget, f32, Option<Transition>)>,
@@ -1125,15 +1124,19 @@ const VISUAL_WAIT_FRAMES: u8 = 3;
 thread_local! {
     static ACTIVE: RefCell<Option<(ReaderSelection, Option<SharedString>)>> =
         const { RefCell::new(None) };
-    /// Set when the latest press dragged out a selection, so a link it
-    /// started on does not open on release.
+    /// Set when the latest press dragged or extended a selection, so a
+    /// control under that press does not activate on release.
     static DRAGGED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn selection_consumed_click() -> bool {
+    DRAGGED.get()
 }
 
 /// Whether a link click is the end of a selection drag or a double click,
 /// which selects instead of opening the link again.
-pub(crate) fn swallows_click(click_count: usize) -> bool {
-    click_count > 1 || DRAGGED.get()
+pub(super) fn swallows_click(click_count: usize) -> bool {
+    click_count > 1 || selection_consumed_click()
 }
 
 /// The reader's selection, shared by the inbox and the elements that draw
@@ -1142,6 +1145,20 @@ pub(crate) fn swallows_click(click_count: usize) -> bool {
 pub(crate) struct ReaderSelection(Rc<RefCell<State>>);
 
 impl ReaderSelection {
+    /// Whether the pointer is on selectable recipient text in this message.
+    pub(crate) fn on_recipient(
+        &self,
+        message: &str,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> bool {
+        let state = self.0.borrow();
+        state.leaf_at(position, window).is_some_and(|at| {
+            let leaf = &state.leaves[at];
+            leaf.is_recipient() && leaf.group.as_ref().map(SharedString::as_str) == Some(message)
+        })
+    }
+
     /// A frame starts. While the frame before it drew no reader (search or
     /// a narrow list took its place, a pane is swapping), its selection can
     /// be neither copied nor acted on, and a menu on it closes. The
@@ -1154,48 +1171,6 @@ impl ReaderSelection {
             state.menu_leaving = None;
         }
         state.scoped = false;
-    }
-
-    /// Defer a disclosure click on text until the multi-click window
-    /// closes. The deadline is measured from the first press, like GPUI's.
-    pub(crate) fn defer_header_click(
-        &self,
-        position: Point<Pixels>,
-        window: &Window,
-    ) -> Option<(Rc<Cell<bool>>, Duration)> {
-        let mut state = self.0.borrow_mut();
-        let at = state.leaf_at(position, window)?;
-        state.leaves[at].ctx.header?;
-        let elapsed = state.last_left_press?.elapsed();
-        let delay = gpui::LINUX_DOUBLE_CLICK_INTERVAL.saturating_sub(elapsed);
-        if delay.is_zero() {
-            return None;
-        }
-        let active = Rc::new(Cell::new(true));
-        state.pending_text_click = Some(PendingTextClick {
-            group: state.leaves[at].group.clone(),
-            active: active.clone(),
-        });
-        Some((active, delay))
-    }
-
-    pub(crate) fn pending_header_click(&self, group: &str) -> bool {
-        self.0
-            .borrow()
-            .pending_text_click
-            .as_ref()
-            .is_some_and(|pending| {
-                pending.active.get()
-                    && pending
-                        .group
-                        .as_ref()
-                        .is_some_and(|id| id.as_str() == group)
-            })
-    }
-
-    /// A keyboard action supersedes an outstanding disclosure click.
-    pub(crate) fn cancel_header_click(&self) -> bool {
-        self.0.borrow_mut().cancel_header_click()
     }
 
     /// The selected text, as it would be copied.
@@ -1365,7 +1340,6 @@ impl ReaderSelection {
         state.leaving_block = None;
         state.leave = None;
         state.press = None;
-        state.cancel_header_click();
         state.menu = None;
         state.menu_leaving = None;
         state.visual = None;
@@ -1687,17 +1661,7 @@ impl State {
         self.current = Some(selection);
     }
 
-    fn cancel_header_click(&mut self) -> bool {
-        self.pending_text_click
-            .take()
-            .is_some_and(|pending| pending.active.replace(false))
-    }
-
     fn press(&mut self, event: &MouseDownEvent, window: &Window) {
-        // A new gesture owns the row, including a drag from another leaf
-        // or a click on a control before a disclosure timer has elapsed.
-        self.cancel_header_click();
-        self.last_left_press = Some(Instant::now());
         DRAGGED.set(false);
         self.close_menu();
         // Visual mode stays on through a press: a drag replaces its
@@ -1829,15 +1793,13 @@ impl State {
             });
             return;
         };
-        let hit = self.leaves[at].hit(event.position, window);
-        let group = self.leaves[at].group.clone();
-        let (unit, range) = match event.click_count {
-            0 | 1 => (Unit::Char, hit.caret..hit.caret),
-            2 => (Unit::Word, self.leaves[at].word_at(hit.under)),
-            _ => (Unit::Paragraph, self.leaves[at].paragraph_at(hit.under)),
-        };
-        if unit == Unit::Char {
-            let block = block_drag && self.leaves[at].keyed();
+        let leaf = &self.leaves[at];
+        let hit = leaf.hit(event.position, window);
+        let group = leaf.group.clone();
+        // Each recipient click toggles its disclosure. Any press on its
+        // text can still start a character drag.
+        if event.click_count <= 1 || leaf.is_recipient() {
+            let block = block_drag && leaf.keyed();
             self.press = Some(Press {
                 origin: event.position,
                 dragging: false,
@@ -1848,7 +1810,12 @@ impl State {
             });
             return;
         }
-        let (from, to) = if unit == Unit::Paragraph && self.leaves[at].ctx.header.is_some() {
+        let (unit, range) = if event.click_count == 2 {
+            (Unit::Word, leaf.word_at(hit.under))
+        } else {
+            (Unit::Paragraph, leaf.paragraph_at(hit.under))
+        };
+        let (from, to) = if unit == Unit::Paragraph && leaf.ctx.header.is_some() {
             (
                 self.widen((at, hit.under), unit, true),
                 self.widen((at, hit.under), unit, false),
@@ -3158,7 +3125,6 @@ impl Element for Scope {
                     if state.press.is_some() {
                         return;
                     }
-                    let canceled = state.cancel_header_click();
                     // Nothing selected: the word under the pointer is, as
                     // in other text views, and the menu acts on it.
                     if !state.has_text() {
@@ -3185,7 +3151,7 @@ impl Element for Scope {
                         });
                         state.menu_leaving = None;
                     }
-                    if show_menu || canceled {
+                    if show_menu {
                         window.refresh();
                     }
                 }

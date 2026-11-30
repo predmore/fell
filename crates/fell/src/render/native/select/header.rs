@@ -21,6 +21,10 @@ impl HeaderField {
         }
     }
 
+    pub(super) fn is_recipient(self) -> bool {
+        matches!(self, Self::To | Self::Cc | Self::Bcc)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Subject => "",

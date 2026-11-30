@@ -21,8 +21,8 @@ pub(crate) use native::{
     BlockColumn, BlockColumns, HeaderField, HeaderPart, PreText, ReaderSelection, SelectionFind,
     SelectionMove, SelectionObject, SelectionOnScreen, SelectionScope, TextCtx, VisualKind,
     VisualStart, blocks_column_spaced, blocks_column_with_headings, code_font, header_line,
-    header_subject, join_header_text, plain_text, reading_measure, selection_group,
-    selection_release, swallows_click, without_selection_scope,
+    header_subject, join_header_text, plain_text, reading_measure, selection_consumed_click,
+    selection_group, selection_release, without_selection_scope,
 };
 pub(crate) use native::{RemoteImageFrame, RemotePictures, remote_image_sources};
 pub use theme::{Palette, ThemeKind};

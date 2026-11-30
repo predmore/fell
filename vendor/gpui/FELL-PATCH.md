@@ -39,6 +39,4 @@ background copy to handle reoffered selections on focus changes. X11
 reads the external selection on its background executor.
 
 Also (#503): selectable reader headers recolor a shaped line without
-rebuilding its glyph layout (`src/text_system/line.rs`). The Linux
-multi-click interval is public so recipient disclosures can distinguish
-a single click from a double-click selection using the same interval.
+rebuilding its glyph layout (`src/text_system/line.rs`).

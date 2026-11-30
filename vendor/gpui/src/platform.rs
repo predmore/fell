@@ -1,7 +1,3 @@
-/// The Linux pointer interval within which a second press can form a double-click.
-/// Used by controls that need to defer a single-click action for that gesture.
-pub const LINUX_DOUBLE_CLICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
-
 mod app_menu;
 mod keyboard;
 mod keystroke;

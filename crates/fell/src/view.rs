@@ -73,7 +73,7 @@ use crate::onboarding::Onboarding;
 use crate::present::{self, ConvMessage, Pane, Rich, ThreadRow, now_unix};
 use crate::reader_body_worker;
 use crate::render::{
-    HeaderField, HeaderPart, header_line, header_subject, reading_measure, swallows_click,
+    HeaderField, HeaderPart, header_line, header_subject, reading_measure, selection_consumed_click,
 };
 use crate::reply_check::{ReplyCheck, ReplyChecks};
 use crate::row_widths::{self, RowFrame, RowWidths};
@@ -841,6 +841,19 @@ impl FirstPreview {
     }
 }
 
+/// A multi-click stays with its disclosure as successive releases reflow the card.
+struct RecipientClick {
+    message: String,
+    down: MouseDownEvent,
+    awaiting_release: bool,
+}
+
+impl RecipientClick {
+    fn moved(&self, position: gpui::Point<Pixels>) -> bool {
+        (position - self.down.position).magnitude() > 3.
+    }
+}
+
 struct Inbox {
     all_inboxes: Option<all_inboxes::AllInboxes>,
     focus: FocusHandle,
@@ -886,6 +899,7 @@ struct Inbox {
     native_scroll_adjustment: Rc<Cell<Option<gpui::Pixels>>>,
     /// Text selected in the reader.
     reader_selection: crate::render::ReaderSelection,
+    recipient_click: Option<RecipientClick>,
     /// A count typed in reader visual mode, as in `3w`.
     visual_count: usize,
     /// The thread a `v` or `gv` from the list waits on, until its reader
@@ -1204,6 +1218,7 @@ impl Inbox {
             conv_scroll: ScrollHandle::new(),
             native_scroll_adjustment: Rc::default(),
             reader_selection: crate::render::ReaderSelection::default(),
+            recipient_click: None,
             visual_count: 0,
             pending_visual: None,
             held_visual_keys: Default::default(),
@@ -5415,6 +5430,7 @@ impl Inbox {
             self.web_mail.close_thread();
             self.reader_bodies.clear();
             self.reader_selection.reset();
+            self.recipient_click = None;
             let notes = &self.session.agent_notes;
             self.note_pin = agent_notes::NotePin::opened(
                 notes.current(Some(&id)).map(|note| note.id),
@@ -5551,9 +5567,7 @@ impl Inbox {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reader_selection.cancel_header_click() {
-            cx.notify();
-        }
+        self.recipient_click = None;
         let started = Instant::now();
         self.web_mail.key_started(started);
         let key = key_from(&event.keystroke);
@@ -6254,6 +6268,63 @@ impl Inbox {
 
     fn search_conversation_live(&self) -> bool {
         !self.session.search_editing() && self.search_preview_current()
+    }
+
+    fn recipient_press(&mut self, event: &MouseDownEvent, window: &Window, cx: &mut Context<Self>) {
+        let Some(mut click) = self.recipient_click.take() else {
+            return;
+        };
+        if click.awaiting_release
+            || event.button != MouseButton::Left
+            || event.modifiers.shift
+            || event.click_count != click.down.click_count + 1
+            || self.session.overlay != Overlay::None
+            || self.session.pane != Pane::Conversation
+            || !self.search_conversation_live()
+        {
+            return;
+        }
+        // The first click can move the row before the next press arrives.
+        // Keep this press out of the controls and body text that moved under it.
+        // Over recipient text, normal selection still handles a drag.
+        if !self
+            .reader_selection
+            .on_recipient(&click.message, event.position, window)
+        {
+            cx.stop_propagation();
+        }
+        click.down = event.clone();
+        click.awaiting_release = true;
+        self.recipient_click = Some(click);
+    }
+
+    fn recipient_release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self
+            .recipient_click
+            .as_ref()
+            .is_none_or(|click| !click.awaiting_release)
+        {
+            return;
+        }
+        let Some(mut click) = self.recipient_click.take() else {
+            return;
+        };
+        if click.moved(event.position)
+            || selection_consumed_click()
+            || self.session.overlay != Overlay::None
+            || self.session.pane != Pane::Conversation
+            || !self.search_conversation_live()
+        {
+            return;
+        }
+        if let Some(index) = self.session.messages.iter().position(|message| {
+            message.id == click.message && message.expanded && message.recipients.is_some()
+        }) {
+            self.session.toggle_recipients(index);
+            click.awaiting_release = false;
+            self.recipient_click = Some(click);
+            cx.notify();
+        }
     }
 
     fn note_in_view(&self) -> bool {
@@ -8300,6 +8371,13 @@ fn shell(
         }))
         .child(observe_wheel(conv_scroll.clone(), show_conv, cx))
         .on_mouse_move(cx.listener(|inbox, event: &MouseMoveEvent, window, cx| {
+            if inbox
+                .recipient_click
+                .as_ref()
+                .is_some_and(|click| click.awaiting_release && click.moved(event.position))
+            {
+                inbox.recipient_click = None;
+            }
             if !inbox.dragging {
                 return;
             }
@@ -8315,14 +8393,21 @@ fn shell(
         // outside the window. Other buttons never end it.
         // A press anywhere drops keys still being typed for a visual start
         // (#576): what they were typed for may be clicked away.
-        .capture_any_mouse_down(cx.listener(|inbox, _: &MouseDownEvent, _, _| {
+        .capture_any_mouse_down(cx.listener(|inbox, event: &MouseDownEvent, window, cx| {
             inbox.drop_held_visual_keys();
+            inbox.recipient_press(event, window, cx);
         }))
         .capture_any_mouse_up(cx.listener(|inbox, event: &MouseUpEvent, _, cx| {
             if inbox.dragging && event.button == MouseButton::Left {
                 inbox.end_divider_drag(cx);
             }
         }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|inbox, event: &MouseUpEvent, _, cx| {
+                inbox.recipient_release(event, cx);
+            }),
+        )
         .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(|inbox, _: &MouseUpEvent, _, cx| {
@@ -13644,13 +13729,7 @@ fn expanded_message(
                         |(reader, _)| reader.recipients.contains(&message.id),
                     ),
                     frame.disclosures().recipients.get(&message.id).copied(),
-                    (
-                        index,
-                        &message.id,
-                        frame.selection.as_ref().is_some_and(|(selection, ..)| {
-                            selection.pending_header_click(&message.id)
-                        }),
-                    ),
+                    index,
                     columns.card.width,
                     &message.folders,
                     status,
@@ -15030,7 +15109,7 @@ fn recipient_lines(
     line: &present::RecipientLine,
     open: bool,
     reveal: Option<f32>,
-    (index, id, pressed): (usize, &str, bool),
+    index: usize,
     width: f32,
     folders: &[String],
     status: Option<ReaderStatusSlot<'_>>,
@@ -15038,47 +15117,18 @@ fn recipient_lines(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
-    let id = id.to_owned();
-    let toggle = cx.listener(move |inbox, event: &gpui::ClickEvent, window, cx| {
-        if !event.standard_click()
-            || swallows_click(event.click_count())
-            || !inbox.search_conversation_live()
+    let toggle = cx.listener(move |inbox, event: &gpui::ClickEvent, _, cx| {
+        if event.standard_click() && !selection_consumed_click() && inbox.search_conversation_live()
         {
-            return;
-        }
-        let pending = event
-            .mouse_position()
-            .and_then(|position| inbox.reader_selection.defer_header_click(position, window));
-        if let Some((pending, delay)) = pending {
-            // A click that immediately changed the row would remove the
-            // address before its second press could select the word.
-            let thread = inbox.open_thread.clone();
-            let id = id.clone();
-            let timer = cx.background_executor().timer(delay);
-            cx.notify();
-            cx.spawn(async move |this, cx| {
-                timer.await;
-                if pending.replace(false) {
-                    let _ = this.update(cx, |inbox, cx| {
-                        if inbox.open_thread == thread
-                            && inbox.session.pane == Pane::Conversation
-                            && inbox.session.overlay == Overlay::None
-                            && inbox.search_conversation_live()
-                            && inbox.session.recipients_are_open(&id) == open
-                            && let Some(index) = inbox
-                                .session
-                                .messages
-                                .iter()
-                                .position(|message| message.id == id && message.expanded)
-                        {
-                            inbox.session.toggle_recipients(index);
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        } else {
+            if let gpui::ClickEvent::Mouse(mouse) = event
+                && let Some(message) = inbox.session.messages.get(index)
+            {
+                inbox.recipient_click = Some(RecipientClick {
+                    message: message.id.clone(),
+                    down: mouse.down.clone(),
+                    awaiting_release: false,
+                });
+            }
             inbox.session.toggle_recipients(index);
             cx.notify();
         }
@@ -15294,11 +15344,6 @@ fn recipient_lines(
                     div()
                         .id("recipient-disclosure")
                         .w(px(recipient_width))
-                        .when(pressed, |body| {
-                            // Immediate press feedback while the text can
-                            // still receive a second click.
-                            body.rounded(px(3.)).bg(rgba(theme.accent << 8 | 0x20))
-                        })
                         .when(live.0, |body| body.cursor_pointer().on_click(toggle))
                         .child(disclosure(recipient_width, open, reveal, summary, details)),
                 )
@@ -20038,8 +20083,7 @@ mod tests {
             || (fell_core::Store::open_in_memory().unwrap(), ()),
             futures::channel::mpsc::unbounded().0,
         );
-        // The disclosure test parks to run its click timer. Keep a mailbox
-        // open or fetch reply from replacing the fixture while parked.
+        // Keep mailbox updates from replacing the reader fixture.
         store.stop().unwrap().join().unwrap();
         let (mut app, inbox) = pending_inbox_with_store(Some(store));
         app.run_until_parked();
@@ -20212,16 +20256,18 @@ mod tests {
     #[test]
     fn message_header_drag_copies_through_the_body_and_sets_primary_selection() {
         let (mut app, inbox, _) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let summary = header_point(&mut app, inbox, "to me", 4);
+        visual.simulate_click(summary, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
         let from = header_point(&mut app, inbox, HEADER_SUBJECT, 0)
             + gpui::point(gpui::px(0.5), gpui::px(0.));
         let to = header_point(&mut app, inbox, HEADER_BODY, HEADER_BODY.len());
-        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
         let button = gpui::MouseButton::Left;
         visual.simulate_mouse_down(from, button, Modifiers::default());
         visual.simulate_mouse_move(to, button, Modifiers::default());
         visual.simulate_mouse_up(to, button, Modifiers::default());
-        let expected =
-            "Tide report\nFrom: Ada Lovelace <ada@example.test>\nTo: me\n\nThe tide is rising.";
+        let expected = "Tide report\nFrom: Ada Lovelace <ada@example.test>\nTo: me <beatrice@example.test>\n\nThe tide is rising.";
         assert_eq!(
             visual
                 .update(|_, cx| cx.read_from_primary())
@@ -20243,143 +20289,147 @@ mod tests {
     }
 
     #[test]
-    fn recipient_clicks_expand_and_fold_but_double_click_selects_the_address() {
+    fn each_recipient_click_toggles_the_row_on_release() {
         let (mut app, inbox, id) = header_reader();
-        let open = |app: &mut gpui::TestAppContext| {
-            inbox
-                .update(app, |inbox, _, _| inbox.session.recipients_are_open(&id))
-                .unwrap()
-        };
         let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
-        let wait_for_single_click = |app: &mut gpui::TestAppContext| {
-            app.executor()
-                .advance_clock(gpui::LINUX_DOUBLE_CLICK_INTERVAL);
-            app.executor().run_until_parked();
-            draw_header_reader(app, inbox);
-        };
-
         let summary = header_point(&mut app, inbox, "to me", 4);
         let button = gpui::MouseButton::Left;
-        let end =
-            header_point(&mut app, inbox, "to me", 0) + gpui::point(gpui::px(0.5), gpui::px(0.));
+
         visual.simulate_mouse_down(summary, button, Modifiers::default());
-        visual.simulate_mouse_move(end, button, Modifiers::default());
-        visual.simulate_mouse_up(end, button, Modifiers::default());
-        wait_for_single_click(&mut app);
-        assert!(!open(&mut app));
-        assert!(
-            inbox
-                .update(&mut app, |inbox, _, _| inbox.reader_selection.is_active())
-                .unwrap()
-        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(!inbox.session.recipients_are_open(&id));
+            })
+            .unwrap();
+        visual.simulate_mouse_up(summary, button, Modifiers::default());
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.session.recipients_are_open(&id));
+                assert_eq!(inbox.reader_selection.text(), None);
+            })
+            .unwrap();
 
-        visual.simulate_click(summary, Modifiers::default());
-        assert!(
+        // The same pointer position is still on the To row after it opens.
+        // The second click folds it, and the third opens it again.
+        for (count, open) in [(2, false), (3, true)] {
+            draw_header_reader(&mut app, inbox);
+            click_header(&mut visual, summary, count);
             inbox
-                .update(&mut app, |inbox, _, _| inbox
-                    .reader_selection
-                    .pending_header_click(&id))
-                .unwrap()
-        );
-        wait_for_single_click(&mut app);
-        assert!(open(&mut app));
+                .update(&mut app, |inbox, _, _| {
+                    assert_eq!(inbox.session.recipients_are_open(&id), open);
+                    assert_eq!(inbox.reader_selection.text(), None);
+                })
+                .unwrap();
+        }
 
+        draw_header_reader(&mut app, inbox);
         let address = header_point(&mut app, inbox, RECIPIENT_ADDRESS, 5);
         visual.simulate_click(address, Modifiers::default());
-        click_header(&mut visual, address, 2);
-        wait_for_single_click(&mut app);
-        assert!(open(&mut app));
-        type_reader_keys(&mut app, inbox, "^c");
-        assert_eq!(clipboard_text(&app).as_deref(), Some("beatrice"));
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(!inbox.session.recipients_are_open(&id));
+            })
+            .unwrap();
+    }
 
-        click_header(&mut visual, address, 3);
-        type_reader_keys(&mut app, inbox, "^c");
-        assert_eq!(
-            clipboard_text(&app).as_deref(),
-            Some("To: me <beatrice@example.test>")
-        );
+    #[test]
+    fn a_second_click_on_a_folded_away_recipient_reopens_the_row() {
+        let (mut app, inbox, id) = header_reader();
+        let cc_address = "Clara <clara@example.test>";
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.messages[0]
+                    .recipients
+                    .as_mut()
+                    .unwrap()
+                    .groups
+                    .push(crate::present::RecipientGroup {
+                        label: "cc",
+                        people: vec![cc_address.into()],
+                        only_you: false,
+                    });
+                inbox.session.toggle_recipients(0);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
 
-        let body_end = header_point(&mut app, inbox, HEADER_BODY, HEADER_BODY.len());
+        let cc = header_point(&mut app, inbox, "Clara", 2);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        click_header(&mut visual, cc, 1);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(!inbox.session.recipients_are_open(&id));
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+
+        click_header(&mut visual, cc, 2);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.session.recipients_are_open(&id));
+                assert_eq!(inbox.reader_selection.text(), None);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn dragging_recipient_text_selects_it_without_expanding_the_row() {
+        let (mut app, inbox, id) = header_reader();
+        let summary = header_point(&mut app, inbox, "to me", 4);
+        let start =
+            header_point(&mut app, inbox, "to me", 0) + gpui::point(gpui::px(0.5), gpui::px(0.));
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let button = gpui::MouseButton::Left;
+        visual.simulate_mouse_down(summary, button, Modifiers::default());
+        visual.simulate_mouse_move(start, button, Modifiers::default());
+        visual.simulate_mouse_up(start, button, Modifiers::default());
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(!inbox.session.recipients_are_open(&id));
+                assert_eq!(inbox.reader_selection.text().as_deref(), Some("to m"));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn recipient_text_supports_right_click_copy_and_shift_click_extension() {
+        let (mut app, inbox, id) = header_reader();
+        let summary = header_point(&mut app, inbox, "to me", 4);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        visual.simulate_click(summary, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
+
+        let address = header_point(&mut app, inbox, RECIPIENT_ADDRESS, 5);
+        let right = gpui::MouseButton::Right;
+        visual.simulate_mouse_down(address, right, Modifiers::default());
+        visual.simulate_mouse_up(address, right, Modifiers::default());
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.reader_selection.menu_open());
+                assert_eq!(inbox.reader_selection.text().as_deref(), Some("beatrice"));
+                assert!(inbox.session.recipients_are_open(&id));
+            })
+            .unwrap();
+
+        type_reader_keys(&mut app, inbox, "^[");
+        let body = header_point(&mut app, inbox, HEADER_BODY, 5);
+        click_header(&mut visual, body, 3);
         visual.simulate_click(
-            body_end,
+            address,
             Modifiers {
                 shift: true,
                 ..Modifiers::default()
             },
         );
-        type_reader_keys(&mut app, inbox, "^c");
-        assert_eq!(
-            clipboard_text(&app).as_deref(),
-            Some("To: me <beatrice@example.test>\n\nThe tide is rising.")
-        );
-
-        visual.simulate_click(address, Modifiers::default());
-        wait_for_single_click(&mut app);
-        assert!(!open(&mut app));
-        assert_eq!(
-            inbox
-                .update(&mut app, |inbox, _, _| inbox.reader_selection.text())
-                .unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn a_new_reader_gesture_cancels_the_pending_recipient_toggle() {
-        let (mut app, inbox, id) = header_reader();
-        let summary = header_point(&mut app, inbox, "to me", 4);
-        let body = header_point(&mut app, inbox, HEADER_BODY, 0);
-        let body_end = header_point(&mut app, inbox, HEADER_BODY, HEADER_BODY.len());
-        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
-        let wait = |app: &mut gpui::TestAppContext| {
-            app.executor()
-                .advance_clock(gpui::LINUX_DOUBLE_CLICK_INTERVAL);
-            app.executor().run_until_parked();
-            draw_header_reader(app, inbox);
-            inbox
-                .update(app, |inbox, _, _| {
-                    assert!(!inbox.session.recipients_are_open(&id));
-                    assert!(!inbox.reader_selection.pending_header_click(&id));
-                })
-                .unwrap();
-        };
-
-        visual.simulate_click(summary, Modifiers::default());
-        visual.simulate_mouse_down(summary, gpui::MouseButton::Right, Modifiers::default());
-        visual.simulate_mouse_up(summary, gpui::MouseButton::Right, Modifiers::default());
-        wait(&mut app);
-        assert!(
-            inbox
-                .update(&mut app, |inbox, _, _| inbox.reader_selection.menu_open())
-                .unwrap()
-        );
-
-        // Dismiss the menu, then replace a pending click with a body drag.
-        type_reader_keys(&mut app, inbox, "^[");
-        visual.simulate_click(summary, Modifiers::default());
-        assert!(
-            inbox
-                .update(&mut app, |inbox, _, _| inbox
-                    .reader_selection
-                    .pending_header_click(&id))
-                .unwrap()
-        );
-        let button = gpui::MouseButton::Left;
-        visual.simulate_mouse_down(
-            body + gpui::point(gpui::px(0.5), gpui::px(0.)),
-            button,
-            Modifiers::default(),
-        );
-        visual.simulate_mouse_move(body_end, button, Modifiers::default());
-        visual.simulate_mouse_up(body_end, button, Modifiers::default());
-        wait(&mut app);
-        assert_eq!(
-            inbox
-                .update(&mut app, |inbox, _, _| inbox.reader_selection.text())
-                .unwrap()
-                .as_deref(),
-            Some(HEADER_BODY)
-        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.session.recipients_are_open(&id));
+                let text = inbox.reader_selection.text().unwrap();
+                assert!(text.contains("@example.test>"), "{text:?}");
+                assert!(text.ends_with(HEADER_BODY), "{text:?}");
+            })
+            .unwrap();
     }
 
     #[test]
