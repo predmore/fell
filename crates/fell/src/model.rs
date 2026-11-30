@@ -1283,16 +1283,29 @@ impl Session {
 
     pub fn picker_choices(&self) -> Vec<PickerChoice> {
         if self.folder_intent == FolderIntent::CopyAddress {
-            let query = keymap::fuzzy_query(self.folder_query.trim());
+            let typed = self.folder_query.trim();
+            let query = keymap::fuzzy_query(typed);
             if query.is_empty() {
                 return self.address_choices.clone();
             }
+            // A thread's addresses often share a domain, which would match
+            // almost any letters. Match the domain only when it is typed.
+            let whole = typed.contains(['@', '.']);
             let mut choices: Vec<_> = self
                 .address_choices
                 .iter()
                 .filter_map(|choice| {
-                    let title = keymap::fuzzy_score(&query, &choice.title);
-                    let address = keymap::fuzzy_score(&query, &choice.name);
+                    let address = if whole {
+                        choice.name.as_str()
+                    } else {
+                        choice.name.split('@').next().unwrap_or_default()
+                    };
+                    let title = if choice.title == choice.name {
+                        None
+                    } else {
+                        keymap::fuzzy_score(&query, &choice.title)
+                    };
+                    let address = keymap::fuzzy_score(&query, address);
                     Some((title.max(address)?, choice))
                 })
                 .collect();
@@ -4415,6 +4428,14 @@ mod tests {
         let ties = entries(&session);
         assert_eq!(ties[0].0, "Ada Lovelace");
         assert_eq!(ties[1].0, "Ada J");
+        // Letters in the shared domain match no one by themselves.
+        session.folder_query = "xmp".into();
+        assert!(entries(&session).is_empty());
+        session.folder_query = "gr".into();
+        assert_eq!(
+            entries(&session),
+            [("Grace Hopper".into(), "grace@example.test".into())]
+        );
         session.folder_query = "zzzz".into();
         assert!(entries(&session).is_empty());
         assert!(session.on_key(KeyId::Enter, 10).copy_address.is_none());
