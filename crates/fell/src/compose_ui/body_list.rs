@@ -46,6 +46,10 @@ enum Row {
 }
 
 impl Row {
+    fn spans_rows(self) -> bool {
+        matches!(self, Self::Styled { count, .. } if count > 1)
+    }
+
     fn source_row(self, signature: Option<usize>) -> Option<usize> {
         match self {
             Self::Raw(row) | Self::Blank(row) | Self::Styled { first: row, .. } => Some(row),
@@ -442,7 +446,11 @@ impl BodyList {
             state.glide = (compose.motion.enabled() && glide.running(now)).then_some((glide, next));
         }
         let previous_row = previous_caret.map(|(row, _, _)| row);
-        let target_bounds = if caret == previous_row {
+        let multi_row = caret_item.is_some_and(|index| rows[index].spans_rows());
+        let old_multi_row = old_caret_item.is_some_and(|index| state.rows[index].spans_rows());
+        let target_bounds = if multi_row || old_multi_row {
+            caret_item.and_then(|index| self.list.bounds_for_item(index))
+        } else if caret == previous_row {
             old_caret_bounds
         } else if rows.as_slice() == state.rows.as_ref() {
             caret_item.and_then(|index| self.list.bounds_for_item(index))
@@ -506,7 +514,7 @@ impl BodyList {
             if let Some(row) = target_bounds {
                 let top = self.list.viewport_bounds().top();
                 let bottom = top + viewport.height - px(8.);
-                if row.size.height < viewport.height {
+                if !multi_row && row.size.height < viewport.height {
                     let to_reveal = if row.top() < top {
                         row.top() - top
                     } else {
@@ -531,7 +539,7 @@ impl BodyList {
                         )
                         .map(|glide| (glide, 0.));
                     }
-                } else if row.top() >= bottom {
+                } else if row.top() >= bottom || row.bottom() <= top {
                     self.list.scroll_to(gpui::ListOffset {
                         item_ix: index,
                         offset_in_item: px(0.),
@@ -634,7 +642,7 @@ impl BodyList {
                     let document = state.document.as_ref().unwrap();
                     let block = &document.doc.blocks[index];
                     let paragraph = matches!(block.body, BlockBody::Paragraph { .. });
-                    let painted = if count == 1 && edits.is_empty() && paragraph {
+                    let painted = if count == 1 && paragraph && !raw {
                         let paint = SourcePaint {
                             row: first,
                             ..paint
