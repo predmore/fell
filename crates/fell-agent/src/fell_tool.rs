@@ -28,9 +28,11 @@ pub const FELL_MCP_TOOLS: &[&str] = &[
 ];
 
 /// Recognize a Fell tool from a preset's verified ACP identity fields.
-pub fn fell_tool(preset: &HarnessId, call: &ToolCallInfo) -> Option<&'static str> {
+/// `server` is this session's own MCP server name ([crate::AcpHost::fell_server]),
+/// random per session, so only a call that names it exactly is Fell's.
+pub fn fell_tool(preset: &HarnessId, server: &str, call: &ToolCallInfo) -> Option<&'static str> {
     let mcp = call.mcp_tool.as_ref()?;
-    if mcp.server != "fell"
+    if mcp.server != server
         || !matches!(
             (preset, mcp.source),
             // Gemini CLI reports a trimmed server name, so a user-config

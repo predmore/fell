@@ -304,9 +304,14 @@ fn matches_fell_tools_only_in_verified_permission_shapes() {
                 };
                 assert_eq!(tool_call.id, call["toolCallId"].as_str().unwrap());
                 assert_eq!(
-                    fell_tool(&preset, &tool_call),
+                    fell_tool(&preset, "fell", &tool_call),
                     expected,
                     "{preset:?}: {call}"
+                );
+                // Another session's server name never matches.
+                assert_eq!(
+                    fell_tool(&preset, "fell_0123456789abcdef", &tool_call),
+                    None
                 );
                 host.answer_permission(id, Some(OptionId("deny".into())));
             }

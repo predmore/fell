@@ -72,6 +72,7 @@ fn run(root: &Path) {
             program: std::env::current_exe().unwrap(),
             args: vec!["--fake-harness".into()],
             cwd: None,
+            session_access: false,
             pass_env: Vec::new(),
         },
         SessionSpec {
@@ -196,10 +197,12 @@ fn next(host: &AcpHost, events: &mut HostEvents) -> HostEvent {
 }
 
 fn prompt(host: &mut AcpHost, events: &mut HostEvents, text: &str) -> Value {
-    let turn = host.prompt(Prompt {
-        text: text.into(),
-        context: Vec::new(),
-    });
+    let turn = host
+        .prompt(Prompt {
+            text: text.into(),
+            context: Vec::new(),
+        })
+        .unwrap();
     assert!(matches!(next(host, events), HostEvent::TurnStarted { turn: id } if id == turn));
     let event = next(host, events);
     let HostEvent::MessageChunk { turn: id, text } = event else {
@@ -232,9 +235,23 @@ fn fake_harness() {
     let [server] = entries.as_slice() else {
         panic!("expected just Fell, got {entries:?}")
     };
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap();
-    let runtime = Path::new(&runtime);
-    assert_eq!(server["name"], "fell");
+    // The harness has no desktop session; Fell hands fell-mcp its runtime
+    // folder through the server entry.
+    assert!(std::env::var_os("XDG_RUNTIME_DIR").is_none());
+    let runtime = server["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "XDG_RUNTIME_DIR")
+        .and_then(|entry| entry["value"].as_str())
+        .map(std::path::PathBuf::from)
+        .unwrap();
+    let runtime = runtime.as_path();
+    let name = server["name"].as_str().unwrap();
+    assert!(
+        name.strip_prefix("fell_")
+            .is_some_and(|suffix| suffix.len() == 16)
+    );
     assert_eq!(server["command"], MCP);
     assert_eq!(
         server["args"],
@@ -289,7 +306,10 @@ fn fake_harness() {
 
     while let Some(request) = read(&mut input) {
         assert_eq!(request["method"], "session/prompt");
-        let action = request["params"]["prompt"][0]["text"].as_str().unwrap();
+        // The first prompt leads with Fell's rules; the action is the
+        // last block.
+        let blocks = request["params"]["prompt"].as_array().unwrap();
+        let action = blocks.last().unwrap()["text"].as_str().unwrap();
         if action == "wait and list" {
             // Intentionally send no MCP request until the idle notification arrives.
             assert_eq!(
