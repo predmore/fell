@@ -2798,16 +2798,19 @@ impl ComposeView {
             "$" => {
                 self.editor.clamp();
                 self.editor.col = self.editor.lines[self.editor.row].chars().count();
+                self.editor.preferred = self.editor.col;
             }
             "w" => self.word(true),
             "b" => self.word(false),
             "g" => {
                 self.editor.row = 0;
                 self.editor.col = 0;
+                self.editor.preferred = 0;
             }
             "G" => {
                 self.editor.row = self.editor.lines.len().saturating_sub(1);
                 self.editor.col = 0;
+                self.editor.preferred = 0;
             }
             "x" => {
                 self.editor.clamp();
@@ -5215,7 +5218,7 @@ fn raw_source_block_at(
                 paint.font.weight = FontWeight(680.);
             }
             if code {
-                paint.font.family = "monospace".into();
+                paint.font = crate::render::code_font(paint.window, paint.font, None);
             }
             if quoted {
                 paint.colors.fg = colors.dim;
@@ -5264,7 +5267,21 @@ fn raw_source_block_at(
             let label = list_label(*ordered, *start, item_index);
             let marker = list_bullet(&label, paint.text_px, colors);
             let measure = |text: &str, size| text_px(paint.window, text, size, &paint.font.family);
-            let label_width = measure(&label, paint.text_px * 1.125);
+            let mut label_style = paint.window.text_style();
+            label_style.font_family = paint.font.family.clone();
+            label_style.font_weight = FontWeight(700.);
+            let label_width = f32::from(
+                paint
+                    .window
+                    .text_system()
+                    .shape_line(
+                        label.clone().into(),
+                        px(paint.text_px * 1.125),
+                        &[label_style.to_run(label.len())],
+                        None,
+                    )
+                    .width,
+            );
             let prefix = &line[..marker_end];
             let marker_text = prefix.trim_end();
             let source_width = measure(marker_text, paint.text_px);
@@ -6907,7 +6924,7 @@ fn quote_surface(colors: Palette) -> gpui::Div {
 }
 
 fn code_surface(colors: Palette) -> gpui::Div {
-    div().bg(rgb(colors.panel))
+    div().w_full().bg(rgb(colors.panel))
 }
 
 /// Expand tabs at the same eight-column stops as the HTML quote.
@@ -6953,6 +6970,7 @@ fn list_label(ordered: bool, start: u64, index: usize) -> String {
 
 fn list_bullet(label: &str, text_px: f32, colors: Palette) -> gpui::Div {
     div()
+        .whitespace_nowrap()
         .text_size(px(text_px * 1.125))
         .font_weight(FontWeight(700.))
         .text_color(rgb(colors.accent))
