@@ -7,6 +7,7 @@ pub(super) struct Block {
     head: TextPoint,
     to_end: bool,
     geometry: Vec<LeafGeometry>,
+    bounds: Bounds<Pixels>,
     rows: Vec<BlockRow>,
     pub(super) ranges: HashMap<usize, Rc<[Range<usize>]>>,
     pub(super) head_on_right: bool,
@@ -67,6 +68,50 @@ struct BlockLine {
 struct BlockRow {
     top: Pixels,
     lines: Vec<BlockLine>,
+}
+
+struct TableLine {
+    top: Pixels,
+    quote: u8,
+    depth: Option<u8>,
+    fields: Vec<Option<(Pixels, String)>>,
+}
+
+impl TableLine {
+    fn push(&mut self, column: usize, text: &str, depth: u8) {
+        let Some(Some((_, field))) = self.fields.get_mut(column) else {
+            return;
+        };
+        let text = text.trim_end();
+        if text.is_empty() {
+            return;
+        }
+        self.depth.get_or_insert(depth);
+        if field.is_empty() {
+            field.push_str(text);
+        } else {
+            field.push(' ');
+            field.push_str(text.trim_start());
+        }
+    }
+
+    fn finish(self) -> (Pixels, QuoteLine) {
+        let mut fields: Vec<_> = self.fields.into_iter().flatten().collect();
+        fields.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+        let mut text = fields
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\t");
+        text.truncate(text.trim_end().len());
+        (
+            self.top,
+            QuoteLine {
+                depth: self.depth.unwrap_or(self.quote),
+                text,
+            },
+        )
+    }
 }
 
 impl Block {
@@ -199,16 +244,21 @@ impl Block {
             head: selection.head.clone(),
             to_end: selection.block_to_end,
             geometry,
+            bounds: Bounds::from_corners(
+                point(left, top) - first.bounds.origin,
+                point(right.unwrap_or(px(f32::INFINITY)), bottom) - first.bounds.origin,
+            ),
             rows,
             ranges,
             head_on_right: h_left >= a_left,
         })
     }
 
-    pub(super) fn text(&self, leaves: &[Leaf]) -> Option<String> {
+    pub(super) fn text(&self, state: &State) -> Option<String> {
         self.rows.first()?;
         Some(
-            self.lines(leaves, false)
+            self.lines(state, false)
+                .into_iter()
                 .map(|line| line.text)
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -223,20 +273,63 @@ impl Block {
             .find_map(|line| Some((line.at, line.ranges.first()?.start)))
     }
 
-    pub(super) fn quote(&self, leaves: &[Leaf]) -> Vec<QuoteLine> {
-        self.lines(leaves, true).collect()
+    pub(super) fn quote(&self, state: &State) -> Vec<QuoteLine> {
+        self.lines(state, true)
     }
 
-    fn lines<'a>(
-        &'a self,
-        leaves: &'a [Leaf],
-        quoting: bool,
-    ) -> impl Iterator<Item = QuoteLine> + 'a {
-        self.rows.iter().map(move |row| {
+    fn lines(&self, state: &State, quoting: bool) -> Vec<QuoteLine> {
+        let Some((at, _)) = state.resolve(&self.anchor) else {
+            return Vec::new();
+        };
+        let anchor = &state.leaves[at];
+        let mut table_lines = HashMap::new();
+        for row in state
+            .table_rows
+            .iter()
+            .filter(|row| row.group == anchor.group)
+        {
+            let offset = row.offset - anchor.bounds.origin;
+            let top = row.bounds.top() + offset.y;
+            if top >= self.bounds.bottom() || row.bounds.bottom() + offset.y <= self.bounds.top() {
+                continue;
+            }
+            table_lines.entry(row.id).or_insert_with(|| TableLine {
+                top,
+                quote: row.quote,
+                depth: None,
+                fields: row
+                    .cells
+                    .iter()
+                    .map(|cell| {
+                        let left = cell.left() + offset.x;
+                        (left < self.bounds.right() && cell.right() + offset.x > self.bounds.left())
+                            .then(|| (left, String::new()))
+                    })
+                    .collect(),
+            });
+        }
+
+        let mut lines = Vec::new();
+        for row in &self.rows {
             let mut depth = None;
             let mut text = String::new();
+            let mut screen_row = row.lines.is_empty();
             for line in &row.lines {
-                let leaf = &leaves[line.at];
+                let leaf = &state.leaves[line.at];
+                if let Some((table, index, column)) = leaf.ctx.cell
+                    && let Some(table_row) = table_lines.get_mut(&(table, index))
+                {
+                    if !line.ranges.is_empty() && !(quoting && leaf.ctx.omit_from_quote) {
+                        let piece: String = line
+                            .ranges
+                            .iter()
+                            .map(|range| clean(&leaf.text, range.clone(), &leaf.skip))
+                            .collect();
+                        table_row.push(column as usize, &piece, leaf.ctx.quote);
+                    }
+                    continue;
+                }
+                screen_row = true;
                 if line.ranges.is_empty() || (quoting && leaf.ctx.omit_from_quote) {
                     continue;
                 }
@@ -248,12 +341,20 @@ impl Block {
                     text.push_str(&clean(&leaf.text, range.clone(), &leaf.skip));
                 }
             }
-            text.truncate(text.trim_end().len());
-            QuoteLine {
-                depth: depth.unwrap_or_default(),
-                text,
+            if screen_row {
+                text.truncate(text.trim_end().len());
+                lines.push((
+                    row.top,
+                    QuoteLine {
+                        depth: depth.unwrap_or_default(),
+                        text,
+                    },
+                ));
             }
-        })
+        }
+        lines.extend(table_lines.into_values().map(TableLine::finish));
+        lines.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+        lines.into_iter().map(|(_, line)| line).collect()
     }
 }
 

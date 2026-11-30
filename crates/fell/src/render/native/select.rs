@@ -972,6 +972,7 @@ pub(crate) struct MenuFrame {
 #[derive(Default)]
 struct State {
     leaves: Vec<Leaf>,
+    table_rows: Vec<TableRowBounds>,
     link_hitboxes: Vec<(Hitbox, Arc<str>)>,
     non_text: Vec<NonText>,
     index: std::collections::HashMap<LeafId, usize>,
@@ -1085,15 +1086,15 @@ impl ReaderSelection {
         .flatten()
     }
 
-    /// Use the reading-order span or the block's screen rows.
+    /// Use the reading-order span or the block's geometry.
     fn with_pieces<R>(
         &self,
         span: impl FnOnce(&[Piece]) -> R,
-        block: impl FnOnce(&Block, &[Leaf]) -> R,
+        block: impl FnOnce(&Block, &State) -> R,
     ) -> Option<R> {
         let state = self.0.borrow();
         if state.current.as_ref()?.unit == Unit::Block {
-            return Some(block(state.block_now()?, &state.leaves));
+            return Some(block(state.block_now()?, &state));
         }
         let ((first, start), (last, end)) = state.span_now()?;
         if (first, start) == (last, end) {
@@ -1140,7 +1141,7 @@ impl ReaderSelection {
                 };
                 (selection_lines(pieces, true), selection_blocks(pieces))
             },
-            |block, leaves| (block.quote(leaves), Vec::new()),
+            |block, state| (block.quote(state), Vec::new()),
         )
         .filter(|(lines, _)| lines.iter().any(|line| !line.text.trim().is_empty()))
     }
@@ -1908,6 +1909,7 @@ impl State {
 
     fn begin_frame(&mut self, now: Instant, motion: Motion, (color, head_color): (u32, u32)) {
         self.leaves.clear();
+        self.table_rows.clear();
         self.link_hitboxes.clear();
         self.non_text.clear();
         self.index.clear();
@@ -2088,23 +2090,71 @@ pub(super) fn active() -> bool {
     ACTIVE.with_borrow(Option::is_some)
 }
 
-/// The start of a row's leaves, before its contents prepaint.
-pub(super) fn leaf_count() -> usize {
+#[derive(Clone)]
+struct TableRowBounds {
+    id: (u32, u32),
+    group: Option<SharedString>,
+    quote: u8,
+    bounds: Bounds<Pixels>,
+    cells: Rc<[Bounds<Pixels>]>,
+    offset: Point<Pixels>,
+}
+
+/// Record the entire row, including cells which have no selectable text.
+pub(super) fn register_table_row(id: (u32, u32), quote: u8, cells: Vec<Bounds<Pixels>>) {
+    ACTIVE.with_borrow(|active| {
+        let Some((selection, group)) = active else {
+            return;
+        };
+        let Some(bounds) = cells.iter().copied().reduce(|row, cell| row.union(&cell)) else {
+            return;
+        };
+        selection.0.borrow_mut().table_rows.push(TableRowBounds {
+            id,
+            group: group.clone(),
+            quote,
+            bounds,
+            cells: cells.into(),
+            offset: Point::default(),
+        });
+    });
+}
+
+#[derive(Default)]
+pub(super) struct RowCaptureStart {
+    leaves: usize,
+    table_rows: usize,
+}
+
+pub(super) struct RowSelection {
+    pub(super) leaves: Vec<Leaf>,
+    table_row: Option<TableRowBounds>,
+}
+
+/// The start of a table's selection geometry, before its contents prepaint.
+pub(super) fn row_capture_start() -> RowCaptureStart {
     ACTIVE.with_borrow(|active| {
         active
             .as_ref()
-            .map_or(0, |(selection, _)| selection.0.borrow().leaves.len())
+            .map_or_else(RowCaptureStart::default, |(selection, _)| {
+                let state = selection.0.borrow();
+                RowCaptureStart {
+                    leaves: state.leaves.len(),
+                    table_rows: state.table_rows.len(),
+                }
+            })
     })
 }
 
 /// Save selection geometry relative to the row. Hitboxes belong to a frame.
-pub(super) fn capture_rows(first: usize, rows: &[Bounds<Pixels>]) -> Vec<Vec<Leaf>> {
+pub(super) fn capture_rows(first: RowCaptureStart, rows: &[Bounds<Pixels>]) -> Vec<RowSelection> {
     ACTIVE.with_borrow(|active| {
         let Some((selection, _)) = active else {
             return Vec::new();
         };
         let selection = selection.0.borrow();
-        let mut leaves = selection.leaves[first..].iter().peekable();
+        let mut leaves = selection.leaves[first.leaves..].iter().peekable();
+        let mut table_rows = selection.table_rows[first.table_rows..].iter().peekable();
         rows.iter()
             .map(|bounds| {
                 let mut row = Vec::new();
@@ -2114,21 +2164,36 @@ pub(super) fn capture_rows(first: usize, rows: &[Bounds<Pixels>]) -> Vec<Vec<Lea
                     leaf.hitbox = None;
                     row.push(leaf);
                 }
-                row
+                let table_row = table_rows
+                    .next_if(|row| row.bounds.top() < bounds.bottom())
+                    .cloned()
+                    .map(|mut row| {
+                        row.offset -= bounds.origin;
+                        row
+                    });
+                RowSelection {
+                    leaves: row,
+                    table_row,
+                }
             })
             .collect()
     })
 }
 
-/// Offscreen table text remains in reading order for selection and copy.
-pub(super) fn replay_leaves<'a>(rows: impl IntoIterator<Item = (&'a [Leaf], Point<Pixels>)>) {
+/// Offscreen table geometry remains available for selection and copy.
+pub(super) fn replay_rows<'a>(rows: impl IntoIterator<Item = (&'a RowSelection, Point<Pixels>)>) {
     ACTIVE.with_borrow(|active| {
         let Some((selection, group)) = active else {
             return;
         };
         let mut selection = selection.0.borrow_mut();
-        for (leaves, origin) in rows {
-            for mut leaf in leaves.iter().cloned() {
+        for (row, origin) in rows {
+            if let Some(mut table_row) = row.table_row.clone() {
+                table_row.offset += origin;
+                table_row.group.clone_from(group);
+                selection.table_rows.push(table_row);
+            }
+            for mut leaf in row.leaves.iter().cloned() {
                 let at = selection.leaves.len();
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     selection.index.entry(leaf.id)

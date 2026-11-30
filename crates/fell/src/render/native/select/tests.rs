@@ -742,7 +742,6 @@ fn visual_block_dollar_runs_to_each_row_end_and_gv_restores_it() {
     start_block_at(&mut window, &state, 1);
     moved(&mut window, &state, Move::LineEnd, 1);
     moved(&mut window, &state, Move::Down, 2);
-    moved(&mut window, &state, Move::SwapEnds, 1);
     window.update(|window, cx| window.draw(cx).clear());
     assert_eq!(state.text().as_deref(), Some("bcde\ny\n123456"));
     state.end_visual();
@@ -750,6 +749,33 @@ fn visual_block_dollar_runs_to_each_row_end_and_gv_restores_it() {
     window.update(|window, cx| window.draw(cx).clear());
     assert_eq!(state.visual(), Some(VisualKind::Block));
     assert_eq!(state.text().as_deref(), Some("bcde\ny\n123456"));
+}
+
+#[test]
+fn swapping_block_ends_after_dollar_restores_the_head_column() {
+    let (_app, mut window, state) = reader("<pre>abcdef\nabcdef\nabcdef</pre>");
+    place(&mut window, &state, 0, "abcdef\n".len() + 1);
+    state.end_visual();
+    assert!(state.start_visual_as("message", whole(), VisualStart::Block));
+    moved(&mut window, &state, Move::Down, 1);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    moved(&mut window, &state, Move::SwapEnds, 1);
+    assert!(!state.0.borrow().current.as_ref().unwrap().block_to_end);
+    moved(&mut window, &state, Move::Up, 1);
+    redraw(&mut window);
+    assert_eq!(state.text().as_deref(), Some("bcdef\nbcdef\nbcdef"));
+}
+
+#[test]
+fn a_missing_bracket_object_keeps_the_visual_block() {
+    let (_app, mut window, state) = reader("<pre>abcdef\nabcdef</pre>");
+    start_block_at(&mut window, &state, 1);
+    moved(&mut window, &state, Move::Down, 1);
+    moved(&mut window, &state, Move::Right, 1);
+    redraw(&mut window);
+    object(&mut window, &state, 'b', false, 1);
+    assert_eq!(state.visual(), Some(VisualKind::Block));
+    assert_eq!(state.text().as_deref(), Some("bc\nbc"));
 }
 
 #[test]
@@ -806,6 +832,67 @@ fn visual_block_copies_table_cells_with_tabs_and_quotes_rows_as_text() {
         ],
     );
     assert!(blocks.is_empty());
+}
+
+#[test]
+fn visual_block_keeps_blank_middle_table_cells() {
+    let (_app, mut window, state) = reader(concat!(
+        "<table><tr><td>Skip</td><td>Northfield</td><td></td><td>97.6</td><td></td></tr>",
+        "<tr><td>Skip</td><td>Pass</td><td>48</td><td>61.3</td><td></td></tr></table>",
+    ));
+    place(&mut window, &state, 1, 0);
+    state.set_visual_kind(VisualKind::Block);
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    redraw(&mut window);
+    let expected = "Northfield\t\t97.6\nPass\t48\t61.3";
+    assert_eq!(state.text().as_deref(), Some(expected));
+    assert_eq!(state.reply_text().as_deref(), Some(expected));
+}
+
+#[test]
+fn visual_block_joins_wrapped_table_cell_lines_with_spaces() {
+    let note = "rain snow wind hail fog ".repeat(8);
+    let note = note.trim_end();
+    let (_app, mut window, state) = reader(&format!(
+        "<table><tr><td>{note}</td><td>XYZ</td></tr><tr><td>Clear</td><td>XYZ</td></tr></table>"
+    ));
+    window.simulate_resize(gpui::size(px(320.), px(700.)));
+    redraw(&mut window);
+    assert!(state.0.borrow().leaves[0].line_count() > 1);
+    assert!(state.start_visual_as("message", whole(), VisualStart::Block));
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    redraw(&mut window);
+    let expected = format!("{note}\tXYZ\nClear\tXYZ");
+    assert_eq!(state.text().as_deref(), Some(expected.as_str()));
+    assert_eq!(state.reply_text().as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn visual_block_copies_a_wrapped_table_header_as_one_row() {
+    let (_app, mut window, state) = reader(concat!(
+        "<table><tr><th>Elevation (m)</th><th>Rain (mm)</th></tr>",
+        "<tr><td>560</td><td>97.6</td></tr></table>",
+    ));
+    let grid_wraps = (150..250).step_by(2).any(|width| {
+        window.simulate_resize(gpui::size(px(width as f32), px(700.)));
+        redraw(&mut window);
+        let state = state.0.borrow();
+        let leaves = &state.leaves;
+        leaves.len() == 4
+            && leaves[0].bounds.top() == leaves[1].bounds.top()
+            && leaves[0].line_count() == 2
+            && leaves[0].text[leaves[0].line_range(1)].trim() == "(m)"
+    });
+    assert!(grid_wraps, "the units should wrap in a grid");
+    assert!(state.start_visual_as("message", whole(), VisualStart::Block));
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    redraw(&mut window);
+    let expected = "Elevation (m)\tRain (mm)\n560\t97.6";
+    assert_eq!(state.text().as_deref(), Some(expected));
+    assert_eq!(state.reply_text().as_deref(), Some(expected));
 }
 
 #[test]
@@ -952,6 +1039,14 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     window.simulate_resize(gpui::size(px(980.), px(700.)));
     window.update(|window, cx| window.draw(cx).clear());
     assert_warm(&mut window);
+    assert!(selection.start_visual_as("message", whole(), VisualStart::Block));
+    moved(&mut window, &selection, Move::MessageEnd, 1);
+    moved(&mut window, &selection, Move::LineEnd, 1);
+    redraw(&mut window);
+    assert!(selection.text().unwrap().ends_with(&format!(
+        "{LEFT} 1998 Ready\t{RIGHT} 1998 First Last\nDepot 1999\tRoute 1999"
+    )));
+    selection.reset();
     start(&mut window);
     moved(&mut window, &selection, Move::Down, 1);
     assert_eq!(head().1, 0);

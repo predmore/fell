@@ -400,10 +400,7 @@ impl ReaderSelection {
                 _ => {
                     visual.goal_x = None;
                     visual.goal_row = None;
-                    visual.line_end = motion == Move::LineEnd
-                        || (motion == Move::SwapEnds
-                            && kind == VisualKind::Block
-                            && visual.line_end);
+                    visual.line_end = motion == Move::LineEnd;
                 }
             }
         }
@@ -1309,7 +1306,7 @@ impl State {
         let current = self.current.as_mut()?;
         current.head = head;
         current.anchor = (anchor.clone(), anchor);
-        current.block_to_end &= !same_row;
+        current.block_to_end = false;
         Some(())
     }
 

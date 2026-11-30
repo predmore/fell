@@ -49,12 +49,9 @@ impl ReaderSelection {
         count: usize,
     ) -> Option<Bounds<Pixels>> {
         let mut state = self.0.borrow_mut();
-        let kind = state.visual?.kind;
+        state.visual?;
         if state.press.is_some() {
             return None;
-        }
-        if kind == VisualKind::Block {
-            state.set_visual_kind(VisualKind::Char);
         }
         let current = state.current.clone()?;
         let anchor = state.resolve(&current.anchor.0)?;

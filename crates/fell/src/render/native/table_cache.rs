@@ -128,7 +128,7 @@ struct CachedLayout {
 struct CachedRow {
     index: usize,
     bounds: Bounds<Pixels>,
-    leaves: Vec<select::Leaf>,
+    selection: select::RowSelection,
 }
 
 pub(super) type RowCapture = Rc<RefCell<Vec<Bounds<Pixels>>>>;
@@ -174,6 +174,7 @@ impl LargeTable {
 
     fn shell(&self) -> TableElement {
         TableElement {
+            id: self.source.cells().id(),
             header: Vec::new(),
             rows: Vec::new(),
             align: self.source.align.clone(),
@@ -313,15 +314,15 @@ impl Element for LargeTable {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let first_leaf = frame.cold.as_ref().map(|_| select::leaf_count());
+        let capture_start = frame.cold.as_ref().map(|_| select::row_capture_start());
         frame.table.prepaint(window, cx);
         if let Some(cold) = frame.cold.take() {
             let bounds = std::mem::take(&mut *cold.capture.borrow_mut());
             let Some(origin) = bounds.first().map(|row| row.origin) else {
                 return;
             };
-            let leaves = select::capture_rows(first_leaf.expect("cold layout"), &bounds);
-            if leaves.iter().all(Vec::is_empty) {
+            let selection = select::capture_rows(capture_start.expect("cold layout"), &bounds);
+            if selection.iter().all(|row| row.leaves.is_empty()) {
                 return;
             }
             let height = bounds.last().expect("recorded table rows").bottom() - origin.y;
@@ -333,14 +334,14 @@ impl Element for LargeTable {
             let has_header = measure.layout.grid && !self.source.header.is_empty();
             let rows = bounds
                 .into_iter()
-                .zip(leaves)
+                .zip(selection)
                 .enumerate()
-                .map(|(index, (mut bounds, leaves))| {
+                .map(|(index, (mut bounds, selection))| {
                     bounds.origin -= origin;
                     CachedRow {
                         index: index + usize::from(!has_header),
                         bounds,
-                        leaves,
+                        selection,
                     }
                 })
                 .collect();
@@ -419,9 +420,9 @@ impl Element for VisibleRows {
         let first = rows.partition_point(|row| row.bounds.bottom() + bounds.top() < viewport.top());
         let end = rows.partition_point(|row| row.bounds.top() + bounds.top() <= viewport.bottom());
         let replay = |rows: &[CachedRow]| {
-            select::replay_leaves(
+            select::replay_rows(
                 rows.iter()
-                    .map(|row| (row.leaves.as_slice(), bounds.origin + row.bounds.origin)),
+                    .map(|row| (&row.selection, bounds.origin + row.bounds.origin)),
             );
         };
         replay(&rows[..first]);
@@ -448,7 +449,7 @@ impl Element for VisibleRows {
                 if measure.layout.grid {
                     shell.grid_row(row.index, cells, &measure.widths, bases.as_deref())
                 } else {
-                    shell.stacked_row(cells, measure)
+                    shell.stacked_row(row.index, cells, measure)
                 }
             }
             .w(row.bounds.size.width)
