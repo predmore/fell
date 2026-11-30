@@ -11,3 +11,12 @@ The demo mailbox runs in headless Sway, with one temporary demo message added fo
 | [light-577-narrow.png](light-577-narrow.png) (from [3](light-577-3-narrow.png), [4](light-577-4-narrow-k.png)) | Then the window narrows to 520 px and the text rewraps. `k` goes from "matches." to the line directly above it, at the same column ("pas\|t"), where Vim's column puts it. Before this change, `k` used the column and screen row taken at 1440 px, and landed on the first screen line at an x that is now off the card. |
 
 `v` on a partly visible cursor line, and repeated `ip`/`ap` across empty elements (#595), have unit tests and no screenshots. The cursor line glides into view through the same reveal as other starts.
+
+## Round 2
+
+| File | What it shows |
+| --- | --- |
+| [595-v-before-after.png](595-v-before-after.png) (from [before](595-before-v.png) and [after](595-after-v.png)) | **#595.** A short window (1440 × 304). The reader cursor is on "Sam has the keys", which the bottom of the view cuts in half. `v` starts on its "S", and the reader glides the line fully into view. Before this change, `v` started on the first line in view ("Here"). |
+| [slow-595-v.mp4](slow-595-v.mp4) · [frames at 4 fps](slow-595-v-glide.png) | The same, slowed tenfold: the glide takes three or four tiles (about 100 ms real), and the head mark fades in with it. |
+
+Also in round 2: the status bar reads `visual` (or `visual line`) from the moment `v` (or `V`) is pressed, while the start waits for its text. The demo's bodies are local and the wait lasts a frame, so it can't be captured here. A unit test covers it.
