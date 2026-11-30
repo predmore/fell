@@ -14,6 +14,7 @@ use std::ops::ControlFlow;
 use mail_parser::{DateTime, HeaderForm, MessageParser, MessageRef, PartKind};
 
 use crate::account::AccountId;
+use crate::compose::draft_quote;
 use crate::message::{
     Address, Disposition, Message, MessageHeaders, MessageId, MessageParts, MimePart, PartRole,
     RemoteId, TransferEncoding,
@@ -121,7 +122,7 @@ pub(crate) fn parse_draft(
     id: &str,
     raw: &[u8],
 ) -> crate::Result<crate::compose::StoredCompose> {
-    use crate::compose::{DraftFields, ResolvedFile, StoredCompose, draft_quote};
+    use crate::compose::{DraftFields, ResolvedFile, StoredCompose};
 
     let parsed = MessageParser::new()
         .parse(raw)
@@ -130,15 +131,11 @@ pub(crate) fn parse_draft(
         .html_body()
         .filter(|part| matches!(part.kind(), PartKind::Html))
         .peekable();
-    let html = if html_parts.peek().is_some() {
-        Some(
-            joined(html_parts, |_| true)
-                .unwrap_or_default()
-                .replace("\r\n", "\n"),
-        )
-    } else {
-        None
-    };
+    let html = html_parts
+        .peek()
+        .is_some()
+        .then(|| joined(html_parts, |_| true).unwrap_or_default());
+    let html = html.as_deref().map(draft_quote::normalize);
     let addresses = |list| {
         address_list(list)
             .into_iter()
@@ -171,19 +168,19 @@ pub(crate) fn parse_draft(
             .map(str::to_string),
         ..DraftFields::default()
     };
-    let plain = joined(parsed.text_body(), |kind| matches!(kind, PartKind::Text))
-        .map(|plain| plain.replace("\r\n", "\n"));
-    let quote_header = parsed
-        .headers()
-        .get(draft_quote::HEADER)
-        .and_then(|header| header.value().as_text());
+    let plain = joined(parsed.text_body(), |kind| matches!(kind, PartKind::Text));
+    let plain = plain.as_deref().map(draft_quote::normalize);
+    let quote_header = draft_quote_header(&parsed);
     let quote = plain
         .as_deref()
         .zip(html.as_deref())
         .and_then(|(plain, html)| draft_quote::split(quote_header?, plain, html));
     // A verified quote is stored and sent separately. Its tables do not
     // enter the editor, where the same markup would lose its formatting.
-    let editable_html = quote.as_ref().map(|(_, body, _)| *body).or(html.as_deref());
+    let editable_html = quote
+        .as_ref()
+        .map(|quote| quote.body_html)
+        .or(html.as_deref());
     // A stale boundary can still open the whole plain part. Skip the marked
     // quote in the formatting check and keep its text in the editor body.
     let recover_plain_quote = quote.is_none()
@@ -197,12 +194,12 @@ pub(crate) fn parse_draft(
     if editable_html.is_some_and(has_uneditable_formatting) {
         return Err(crate::Error::DraftFormattingUnavailable);
     }
-    let (mut body, mut reply) = if let Some((body, _, reply)) = quote {
+    let (mut body, mut reply) = if let Some(quote) = quote {
         // A verified quote can leave an empty editable body.
-        (body.to_owned(), reply)
+        (quote.body.to_owned(), quote.into_reply())
     } else {
         let body = if let Some(plain) = plain.filter(|text| !text.trim().is_empty()) {
-            plain
+            plain.into_owned()
         } else if let Some(html) = &html {
             let text = html_draft_body(html);
             if text.trim().is_empty() {
@@ -662,7 +659,7 @@ fn keep_sender_attestation(message: &mail_parser::Message<'_>, parts: &mut Messa
     }
 }
 
-/// The HTML and plain-text body parts as sent, and the bulk-mail headers.
+/// The HTML and plain-text body parts as sent, and selected MIME headers.
 ///
 /// `text_body` and `html_body` (RFC 8621) list stand-ins for a missing
 /// alternative: an HTML part in the text body of HTML-only mail, and the
@@ -673,13 +670,28 @@ fn body_parts(message: &mail_parser::Message<'_>) -> MessageParts {
     let html = joined(message.html_body(), |kind| matches!(kind, PartKind::Html));
     let plain = joined(message.text_body(), |kind| matches!(kind, PartKind::Text));
     let mime_parts = list_parts(message.root(), html.as_deref());
+    let mut bulk_headers = bulk_headers(message);
+    // Keep the boundary with the cached MIME parts. It is verified against
+    // both bodies before use, including when the store combines copies.
+    if let Some(value) = draft_quote_header(message).filter(|value| {
+        value.len() <= draft_quote::MAX_HEADER_BYTES && !value.contains(['\u{1e}', '\u{1f}'])
+    }) {
+        bulk_headers.push((draft_quote::HEADER.into(), value.into()));
+    }
     MessageParts {
         html,
         plain,
-        bulk_headers: bulk_headers(message),
+        bulk_headers,
         trusted_sender_delivery: false,
         mime_parts,
     }
+}
+
+fn draft_quote_header<'a>(message: &'a mail_parser::Message<'_>) -> Option<&'a str> {
+    message
+        .headers()
+        .get(draft_quote::HEADER)
+        .and_then(|header| header.value().as_text())
 }
 
 fn joined<'m>(

@@ -712,13 +712,13 @@ pub fn draft_conversation(draft: &DraftSummary, me: &str, now: i64) -> Vec<ConvM
             Vec::new()
         };
         message.expanded = true;
-        if let Some(body) = draft_reader_body_with_unavailable(
-            &draft.body,
-            &draft.subject,
-            !draft.owner.trim().is_empty(),
-            &draft.unavailable_attachments,
-        ) {
-            message.body = body;
+        if !draft.body.trim().is_empty() {
+            message.body = draft_reader_body_with_unavailable(
+                &draft.body,
+                &draft.subject,
+                !draft.owner.trim().is_empty(),
+                &draft.unavailable_attachments,
+            );
         }
         message.context = draft_context(draft, me, now);
     }
@@ -767,8 +767,8 @@ pub fn draft_context(draft: &DraftSummary, me: &str, now: i64) -> Option<String>
     })
 }
 
-pub(crate) fn draft_reader_body(body: &str, subject: &str, agent: bool) -> Option<RenderedBody> {
-    draft_reader_body_with_unavailable(body, subject, agent, &[])
+pub(crate) fn draft_reader_body(body: &str, subject: &str) -> RenderedBody {
+    draft_reader_body_with_unavailable(body, subject, false, &[])
 }
 
 fn draft_reader_body_with_unavailable(
@@ -776,19 +776,17 @@ fn draft_reader_body_with_unavailable(
     subject: &str,
     agent: bool,
     unavailable: &[String],
-) -> Option<RenderedBody> {
-    (!body.trim().is_empty()).then(|| {
-        let mut doc = draft_preview_document(body, subject);
-        if !unavailable.is_empty() {
-            mark_unavailable_images(&mut doc.blocks, unavailable);
-        }
-        RenderedBody {
-            blocks: vec![BodyBlock::Markdown {
-                doc: std::sync::Arc::new(doc),
-                agent,
-            }],
-        }
-    })
+) -> RenderedBody {
+    let mut doc = draft_preview_document(body, subject);
+    if !unavailable.is_empty() {
+        mark_unavailable_images(&mut doc.blocks, unavailable);
+    }
+    RenderedBody {
+        blocks: vec![BodyBlock::Markdown {
+            doc: std::sync::Arc::new(doc),
+            agent,
+        }],
+    }
 }
 
 fn unavailable_attachment_label(path: &str) -> String {
@@ -2004,6 +2002,15 @@ mod tests {
             empty[0].body.blocks.as_slice(),
             [BodyBlock::Text(_)]
         ));
+    }
+
+    #[test]
+    fn a_synced_draft_with_no_editable_text_keeps_an_empty_markdown_preview() {
+        let body = super::draft_reader_body("", "Re: Plans");
+        let [BodyBlock::Markdown { doc, .. }] = body.blocks.as_slice() else {
+            panic!("a Markdown body is needed to suppress the original HTML");
+        };
+        assert!(doc.blocks.is_empty());
     }
 
     #[test]

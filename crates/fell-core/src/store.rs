@@ -479,6 +479,10 @@ pub struct SyncedDraftPreview {
 /// by compressed size and the Drafts list by decoded HTML bytes.
 pub const STORE_PREPARE_BYTES: u64 = 32 * 1024;
 
+/// The most cached draft text the Drafts list verifies a quote boundary
+/// over, per row.
+const LIST_QUOTE_VERIFY_BYTES: usize = 1 << 20;
+
 /// One page of FTS hits. `next_cursor` is passed back to [`Store::search_page`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchPage {
@@ -2448,32 +2452,17 @@ impl Store {
                 let fallback: Option<String> = row.get(4)?;
                 let parts = bodies::read_body_text(&self.conn, account_id, &id)?;
                 let html = parts.as_ref().and_then(|parts| parts.html.as_deref());
-                let (body, html_snippet) = if let Some(html) =
-                    html.filter(|html| html.len() as u64 > STORE_PREPARE_BYTES)
-                {
-                    // Keep list preparation bounded. A cheap formatting
-                    // check can fall back to the saved snippet. Import always
-                    // checks the full HTML before using the plain alternative.
-                    let plain = parts.as_ref().and_then(Self::plain_draft_part);
-                    if let Some(plain) = plain.filter(|_| !Self::large_draft_formatting_hint(html))
-                    {
-                        let end = plain.floor_char_boundary(STORE_PREPARE_BYTES as usize);
-                        (Some(plain[..end].to_owned()), None)
-                    } else {
-                        (None, Some(row.get(7)?))
-                    }
-                } else {
-                    let body = Self::editable_draft_text(parts.as_ref(), fallback.as_deref());
-                    let snippet = if body.is_none() {
-                        html.map(|html| {
-                            crate::imap::rfc822::html_snippet_text(html)
-                                .map(|text| crate::imap::rfc822::cap_snippet(&text).to_owned())
-                                .unwrap_or_default()
-                        })
-                    } else {
-                        None
-                    };
-                    (body, snippet)
+                let limit = STORE_PREPARE_BYTES as usize;
+                let body =
+                    Self::editable_draft_text(parts.as_ref(), fallback.as_deref(), Some(limit));
+                let html_snippet = match html.filter(|_| body.is_none()) {
+                    Some(html) if html.len() > limit => Some(row.get(7)?),
+                    Some(html) => Some(
+                        crate::imap::rfc822::html_snippet_text(html)
+                            .map(|text| crate::imap::rfc822::cap_snippet(&text).to_owned())
+                            .unwrap_or_default(),
+                    ),
+                    None => None,
                 };
                 out.insert(
                     thread.clone(),
@@ -2491,8 +2480,9 @@ impl Store {
         Ok(out)
     }
 
-    /// Read a synced draft's editable body for the reader.
-    /// Leave unsupported formatting to the native HTML reader.
+    /// Read a synced draft's editable body for the reader. An empty result
+    /// string is a verified reply with no editable text. `None` leaves the
+    /// original body to the reader.
     pub fn editable_draft_body(
         &self,
         account: &AccountId,
@@ -2500,41 +2490,66 @@ impl Store {
         fallback: Option<&str>,
     ) -> Result<Option<String>> {
         let parts = bodies::read_body_text(&self.conn, account, message_id)?;
-        Ok(Self::editable_draft_text(parts.as_ref(), fallback))
+        Ok(Self::editable_draft_text(parts.as_ref(), fallback, None))
     }
 
     fn editable_draft_text(
         parts: Option<&crate::MessageParts>,
         fallback: Option<&str>,
+        limit: Option<usize>,
     ) -> Option<String> {
-        let Some(parts) = parts else {
-            return Some(fallback.unwrap_or_default().to_owned());
-        };
-        if parts
-            .html
-            .as_deref()
-            .is_some_and(fell_render::html_has_uneditable_draft_formatting)
-        {
-            return None;
-        }
-        Some(
-            Self::plain_draft_part(parts)
-                .map(str::to_owned)
-                .or_else(|| {
-                    parts
-                        .html
-                        .as_deref()
-                        .map(crate::imap::rfc822::html_draft_body)
-                })
-                .unwrap_or_else(|| fallback.unwrap_or_default().to_owned()),
-        )
-    }
+        use crate::compose::draft_quote;
 
-    fn plain_draft_part(parts: &crate::MessageParts) -> Option<&str> {
-        parts
+        let copy_body = |text: &str| {
+            let end = limit.map_or(text.len(), |limit| text.floor_char_boundary(limit));
+            text[..end].to_owned()
+        };
+        let has_preview = |text: &str| limit.is_some() || !text.trim().is_empty();
+        let Some(parts) = parts else {
+            let text = fallback.unwrap_or_default();
+            return has_preview(text).then(|| copy_body(text));
+        };
+        let plain = parts
             .plain
             .as_deref()
-            .filter(|plain| !plain.trim().is_empty())
+            .filter(|plain| !plain.trim().is_empty());
+        let html = parts.html.as_deref();
+        let preview = |plain: Option<&str>, html: Option<&str>| {
+            if let Some(html) = html {
+                // Keep list preparation bounded by avoiding a DOM for large
+                // editable HTML. The reader and import check it in full.
+                if limit.is_some_and(|limit| html.len() > limit) {
+                    return plain
+                        .filter(|_| !Self::large_draft_formatting_hint(html))
+                        .map(copy_body);
+                }
+                if fell_render::html_has_uneditable_draft_formatting(html) {
+                    return None;
+                }
+            }
+            Some(
+                plain
+                    .map(copy_body)
+                    .or_else(|| html.map(crate::imap::rfc822::html_draft_body))
+                    .unwrap_or_else(|| copy_body(fallback.unwrap_or_default())),
+            )
+        };
+        if let (Some(plain), Some(html)) = (plain, html)
+            // The list hashes a quote only up to a budget; a bigger draft
+            // keeps the bounded path below. The reader checks it in full.
+            && limit.is_none_or(|_| plain.len() + html.len() <= LIST_QUOTE_VERIFY_BYTES)
+            && let Some((_, header)) = parts
+                .bulk_headers
+                .iter()
+                .find(|(name, _)| name == draft_quote::HEADER)
+        {
+            let plain = draft_quote::normalize(plain);
+            let html = draft_quote::normalize(html);
+            if let Some(quote) = draft_quote::split(header, &plain, &html) {
+                return preview(Some(quote.body), Some(quote.body_html));
+            }
+        }
+        preview(plain, html).filter(|text| has_preview(text))
     }
 
     fn large_draft_formatting_hint(html: &str) -> bool {

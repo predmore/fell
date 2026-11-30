@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS message_bodies (
     codec INTEGER NOT NULL,
     html BLOB,
     plain BLOB,
-    -- Bulk-mail headers: name US value, records joined by RS.
+    -- Selected MIME headers: name US value, records joined by RS.
     bulk_headers TEXT NOT NULL DEFAULT '',
     -- 0 unknown, 1 parsed from the message, 2/3 from BODYSTRUCTURE
     -- (without/with HTML). A known list may be empty.
@@ -1438,6 +1438,7 @@ pub(super) fn kinds(
                     stamp: PartStamp(row.get(4)?),
                     has_delivery_headers: header_records(&headers).any(|(name, _)| {
                         !name.eq_ignore_ascii_case(crate::message::VERIFIED_SENDER_HEADER)
+                            && !name.eq_ignore_ascii_case(crate::compose::draft_quote::HEADER)
                     }),
                 })
             })
