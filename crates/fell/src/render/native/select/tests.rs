@@ -764,7 +764,10 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
     .write_to(&mut png, image::ImageFormat::Png)
     .unwrap();
     let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
-    let mut html = String::from("<table><tr><th>Depot</th><th>Route</th></tr>");
+    let mut html = String::from(concat!(
+        "<table><tr><th>NorthwesternServicePoint</th>",
+        "<th>SoutheasternDeliveryPoint</th></tr>",
+    ));
     for row in 0..2_000 {
         write!(
             html,
@@ -834,6 +837,27 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
             .as_deref(),
         Some("https://example.test/depot/1998"),
     );
+
+    scroll.set_offset(point(px(0.), px(0.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    let first_depot = selection
+        .0
+        .borrow()
+        .leaves
+        .iter()
+        .find(|leaf| leaf.text.as_ref() == "Depot 1")
+        .unwrap()
+        .bounds;
+    assert!(selection.start_visual("message", first_depot));
+    moved(&mut window, &selection, Move::Right, 4);
+    let selected = selection.text().unwrap();
+    window.simulate_resize(gpui::size(px(255.), px(700.)));
+    window.update(|window, cx| window.draw(cx).clear());
+    let stacked = leaf_bounds(&selection);
+    assert!(stacked[1].top() > stacked[0].top());
+    window.update(|window, cx| window.draw(cx).clear());
+    assert_eq!(leaf_bounds(&selection), stacked);
+    assert_eq!(selection.text().as_deref(), Some(selected.as_str()));
 }
 
 #[test]

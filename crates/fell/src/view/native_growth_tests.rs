@@ -217,7 +217,7 @@ fn holds_text_in_a_table_row_below_an_image() {
         Block::Table {
             header: Vec::new(),
             rows: std::iter::once(vec![vec![map()]])
-                .chain((1..=24).map(|index| {
+                .chain((1..=150).map(|index| {
                     vec![vec![Block::Paragraph {
                         inlines: vec![Inline::Text(format!(
                             "Reader marker {index} at the foot of the tall map"

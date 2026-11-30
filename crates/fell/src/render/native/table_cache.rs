@@ -113,6 +113,14 @@ impl Sources {
     }
 }
 
+struct PictureLayout(std::sync::Weak<HashMap<String, RemotePicture>>);
+
+impl PartialEq for PictureLayout {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Weak::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(PartialEq)]
 struct LayoutKey {
     reader: Option<ReaderTable>,
@@ -127,6 +135,9 @@ struct LayoutKey {
     marker_width: f32,
     decimal_cell: Option<f32>,
     select: TextCtx,
+    allow_remote: bool,
+    has_image_frame: bool,
+    pictures: Option<PictureLayout>,
 }
 
 struct CachedLayout {
@@ -151,6 +162,9 @@ type CacheState = Rc<RefCell<Option<Rc<CachedLayout>>>>;
 pub(super) struct LargeTable {
     source: Arc<Source>,
     layout: BlockColumn<'static>,
+    allow_remote: bool,
+    has_image_frame: bool,
+    pictures: Option<RemotePictures>,
     palette: Palette,
     marker_style: gpui::TextStyle,
     mono: Option<SharedString>,
@@ -159,19 +173,38 @@ pub(super) struct LargeTable {
 }
 
 impl LargeTable {
-    pub(super) fn new(
-        source: Arc<Source>,
-        layout: BlockColumn<'static>,
-        context: BlockPaint,
-    ) -> Self {
+    pub(super) fn new(source: Arc<Source>, layout: BlockColumn<'_>, context: BlockPaint) -> Self {
+        let has_image_frame = source.has_remote && layout.remote_images.is_some();
+        let allow_remote = source.has_remote && context.allow_remote;
+        let pictures = layout
+            .remote_images
+            .filter(|_| allow_remote)
+            .and_then(|frame| frame.pictures)
+            .cloned();
         Self {
             source,
-            layout,
+            layout: layout.without_images(),
+            allow_remote,
+            has_image_frame,
+            pictures,
             palette: *context.palette,
             marker_style: context.markers.style.clone(),
             mono: context.markers.mono_family.clone(),
             marker_width: context.markers.top_level_width,
             decimal_cell: context.markers.decimal_cell,
+        }
+    }
+
+    fn columns(&self) -> BlockColumn<'_> {
+        BlockColumn {
+            remote_images: self.has_image_frame.then_some(RemoteImageFrame {
+                pictures: self.pictures.as_ref(),
+                prior: None,
+                progress: 1.,
+                loading: false,
+                handoff: None,
+            }),
+            ..self.layout
         }
     }
 
@@ -216,6 +249,12 @@ impl LargeTable {
             marker_width: self.marker_width,
             decimal_cell: self.decimal_cell,
             select: self.layout.select,
+            allow_remote: self.allow_remote,
+            has_image_frame: self.has_image_frame,
+            pictures: self
+                .pictures
+                .as_ref()
+                .map(|pictures| PictureLayout(Arc::downgrade(&pictures.decoded))),
         }
     }
 }
@@ -290,7 +329,7 @@ impl Element for LargeTable {
             let markers = self.markers(window);
             let context = BlockPaint {
                 palette: &self.palette,
-                allow_remote: false,
+                allow_remote: self.allow_remote,
                 gallery: &self.source.gallery,
                 markers: &markers,
             };
@@ -298,7 +337,7 @@ impl Element for LargeTable {
                 self.source.cells(),
                 &self.source.align,
                 context,
-                self.layout,
+                self.columns(),
                 None,
             );
             let capture = RowCapture::default();
@@ -327,16 +366,18 @@ impl Element for LargeTable {
     ) {
         let first_leaf = frame.cold.as_ref().map(|_| select::leaf_count());
         if let Some(cold) = frame.cold.take() {
-            let links = links::capture_links(|| frame.table.prepaint(window, cx));
+            let links = links::capture_links(|| {
+                frame.table.prepaint(window, cx);
+            });
             let mut links = links.into_iter().peekable();
             let bounds = std::mem::take(&mut *cold.capture.borrow_mut());
             let Some(origin) = bounds.first().map(|row| row.origin) else {
                 return;
             };
-            let leaves = select::capture_rows(first_leaf.expect("cold layout"), &bounds);
-            if leaves.iter().all(Vec::is_empty) {
+            if !select::active() {
                 return;
             }
+            let leaves = select::capture_rows(first_leaf.expect("cold layout"), &bounds);
             let height = bounds.last().expect("recorded table rows").bottom() - origin.y;
             let table = frame
                 .table
@@ -466,14 +507,14 @@ impl Element for VisibleRows {
             let mut row_element = {
                 let context = BlockPaint {
                     palette: &self.table.palette,
-                    allow_remote: false,
+                    allow_remote: self.table.allow_remote,
                     gallery: &self.table.source.gallery,
                     markers: &self.table.markers(window),
                 };
                 let cells = self.table.source.cells().render_row(
                     row.index,
                     context,
-                    self.table.layout,
+                    self.table.columns(),
                     None,
                     false,
                 );
