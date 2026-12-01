@@ -3182,6 +3182,20 @@ impl Session {
             self.show_toast("Switch to an account to use this action", false);
             return Step::default();
         }
+        // A session belongs to one account. In All inboxes no panel can show,
+        // so none of these may take the keyboard.
+        if self.all_inboxes
+            && matches!(
+                action,
+                Action::AgentGrants
+                    | Action::NewAgentSession
+                    | Action::AgentMode
+                    | Action::StopAgent
+            )
+        {
+            self.show_toast("Switch to an account to use the agent panel", false);
+            return Step::default();
+        }
         if self.all_inboxes
             && matches!(
                 action,
@@ -3884,15 +3898,20 @@ impl Session {
                 if !self.agent_panel.open {
                     self.toggle_agent_panel();
                 }
-                step.agent.push(crate::agent_panel::Effect::NewSession);
+                if self.agent_panel.open {
+                    step.agent.push(crate::agent_panel::Effect::NewSession);
+                }
             }
             Action::AgentGrants => {
                 self.count.clear();
                 if !self.agent_panel.open {
                     self.toggle_agent_panel();
                 }
-                self.agent_focused = true;
-                self.agent_panel.toggle_grants(std::time::Instant::now());
+                // Focus only goes to a panel that's open.
+                if self.agent_panel.open {
+                    self.agent_focused = true;
+                    self.agent_panel.toggle_grants(std::time::Instant::now());
+                }
             }
             Action::AgentMode => {
                 self.count.clear();
@@ -4715,6 +4734,37 @@ mod tests {
             server_save_failed: false,
             draft_attachment_notice: None,
         }
+    }
+
+    #[test]
+    fn in_all_inboxes_agent_keys_never_take_the_keyboard() {
+        let mut session = session();
+        session.all_inboxes = true;
+        session.set_threads(vec![row("a"), row("b")]);
+        session.cursor_id = Some("a".into());
+        // `Space a g`, `Space a +`, `Space a m`, `Space a c`: no panel can
+        // show, so none of them may focus it.
+        for action in [
+            Action::AgentGrants,
+            Action::NewAgentSession,
+            Action::AgentMode,
+            Action::StopAgent,
+        ] {
+            let step = session.perform(action, 10);
+            assert!(step.agent.is_empty(), "{action:?}");
+            assert!(!session.agent_focused, "{action:?}");
+            assert!(!session.agent_panel.open, "{action:?}");
+        }
+        // The keys still resolve, and say once that the panel works per
+        // account; nothing is left pending to swallow the next key.
+        for key in [KeyId::Leader, KeyId::Char('a'), KeyId::Char('g')] {
+            session.on_key(key, 10);
+        }
+        assert!(session.chord.is_empty());
+        assert!(!session.agent_focused);
+        // Mail keys still work: `j` moves the list.
+        session.on_key(KeyId::Char('j'), 10);
+        assert_eq!(session.cursor_id.as_deref(), Some("b"));
     }
 
     #[test]
