@@ -2356,6 +2356,12 @@ pub(crate) struct Declaration {
     pub important: bool,
 }
 
+impl Declaration {
+    pub(crate) fn sets_writing_mode(&self) -> bool {
+        matches!(self.name.as_str(), "writing-mode" | "-webkit-writing-mode")
+    }
+}
+
 /// Inline declarations only, in source order.
 pub(crate) fn style_declarations(element: &scraper::node::Element) -> Vec<Declaration> {
     element.attr("style").map_or_else(Vec::new, |style| {
@@ -2490,17 +2496,22 @@ pub(crate) fn is_zero_length(value: &str) -> bool {
 pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutStyles) {
     use crate::webview_html::VisibilityRules;
 
-    let mut todo = vec![(*dom.root_element(), false, None)];
+    let mut todo = vec![(*dom.root_element(), false, None, false)];
     let mut remove = Vec::new();
     // Subtrees made invisible, and those a descendant makes visible again.
     let (mut concealed, mut revealed) = (Vec::new(), std::collections::HashSet::new());
-    while let Some((node, inherited_zero, hidden_root)) = todo.pop() {
+    while let Some((node, inherited_zero, hidden_root, vertical_ancestor)) = todo.pop() {
         match node.value() {
             Node::Element(element) => {
                 let (style, uncertain) =
                     styles.visibility_declarations(scraper::ElementRef::wrap(node).unwrap());
                 let zero = !uncertain.affects(VisibilityRules::FONT)
                     && has_zero_font_size(element, &style, inherited_zero);
+                let may_write_vertically = vertical_ancestor
+                    || uncertain.affects(VisibilityRules::WRITING_MODE)
+                    || style.iter().any(|declaration| {
+                        declaration.sets_writing_mode() && declaration.value != "horizontal-tb"
+                    });
                 let hidden = !uncertain.affects(VisibilityRules::VISIBILITY)
                     && declared_value(&style, "all").is_none()
                     && match declared_value(&style, "visibility") {
@@ -2511,7 +2522,7 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
                 let removed = !uncertain.affects(VisibilityRules::DISPLAY)
                     && hidden_display(element, &style)
                     || !uncertain.affects(VisibilityRules::BOX)
-                        && zero_clipped_box(element, &style)
+                        && zero_clipped_box(element, &style, may_write_vertically)
                     || (zero || hidden) && element.name() == "br"
                     || hidden && matches!(element.name(), "img" | "hr" | "iframe");
                 let root = match (hidden, hidden_root) {
@@ -2529,7 +2540,10 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
                     remove_node(node, &mut remove);
                 } else if element.name() != "iframe" {
                     // Visibility is inherited, but a child can make itself visible.
-                    todo.extend(node.children().map(|child| (child, zero, root)));
+                    todo.extend(
+                        node.children()
+                            .map(|child| (child, zero, root, may_write_vertically)),
+                    );
                 }
             }
             Node::Text(_) if inherited_zero || hidden_root.is_some() => remove.push(node.id()),
@@ -2563,12 +2577,15 @@ fn hidden_display(element: &scraper::node::Element, style: &[Declaration]) -> bo
         && (display == Some("none") || (element.attr("hidden").is_some() && display.is_none()))
 }
 
-fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> bool {
+fn zero_clipped_box(
+    element: &scraper::node::Element,
+    style: &[Declaration],
+    may_write_vertically: bool,
+) -> bool {
     if !clips_vertical_overflow(style)
         || ["min-height", "min-block-size"]
             .into_iter()
             .any(|name| declared_value(style, name).is_some_and(|value| !is_zero_length(value)))
-        || crate::webview_html::has_visible_padding(style)
         || declared_value(style, "all").is_some()
     {
         return false;
@@ -2585,6 +2602,7 @@ fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> 
         && ["height", "max-height"]
             .into_iter()
             .any(|name| declared_value(style, name).is_some_and(is_zero_length))
+        && !crate::webview_html::has_visible_padding(style, may_write_vertically)
 }
 
 pub(crate) fn clips_vertical_overflow(style: &[Declaration]) -> bool {
@@ -3081,6 +3099,42 @@ mod tests {
                 "responsive display",
                 "responsive overflow",
                 "responsive visibility",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn physical_and_logical_padding_share_the_cascade() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {.vertical {writing-mode:vertical-rl}}</style>",
+            "<div class=clip style='padding-inline:10px;padding:0!important'>Hide shorthand</div>",
+            "<div class=clip style='padding:0!important;padding-block:10px'>Hide important</div>",
+            "<div class=clip style='padding-inline:10px;padding-inline:0'>Hide logical</div>",
+            "<div class=clip style='padding-block:10px 0;padding-block-start:0'>Hide start</div>",
+            "<div class=clip dir=rtl style='padding-left:10px;padding-inline:0'>Hide mixed</div>",
+            "<div class=clip style='padding-inline:0;padding-left:10px'>Keep later side</div>",
+            "<div class=clip style='padding-inline:10px!important;padding:0'>Keep important side</div>",
+            "<div class=clip style='padding-left:10px;padding-inline-start:0'>Keep possible RTL</div>",
+            "<div style='writing-mode:vertical-rl'>",
+            "<div class=clip style='padding-left:10px;padding-inline:0'>Keep vertical side</div>",
+            "<div class=clip style='padding-block:10px;padding:0'>Hide vertical reset</div></div>",
+            "<div class=vertical>",
+            "<div class=clip style='padding-left:10px;padding-inline:0'>Keep responsive side</div>",
+            "</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "later side",
+                "important side",
+                "possible RTL",
+                "vertical side",
+                "responsive side",
             ] {
                 assert!(output.contains(&format!("Keep {label}")), "{output}");
             }

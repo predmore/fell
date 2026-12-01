@@ -1035,7 +1035,9 @@ impl VisibilityRules {
     pub const BOX: u8 = 2;
     pub const FONT: u8 = 4;
     pub const VISIBILITY: u8 = 8;
-    const ALL: Self = Self(Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY);
+    pub const WRITING_MODE: u8 = 16;
+    const ALL: Self =
+        Self(Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY | Self::WRITING_MODE);
 
     fn can_reveal(declaration: &Declaration) -> u8 {
         let value = declaration.value.as_str();
@@ -1060,6 +1062,7 @@ impl VisibilityRules {
             "font" => Self::FONT,
             "font-size" if !html::is_zero_length(value) => Self::FONT,
             "visibility" if value != "hidden" => Self::VISIBILITY,
+            _ if declaration.sets_writing_mode() && value != "horizontal-tb" => Self::WRITING_MODE,
             name if name.starts_with("padding")
                 && !value.split_ascii_whitespace().all(html::is_zero_length) =>
             {
@@ -1760,29 +1763,53 @@ fn box_edges(style: &[Declaration], property: &str) -> [Option<Length>; 4] {
     edges.map(|edge| edge.map(|(_, length)| length))
 }
 
-pub(crate) fn has_visible_padding(style: &[Declaration]) -> bool {
-    let mut edges = [None; 4];
+pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: bool) -> bool {
+    // edge_values returns logical sides in horizontal left-to-right order.
+    // Prune only if the padding wins as zero in either text direction and,
+    // when possible, in vertical writing too.
+    const LOGICAL_TO_PHYSICAL: [[usize; 4]; 6] = [
+        [0, 1, 2, 3],
+        [0, 3, 2, 1],
+        [3, 0, 1, 2],
+        [1, 0, 3, 2],
+        [3, 2, 1, 0],
+        [1, 2, 3, 0],
+    ];
+    let mut edges = [[None; 4]; LOGICAL_TO_PHYSICAL.len()];
+    let orientations = if may_write_vertically { edges.len() } else { 2 };
+    let edges = &mut edges[..orientations];
     for declaration in style {
         let Some(axis) = property_axis(&declaration.name, "padding") else {
             continue;
         };
-        let mut values = declaration.value.split_ascii_whitespace();
-        if axis.starts_with("block") || axis.starts_with("inline") {
-            // Logical sides depend on the writing mode and direction.
-            if !values.all(html::is_zero_length) {
-                return true;
-            }
-            continue;
-        }
-        let max_values = if axis.is_empty() { 4 } else { 1 };
-        let count = values.clone().count();
-        let known = (1..=max_values).contains(&count)
+        let logical = axis.starts_with("block") || axis.starts_with("inline");
+        let max_values = match axis {
+            "" => 4,
+            "block" | "inline" => 2,
+            _ => 1,
+        };
+        let values = declaration.value.split_ascii_whitespace();
+        let known = (1..=max_values).contains(&values.clone().count())
             && values.clone().all(|value| Length::parse(value).is_some());
         // Unresolved values might leave visible padding in a clipped box.
-        let values = values.map(|value| Some(!known || !html::is_zero_length(value)));
-        update_edges(&mut edges, edge_values(axis, values), declaration.important);
+        let values = edge_values(
+            axis,
+            values.map(|v| Some(!known || !html::is_zero_length(v))),
+        );
+        for (edges, mapping) in edges.iter_mut().zip(LOGICAL_TO_PHYSICAL) {
+            let physical = if logical {
+                mapping.map(|side| values[side])
+            } else {
+                values
+            };
+            update_edges(edges, physical, declaration.important);
+        }
     }
-    edges.into_iter().flatten().any(|(_, visible)| visible)
+    edges
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|&(_, visible)| visible)
 }
 
 fn shorthand_font(mut value: &str) -> Option<(Length, &str, &str)> {
