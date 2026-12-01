@@ -307,6 +307,56 @@ mod daemon {
     }
 
     #[test]
+    fn a_waiting_agent_posts_a_private_desktop_notice() {
+        let (_daemon, address) = TestBus::start();
+        futures::executor::block_on(async {
+            let calls = Arc::new(Calls::default());
+            let (_service, bus) = setup(&address, calls.clone()).await;
+            let (notices, _worker_events) = unbounded();
+            let (store, ready) = StoreClient::spawn(
+                || (fell_core::Store::open_in_memory().unwrap(), ()),
+                notices,
+            );
+            ready.await.unwrap();
+            let (commands, incoming) = unbounded();
+            let (actions, _invoked) = unbounded();
+            let viewing = Arc::new(AtomicBool::new(false));
+            let queue = Queue {
+                commands,
+                viewing_inbox: viewing.clone(),
+            };
+            let verify = async move {
+                queue.agent_waiting();
+                bus_timeout(async {
+                    while calls.posted.lock().unwrap().is_empty() {
+                        Timer::after(Duration::from_millis(10)).await;
+                    }
+                    Ok(())
+                })
+                .await
+                .expect("agent notification should reach the daemon");
+                assert_eq!(
+                    *calls.posted.lock().unwrap(),
+                    [(0, 1, "The agent is waiting".into(), String::new())]
+                );
+                drop(queue);
+            };
+            futures::join!(
+                run(
+                    Some(bus),
+                    incoming,
+                    actions,
+                    viewing,
+                    NotificationMode::Private,
+                    store,
+                    crate::fixtures::fixture_account().id
+                ),
+                verify,
+            );
+        });
+    }
+
+    #[test]
     fn a_pass_without_new_mail_closes_a_notice_for_mail_that_disappeared() {
         let (_daemon, address) = TestBus::start();
         futures::executor::block_on(async {

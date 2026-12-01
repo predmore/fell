@@ -56,6 +56,7 @@ enum Kind {
     Single,
     Group,
     Private,
+    AgentWaiting,
     Feedback(Option<i64>),
 }
 
@@ -72,7 +73,7 @@ impl Kind {
             ],
             Self::Group | Self::Private => &["default", "Open Inbox"],
             Self::Feedback(Some(_)) => &["default", "Undo", "undo", "Undo"],
-            Self::Feedback(None) => &[],
+            Self::AgentWaiting | Self::Feedback(None) => &[],
         }
     }
 
@@ -121,6 +122,7 @@ impl Receipt {
 
 enum Command {
     Committed(Instant, Vec<InboxArrival>),
+    AgentWaiting,
     PassEnded,
     Focused,
     Refresh,
@@ -136,6 +138,10 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
+    pub fn agent_waiting(&self) {
+        self.send(Command::AgentWaiting);
+    }
+
     pub fn committed(&self, arrivals: fell_core::Result<Vec<InboxArrival>>) {
         match arrivals {
             Ok(arrivals) if !arrivals.is_empty() && !self.viewing_inbox.load(Ordering::Relaxed) => {
@@ -298,6 +304,35 @@ async fn run(
                 if mode != NotificationMode::Off && !viewing.load(Ordering::Relaxed) {
                     deadline.get_or_insert(at + COLLECT_FOR);
                     batch.append(&mut arrivals);
+                }
+            }
+            Event::Command(Some(Command::AgentWaiting)) => {
+                if mode == NotificationMode::Off {
+                    continue;
+                }
+                let result = async {
+                    if bus.is_none() {
+                        bus = Some(connect().await?);
+                    }
+                    let bus = bus.as_mut().expect("notification bus connected");
+                    bus.prepare_delivery().await?;
+                    bus.enqueue(
+                        Notice {
+                            kind: Kind::AgentWaiting,
+                            title: "The agent is waiting".into(),
+                            body: String::new(),
+                            messages: Vec::new(),
+                        },
+                        0,
+                        Vec::new(),
+                        mode_generation,
+                        mail_generation,
+                    );
+                    Ok::<_, zbus::Error>(())
+                }
+                .await;
+                if let Err(err) = result {
+                    report_failure(Failure::Connect, &err);
                 }
             }
             Event::Command(Some(command @ (Command::Refresh | Command::PassEnded))) => {
@@ -635,6 +670,10 @@ struct PostResult {
 }
 
 impl Kind {
+    fn is_mail(self) -> bool {
+        matches!(self, Self::Single | Self::Group | Self::Private)
+    }
+
     fn is_feedback(self) -> bool {
         matches!(self, Self::Feedback(_))
     }
@@ -746,7 +785,7 @@ impl Bus {
     async fn close_stale(&mut self, unread: &HashSet<MessageId>) {
         self.close(|notice| {
             !notice.invoked
-                && !notice.kind.is_feedback()
+                && notice.kind.is_mail()
                 && notice
                     .messages
                     .iter()
@@ -812,7 +851,7 @@ impl Bus {
                 .map(|mail| mail.id.clone())
                 .collect::<HashSet<_>>();
             for old in &self.active {
-                if old.invoked || old.kind.is_feedback() {
+                if old.invoked || !old.kind.is_mail() {
                     continue;
                 }
                 if matches!(old.kind, Kind::Group | Kind::Private)
@@ -973,7 +1012,7 @@ async fn post(
     mode_generation: u64,
 ) -> zbus::Result<Active> {
     let mut hints = HashMap::from([("desktop-entry", Value::from(APP_ID))]);
-    let timeout = if notice.kind.is_feedback() {
+    let timeout = if !notice.kind.is_mail() {
         hints.insert("transient", Value::from(true));
         FEEDBACK_TIMEOUT_MS
     } else {
