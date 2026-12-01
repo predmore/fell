@@ -448,6 +448,10 @@ pub(crate) fn stage_connection_config(
         }
         config.write_back =
             Store::stored_write_back(&mailbox, &config.id).map_err(|err| err.to_string())?;
+        config.write_back_explicitly_disabled = !config.write_back
+            && registry
+                .reconnect_config(&base, &config.id)?
+                .write_back_explicitly_disabled;
     } else if let Some(email) = different_owner {
         if save != AccountSave::ReplaceMailbox {
             return Err(AccountFileError::MailboxAddressConflict {
@@ -1009,6 +1013,51 @@ mod tests {
             let on = write_back_preference(&off, true);
             assert!(AccountConfig::parse(&on).unwrap().write_back);
         }
+    }
+
+    #[test]
+    fn account_write_back_opt_out_stops_queued_writes_and_survives_reload() {
+        let Some(_root) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let registry = Registry::resolve().unwrap();
+        let mut config = AccountConfig::bridge(
+            "mail@example.test",
+            "fixture",
+            fell_core::PasswordSource::Inline("fixture".into()),
+        );
+        config.write_back = true;
+        stage_account_config(&mut config, AccountSave::New)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let account = config.account().id;
+        let db = registry
+            .configured_store_path(&store_path().unwrap(), &config)
+            .unwrap();
+        let store = open_at(&db).unwrap();
+        store.configure_connection(&config).unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO server_outbox
+             (account_id, kind, state, message_id, source_folder, target_folder, created_unix)
+             VALUES (?1, 'move', 'pending', 'fixture@example.test', 'INBOX', 'Archive', 0)",
+                [account.as_str()],
+            )
+            .unwrap();
+        assert_eq!(store.queued_write_count(&account).unwrap(), 1);
+
+        let (_, identity) = registry.get_with_identity(&account).unwrap().unwrap();
+        set_account_write_back(&account, identity, false).unwrap();
+
+        let saved = registry.get(&account).unwrap().unwrap();
+        config.write_back = false;
+        config.write_back_explicitly_disabled = true;
+        assert_eq!(saved, config);
+        assert!(saved.render().contains("write_back = false\n"));
+        assert!(!store.write_back(&account).unwrap());
+        assert_eq!(store.queued_write_count(&account).unwrap(), 0);
     }
 
     #[test]
