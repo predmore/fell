@@ -792,10 +792,14 @@ fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> Str
         | DropReason::MoveSourceGone
         | DropReason::UnconfirmedReverse => {
             let target = session.folder_text(&write.target_folder);
-            let moves = if count == 1 { "move" } else { "moves" };
             if write.reason == DropReason::UnconfirmedReverse {
-                return format!("Couldn't undo {count} {moves} from {target} to {folder}");
+                return if count == 1 {
+                    format!("Server undo unconfirmed · {target} → {folder}")
+                } else {
+                    format!("Server undo unconfirmed · {count} moves {target} → {folder}")
+                };
             }
+            let moves = if count == 1 { "move" } else { "moves" };
             let detail = match write.reason {
                 DropReason::MoveRestored => format!("back in {folder}"),
                 DropReason::MoveSourceGone => format!("mail gone from {folder}"),
@@ -1720,6 +1724,14 @@ impl Inbox {
                                     &mut inbox.dismissed_write_back_notices,
                                 );
                                 inbox.set_write_back_status(status);
+                                cx.notify();
+                                return;
+                            }
+                            SyncEvent::UnconfirmedServerUndos(undos) => {
+                                inbox.session.server_undo_notice = (!undos.is_empty()).then(|| {
+                                    let text = write_back_notice(&inbox.session, &undos, false);
+                                    crate::model::Toast::plain(text, true)
+                                });
                                 cx.notify();
                                 return;
                             }
@@ -25138,7 +25150,7 @@ mod tests {
         };
         assert_eq!(
             write_back_notice(&session, &[reverse.clone(), reverse], false),
-            "Couldn't undo 2 moves from Inbox to Archive"
+            "Server undo unconfirmed · 2 moves Inbox → Archive"
         );
         for reason in [
             DropReason::UnconfirmedMove,

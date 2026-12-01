@@ -68,6 +68,7 @@ pub enum SyncEvent {
     TrashExpungeAvailability(bool),
     HeldChanges(usize),
     WriteBackStatus(WriteBackStatus),
+    UnconfirmedServerUndos(Vec<DroppedWrite>),
     HeldAction {
         result: Result<usize, String>,
         resend: bool,
@@ -325,6 +326,21 @@ fn run(
             .unbounded_send(SyncEvent::WriteBackStatus(status))
             .is_ok()
     };
+    let mut last_undos = Vec::new();
+    let mut report_unconfirmed_undos = || {
+        if let Ok(undos) = store.unconfirmed_server_undos(&account.id)
+            && last_undos != undos
+        {
+            last_undos.clone_from(&undos);
+            return events
+                .unbounded_send(SyncEvent::UnconfirmedServerUndos(undos))
+                .is_ok();
+        }
+        true
+    };
+    if !report_unconfirmed_undos() {
+        return;
+    }
     let mut resending = Vec::new();
     loop {
         if stopping() {
@@ -361,7 +377,7 @@ fn run(
                 return;
             }
         }
-        if !report_write_back_status() {
+        if !report_write_back_status() || !report_unconfirmed_undos() {
             return;
         }
         let mut resent = 0;

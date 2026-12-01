@@ -7287,7 +7287,9 @@ fn an_upgrade_clears_its_existing_delete_mark_on_an_unverified_trash_placement()
 
 #[test]
 fn a_server_without_uidplus_can_move_but_cannot_authorize_reverse() {
-    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let mut fx = Fixture::with_store(Store::open(&path).unwrap());
     let account = &fx.account.id;
     fx.server.writes.lock().unwrap().uidplus = false;
     let alpha = fx.thread("INBOX", "Alpha");
@@ -7302,8 +7304,28 @@ fn a_server_without_uidplus_can_move_but_cannot_authorize_reverse() {
     fx.clear_commands();
     fx.store.undo(account).unwrap();
 
-    let report = fx.replay_as_window();
-    assert_eq!(report.dropped[0].reason, DropReason::UnconfirmedReverse);
+    let log = crate::diagnostics::capture_log(dir.path(), || {
+        let report = fx.replay_as_window();
+        assert_eq!(report.dropped[0].reason, DropReason::UnconfirmedReverse);
+    });
+    assert!(
+        log.lines()
+            .any(|line| line.ends_with(" IMAP MOVE undo unconfirmed"))
+    );
+    let notice = fx.store.unconfirmed_server_undos(account).unwrap();
+    assert_eq!(
+        notice,
+        [crate::outbox::DroppedWrite {
+            kind: OutboxKind::Move,
+            source_folder: "Archive".into(),
+            target_folder: "INBOX".into(),
+            reason: DropReason::UnconfirmedReverse,
+        }]
+    );
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert_eq!(fx.store.unconfirmed_server_undos(account).unwrap(), notice);
+    assert_eq!(fx.replay_as_window(), Default::default());
     assert!(fx.writes().is_empty());
     assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
 }
@@ -7316,17 +7338,61 @@ fn an_upgrade_preserves_a_queued_undo_with_a_verified_legacy_placement() {
     fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
     assert_eq!(fx.replay().sent, 1);
     fx.store.undo(account).unwrap();
-    // Recreate an earlier schema without the later Trash purge columns.
-    fx.store
-        .connection()
-        .execute_batch(
-            "UPDATE server_outbox SET reverses = 0 WHERE action_id IS NULL;
-             UPDATE server_outbox SET move_recovery_end = target_uidnext WHERE state = 'done';
-         ALTER TABLE server_outbox DROP COLUMN move_placement_verified;
-         ALTER TABLE server_outbox DROP COLUMN trash_purge_action_id;
-         ALTER TABLE server_outbox DROP COLUMN trash_purge_expunge;",
+    let db = fx.store.connection();
+    db.execute_batch(
+        "UPDATE server_outbox SET reverses = 0 WHERE action_id IS NULL;
+         UPDATE server_outbox SET move_recovery_end = target_uidnext WHERE state = 'done';
+         ALTER TABLE server_outbox DROP COLUMN move_placement_verified;",
+    )
+    .unwrap();
+    // Main before this PR (89ceefad) wrote a concrete UID for the reverse,
+    // with neither predecessor field set. COPYUID left the forward bound empty.
+    let legacy_table = db.prepare("SELECT * FROM server_outbox LIMIT 0").unwrap();
+    let mut actual_columns: Vec<_> = legacy_table.column_names().collect();
+    let mut legacy_columns: Vec<_> =
+        "id account_id kind state action_id message_id source_message_id
+        source_restored source_folder source_mailbox uidvalidity uid target_folder target_mailbox
+        placed_uidvalidity placed_uid attempts retry_unix error created_unix settled_unix generation
+        sent target_uidvalidity target_uidnext move_recovery_end trash_purge_action_id
+        trash_purge_expunge reverses follows_move flag_value flag_modseq flag_base flag_superseded
+        keyword_parent append_mime draft_id draft_digest append_checks held_endpoint held_server
+        held_from held_source_epoch held_target_epoch target_role"
+            .split_ascii_whitespace()
+            .collect();
+    actual_columns.sort_unstable();
+    legacy_columns.sort_unstable();
+    assert_eq!(actual_columns, legacy_columns);
+
+    let reverse: String = db.query_row(
+        "SELECT json_array(kind, state, action_id, message_id, source_message_id, source_folder,
+            source_mailbox, uidvalidity, uid, target_folder, target_mailbox,
+            placed_uidvalidity, placed_uid, reverses, follows_move, sent, generation)
+         FROM server_outbox WHERE action_id IS NULL",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reverse).unwrap(),
+        serde_json::json!([
+            "move", "pending", null, "alpha@x", "alpha@x", "Archive", "Archive", 30, 1, "INBOX",
+            "INBOX", null, null, 0, null, 0, 0
+        ])
+    );
+    let forward_bound = db
+        .query_row(
+            "SELECT target_uidnext, move_recovery_end FROM server_outbox WHERE state = 'done'",
+            [],
+            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)),
         )
         .unwrap();
+    assert_eq!(forward_bound, (1, 1));
+    // A still-earlier build lacked both Trash purge columns. This separately
+    // exercises adding those columns before verifying the legacy placement.
+    db.execute_batch(
+        "ALTER TABLE server_outbox DROP COLUMN trash_purge_action_id;
+         ALTER TABLE server_outbox DROP COLUMN trash_purge_expunge;",
+    )
+    .unwrap();
 
     fx.clear_commands();
     let report = fx.replay_as_window();

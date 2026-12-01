@@ -1799,8 +1799,19 @@ impl Pass<'_> {
     }
 
     fn drop_row(&mut self, index: usize, reason: DropReason, message: &str) -> Result<(), Stop> {
-        if self.settle_drop(index, message, Some(reason))? == Settled::Retired {
+        let unconfirmed_undo = reason == DropReason::UnconfirmedReverse;
+        let message = if unconfirmed_undo {
+            outbox::UNCONFIRMED_SERVER_UNDO
+        } else {
+            message
+        };
+        if self.settle_drop(index, message, (!unconfirmed_undo).then_some(reason))?
+            == Settled::Retired
+        {
             return Ok(());
+        }
+        if unconfirmed_undo {
+            crate::diagnostic!(WARN, "IMAP MOVE undo unconfirmed");
         }
         self.note_drop(index, reason);
         Ok(())

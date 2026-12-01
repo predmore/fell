@@ -633,6 +633,25 @@ impl Store {
         tx.commit()
     }
 
+    /// Unverified server undos retained in the outbox history. The folder
+    /// names describe the attempted reverse MOVE.
+    pub fn unconfirmed_server_undos(&self, account: &AccountId) -> Result<Vec<DroppedWrite>> {
+        let mut query = self.connection().prepare_cached(
+            "SELECT source_folder, target_folder FROM server_outbox
+             WHERE account_id = ?1 AND state = 'dropped' AND kind = 'move' AND error = ?2
+             ORDER BY id DESC",
+        )?;
+        let rows = query.query_map(params![account.as_str(), UNCONFIRMED_SERVER_UNDO], |row| {
+            Ok(DroppedWrite {
+                kind: OutboxKind::Move,
+                source_folder: row.get(0)?,
+                target_folder: row.get(1)?,
+                reason: DropReason::UnconfirmedReverse,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn outbox_state(&self, account_id: &AccountId, id: i64) -> Result<Option<OutboxState>> {
         self.connection()
             .prepare_cached("SELECT state FROM server_outbox WHERE account_id = ?1 AND id = ?2")?
@@ -1414,6 +1433,8 @@ fn inbound(
         .map(|(id, folder, state, placed)| Ok((id, folder, OutboxState::parse(&state)?, placed)))
         .transpose()
 }
+
+pub(crate) const UNCONFIRMED_SERVER_UNDO: &str = "server undo unconfirmed";
 
 pub(crate) const UNIDENTIFIED_SPLIT_MOVE: &str =
     "The original copy could not be identified after the message split";

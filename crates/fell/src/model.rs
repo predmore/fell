@@ -616,6 +616,7 @@ pub struct Session {
     pub write_back_notice: Option<Toast>,
     pub all_inboxes_read_notice: Option<Toast>,
     pub startup_crash_notice: Option<Toast>,
+    pub server_undo_notice: Option<Toast>,
     /// Counts notices shown; see [`Session::toast_generation`].
     toast_generation: u64,
     /// The manual sync acknowledgement, until the worker sends status.
@@ -748,6 +749,7 @@ impl Session {
             write_back_notice: None,
             all_inboxes_read_notice: None,
             startup_crash_notice: None,
+            server_undo_notice: None,
             worker_outages: HashSet::new(),
             toast_generation: 0,
             sync_notice: None,
@@ -808,6 +810,7 @@ impl Session {
                 )
             })
             .or(self.all_inboxes_read_notice.as_ref())
+            .or(self.server_undo_notice.as_ref())
     }
 
     pub fn clear_toast(&mut self) {
@@ -8059,6 +8062,17 @@ mod tests {
         assert!(session.clear_toast_if(second));
         assert!(session.toast.is_none());
         assert!(!session.clear_toast_if(second), "nothing left to clear");
+    }
+
+    #[test]
+    fn the_server_undo_notice_remains_after_an_ordinary_toast() {
+        let mut session = Session::new("", "", SyncKind::LocalOffline, Keymap::default());
+        let undo = Toast::plain("Server undo unconfirmed · Inbox → Archive", true);
+        session.server_undo_notice = Some(undo.clone());
+        assert_eq!(session.status_notice(), Some(&undo));
+        session.show_toast("Archived", false);
+        session.clear_toast();
+        assert_eq!(session.status_notice(), Some(&undo));
     }
 
     #[test]
