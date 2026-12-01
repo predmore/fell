@@ -1015,13 +1015,18 @@ pub(super) fn row_clicks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compose_ui::tests::{compose_review_fixture, key};
+    use crate::compose_ui::tests::compose_review_fixture;
 
     fn bounds_for_row(compose: &ComposeView, row: usize) -> gpui::Bounds<Pixels> {
         let body = &compose.body_list;
         let state = body.state.borrow();
-        let item = row_slot(&state.rows, row, state.signature).unwrap();
-        body.list.bounds_for_item(item).unwrap()
+        let item = row_slot(&state.rows, row, state.signature).expect("source row has a list item");
+        body.list.bounds_for_item(item).unwrap_or_else(|| {
+            panic!(
+                "source row {row} (list item {item}) has no bounds at scroll offset {:?}",
+                body.list.logical_scroll_top(),
+            )
+        })
     }
 
     #[test]
@@ -1039,8 +1044,7 @@ mod tests {
             [1, 2, 3].map(|row| bounds_for_row(compose, row))
         });
         for row in 1..=2 {
-            view.update(cx, |compose, cx| key(compose, "j", cx));
-            cx.run_until_parked();
+            cx.simulate_keystrokes("j");
             let after = view.read_with(cx, |compose, _| {
                 assert_eq!(compose.editor.row, row);
                 [1, 2, 3].map(|row| bounds_for_row(compose, row))
@@ -1095,11 +1099,8 @@ mod tests {
             "Inserted paragraph.\n\n".repeat(100),
             "Wrapped text ".repeat(25)
         );
-        view.update(cx, |compose, cx| {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(paste));
-            key(compose, "ctrl-v", cx);
-        });
-        cx.run_until_parked();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(paste));
+        cx.simulate_keystrokes("ctrl-v");
         view.read_with(cx, |compose, _| {
             assert_eq!(compose.editor.row, 200);
             let row = bounds_for_row(compose, compose.editor.row);

@@ -10926,7 +10926,7 @@ mod tests {
     }
 
     /// A key as the window delivers it: what it types, when it types.
-    pub(super) fn key(
+    fn key(
         view: &mut super::ComposeView,
         stroke: &str,
         cx: &mut gpui::Context<super::ComposeView>,
