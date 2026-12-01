@@ -370,7 +370,13 @@ pub(super) struct BodyList {
     state: RefCell<State>,
     pub(super) styles: LineStyles,
     viewport: Rc<Cell<gpui::Size<Pixels>>>,
-    seek: Rc<Cell<Option<usize>>>,
+    seek: Rc<Cell<Option<CaretSeek>>>,
+}
+
+#[derive(Clone, Copy)]
+struct CaretSeek {
+    item: usize,
+    align_bottom: bool,
 }
 
 impl Default for BodyList {
@@ -553,9 +559,10 @@ impl BodyList {
         }
         let caret_position = caret.map(|row| (row, editor.col, editor.mode));
         let viewport = self.viewport.get();
+        let draft_changed = state.revision != snapshot.revision;
         let follow = state.raw != compose.raw
             || state.caret != caret_position
-            || state.revision != snapshot.revision
+            || draft_changed
             || state.viewport != viewport;
         state.revision = snapshot.revision;
         state.viewport = viewport;
@@ -576,6 +583,9 @@ impl BodyList {
             state.glide = (compose.motion.enabled() && glide.running(now)).then_some((glide, next));
         }
         let previous_row = previous_caret.map(|(row, _, _)| row);
+        let moved_down = caret
+            .zip(previous_row)
+            .is_some_and(|(next, prev)| next > prev);
         let multi_row = caret_item.is_some_and(|index| rows[index].spans_rows());
         let old_multi_row = old_caret_item.is_some_and(|index| state.rows[index].spans_rows());
         let target_bounds = if multi_row || old_multi_row {
@@ -627,15 +637,20 @@ impl BodyList {
         state.signature = signature;
         state.rows = rows.into();
         let rows = state.rows.clone();
+        let align_downward_edit = draft_changed
+            && moved_down
+            && caret_item.is_some_and(|index| index >= self.list.logical_scroll_top().item_ix);
         let retry = self
             .seek
             .take()
-            .is_some_and(|index| caret_item == Some(index));
-        if retry {
+            .filter(|seek| caret_item == Some(seek.item));
+        let mut align_bottom = false;
+        if let Some(seek) = retry {
             self.list.scroll_to(gpui::ListOffset {
-                item_ix: caret_item.unwrap(),
+                item_ix: seek.item,
                 offset_in_item: px(0.),
             });
+            align_bottom = seek.align_bottom;
             state.glide = None;
         } else if let Some(index) = caret_item.filter(|_| follow) {
             // A later key owns the destination. Reveal a clipped caret on
@@ -651,9 +666,6 @@ impl BodyList {
                         (row.bottom() - bottom).max(px(0.))
                     };
                     self.list.scroll_by(to_reveal);
-                    let moved_down = caret
-                        .zip(previous_row)
-                        .is_some_and(|(next, prev)| next > prev);
                     if moved_down && to_reveal >= px(0.) {
                         let margin = body_line_height(compose.ui_px)
                             .min((viewport.height - row.size.height - px(8.)).max(px(0.)));
@@ -670,6 +682,7 @@ impl BodyList {
                         .map(|glide| (glide, 0.));
                     }
                 } else if row.top() >= bottom || row.bottom() <= top {
+                    align_bottom = align_downward_edit && row.top() >= bottom;
                     self.list.scroll_to(gpui::ListOffset {
                         item_ix: index,
                         offset_in_item: px(0.),
@@ -677,7 +690,8 @@ impl BodyList {
                 }
             } else {
                 // Unseen rows have no measured height. Jump directly to
-                // the source row and let the list measure its neighbours.
+                // the source row so its wrapped caret can request a reveal.
+                align_bottom = align_downward_edit;
                 self.list.scroll_to(gpui::ListOffset {
                     item_ix: index,
                     offset_in_item: px(0.),
@@ -719,7 +733,7 @@ impl BodyList {
                 signature_swap: compose.identity_display.footer(),
                 line_styles: Some(&compose.body_list.styles),
                 interactive: true,
-                follow_caret: follow || retry,
+                follow_caret: follow || retry.is_some(),
                 selection,
             };
             let row = match rows[index] {
@@ -735,26 +749,6 @@ impl BodyList {
                         &paint,
                     )
                     .font_family(font.family.clone())
-                    .into_any_element()
-                }
-                Row::Blank(row)
-                    if caret != Some(row)
-                        && signature.is_none()
-                        && paint.signature_swap.is_none() =>
-                {
-                    let line = editor.lines[row].clone();
-                    let paint = SourcePaint { row, ..paint };
-                    row_clicks(
-                        div()
-                            .h(px(8.))
-                            .cursor_text()
-                            .when(paint.selected_columns(&line, 0).is_some(), |row| {
-                                paint.paint_selection(row, true, px(8.))
-                            }),
-                        view.clone(),
-                        row,
-                        line,
-                    )
                     .into_any_element()
                 }
                 Row::Blank(row) => {
@@ -910,7 +904,7 @@ impl BodyList {
         });
         let measured = self.viewport.clone();
         let seek = self.seek.clone();
-        let missing = caret_item.filter(|_| follow && !retry);
+        let missing = caret_item.filter(|_| follow && retry.is_none());
         div()
             .relative()
             .flex()
@@ -929,14 +923,22 @@ impl BodyList {
                 .absolute()
                 .inset_0(),
             )
-            .child(list.flex_1().min_h_0().py_2())
+            .child(
+                list.with_bottom_aligned_autoscroll(align_bottom)
+                    .flex_1()
+                    .min_h_0()
+                    .py_2(),
+            )
             .children(missing.map(|index| {
                 gpui::canvas(
                     move |bounds, window, _| {
                         // A large reflow can put the caret beyond the rows
                         // the list just measured. Seek it once on the next frame.
                         if !seen_caret.get() && bounds.size.height > px(0.) {
-                            seek.set(Some(index));
+                            seek.set(Some(CaretSeek {
+                                item: index,
+                                align_bottom: align_downward_edit,
+                            }));
                             window.request_animation_frame();
                         }
                     },
@@ -1017,6 +1019,119 @@ pub(super) fn row_clicks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compose_ui::tests::compose_review_fixture;
+
+    fn bounds_for_row(compose: &ComposeView, row: usize) -> gpui::Bounds<Pixels> {
+        let body = &compose.body_list;
+        let state = body.state.borrow();
+        let item = row_slot(&state.rows, row, state.signature).expect("source row has a list item");
+        body.list.bounds_for_item(item).unwrap_or_else(|| {
+            panic!(
+                "source row {row} (list item {item}) has no bounds at scroll offset {:?}",
+                body.list.logical_scroll_top(),
+            )
+        })
+    }
+
+    #[test]
+    fn consecutive_blank_rows_keep_the_same_height_with_the_caret() {
+        let (_root, folder, hub) =
+            compose_review_fixture("First paragraph.\n\n\nNext paragraph.\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut compose = ComposeView::new(hub, "draft", folder, cx);
+            compose.field = Field::Body;
+            compose.editor.row = 0;
+            compose
+        });
+        let before = view.read_with(cx, |compose, _| {
+            [1, 2, 3].map(|row| bounds_for_row(compose, row))
+        });
+        for row in 1..=2 {
+            cx.simulate_keystrokes("j");
+            let after = view.read_with(cx, |compose, _| {
+                assert_eq!(compose.editor.row, row);
+                [1, 2, 3].map(|row| bounds_for_row(compose, row))
+            });
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn moving_focus_to_a_header_keeps_empty_and_signed_bodies_steady() {
+        for (source, last_row) in [("", 0), ("\n\n-- \nStudio\n", 2)] {
+            let (_root, folder, hub) = compose_review_fixture(source);
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut compose = ComposeView::new(hub, "draft", folder, cx);
+                compose.editor.row = 0;
+                compose
+            });
+            let bounds = |compose: &ComposeView| {
+                (0..=last_row)
+                    .map(|row| bounds_for_row(compose, row))
+                    .collect::<Vec<_>>()
+            };
+            let before = view.read_with(cx, |compose, _| bounds(compose));
+            view.update(cx, |compose, cx| {
+                compose.focus_header(Field::Subject);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(view.read_with(cx, |compose, _| bounds(compose)), before);
+        }
+    }
+
+    #[test]
+    fn a_large_paste_into_the_body_keeps_the_previous_lines_in_view() {
+        let body = format!(
+            "Before the paste.\n\n{}",
+            "Original paragraph.\n\n".repeat(100)
+        );
+        let (_root, folder, hub) = compose_review_fixture(&body);
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut compose = ComposeView::new(hub, "draft", folder, cx);
+            compose.field = Field::Body;
+            compose.editor.row = 0;
+            compose.editor.col = 0;
+            compose.editor.mode = Mode::Insert;
+            compose
+        });
+        let paste = format!(
+            "{}{}",
+            "Inserted paragraph.\n\n".repeat(100),
+            "Wrapped text ".repeat(25)
+        );
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(paste));
+        cx.simulate_keystrokes("ctrl-v");
+        view.read_with(cx, |compose, _| {
+            assert_eq!(compose.editor.row, 200);
+            let row = bounds_for_row(compose, compose.editor.row);
+            let previous = bounds_for_row(compose, compose.editor.row - 2);
+            let viewport = compose.body_list.list.viewport_bounds();
+            assert!(previous.top() >= viewport.top());
+            assert!(row.top() > previous.bottom());
+            assert!(row.top() > viewport.top() + viewport.size.height / 2.);
+            assert!(row.bottom() <= viewport.bottom());
+        });
+    }
+
+    #[test]
+    fn a_counted_jump_reveals_the_destination_at_the_top() {
+        let body = "Original paragraph.\n\n".repeat(100);
+        let (_root, folder, hub) = compose_review_fixture(&body);
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| ComposeView::new(hub, "draft", folder, cx));
+
+        cx.simulate_keystrokes("1 0 1 shift-g->G");
+        view.read_with(cx, |compose, _| {
+            assert_eq!(compose.editor.row, 100);
+            let row = bounds_for_row(compose, compose.editor.row);
+            let viewport = compose.body_list.list.viewport_bounds();
+            assert_eq!(row.top(), viewport.top());
+        });
+    }
 
     #[test]
     fn a_single_line_edit_reuses_the_other_paragraphs_and_shifts_their_ranges() {

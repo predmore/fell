@@ -30,6 +30,7 @@ pub fn list(
         render_item: Box::new(render_item),
         style: StyleRefinement::default(),
         sizing_behavior: ListSizingBehavior::default(),
+        autoscroll: Autoscroll::Reveal,
     }
 }
 
@@ -39,6 +40,7 @@ pub struct List {
     render_item: Box<RenderItemFn>,
     style: StyleRefinement,
     sizing_behavior: ListSizingBehavior,
+    autoscroll: Autoscroll,
 }
 
 impl List {
@@ -47,6 +49,24 @@ impl List {
         self.sizing_behavior = behavior;
         self
     }
+
+    /// Align a visible item's autoscroll target to the bottom of the
+    /// viewport, even when the target is already within the visible area.
+    pub fn with_bottom_aligned_autoscroll(mut self, align: bool) -> Self {
+        self.autoscroll = if align {
+            Autoscroll::Bottom
+        } else {
+            Autoscroll::Reveal
+        };
+        self
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Autoscroll {
+    Disabled,
+    Reveal,
+    Bottom,
 }
 
 /// The list state that views must hold on behalf of the list element.
@@ -799,7 +819,7 @@ impl StateInner {
         &mut self,
         bounds: Bounds<Pixels>,
         padding: Edges<Pixels>,
-        autoscroll: bool,
+        autoscroll: Autoscroll,
         render_item: &mut RenderItemFn,
         window: &mut Window,
         cx: &mut App,
@@ -834,14 +854,17 @@ impl StateInner {
                     });
 
                     if let Some(autoscroll_bounds) = window.take_autoscroll()
-                        && autoscroll
+                        && autoscroll != Autoscroll::Disabled
                     {
-                        if autoscroll_bounds.top() < bounds.top() {
+                        if autoscroll == Autoscroll::Reveal && autoscroll_bounds.top() < bounds.top()
+                        {
                             return Err(ListOffset {
                                 item_ix: item.index,
                                 offset_in_item: autoscroll_bounds.top() - item_origin.y,
                             });
-                        } else if autoscroll_bounds.bottom() > bounds.bottom() {
+                        } else if autoscroll == Autoscroll::Bottom
+                            || autoscroll_bounds.bottom() > bounds.bottom()
+                        {
                             let mut cursor = self.items.cursor::<Count>(());
                             cursor.seek(&Count(item.index), Bias::Right);
                             let mut height = bounds.size.height - padding.top - padding.bottom;
@@ -1058,16 +1081,29 @@ impl Element for List {
         let padding = style
             .padding
             .to_pixels(bounds.size.into(), window.rem_size());
-        let layout =
-            match state.prepaint_items(bounds, padding, true, &mut self.render_item, window, cx) {
-                Ok(layout) => layout,
-                Err(autoscroll_request) => {
-                    state.logical_scroll_top = Some(autoscroll_request);
-                    state
-                        .prepaint_items(bounds, padding, false, &mut self.render_item, window, cx)
-                        .unwrap()
-                }
-            };
+        let layout = match state.prepaint_items(
+            bounds,
+            padding,
+            self.autoscroll,
+            &mut self.render_item,
+            window,
+            cx,
+        ) {
+            Ok(layout) => layout,
+            Err(autoscroll_request) => {
+                state.logical_scroll_top = Some(autoscroll_request);
+                state
+                    .prepaint_items(
+                        bounds,
+                        padding,
+                        Autoscroll::Disabled,
+                        &mut self.render_item,
+                        window,
+                        cx,
+                    )
+                    .unwrap()
+            }
+        };
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
