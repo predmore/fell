@@ -335,7 +335,7 @@ pub(crate) fn requeue_held_writes(
     let mut result = crate::HeldResend::default();
     for row in rows {
         if row.error == outbox::UNIDENTIFIED_SPLIT_MOVE
-            || row.reverses.is_some()
+            || (row.reverses.is_some() && row.kind != OutboxKind::Move)
             || !matches!(
                 row.kind,
                 OutboxKind::Move | OutboxKind::Seen | OutboxKind::Flagged | OutboxKind::Keyword
@@ -343,15 +343,20 @@ pub(crate) fn requeue_held_writes(
         {
             continue;
         }
-        if row.follows_move.is_some() {
+        if row.kind == OutboxKind::Move && (row.follows_move.is_some() || row.reverses.is_some()) {
             let target = mailbox(&row.target_folder, row.target_role);
-            match outbox::endpoint::requeue_following_move(store, config, &row, target)? {
-                outbox::endpoint::FollowOn::Queued => result.queued.push(row.id),
-                outbox::endpoint::FollowOn::Unconfirmed => {
+            use outbox::endpoint::DependentMove;
+            match outbox::endpoint::requeue_dependent_move(store, config, &row, target)? {
+                DependentMove::Queued => result.queued.push(row.id),
+                DependentMove::Unconfirmed => {
                     result.unconfirmed += 1;
-                    crate::diagnostic!(WARN, "IMAP MOVE follow-on unconfirmed");
+                    if row.reverses.is_some() {
+                        crate::diagnostic!(WARN, "IMAP MOVE undo unconfirmed");
+                    } else {
+                        crate::diagnostic!(WARN, "IMAP MOVE follow-on unconfirmed");
+                    }
                 }
-                outbox::endpoint::FollowOn::Unchanged => {}
+                DependentMove::Unchanged => {}
             }
             continue;
         }

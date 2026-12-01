@@ -3,8 +3,8 @@ use rusqlite::params;
 use crate::{AccountConfig, AccountId, Result, Store};
 
 use super::{
-    ENTRY_COLS, OutboxEntry, UNCONFIRMED_HELD_MOVE, UNIDENTIFIED_SPLIT_MOVE, enabled, generation,
-    now_unix, select_entries,
+    ENTRY_COLS, OutboxEntry, UNCONFIRMED_HELD_MOVE, UNCONFIRMED_SERVER_UNDO,
+    UNIDENTIFIED_SPLIT_MOVE, enabled, generation, now_unix, select_entries,
 };
 
 #[derive(Debug, Default)]
@@ -13,7 +13,7 @@ pub struct HeldResend {
     pub unconfirmed: usize,
 }
 
-pub(crate) enum FollowOn {
+pub(crate) enum DependentMove {
     Queued,
     Unconfirmed,
     Unchanged,
@@ -166,19 +166,18 @@ pub(crate) fn resume_verified(
     Ok(())
 }
 
-/// A held follow-on may resume once its parent is queued on this
-/// connection. It still has no source UID and replay requires COPYUID from
-/// the parent before it can move anything.
-pub(crate) fn requeue_following_move(
+/// An unsent, unbound follow-on can use a placement produced by a replayed
+/// parent. A held undo must never use a previous server's COPYUID.
+pub(crate) fn requeue_dependent_move(
     store: &Store,
     config: &AccountConfig,
     row: &OutboxEntry,
     target: Option<&str>,
-) -> Result<FollowOn> {
+) -> Result<DependentMove> {
     let account = AccountId(config.id.clone());
     let tx = crate::store::immediate_transaction(store.connection())?;
     if !crate::store::matches_imap_connection(&tx, config)? || !enabled(&tx, &account)? {
-        return Ok(FollowOn::Unchanged);
+        return Ok(DependentMove::Unchanged);
     }
     let changed = tx.execute(
         "UPDATE server_outbox AS child
@@ -207,25 +206,30 @@ pub(crate) fn requeue_following_move(
             UNIDENTIFIED_SPLIT_MOVE
         ],
     )?;
+    let notice = if row.reverses.is_some() {
+        UNCONFIRMED_SERVER_UNDO
+    } else {
+        UNCONFIRMED_HELD_MOVE
+    };
     let outcome = if changed != 0 {
-        FollowOn::Queued
+        DependentMove::Queued
     } else if tx.execute(
         "UPDATE server_outbox SET state = 'dropped', error = ?3, settled_unix = ?4
          WHERE id = ?1 AND account_id = ?2 AND state = 'held' AND kind = 'move'
-           AND follows_move IS NOT NULL AND reverses = 0 AND error != ?5",
+           AND (follows_move IS NOT NULL OR reverses != 0) AND error != ?5",
         params![
             row.id,
             config.id,
-            UNCONFIRMED_HELD_MOVE,
+            notice,
             now_unix(),
             UNIDENTIFIED_SPLIT_MOVE
         ],
     )? != 0
     {
         super::keep_notice_subject(&tx, row.id)?;
-        FollowOn::Unconfirmed
+        DependentMove::Unconfirmed
     } else {
-        FollowOn::Unchanged
+        DependentMove::Unchanged
     };
     tx.commit()?;
     Ok(outcome)

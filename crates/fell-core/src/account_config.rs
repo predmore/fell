@@ -735,7 +735,7 @@ impl AccountConfig {
     }
 
     /// Re-queue held changes whose exact Message-ID exists on this server.
-    /// Returns the number re-queued. Unverifiable follow-on moves are dropped.
+    /// Returns the number re-queued. Unverifiable dependent moves are dropped.
     pub fn resend_held_writes(&self, store: &crate::Store) -> Result<usize> {
         self.requeue_held_writes(store).map(|rows| rows.len())
     }
@@ -747,7 +747,7 @@ impl AccountConfig {
             .map(|result| result.queued)
     }
 
-    /// Re-queue matching held changes and count follow-on moves that could
+    /// Re-queue matching held changes and count dependent moves that could
     /// not be safely retried after the endpoint change.
     pub fn resend_held_writes_with_outcomes(
         &self,
