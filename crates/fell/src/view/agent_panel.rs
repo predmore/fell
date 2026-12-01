@@ -425,7 +425,7 @@ impl Inbox {
         let account = self.account_id.as_str().to_owned();
         for effect in effects {
             match effect {
-                Effect::Start => self.start_agent(cx),
+                Effect::Start => self.plan_agent(true, cx),
                 Effect::NewSession => {
                     if let Some(mut host) = self.agent.hosts.remove(&account) {
                         host.shutdown();
@@ -656,11 +656,16 @@ impl Inbox {
 
     /// Work out the account's harness off the UI thread, then launch it.
     pub(super) fn start_agent(&mut self, cx: &mut Context<Self>) {
+        self.plan_agent(false, cx);
+    }
+
+    fn plan_agent(&mut self, retry: bool, cx: &mut Context<Self>) {
         // While "Choose another" clears the saved choice, the harness list
         // is what shows; planning now could read the old choice back.
         if self.agent.launching || self.agent.choosing {
             return;
         }
+        let retry_account = retry.then(|| self.account_id.clone());
         self.agent.launching = true;
         let task = cx.background_executor().spawn(async move { plan() });
         cx.spawn(async move |this, cx| {
@@ -693,6 +698,26 @@ impl Inbox {
             };
             let _ = this.update(cx, |inbox, cx| {
                 inbox.agent.launching = false;
+                if let Some(account) = retry_account {
+                    if account != inbox.account_id {
+                        if inbox.session.agent_panel.session().is_none() {
+                            inbox.start_agent(cx);
+                        }
+                        return;
+                    }
+                    let Some(session) = inbox.session.agent_panel.session() else {
+                        return;
+                    };
+                    if !session.state.can_retry() {
+                        return;
+                    }
+                    if session.state == HostState::NotStarted
+                        && let Some(host) = inbox.agent.hosts.get_mut(account.as_str())
+                        && !host.stop_before_initialize()
+                    {
+                        return;
+                    }
+                }
                 // The account changed while the grant was read (a mailbox
                 // still opening): plan again for the account now showing.
                 if looked_up.is_some_and(|account| account != inbox.account_id) {
@@ -815,7 +840,10 @@ impl Inbox {
                     .sessions
                     .iter_mut()
                     .find(|session| session.generation == generation)
-                    && matches!(session.state, HostState::Starting { .. })
+                    && matches!(
+                        session.state,
+                        HostState::Starting { .. } | HostState::NotStarted
+                    )
                 {
                     session.state =
                         HostState::Failed(format!("{} closed before it started", session.label));
@@ -1917,10 +1945,9 @@ fn tool_line(
                     .when(!call.content.is_empty(), |out| {
                         out.child(div().pt(px(4.)).child(call.content.clone()))
                     })
-                    .when(
-                        call.content.len() >= agent_panel::session::OUTPUT_PREVIEW_BYTES,
-                        |out| out.child(div().pt(px(2.)).child("Cut short")),
-                    )
+                    .when(call.truncated, |out| {
+                        out.child(div().pt(px(2.)).child("Cut short"))
+                    })
             }))
         })
 }

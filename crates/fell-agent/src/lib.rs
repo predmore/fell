@@ -13,6 +13,8 @@ mod workspace;
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -319,6 +321,7 @@ pub struct AcpHost {
     done: mpsc::Receiver<()>,
     stderr: process::StderrTail,
     fell_server: String,
+    startup_resolved: Arc<AtomicBool>,
     next_turn: u64,
 }
 
@@ -335,12 +338,14 @@ impl AcpHost {
         let environment: harness::Environment = std::env::vars_os().collect();
         let nonce = getrandom::u64().map_err(|error| HostError::Worker(io::Error::other(error)))?;
         let fell_server = format!("fell_{nonce:016x}");
+        let startup_resolved = Arc::new(AtomicBool::new(false));
         let config = acp::SessionConfig {
             spec: session,
             mcp_runtime_dir: environment
                 .get(std::ffi::OsStr::new("XDG_RUNTIME_DIR"))
                 .cloned(),
             fell_server: fell_server.clone(),
+            startup_resolved: startup_resolved.clone(),
         };
         let stderr = process::StderrTail::default();
         let worker_stderr = stderr.clone();
@@ -378,6 +383,7 @@ impl AcpHost {
                 done,
                 stderr,
                 fell_server,
+                startup_resolved,
                 next_turn: 0,
             },
             event_rx,
@@ -392,6 +398,16 @@ impl AcpHost {
     /// The latest stderr from the harness, even while it is still starting.
     pub fn stderr_tail(&self) -> String {
         self.stderr.snapshot()
+    }
+
+    /// Claim a retry before the worker receives the initialize response.
+    /// The response may already have arrived even if the UI hasn't seen it.
+    pub fn stop_before_initialize(&mut self) -> bool {
+        if self.startup_resolved.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.shutdown();
+        true
     }
 
     /// Begin shutdown and wait up to `timeout` for process reaping and directory cleanup.

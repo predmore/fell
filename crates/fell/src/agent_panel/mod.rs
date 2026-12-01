@@ -443,29 +443,35 @@ impl Panel {
         if !self.has_prompt() {
             return Vec::new();
         }
-        let chips = self.chips(context);
         let text = self.prompt.take();
-        self.chip_dropped = false;
-        self.held_chips = None;
+        let has_text = !text.trim().is_empty();
+        let chips = if has_text {
+            let chips = self.chips(context);
+            self.chip_dropped = false;
+            self.held_chips = None;
+            chips
+        } else {
+            Vec::new()
+        };
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
         let busy = session.running() || !matches!(session.state, HostState::Ready);
         if steer && session.running() {
             // Stop the turn; whatever is typed or queued goes as a steer.
-            if !text.trim().is_empty() {
+            if has_text {
                 session.queue(&text, chips);
             }
             session.steering = session.queue.is_some();
             return vec![Effect::Cancel];
         }
         if busy {
-            if !text.trim().is_empty() || !chips.is_empty() {
+            if has_text {
                 session.queue(&text, chips);
             }
             return Vec::new();
         }
-        if text.trim().is_empty() {
+        if !has_text {
             return Vec::new();
         }
         session.push_user(text.clone(), chips.clone());
@@ -950,7 +956,7 @@ impl Panel {
             (HostState::NotInstalled { .. } | HostState::Failed(_), "enter") => {
                 Outcome::one(Effect::ChooseAnother)
             }
-            (_, "r") => Outcome::one(Effect::Start),
+            (_, "r") if session.state.can_retry() => Outcome::one(Effect::Start),
             (_, "j") if self.has_prompt() => {
                 self.cursor = Some(Cursor::Prompt);
                 Outcome::done()

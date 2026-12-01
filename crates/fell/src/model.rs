@@ -3229,13 +3229,15 @@ impl Session {
         step
     }
 
-    /// A thread a tool line names: open it in the conversation pane, as a
-    /// search hit opens. Focus stays in the panel.
+    /// Open a thread named by a tool line and focus the conversation.
     pub fn open_thread_from_agent(&mut self, id: &str) -> Option<Step> {
         if !self.select_if_present(id) {
             return None;
         }
         let mut step = Step::default();
+        self.previous_focus = self.pane_focus();
+        self.agent_full = false;
+        self.agent_focused = false;
         self.pane = Pane::Conversation;
         self.opened(&mut step);
         Some(step)
@@ -4651,6 +4653,25 @@ fn agent_focus_allows(action: Action) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_thread_link_leaves_full_agent_width_and_focuses_the_reader() {
+        use crate::agent_layout::Focus;
+
+        let mut session = session();
+        session.toggle_agent_panel();
+        session.agent_full = true;
+        assert!(session.open_thread_from_agent("missing").is_none());
+        assert_eq!(session.pane_focus(), Focus::Agent);
+        assert!(session.agent_full);
+
+        assert!(session.open_thread_from_agent("b").is_some());
+        assert_eq!(session.cursor_id.as_deref(), Some("b"));
+        assert_eq!(session.pane_focus(), Focus::Conversation);
+        assert_eq!(session.previous_focus, Focus::Agent);
+        assert!(!session.agent_full);
+        assert!(session.agent_panel.open);
+    }
 
     #[test]
     fn the_agent_panel_lets_only_window_actions_through() {
