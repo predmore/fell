@@ -824,7 +824,7 @@ impl Inbox {
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 let alive = this.update(cx, |inbox, cx| {
-                    inbox.agent_event(&events_account, generation, event);
+                    inbox.agent_event(&events_account, generation, event, cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -920,7 +920,13 @@ impl Inbox {
         )
     }
 
-    fn agent_event(&mut self, account: &str, generation: u64, event: HostEvent) {
+    fn agent_event(
+        &mut self,
+        account: &str,
+        generation: u64,
+        event: HostEvent,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
         // An older launch's late events (an `Exited` after `+`) belong to
         // no session on screen.
@@ -961,14 +967,14 @@ impl Inbox {
                     }
                 }
                 Follow::Notify => {
-                    // Only when the panel can't show it: closed, unfocused,
-                    // or the window in the background.
-                    // The panel shows the card itself; the notice is for when
-                    // it's closed. (Background windows: a desktop
-                    // notification, #650.)
                     if !self.session.agent_panel.open {
                         self.session
                             .show_toast("The agent is waiting on you · Space a p", false);
+                    }
+                    if cx.active_window().is_none()
+                        && let Some(queue) = &self.notifications
+                    {
+                        queue.agent_waiting();
                     }
                 }
             }
