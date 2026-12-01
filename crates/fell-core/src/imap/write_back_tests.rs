@@ -2182,6 +2182,28 @@ fn purge_without_uidplus_stays_local_and_reports_it_once() {
 }
 
 #[test]
+fn trash_cleanup_does_not_keep_a_capability_notice() {
+    let fx = with_trash_copies("\\Trash", SERVER_TRASH);
+    let account = &fx.account.id;
+    purge_from_server_trash(&fx, "Alpha");
+    fx.server.writes.lock().unwrap().lose_before_expunge = true;
+    assert!(fx.replay().interrupted.is_some());
+    assert!(fx.flags(SERVER_TRASH, 11).contains(&"\\Deleted".into()));
+
+    fx.server.writes.lock().unwrap().uidplus = false;
+    fx.make_due();
+    let report = fx.replay_as_window();
+    assert_eq!(report.dropped.len(), 1);
+    assert_eq!(report.dropped[0].reason, DropReason::NoUidPlus);
+    assert!(!fx.flags(SERVER_TRASH, 11).contains(&"\\Deleted".into()));
+    assert_eq!(fx.on_server(SERVER_TRASH).len(), 2);
+    assert_eq!(
+        fx.store.write_back_status(account, true).unwrap(),
+        Default::default()
+    );
+}
+
+#[test]
 fn purge_retries_a_refusal_but_drops_the_uid_after_a_folder_reset() {
     let fx = with_trash_copies("\\Trash", SERVER_TRASH);
     purge_from_server_trash(&fx, "Alpha");
@@ -2360,6 +2382,8 @@ fn purge_rechecks_write_back_before_both_mutating_commands() {
             fx.replay_as_window().dropped[0].reason,
             DropReason::ServerCopyKept
         );
+        let status = fx.store.write_back_status(account, true).unwrap();
+        assert_eq!(status.notice_ids.len(), usize::from(disable_on == 2));
         assert_eq!(fx.replay_as_window(), Default::default());
     }
 }
@@ -7497,6 +7521,17 @@ fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
         1
     );
     fx.server.writes.lock().unwrap().close_on_login = false;
+    let replay_lock = fx
+        .store
+        .try_lock_mailbox_operation(".write-back")
+        .unwrap()
+        .unwrap();
+    assert_eq!(fx.replay_as_window(), Default::default());
+    assert_eq!(
+        fx.store.write_back_status(account, true).unwrap(),
+        Default::default()
+    );
+    drop(replay_lock);
     fx.server.state.lock().unwrap().mailboxes[0].uidvalidity += 1;
     assert_eq!(
         fx.replay_as_window().dropped[0].reason,

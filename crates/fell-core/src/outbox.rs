@@ -492,6 +492,11 @@ impl DropReason {
             .1
     }
 
+    fn notice_code(self) -> Option<&'static str> {
+        // report_for_status already reports these capability limits once.
+        (!matches!(self, Self::NoMove | Self::NoUidPlus)).then(|| self.code())
+    }
+
     fn from_code(code: &str) -> Self {
         Self::CODES
             .iter()
@@ -663,6 +668,8 @@ pub(crate) fn record_replay_interruption(
     Ok(())
 }
 
+const WRITE_BACK_TURNED_OFF: &str = "write-back turned off";
+
 pub(crate) fn set_write_back_on(
     conn: &Connection,
     account_id: &AccountId,
@@ -690,10 +697,10 @@ pub(crate) fn set_write_back_on(
         conn.execute(
             "UPDATE server_outbox
              SET state = 'abandoned', settled_unix = ?2,
-                 error = 'write-back turned off'
+                 error = ?3
              WHERE account_id = ?1 AND state = 'pending'
                AND (kind = 'expunge' OR (kind = 'move' AND trash_purge_action_id IS NOT NULL))",
-            params![account_id.as_str(), now_unix()],
+            params![account_id.as_str(), now_unix(), WRITE_BACK_TURNED_OFF],
         )?;
         conn.execute(
             "DELETE FROM server_outbox
@@ -1952,7 +1959,7 @@ pub(crate) fn retry_trash(
              notice_reason = CASE WHEN ?4 THEN ?7 ELSE notice_reason END
          WHERE id = ?1 AND kind IN ('expunge', 'unflag_trash') AND state = 'pending'
          RETURNING state",
-        params![id, retry_unix, error, last, now_unix(), cleanup_pending, reason.code()],
+        params![id, retry_unix, error, last, now_unix(), cleanup_pending, reason.notice_code()],
         |row| row.get(0),
     ).optional()?;
     state.as_deref().map(OutboxState::parse).transpose()
@@ -1975,7 +1982,12 @@ pub(crate) fn finish_trash_cleanup(
              notice_reason = ?4
          WHERE id = ?1 AND kind IN ('expunge', 'unflag_trash') AND state = 'pending'
          RETURNING kind = 'expunge'",
-            params![id, kept, now_unix(), notice.map(DropReason::code)],
+            params![
+                id,
+                kept,
+                now_unix(),
+                notice.and_then(DropReason::notice_code)
+            ],
             |row| row.get(0),
         )
         .optional()?
@@ -2111,10 +2123,17 @@ pub(crate) fn take_abandoned(store: &Store, account_id: &AccountId) -> Result<Ve
         } else {
             DropReason::Abandoned
         };
+        // Keep the existing one-time confirmation when the user stops an
+        // unsent purge. Dispatched writes may still leave an unknown copy.
+        let notice = if entry.sent || entry.error != WRITE_BACK_TURNED_OFF {
+            reason.notice_code()
+        } else {
+            None
+        };
         tx.execute(
             "UPDATE server_outbox SET state = 'dropped', sent = 0, notice_reason = ?2
                  WHERE id = ?1",
-            params![entry.id, reason.code()],
+            params![entry.id, notice],
         )?;
         notices.push(DroppedWrite {
             kind: if reason != DropReason::Abandoned {
@@ -2299,7 +2318,7 @@ pub(crate) fn settle(
                     (settled != Some(Settled::Retired))
                         .then_some(notice)
                         .flatten()
-                        .map(DropReason::code)
+                        .and_then(DropReason::notice_code)
                 ],
             )?;
             tx.commit()?;

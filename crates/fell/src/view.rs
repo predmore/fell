@@ -25150,6 +25150,50 @@ mod tests {
     }
 
     #[test]
+    fn retained_trash_outcomes_use_the_trash_notice() {
+        use crate::keymap::Keymap;
+        use crate::model::{Session, SyncKind};
+        use fell_core::{DropReason, DroppedWrite, OutboxKind, WriteBackStatus};
+
+        let session = Session::new("Caleb", "me@x", SyncKind::FixtureOffline, Keymap::default());
+        for (reason, expected) in [
+            (
+                DropReason::ServerCopyKept,
+                "Deletion stayed in Fell. The server kept the copy",
+            ),
+            (
+                DropReason::TrashCopyUnconfirmed,
+                "Deletion stayed in Fell. The server may have kept a copy in Trash",
+            ),
+            (
+                DropReason::TrashMarkNotCleared,
+                "Fell couldn't clear its delete mark on the server",
+            ),
+            (
+                DropReason::FolderReset,
+                "Trash was reset on the server. Deletion stayed in Fell",
+            ),
+        ] {
+            let status = WriteBackStatus {
+                notice_ids: vec![1],
+                latest_drop: Some(DroppedWrite {
+                    kind: OutboxKind::Expunge,
+                    source_folder: "Trash".into(),
+                    target_folder: String::new(),
+                    reason,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                super::persistent_write_back_notice(&session, &status)
+                    .unwrap()
+                    .text,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn the_status_notice_covers_both_move_and_flag_failures() {
         use crate::keymap::Keymap;
         use crate::model::{Session, SyncKind};

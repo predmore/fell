@@ -712,24 +712,10 @@ impl AccountConfig {
         {
             let generation = crate::outbox::generation(store.connection(), &account_id)?;
             let result = crate::imap::replay_account_outbox(self, &account_id, store);
-            let interrupted = match &result {
-                Err(_) => Some(true),
-                Ok(report) if report.interrupted.is_some() => Some(true),
-                Ok(report)
-                    if report.sent != 0 || report.waiting != 0 || !report.dropped.is_empty() =>
-                {
-                    Some(false)
-                }
-                Ok(_) => None,
-            };
-            if let Some(interrupted) = interrupted {
-                crate::outbox::record_replay_interruption(
-                    store,
-                    &account_id,
-                    generation,
-                    interrupted,
-                )?;
-            }
+            let interrupted = result
+                .as_ref()
+                .map_or(true, |report| report.interrupted.is_some());
+            crate::outbox::record_replay_interruption(store, &account_id, generation, interrupted)?;
             result?
         } else {
             crate::ReplayReport::default()
