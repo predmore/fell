@@ -559,9 +559,10 @@ impl BodyList {
         }
         let caret_position = caret.map(|row| (row, editor.col, editor.mode));
         let viewport = self.viewport.get();
+        let draft_changed = state.revision != snapshot.revision;
         let follow = state.raw != compose.raw
             || state.caret != caret_position
-            || state.revision != snapshot.revision
+            || draft_changed
             || state.viewport != viewport;
         state.revision = snapshot.revision;
         state.viewport = viewport;
@@ -636,6 +637,9 @@ impl BodyList {
         state.signature = signature;
         state.rows = rows.into();
         let rows = state.rows.clone();
+        let align_downward_edit = draft_changed
+            && moved_down
+            && caret_item.is_some_and(|index| index >= self.list.logical_scroll_top().item_ix);
         let retry = self
             .seek
             .take()
@@ -678,7 +682,7 @@ impl BodyList {
                         .map(|glide| (glide, 0.));
                     }
                 } else if row.top() >= bottom || row.bottom() <= top {
-                    align_bottom = moved_down && row.top() >= bottom;
+                    align_bottom = align_downward_edit && row.top() >= bottom;
                     self.list.scroll_to(gpui::ListOffset {
                         item_ix: index,
                         offset_in_item: px(0.),
@@ -687,7 +691,7 @@ impl BodyList {
             } else {
                 // Unseen rows have no measured height. Jump directly to
                 // the source row so its wrapped caret can request a reveal.
-                align_bottom = moved_down;
+                align_bottom = align_downward_edit;
                 self.list.scroll_to(gpui::ListOffset {
                     item_ix: index,
                     offset_in_item: px(0.),
@@ -933,7 +937,7 @@ impl BodyList {
                         if !seen_caret.get() && bounds.size.height > px(0.) {
                             seek.set(Some(CaretSeek {
                                 item: index,
-                                align_bottom: moved_down,
+                                align_bottom: align_downward_edit,
                             }));
                             window.request_animation_frame();
                         }
@@ -1110,6 +1114,22 @@ mod tests {
             assert!(row.top() > previous.bottom());
             assert!(row.top() > viewport.top() + viewport.size.height / 2.);
             assert!(row.bottom() <= viewport.bottom());
+        });
+    }
+
+    #[test]
+    fn a_counted_jump_reveals_the_destination_at_the_top() {
+        let body = "Original paragraph.\n\n".repeat(100);
+        let (_root, folder, hub) = compose_review_fixture(&body);
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| ComposeView::new(hub, "draft", folder, cx));
+
+        cx.simulate_keystrokes("1 0 1 shift-g->G");
+        view.read_with(cx, |compose, _| {
+            assert_eq!(compose.editor.row, 100);
+            let row = bounds_for_row(compose, compose.editor.row);
+            let viewport = compose.body_list.list.viewport_bounds();
+            assert_eq!(row.top(), viewport.top());
         });
     }
 
