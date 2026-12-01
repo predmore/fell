@@ -966,6 +966,11 @@ impl Store {
         store.write_back(&AccountId(id.into()))
     }
 
+    /// Stop queued writes in an existing mailbox as soon as its opt-out is published.
+    pub fn disable_stored_write_back(path: &Path, account: &AccountId) -> Result<()> {
+        Self::open_existing_without_index(path)?.set_write_back(account, false)
+    }
+
     /// Read a kept mailbox's saved connection without locking the account registry.
     pub fn kept_connection(path: &Path, id: &str) -> Result<crate::AccountConfig> {
         let store = Self::open_existing_without_index(path)?;

@@ -649,16 +649,12 @@ pub(crate) fn set_account_write_back(
     accounts::parse(&path, &text, Some(id.as_str())).map_err(|err| err.to_string())?;
     stage_account_text_at(path, &text, false, lock)
         .map_err(|err| err.to_string())?
-        .publish_then(None, |result, _| {
-            result.map_err(|err| err.to_string())?;
-            // Gate queued writes in the existing worker as soon as the
-            // setting is saved. The catalog then reloads the connection.
-            if !enabled && database.exists() {
-                Store::open(&database)
-                    .and_then(|store| store.set_write_back(id, false))
-                    .map_err(|err| err.to_string())?;
+        .publish_then(None, |result, published| {
+            // The file may have been installed even if syncing its directory failed.
+            if published && !enabled && database.try_exists().map_err(|err| err.to_string())? {
+                Store::disable_stored_write_back(&database, id).map_err(|err| err.to_string())?;
             }
-            Ok(())
+            result.map(|_| ()).map_err(|err| err.to_string())
         })
 }
 

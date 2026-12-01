@@ -102,6 +102,7 @@ pub(super) struct View {
     page: Option<Page>,
     page_fade: Option<Transition>,
     accounts: Vec<AccountRow>,
+    saving_write_back: bool,
     held_actions: Option<(PathBuf, bool, Option<Glide>)>,
     removal: Option<AccountRow>,
     identities: Vec<Identity>,
@@ -284,6 +285,7 @@ impl View {
             page: None,
             page_fade: None,
             accounts: Vec::new(),
+            saving_write_back: false,
             held_actions: None,
             removal: None,
             identities: account
@@ -1047,6 +1049,9 @@ impl Inbox {
                 }
             }
             Request::ToggleWriteBack => {
+                if self.settings_view.saving_write_back {
+                    return;
+                }
                 let Some(account) = self
                     .settings_view
                     .accounts
@@ -1061,21 +1066,25 @@ impl Inbox {
                 };
                 let id = fell_core::AccountId(account.id.clone());
                 let enabled = !account.write_back;
+                self.settings_view.saving_write_back = true;
                 let result = cx
                     .background_executor()
                     .spawn(async move { mailbox::set_account_write_back(&id, expected, enabled) });
                 cx.spawn(async move |this, cx| {
                     let result = result.await;
-                    let _ = this.update(cx, |inbox, cx| match result {
-                        Ok(()) => {
-                            let text = if enabled {
-                                "Server changes enabled"
-                            } else {
-                                "Server changes off. Pending changes stay in Fell."
-                            };
-                            inbox.settings_notice(text, false, cx);
+                    let _ = this.update(cx, |inbox, cx| {
+                        inbox.settings_view.saving_write_back = false;
+                        match result {
+                            Ok(()) => {
+                                let text = if enabled {
+                                    "Server changes enabled"
+                                } else {
+                                    "Server changes off. Queued changes stay local."
+                                };
+                                inbox.settings_notice(text, false, cx);
+                            }
+                            Err(error) => inbox.settings_notice(error, true, cx),
                         }
-                        Err(error) => inbox.settings_notice(error, true, cx),
                     });
                 })
                 .detach();
