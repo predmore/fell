@@ -206,8 +206,12 @@ impl Pass<'_> {
         mut entry: OutboxEntry,
     ) -> Result<(), Stop> {
         if entry.uid.is_none() && !labels::bind_label_placement(self.store, &mut entry)? {
-            if entry.reverses.is_some() {
-                // The add finished without creating a verified copy.
+            if entry.reverses.is_some()
+                && !labels::copies(self.store.connection(), self.account_id, &entry.message_id)?
+                    .iter()
+                    .any(|(folder, _, _, _)| folder == &entry.target_folder)
+            {
+                // The add created no copy and sync has no remaining label copy.
                 return self.finish_label(index, &entry, Applied::Unchanged);
             }
             return self.drop_row(

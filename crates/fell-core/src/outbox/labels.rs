@@ -374,6 +374,26 @@ pub(crate) fn finish(
                  WHERE id = ?1 AND state = 'pending'",
                 params![entry.id, raw, validity, uid],
             )?;
+            if let Some(removal) = entry.reverses {
+                // Undoing a removal replaces the copy that an earlier add
+                // owns. A later undo of that add needs the replacement UID.
+                tx.execute(
+                    "UPDATE server_outbox AS original
+                     SET target_mailbox = ?2, placed_uidvalidity = ?3, placed_uid = ?4
+                     WHERE original.account_id = ?5 AND original.generation = ?6
+                       AND original.message_id = ?7 AND original.target_folder = ?8
+                       AND original.kind = 'bridge_label' AND original.state = 'done'
+                       AND original.flag_value = 1
+                       AND (target_mailbox, placed_uidvalidity, placed_uid) = (
+                          SELECT source_mailbox, uidvalidity, uid FROM server_outbox
+                          WHERE id = ?1 AND state = 'done' AND kind = 'bridge_label' AND flag_value = 0
+                            AND account_id = ?5 AND generation = ?6
+                            AND message_id = ?7 AND target_folder = ?8
+                       )",
+                    params![removal, raw, validity, uid, account.as_str(), entry.generation,
+                        entry.message_id, entry.target_folder],
+                )?;
+            }
         }
         Applied::Removed((_, raw, validity, uid)) => {
             tx.execute(

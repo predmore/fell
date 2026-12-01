@@ -1541,6 +1541,81 @@ fn bridge_labels_create_copy_and_remove_only_the_label_copy() {
 }
 
 #[test]
+fn bridge_label_undo_removes_the_copy_created_by_undoing_a_removal() {
+    let mut state = state();
+    state.mailboxes.push(FixtureMailbox {
+        uidnext: Some(1),
+        ..mailbox("Labels/Review", "", 8, &[])
+    });
+    let fx = Fixture::with_server_for_backend(
+        Store::open_in_memory().unwrap(),
+        TestServer::spawn(state),
+        BackendKind::Bridge,
+    );
+    let account = &fx.account.id;
+    let alpha = fx.thread("INBOX", "Alpha");
+    let label = "Review";
+    for change in [
+        crate::LabelChange::Add(label.into()),
+        crate::LabelChange::Remove(label.into()),
+    ] {
+        fx.store.label_thread(account, &alpha, change).unwrap();
+        assert!(fx.replay().dropped.is_empty());
+    }
+    assert!(fx.on_server("Labels/Review").is_empty());
+    fx.store.undo(account).unwrap();
+    assert!(fx.replay().dropped.is_empty());
+    assert_eq!(fx.on_server("Labels/Review"), [(2, "Alpha".into())]);
+
+    fx.store.undo(account).unwrap();
+    fx.clear_commands();
+    assert!(fx.replay().dropped.is_empty());
+    assert!(fx.on_server("Labels/Review").is_empty());
+    assert!(without_tags(&fx.writes()).contains(&"UID EXPUNGE 2".into()));
+    assert_eq!(
+        fx.on_server("INBOX"),
+        [(1, "Alpha".into()), (2, "Bravo".into())]
+    );
+}
+
+#[test]
+fn bridge_label_removal_reports_a_copy_created_by_another_client() {
+    let mut state = state();
+    state.mailboxes.push(mailbox("Labels/Review", "", 8, &[]));
+    let fx = Fixture::with_server_for_backend(
+        Store::open_in_memory().unwrap(),
+        TestServer::spawn(state),
+        BackendKind::Bridge,
+    );
+    let account = &fx.account.id;
+    let alpha = fx.thread("INBOX", "Alpha");
+    for change in [
+        crate::LabelChange::Add("Review".into()),
+        crate::LabelChange::Remove("Review".into()),
+    ] {
+        fx.store.label_thread(account, &alpha, change).unwrap();
+    }
+    let mut client =
+        crate::imap::session::WriteSession::open(&config(fx.server.addr.port())).unwrap();
+    client.select("INBOX").unwrap();
+    client.uid_copy(1, "Labels/Review").unwrap();
+    client.logout();
+    fx.sync();
+    fx.clear_commands();
+
+    let report = fx.replay();
+    assert_eq!(report.dropped.len(), 1);
+    assert_eq!(report.dropped[0].reason, DropReason::NotFound);
+    assert_eq!(report.dropped[0].target_folder, "Labels/Review");
+    assert_eq!(fx.on_server("Labels/Review"), [(1, "Alpha".into())]);
+    assert!(
+        !fx.commands()
+            .iter()
+            .any(|command| command.contains(" UID "))
+    );
+}
+
+#[test]
 fn bridge_label_undo_leaves_both_copies_after_an_interrupted_copy() {
     let server = TestServer::spawn(state());
     {
