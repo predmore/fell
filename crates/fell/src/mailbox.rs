@@ -449,8 +449,8 @@ pub(crate) fn stage_connection_config(
         config.write_back =
             Store::stored_write_back(&mailbox, &config.id).map_err(|err| err.to_string())?;
         config.write_back_explicitly_disabled = !config.write_back
-            && registry
-                .reconnect_config(&base, &config.id)?
+            && Store::kept_connection(&mailbox, &config.id)
+                .map_err(|err| err.to_string())?
                 .write_back_explicitly_disabled;
     } else if let Some(email) = different_owner {
         if save != AccountSave::ReplaceMailbox {

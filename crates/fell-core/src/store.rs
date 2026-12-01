@@ -966,7 +966,8 @@ impl Store {
         store.write_back(&AccountId(id.into()))
     }
 
-    pub(crate) fn kept_connection(path: &Path, id: &str) -> Result<crate::AccountConfig> {
+    /// Read a kept mailbox's saved connection without locking the account registry.
+    pub fn kept_connection(path: &Path, id: &str) -> Result<crate::AccountConfig> {
         let store = Self::open_existing_without_index(path)?;
         let account = store
             .get_account(&AccountId(id.into()))?
