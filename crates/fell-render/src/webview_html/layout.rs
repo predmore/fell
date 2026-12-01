@@ -1033,58 +1033,88 @@ impl VisibilityRules {
     pub const VISIBILITY: u8 = 8;
     pub const WRITING_MODE: u8 = 16;
     pub const INHERITED_WRITING_MODE: u8 = 32;
-    const BOX_AND_TEXT: u8 = Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY;
-    const ALL: Self = Self(Self::BOX_AND_TEXT | Self::WRITING_MODE | Self::INHERITED_WRITING_MODE);
+    const ALL: Self = Self(
+        Self::DISPLAY
+            | Self::BOX
+            | Self::FONT
+            | Self::VISIBILITY
+            | Self::WRITING_MODE
+            | Self::INHERITED_WRITING_MODE,
+    );
 
     fn from_declarations(rules: &[Declaration]) -> Self {
-        // Resolve repeated property names within a rule. Separate rules can apply independently.
-        let mut winners = HashMap::<&str, &Declaration>::new();
+        // Track only the longhands used by pruning. Padding resolves per edge.
+        const PROPERTIES: &[&str] = &[
+            "display",
+            "visibility",
+            "font-size",
+            "writing-mode",
+            "overflow-y",
+            "height",
+            "min-height",
+            "max-height",
+            "block-size",
+            "min-block-size",
+            "max-block-size",
+        ];
+        let mut winners = HashMap::new();
         for rule in rules {
-            let winner = winners.entry(&rule.name).or_insert(rule);
-            if rule.important || !winner.important {
-                *winner = rule;
+            let name = rule.name.as_str();
+            let properties = match name {
+                "all" => PROPERTIES,
+                "font" => &["font-size"],
+                "overflow" => &["overflow-y"],
+                "-webkit-writing-mode" => &["writing-mode"],
+                _ if PROPERTIES.contains(&name) => std::slice::from_ref(&name),
+                _ => continue,
+            };
+            for &property in properties {
+                let winner = winners.entry(property).or_insert(rule);
+                if rule.important || !winner.important {
+                    *winner = rule;
+                }
             }
         }
-        Self(
-            winners
-                .into_values()
-                .fold(0, |mask, rule| mask | Self::can_reveal(rule)),
-        )
+        let mask = winners.into_iter().fold(0, |mask, (property, rule)| {
+            mask | Self::can_reveal(property, rule)
+        });
+        // A rule can match elements with different writing modes.
+        Self(if has_visible_padding(rules, true) {
+            mask | Self::BOX
+        } else {
+            mask
+        })
     }
 
-    fn can_reveal(declaration: &Declaration) -> u8 {
-        let writing_mode = match declaration.writing_mode() {
-            Some(WritingMode::PossiblyVertical) => Self::WRITING_MODE,
-            Some(WritingMode::Inherited) => Self::INHERITED_WRITING_MODE,
-            Some(WritingMode::Horizontal) | None => 0,
-        };
+    fn can_reveal(property: &str, declaration: &Declaration) -> u8 {
+        let name = declaration.name.as_str();
         let value = declaration.value.as_str();
-        let visibility = match declaration.name.as_str() {
-            "all" => Self::BOX_AND_TEXT,
-            "display" if value != "none" => Self::DISPLAY | Self::BOX,
+        match property {
+            "writing-mode" => match declaration.writing_mode() {
+                Some(WritingMode::PossiblyVertical) => Self::WRITING_MODE,
+                Some(WritingMode::Inherited) => Self::INHERITED_WRITING_MODE,
+                Some(WritingMode::Horizontal) | None => 0,
+            },
+            "display" if name == "all" || value != "none" => Self::DISPLAY | Self::BOX,
             "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
             | "max-block-size"
-                if !is_css_zero_length(value) =>
+                if name == "all" || !is_css_zero_length(value) =>
             {
                 Self::BOX
             }
-            "overflow" if !overflow_shorthand_clips(value) => Self::BOX,
-            "overflow-y" if !matches!(value, "hidden" | "clip") => Self::BOX,
-            "overflow-x" => Self::BOX,
-            "font" => Self::FONT,
-            "font-size" if !is_css_zero_length(value) => Self::FONT,
-            "visibility" if value != "hidden" => Self::VISIBILITY,
-            name if property_axis(name, "padding").is_some_and(|axis| {
-                let mut words = value.split_ascii_whitespace();
-                !(1..=padding_value_count(axis)).contains(&words.clone().count())
-                    || !words.all(is_css_zero_length)
-            }) =>
+            "overflow-y"
+                if match name {
+                    "overflow" => !overflow_shorthand_clips(value),
+                    "overflow-y" => !matches!(value, "hidden" | "clip"),
+                    _ => true,
+                } =>
             {
                 Self::BOX
             }
+            "font-size" if name != "font-size" || !is_css_zero_length(value) => Self::FONT,
+            "visibility" if name == "all" || value != "hidden" => Self::VISIBILITY,
             _ => 0,
-        };
-        writing_mode | visibility
+        }
     }
 
     pub fn affects(self, property: u8) -> bool {
@@ -1843,18 +1873,32 @@ pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: b
     let orientations = if may_write_vertically { edges.len() } else { 2 };
     let edges = &mut edges[..orientations];
     for declaration in style {
-        let Some(axis) = property_axis(&declaration.name, "padding") else {
+        let (logical, values) = if declaration.name == "all" {
+            // Padding is non-inherited, so both keywords reset it to zero.
+            let visible = !matches!(declaration.value.as_str(), "initial" | "unset");
+            (false, [Some(visible); 4])
+        } else if let Some(axis) = property_axis(&declaration.name, "padding") {
+            let logical = axis.starts_with("block") || axis.starts_with("inline");
+            let values = declaration.value.split_ascii_whitespace();
+            let known = (1..=padding_value_count(axis)).contains(&values.clone().count())
+                && values.clone().all(|value| {
+                    if html::is_zero_length(value) {
+                        is_css_zero_length(value)
+                    } else {
+                        Length::parse(value).is_some()
+                    }
+                });
+            // Unresolved values might leave visible padding in a clipped box.
+            (
+                logical,
+                edge_values(
+                    axis,
+                    values.map(|v| Some(!known || !html::is_zero_length(v))),
+                ),
+            )
+        } else {
             continue;
         };
-        let logical = axis.starts_with("block") || axis.starts_with("inline");
-        let values = declaration.value.split_ascii_whitespace();
-        let known = (1..=padding_value_count(axis)).contains(&values.clone().count())
-            && values.clone().all(|value| Length::parse(value).is_some());
-        // Unresolved values might leave visible padding in a clipped box.
-        let values = edge_values(
-            axis,
-            values.map(|v| Some(!known || !html::is_zero_length(v))),
-        );
         for (edges, mapping) in edges.iter_mut().zip(LOGICAL_TO_PHYSICAL) {
             let physical = if logical {
                 mapping.map(|side| values[side])

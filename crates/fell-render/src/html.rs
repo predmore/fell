@@ -3202,6 +3202,61 @@ mod tests {
     }
 
     #[test]
+    fn media_shorthands_share_the_cascade_with_their_longhands() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".pad {padding-top:12px;padding:0!important}",
+            ".logical {padding-inline-start:12px;padding:0!important}",
+            ".font {font-size:0!important;font:16px sans-serif}",
+            ".display {display:none!important;all:initial}",
+            ".overflow {overflow:visible;overflow-y:hidden!important}",
+            ".real-pad {padding:0!important;padding-top:12px!important}",
+            ".real-font {font-size:0;font:16px sans-serif!important}",
+            ".real-display {display:none;all:initial!important}",
+            ".real-overflow {overflow-y:hidden;overflow:visible!important}",
+            "}</style>",
+            "<div class='clip pad'>Hide padding</div>",
+            "<div class='clip logical'>Hide logical padding</div>",
+            "<div class=font style='font-size:0'>Hide font</div>",
+            "<div class=display style='display:none'>Hide display</div>",
+            "<div class='clip overflow'>Hide overflow</div>",
+            "<div class='clip real-pad'>Keep padding</div>",
+            "<div class=real-font style='font-size:0'>Keep font</div>",
+            "<div class=real-display style='display:none'>Keep display</div>",
+            "<div class='clip real-overflow'>Keep overflow</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in ["padding", "font", "display", "overflow"] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn media_zero_lengths_accept_mixed_case_units() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".pad {padding:0PT!important}.font {font-size:0PX}.height {height:0Pt}",
+            "}</style>",
+            "<div class='clip pad'>Hide padding</div>",
+            "<div class=font style='font-size:0'>Hide font</div>",
+            "<div class='clip height'>Hide height</div>",
+            "<p>Keep body</p>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            assert!(output.contains("Keep body"), "{output}");
+        }
+    }
+
+    #[test]
     fn horizontal_writing_mode_resets_clipped_preheader_padding() {
         let source = concat!(
             "<style>.clip {height:0;overflow:hidden;padding-left:10px;padding-inline:0}",
