@@ -3237,6 +3237,35 @@ mod tests {
     }
 
     #[test]
+    fn invalid_padding_and_zero_media_fonts_keep_preheaders_hidden() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".pad {padding:0 0 0 0 0}",
+            ".font {font-size:16px;font:0px sans-serif!important}",
+            ".line {font:0px/0 a}",
+            ".invalid-font {font-size:16px;font:0px 123!important}",
+            "}</style>",
+            "<div class=clip style='padding:0 0 0 0 0'>Hide invalid count</div>",
+            "<div class=clip style='padding:0;padding:0bogus'>Hide invalid unit</div>",
+            "<div class='clip pad'>Hide invalid media padding</div>",
+            "<div class=font style='font-size:0'>Hide zero font</div>",
+            "<div class=line style='font-size:0'>Hide zero line</div>",
+            "<div class=clip style='--p:10px;padding:var(--p)'>Keep variable padding</div>",
+            "<div class=clip style='padding:calc(2px + 4px)'>Keep calculated padding</div>",
+            "<div class=invalid-font style='font-size:0'>Keep valid font</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in ["variable padding", "calculated padding", "valid font"] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
     fn media_zero_lengths_accept_mixed_case_units() {
         let source = concat!(
             "<style>.clip {height:0;overflow:hidden}",

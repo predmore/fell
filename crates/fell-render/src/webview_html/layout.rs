@@ -1111,7 +1111,15 @@ impl VisibilityRules {
             {
                 Self::BOX
             }
-            "font-size" if name != "font-size" || !is_css_zero_length(value) => Self::FONT,
+            "font-size"
+                if !match name {
+                    "font-size" => is_css_zero_length(value),
+                    "font" => zero_font_shorthand(value),
+                    _ => false,
+                } =>
+            {
+                Self::FONT
+            }
             "visibility" if name == "all" || value != "hidden" => Self::VISIBILITY,
             _ => 0,
         }
@@ -1141,14 +1149,14 @@ fn overflow_shorthand_clips(value: &str) -> bool {
 fn is_css_zero_length(value: &str) -> bool {
     let mut input = ParserInput::new(value);
     let mut parser = Parser::new(&mut input);
-    let zero = match parser.next() {
-        Ok(
-            Token::Number { value, .. }
-            | Token::Percentage {
-                unit_value: value, ..
-            },
-        ) => *value == 0.,
-        Ok(Token::Dimension { value, unit, .. }) => {
+    parser.next().ok().and_then(css_length) == Some(0.) && parser.is_exhausted()
+}
+
+fn css_length(token: &Token<'_>) -> Option<f32> {
+    match token {
+        Token::Number { value, .. } if *value == 0. => Some(0.),
+        Token::Percentage { unit_value, .. } => Some(*unit_value),
+        Token::Dimension { value, unit, .. } => {
             const LENGTH_UNITS: &[&str] = &[
                 "px", "cm", "mm", "q", "in", "pc", "pt", "em", "rem", "ex", "rex", "cap", "rcap",
                 "ch", "rch", "ic", "ric", "lh", "rlh", "vw", "vh", "vi", "vb", "vmin", "vmax",
@@ -1156,11 +1164,50 @@ fn is_css_zero_length(value: &str) -> bool {
                 "lvmax", "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb",
                 "cqmin", "cqmax",
             ];
-            *value == 0. && LENGTH_UNITS.contains(&unit.as_ref())
+            LENGTH_UNITS.contains(&unit.as_ref()).then_some(*value)
         }
-        _ => false,
-    };
-    zero && parser.is_exhausted()
+        _ => None,
+    }
+}
+
+fn zero_font_shorthand(value: &str) -> bool {
+    // Preheader shorthands can put the size first, followed by line height and family.
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    if parser.next().ok().and_then(css_length) != Some(0.) {
+        return false;
+    }
+    if parser.try_parse(|parser| parser.expect_delim('/')).is_ok()
+        && !parser.next().is_ok_and(|token| match token {
+            Token::Number { value, .. } => value.is_finite() && *value >= 0.,
+            Token::Ident(name) => *name == "normal",
+            _ => css_length(token).is_some_and(|length| length.is_finite() && length >= 0.),
+        })
+    {
+        return false;
+    }
+    parser
+        .parse_comma_separated(|family| {
+            if family
+                .try_parse(|family| family.expect_string().map(|_| ()))
+                .is_err()
+            {
+                loop {
+                    let name = family.expect_ident()?;
+                    if matches!(
+                        name.as_ref(),
+                        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+                    ) {
+                        return Err(family.new_custom_error::<_, ()>(()));
+                    }
+                    if family.is_exhausted() {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .is_ok()
 }
 
 fn can_model(declaration: &Declaration) -> bool {
@@ -1849,12 +1896,44 @@ fn box_edges(style: &[Declaration], property: &str) -> [Option<Length>; 4] {
     edges.map(|edge| edge.map(|(_, length)| length))
 }
 
-fn padding_value_count(axis: &str) -> usize {
-    match axis {
+fn padding_edge_values(axis: &str, value: &str) -> Option<[Option<bool>; 4]> {
+    let uniform = |visible| edge_values(axis, std::iter::once(Some(visible)));
+    match value {
+        "initial" | "unset" => return Some(uniform(false)),
+        "inherit" | "revert" | "revert-layer" => return Some(uniform(true)),
+        _ => {}
+    }
+    let max_values = match axis {
         "" => 4,
         "block" | "inline" => 2,
         _ => 1,
+    };
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    let mut values = [None; 4];
+    let mut count = 0;
+    while let Ok(token) = parser.next() {
+        let visible = match token {
+            // Substitution can supply multiple sides in a shorthand.
+            Token::Function(name) if matches!(name.as_ref(), "var" | "env" | "attr") => {
+                return Some(uniform(true));
+            }
+            Token::Function(_) => true,
+            token => {
+                let length = css_length(token)?;
+                if length < 0. {
+                    return None;
+                }
+                length != 0.
+            }
+        };
+        if count == max_values {
+            return None;
+        }
+        values[count] = Some(visible);
+        count += 1;
     }
+    (count > 0).then(|| edge_values(axis, values.into_iter().take(count)))
 }
 
 pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: bool) -> bool {
@@ -1879,23 +1958,10 @@ pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: b
             (false, [Some(visible); 4])
         } else if let Some(axis) = property_axis(&declaration.name, "padding") {
             let logical = axis.starts_with("block") || axis.starts_with("inline");
-            let values = declaration.value.split_ascii_whitespace();
-            let known = (1..=padding_value_count(axis)).contains(&values.clone().count())
-                && values.clone().all(|value| {
-                    if html::is_zero_length(value) {
-                        is_css_zero_length(value)
-                    } else {
-                        Length::parse(value).is_some()
-                    }
-                });
-            // Unresolved values might leave visible padding in a clipped box.
-            (
-                logical,
-                edge_values(
-                    axis,
-                    values.map(|v| Some(!known || !html::is_zero_length(v))),
-                ),
-            )
+            let Some(values) = padding_edge_values(axis, &declaration.value) else {
+                continue;
+            };
+            (logical, values)
         } else {
             continue;
         };
