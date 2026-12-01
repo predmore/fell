@@ -1,18 +1,17 @@
 //! The live preferences in settings.toml. Account, keymap and window state
 //! still have their own files.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use fell_core::NotificationMode;
-use fell_core::file_lock::try_lock_briefly;
 use toml_edit::{DocumentMut, Item, Value};
 
 use crate::density::Density;
 use crate::mailbox;
 use crate::motion::Motion;
+
+pub(crate) mod file;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorScheme {
@@ -433,8 +432,10 @@ impl Snapshot {
         let Some(path) = path else {
             return Self::parse(&DocumentMut::new(), defaults);
         };
-        match read_complete(path) {
-            Ok((document, _)) => Self::parse(&document, defaults),
+        match file::read(path, file::WriteAccess::Any)
+            .and_then(|text| parse_document(text.as_deref().unwrap_or_default()))
+        {
+            Ok(document) => Self::parse(&document, defaults),
             Err(error) => Self {
                 read_error: Some(format!("Could not read settings.toml · {error}")),
                 ..self.clone()
@@ -467,124 +468,14 @@ pub fn path() -> Option<PathBuf> {
     mailbox::config_dir().map(|dir| dir.join("settings.toml"))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Source {
-    device: u64,
-    inode: u64,
-    modified: (i64, i64),
-    text: String,
-}
-
-fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-fn resolve(path: &Path) -> io::Result<PathBuf> {
-    if !path.is_symlink() {
-        return Ok(path.to_path_buf());
-    }
-    let target = path.canonicalize()?;
-    if account_files(path).any(|account| {
-        account
-            .canonicalize()
-            .is_ok_and(|account| account == target)
-    }) {
-        return Err(io::Error::other(
-            "settings.toml must not link to an account file",
-        ));
-    }
-    Ok(target)
-}
-
-fn account_files(settings: &Path) -> impl Iterator<Item = PathBuf> {
-    let config = settings.parent().unwrap_or_else(|| Path::new("."));
-    [config.join("account.toml"), config.join("account.toml.bak")]
-        .into_iter()
-        .chain(
-            fs::read_dir(config.join("accounts"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path()),
+fn parse_document(text: &str) -> io::Result<DocumentMut> {
+    text.parse().map_err(|error: toml_edit::TomlError| {
+        let line = file::line_number(text, error.span());
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("TOML syntax error on line {line} · {}", error.message()),
         )
-}
-
-fn read_source(path: &Path, settings: &Path) -> io::Result<Option<Source>> {
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let before = file.metadata()?;
-    // SAFETY: geteuid has no arguments and returns the current effective user.
-    let user = unsafe { libc::geteuid() };
-    if !before.is_file()
-        || before.uid() != user
-        || account_files(settings)
-            .any(|account| fs::metadata(account).is_ok_and(|meta| same_file(&before, &meta)))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "settings.toml must be a regular file owned by you and separate from account files",
-        ));
-    }
-    let mut bytes = Vec::new();
-    let mut second = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let between = file.metadata()?;
-    file.rewind()?;
-    file.read_to_end(&mut second)?;
-    let after = file.metadata()?;
-    let observed = fs::symlink_metadata(path).map_err(|_| changed_while_saving())?;
-    let stamp = |meta: &fs::Metadata| (meta.mtime(), meta.mtime_nsec());
-    if bytes != second
-        || [&between, &after, &observed]
-            .into_iter()
-            .any(|meta| meta.len() != bytes.len() as u64 || stamp(meta) != stamp(&before))
-        || before.len() != bytes.len() as u64
-        || !same_file(&before, &observed)
-    {
-        return Err(changed_while_saving());
-    }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Expected UTF-8 text"))?;
-    Ok(Some(Source {
-        device: before.dev(),
-        inode: before.ino(),
-        modified: stamp(&before),
-        text,
-    }))
-}
-
-fn changed_while_saving() -> io::Error {
-    io::Error::other("settings.toml changed while saving. Try again")
-}
-
-fn read_complete(path: &Path) -> io::Result<(DocumentMut, Option<Source>)> {
-    let target = resolve(path)?;
-    let source = read_source(&target, path)?;
-    let document = if let Some(source) = &source {
-        source.text.parse().map_err(|error: toml_edit::TomlError| {
-            let offset = error.span().map_or(0, |span| span.start);
-            let line = 1 + source
-                .text
-                .bytes()
-                .take(offset)
-                .filter(|b| *b == b'\n')
-                .count();
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("TOML syntax error on line {line} · {}", error.message()),
-            )
-        })?
-    } else {
-        DocumentMut::new()
-    };
-    Ok((document, source))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -596,17 +487,8 @@ pub enum Edit {
 }
 
 pub fn save(path: &Path, defaults: Values, edit: Edit) -> io::Result<Snapshot> {
-    let config = path.parent().expect("settings file has a parent");
-    let config_dir = mailbox::private_config_dir(config)?;
-    let target = resolve(path)?;
-    let dir = target.parent().expect("target file has a parent");
-    let lock = if dir == config {
-        config_dir
-    } else {
-        File::open(dir)?
-    };
-    try_lock_briefly(&lock)?;
-    let (mut document, before) = read_complete(path)?;
+    let file = file::LockedFile::open(path, file::WriteAccess::Any)?;
+    let mut document = parse_document(file.text()?.unwrap_or_default())?;
     let (preference, mut value) = match edit {
         Edit::Cycle(preference, backwards) => (
             preference,
@@ -629,18 +511,7 @@ pub fn save(path: &Path, defaults: Values, edit: Edit) -> io::Result<Snapshot> {
     } else {
         document.insert(preference.key(), Item::Value(value));
     }
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    let text = document.to_string();
-    file.write_all(text.as_bytes())?;
-    file.as_file().sync_all()?;
-    if resolve(path)? != target
-        || read_source(&target, path).map_err(|_| changed_while_saving())? != before
-    {
-        return Err(changed_while_saving());
-    }
-    file.persist(&target)?;
+    file.write(&document.to_string())?;
     Ok(Snapshot::parse(&document, defaults))
 }
 
@@ -671,6 +542,9 @@ pub fn appearance() -> Values {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]
     fn reading_defaults_validate_and_persist_independently() {
@@ -776,6 +650,25 @@ mod tests {
         save(&path, defaults, Edit::Cycle(Preference::FontSize, false)).unwrap();
         assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn reads_and_edits_owned_settings_with_group_or_other_write_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let defaults = Values::default();
+        for mode in [0o664, 0o606] {
+            fs::write(&path, "read_dwell_ms = 500\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let snapshot = Snapshot::read(Some(&path), defaults);
+            assert!(snapshot.notice().is_none());
+            assert_eq!(snapshot.values.read_dwell_ms, 500);
+
+            let saved = save(&path, defaults, Edit::Cycle(Preference::FontSize, false)).unwrap();
+            assert_eq!(saved.values.font_size, Some(12));
+            assert_eq!(saved.values.read_dwell_ms, 500);
+            assert_eq!(Snapshot::read(Some(&path), defaults), saved);
+        }
     }
 
     #[test]

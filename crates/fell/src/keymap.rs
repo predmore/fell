@@ -390,6 +390,8 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::Setting(SettingsRow::EditKeymap),
             Action::Setting(SettingsRow::InstallModel),
             Action::Setting(SettingsRow::RemoveModel),
+            Action::Setting(SettingsRow::PanelHarness),
+            Action::Setting(SettingsRow::EditAgentHarnesses),
             Action::OpenDiagnosticLog,
             Action::OpenCrashReport,
             Action::ToggleFrameTimes,

@@ -2568,15 +2568,17 @@ impl Session {
                 }
             }
             KeyId::Char('h' | 'l') | KeyId::Left | KeyId::Right => {
-                if let Some(Row::Value(preference)) = self.settings_nav.row() {
-                    return Step {
-                        settings: Some(Request::Save(crate::settings::Edit::Cycle(
-                            preference,
-                            matches!(key, KeyId::Char('h') | KeyId::Left),
-                        ))),
-                        ..Step::default()
-                    };
-                }
+                let backwards = matches!(key, KeyId::Char('h') | KeyId::Left);
+                return Step {
+                    settings: match self.settings_nav.row() {
+                        Some(Row::Value(preference)) => Some(Request::Save(
+                            crate::settings::Edit::Cycle(preference, backwards),
+                        )),
+                        Some(Row::PanelHarness) => Some(Request::CycleHarness { backwards }),
+                        _ => None,
+                    },
+                    ..Step::default()
+                };
             }
             _ => self.settings_nav.move_to(key),
         }
@@ -2635,6 +2637,8 @@ impl Session {
                 Some(Request::ReadIdentityCandidates)
             }
             Row::EditKeymap => Some(Request::EditKeymap),
+            Row::PanelHarness => Some(Request::CycleHarness { backwards: false }),
+            Row::EditAgentHarnesses => Some(Request::EditAgentHarnesses),
             Row::EffectiveBindings => {
                 self.settings_nav.page = Page::Bindings;
                 self.settings_nav.selected = 0;
@@ -3612,8 +3616,12 @@ impl Session {
                 }
                 self.overlay = Overlay::Settings;
                 self.settings_nav.select_row(row);
-                if !matches!(row, settings::Row::Value(_)) {
-                    return self.activate_setting(row, page_rows);
+                match row {
+                    settings::Row::Value(_) => {}
+                    settings::Row::PanelHarness => {
+                        step.settings = Some(settings::Request::CheckHarnesses);
+                    }
+                    _ => return self.activate_setting(row, page_rows),
                 }
             }
             Action::Notifications(mode) => {

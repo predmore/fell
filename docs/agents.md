@@ -34,7 +34,7 @@ Licensing: ACP's Rust crate (`agent-client-protocol`) is Apache-2.0, so it's fin
 | Goose | `goose acp` | Goose's installer |
 | Custom | any command and arguments | any ACP speaker |
 
-Fell finds a preset's command on `PATH` and in the usual user bin folders (`~/.local/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.cargo/bin`) without running a shell, at every launch. For a preset it stores only the preset's name, so a version manager that moves the binary doesn't break it. A custom harness stores its absolute command path. Every harness on the list has an ACP adapter today, so no SDK host ships in this pass. Harness settings live in `agents.toml` beside `settings.toml`. It's held to the same rules as `settings.toml`: a regular file owned by the user and not writable by anyone else. It stores the preset, or a custom command and its arguments, an optional working folder and the variable names to pass. A file that breaks those rules disables the panel with a notice instead of launching anything.
+Fell finds a preset's command on `PATH` and in the usual user bin folders (`~/.local/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.cargo/bin`) without running a shell, at every launch. For a preset it stores only the preset's name, so a version manager that moves the binary doesn't break it. A custom harness stores its absolute command path. Every harness on the list has an ACP adapter today, so no SDK host ships in this pass. Harness settings live in `agents.toml` beside `settings.toml`. It's held to the same rules as `settings.toml`: a regular file owned by the user, writable only by that user, and separate from account files. It stores the preset, or a custom command and its arguments, an optional working folder and the variable names to pass. A file that breaks those rules disables the panel with a notice instead of launching anything.
 
 ### Layout
 
@@ -95,10 +95,10 @@ Each is one calm line in the transcript, with a second dimmed line where there's
 
 ### Settings
 
-Settings › Agents gets two rows above **Manage agents**:
+Settings › Agents has two harness settings above **Open Agents**.
 
-- **Panel harness** cycles with `h`/`l` through the presets and any custom harnesses in `agents.toml`, and says "not installed" beside one it can't find.
-- **Edit agent harnesses** opens `agents.toml` in your editor, as **Edit keymap** opens the keymap. A new file starts with a commented example. Fell reloads it when it's saved, and a mistake shows as a notice with its line, as `settings.toml` does.
+- **Panel harness** cycles with `h`/`l` through the installed presets, missing presets and custom harnesses, in that order. Enter and Space move forward. A missing preset says "not installed". A custom command that Fell cannot run says "not executable".
+- **Edit agent harnesses** opens `agents.toml` in your editor, as **Edit keymap** opens the keymap. If the file is missing, this action creates it with a commented example. Fell reloads it when it's saved, and a mistake shows as a notice with its line.
 
 `agents.toml` looks like this:
 
@@ -109,6 +109,9 @@ harness = "claude-code"         # a preset ID or a custom harness's name
 [harness.claude-code]           # optional, for a preset
 pass_env = ["ANTHROPIC_API_KEY"]
 
+[harness.goose]
+session_access = true           # Goose keeps its keys in the system keyring
+
 [harness.my-agent]              # a custom harness
 command = "/home/me/bin/my-agent"
 args = ["--acp"]
@@ -117,8 +120,9 @@ pass_env = []
 ```
 
 - A table's name is the agent ID that scopes are granted to: lowercase letters, digits and `-`. A custom harness can't take a preset's ID. Renaming one starts it with no scopes, and the old name's grants stay in the Agents overlay to revoke or reuse.
-- `command` must be an absolute path to an executable file. `args` is a list, never split by a shell.
-- `pass_env` lists variable names whose values the harness gets from Fell's environment at launch. Fell stores the names only. The example file says the harness can read those values.
+- Preset tables accept only `cwd`, `pass_env` and `session_access`. A custom harness requires `command`, an absolute path to an executable file that Fell checks at launch. Fell passes each `args` string as one argument. When set, `cwd` must be an absolute path.
+- `pass_env` lists variable names whose values the harness gets from Fell's environment at launch. Fell stores the names only. The host omits `FELL_*` variables from the child environment. The example file says the harness can read the values of variables it receives.
+- `session_access = true` also passes the desktop session (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`), for a harness that keeps its sign-in in the system keyring. It's off unless the table says so.
 
 Each row has a palette entry. A harness change applies to the next session. A running session keeps going, and its transcript gets a dimmed line, "Next session uses Codex".
 

@@ -18,6 +18,7 @@ use gpui::{
 };
 
 use super::{FontOpt, Inbox};
+use crate::agent_config::{self, Choice, Config, Problem};
 use crate::keymap::KeyId;
 use crate::model::Overlay;
 use crate::model::settings::{self as nav, Availability, Page, Request, Row, Section};
@@ -87,7 +88,10 @@ impl ModelStatus {
 
 pub(super) struct View {
     snapshot: Snapshot,
-    edits: Option<mpsc::UnboundedSender<Edit>>,
+    edits: Option<mpsc::UnboundedSender<ConfigRequest>>,
+    harnesses: Option<HarnessSettings>,
+    harness_notice_generation: Option<u64>,
+    harness_fade: Option<(String, Option<&'static str>, CrossFade)>,
     scroll: ScrollHandle,
     scroll_glide: Option<Glide>,
     fade: Option<(Snapshot, CrossFade)>,
@@ -109,6 +113,48 @@ pub(super) struct View {
     model: ModelStatus,
     model_generation: u64,
     model_notice: Option<(String, bool)>,
+}
+
+#[derive(Clone, Copy)]
+enum ConfigRequest {
+    Preference(Edit),
+    CycleHarness { backwards: bool },
+    CheckHarnesses,
+}
+
+#[derive(PartialEq, Eq)]
+struct HarnessSettings {
+    config: Result<Config, Problem>,
+    choices: Vec<Choice>,
+}
+
+impl HarnessSettings {
+    fn read(path: Option<&Path>) -> Self {
+        let config = path.map_or_else(|| Ok(Config::default()), agent_config::read);
+        let choices = config
+            .as_ref()
+            .map_or_else(|_| Vec::new(), agent_config::choices);
+        Self { config, choices }
+    }
+
+    fn display(&self) -> (&str, Option<&'static str>) {
+        // An unreadable file reads as an error (dim, with a detail line), not
+        // as a working choice; the notice names the line to fix.
+        let Ok(config) = &self.config else {
+            return ("agents.toml", Some("has an error"));
+        };
+        let choice = config
+            .selected()
+            .and_then(|id| self.choices.iter().find(|choice| choice.id == id));
+        choice.map_or(("None selected", None), |choice| {
+            let detail = match (choice.installed, choice.custom) {
+                (true, _) => None,
+                (false, true) => Some("not executable"),
+                (false, false) => Some("not installed"),
+            };
+            (choice.label.as_str(), detail)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +270,9 @@ impl View {
         Self {
             snapshot,
             edits: None,
+            harnesses: None,
+            harness_notice_generation: None,
+            harness_fade: None,
             scroll: ScrollHandle::new(),
             scroll_glide: None,
             fade: None,
@@ -519,6 +568,7 @@ impl View {
 
     pub fn settle(&mut self) {
         self.fade = None;
+        self.harness_fade = None;
         self.page_fade = None;
         if let Some((_, _, glide)) = &mut self.held_actions {
             *glide = None;
@@ -598,6 +648,10 @@ impl View {
         };
         self.scroll_glide.is_some()
             || self.value_fade(now).is_some()
+            || self
+                .harness_fade
+                .as_ref()
+                .is_some_and(|(_, _, fade)| fade.frame(now).is_some())
             || self.page_fade.is_some_and(|fade| fade.running(now))
             || self.chevrons.is_some_and(|fade| fade.running(now))
             || self
@@ -614,8 +668,9 @@ impl Inbox {
         let (edits, mut requests) = mpsc::unbounded();
         self.settings_view.edits = Some(edits);
         let path = settings::path();
+        let agents_path = agent_config::path();
         let (changed, mut changes) = mpsc::unbounded();
-        let watching = theme::watch(changed);
+        let watching = theme::watch_with_config(agents_path.clone(), changed);
         let mut previous = self.settings_view.snapshot.clone();
         cx.spawn(async move |this, cx| {
             let mut startup = true;
@@ -644,43 +699,110 @@ impl Inbox {
                     }
                 };
                 let read_path = path.clone();
-                let split_edit = matches!(edit, Some(Edit::PaneSplit(_)));
-                let (snapshot, theme, motion, save_error) = cx
+                let read_agents_path = agents_path.clone();
+                let previous_settings = previous.clone();
+                let preference = match edit {
+                    Some(ConfigRequest::Preference(edit)) => Some(edit),
+                    _ => None,
+                };
+                let cycling = matches!(edit, Some(ConfigRequest::CycleHarness { .. }));
+                let (settings, harnesses, save_error) = cx
                     .background_executor()
                     .spawn(async move {
+                        let agents_path = read_agents_path.as_deref();
+                        let (harnesses, harness_error) = match edit {
+                            Some(ConfigRequest::CycleHarness { backwards }) => {
+                                let updated = agents_path
+                                    .ok_or_else(|| Problem::Unsafe("No config directory".into()))
+                                    .and_then(|path| agent_config::cycle_choice(path, backwards));
+                                match updated {
+                                    Ok((config, choices)) => (
+                                        Some(HarnessSettings {
+                                            config: Ok(config),
+                                            choices,
+                                        }),
+                                        None,
+                                    ),
+                                    Err(error) => {
+                                        // A broken file is the problem to show, with its
+                                        // line, not a failed save.
+                                        let current = HarnessSettings::read(agents_path);
+                                        let message = match &current.config {
+                                            Err(problem) => Some(problem.to_string()),
+                                            // Repaired in the editor since the cycle
+                                            // read it: the old parse error is stale.
+                                            Ok(_) if matches!(error, Problem::Invalid(_)) => None,
+                                            // A failed write names itself, with the
+                                            // OS's reason.
+                                            Ok(_) if matches!(error, Problem::Save(_)) => {
+                                                Some(error.to_string())
+                                            }
+                                            Ok(_) => Some(format!(
+                                                "Could not save panel harness · {error}"
+                                            )),
+                                        };
+                                        (Some(current), message)
+                                    }
+                                }
+                            }
+                            Some(ConfigRequest::CheckHarnesses) | None => {
+                                (Some(HarnessSettings::read(agents_path)), None)
+                            }
+                            Some(ConfigRequest::Preference(_)) => (None, None),
+                        };
+                        if edit.is_some() && preference.is_none() {
+                            return (None, harnesses, harness_error);
+                        }
                         let path = read_path.as_deref();
-                        let (snapshot, save_error) = match (edit, path) {
+                        let (snapshot, save_error) = match (preference, path) {
                             (Some(edit), Some(path)) => match settings::save(path, legacy, edit) {
                                 Ok(snapshot) => (snapshot, None),
-                                Err(err) => {
-                                    (previous.reload(Some(path), legacy), Some(err.to_string()))
-                                }
+                                Err(err) => (
+                                    previous_settings.reload(Some(path), legacy),
+                                    Some(err.to_string()),
+                                ),
                             },
                             (Some(_), None) => (
                                 Snapshot::read(None, legacy),
                                 Some("No config directory".into()),
                             ),
-                            (None, _) => (previous.reload(path, legacy), None),
+                            (None, _) => (previous_settings.reload(path, legacy), None),
                         };
                         let theme = theme::load_with(snapshot.values);
                         let motion = Motion::for_preference(snapshot.values.reduce_motion);
-                        (snapshot, theme, motion, save_error)
+                        let save_error =
+                            save_error.map(|error| format!("Could not save settings · {error}"));
+                        (Some((snapshot, theme, motion)), harnesses, save_error)
                     })
                     .await;
-                previous = snapshot.clone();
+                if let Some((snapshot, _, _)) = &settings {
+                    previous = snapshot.clone();
+                }
                 if this
                     .update(cx, |inbox, cx| {
-                        if split_edit {
-                            inbox.split_saves = inbox.split_saves.saturating_sub(1);
+                        if let Some((snapshot, theme, motion)) = settings {
+                            if matches!(preference, Some(Edit::PaneSplit(_))) {
+                                inbox.split_saves = inbox.split_saves.saturating_sub(1);
+                            }
+                            inbox.apply_settings(snapshot, theme, motion, cx);
+                            inbox.refresh_settings_identities(cx);
                         }
-                        inbox.apply_settings(snapshot, theme, motion, cx);
-                        inbox.refresh_settings_identities(cx);
+                        if let Some(harnesses) = harnesses {
+                            inbox.apply_harness_settings(harnesses, cx);
+                        }
                         if let Some(error) = save_error {
-                            inbox.settings_notice(
-                                format!("Could not save settings · {error}"),
-                                true,
-                                cx,
-                            );
+                            inbox.settings_notice(error, true, cx);
+                            // A broken file's notice clears once the file is fixed.
+                            if cycling
+                                && inbox
+                                    .settings_view
+                                    .harnesses
+                                    .as_ref()
+                                    .is_some_and(|harnesses| harnesses.config.is_err())
+                            {
+                                inbox.settings_view.harness_notice_generation =
+                                    Some(inbox.session.toast_generation());
+                            }
                         }
                     })
                     .is_err()
@@ -690,6 +812,34 @@ impl Inbox {
             }
         })
         .detach();
+    }
+
+    fn apply_harness_settings(&mut self, next: HarnessSettings, cx: &mut Context<Self>) {
+        let previous = self.settings_view.harnesses.as_ref();
+        if previous == Some(&next) {
+            return;
+        }
+        if self.session.overlay == Overlay::Settings
+            && self.session.settings_nav.page == Page::Section(Section::Agents)
+        {
+            let (label, detail) = previous.map_or(("Checking…", None), HarnessSettings::display);
+            if (label, detail) != next.display() {
+                self.settings_view.harness_fade =
+                    CrossFade::start(self.motion.motion, self.motion.clock.now())
+                        .map(|fade| (label.to_owned(), detail, fade));
+            }
+        }
+        if let Err(problem) = &next.config {
+            if previous.and_then(|state| state.config.as_ref().err()) != Some(problem) {
+                self.settings_notice(problem.to_string(), true, cx);
+                self.settings_view.harness_notice_generation =
+                    Some(self.session.toast_generation());
+            }
+        } else if let Some(generation) = self.settings_view.harness_notice_generation.take() {
+            self.session.clear_toast_if(generation);
+        }
+        self.settings_view.harnesses = Some(next);
+        cx.notify();
     }
 
     fn apply_settings(
@@ -807,7 +957,9 @@ impl Inbox {
     pub(super) fn save_dragged_split(&mut self, cx: &mut Context<Self>) {
         let edit = Edit::PaneSplit(settings::split_thousandths(self.split));
         if let Some(edits) = &self.settings_view.edits
-            && edits.unbounded_send(edit).is_ok()
+            && edits
+                .unbounded_send(ConfigRequest::Preference(edit))
+                .is_ok()
         {
             self.split_saves += 1;
             return;
@@ -824,7 +976,9 @@ impl Inbox {
         match request {
             Request::Save(edit) => {
                 if let Some(edits) = &self.settings_view.edits
-                    && edits.unbounded_send(edit).is_ok()
+                    && edits
+                        .unbounded_send(ConfigRequest::Preference(edit))
+                        .is_ok()
                 {
                     return;
                 }
@@ -962,7 +1116,34 @@ impl Inbox {
                 }
             }
             Request::ImportIdentities => self.import_identities(cx),
-            Request::EditKeymap => self.open_keymap(cx),
+            Request::EditKeymap => self.open_preferences_file(
+                "keymap.toml",
+                |dir| ensure_keymap(dir).map_err(|error| error.to_string()),
+                cx,
+            ),
+            Request::EditAgentHarnesses => self.open_preferences_file(
+                "agents.toml",
+                |dir| {
+                    agent_config::ensure_file(&dir.join("agents.toml"))
+                        .map_err(|error| error.to_string())
+                },
+                cx,
+            ),
+            Request::CycleHarness { backwards } => {
+                if let Some(edits) = &self.settings_view.edits
+                    && edits
+                        .unbounded_send(ConfigRequest::CycleHarness { backwards })
+                        .is_ok()
+                {
+                    return;
+                }
+                self.settings_notice("Could not save panel harness", true, cx);
+            }
+            Request::CheckHarnesses => {
+                if let Some(edits) = &self.settings_view.edits {
+                    let _ = edits.unbounded_send(ConfigRequest::CheckHarnesses);
+                }
+            }
             Request::CheckModel => self.read_model_status(cx),
             Request::Scroll(lines) => {
                 self.settings_view
@@ -1251,24 +1432,25 @@ impl Inbox {
         .detach();
     }
 
-    fn open_keymap(&mut self, cx: &mut Context<Self>) {
+    fn open_preferences_file(
+        &mut self,
+        name: &'static str,
+        ensure: fn(&Path) -> Result<PathBuf, String>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async {
-                    let dir = mailbox::config_dir()
-                        .ok_or_else(|| io::Error::other("No config directory"))?;
-                    let path = ensure_keymap(&dir)?;
-                    super::diagnostics::open_in_editor(&path)
+                .spawn(async move {
+                    let dir =
+                        mailbox::config_dir().ok_or_else(|| "No config directory".to_owned())?;
+                    let path = ensure(&dir)?;
+                    super::diagnostics::open_in_editor(&path).map_err(|error| error.to_string())
                 })
                 .await;
             if let Err(error) = result {
                 let _ = this.update(cx, |inbox, cx| {
-                    inbox.settings_notice(
-                        format!("Could not open keymap.toml · {error}"),
-                        true,
-                        cx,
-                    );
+                    inbox.settings_notice(format!("Could not open {name} · {error}"), true, cx);
                 });
             }
         })
@@ -1956,31 +2138,66 @@ pub(super) fn card(
                                         })
                                 }),
                         )
+                        .child(value_picker(
+                            theme,
+                            (index, selected, live),
+                            value_column_width(preference, theme, window),
+                            value,
+                            opacity,
+                            cx,
+                        ));
+                } else if setting == Row::PanelHarness {
+                    let (label, detail) = view
+                        .harnesses
+                        .as_ref()
+                        .map_or(("Checking…", None), HarnessSettings::display);
+                    let fade = view
+                        .harness_fade
+                        .as_ref()
+                        .and_then(|(label, detail, fade)| {
+                            let (outgoing, incoming) = fade.frame(now)?;
+                            Some((label, *detail, outgoing, incoming))
+                        });
+                    let incoming = fade.map_or(1., |(_, _, _, incoming)| incoming);
+                    let value = div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .text_center()
+                        .child(harness_value(theme, label, detail, selected).opacity(incoming))
+                        .when_some(fade, |value, (label, detail, outgoing, _)| {
+                            value.child(
+                                harness_value(theme, label, detail, selected)
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .opacity(outgoing),
+                            )
+                        });
+                    let opacity = if selected {
+                        motion::progress(view.chevrons.as_ref(), now)
+                    } else {
+                        0.
+                    };
+                    control = control
+                        .py(px(VALUE_ROW_PADDING))
+                        .child(row_label(
+                            theme,
+                            "Panel harness",
+                            Some("Used for the next agent session."),
+                            selected,
+                        ))
                         .child(
-                            div()
-                                .relative()
-                                .w(value_column_width(preference, theme, window))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .when(selected, |column| {
-                                    column.child(
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(rgb(theme::mix(
-                                                theme.selection,
-                                                theme.on_selection,
-                                                0.15,
-                                            )))
-                                            .opacity(opacity),
-                                    )
-                                })
-                                .child(chevron(theme, index, true, live && selected, opacity, cx))
-                                .child(value)
-                                .child(chevron(theme, index, false, live && selected, opacity, cx)),
+                            value_picker(
+                                theme,
+                                (index, selected, live),
+                                px(142.),
+                                value,
+                                opacity,
+                                cx,
+                            )
+                            .max_w(gpui::relative(0.47)),
                         );
                 } else {
                     let (label, description, suffix, info) = match setting {
@@ -2027,6 +2244,12 @@ pub(super) fn card(
                             "›",
                             false,
                         ),
+                        Row::EditAgentHarnesses => (
+                            "Edit agent harnesses",
+                            "Set commands, working folders and environment in agents.toml.",
+                            "↗",
+                            false,
+                        ),
                         Row::ManageAgents => (
                             "Open Agents",
                             "Review connected agents and access.",
@@ -2034,6 +2257,7 @@ pub(super) fn card(
                             false,
                         ),
                         Row::Value(_)
+                        | Row::PanelHarness
                         | Row::Account(_)
                         | Row::RemoveAccount
                         | Row::EditConnection
@@ -2731,6 +2955,78 @@ fn value_column_width(
         .map(|sample| super::bar_px(window, sample, VALUE_TEXT_SIZE, theme.ui_family.as_ref()))
         .fold(0., f32::max);
     px((text_width.ceil() + 2. * CHEVRON_WIDTH + 2.).clamp(56., 142.))
+}
+
+/// Room under a two-line harness value.
+const DETAIL_PAD_PX: f32 = 4.0;
+
+fn harness_value(
+    theme: &theme::Theme,
+    label: &str,
+    detail: Option<&'static str>,
+    selected: bool,
+) -> gpui::Div {
+    // A fixed height with the content centred, so a one-line value sits on
+    // the chevrons' line and a two-line value doesn't change the pill.
+    let dim = if selected {
+        theme.on_selection_dim
+    } else {
+        theme.dimmed
+    };
+    // The detail line's glyphs sit high in their line, so two lines get
+    // room below to sit as far from the outline as from the top.
+    div()
+        .h(px((VALUE_TEXT_SIZE * 1.35).ceil()
+            + NOTE_LINE_HEIGHT
+            + DETAIL_PAD_PX))
+        .when(detail.is_some(), |value| value.pb(px(DETAIL_PAD_PX)))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .child(
+            // A choice that can't run isn't drawn in the accent colour.
+            value_text(theme, label.to_owned(), selected)
+                .when(detail.is_some(), |text| text.text_color(rgb(dim))),
+        )
+        .children(detail.map(|detail| {
+            div()
+                .h(px(NOTE_LINE_HEIGHT))
+                .line_height(px(NOTE_LINE_HEIGHT))
+                .text_size(px(11.))
+                .text_color(rgb(dim))
+                .truncate()
+                .child(detail)
+        }))
+}
+
+fn value_picker(
+    theme: &theme::Theme,
+    (index, selected, live): (usize, bool, bool),
+    width: gpui::Pixels,
+    value: gpui::Div,
+    opacity: f32,
+    cx: &mut Context<Inbox>,
+) -> gpui::Div {
+    div()
+        .relative()
+        .w(width)
+        .flex_none()
+        .flex()
+        .items_center()
+        .when(selected, |column| {
+            column.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(theme::mix(theme.selection, theme.on_selection, 0.15)))
+                    .opacity(opacity),
+            )
+        })
+        .child(chevron(theme, index, true, live && selected, opacity, cx))
+        .child(value)
+        .child(chevron(theme, index, false, live && selected, opacity, cx))
 }
 
 fn chevron(
