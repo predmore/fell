@@ -605,13 +605,12 @@ impl Panel {
         if self.prompt.marked().is_some() {
             match &key {
                 Key::Enter { .. } => return Outcome::done(),
-                Key::Escape | Key::Backspace => {
+                // Wayland can report single-character IME commits as keys.
+                Key::Text(_) => {}
+                _ => {
                     self.prompt.cancel_composition();
                     return Outcome::done();
                 }
-                // Wayland can report single-character IME commits as keys.
-                Key::Text(_) => {}
-                _ => self.prompt.cancel_composition(),
             }
         }
         match key {

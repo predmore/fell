@@ -158,6 +158,21 @@ fn a_key_commit_replaces_preedit_and_escape_cancels_it() {
 }
 
 #[test]
+fn a_delete_shortcut_cancels_preedit_before_editing_committed_text() {
+    let now = Instant::now();
+    for (key, after_delete) in [(Key::Ctrl('w'), "Keep "), (Key::Ctrl('u'), "")] {
+        let mut panel = ready_panel(now);
+        type_text(&mut panel, "Keep this ", now);
+        panel.prompt.mark_input(None, "にほん", None);
+        assert_eq!(press(&mut panel, key.clone(), now), Outcome::done());
+        assert_eq!(panel.prompt.text(), "Keep this ");
+        assert_eq!(panel.prompt.marked(), None);
+        assert_eq!(press(&mut panel, key, now), Outcome::done());
+        assert_eq!(panel.prompt.text(), after_delete);
+    }
+}
+
+#[test]
 fn shift_enter_adds_a_line_and_the_chip_rides_along() {
     let now = Instant::now();
     let mut panel = ready_panel(now);
