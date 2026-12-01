@@ -3162,6 +3162,46 @@ mod tests {
     }
 
     #[test]
+    fn only_winning_media_declarations_can_reveal_preheaders() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".display {display:block;display:none}",
+            ".font {font-size:0!important;font-size:16px}",
+            ".pad {padding:8px;padding:0!important}",
+            ".writing {writing-mode:vertical-rl;writing-mode:horizontal-tb}",
+            ".overflow {overflow:visible;overflow:auto hidden}",
+            ".reveal {display:block!important;display:none}",
+            ".invalid-font {font-size:16px;font-size:0bogus!important}",
+            ".invalid-pad {padding:8px;padding:0 0 0 0 0!important}",
+            ".invalid-overflow {overflow:visible;overflow:bogus hidden!important}",
+            "}</style>",
+            "<div class=display style='display:none'>Hide display</div>",
+            "<div class=font style='font-size:0'>Hide font</div>",
+            "<div class='clip pad'>Hide padding</div>",
+            "<div class='clip writing' style='padding-left:10px;padding-inline:0'>Hide writing</div>",
+            "<div class='clip overflow'>Hide overflow</div>",
+            "<div class=reveal style='display:none'>Keep responsive reveal</div>",
+            "<div class=invalid-font style='font-size:0'>Keep valid size</div>",
+            "<div class='clip invalid-pad'>Keep valid padding</div>",
+            "<div class='clip invalid-overflow'>Keep valid overflow</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "responsive reveal",
+                "valid size",
+                "valid padding",
+                "valid overflow",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
     fn horizontal_writing_mode_resets_clipped_preheader_padding() {
         let source = concat!(
             "<style>.clip {height:0;overflow:hidden;padding-left:10px;padding-inline:0}",

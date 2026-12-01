@@ -825,13 +825,9 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
         let has_layout = declarations
             .as_ref()
             .map_or(true, |rules| rules.iter().any(|rule| !neutral(rule)));
-        let visibility = declarations.as_ref().map_or(VisibilityRules::ALL, |rules| {
-            VisibilityRules(
-                rules
-                    .iter()
-                    .fold(0, |mask, rule| mask | VisibilityRules::can_reveal(rule)),
-            )
-        });
+        let visibility = declarations
+            .as_deref()
+            .map_or(VisibilityRules::ALL, VisibilityRules::from_declarations);
         // A browser keeps the valid declarations of a rule with an error.
         let broken = declarations.is_err();
         let declarations = declarations.unwrap_or_default();
@@ -1040,6 +1036,22 @@ impl VisibilityRules {
     const BOX_AND_TEXT: u8 = Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY;
     const ALL: Self = Self(Self::BOX_AND_TEXT | Self::WRITING_MODE | Self::INHERITED_WRITING_MODE);
 
+    fn from_declarations(rules: &[Declaration]) -> Self {
+        // Resolve repeated property names within a rule. Separate rules can apply independently.
+        let mut winners = HashMap::<&str, &Declaration>::new();
+        for rule in rules {
+            let winner = winners.entry(&rule.name).or_insert(rule);
+            if rule.important || !winner.important {
+                *winner = rule;
+            }
+        }
+        Self(
+            winners
+                .into_values()
+                .fold(0, |mask, rule| mask | Self::can_reveal(rule)),
+        )
+    }
+
     fn can_reveal(declaration: &Declaration) -> u8 {
         let writing_mode = match declaration.writing_mode() {
             Some(WritingMode::PossiblyVertical) => Self::WRITING_MODE,
@@ -1047,40 +1059,78 @@ impl VisibilityRules {
             Some(WritingMode::Horizontal) | None => 0,
         };
         let value = declaration.value.as_str();
-        writing_mode
-            | match declaration.name.as_str() {
-                "all" => Self::BOX_AND_TEXT,
-                "display" if value != "none" => Self::DISPLAY | Self::BOX,
-                "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
-                | "max-block-size"
-                    if !html::is_zero_length(value) =>
-                {
-                    Self::BOX
-                }
-                "overflow" | "overflow-y"
-                    if !matches!(
-                        value.split_ascii_whitespace().next_back(),
-                        Some("hidden" | "clip")
-                    ) =>
-                {
-                    Self::BOX
-                }
-                "overflow-x" => Self::BOX,
-                "font" => Self::FONT,
-                "font-size" if !html::is_zero_length(value) => Self::FONT,
-                "visibility" if value != "hidden" => Self::VISIBILITY,
-                name if name.starts_with("padding")
-                    && !value.split_ascii_whitespace().all(html::is_zero_length) =>
-                {
-                    Self::BOX
-                }
-                _ => 0,
+        let visibility = match declaration.name.as_str() {
+            "all" => Self::BOX_AND_TEXT,
+            "display" if value != "none" => Self::DISPLAY | Self::BOX,
+            "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
+            | "max-block-size"
+                if !is_css_zero_length(value) =>
+            {
+                Self::BOX
             }
+            "overflow" if !overflow_shorthand_clips(value) => Self::BOX,
+            "overflow-y" if !matches!(value, "hidden" | "clip") => Self::BOX,
+            "overflow-x" => Self::BOX,
+            "font" => Self::FONT,
+            "font-size" if !is_css_zero_length(value) => Self::FONT,
+            "visibility" if value != "hidden" => Self::VISIBILITY,
+            name if property_axis(name, "padding").is_some_and(|axis| {
+                let mut words = value.split_ascii_whitespace();
+                !(1..=padding_value_count(axis)).contains(&words.clone().count())
+                    || !words.all(is_css_zero_length)
+            }) =>
+            {
+                Self::BOX
+            }
+            _ => 0,
+        };
+        writing_mode | visibility
     }
 
     pub fn affects(self, property: u8) -> bool {
         self.0 & property != 0
     }
+}
+
+fn overflow_shorthand_clips(value: &str) -> bool {
+    let mut words = value.split_ascii_whitespace();
+    let Some(horizontal) = words.next() else {
+        return false;
+    };
+    let vertical = words.next().unwrap_or(horizontal);
+    words.next().is_none()
+        && matches!(vertical, "hidden" | "clip")
+        && matches!(
+            horizontal,
+            "visible" | "hidden" | "clip" | "auto" | "scroll" | "overlay"
+        )
+}
+
+// A possible reset must be valid CSS. An invalid declaration leaves an earlier
+// declaration in effect even when its text resembles a zero length.
+fn is_css_zero_length(value: &str) -> bool {
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    let zero = match parser.next() {
+        Ok(
+            Token::Number { value, .. }
+            | Token::Percentage {
+                unit_value: value, ..
+            },
+        ) => *value == 0.,
+        Ok(Token::Dimension { value, unit, .. }) => {
+            const LENGTH_UNITS: &[&str] = &[
+                "px", "cm", "mm", "q", "in", "pc", "pt", "em", "rem", "ex", "rex", "cap", "rcap",
+                "ch", "rch", "ic", "ric", "lh", "rlh", "vw", "vh", "vi", "vb", "vmin", "vmax",
+                "svw", "svh", "svi", "svb", "svmin", "svmax", "lvw", "lvh", "lvi", "lvb", "lvmin",
+                "lvmax", "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb",
+                "cqmin", "cqmax",
+            ];
+            *value == 0. && LENGTH_UNITS.contains(&unit.as_ref())
+        }
+        _ => false,
+    };
+    zero && parser.is_exhausted()
 }
 
 fn can_model(declaration: &Declaration) -> bool {
@@ -1769,6 +1819,14 @@ fn box_edges(style: &[Declaration], property: &str) -> [Option<Length>; 4] {
     edges.map(|edge| edge.map(|(_, length)| length))
 }
 
+fn padding_value_count(axis: &str) -> usize {
+    match axis {
+        "" => 4,
+        "block" | "inline" => 2,
+        _ => 1,
+    }
+}
+
 pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: bool) -> bool {
     // edge_values returns logical sides in horizontal left-to-right order.
     // Prune only if the padding wins as zero in either text direction and,
@@ -1789,13 +1847,8 @@ pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: b
             continue;
         };
         let logical = axis.starts_with("block") || axis.starts_with("inline");
-        let max_values = match axis {
-            "" => 4,
-            "block" | "inline" => 2,
-            _ => 1,
-        };
         let values = declaration.value.split_ascii_whitespace();
-        let known = (1..=max_values).contains(&values.clone().count())
+        let known = (1..=padding_value_count(axis)).contains(&values.clone().count())
             && values.clone().all(|value| Length::parse(value).is_some());
         // Unresolved values might leave visible padding in a clipped box.
         let values = edge_values(
