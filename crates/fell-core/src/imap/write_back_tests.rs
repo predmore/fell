@@ -1125,6 +1125,72 @@ fn resending_a_held_undo_does_not_move_a_copy_on_a_different_endpoint() {
 }
 
 #[test]
+fn resending_never_reapplies_a_move_already_undone_locally() {
+    let fx = Fixture::new();
+    let store = &fx.store;
+    let account = &fx.account.id;
+    let original = fx.account_config();
+    store
+        .archive_thread(account, &fx.thread("INBOX", "Alpha"), "INBOX")
+        .unwrap();
+    fx.server.writes.lock().unwrap().lose_before_move = true;
+    assert!(fx.replay_as_window().interrupted.is_some());
+    assert!(store.outbox(account).unwrap()[0].sent);
+    store.undo(account).unwrap();
+    let rows = store.outbox(account).unwrap();
+    assert_eq!(rows[1].reverses, Some(rows[0].id));
+
+    let server = TestServer::spawn(state_with(vec![
+        mailbox("INBOX", "", 7, &[(91, "Alpha")]),
+        mailbox("Archive", "\\Archive", 30, &[]),
+    ]));
+    server.use_patient_reads();
+    server.writes.lock().unwrap().moves = true;
+    let next = crate::AccountConfig {
+        port: server.addr.port(),
+        ..original.clone()
+    };
+    store.configure_connection(&next).unwrap();
+    assert_eq!(store.held_write_count(account).unwrap(), 2);
+
+    let resend = next.resend_held_writes_with_outcomes(store).unwrap();
+    assert!(resend.queued.is_empty());
+    assert_eq!(resend.unconfirmed, 1);
+    assert_eq!(store.held_write_count(account).unwrap(), 0);
+    for row in &rows {
+        assert_eq!(
+            store.outbox_state(account, row.id).unwrap(),
+            Some(OutboxState::Dropped)
+        );
+    }
+    let notices = store.unconfirmed_server_moves(account).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].id, rows[1].id);
+    assert_eq!(notices[0].reason, DropReason::UnconfirmedReverse);
+    store
+        .dismiss_unconfirmed_server_move(account, rows[1].id)
+        .unwrap();
+    assert_eq!(next.replay_outbox(store).unwrap().sent, 0);
+    assert_eq!(next.resend_held_writes(store).unwrap(), 0);
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.mailboxes[0].messages[0].uid, 91);
+        assert!(state.mailboxes[1].messages.is_empty());
+        assert!(!state.commands.iter().any(|cmd| cmd.contains(" UID MOVE ")));
+    }
+
+    store.configure_connection(&original).unwrap();
+    fx.clear_commands();
+    assert_eq!(original.replay_outbox(store).unwrap().sent, 0);
+    assert!(fx.writes().is_empty());
+    assert_eq!(
+        fx.on_server("INBOX"),
+        [(1, "Alpha".into()), (2, "Bravo".into())]
+    );
+    assert!(fx.on_server("Archive").is_empty());
+}
+
+#[test]
 fn archive_moves_the_right_uid_and_undo_moves_it_back() {
     let fx = Fixture::new();
     let bravo = fx.thread("INBOX", "Bravo");

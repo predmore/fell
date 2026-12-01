@@ -192,6 +192,10 @@ pub(crate) fn requeue_dependent_move(
          WHERE child.id = ?1 AND child.account_id = ?2 AND child.state = 'held'
            AND child.kind = 'move' AND NOT child.sent AND child.uid IS NULL
            AND child.action_id IS NOT NULL AND child.reverses = 0 AND child.error != ?5
+           AND NOT EXISTS (
+               SELECT 1 FROM server_outbox AS undo
+               WHERE undo.account_id = child.account_id AND undo.kind = 'move' AND undo.reverses = child.id
+           )
            AND EXISTS (
                SELECT 1 FROM server_outbox AS parent
                WHERE parent.id = child.follows_move AND parent.id < child.id
@@ -242,6 +246,16 @@ pub(crate) fn requeue_dependent_move(
         ],
     )? != 0
     {
+        if let Some(forward) = row.reverses {
+            // The original MOVE may have reached the old server. Retiring
+            // its undo must also retire any held forward write.
+            tx.execute(
+                "UPDATE server_outbox SET state = 'dropped', settled_unix = ?3,
+                     error = 'move undone before resend'
+                 WHERE account_id = ?1 AND id = ?2 AND kind = 'move' AND state = 'held'",
+                params![config.id, forward, now_unix()],
+            )?;
+        }
         super::keep_notice_subject(&tx, row.id)?;
         DependentMove::Unconfirmed
     } else {
@@ -276,6 +290,10 @@ pub(crate) fn requeue(
              source_message_id = CASE WHEN kind = 'move' THEN ?8 ELSE source_message_id END
          WHERE account_id = ?1 AND id = ?2 AND state = 'held' AND error != ?9
            AND CASE WHEN kind = 'move' THEN coalesce(source_message_id, message_id) ELSE message_id END = ?8
+           AND NOT (kind = 'move' AND EXISTS (
+               SELECT 1 FROM server_outbox AS undo
+               WHERE undo.account_id = ?1 AND undo.kind = 'move' AND undo.reverses = server_outbox.id
+           ))
            AND NOT EXISTS (SELECT 1 FROM server_outbox o WHERE o.account_id = ?1 AND o.state = 'pending'
              AND o.source_mailbox = ?3 AND o.uidvalidity = ?4 AND o.uid = ?5 AND o.kind = server_outbox.kind
              AND (o.kind != 'keyword' OR o.target_folder = server_outbox.target_folder))",
