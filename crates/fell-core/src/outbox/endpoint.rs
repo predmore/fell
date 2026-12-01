@@ -167,7 +167,8 @@ pub(crate) fn resume_verified(
 }
 
 /// An unsent, unbound follow-on can use a placement produced by a replayed
-/// parent. A held undo must never use a previous server's COPYUID.
+/// parent. Keep it held while the parent or destination can still become
+/// available. A held undo must never use a previous server's COPYUID.
 pub(crate) fn requeue_dependent_move(
     store: &Store,
     config: &AccountConfig,
@@ -179,6 +180,7 @@ pub(crate) fn requeue_dependent_move(
     if !crate::store::matches_imap_connection(&tx, config)? || !enabled(&tx, &account)? {
         return Ok(DependentMove::Unchanged);
     }
+    let generation = generation(&tx, &account)?;
     let changed = tx.execute(
         "UPDATE server_outbox AS child
          SET state = 'pending', generation = ?3, target_mailbox = ?4,
@@ -194,14 +196,14 @@ pub(crate) fn requeue_dependent_move(
                SELECT 1 FROM server_outbox AS parent
                WHERE parent.id = child.follows_move AND parent.id < child.id
                  AND parent.account_id = child.account_id AND parent.message_id = child.message_id
-                 AND parent.kind = 'move' AND parent.generation = ?3
-                 AND parent.state IN ('pending', 'done')
+                 AND parent.kind = 'move' AND parent.generation = ?3 AND parent.error != ?5
+                 AND (parent.state = 'pending' OR (parent.state = 'done' AND parent.move_placement_verified))
                  AND parent.target_folder = child.source_folder AND parent.target_mailbox != ?4
            )",
         params![
             row.id,
             config.id,
-            generation(&tx, &account)?,
+            generation,
             target,
             UNIDENTIFIED_SPLIT_MOVE
         ],
@@ -214,15 +216,29 @@ pub(crate) fn requeue_dependent_move(
     let outcome = if changed != 0 {
         DependentMove::Queued
     } else if tx.execute(
-        "UPDATE server_outbox SET state = 'dropped', error = ?3, settled_unix = ?4
-         WHERE id = ?1 AND account_id = ?2 AND state = 'held' AND kind = 'move'
-           AND (follows_move IS NOT NULL OR reverses != 0) AND error != ?5",
+        "UPDATE server_outbox AS child SET state = 'dropped', error = ?3, settled_unix = ?4
+         WHERE child.id = ?1 AND child.account_id = ?2 AND child.state = 'held' AND child.kind = 'move'
+           AND (child.follows_move IS NOT NULL OR child.reverses != 0) AND child.error != ?5
+           AND NOT (
+             NOT child.sent AND child.uid IS NULL AND child.action_id IS NOT NULL AND child.reverses = 0
+             AND EXISTS (
+                SELECT 1 FROM server_outbox AS parent
+                WHERE parent.id = child.follows_move AND parent.id < child.id
+                  AND parent.account_id = child.account_id AND parent.message_id = child.message_id
+                  AND parent.kind = 'move' AND parent.target_folder = child.source_folder
+                  AND parent.error != ?5
+                  AND (parent.state = 'held' OR (parent.generation = ?6 AND (
+                      parent.state = 'pending' OR (parent.state = 'done' AND parent.move_placement_verified)
+                  )))
+             )
+           )",
         params![
             row.id,
             config.id,
             notice,
             now_unix(),
-            UNIDENTIFIED_SPLIT_MOVE
+            UNIDENTIFIED_SPLIT_MOVE,
+            generation
         ],
     )? != 0
     {

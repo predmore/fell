@@ -888,6 +888,71 @@ fn resending_a_held_follow_on_uses_only_its_parents_placement() {
 }
 
 #[test]
+fn resending_a_follow_on_can_wait_for_its_parent_or_destination() {
+    for missing_destination in [false, true] {
+        let fx = Fixture::new();
+        let account = &fx.account.id;
+        let alpha = fx.thread("INBOX", "Alpha");
+        fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+        fx.store.move_thread(account, &alpha, "Archive", "Work").unwrap();
+        let rows = fx.store.outbox(account).unwrap();
+        let (parent, child) = (rows[0].id, rows[1].id);
+        assert_eq!(rows[1].follows_move, Some(parent));
+
+        let inbox = [(91, "Alpha")];
+        let mut mailboxes = vec![
+            mailbox("INBOX", "", 41, if missing_destination { &inbox } else { &[] }),
+            mailbox("Archive", "\\Archive", 42, &[(70, "Other")]),
+        ];
+        if !missing_destination {
+            mailboxes.push(mailbox("Work", "", 43, &[]));
+        }
+        let server = TestServer::spawn(state_with(mailboxes));
+        server.use_patient_reads();
+        {
+            let mut writes = server.writes.lock().unwrap();
+            writes.moves = true;
+            writes.uidplus = true;
+        }
+        let next = crate::AccountConfig {
+            port: server.addr.port(),
+            ..fx.account_config()
+        };
+        fx.store.configure_connection(&next).unwrap();
+
+        let first = next.resend_held_writes_with_outcomes(&fx.store).unwrap();
+        assert_eq!(first.unconfirmed, 0);
+        assert_eq!(fx.store.outbox_state(account, child).unwrap(), Some(OutboxState::Held));
+        let expected = if missing_destination {
+            assert_eq!(first.queued, [parent]);
+            assert_eq!(next.replay_outbox(&fx.store).unwrap().sent, 1);
+            server.state.lock().unwrap().mailboxes.push(mailbox("Work", "", 43, &[]));
+            vec![child]
+        } else {
+            assert!(first.queued.is_empty());
+            assert_eq!(fx.store.held_write_count(account).unwrap(), 2);
+            server.state.lock().unwrap().mailboxes[0].messages = mailbox("INBOX", "", 41, &inbox).messages;
+            vec![parent, child]
+        };
+
+        let second = next.resend_held_writes_with_outcomes(&fx.store).unwrap();
+        assert_eq!(second.unconfirmed, 0);
+        assert_eq!(second.queued, expected);
+        assert_eq!(next.replay_outbox(&fx.store).unwrap().sent, expected.len());
+        assert!(fx.store.unconfirmed_server_moves(account).unwrap().is_empty());
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.mailboxes[1].messages[0].uid, 70);
+        assert_eq!(state.mailboxes[1].messages.len(), 1);
+        assert_eq!(state.mailboxes[2].messages.len(), 1);
+        let moves: Vec<_> = state.commands.iter().filter_map(|command| {
+            let (_, body) = command.split_once(' ')?;
+            body.starts_with("UID MOVE ").then_some(body)
+        }).collect();
+        assert_eq!(moves, [r#"UID MOVE 91 "Archive""#, r#"UID MOVE 71 "Work""#]);
+    }
+}
+
+#[test]
 fn resending_an_unverifiable_follow_on_drops_it_without_using_an_old_uid() {
     for sent in [false, true] {
         let fx = Fixture::new();
