@@ -21,6 +21,7 @@ use gpui::{
 
 use crate::agent_config::{self, Choice, Problem};
 use crate::agent_layout::{self, Arrangement, Full, Input, Pair};
+use crate::agent_panel::session::ToolLine;
 use crate::agent_panel::{
     self, ACCESS_ROWS, CardOutcome, Chip, Context as PanelContext, Cursor, Effect, Follow,
     HostState, Item, Key, Mode, Notice, Outcome, Session,
@@ -1829,7 +1830,7 @@ fn render_item(
                     thought.child(div().pt(px(4.)).max_w(px(measure)).child(text.clone()))
                 })
         }
-        Item::Tools(group) => tool_line(theme, group, measure, server),
+        Item::Tools(group) => tool_line(theme, group, measure),
         Item::Plan(entries) => div()
             .flex()
             .flex_col()
@@ -1877,25 +1878,20 @@ fn render_item(
         .into_any_element()
 }
 
-fn tool_line(
-    theme: &Theme,
-    group: &agent_panel::session::ToolGroup,
-    measure: f32,
-    server: &str,
-) -> gpui::Div {
+fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f32) -> gpui::Div {
     let (mark, color) = match group.status() {
         ToolStatus::Pending => ("○", theme.dimmed),
         ToolStatus::InProgress => ("◐", theme.accent),
         ToolStatus::Completed => ("✓", theme.success),
         ToolStatus::Failed => ("✗", theme.error),
     };
-    let first = &group.calls[0].call;
-    let title = describe(first, group.calls.len(), server);
+    let first = &group.calls[0];
+    let title = describe(first, group.calls.len());
     let detail_room = measure - (title.chars().count() + 4) as f32 * theme.ui_px * 0.56 - 24.;
     let detail = if group.failed() > 0 && group.calls.len() > 1 {
         Some(format!("· {} failed", group.failed()))
     } else {
-        detail(first).map(|detail| format!("· {detail}"))
+        detail(&first.call).map(|detail| format!("· {detail}"))
     };
     div()
         .flex()
@@ -1953,11 +1949,9 @@ fn tool_line(
         })
 }
 
-/// A tool line's words: Fell's tools as actions on mail, others as the
-/// harness titles them.
-/// A tool line's words. Only calls to this session's own fell-mcp read as
-/// actions on mail; a server merely named like Fell's keeps its raw name.
-fn describe(call: &ToolCallInfo, count: usize, server: &str) -> String {
+/// Describe a call using the tool's identity from the session that ran it.
+fn describe(line: &ToolLine, count: usize) -> String {
+    let call = &line.call;
     let times = |word: &str| {
         if count > 1 {
             format!("{word} ×{count}")
@@ -1965,11 +1959,7 @@ fn describe(call: &ToolCallInfo, count: usize, server: &str) -> String {
             word.to_owned()
         }
     };
-    match call
-        .mcp_tool
-        .as_ref()
-        .filter(|mcp| !server.is_empty() && mcp.server == server)
-    {
+    match call.mcp_tool.as_ref().filter(|_| line.fell) {
         Some(mcp) => match mcp.tool.as_str() {
             "search" => times("Searched mail"),
             "read_thread" if count > 1 => format!("Read {count} threads"),
@@ -3054,19 +3044,73 @@ mod tests {
     #[test]
     fn tool_lines_read_as_mail_actions() {
         let server = "fell_0123456789abcdef";
-        assert_eq!(describe(&call(server, "archive"), 3, server), "Archived ×3");
-        assert_eq!(
-            describe(&call(server, "read_thread"), 2, server),
-            "Read 2 threads"
-        );
-        // A server merely named like Fell's, or before the session has a
-        // name, keeps the harness's words.
-        assert_ne!(describe(&call("fell", "archive"), 1, server), "Archived");
-        assert_ne!(describe(&call(server, "archive"), 1, ""), "Archived");
+        let line = |tool| ToolLine {
+            call: call(server, tool),
+            fell: true,
+        };
+        assert_eq!(describe(&line("archive"), 3), "Archived ×3");
+        assert_eq!(describe(&line("read_thread"), 2), "Read 2 threads");
         let mut shell = call("x", "y");
         shell.mcp_tool = None;
-        shell.truncated = false;
         shell.title = "Run ls".into();
-        assert_eq!(describe(&shell, 1, "fell_0123456789abcdef"), "Run ls");
+        assert_eq!(
+            describe(
+                &ToolLine {
+                    call: shell,
+                    fell: false
+                },
+                1
+            ),
+            "Run ls"
+        );
+    }
+
+    #[test]
+    fn tool_labels_survive_a_new_session_that_reuses_the_same_call_id() {
+        let now = Instant::now();
+        let mut panel = agent_panel::Panel::default();
+        panel.account = "acct".into();
+        let make_session = |server: &str| {
+            let mut session =
+                Session::new("acct".into(), "qa".into(), "QA".into(), never_fell, now);
+            session.fell_server = server.into();
+            session
+        };
+        let original_server = "fell_0123456789abcdef";
+        let mut original = make_session(original_server);
+        let mut archived = call(original_server, "archive");
+        let mcp_tool = archived.mcp_tool.take();
+        let id = archived.id.clone();
+        original.apply(HostEvent::ToolCall(archived), now);
+        original.apply(
+            HostEvent::ToolCallUpdate(fell_agent::ToolCallDelta {
+                id,
+                title: None,
+                kind: None,
+                status: Some(ToolStatus::Completed),
+                raw_input: None,
+                raw_output: None,
+                content: None,
+                truncated: false,
+                mcp_tool,
+            }),
+            now,
+        );
+        panel.begin_session(original, now);
+        panel.begin_session(make_session("fell_fedcba9876543210"), now);
+        let session = panel.session_mut().unwrap();
+        let foreign = call(original_server, "archive");
+        let raw_title = foreign.title.clone();
+        session.apply(HostEvent::ToolCall(foreign), now);
+        let [
+            Item::Tools(old),
+            Item::Notice(Notice::NewSession),
+            Item::Tools(new),
+        ] = session.items.as_slice()
+        else {
+            panic!("tool lines on each side of the divider");
+        };
+        assert_eq!(describe(&old.calls[0], 1), "Archived");
+        assert_eq!(describe(&new.calls[0], 1), raw_title);
     }
 }

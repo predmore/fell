@@ -4,8 +4,9 @@
 use std::time::{Duration, Instant};
 
 use fell_agent::{
-    AuthMethod, ExitInfo, HostError, HostEvent, Mode, ModeId, PermissionId, PermissionKind,
-    PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo, ToolStatus, TurnEndReason, TurnId,
+    AuthMethod, ExitInfo, HostError, HostEvent, McpTool, Mode, ModeId, PermissionId,
+    PermissionKind, PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo, ToolStatus,
+    TurnEndReason, TurnId,
 };
 
 /// How long a harness has to answer before the panel says it hasn't started.
@@ -71,7 +72,7 @@ impl Chip {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolLine {
     pub call: ToolCallInfo,
-    /// The harness asked, and Fell answered for it: a `fell` call.
+    /// Whether this call named Fell's server when its session was active.
     pub fell: bool,
 }
 
@@ -107,17 +108,18 @@ impl ToolGroup {
             .count()
     }
 
-    fn key(&self) -> Option<&str> {
+    fn key(&self) -> Option<(Option<&str>, &str)> {
         self.calls.first().map(|line| group_key(&line.call))
     }
 }
 
-/// Calls group when they are the same tool: the MCP tool if the harness
-/// names one, else the title.
-fn group_key(call: &ToolCallInfo) -> &str {
+/// Calls group by MCP server and tool, or by title for an unnamed call.
+fn group_key(call: &ToolCallInfo) -> (Option<&str>, &str) {
     call.mcp_tool
         .as_ref()
-        .map_or(call.title.as_str(), |mcp| mcp.tool.as_str())
+        .map_or((None, call.title.as_str()), |mcp| {
+            (Some(mcp.server.as_str()), mcp.tool.as_str())
+        })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -411,7 +413,7 @@ impl Session {
             HostEvent::ThoughtChunk { turn, text } => self.append_thought(turn, &text, now),
             HostEvent::ToolCall(call) => {
                 self.end_thought(now);
-                self.add_tool(call, false);
+                self.add_tool(call);
             }
             HostEvent::ToolCallUpdate(delta) => self.update_tool(delta),
             HostEvent::Plan(entries) => {
@@ -441,7 +443,7 @@ impl Session {
                     // Fell's own tool: fell-mcp enforces the scopes and can't
                     // send. The call shows as a tool line, not a card.
                     follow.push(Follow::AllowFell(id, allow.id.clone()));
-                    self.add_tool(tool_call, true);
+                    self.add_tool(tool_call);
                 } else {
                     self.end_thought(now);
                     self.items.push(Item::Permission(PermissionCard {
@@ -581,18 +583,21 @@ impl Session {
         }
     }
 
-    fn add_tool(&mut self, mut call: ToolCallInfo, fell: bool) {
+    fn add_tool(&mut self, mut call: ToolCallInfo) {
         cap_output(&mut call);
+        let fell = call
+            .mcp_tool
+            .as_ref()
+            .is_some_and(|tool| self.names_fell_server(tool));
         // A harness may announce a call and then ask permission for it; the
         // second sighting updates the first.
         if let Some(line) = self.tool_mut(&call.id) {
             line.call = call;
-            line.fell |= fell;
+            line.fell = fell;
             return;
         }
-        let key = group_key(&call).to_owned();
         if let Some(Item::Tools(group)) = self.items.last_mut()
-            && group.key() == Some(key.as_str())
+            && group.key() == Some(group_key(&call))
         {
             group.calls.push(ToolLine { call, fell });
             return;
@@ -603,10 +608,24 @@ impl Session {
         }));
     }
 
+    fn names_fell_server(&self, tool: &McpTool) -> bool {
+        !self.fell_server.is_empty() && tool.server == self.fell_server
+    }
+
+    fn current_items(&self) -> impl Iterator<Item = (usize, &Item)> {
+        // Tool IDs belong to a single ACP session. An adapter may use the
+        // same ID again after the divider.
+        self.items
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, item)| !matches!(item, Item::Notice(Notice::NewSession)))
+    }
+
     fn tool_index(&self, id: &str) -> Option<usize> {
-        self.items.iter().rposition(|item| match item {
-            Item::Tools(group) => group.calls.iter().any(|line| line.call.id == id),
-            _ => false,
+        self.current_items().find_map(|(index, item)| {
+            matches!(item, Item::Tools(group) if group.calls.iter().any(|line| line.call.id == id))
+                .then_some(index)
         })
     }
 
@@ -620,12 +639,17 @@ impl Session {
     }
 
     fn update_tool(&mut self, delta: ToolCallDelta) {
+        let fell = delta
+            .mcp_tool
+            .as_ref()
+            .map(|tool| self.names_fell_server(tool));
         let Some(line) = self.tool_mut(&delta.id) else {
             // Updates for a call the panel never saw (one behind a card):
             // update the card's call instead.
-            if let Some(index) = self.items.iter().rposition(
-                |item| matches!(item, Item::Permission(card) if card.call.id == delta.id),
-            ) {
+            let card_index = self.current_items().find_map(|(index, item)| {
+                matches!(item, Item::Permission(card) if card.call.id == delta.id).then_some(index)
+            });
+            if let Some(index) = card_index {
                 self.touch(index);
                 if let Item::Permission(card) = &mut self.items[index] {
                     patch(&mut card.call, delta);
@@ -634,6 +658,9 @@ impl Session {
             return;
         };
         patch(&mut line.call, delta);
+        if let Some(fell) = fell {
+            line.fell = fell;
+        }
     }
 }
 
