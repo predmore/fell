@@ -13,7 +13,7 @@ use selectors::matching::{
     matches_selector,
 };
 
-use crate::html::{self, Declaration};
+use crate::html::{self, Declaration, WritingMode};
 
 use super::WebHeightLimit;
 #[cfg(test)]
@@ -1036,40 +1036,46 @@ impl VisibilityRules {
     pub const FONT: u8 = 4;
     pub const VISIBILITY: u8 = 8;
     pub const WRITING_MODE: u8 = 16;
-    const ALL: Self =
-        Self(Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY | Self::WRITING_MODE);
+    pub const INHERITED_WRITING_MODE: u8 = 32;
+    const BOX_AND_TEXT: u8 = Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY;
+    const ALL: Self = Self(Self::BOX_AND_TEXT | Self::WRITING_MODE | Self::INHERITED_WRITING_MODE);
 
     fn can_reveal(declaration: &Declaration) -> u8 {
+        let writing_mode = match declaration.writing_mode() {
+            Some(WritingMode::PossiblyVertical) => Self::WRITING_MODE,
+            Some(WritingMode::Inherited) => Self::INHERITED_WRITING_MODE,
+            Some(WritingMode::Horizontal) | None => 0,
+        };
         let value = declaration.value.as_str();
-        match declaration.name.as_str() {
-            "all" => Self::ALL.0,
-            "display" if value != "none" => Self::DISPLAY | Self::BOX,
-            "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
-            | "max-block-size"
-                if !html::is_zero_length(value) =>
-            {
-                Self::BOX
+        writing_mode
+            | match declaration.name.as_str() {
+                "all" => Self::BOX_AND_TEXT,
+                "display" if value != "none" => Self::DISPLAY | Self::BOX,
+                "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
+                | "max-block-size"
+                    if !html::is_zero_length(value) =>
+                {
+                    Self::BOX
+                }
+                "overflow" | "overflow-y"
+                    if !matches!(
+                        value.split_ascii_whitespace().next_back(),
+                        Some("hidden" | "clip")
+                    ) =>
+                {
+                    Self::BOX
+                }
+                "overflow-x" => Self::BOX,
+                "font" => Self::FONT,
+                "font-size" if !html::is_zero_length(value) => Self::FONT,
+                "visibility" if value != "hidden" => Self::VISIBILITY,
+                name if name.starts_with("padding")
+                    && !value.split_ascii_whitespace().all(html::is_zero_length) =>
+                {
+                    Self::BOX
+                }
+                _ => 0,
             }
-            "overflow" | "overflow-y"
-                if !matches!(
-                    value.split_ascii_whitespace().next_back(),
-                    Some("hidden" | "clip")
-                ) =>
-            {
-                Self::BOX
-            }
-            "overflow-x" => Self::BOX,
-            "font" => Self::FONT,
-            "font-size" if !html::is_zero_length(value) => Self::FONT,
-            "visibility" if value != "hidden" => Self::VISIBILITY,
-            _ if declaration.sets_writing_mode() && value != "horizontal-tb" => Self::WRITING_MODE,
-            name if name.starts_with("padding")
-                && !value.split_ascii_whitespace().all(html::is_zero_length) =>
-            {
-                Self::BOX
-            }
-            _ => 0,
-        }
     }
 
     pub fn affects(self, property: u8) -> bool {

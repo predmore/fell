@@ -2357,9 +2357,22 @@ pub(crate) struct Declaration {
 }
 
 impl Declaration {
-    pub(crate) fn sets_writing_mode(&self) -> bool {
-        matches!(self.name.as_str(), "writing-mode" | "-webkit-writing-mode")
+    pub(crate) fn writing_mode(&self) -> Option<WritingMode> {
+        match self.name.as_str() {
+            "writing-mode" | "-webkit-writing-mode" | "all" => Some(match self.value.as_str() {
+                "horizontal-tb" | "initial" => WritingMode::Horizontal,
+                "inherit" | "unset" => WritingMode::Inherited,
+                _ => WritingMode::PossiblyVertical,
+            }),
+            _ => None,
+        }
     }
+}
+
+pub(crate) enum WritingMode {
+    Horizontal,
+    Inherited,
+    PossiblyVertical,
 }
 
 /// Inline declarations only, in source order.
@@ -2507,11 +2520,18 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
                     styles.visibility_declarations(scraper::ElementRef::wrap(node).unwrap());
                 let zero = !uncertain.affects(VisibilityRules::FONT)
                     && has_zero_font_size(element, &style, inherited_zero);
-                let may_write_vertically = vertical_ancestor
-                    || uncertain.affects(VisibilityRules::WRITING_MODE)
-                    || style.iter().any(|declaration| {
-                        declaration.sets_writing_mode() && declaration.value != "horizontal-tb"
-                    });
+                let mode = style
+                    .iter()
+                    .filter_map(|rule| Some((rule.important, rule.writing_mode()?)))
+                    .max_by_key(|(important, _)| *important)
+                    .map_or(WritingMode::Inherited, |(_, mode)| mode);
+                let may_write_vertically = match mode {
+                    WritingMode::Horizontal => false,
+                    WritingMode::Inherited => vertical_ancestor,
+                    WritingMode::PossiblyVertical => true,
+                } || uncertain.affects(VisibilityRules::WRITING_MODE)
+                    || (vertical_ancestor
+                        && uncertain.affects(VisibilityRules::INHERITED_WRITING_MODE));
                 let hidden = !uncertain.affects(VisibilityRules::VISIBILITY)
                     && declared_value(&style, "all").is_none()
                     && match declared_value(&style, "visibility") {
@@ -3135,6 +3155,43 @@ mod tests {
                 "possible RTL",
                 "vertical side",
                 "responsive side",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_writing_mode_resets_clipped_preheader_padding() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden;padding-left:10px;padding-inline:0}",
+            "@media (max-width:620px) {",
+            ".initial {writing-mode:initial!important}",
+            ".inherit {writing-mode:inherit!important}",
+            "}</style>",
+            "<div style='writing-mode:vertical-rl'>",
+            "<div class=clip style='writing-mode:horizontal-tb'>Hide reset</div>",
+            "<div class=clip style='writing-mode:initial'>Hide initial</div>",
+            "<div class=clip style='writing-mode:unset'>Keep inherited vertical</div>",
+            "<div class='clip inherit' style='writing-mode:horizontal-tb'>Keep responsive inherit</div>",
+            "<div style='all:initial'><div class=clip>Hide after all reset</div></div>",
+            "</div>",
+            "<div class=clip style='writing-mode:vertical-rl;writing-mode:horizontal-tb'>Hide later</div>",
+            "<div class=clip style='writing-mode:horizontal-tb!important;writing-mode:vertical-rl'>Hide important</div>",
+            "<div class=clip style='writing-mode:vertical-rl!important;writing-mode:horizontal-tb'>Keep important vertical</div>",
+            "<div class=clip style='writing-mode:inherit'>Hide inherit</div>",
+            "<div class=clip style='writing-mode:unset'>Hide unset</div>",
+            "<div class='clip initial'>Hide responsive initial</div>",
+            "<div class='clip inherit'>Hide responsive horizontal inherit</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "inherited vertical",
+                "responsive inherit",
+                "important vertical",
             ] {
                 assert!(output.contains(&format!("Keep {label}")), "{output}");
             }
