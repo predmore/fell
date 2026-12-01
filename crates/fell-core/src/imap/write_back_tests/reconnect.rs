@@ -2,6 +2,7 @@
 //! case reopens the mailbox file before allowing writes to reach the server.
 
 use super::*;
+use crate::imap::session::WriteSession;
 use std::path::Path;
 
 fn message(id: &str, subject: &str) -> Vec<u8> {
@@ -52,6 +53,13 @@ impl Fixture {
         self.make_due();
         self.clear_commands();
         self
+    }
+
+    fn edit_from_another_client(&self, edit: impl FnOnce(&mut WriteSession)) {
+        let mut client = WriteSession::open(&config(self.server.addr.port())).unwrap();
+        edit(&mut client);
+        client.logout();
+        self.clear_commands();
     }
 
     fn mutations(&self) -> Vec<String> {
@@ -265,25 +273,28 @@ fn read_unread_star_and_unstar_survive_offline_restart_and_undo() {
 
         queue(&fx);
         let fx = fx.offline_then_restart(&path);
-        {
-            let mut server = fx.server.state.lock().unwrap();
-            let message = &mut server.mailboxes[0].messages[0];
-            message.flags.push("\\Answered".into());
-            message.modseq += 1;
-        }
+        let (other_kind, other_flag) = if flag == "\\Seen" {
+            (OutboxKind::Flagged, "\\Flagged")
+        } else {
+            (OutboxKind::Seen, "\\Seen")
+        };
+        fx.edit_from_another_client(|client| {
+            client.select("INBOX").unwrap();
+            client.uid_store_flag(1, other_kind, true, None).unwrap();
+        });
         assert_eq!(fx.replay_as_window().sent, 1, "{change:?}");
         let commands = fx.mutations();
         assert_eq!(fx.replay_as_window().sent, 0, "{change:?}");
         assert_eq!(fx.mutations(), commands);
         let flags = fx.flags("INBOX", 1);
         assert_eq!(flags.contains(&flag.into()), !was_set, "{change:?}");
-        assert!(flags.contains(&"\\Answered".into()));
+        assert!(flags.contains(&other_flag.into()));
 
         fx.store.undo(&fx.account.id).unwrap();
         assert_eq!(fx.replay_as_window().sent, 1, "{change:?}");
         let flags = fx.flags("INBOX", 1);
         assert_eq!(flags.contains(&flag.into()), was_set, "{change:?}");
-        assert!(flags.contains(&"\\Answered".into()));
+        assert!(flags.contains(&other_flag.into()));
         assert_eq!(fx.flags("INBOX", 2), ["\\Seen"]);
     }
 }
@@ -305,9 +316,10 @@ fn confirmed_trash_purge_only_expunges_its_uid_after_offline_restart() {
     assert!(fx.store.undo(&fx.account.id).is_err());
     let fx = fx.offline_then_restart(&path);
 
-    fx.server.state.lock().unwrap().mailboxes[1].messages[1]
-        .flags
-        .push("\\Deleted".into());
+    fx.edit_from_another_client(|client| {
+        client.select(SERVER_TRASH).unwrap();
+        client.mark_deleted(12).unwrap();
+    });
     assert_eq!(fx.replay_as_window().sent, 1);
     assert_eq!(fx.replay_as_window().sent, 0);
     assert_eq!(
@@ -344,9 +356,10 @@ fn imap_keyword_edits_reconnect_without_clobbering_another_keyword() {
 
         fx.store.label_thread(&fx.account.id, &alpha, edit).unwrap();
         let fx = fx.offline_then_restart(&path);
-        fx.server.state.lock().unwrap().mailboxes[0].messages[0]
-            .flags
-            .push("OtherClient".into());
+        fx.edit_from_another_client(|client| {
+            client.select("INBOX").unwrap();
+            client.set_keyword(1, "OtherClient", true).unwrap();
+        });
         assert!(fx.replay_as_window().dropped.is_empty());
         let writes = fx.mutations();
         assert_eq!(writes.len(), 1);
@@ -530,9 +543,87 @@ fn draft_save_replace_and_discard_reconnect_without_touching_other_drafts() {
 }
 
 #[test]
-fn loopback_sessions_keep_their_own_selected_mailbox() {
-    use crate::imap::session::WriteSession;
+fn bridge_label_remove_after_restart_keeps_a_new_epochs_copy_even_after_sync() {
+    let (_dir, path) = write_back_db("bridge-label-reset");
+    let mut state = state();
+    state
+        .mailboxes
+        .push(mailbox("Labels/Review", "", 80, &[(1, "Alpha")]));
+    let fx = Fixture::with_server_for_backend(
+        Store::open(&path).unwrap(),
+        TestServer::spawn(state),
+        BackendKind::Bridge,
+    );
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store
+        .label_thread(
+            &fx.account.id,
+            &alpha,
+            crate::LabelChange::Remove("Review".into()),
+        )
+        .unwrap();
 
+    let fx = fx.offline_then_restart(&path);
+    {
+        let mut state = fx.server.state.lock().unwrap();
+        let label = state.mailboxes.last_mut().unwrap();
+        label.uidvalidity += 1;
+        label.messages.clear();
+        label.uidnext = Some(1);
+    }
+    fx.edit_from_another_client(|client| {
+        client.select("INBOX").unwrap();
+        client.uid_copy(1, "Labels/Review").unwrap();
+    });
+    // A fetch may record the replacement copy before the pending remove
+    // is replayed. Its UID now names a copy from a different epoch.
+    fx.sync();
+    fx.clear_commands();
+    let report = fx.replay_as_window();
+    assert_eq!(report.sent, 0);
+    assert_eq!(report.dropped.len(), 1);
+    assert_eq!(report.dropped[0].reason, DropReason::FolderReset);
+    assert!(fx.mutations().is_empty());
+    assert_eq!(fx.on_server("Labels/Review"), [(1, "Alpha".into())]);
+    assert_eq!(
+        fx.on_server("INBOX"),
+        [(1, "Alpha".into()), (2, "Bravo".into())]
+    );
+}
+
+#[test]
+fn imap_keyword_removal_drops_after_offline_uid_reuse() {
+    let (_dir, path) = write_back_db("keyword-reset");
+    let mut state = state();
+    state.mailboxes[0].messages[0].flags.push("Review".into());
+    let fx = Fixture::with(Store::open(&path).unwrap(), state);
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store
+        .label_thread(
+            &fx.account.id,
+            &alpha,
+            crate::LabelChange::Remove("Review".into()),
+        )
+        .unwrap();
+
+    let fx = fx.offline_then_restart(&path);
+    {
+        let mut state = fx.server.state.lock().unwrap();
+        let inbox = &mut state.mailboxes[0];
+        inbox.uidvalidity += 1;
+        inbox.messages[0].raw = message("replacement@x", "Replacement");
+    }
+    let report = fx.replay_as_window();
+    assert_eq!(report.sent, 0);
+    assert_eq!(report.dropped.len(), 1);
+    assert_eq!(report.dropped[0].reason, DropReason::FolderReset);
+    assert!(fx.mutations().is_empty());
+    assert_eq!(fx.on_server("INBOX")[0], (1, "Replacement".into()));
+    assert!(fx.flags("INBOX", 1).contains(&"Review".into()));
+}
+
+#[test]
+fn loopback_sessions_keep_their_own_selected_mailbox() {
     let server = TestServer::spawn_parallel(
         state_with(vec![
             mailbox("INBOX", "", 7, &[(1, "Alpha")]),
