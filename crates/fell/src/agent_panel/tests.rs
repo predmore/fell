@@ -169,9 +169,73 @@ fn backspace_on_an_empty_prompt_drops_the_chip_for_one_message() {
     };
     panel.key(Key::Backspace, &context, now);
     assert!(panel.chip(&context).is_none());
+    panel.key(enter(), &context, now);
+    assert!(panel.chip(&context).is_none());
+    start_turn(&mut panel, now);
+    panel.key(enter(), &context, now);
+    assert!(panel.session().unwrap().queue.is_none());
+    assert!(panel.chip(&context).is_none());
     panel.key(text("hi"), &context, now);
     panel.key(enter(), &context, now);
+    assert!(
+        panel
+            .session()
+            .unwrap()
+            .queue
+            .as_ref()
+            .unwrap()
+            .chips
+            .is_empty()
+    );
     assert!(panel.chip(&context).is_some());
+}
+
+#[test]
+fn whitespace_send_preserves_chips_recalled_from_the_queue() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    let chips = vec![Chip::Thread {
+        id: "original".into(),
+        subject: "Original conversation".into(),
+    }];
+    panel.session_mut().unwrap().queue("first", chips.clone());
+    press(&mut panel, Key::Up, now);
+    panel.prompt.restore(" ");
+    press(&mut panel, enter(), now);
+    assert_eq!(panel.chips(&Context::default()), chips);
+    assert!(panel.session().unwrap().queue.is_none());
+}
+
+#[test]
+fn initialize_clears_the_timeout_card_and_disables_retry() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    let session = panel.session_mut().unwrap();
+    session.state = HostState::Starting { since: now };
+    let late = now + session::START_TIMEOUT;
+    assert!(session.tick(late));
+    panel.cursor = Some(Cursor::State);
+    assert_eq!(
+        press(&mut panel, text("r"), late),
+        Outcome::one(Effect::Start)
+    );
+    let session = panel.session_mut().unwrap();
+    session.apply(
+        HostEvent::Initialized {
+            agent_name: None,
+            agent_version: None,
+            auth_methods: vec![],
+        },
+        late,
+    );
+    assert!(!session.tick(late + session::START_TIMEOUT));
+    assert!(!session.state.can_retry());
+    assert_ne!(
+        press(&mut panel, text("r"), late),
+        Outcome::one(Effect::Start)
+    );
+    assert_ne!(panel.cursor, Some(Cursor::State));
 }
 
 #[test]

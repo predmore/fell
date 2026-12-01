@@ -20,7 +20,7 @@ pub enum HostState {
     Starting {
         since: Instant,
     },
-    /// Launched, and still no session after [`START_TIMEOUT`].
+    /// Launched, and still no initialize response after [`START_TIMEOUT`].
     NotStarted,
     Ready,
     NeedsAuth(Vec<AuthMethod>),
@@ -39,6 +39,10 @@ pub enum HostState {
 impl HostState {
     pub fn live(&self) -> bool {
         matches!(self, Self::Starting { .. } | Self::NotStarted | Self::Ready)
+    }
+
+    pub fn can_retry(&self) -> bool {
+        !matches!(self, Self::Starting { .. } | Self::Ready)
     }
 }
 
@@ -391,7 +395,12 @@ impl Session {
                     follow.push(Follow::SendQueue);
                 }
             }
-            HostEvent::Initialized { .. } => self.initialized = true,
+            HostEvent::Initialized { .. } => {
+                self.initialized = true;
+                if self.state == HostState::NotStarted {
+                    self.state = HostState::Starting { since: now };
+                }
+            }
             HostEvent::NeedsAuth { methods } => self.state = HostState::NeedsAuth(methods),
             HostEvent::IgnoredEnvironment { name } => self.push_notice(Notice::Error(format!(
                 "Not passed to {}: {name}",
@@ -419,9 +428,10 @@ impl Session {
             }
             HostEvent::Permission {
                 id,
-                tool_call,
+                mut tool_call,
                 options,
             } => {
+                cap_output(&mut tool_call);
                 if !self.fell_server.is_empty()
                     && (self.matcher)(&tool_call, &self.fell_server)
                     && let Some(allow) = options
@@ -511,7 +521,12 @@ impl Session {
                 // A launch that fails before the session starts (a missing
                 // working folder, a spawn error) can't start: say so now,
                 // rather than waiting out the start timeout.
-                other if matches!(self.state, HostState::Starting { .. }) => {
+                other
+                    if matches!(
+                        self.state,
+                        HostState::Starting { .. } | HostState::NotStarted
+                    ) =>
+                {
                     self.state = HostState::Failed(other.to_string());
                 }
                 other => self.push_notice(Notice::Error(other.to_string())),
@@ -566,7 +581,8 @@ impl Session {
         }
     }
 
-    fn add_tool(&mut self, call: ToolCallInfo, fell: bool) {
+    fn add_tool(&mut self, mut call: ToolCallInfo, fell: bool) {
+        cap_output(&mut call);
         // A harness may announce a call and then ask permission for it; the
         // second sighting updates the first.
         if let Some(line) = self.tool_mut(&call.id) {
@@ -574,10 +590,6 @@ impl Session {
             line.fell |= fell;
             return;
         }
-        let call = ToolCallInfo {
-            content: cap(call.content),
-            ..call
-        };
         let key = group_key(&call).to_owned();
         if let Some(Item::Tools(group)) = self.items.last_mut()
             && group.key() == Some(key.as_str())
@@ -642,18 +654,20 @@ fn patch(call: &mut ToolCallInfo, delta: ToolCallDelta) {
         call.raw_output = delta.raw_output;
     }
     if let Some(content) = delta.content {
-        call.content = cap(content);
+        call.content = content;
     }
+    cap_output(call);
     if delta.mcp_tool.is_some() {
         call.mcp_tool = delta.mcp_tool;
     }
 }
 
-fn cap(mut text: String) -> String {
-    if text.len() > OUTPUT_PREVIEW_BYTES {
-        text.truncate(text.floor_char_boundary(OUTPUT_PREVIEW_BYTES));
+fn cap_output(call: &mut ToolCallInfo) {
+    if call.content.len() > OUTPUT_PREVIEW_BYTES {
+        call.content
+            .truncate(call.content.floor_char_boundary(OUTPUT_PREVIEW_BYTES));
+        call.truncated = true;
     }
-    text
 }
 
 #[cfg(test)]
@@ -909,13 +923,55 @@ mod tests {
 
     #[test]
     fn tool_output_is_capped() {
-        let (mut session, now) = session(never);
-        let mut big = call("1", "read_thread");
-        big.content = "x".repeat(OUTPUT_PREVIEW_BYTES * 2);
-        session.apply(HostEvent::ToolCall(big), now);
-        let Item::Tools(group) = &session.items[0] else {
-            panic!("a tool group");
+        let (mut session, now) = session(fell_tools);
+        let mut big = call("tool", "read_thread");
+        big.content = format!("{}é", "x".repeat(OUTPUT_PREVIEW_BYTES - 1));
+        session.apply(HostEvent::ToolCall(big.clone()), now);
+        session.apply(
+            HostEvent::Permission {
+                id: PermissionId(1),
+                tool_call: big.clone(),
+                options: allow(),
+            },
+            now,
+        );
+        let check = |call: &ToolCallInfo| {
+            assert_eq!(call.content.len(), OUTPUT_PREVIEW_BYTES - 1);
+            assert!(call.truncated);
         };
-        assert_eq!(group.calls[0].call.content.len(), OUTPUT_PREVIEW_BYTES);
+        check(&session.tool_mut("tool").unwrap().call);
+
+        big.id = "card".into();
+        session.apply(
+            HostEvent::Permission {
+                id: PermissionId(2),
+                tool_call: big.clone(),
+                options: vec![],
+            },
+            now,
+        );
+        let card = |session: &Session| match &session.items[1] {
+            Item::Permission(card) => check(&card.call),
+            _ => panic!("expected permission card"),
+        };
+        card(&session);
+        for id in ["tool", "card"] {
+            session.apply(
+                HostEvent::ToolCallUpdate(ToolCallDelta {
+                    id: id.into(),
+                    title: None,
+                    kind: None,
+                    status: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: Some(big.content.clone()),
+                    truncated: false,
+                    mcp_tool: None,
+                }),
+                now,
+            );
+        }
+        check(&session.tool_mut("tool").unwrap().call);
+        card(&session);
     }
 }

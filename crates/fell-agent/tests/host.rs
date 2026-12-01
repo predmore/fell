@@ -920,6 +920,18 @@ fn drops_unknown_session_notifications_without_parking_them() {
 }
 
 #[test]
+fn retry_cannot_stop_an_initialized_harness() {
+    isolated("retry_cannot_stop_an_initialized_harness", true, |root| {
+        let fixture = Fixture::new(root, json!({}));
+        let (mut host, mut events) = fixture.start();
+        assert!(matches!(next(&mut events), HostEvent::Initialized { .. }));
+        assert!(!host.stop_before_initialize());
+        assert!(matches!(next(&mut events), HostEvent::Started { .. }));
+        clean_exit(&mut host, &mut events);
+    });
+}
+
+#[test]
 fn reads_bounded_stderr_before_initialize() {
     isolated("reads_bounded_stderr_before_initialize", true, |root| {
         let fixture = Fixture::new(

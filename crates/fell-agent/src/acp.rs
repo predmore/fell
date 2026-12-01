@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::path::Path;
 use std::pin::pin;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol as sdk;
@@ -364,6 +364,7 @@ pub(crate) struct SessionConfig {
     pub(crate) spec: SessionSpec,
     pub(crate) mcp_runtime_dir: Option<OsString>,
     pub(crate) fell_server: String,
+    pub(crate) startup_resolved: Arc<AtomicBool>,
 }
 
 pub(crate) async fn connect(
@@ -419,6 +420,7 @@ pub(crate) async fn connect(
                         .block_task(),
                     )
                     .await?;
+                config.startup_resolved.store(true, Ordering::Release);
                 let auth_methods: Vec<_> = init
                     .auth_methods
                     .into_iter()
@@ -507,6 +509,7 @@ fn session_request(
         spec,
         mcp_runtime_dir,
         fell_server,
+        ..
     } = config;
     let mut args = vec![
         "serve".into(),
