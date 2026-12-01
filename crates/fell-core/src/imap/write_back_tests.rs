@@ -7201,60 +7201,88 @@ fn an_upgrade_keeps_a_legacy_guessed_trash_placement() {
 
 #[test]
 fn an_upgrade_clears_its_existing_delete_mark_on_an_unverified_trash_placement() {
-    let fx = with_trash_and_junk();
-    let account = &fx.account.id;
-    let alpha = [fx.thread("INBOX", "Alpha")];
-    fx.store.delete_threads(account, &alpha, "INBOX").unwrap();
-    fx.store
-        .purge_threads(account, &alpha, SERVER_TRASH)
+    for held in [false, true] {
+        let fx = with_trash_and_junk();
+        let account = &fx.account.id;
+        let alpha = [fx.thread("INBOX", "Alpha")];
+        fx.store.delete_threads(account, &alpha, "INBOX").unwrap();
+        fx.store
+            .purge_threads(account, &alpha, SERVER_TRASH)
+            .unwrap();
+        assert_eq!(fx.replay().sent, 1);
+        fx.deliver(SERVER_TRASH, 9, raw_with_message_id("other@x", "Other"));
+        fx.server
+            .state
+            .lock()
+            .unwrap()
+            .mailboxes
+            .iter_mut()
+            .find(|mailbox| mailbox.name == SERVER_TRASH)
+            .unwrap()
+            .messages[1]
+            .flags
+            .push("\\Deleted".into());
+        fx.server.writes.lock().unwrap().lose_reply_to = Some("STORE");
+        assert!(fx.replay().interrupted.is_some());
+        assert!(fx.flags(SERVER_TRASH, 1).contains(&"\\Deleted".into()));
+        let mut config = fx.account_config();
+        if held {
+            fx.store
+                .configure_connection(&crate::AccountConfig {
+                    port: 1,
+                    ..config.clone()
+                })
+                .unwrap();
+            assert_eq!(fx.store.held_write_count(account).unwrap(), 1);
+        }
+        let db = fx.store.connection();
+        db.execute_batch(
+            "ALTER TABLE server_outbox DROP COLUMN move_placement_verified;
+             UPDATE server_outbox SET move_recovery_end = target_uidnext + 1 WHERE kind = 'move';",
+        )
         .unwrap();
-    assert_eq!(fx.replay().sent, 1);
-    fx.deliver(SERVER_TRASH, 9, raw_with_message_id("other@x", "Other"));
-    fx.server
-        .state
-        .lock()
-        .unwrap()
-        .mailboxes
-        .iter_mut()
-        .find(|mailbox| mailbox.name == SERVER_TRASH)
-        .unwrap()
-        .messages[1]
-        .flags
-        .push("\\Deleted".into());
-    fx.server.writes.lock().unwrap().lose_reply_to = Some("STORE");
-    assert!(fx.replay().interrupted.is_some());
-    assert!(fx.flags(SERVER_TRASH, 1).contains(&"\\Deleted".into()));
-    let db = fx.store.connection();
-    db.execute_batch(
-        "ALTER TABLE server_outbox DROP COLUMN move_placement_verified;
-         UPDATE server_outbox SET move_recovery_end = target_uidnext + 1 WHERE kind = 'move';",
-    )
-    .unwrap();
 
-    let mut config = fx.account_config();
-    config.write_back = false;
-    fx.store.set_write_back(account, false).unwrap();
-    let cleanup = fx.store.outbox(account).unwrap().pop().unwrap();
-    assert_eq!(cleanup.kind, OutboxKind::UnflagTrash);
-    assert_eq!(cleanup.state, OutboxState::Pending);
-    assert!(cleanup.owns_trash_mark());
-    fx.clear_commands();
+        config.write_back = false;
+        fx.store.set_write_back(account, false).unwrap();
+        let cleanup = fx.store.outbox(account).unwrap().pop().unwrap();
+        assert_eq!(cleanup.kind, OutboxKind::UnflagTrash);
+        assert_eq!(
+            cleanup.state,
+            if held {
+                OutboxState::Held
+            } else {
+                OutboxState::Pending
+            }
+        );
+        assert!(cleanup.owns_trash_mark());
+        if held {
+            fx.store.configure_connection(&config).unwrap();
+        }
+        fx.clear_commands();
 
-    let report = config.replay_outbox(&fx.store).unwrap();
-    assert_eq!(report.dropped[0].reason, DropReason::ServerCopyKept);
-    assert_eq!(
-        without_tags(&fx.writes()),
-        [
-            r#"SELECT "Deleted Items""#,
-            r#"UID STORE 1 -FLAGS.SILENT (\Deleted)"#,
-        ]
-    );
-    assert_eq!(
-        fx.on_server(SERVER_TRASH),
-        [(1, "Alpha".into()), (9, "Other".into())]
-    );
-    assert!(!fx.flags(SERVER_TRASH, 1).contains(&"\\Deleted".into()));
-    assert!(fx.flags(SERVER_TRASH, 9).contains(&"\\Deleted".into()));
+        let report = config.replay_outbox(&fx.store).unwrap();
+        assert_eq!(report.dropped[0].reason, DropReason::ServerCopyKept);
+        let commands = without_tags(&fx.writes());
+        assert!(
+            commands
+                .iter()
+                .all(|command| command == r#"SELECT "Deleted Items""#
+                    || command == r#"UID STORE 1 -FLAGS.SILENT (\Deleted)"#)
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.starts_with("UID "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            fx.on_server(SERVER_TRASH),
+            [(1, "Alpha".into()), (9, "Other".into())]
+        );
+        assert!(!fx.flags(SERVER_TRASH, 1).contains(&"\\Deleted".into()));
+        assert!(fx.flags(SERVER_TRASH, 9).contains(&"\\Deleted".into()));
+    }
 }
 
 #[test]
