@@ -595,7 +595,12 @@ impl Store {
             .map(|(kind, source_folder, target_folder, code)| {
                 let reason = DropReason::from_code(&code);
                 let mut kind = OutboxKind::parse(&kind)?;
-                if kind == OutboxKind::UnflagTrash || reason == DropReason::TrashCopyUnconfirmed {
+                if kind == OutboxKind::UnflagTrash
+                    || matches!(
+                        reason,
+                        DropReason::TrashCopyUnconfirmed | DropReason::ServerCopyKept
+                    )
+                {
                     kind = OutboxKind::Expunge;
                 }
                 Ok::<_, Error>(DroppedWrite {
@@ -1638,6 +1643,7 @@ pub(crate) fn unfinished(
     tx.execute(
         "DELETE FROM server_outbox AS settled
          WHERE account_id = ?1 AND state IN ('done', 'dropped') AND settled_unix < ?2
+           AND notice_reason IS NULL
            AND NOT EXISTS (SELECT 1 FROM server_outbox pending
                            WHERE pending.reverses = settled.id AND pending.state IN ('pending', 'held'))
            AND NOT EXISTS (SELECT 1 FROM server_outbox pending

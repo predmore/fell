@@ -807,7 +807,6 @@ impl Session {
                 )
             })
             .or(self.all_inboxes_read_notice.as_ref())
-            .or(self.write_back_notice.as_ref())
     }
 
     pub fn clear_toast(&mut self) {

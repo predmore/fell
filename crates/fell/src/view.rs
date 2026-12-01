@@ -724,6 +724,9 @@ fn persistent_write_back_notice(
                 "Draft changes failed to sync".into()
             }
             (_, DropReason::FlagConflict) => "Another client changed the same flag".into(),
+            (OutboxKind::BridgeLabel | OutboxKind::Keyword, _) => {
+                "Label changes failed to sync".into()
+            }
             _ => write_back_notice(session, std::slice::from_ref(write), false),
         }),
         (_, count) if count > 1 => parts.push(format!("{count} server changes failed to sync")),
@@ -7399,17 +7402,6 @@ impl Render for Inbox {
         };
         // Before the notice is read: a `v` that found no text says so now.
         self.report_visual_miss(cx);
-        let session_notice = self.session.status_notice();
-        self.motion.observe_notice(
-            session_notice.or(image_notice.as_ref().map(|notice| &notice.toast)),
-            !self.session.chord.is_empty(),
-            now,
-        );
-        let image_failure = if session_notice.is_none() {
-            image_notice.and_then(|notice| notice.failure_paint)
-        } else {
-            None
-        };
         if !picker_holds_reader
             && (picker_exiting
                 || (visible_overlay == Overlay::Folders
@@ -7624,7 +7616,6 @@ impl Render for Inbox {
             };
         self.update_reader_visual(window, cx);
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
-        status_labels.image_failure = image_failure;
         // A start waiting for its text says so at once, as Vim shows
         // `-- VISUAL --` on `v`: the keys typed meanwhile are held for it.
         status_labels.reader_visual = self
@@ -7667,6 +7658,26 @@ impl Render for Inbox {
             window,
             cx,
         );
+        let session_notice = self.session.status_notice();
+        let chord_active = !self.session.chord.is_empty();
+        let typing = chord_active
+            || !self.session.count.is_empty()
+            || status_labels.visual_count > 0
+            || !status_labels.visual_prefix.is_empty();
+        let active = session_notice.or(image_notice.as_ref().map(|notice| &notice.toast));
+        let notice = active.or_else(|| {
+            self.session.write_back_notice.as_ref().filter(|_| {
+                !typing
+                    && link_preview.visible.is_none()
+                    && self.session.worker_outage().is_none()
+                    && visible_overlay == Overlay::None
+                    && self.motion.closing_overlay(now).is_none_or(|(_, fade)| fade.surface <= 0.)
+            })
+        });
+        self.motion.observe_notice(notice, chord_active, now);
+        if session_notice.is_none() {
+            status_labels.image_failure = image_notice.and_then(|notice| notice.failure_paint);
+        }
         let (merge_feedback, merge_animating) = self.merge_feedback(real);
         self.account_arrival = self.account_arrival.filter(|fade| fade.running(now));
         let animating = self.motion.tick(now)
