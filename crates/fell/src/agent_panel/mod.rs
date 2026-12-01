@@ -335,6 +335,7 @@ impl Panel {
     /// A click in the prompt: the caret and insert mode.
     pub fn focus_prompt_insert(&mut self) {
         if self.has_prompt() {
+            self.prompt.cancel_composition();
             self.cursor = Some(Cursor::Prompt);
             self.prompt.insert_mode();
         }

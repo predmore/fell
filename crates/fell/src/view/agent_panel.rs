@@ -1172,9 +1172,11 @@ impl Inbox {
             self.agent.revealed = None;
         }
         let theme = self.theme.clone();
-        // Alone in the window, the panel lies over the pane it replaces.
-        let alone = width >= window_width - 0.5;
-        Some((width, self.panel(&theme, width, fade, alone, window, cx)))
+        let resizable = matches!(arrangement, Arrangement::Three { .. });
+        Some((
+            width,
+            self.panel(&theme, width, fade, resizable, window, cx),
+        ))
     }
 
     fn sync_list(&mut self) {
@@ -1218,7 +1220,7 @@ impl Inbox {
         theme: &Theme,
         width: f32,
         fade: f32,
-        alone: bool,
+        resizable: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1309,7 +1311,7 @@ impl Inbox {
                 )
             });
         let enter = motion::lerp(motion::PANE_SLIDE_PX, 0., fade);
-        let _ = window;
+        let alone = width >= f32::from(window.viewport_size().width) - 0.5;
         // Over the pane it replaces, the two never paint text over each
         // other: a plain backdrop covers the old pane over the first half,
         // and the panel arrives on it over the second (reversed on close).
@@ -1337,15 +1339,16 @@ impl Inbox {
                     .flex()
                     .justify_start()
                     .bg(rgb(theme.background))
-                    .cursor_col_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|inbox, _, _, cx| {
-                            inbox.agent.dragging = true;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
+                    .when(resizable, |divider| {
+                        divider.cursor_col_resize().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|inbox, _, _, cx| {
+                                inbox.agent.dragging = true;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .child(div().w(px(1.)).h_full().bg(rgb(theme.border))),
             )
             .child(
@@ -1659,10 +1662,9 @@ impl Inbox {
 
     /// A drag of the panel's divider, `x` from the window's left.
     pub(super) fn drag_agent_divider(&mut self, x: f32, width: f32, list_width: f32) {
-        let mut input = self.agent_input(width, list_width);
-        input.panel_width = None;
-        let max = agent_layout::panel_drag_max(&input);
-        self.agent.width = Some((width - x).clamp(agent_layout::PANEL_MIN_PX, max).round());
+        if let Some(max) = agent_layout::panel_drag_max(&self.agent_input(width, list_width)) {
+            self.agent.width = Some((width - x).clamp(agent_layout::PANEL_MIN_PX, max).round());
+        }
     }
 }
 

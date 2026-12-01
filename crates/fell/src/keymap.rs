@@ -404,6 +404,7 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::Setting(SettingsRow::Value(Preference::FontSize)),
             Action::Setting(SettingsRow::Value(Preference::Density)),
             Action::Setting(SettingsRow::Value(Preference::PaneSplit)),
+            Action::Setting(SettingsRow::Value(Preference::AgentPanelWidth)),
             Action::Setting(SettingsRow::Value(Preference::ReduceMotion)),
             Action::Setting(SettingsRow::Value(Preference::ReadDwell)),
             Action::Setting(SettingsRow::Value(Preference::WebViewDefault)),
