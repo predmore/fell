@@ -1945,9 +1945,10 @@ fn tool_line(
                     .when(!call.content.is_empty(), |out| {
                         out.child(div().pt(px(4.)).child(call.content.clone()))
                     })
-                    .when(call.truncated, |out| {
-                        out.child(div().pt(px(2.)).child("Cut short"))
-                    })
+                    .when(
+                        call.content.len() >= agent_panel::session::OUTPUT_PREVIEW_BYTES,
+                        |out| out.child(div().pt(px(2.)).child("Cut short")),
+                    )
             }))
         })
 }

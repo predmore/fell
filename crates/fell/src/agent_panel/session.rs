@@ -656,7 +656,6 @@ fn patch(call: &mut ToolCallInfo, delta: ToolCallDelta) {
     if let Some(content) = delta.content {
         call.content = content;
     }
-    call.truncated |= delta.truncated;
     cap_output(call);
     if delta.mcp_tool.is_some() {
         call.mcp_tool = delta.mcp_tool;
