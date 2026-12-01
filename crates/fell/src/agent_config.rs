@@ -374,6 +374,25 @@ pub fn save_choice(path: &Path, id: &str) -> Result<Config, Problem> {
     edit_choice(path, |_| (id.to_owned(), ())).map(|(config, ())| config)
 }
 
+/// Forget the saved choice ("Choose another" on a harness that can't run),
+/// keeping comments and every other setting. Returns the config without one.
+pub fn clear_choice(path: &Path) -> Result<Config, Problem> {
+    let file = file::LockedFile::open(path, file::WriteAccess::OwnerOnly)?;
+    let document = document(file.text()?.unwrap_or_default())?;
+    let mut config = parse_config(&document)?;
+    if config.selected.is_none() {
+        return Ok(config);
+    }
+    let mut document = document.into_mut();
+    if let Some(panel) = document.get_mut("panel").and_then(Item::as_table_like_mut) {
+        panel.remove("harness");
+    }
+    file.write(&document.to_string())
+        .map_err(|error| Problem::Save(error.to_string()))?;
+    config.selected = None;
+    Ok(config)
+}
+
 pub(crate) fn cycle_choice(path: &Path, backwards: bool) -> Result<(Config, Vec<Choice>), Problem> {
     edit_choice(path, |config| {
         let choices = choices(config);
@@ -667,6 +686,42 @@ args = ["--acp", "one argument with spaces"]
         );
         // The file is as it was.
         assert_eq!(fs::read_to_string(&real).unwrap(), SETTINGS);
+    }
+
+    #[test]
+    fn choosing_another_forgets_the_choice_and_lists_every_preset() {
+        let root = TempDir::new().unwrap();
+        let config = root.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let path = config.join("agents.toml");
+        fs::write(&path, SETTINGS).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cleared = clear_choice(&path).unwrap();
+        assert_eq!(cleared.selected(), None);
+        // The file keeps its comments and every harness, minus the choice.
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Panel preferences"), "{text}");
+        assert!(text.contains("[harness.my-agent]"), "{text}");
+        assert!(!text.contains("harness  =  \"claude-code\""), "{text}");
+        assert_eq!(read(&path).unwrap().selected(), None);
+        // The chooser lists the presets as well as custom harnesses.
+        let ids: Vec<String> = choices(&cleared)
+            .into_iter()
+            .map(|choice| choice.id)
+            .collect();
+        for preset in [
+            "claude-code",
+            "codex",
+            "gemini",
+            "opencode",
+            "goose",
+            "my-agent",
+        ] {
+            assert!(ids.iter().any(|id| id == preset), "{preset} in {ids:?}");
+        }
+        // Nothing saved: clearing again changes nothing.
+        clear_choice(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

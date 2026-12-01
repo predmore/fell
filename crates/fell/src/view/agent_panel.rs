@@ -405,7 +405,9 @@ impl Inbox {
         };
         PanelContext {
             chip,
-            selection: None,
+            // Fell's one text selection: `Ctrl-c` copies it from the panel
+            // too, and stops the agent only when nothing is selected.
+            selection: self.reader_selection.text(),
             harnesses: self.agent.choices.len(),
         }
     }
@@ -476,7 +478,7 @@ impl Inbox {
                         host.shutdown();
                     }
                     self.session.agent_panel.drop_session(Instant::now());
-                    self.refresh_agent_choices(cx);
+                    self.choose_another(cx);
                 }
                 Effect::OpenHarnessSettings => self.edit_agent_harnesses(cx),
                 Effect::LeaveLeft => {
@@ -577,13 +579,30 @@ impl Inbox {
         .detach();
     }
 
-    fn refresh_agent_choices(&mut self, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async move { plan() });
+    /// "Choose another" on a harness that can't run: forget the saved
+    /// choice, so reopening the panel doesn't launch it again, and list
+    /// every preset. A file Fell can't edit still gets the full list, and
+    /// says why the choice stays.
+    fn choose_another(&mut self, cx: &mut Context<Self>) {
+        self.agent.harness = None;
+        let task = cx.background_executor().spawn(async move {
+            let Some(path) = agent_config::path() else {
+                return (agent_config::choices(&Default::default()), None);
+            };
+            match agent_config::clear_choice(&path) {
+                Ok(config) => (agent_config::choices(&config), None),
+                Err(problem) => (
+                    agent_config::choices(&Default::default()),
+                    Some(problem.to_string()),
+                ),
+            }
+        });
         cx.spawn(async move |this, cx| {
-            let plan = task.await;
+            let (choices, problem) = task.await;
             let _ = this.update(cx, |inbox, cx| {
-                if let Plan::Choose(choices) = plan {
-                    inbox.agent.choices = choices;
+                inbox.agent.choices = choices;
+                if let Some(problem) = problem {
+                    inbox.session.show_toast(problem, true);
                 }
                 cx.notify();
             });
@@ -616,25 +635,6 @@ impl Inbox {
         .detach();
     }
 
-    fn load_agent_grant(&mut self, agent: String, cx: &mut Context<Self>) {
-        let account = self.account_id.clone();
-        let reply = self.store.call(move |store| {
-            Ok::<_, fell_core::Error>((store.agent_grant(&account, &agent)?, account, agent))
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok((grant, account, agent))) = reply.await {
-                let _ = this.update(cx, |inbox, cx| {
-                    inbox
-                        .agent
-                        .grants
-                        .insert((account.as_str().to_owned(), agent), grant);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
     fn agent_grant(&self) -> Option<AgentGrant> {
         let harness = self.agent.harness.as_ref()?;
         self.agent
@@ -652,8 +652,36 @@ impl Inbox {
         let task = cx.background_executor().spawn(async move { plan() });
         cx.spawn(async move |this, cx| {
             let plan = task.await;
+            // The stored grant decides the rules the harness starts with and
+            // whether the access card shows: read it before launching.
+            let reply = match &plan {
+                Plan::Launch(harness, _) => this
+                    .update(cx, |inbox, _| {
+                        let account = inbox.account_id.clone();
+                        let agent = harness.id.clone();
+                        inbox.store.call(move |store| {
+                            Ok::<_, fell_core::Error>((
+                                store.agent_grant(&account, &agent)?,
+                                account,
+                                agent,
+                            ))
+                        })
+                    })
+                    .ok(),
+                _ => None,
+            };
+            let grant = match reply {
+                Some(reply) => reply.await.ok().and_then(Result::ok),
+                None => None,
+            };
             let _ = this.update(cx, |inbox, cx| {
                 inbox.agent.launching = false;
+                if let Some((grant, account, agent)) = grant {
+                    inbox
+                        .agent
+                        .grants
+                        .insert((account.as_str().to_owned(), agent), grant);
+                }
                 inbox.launch_agent(plan, cx);
                 cx.notify();
             });
@@ -691,7 +719,6 @@ impl Inbox {
             }
             Plan::Launch(harness, launch) => (harness, launch),
         };
-        self.load_agent_grant(harness.id.clone(), cx);
         let grant = self
             .agent
             .grants
@@ -2479,28 +2506,34 @@ fn prompt_area(
     // Each source line is drawn on its own row, the caret drawn between
     // the two halves of its line.
     let caret_row = text[..caret].matches('\n').count();
-    let rows = text.split('\n').enumerate().map(|(row, line)| {
-        let line = line.to_owned();
-        let mut row_el = div().flex().flex_row().h(px(line_px)).whitespace_nowrap();
-        if on && row == caret_row {
-            let start = text[..caret].rfind('\n').map_or(0, |at| at + 1);
-            let (before, after) = line.split_at(caret - start);
-            row_el = row_el
-                .child(before.to_owned())
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(if insert { 2. } else { theme.ui_px * 0.55 }))
-                        .h(px(line_px))
-                        .bg(rgb(theme.accent))
-                        .when(!insert, |block| block.opacity(0.45)),
-                )
-                .child(after.to_owned());
-        } else {
-            row_el = row_el.child(line);
-        }
-        row_el
-    });
+    // Past `PROMPT_MAX_LINES`, the window follows the caret's line.
+    let shown = panel.prompt.visible_lines(agent_panel::PROMPT_MAX_LINES);
+    let rows = text
+        .split('\n')
+        .enumerate()
+        .filter(move |(row, _)| shown.contains(row))
+        .map(|(row, line)| {
+            let line = line.to_owned();
+            let mut row_el = div().flex().flex_row().h(px(line_px)).whitespace_nowrap();
+            if on && row == caret_row {
+                let start = text[..caret].rfind('\n').map_or(0, |at| at + 1);
+                let (before, after) = line.split_at(caret - start);
+                row_el = row_el
+                    .child(before.to_owned())
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(if insert { 2. } else { theme.ui_px * 0.55 }))
+                            .h(px(line_px))
+                            .bg(rgb(theme.accent))
+                            .when(!insert, |block| block.opacity(0.45)),
+                    )
+                    .child(after.to_owned());
+            } else {
+                row_el = row_el.child(line);
+            }
+            row_el
+        });
     let drop_chip = entity.clone();
     div()
         .flex_none()
@@ -2676,6 +2709,231 @@ fn prompt_area(
 mod tests {
     use super::*;
     use fell_agent::{McpSource, McpTool};
+
+    /// `Ctrl-c` with text selected copies it, even with the keyboard in the
+    /// panel mid-turn, and stops nothing. The selection is a real one,
+    /// made in the reader.
+    #[test]
+    fn ctrl_c_with_a_selection_copies_instead_of_stopping() {
+        use crate::present::Pane;
+        use gpui::{Keystroke, Modifiers};
+
+        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        let id = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = crate::view::Rich::Plain;
+                message.body.blocks = vec![crate::view::BodyBlock::Text(
+                    "Ships on Monday from the harbour.".into(),
+                )];
+                let id = message.id.clone();
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                cx.notify();
+                id
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, window, _| {
+                let everywhere = gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(10_000.), gpui::px(10_000.)),
+                };
+                assert!(inbox.reader_selection.start_visual(&id, everywhere));
+                inbox.reader_selection.visual_move(
+                    crate::render::SelectionMove::WordEnd,
+                    1,
+                    window,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        // The panel has the keyboard, on a transcript item, mid-turn.
+        let now = Instant::now();
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let account = inbox.account_id.as_str().to_owned();
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = account.clone();
+                panel.open = true;
+                let mut session = Session::new(account, "qa".into(), "QA".into(), never_fell, now);
+                session.apply(
+                    HostEvent::Started {
+                        agent_name: None,
+                        agent_version: None,
+                        modes: Vec::new(),
+                        current_mode: None,
+                    },
+                    now,
+                );
+                session.push_user("hello".into(), Vec::new());
+                session.apply(
+                    HostEvent::TurnStarted {
+                        turn: fell_agent::TurnId(1),
+                    },
+                    now,
+                );
+                panel.begin_session(session, now);
+                panel.cursor = Some(Cursor::Item(0));
+                inbox.session.agent_focused = true;
+            })
+            .unwrap();
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                inbox.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers {
+                                control: true,
+                                ..Modifiers::default()
+                            },
+                            key: "c".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        draw(&mut app);
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some("Ships".into())
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let session = inbox.session.agent_panel.session().unwrap();
+                assert!(session.running(), "the turn kept going");
+                assert!(
+                    !session
+                        .items
+                        .iter()
+                        .any(|item| matches!(item, Item::Notice(Notice::TurnCancelled)))
+                );
+            })
+            .unwrap();
+    }
+
+    /// The first launch on an account that already has access reads the
+    /// stored grant before starting: no "can't see your mail" card, and
+    /// rules with the scopes. Runs itself again with a private config.
+    #[test]
+    fn the_first_launch_uses_the_stored_grant() {
+        use std::os::unix::fs::PermissionsExt;
+        const ROOT: &str = "FELL_TEST_AGENT_GRANT_ROOT";
+        let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+            let root = tempfile::TempDir::new().unwrap();
+            let config = root.path().join("config/fell");
+            std::fs::create_dir_all(&config).unwrap();
+            for dir in [root.path().join("config"), config.clone()] {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let file = config.join("agents.toml");
+            std::fs::write(
+                &file,
+                "[panel]\nharness = \"qa\"\n\n[harness.qa]\ncommand = \"/bin/true\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "view::agent_panel::tests::the_first_launch_uses_the_stored_grant",
+                ])
+                .env(ROOT, root.path())
+                .env("HOME", root.path())
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        assert!(root.join("config/fell/agents.toml").exists());
+        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        let grant = AgentGrant::enabled(true, false, true);
+        // The store answers on its own thread.
+        let settle = |app: &mut gpui::TestAppContext, done: &dyn Fn(&Inbox) -> bool| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                app.run_until_parked();
+                if inbox.update(app, |inbox, _, _| done(inbox)).unwrap() {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        // The fixture's own start-up first: it opens the inbox through the
+        // store, so wait for a call queued behind that one to come back.
+        let idle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = idle.clone();
+        let barrier = inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.store.call(move |_| {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, fell_core::Error>(())
+                })
+            })
+            .unwrap();
+        settle(&mut app, &|_| {
+            idle.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        settle(&mut app, &|_| true);
+        drop(barrier);
+        let stored = inbox
+            .update(&mut app, |inbox, _, cx| {
+                // An account the inbox's store holds, with access granted.
+                // The store runs calls in order: the launch reads the write.
+                let fixture = crate::fixtures::fixture_account();
+                inbox.account_id = fixture.id.clone();
+                let account = inbox.account_id.clone();
+                let stored = inbox.store.call(move |store| {
+                    store.upsert_account(&fixture)?;
+                    store.set_agent_grant(&account, "qa", grant)?;
+                    Ok::<_, fell_core::Error>(())
+                });
+                inbox.session.agent_panel.open = true;
+                inbox.start_agent(cx);
+                stored
+            })
+            .unwrap();
+        settle(&mut app, &|inbox| {
+            inbox.session.agent_panel.session().is_some()
+        });
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let session = inbox.session.agent_panel.session().expect("launched");
+                assert_eq!(session.agent_id, "qa");
+                assert!(
+                    !session
+                        .items
+                        .iter()
+                        .any(|item| matches!(item, Item::Access)),
+                    "an account with access got the no-access card"
+                );
+                assert_eq!(inbox.agent_grant(), Some(grant));
+            })
+            .unwrap();
+        drop(stored);
+    }
 
     fn call(server: &str, tool: &str) -> ToolCallInfo {
         ToolCallInfo {

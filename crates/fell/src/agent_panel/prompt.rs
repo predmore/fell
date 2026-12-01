@@ -32,6 +32,9 @@ pub struct Prompt {
     pending_operator: Option<char>,
     register: String,
     undo: Vec<(String, usize)>,
+    /// The first line shown when the prompt holds more lines than it has
+    /// room for; it follows the caret, as a Vim window scrolls.
+    top: std::cell::Cell<usize>,
 }
 
 impl Prompt {
@@ -49,6 +52,23 @@ impl Prompt {
 
     pub fn lines(&self) -> usize {
         self.text.split('\n').count()
+    }
+
+    /// The lines to draw in a prompt `max` lines tall: the window keeps
+    /// still while the caret moves inside it and scrolls only as far as it
+    /// takes to keep the caret's line in view.
+    pub fn visible_lines(&self, max: usize) -> std::ops::Range<usize> {
+        let max = max.max(1);
+        let total = self.lines();
+        let caret_line = self.text[..self.caret].matches('\n').count();
+        let mut top = self.top.get().min(total.saturating_sub(max));
+        if caret_line < top {
+            top = caret_line;
+        } else if caret_line >= top + max {
+            top = caret_line + 1 - max;
+        }
+        self.top.set(top);
+        top..(top + max).min(total)
     }
 
     /// The text without the prompt keeping it, for sending.
@@ -550,6 +570,29 @@ mod tests {
         let mut prompt = Prompt::default();
         prompt.insert(text);
         prompt
+    }
+
+    #[test]
+    fn a_long_prompt_keeps_the_caret_line_in_view() {
+        let mut prompt = typed("1\n2\n3\n4\n5\n6\n7\n8");
+        // At the end: the last five lines.
+        assert_eq!(prompt.visible_lines(5), 3..8);
+        // Up within the window: it keeps still.
+        prompt.vertical(false);
+        prompt.vertical(false);
+        assert_eq!(prompt.visible_lines(5), 3..8);
+        // Up past its top: it scrolls just enough.
+        for _ in 0..3 {
+            prompt.vertical(false);
+        }
+        assert_eq!(prompt.visible_lines(5), 2..7);
+        // To the first line, then back down: shown each time.
+        while prompt.vertical(false) {}
+        assert_eq!(prompt.visible_lines(5), 0..5);
+        while prompt.vertical(true) {}
+        assert_eq!(prompt.visible_lines(5), 3..8);
+        // Short prompts show every line.
+        assert_eq!(typed("one\ntwo").visible_lines(5), 0..2);
     }
 
     fn keys(prompt: &mut Prompt, keys: &[&str]) {
