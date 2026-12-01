@@ -7441,7 +7441,9 @@ fn an_upgrade_preserves_a_queued_undo_with_a_verified_legacy_placement() {
     db.execute_batch(
         "UPDATE server_outbox SET reverses = 0 WHERE action_id IS NULL;
          UPDATE server_outbox SET move_recovery_end = target_uidnext WHERE state = 'done';
-         ALTER TABLE server_outbox DROP COLUMN move_placement_verified;",
+         ALTER TABLE server_outbox DROP COLUMN move_placement_verified;
+         ALTER TABLE server_outbox DROP COLUMN notice_subject;
+         ALTER TABLE server_outbox DROP COLUMN notice_dismissed;",
     )
     .unwrap();
     // Main before this PR (89ceefad) wrote a concrete UID for the reverse,
