@@ -5645,6 +5645,8 @@ fn server_draft_recovers_a_crash_before_cleanup_and_a_lost_append_reply() {
 
 #[test]
 fn server_draft_write_back_off_and_cleanup_without_uidplus() {
+    use crate::compose::{DraftSaveStatus, SaveReceipt};
+
     let dir = tempfile::tempdir().unwrap();
     let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
     let hub = draft_hub(&dir.path().join("drafts"), &fx);
@@ -5654,6 +5656,17 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
         set_draft_body(&hub, body.into());
         hub.note_hidden("draft-test");
         wait_for_draft(&hub);
+    };
+    let status = || {
+        let Some(SaveReceipt::Server(digest)) = hub
+            .with_session("draft-test", |session| session.save_receipt())
+            .flatten()
+        else {
+            panic!("missing save receipt");
+        };
+        fx.store
+            .server_draft_save_status(&fx.account.id, "draft-test", &digest)
+            .unwrap()
     };
     fx.server.writes.lock().unwrap().uidplus = false;
     fx.store.set_write_back(&fx.account.id, false).unwrap();
@@ -5682,6 +5695,10 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
         DropReason::DraftAppendUnavailable
     );
     assert_eq!(draft_appends(&fx), 0);
+    assert_eq!(status(), Some(DraftSaveStatus::Local));
+    queue("Still local");
+    assert!(fx.replay_as_window().dropped.is_empty());
+    assert_eq!(status(), Some(DraftSaveStatus::Local));
 
     fx.server.writes.lock().unwrap().uidplus = true;
     queue("First server copy");
@@ -5693,6 +5710,7 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
     let report = fx.replay_as_window();
     assert_eq!(report.dropped[0].reason, DropReason::DraftAppendUnavailable);
     assert!(!report.draft_copy_placed);
+    assert_eq!(status(), Some(DraftSaveStatus::Local));
     assert_eq!(draft_appends(&fx), 0);
 
     fx.store
@@ -5714,6 +5732,28 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
     );
     fx.sync();
     assert!(fx.subjects(SERVER_DRAFTS).contains(&"Weekly notes".into()));
+    fx.store.undo(&fx.account.id).unwrap();
+    fx.sync();
+    assert!(!fx.subjects(SERVER_DRAFTS).contains(&"Weekly notes".into()));
+    let local = fx.store.unsent_compose_drafts(&fx.account.id).unwrap();
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].subject, "Weekly notes");
+    assert_eq!(local[0].body.trim(), "Updated");
+    assert_eq!(
+        crate::outbox::drafts::local_id(
+            fx.store.connection(),
+            &fx.account.id,
+            &crate::outbox::drafts::Copy {
+                mailbox: SERVER_DRAFTS.into(),
+                validity: 64,
+                uid: 1
+            },
+        )
+        .unwrap()
+        .as_deref(),
+        Some("draft-test")
+    );
+    assert_eq!(fx.replay().sent, 0);
 }
 
 #[test]

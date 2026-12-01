@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS write_back_accounts (
     -- 1 once the user was told the corresponding capability is missing.
     move_missing INTEGER NOT NULL DEFAULT 0,
     uidplus_missing INTEGER NOT NULL DEFAULT 0,
+    draft_uid_expunge_missing INTEGER NOT NULL DEFAULT 0,
     -- NULL until a sync or write session has observed the capability.
     uidplus INTEGER
 ) WITHOUT ROWID;
@@ -167,6 +168,11 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     (
         "write_back_accounts",
         "uidplus_missing",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "write_back_accounts",
+        "draft_uid_expunge_missing",
         "INTEGER NOT NULL DEFAULT 0",
     ),
     ("write_back_accounts", "uidplus", "INTEGER"),
@@ -567,7 +573,8 @@ pub(crate) fn hold_for_endpoint_change(
     )?;
     conn.execute(
         "UPDATE write_back_accounts SET generation = generation + 1, uidplus = NULL,
-             move_missing = 0, uidplus_missing = 0 WHERE account_id = ?1",
+             move_missing = 0, uidplus_missing = 0, draft_uid_expunge_missing = 0
+         WHERE account_id = ?1",
         [account_id.as_str()],
     )?;
     Ok(())
@@ -882,13 +889,15 @@ pub(crate) fn observe_uidplus(
     conn: &Connection,
     account: &AccountId,
     advertised: bool,
+    has_uid_expunge: bool,
 ) -> Result<()> {
     conn.execute(
         "INSERT INTO write_back_accounts (account_id, enabled, uidplus) VALUES (?1, 0, ?2)
          ON CONFLICT(account_id) DO UPDATE SET uidplus = excluded.uidplus,
-             uidplus_missing = CASE WHEN excluded.uidplus THEN 0 ELSE uidplus_missing END
-         WHERE uidplus IS NOT excluded.uidplus",
-        params![account.as_str(), advertised],
+             uidplus_missing = CASE WHEN excluded.uidplus THEN 0 ELSE uidplus_missing END,
+             draft_uid_expunge_missing = CASE WHEN ?3 THEN 0 ELSE draft_uid_expunge_missing END
+         WHERE uidplus IS NOT excluded.uidplus OR (?3 AND draft_uid_expunge_missing)",
+        params![account.as_str(), advertised, has_uid_expunge],
     )?;
     Ok(())
 }
@@ -1847,7 +1856,7 @@ pub(crate) fn finish_expunge(
 
 /// `report` as the status line should have it. These notices are said only once:
 ///
-/// - missing MOVE or UIDPLUS: recorded as told when they appear;
+/// - missing write capabilities: recorded as told when they appear;
 /// - server copies left in place ([`take_abandoned`]): taken only by a
 ///   report with nothing else to say, so they can wait for the next pass.
 pub(crate) fn report_for_status(
@@ -1855,7 +1864,11 @@ pub(crate) fn report_for_status(
     account_id: &AccountId,
     mut report: ReplayReport,
 ) -> Result<ReplayReport> {
-    for capability in [Capability::Move, Capability::UidPlus] {
+    for capability in [
+        Capability::Move,
+        Capability::UidPlus,
+        Capability::DraftUidExpunge,
+    ] {
         let reason = capability.drop_reason();
         if report
             .dropped
@@ -1876,6 +1889,7 @@ pub(crate) fn report_for_status(
 pub(crate) enum Capability {
     Move,
     UidPlus,
+    DraftUidExpunge,
 }
 
 impl Capability {
@@ -1883,6 +1897,7 @@ impl Capability {
         match self {
             Self::Move => DropReason::NoMove,
             Self::UidPlus => DropReason::NoUidPlus,
+            Self::DraftUidExpunge => DropReason::DraftAppendUnavailable,
         }
     }
 }
@@ -1900,6 +1915,7 @@ pub(crate) fn note_capability_missing(
     let column = match capability {
         Capability::Move => "move_missing",
         Capability::UidPlus => "uidplus_missing",
+        Capability::DraftUidExpunge => "draft_uid_expunge_missing",
     };
     let changed = tx.execute(
         &format!(
@@ -2107,7 +2123,7 @@ pub(crate) fn settle(
                 return Ok(Settled::Recovering);
             }
             if draft_cleanup {
-                drafts::abandon_cleanup(store, &tx, account_id, entry)?;
+                drafts::abandon_cleanup(store, &tx, account_id, entry, error)?;
             }
             tx.execute(
                 "UPDATE server_outbox

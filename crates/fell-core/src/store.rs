@@ -1097,7 +1097,7 @@ impl Store {
             .collect();
         let mut tx = self.begin_sync_write()?;
         if let Some(uidplus) = delta.uidplus {
-            crate::outbox::observe_uidplus(&tx, account_id, uidplus)?;
+            crate::outbox::observe_uidplus(&tx, account_id, uidplus, uidplus)?;
         }
         let mut merge_roles = MergeRoles::new(delta.roles.as_ref());
         let bridge = (!delta.flags.is_empty() || !delta.links.is_empty())

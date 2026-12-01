@@ -483,6 +483,7 @@ impl Pass<'_> {
             self.store.connection(),
             self.account_id,
             session.has_uidplus(),
+            session.has_uid_expunge(),
         )?;
         if has_move {
             outbox::note_capability_missing(self.store, self.account_id, Capability::Move, false)?;
@@ -707,7 +708,7 @@ impl Pass<'_> {
         }
         if !session.has_uid_expunge() {
             return Err(Stop::DraftCleanupBlocked(
-                "Server cannot remove a single draft copy".into(),
+                drafts::DRAFT_DELETE_UNAVAILABLE.into(),
             ));
         }
         let uid = copy.uid;
@@ -807,7 +808,7 @@ impl Pass<'_> {
         };
         if draft && !session.has_uid_expunge() {
             return Err(Stop::DraftAppendUnavailable(
-                "Server cannot replace a single draft copy".into(),
+                drafts::DRAFT_APPEND_UNAVAILABLE.into(),
             ));
         }
         // Never send without a bound that recovery can use if the reply is lost.

@@ -6,6 +6,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{OutboxEntry, Settled, enabled, generation, now_unix};
 use crate::{AccountId, FolderRole, MessageId, Result, Store};
 
+pub(crate) const DRAFT_APPEND_UNAVAILABLE: &str = "server cannot replace a single draft copy";
+pub(crate) const DRAFT_DELETE_UNAVAILABLE: &str = "server cannot remove a single draft copy";
+
 pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS server_draft_copies (
@@ -86,10 +89,11 @@ pub(crate) fn save_status(
     let conn = store.connection();
     let (state, confirmed, replacing_failure): (Option<String>, bool, bool) = conn
         .prepare_cached(
-            "SELECT (SELECT CASE WHEN o.state = 'pending' AND o.placed_uid IS NOT NULL THEN 'placed'
+            "SELECT (SELECT CASE WHEN o.state = 'dropped' AND o.error = ?7 THEN 'local'
+                                 WHEN o.state = 'pending' AND o.placed_uid IS NOT NULL THEN 'placed'
                                  WHEN o.state = 'pending' AND (o.error != '' OR
                                     (SELECT (p.state = 'pending' AND p.sent AND p.placed_uid IS NULL)
-                                            OR p.state = 'dropped'
+                                            OR (p.state = 'dropped' AND p.error != ?7)
                                      FROM server_outbox p
                                      WHERE p.account_id = o.account_id AND p.draft_id = o.draft_id
                                        AND p.generation = o.generation AND p.kind = 'append_draft'
@@ -102,7 +106,7 @@ pub(crate) fn save_status(
                     ORDER BY o.id DESC LIMIT 1),
                 EXISTS (SELECT 1 FROM server_draft_copies
                     WHERE account_id = ?1 AND draft_id = ?2 AND digest = ?3),
-                ?6 AND COALESCE((SELECT o.state = 'dropped' AND o.draft_digest != ?3
+                ?6 AND COALESCE((SELECT o.state = 'dropped' AND o.error != ?7 AND o.draft_digest != ?3
                     FROM server_outbox o WHERE o.account_id = ?1 AND o.draft_id = ?2
                     AND o.kind = 'append_draft' AND o.generation = ?4
                     ORDER BY o.id DESC LIMIT 1), 0)",
@@ -110,12 +114,13 @@ pub(crate) fn save_status(
         .query_row(
             params![
                 account.as_str(), draft, digest, generation(conn, account)?,
-                now_unix() - SAVE_LATE_SECONDS, show_replacement,
+                now_unix() - SAVE_LATE_SECONDS, show_replacement, DRAFT_APPEND_UNAVAILABLE,
             ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
     Ok(match state.as_deref() {
         _ if confirmed => Some(DraftSaveStatus::Server),
+        Some("local") => Some(DraftSaveStatus::Local),
         Some("placed") => Some(DraftSaveStatus::Server),
         Some("dropped") => Some(DraftSaveStatus::ServerFailed),
         Some("retrying") => Some(DraftSaveStatus::ServerRetrying),
@@ -264,6 +269,10 @@ pub(crate) fn discard(
     if enabled(conn, account)? {
         return queue_delete_for(conn, account, draft, Some(action));
     }
+    discard_copy(conn, account, draft, action)
+}
+
+fn discard_copy(conn: &Connection, account: &AccountId, draft: &str, action: i64) -> Result<()> {
     conn.execute(
         "INSERT INTO discarded_server_draft_copies
             (account_id, action_id, draft_id, mailbox, uidvalidity, uid, digest, message_id)
@@ -507,12 +516,20 @@ pub(super) fn abandon_cleanup(
     tx: &Connection,
     account: &AccountId,
     entry: &OutboxEntry,
+    error: &str,
 ) -> Result<()> {
-    let draft: String = tx.query_row(
-        "SELECT draft_id FROM server_outbox WHERE id = ?1",
+    let (draft, action, sent): (String, Option<i64>, bool) = tx.query_row(
+        "SELECT draft_id, action_id, sent FROM server_outbox WHERE id = ?1",
         [entry.id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
+    if entry.kind == super::OutboxKind::DeleteDraft
+        && error == DRAFT_DELETE_UNAVAILABLE
+        && !sent
+        && let Some(action) = action
+    {
+        return discard_copy(tx, account, &draft, action);
+    }
     release_copy(tx, account, &draft)?;
     promote_placed(store, tx, entry)
 }

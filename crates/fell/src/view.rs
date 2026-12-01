@@ -1737,9 +1737,16 @@ impl Inbox {
                                 });
                                 let draft_failed = dropped.iter().any(|write| {
                                     write.kind == OutboxKind::AppendDraft
-                                        && write.reason != DropReason::DraftCleanup
+                                        && !matches!(
+                                            write.reason,
+                                            DropReason::DraftCleanup
+                                                | DropReason::DraftAppendUnavailable
+                                        )
                                 });
-                                if (draft_copy_placed || draft_append_delayed || draft_failed)
+                                if (draft_copy_placed
+                                    || draft_append_delayed
+                                    || draft_failed
+                                    || draft_append_unavailable)
                                     && inbox.session.in_drafts()
                                 {
                                     inbox.request_threads(ReadIntent::default(), cx);
