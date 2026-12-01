@@ -378,18 +378,22 @@ pub fn save_choice(path: &Path, id: &str) -> Result<Config, Problem> {
 /// keeping comments and every other setting. Returns the config without one.
 pub fn clear_choice(path: &Path) -> Result<Config, Problem> {
     let file = file::LockedFile::open(path, file::WriteAccess::OwnerOnly)?;
-    let document = document(file.text()?.unwrap_or_default())?;
-    let mut config = parse_config(&document)?;
-    if config.selected.is_none() {
-        return Ok(config);
+    let text = file.text()?.unwrap_or_default();
+    // The choice goes first and the rest is checked after, so a choice that
+    // is itself the mistake (`harness = 42`) can still be cleared. A file
+    // that's still wrong without it is left as it was.
+    let mut edited = document(text)?.into_mut();
+    let removed = edited
+        .get_mut("panel")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|panel| panel.remove("harness"))
+        .is_some();
+    let new_text = edited.to_string();
+    let config = parse_config(&document(&new_text)?)?;
+    if removed {
+        file.write(&new_text)
+            .map_err(|error| Problem::Save(error.to_string()))?;
     }
-    let mut document = document.into_mut();
-    if let Some(panel) = document.get_mut("panel").and_then(Item::as_table_like_mut) {
-        panel.remove("harness");
-    }
-    file.write(&document.to_string())
-        .map_err(|error| Problem::Save(error.to_string()))?;
-    config.selected = None;
     Ok(config)
 }
 
@@ -722,6 +726,29 @@ args = ["--acp", "one argument with spaces"]
         // Nothing saved: clearing again changes nothing.
         clear_choice(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn a_choice_that_is_itself_the_mistake_can_be_cleared() {
+        let root = TempDir::new().unwrap();
+        let config = root.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let path = config.join("agents.toml");
+        fs::write(&path, "[panel]\nharness = 42\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read(&path).is_err());
+        assert_eq!(clear_choice(&path).unwrap().selected(), None);
+        assert_eq!(read(&path).unwrap().selected(), None);
+        // Then a preset can be chosen.
+        assert_eq!(
+            save_choice(&path, "codex").unwrap().selected(),
+            Some("codex")
+        );
+        // A file still wrong without the choice is left alone.
+        let broken = "[panel]\nharness = 42\n\n[harness.x]\nfoo = 1\n";
+        fs::write(&path, broken).unwrap();
+        assert!(clear_choice(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
     }
 
     #[test]

@@ -138,6 +138,8 @@ pub(super) struct AgentView {
     choices: Vec<Choice>,
     harness: Option<Harness>,
     launching: bool,
+    /// "Choose another" is clearing the saved choice.
+    choosing: bool,
     stderr_open: bool,
     grants: HashMap<(String, String), AgentGrant>,
     /// Where each clickable card was painted and since when, for click
@@ -169,6 +171,7 @@ impl Default for AgentView {
             choices: Vec::new(),
             harness: None,
             launching: false,
+            choosing: false,
             stderr_open: false,
             grants: HashMap::new(),
             rest: Rest::default(),
@@ -361,6 +364,12 @@ impl Inbox {
         );
         if event.is_held && on_card && matches!(&key, Key::Enter { .. } | Key::Text(_)) {
             return true;
+        }
+        // `Ctrl-c` copies a selection: bring a visual block's cached text up
+        // to date first, as the reader's own copy does, so a selection made
+        // just before the key isn't missed and the turn stopped instead.
+        if matches!(key, Key::Ctrl('c')) {
+            self.reader_selection.refresh_block(window);
         }
         let context = self.agent_context();
         match self.session.agent_panel.key(key, &context, Instant::now()) {
@@ -585,6 +594,7 @@ impl Inbox {
     /// says why the choice stays.
     fn choose_another(&mut self, cx: &mut Context<Self>) {
         self.agent.harness = None;
+        self.agent.choosing = true;
         let task = cx.background_executor().spawn(async move {
             let Some(path) = agent_config::path() else {
                 return (agent_config::choices(&Default::default()), None);
@@ -600,6 +610,7 @@ impl Inbox {
         cx.spawn(async move |this, cx| {
             let (choices, problem) = task.await;
             let _ = this.update(cx, |inbox, cx| {
+                inbox.agent.choosing = false;
                 inbox.agent.choices = choices;
                 if let Some(problem) = problem {
                     inbox.session.show_toast(problem, true);
@@ -645,7 +656,9 @@ impl Inbox {
 
     /// Work out the account's harness off the UI thread, then launch it.
     pub(super) fn start_agent(&mut self, cx: &mut Context<Self>) {
-        if self.agent.launching {
+        // While "Choose another" clears the saved choice, the harness list
+        // is what shows; planning now could read the old choice back.
+        if self.agent.launching || self.agent.choosing {
             return;
         }
         self.agent.launching = true;
@@ -659,23 +672,33 @@ impl Inbox {
                     .update(cx, |inbox, _| {
                         let account = inbox.account_id.clone();
                         let agent = harness.id.clone();
-                        inbox.store.call(move |store| {
+                        let looked_up = account.clone();
+                        let reply = inbox.store.call(move |store| {
                             Ok::<_, fell_core::Error>((
                                 store.agent_grant(&account, &agent)?,
                                 account,
                                 agent,
                             ))
-                        })
+                        });
+                        (looked_up, reply)
                     })
                     .ok(),
                 _ => None,
             };
-            let grant = match reply {
-                Some(reply) => reply.await.ok().and_then(Result::ok),
-                None => None,
+            let (looked_up, grant) = match reply {
+                Some((looked_up, reply)) => {
+                    (Some(looked_up), reply.await.ok().and_then(Result::ok))
+                }
+                None => (None, None),
             };
             let _ = this.update(cx, |inbox, cx| {
                 inbox.agent.launching = false;
+                // The account changed while the grant was read (a mailbox
+                // still opening): plan again for the account now showing.
+                if looked_up.is_some_and(|account| account != inbox.account_id) {
+                    inbox.start_agent(cx);
+                    return;
+                }
                 if let Some((grant, account, agent)) = grant {
                     inbox
                         .agent
