@@ -6337,10 +6337,11 @@ fn clickable_source_line(
     let layout = text.layout().clone();
     let click_layout = layout.clone();
     let scroll_layout = layout.clone();
+    let source_height = paint.line_height();
     let scroll_to_caret = caret.filter(|_| paint.follow_caret).map(|at| {
         gpui::canvas(
             move |bounds, window, _| {
-                let line_height = scroll_layout.line_height().max(px(1.));
+                let line_height = scroll_layout.line_height().max(source_height);
                 let mut origin = scroll_layout
                     .position_for_index(at)
                     .unwrap_or(bounds.origin);
@@ -10925,7 +10926,7 @@ mod tests {
     }
 
     /// A key as the window delivers it: what it types, when it types.
-    fn key(
+    pub(super) fn key(
         view: &mut super::ComposeView,
         stroke: &str,
         cx: &mut gpui::Context<super::ComposeView>,
@@ -11161,7 +11162,7 @@ mod tests {
         assert_eq!(super::palette_action("pr"), Some("preview"));
     }
 
-    fn compose_review_fixture(
+    pub(super) fn compose_review_fixture(
         body: &str,
     ) -> (
         tempfile::TempDir,
