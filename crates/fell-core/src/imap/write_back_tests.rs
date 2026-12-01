@@ -7454,3 +7454,51 @@ fn server_draft_open_reports_the_loopback_login_failure() {
     assert_eq!(notice, "Couldn't open draft · login rejected");
     assert!(fx.copy_recorded(SERVER_DRAFTS, 1));
 }
+#[test]
+fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let mut fx = Fixture::with_store(Store::open(&path).unwrap());
+    let config = fx.account_config();
+    let account = &fx.account.id;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+    assert_eq!(
+        fx.store.write_back_status(account).unwrap(),
+        Default::default()
+    );
+
+    fx.server.writes.lock().unwrap().close_on_login = true;
+    fx.clear_commands();
+    assert!(config.replay_outbox(&fx.store).is_err());
+    assert!(fx.commands().iter().any(|cmd| cmd.contains(" LOGIN ")));
+    assert_eq!(fx.store.write_back_status(account).unwrap().retrying, 1);
+    assert_eq!(fx.on_server("INBOX").len(), 2);
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+
+    assert_eq!(fx.store.write_back_status(account).unwrap().retrying, 1);
+    fx.server.writes.lock().unwrap().close_on_login = false;
+    fx.server.state.lock().unwrap().mailboxes[0].uidvalidity += 1;
+    assert_eq!(
+        fx.replay_as_window().dropped[0].reason,
+        DropReason::FolderReset
+    );
+    let status = fx.store.write_back_status(account).unwrap();
+    assert_eq!((status.retrying, status.dropped), (0, 1));
+    assert_eq!(
+        status.latest_drop.as_ref().unwrap().reason,
+        DropReason::FolderReset
+    );
+    assert_eq!(fx.on_server("INBOX").len(), 2);
+
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert_eq!(fx.replay_as_window(), Default::default());
+    assert_eq!(fx.store.write_back_status(account).unwrap(), status);
+    fx.store.acknowledge_write_back(account).unwrap();
+    assert_eq!(
+        fx.store.write_back_status(account).unwrap(),
+        Default::default()
+    );
+}

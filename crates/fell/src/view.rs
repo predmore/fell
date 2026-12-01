@@ -705,6 +705,33 @@ fn write_back_notice(
 
 const DRAFT_APPEND_UNAVAILABLE: &str = "This server can’t replace individual drafts";
 
+fn persistent_write_back_notice(
+    session: &Session,
+    status: &fell_core::WriteBackStatus,
+) -> Option<crate::model::Toast> {
+    let mut parts = Vec::new();
+    match status.retrying {
+        0 => {}
+        1 => parts.push("1 server change retrying".into()),
+        count => parts.push(format!("{count} server changes retrying")),
+    }
+    match (&status.latest_drop, status.dropped) {
+        (Some(write), 1) => parts.push(match (write.kind, write.reason) {
+            (OutboxKind::AppendSent, _) => "Sent · server copy unconfirmed".into(),
+            (_, DropReason::DraftCleanup) => "An older draft copy may still be in Drafts".into(),
+            (_, DropReason::DraftAppendUnavailable) => DRAFT_APPEND_UNAVAILABLE.into(),
+            (OutboxKind::AppendDraft | OutboxKind::DeleteDraft, _) => {
+                "Draft changes failed to sync".into()
+            }
+            (_, DropReason::FlagConflict) => "Another client changed the same flag".into(),
+            _ => write_back_notice(session, std::slice::from_ref(write), false),
+        }),
+        (_, count) if count > 1 => parts.push(format!("{count} server changes failed to sync")),
+        _ => {}
+    }
+    (!parts.is_empty()).then(|| crate::model::Toast::plain(parts.join(" · "), true))
+}
+
 fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> String {
     let folder = session.folder_text(&write.source_folder);
     if write.kind != OutboxKind::Move {
@@ -727,7 +754,9 @@ fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> Str
         DropReason::FolderReset => {
             format!("{folder} was reset on the server; {messages} moved only in Fell")
         }
-        DropReason::Refused => format!("The server refused to move {messages}"),
+        DropReason::Refused | DropReason::FlagConflict => {
+            format!("The server refused to move {messages}")
+        }
         DropReason::NotFound => format!("{messages} not found in {folder} on the server"),
         DropReason::NoMove => "This server can't move mail; archive stays in Fell".to_string(),
         DropReason::NoUidPlus
@@ -1658,6 +1687,12 @@ impl Inbox {
                     .update(cx, |inbox, cx| {
                         let kind = match event {
                             SyncEvent::Status(kind) => kind,
+                            SyncEvent::WriteBackStatus(status) => {
+                                inbox.session.write_back_notice =
+                                    persistent_write_back_notice(&inbox.session, &status);
+                                cx.notify();
+                                return;
+                            }
                             SyncEvent::HeldChanges(count) => {
                                 if count > inbox.held_changes {
                                     use crate::model::settings::{Page, Section};
@@ -6112,6 +6147,11 @@ impl Inbox {
             && let Some((ids, server_expunge)) = self.session.take_purge()
         {
             self.remove_threads(ids, Removal::Purge { server_expunge }, cx);
+        }
+        if step.dismiss_write_back
+            && let Some(sync) = &self.sync
+        {
+            sync.dismiss_write_back_notices();
         }
         if let Some(file) = step.open_diagnostic {
             self.open_diagnostic(file, cx);

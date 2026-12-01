@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS write_back_accounts (
     uidplus_missing INTEGER NOT NULL DEFAULT 0,
     draft_uid_expunge_missing INTEGER NOT NULL DEFAULT 0,
     -- NULL until a sync or write session has observed the capability.
-    uidplus INTEGER
+    uidplus INTEGER,
+    replay_interrupted INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS server_outbox (
@@ -95,6 +96,7 @@ CREATE TABLE IF NOT EXISTS server_outbox (
     attempts INTEGER NOT NULL DEFAULT 0,
     retry_unix INTEGER NOT NULL DEFAULT 0,
     error TEXT NOT NULL DEFAULT '',
+    notice_reason TEXT,
     created_unix INTEGER NOT NULL,
     settled_unix INTEGER,
     -- write_back_accounts.generation when the row was queued.
@@ -168,6 +170,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     (
         "write_back_accounts",
         "uidplus_missing",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    ("server_outbox", "notice_reason", "TEXT"),
+    (
+        "write_back_accounts",
+        "replay_interrupted",
         "INTEGER NOT NULL DEFAULT 0",
     ),
     (
@@ -420,6 +428,8 @@ pub enum DropReason {
     FolderReset,
     /// The server kept refusing the move.
     Refused,
+    /// Another client changed the same flag after the local action.
+    FlagConflict,
     /// The result of a Sent APPEND could not be verified.
     UnconfirmedAppend,
     /// The destination copy of a possibly applied MOVE could not be verified.
@@ -450,6 +460,52 @@ pub enum DropReason {
     /// An earlier build copied the message to the target on a server
     /// without MOVE and never expunged the source copy. Fell leaves it.
     Abandoned,
+}
+
+// Stored codes must stay stable across releases. Keeping the mapping here
+// also keeps IMAP response text out of persistent user-facing notices.
+impl DropReason {
+    const CODES: &[(Self, &str)] = &[
+        (Self::FolderReset, "folder-reset"),
+        (Self::Refused, "refused"),
+        (Self::FlagConflict, "flag-conflict"),
+        (Self::UnconfirmedAppend, "append-unconfirmed"),
+        (Self::UnconfirmedMove, "move-unconfirmed"),
+        (Self::MoveRestored, "move-restored"),
+        (Self::MoveSourceGone, "move-source-gone"),
+        (Self::UnconfirmedReverse, "reverse-unconfirmed"),
+        (Self::DraftCleanup, "draft-copy-kept"),
+        (Self::NotFound, "copy-not-found"),
+        (Self::NoMove, "move-unavailable"),
+        (Self::NoUidPlus, "expunge-unavailable"),
+        (Self::ServerCopyKept, "server-copy-kept"),
+        (Self::TrashCopyUnconfirmed, "trash-copy-unconfirmed"),
+        (Self::TrashMarkNotCleared, "trash-mark-not-cleared"),
+        (Self::Abandoned, "abandoned"),
+    ];
+
+    pub(crate) fn code(self) -> &'static str {
+        Self::CODES
+            .iter()
+            .find(|(reason, _)| *reason == self)
+            .unwrap()
+            .1
+    }
+
+    fn from_code(code: &str) -> Self {
+        Self::CODES
+            .iter()
+            .find(|(_, name)| *name == code)
+            .map_or(Self::Refused, |(reason, _)| *reason)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteBackStatus {
+    pub retrying: usize,
+    pub dropped: usize,
+    /// The latest retained outcome, even after a process restart.
+    pub latest_drop: Option<DroppedWrite>,
 }
 
 const ENTRY_COLS: &str = "id, kind, state, action_id, message_id, source_folder, source_mailbox,
@@ -500,6 +556,72 @@ impl Store {
         Ok(entries)
     }
 
+    /// Write-back failures visible to the window, without raw server text.
+    pub fn write_back_status(&self, account: &AccountId) -> Result<WriteBackStatus> {
+        let conn = self.connection();
+        let retrying = conn.query_row(
+            "SELECT count(*)
+             FROM server_outbox AS pending
+             JOIN write_back_accounts AS wb ON wb.account_id = pending.account_id
+             WHERE pending.account_id = ?1 AND pending.state = 'pending'
+               AND (kind = 'unflag_trash' OR (wb.enabled AND pending.generation = wb.generation))
+               AND (pending.error != '' OR wb.replay_interrupted)",
+            [account.as_str()],
+            |row| row.get::<_, i64>(0).map(|count| count as usize),
+        )?;
+        let dropped = conn.query_row(
+            "SELECT count(*) FROM server_outbox
+             WHERE account_id = ?1 AND notice_reason IS NOT NULL",
+            [account.as_str()],
+            |row| row.get::<_, i64>(0).map(|count| count as usize),
+        )?;
+        let latest = conn
+            .query_row(
+                "SELECT kind, source_folder, target_folder, notice_reason FROM server_outbox
+             WHERE account_id = ?1 AND notice_reason IS NOT NULL
+             ORDER BY settled_unix DESC, id DESC LIMIT 1",
+                [account.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let latest_drop = latest
+            .map(|(kind, source_folder, target_folder, code)| {
+                let reason = DropReason::from_code(&code);
+                let mut kind = OutboxKind::parse(&kind)?;
+                if kind == OutboxKind::UnflagTrash || reason == DropReason::TrashCopyUnconfirmed {
+                    kind = OutboxKind::Expunge;
+                }
+                Ok::<_, Error>(DroppedWrite {
+                    kind,
+                    source_folder,
+                    target_folder,
+                    reason,
+                })
+            })
+            .transpose()?;
+        Ok(WriteBackStatus {
+            retrying,
+            dropped,
+            latest_drop,
+        })
+    }
+
+    pub fn acknowledge_write_back(&self, account: &AccountId) -> Result<()> {
+        self.connection().execute(
+            "UPDATE server_outbox SET notice_reason = NULL
+             WHERE account_id = ?1 AND notice_reason IS NOT NULL",
+            [account.as_str()],
+        )?;
+        Ok(())
+    }
+
     pub fn outbox_state(&self, account_id: &AccountId, id: i64) -> Result<Option<OutboxState>> {
         self.connection()
             .prepare_cached("SELECT state FROM server_outbox WHERE account_id = ?1 AND id = ?2")?
@@ -511,6 +633,20 @@ impl Store {
             .map(OutboxState::parse)
             .transpose()
     }
+}
+
+pub(crate) fn record_replay_interruption(
+    store: &Store,
+    account: &AccountId,
+    saved_generation: i64,
+    interrupted: bool,
+) -> Result<()> {
+    store.connection().execute(
+        "UPDATE write_back_accounts SET replay_interrupted = ?3
+         WHERE account_id = ?1 AND generation = ?2 AND replay_interrupted != ?3",
+        params![account.as_str(), saved_generation, interrupted],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn set_write_back_on(
@@ -527,7 +663,7 @@ pub(crate) fn set_write_back_on(
     if !enabled {
         if was_on {
             conn.execute(
-                "UPDATE write_back_accounts SET generation = generation + 1
+                "UPDATE write_back_accounts SET generation = generation + 1, replay_interrupted = 0
                  WHERE account_id = ?1",
                 params![account_id.as_str()],
             )?;
@@ -572,7 +708,7 @@ pub(crate) fn hold_for_endpoint_change(
         params![account_id.as_str(), endpoint, server],
     )?;
     conn.execute(
-        "UPDATE write_back_accounts SET generation = generation + 1, uidplus = NULL,
+        "UPDATE write_back_accounts SET generation = generation + 1, uidplus = NULL, replay_interrupted = 0,
              move_missing = 0, uidplus_missing = 0, draft_uid_expunge_missing = 0
          WHERE account_id = ?1",
         [account_id.as_str()],
@@ -630,7 +766,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
 }
 
 /// The account's write-back generation: rows from any other are never sent.
-fn generation(conn: &Connection, account_id: &AccountId) -> Result<i64> {
+pub(crate) fn generation(conn: &Connection, account_id: &AccountId) -> Result<i64> {
     let generation: Option<i64> = conn
         .query_row(
             "SELECT generation FROM write_back_accounts WHERE account_id = ?1",
@@ -1789,6 +1925,7 @@ pub(crate) fn retry_trash(
     error: &str,
     last: bool,
     cleanup_pending: bool,
+    reason: DropReason,
 ) -> Result<Option<OutboxState>> {
     let state: Option<String> = store.connection().query_row(
         "UPDATE server_outbox
@@ -1796,16 +1933,22 @@ pub(crate) fn retry_trash(
              state = CASE WHEN kind = 'unflag_trash' AND NOT ?6 THEN 'abandoned'
                           WHEN ?4 THEN 'dropped' ELSE state END,
              settled_unix = CASE WHEN ?4 OR (kind = 'unflag_trash' AND NOT ?6) THEN ?5 ELSE NULL END,
-             sent = CASE WHEN ?6 THEN sent ELSE 0 END
+             sent = CASE WHEN ?6 THEN sent ELSE 0 END,
+             notice_reason = CASE WHEN ?4 THEN ?7 ELSE notice_reason END
          WHERE id = ?1 AND kind IN ('expunge', 'unflag_trash') AND state = 'pending'
          RETURNING state",
-        params![id, retry_unix, error, last, now_unix(), cleanup_pending],
+        params![id, retry_unix, error, last, now_unix(), cleanup_pending, reason.code()],
         |row| row.get(0),
     ).optional()?;
     state.as_deref().map(OutboxState::parse).transpose()
 }
 
-pub(crate) fn finish_trash_cleanup(store: &Store, id: i64, kept: bool) -> Result<bool> {
+pub(crate) fn finish_trash_cleanup(
+    store: &Store,
+    id: i64,
+    kept: bool,
+    notice: Option<DropReason>,
+) -> Result<bool> {
     // A cancellation during cleanup turns the remaining notice into an
     // abandoned-row notice, even when replay started with an active expunge.
     Ok(store
@@ -1813,10 +1956,11 @@ pub(crate) fn finish_trash_cleanup(store: &Store, id: i64, kept: bool) -> Result
         .query_row(
             "UPDATE server_outbox SET
              state = CASE WHEN ?2 AND kind = 'unflag_trash' THEN 'abandoned' ELSE 'dropped' END,
-             settled_unix = ?3, sent = 0, error = 'Trash expunge canceled'
+             settled_unix = ?3, sent = 0, error = 'Trash expunge canceled',
+             notice_reason = ?4
          WHERE id = ?1 AND kind IN ('expunge', 'unflag_trash') AND state = 'pending'
          RETURNING kind = 'expunge'",
-            params![id, kept, now_unix()],
+            params![id, kept, now_unix(), notice.map(DropReason::code)],
             |row| row.get(0),
         )
         .optional()?
@@ -1941,36 +2085,35 @@ pub(crate) fn take_abandoned(store: &Store, account_id: &AccountId) -> Result<Ve
         ),
         account_id,
     )?;
-    tx.execute(
-        "UPDATE server_outbox SET state = 'dropped', sent = 0
-         WHERE account_id = ?1 AND state = 'abandoned'",
-        params![account_id.as_str()],
-    )?;
-    tx.commit()?;
-    Ok(abandoned
-        .into_iter()
-        .map(|entry| {
-            let reason = if entry.trash_purge_action_id.is_some() && entry.sent {
-                DropReason::TrashCopyUnconfirmed
-            } else if matches!(entry.kind, OutboxKind::Expunge | OutboxKind::UnflagTrash)
-                || entry.trash_purge_action_id.is_some()
-            {
-                DropReason::ServerCopyKept
+    let mut notices = Vec::with_capacity(abandoned.len());
+    for entry in abandoned {
+        let reason = if entry.trash_purge_action_id.is_some() && entry.sent {
+            DropReason::TrashCopyUnconfirmed
+        } else if matches!(entry.kind, OutboxKind::Expunge | OutboxKind::UnflagTrash)
+            || entry.trash_purge_action_id.is_some()
+        {
+            DropReason::ServerCopyKept
+        } else {
+            DropReason::Abandoned
+        };
+        tx.execute(
+            "UPDATE server_outbox SET state = 'dropped', sent = 0, notice_reason = ?2
+                 WHERE id = ?1",
+            params![entry.id, reason.code()],
+        )?;
+        notices.push(DroppedWrite {
+            kind: if reason != DropReason::Abandoned {
+                OutboxKind::Expunge
             } else {
-                DropReason::Abandoned
-            };
-            DroppedWrite {
-                kind: if reason != DropReason::Abandoned {
-                    OutboxKind::Expunge
-                } else {
-                    entry.kind
-                },
-                source_folder: entry.source_folder,
-                target_folder: entry.target_folder,
-                reason,
-            }
-        })
-        .collect())
+                entry.kind
+            },
+            source_folder: entry.source_folder,
+            target_folder: entry.target_folder,
+            reason,
+        });
+    }
+    tx.commit()?;
+    Ok(notices)
 }
 
 /// What replay learned about one row.
@@ -1992,6 +2135,7 @@ pub(crate) enum Outcome<'a> {
     },
     Dropped {
         error: &'a str,
+        notice: Option<DropReason>,
         draft_cleanup: bool,
         draft_lookup: Option<(u32, u32)>,
     },
@@ -2109,6 +2253,7 @@ pub(crate) fn settle(
         }
         Outcome::Dropped {
             error,
+            notice,
             draft_cleanup,
             draft_lookup,
         } => {
@@ -2128,9 +2273,19 @@ pub(crate) fn settle(
             tx.execute(
                 "UPDATE server_outbox
                  SET state = 'dropped', append_mime = NULL, error = ?2, settled_unix = ?3,
-                     append_checks = CASE WHEN ?4 THEN 0 ELSE append_checks END
+                     append_checks = CASE WHEN ?4 THEN 0 ELSE append_checks END,
+                     notice_reason = ?5
                  WHERE id = ?1",
-                params![entry.id, error, now, draft_cleanup],
+                params![
+                    entry.id,
+                    error,
+                    now,
+                    draft_cleanup,
+                    (settled != Some(Settled::Retired))
+                        .then_some(notice)
+                        .flatten()
+                        .map(DropReason::code)
+                ],
             )?;
             tx.commit()?;
             return Ok(settled.unwrap_or(Settled::Recorded));
@@ -2328,6 +2483,12 @@ pub(crate) fn give_up_move(
     } else {
         Some(DropReason::UnconfirmedMove)
     };
+    if let Some(reason) = reason {
+        tx.execute(
+            "UPDATE server_outbox SET notice_reason = ?2 WHERE id = ?1",
+            params![entry.id, reason.code()],
+        )?;
+    }
     tx.commit()?;
     Ok(reason)
 }

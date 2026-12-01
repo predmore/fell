@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fell_core::{
     Account, AccountConfig, BackendKind, DroppedWrite, InboxWait, OutboxState, ReaderBodyFetcher,
-    ReplyToBackfill, ReplyToProgress, Store, SyncFailureKind, SyncReport, diagnostic,
+    ReplyToBackfill, ReplyToProgress, Store, SyncFailureKind, SyncReport, WriteBackStatus, diagnostic,
     fetch_missing_bodies, sync_connection_until,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -67,6 +67,7 @@ pub enum SyncEvent {
     /// The permanent-delete confirmation may need to change.
     TrashExpungeAvailability(bool),
     HeldChanges(usize),
+    WriteBackStatus(WriteBackStatus),
     HeldAction {
         result: Result<usize, String>,
         resend: bool,
@@ -128,6 +129,7 @@ enum Ask {
     Sync,
     /// A local edit was queued for the server: send it now, quietly.
     WriteBack,
+    DismissWriteBackNotices,
     HeldChanges {
         resend: bool,
     },
@@ -146,6 +148,10 @@ impl SyncHandle {
     /// Start the next pass now. A pass already running finishes first.
     pub fn sync_now(&self) {
         self.ask(Ask::Sync);
+    }
+
+    pub fn dismiss_write_back_notices(&self) {
+        self.ask(Ask::DismissWriteBackNotices);
     }
 
     pub fn held_changes(&self, resend: bool) {
@@ -304,6 +310,19 @@ fn run(
         }
         true
     };
+    let mut last_write_back_status = WriteBackStatus::default();
+    let mut report_write_back_status = || {
+        let Ok(status) = store.write_back_status(&account.id) else {
+            return true;
+        };
+        if last_write_back_status == status {
+            return true;
+        }
+        last_write_back_status = status.clone();
+        events
+            .unbounded_send(SyncEvent::WriteBackStatus(status))
+            .is_ok()
+    };
     let mut resending = Vec::new();
     loop {
         if stopping() {
@@ -339,6 +358,9 @@ fn run(
             {
                 return;
             }
+        }
+        if !report_write_back_status() {
+            return;
         }
         let mut resent = 0;
         resending.retain(|&id| match store.outbox_state(&account.id, id) {
@@ -474,6 +496,18 @@ fn run(
                 let mut shown = false;
                 for ask in std::iter::once(ask).chain(wake.try_iter()) {
                     shown |= ask == Ask::Sync;
+                    if ask == Ask::DismissWriteBackNotices {
+                        if let Err(error) = store.acknowledge_write_back(&account.id) {
+                            diagnostic!(
+                                WARN,
+                                "Could not dismiss write-back notices",
+                                error = &error as &dyn std::error::Error
+                            );
+                        }
+                        if !report_write_back_status() {
+                            return;
+                        }
+                    }
                     if let Ask::HeldChanges { resend } = ask {
                         let result = if resend {
                             match config.requeue_held_writes(&store) {

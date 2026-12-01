@@ -147,6 +147,7 @@ impl Pass<'_> {
     ) -> Result<(), Stop> {
         let (mailbox, validity, _) = trash_copy(entry)?;
         let owned = entry.owns_trash_mark();
+        let mut reset = false;
         let kept = match self.select(session, mailbox) {
             Ok(Ok(current)) if current == validity => {
                 match self.clear_trash_mark(session, entry, true) {
@@ -156,6 +157,7 @@ impl Pass<'_> {
             }
             Ok(Ok(_)) => {
                 self.note_drop(index, DropReason::FolderReset);
+                reset = true;
                 false
             }
             Ok(Err(message)) => {
@@ -167,7 +169,12 @@ impl Pass<'_> {
             Err(stop) => return Err(stop),
         };
         self.uncleared_trash.remove(&entry.id);
-        let active = outbox::finish_trash_cleanup(self.store, entry.id, kept)?;
+        let notice = if reset {
+            Some(DropReason::FolderReset)
+        } else {
+            unavailable.filter(|_| kept)
+        };
+        let active = outbox::finish_trash_cleanup(self.store, entry.id, kept, notice)?;
         if active
             && kept
             && let Some(reason) = unavailable
@@ -254,6 +261,7 @@ impl Pass<'_> {
             message,
             last,
             cleanup_pending,
+            reason,
         )?;
         if state == Some(outbox::OutboxState::Dropped) {
             self.note_drop(index, reason);

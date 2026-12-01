@@ -1022,6 +1022,7 @@ impl Pass<'_> {
                     None,
                     Outcome::Dropped {
                         error: message,
+                        notice: Some(DropReason::UnconfirmedAppend),
                         draft_cleanup: false,
                         draft_lookup: Some((checks, MAX_APPEND_CHECKS)),
                     },
@@ -1083,6 +1084,7 @@ impl Pass<'_> {
             None,
             Outcome::Dropped {
                 error: message,
+                notice: Some(DropReason::DraftCleanup),
                 draft_cleanup: true,
                 draft_lookup: None,
             },
@@ -1938,7 +1940,7 @@ impl Pass<'_> {
     }
 
     fn drop_row(&mut self, index: usize, reason: DropReason, message: &str) -> Result<(), Stop> {
-        if self.drop_quietly(index, message)? == Settled::Retired {
+        if self.settle_drop(index, message, Some(reason))? == Settled::Retired {
             return Ok(());
         }
         self.note_drop(index, reason);
@@ -1963,6 +1965,15 @@ impl Pass<'_> {
 
     /// Drop the row without a notice: the user has nothing to learn from it.
     fn drop_quietly(&mut self, index: usize, message: &str) -> Result<Settled, Stop> {
+        self.settle_drop(index, message, None)
+    }
+
+    fn settle_drop(
+        &mut self,
+        index: usize,
+        message: &str,
+        notice: Option<DropReason>,
+    ) -> Result<Settled, Stop> {
         let entries = self.entries;
         let entry = &entries[index];
         let settled = outbox::settle(
@@ -1973,6 +1984,7 @@ impl Pass<'_> {
             None,
             Outcome::Dropped {
                 error: message,
+                notice,
                 draft_cleanup: false,
                 draft_lookup: None,
             },
