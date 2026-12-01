@@ -473,6 +473,62 @@ fn bridge_label_edits_reconnect_and_undo_without_touching_other_copies() {
 }
 
 #[test]
+fn bridge_label_removal_waits_for_its_add_across_restart() {
+    let (_dir, path) = write_back_db("bridge-label-dependent-remove");
+    let mut state = state();
+    state.mailboxes.push(mailbox("Labels/Review", "", 80, &[]));
+    let fx = Fixture::with_server_for_backend(
+        Store::open(&path).unwrap(),
+        TestServer::spawn(state),
+        BackendKind::Bridge,
+    );
+    let account = &fx.account.id;
+    let alpha = fx.thread("INBOX", "Alpha");
+    for edit in [
+        crate::LabelChange::Add("Review".into()),
+        crate::LabelChange::Remove("Review".into()),
+    ] {
+        fx.store.label_thread(account, &alpha, edit).unwrap();
+    }
+    fx.server.writes.lock().unwrap().refuse_select_mailbox = Some("INBOX".into());
+    fx.clear_commands();
+    let report = fx.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (0, 2));
+    assert!(report.dropped.is_empty());
+    let rows = fx.store.outbox(account).unwrap();
+    assert_eq!(rows[1].reverses, Some(rows[0].id));
+    assert_eq!((rows[1].state, rows[1].attempts), (OutboxState::Pending, 0));
+    assert!(fx.mutations().is_empty());
+    assert!(fx.on_server("Labels/Review").is_empty());
+
+    let fx = fx.offline_then_restart(&path);
+    fx.server.writes.lock().unwrap().refuse_select_mailbox = None;
+    let report = fx.replay_as_window();
+    assert_eq!(report.waiting, 0);
+    assert!(report.dropped.is_empty());
+    assert!(
+        fx.store
+            .outbox(&fx.account.id)
+            .unwrap()
+            .iter()
+            .all(|row| row.state == OutboxState::Done)
+    );
+    assert_eq!(
+        fx.mutations(),
+        [
+            "UID COPY 1 \"Labels/Review\"",
+            "UID STORE 1 +FLAGS.SILENT (\\Deleted)",
+            "UID EXPUNGE 1",
+        ]
+    );
+    assert!(fx.on_server("Labels/Review").is_empty());
+    assert_eq!(
+        fx.on_server("INBOX"),
+        [(1, "Alpha".into()), (2, "Bravo".into())]
+    );
+}
+
+#[test]
 fn draft_save_replace_and_discard_reconnect_without_touching_other_drafts() {
     use crate::compose::{DraftHub, DraftSession};
 
