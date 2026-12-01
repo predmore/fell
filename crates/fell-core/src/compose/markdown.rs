@@ -1,6 +1,8 @@
 //! Plain markdown is the text the user edits. The same block model is what the
 //! native HTML renderer paints, so a draft and a received message share a path.
 
+use std::ops::Range;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyledDoc {
     pub blocks: Vec<Block>,
@@ -297,6 +299,87 @@ fn unescaped_find(text: &str, marker: &str) -> Option<usize> {
 }
 
 pub fn markdown_to_doc(source: &str) -> StyledDoc {
+    StyledDoc {
+        blocks: markdown_blocks(source, &[], None),
+    }
+}
+
+pub(crate) fn inline_image_paths(source: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    scan_images(source, false, |path, _| {
+        if is_local_image(path) {
+            paths.push(path.to_owned());
+        }
+    });
+    paths
+}
+
+/// Image destinations with exact byte ranges in the editable draft body.
+pub(crate) fn inline_image_destinations(source: &str) -> Vec<(Range<usize>, String)> {
+    let mut destinations = Vec::new();
+    scan_images(source, true, |path, range| {
+        if is_local_image(path) || path.starts_with("cid:") {
+            destinations.push((range, path.to_owned()));
+        }
+    });
+    destinations
+}
+
+struct ImageScan<'a> {
+    track_source: bool,
+    visit: &'a mut dyn FnMut(&str, Range<usize>),
+}
+
+fn scan_images(source: &str, track_source: bool, mut visit: impl FnMut(&str, Range<usize>)) {
+    if source.contains("![") {
+        markdown_blocks(
+            source,
+            &[],
+            Some(&mut ImageScan {
+                track_source,
+                visit: &mut visit,
+            }),
+        );
+    }
+}
+
+/// Offsets of line starts in transformed text and their original byte offsets.
+/// Empty for source already in its original form or when only paths are needed.
+type SourceMap = [(usize, usize)];
+
+fn source_offset(map: &SourceMap, offset: usize) -> usize {
+    let i = map.partition_point(|&(start, _)| start <= offset);
+    if i == 0 {
+        offset
+    } else {
+        let (start, source) = map[i - 1];
+        source + offset - start
+    }
+}
+
+fn parse_block_inlines(
+    text: &str,
+    start: usize,
+    map: &SourceMap,
+    images: Option<&mut ImageScan<'_>>,
+) -> Vec<Inline> {
+    match images {
+        None => parse_inlines(text, 0, &mut |_, _| {}),
+        Some(images) => parse_inlines(text, start, &mut |path, range| {
+            let range = source_offset(map, range.start)..source_offset(map, range.end);
+            (images.visit)(path, range);
+        }),
+    }
+}
+
+/// Image collection runs during paint. Share the block boundaries and inline
+/// parser, but skip inline parsing for blocks without an image opener.
+fn markdown_blocks(
+    source: &str,
+    map: &SourceMap,
+    mut images: Option<&mut ImageScan<'_>>,
+) -> Vec<Block> {
+    let images_only = images.is_some();
     let lines = split_lines(source);
     let mut blocks = Vec::new();
     let mut index = 0;
@@ -310,45 +393,71 @@ pub fn markdown_to_doc(source: &str) -> StyledDoc {
         if line.text.starts_with("```") {
             let (block, next) =
                 take_verbatim(source, &lines, index).unwrap_or_else(|| take_fence(&lines, index));
-            blocks.push(block);
+            if !images_only {
+                blocks.push(block);
+            }
             index = next;
             continue;
         }
         if is_heading(line.text) {
+            if images_only && !line.text.contains("![") {
+                index += 1;
+                continue;
+            }
             let level = heading_level(line.text);
             let content = line.text[level as usize..].trim_start();
             let marker = line.text.len() - content.len();
-            blocks.push(Block {
-                source: Some((line.start, line.end)),
-                body: BlockBody::Heading {
-                    level,
-                    inlines: parse_inlines(&line.text[marker..]),
-                },
-            });
+            let inlines =
+                parse_block_inlines(content, line.start + marker, map, images.as_deref_mut());
+            if !images_only {
+                blocks.push(Block {
+                    source: Some((line.start, line.end)),
+                    body: BlockBody::Heading { level, inlines },
+                });
+            }
             index += 1;
             continue;
         }
         if line.text.starts_with('>') {
-            let (block, next) = take_quote(&lines, index);
-            blocks.push(block);
+            let (block, next) = take_quote(source, &lines, index, map, images.as_deref_mut());
+            blocks.extend(block);
             index = next;
             continue;
         }
         if list_marker(line.text).is_some() {
-            let (block, next) = take_list(&lines, index);
-            blocks.push(block);
+            let (block, next) = take_list(&lines, index, map, images.as_deref_mut());
+            if !images_only {
+                blocks.push(block);
+            }
             index = next;
             continue;
         }
         // A mail signature starts at the delimiter and keeps its address,
         // role and other short lines distinct in styled compose and HTML.
         signature |= line.text == "-- ";
-        let (text, end, next) = if signature {
-            (line.text.to_string(), line.end, index + 1)
+        let next = if signature {
+            index + 1
         } else {
-            take_paragraph(&lines, index)
+            paragraph_end(&lines, index)
         };
-        let inlines = parse_inlines(text.trim());
+        let end = lines[next - 1].end;
+        if images_only && !source[line.start..end].contains("![") {
+            index = next;
+            continue;
+        }
+        let track_source = images.as_ref().is_some_and(|scan| scan.track_source);
+        let (text, paragraph_map) = join_paragraph(&lines[index..next], map, track_source);
+        let trimmed = text.trim_start();
+        let inlines = parse_block_inlines(
+            trimmed.trim_end(),
+            text.len() - trimmed.len(),
+            &paragraph_map,
+            images.as_deref_mut(),
+        );
+        if images_only {
+            index = next;
+            continue;
+        }
         if let [Inline::Image { alt, src }] = inlines.as_slice() {
             blocks.push(Block {
                 source: Some((lines[index].start, end)),
@@ -365,7 +474,7 @@ pub fn markdown_to_doc(source: &str) -> StyledDoc {
         }
         index = next;
     }
-    StyledDoc { blocks }
+    blocks
 }
 
 pub fn html_to_doc(html: &str) -> StyledDoc {
@@ -741,29 +850,53 @@ fn take_verbatim(source: &str, lines: &[SrcLine<'_>], start: usize) -> Option<(B
     ))
 }
 
-fn take_quote(lines: &[SrcLine<'_>], start: usize) -> (Block, usize) {
+fn take_quote(
+    source: &str,
+    lines: &[SrcLine<'_>],
+    start: usize,
+    map: &SourceMap,
+    images: Option<&mut ImageScan<'_>>,
+) -> (Option<Block>, usize) {
+    let count = lines[start..]
+        .iter()
+        .take_while(|line| line.text.starts_with('>'))
+        .count();
+    let next = start + count;
+    let range = (lines[start].start, lines[next - 1].end);
+    if images.is_some() && !source[range.0..range.1].contains("![") {
+        return (None, next);
+    }
     let mut inner = String::new();
-    let mut index = start;
-    while index < lines.len() && lines[index].text.starts_with('>') {
+    let mut quote_map = Vec::new();
+    let track_source = images.as_ref().is_some_and(|scan| scan.track_source);
+    for line in &lines[start..next] {
         if !inner.is_empty() {
             inner.push('\n');
         }
-        let rest = &lines[index].text[1..];
+        let rest = &line.text[1..];
         let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        if track_source {
+            let offset = line.start + line.text.len() - rest.len();
+            quote_map.push((inner.len(), source_offset(map, offset)));
+        }
         inner.push_str(rest);
-        index += 1;
     }
-    let doc = markdown_to_doc(&inner);
-    (
-        Block {
-            source: Some((lines[start].start, lines[index - 1].end)),
-            body: BlockBody::Quote { blocks: doc.blocks },
-        },
-        index,
-    )
+    let images_only = images.is_some();
+    let blocks = markdown_blocks(&inner, &quote_map, images);
+    let block = (!images_only).then_some(Block {
+        source: Some(range),
+        body: BlockBody::Quote { blocks },
+    });
+    (block, next)
 }
 
-fn take_list(lines: &[SrcLine<'_>], start: usize) -> (Block, usize) {
+fn take_list(
+    lines: &[SrcLine<'_>],
+    start: usize,
+    map: &SourceMap,
+    mut images: Option<&mut ImageScan<'_>>,
+) -> (Block, usize) {
+    let images_only = images.is_some();
     let ordered = lines[start]
         .text
         .trim_start()
@@ -793,7 +926,16 @@ fn take_list(lines: &[SrcLine<'_>], start: usize) -> (Block, usize) {
         if item_ordered != ordered {
             break;
         }
-        items.push(parse_inlines(lines[index].text[marker..].trim()));
+        let line = &lines[index];
+        let content = line.text[marker..].trim_start();
+        let text = content.trim_end();
+        if !images_only || text.contains("![") {
+            let offset = line.start + line.text.len() - content.len();
+            let inlines = parse_block_inlines(text, offset, map, images.as_deref_mut());
+            if !images_only {
+                items.push(inlines);
+            }
+        }
         index += 1;
     }
     (
@@ -822,7 +964,7 @@ pub fn hard_break_prefix(line: &str) -> Option<&str> {
     }
 }
 
-fn take_paragraph(lines: &[SrcLine<'_>], start: usize) -> (String, usize, usize) {
+fn paragraph_end(lines: &[SrcLine<'_>], start: usize) -> usize {
     let mut index = start + 1;
     while index < lines.len() {
         let line = lines[index].text;
@@ -837,27 +979,46 @@ fn take_paragraph(lines: &[SrcLine<'_>], start: usize) -> (String, usize, usize)
         }
         index += 1;
     }
+    index
+}
+
+fn join_paragraph(
+    lines: &[SrcLine<'_>],
+    map: &SourceMap,
+    track_source: bool,
+) -> (String, Vec<(usize, usize)>) {
     let mut text = String::new();
-    for (offset, line) in lines[start..index].iter().enumerate() {
-        let continues = start + offset + 1 < index;
+    let mut paragraph_map = Vec::new();
+    for (offset, line) in lines.iter().enumerate() {
+        let continues = offset + 1 < lines.len();
         let hard_break = continues && hard_break_prefix(line.text).is_some();
-        let content = if offset == 0 {
+        let leading_trimmed = if offset == 0 {
             line.text
-        } else if hard_break {
-            line.text.trim_start()
         } else {
-            line.text.trim()
+            line.text.trim_start()
         };
+        let content = if offset == 0 || hard_break {
+            leading_trimmed
+        } else {
+            leading_trimmed.trim_end()
+        };
+        if track_source {
+            let offset = line.start + line.text.len() - leading_trimmed.len();
+            paragraph_map.push((text.len(), source_offset(map, offset)));
+        }
         text.push_str(content);
         if continues {
             text.push(if hard_break { '\n' } else { ' ' });
         }
     }
-    let end = lines[index - 1].end;
-    (text, end, index)
+    (text, paragraph_map)
 }
 
-fn parse_inlines(text: &str) -> Vec<Inline> {
+fn parse_inlines(
+    text: &str,
+    offset: usize,
+    visit_image: &mut impl FnMut(&str, Range<usize>),
+) -> Vec<Inline> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut index = 0;
@@ -900,7 +1061,11 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
             if let Some(end) = unescaped_find(&text[index + 2..], marker) {
                 flush(&mut buf, &mut out);
                 let close = index + 2 + end;
-                out.push(Inline::Strong(parse_inlines(&text[index + 2..close])));
+                out.push(Inline::Strong(parse_inlines(
+                    &text[index + 2..close],
+                    offset + index + 2,
+                    visit_image,
+                )));
                 index = close + 2;
                 continue;
             }
@@ -914,7 +1079,11 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
             let close = index + 1 + end;
             if close > index + 1 {
                 flush(&mut buf, &mut out);
-                out.push(Inline::Em(parse_inlines(&text[index + 1..close])));
+                out.push(Inline::Em(parse_inlines(
+                    &text[index + 1..close],
+                    offset + index + 1,
+                    visit_image,
+                )));
                 index = close + 1;
                 continue;
             }
@@ -924,6 +1093,9 @@ fn parse_inlines(text: &str) -> Vec<Inline> {
             && let Some((alt, src, end)) = image_at(&text[index..])
         {
             flush(&mut buf, &mut out);
+            let start = offset + index + 4 + alt.len();
+            let stop = offset + index + end - 1;
+            visit_image(src, start..stop);
             out.push(Inline::Image {
                 alt: label_with_breaks(alt, " "),
                 src: src.to_string(),
@@ -975,7 +1147,10 @@ fn image_at(text: &str) -> Option<(&str, &str, usize)> {
     let src_end = text[src_start..].find(')')?;
     let end = src_start + src_end + 1;
     let src = &text[src_start..src_start + src_end];
-    (!src.contains('\n')).then_some((&text[2..2 + alt_end], src, end))
+    // Hard breaks are still newlines here. Soft breaks have already been
+    // joined with spaces, including any space before the closing delimiter.
+    let path = src.trim();
+    (!src.contains('\n') && !path.is_empty()).then_some((&text[2..2 + alt_end], path, end))
 }
 
 fn link_at(text: &str) -> Option<(&str, &str, usize)> {
@@ -1155,7 +1330,7 @@ fn inlines_html(inlines: &[Inline]) -> String {
 }
 
 fn image_html(alt: &str, src: &str) -> String {
-    if is_remote_url(src) || src.starts_with("data:") {
+    if !is_local_image(src) {
         return format!(
             "<span style=\"color:#666\">{} (remote image blocked)</span>",
             escape(alt)
@@ -1185,12 +1360,14 @@ fn is_link_url(href: &str) -> bool {
         .any(|scheme| lower.starts_with(scheme))
 }
 
-fn is_remote_url(src: &str) -> bool {
-    let lower = src.trim().to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.contains("://")
+pub(super) fn is_local_image(src: &str) -> bool {
+    !src.is_empty()
+        && !src.contains("://")
+        && !src.split_once(':').is_some_and(|(prefix, _)| {
+            ["mailto", "cid", "data"]
+                .iter()
+                .any(|scheme| prefix.eq_ignore_ascii_case(scheme))
+        })
 }
 
 pub(super) fn escape(text: &str) -> String {
@@ -1418,6 +1595,22 @@ mod tests {
             assert!(html.contains("![chart](./chart.png<br>)"));
             assert!(super::super::inline_image_paths(&body).is_empty());
         }
+    }
+
+    #[test]
+    fn image_collection_uses_markdown_block_and_inline_boundaries() {
+        let body = "# ![heading](heading.png)\n\n\
+                    - ![list](list.png)\n\n\
+                    > **![quote](quote\n\
+                    > image.png)**\n\n\
+                    `![code](code.png)` \\![escaped](escaped.png)\n\n\
+                    ```\n![fenced](fenced.png)\n```\n\n\
+                    ![incomplete](before\n\nblank.png)\n\n\
+                    ![remote](DATA:image/png;base64,AA)\n";
+        assert_eq!(
+            inline_image_paths(body),
+            ["heading.png", "list.png", "quote image.png"]
+        );
     }
 
     #[test]

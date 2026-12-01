@@ -9,6 +9,8 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
 use super::frontmatter::{DraftFields, DraftIssue, write_draft};
+use super::inline_image_paths;
+use super::markdown::is_local_image;
 use super::mime::ResolvedFile;
 use crate::AccountId;
 
@@ -563,44 +565,6 @@ fn push_stat(
     }
 }
 
-pub fn inline_image_paths(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    if body.contains(super::markdown::VERBATIM_INFO) {
-        let doc = super::markdown::markdown_to_doc(body);
-        for ((from, to), _) in doc.verbatim_blocks() {
-            append_inline_image_paths(&body[start..from], &mut out);
-            start = to;
-        }
-    }
-    append_inline_image_paths(&body[start..], &mut out);
-    out
-}
-
-fn append_inline_image_paths(mut rest: &str, out: &mut Vec<String>) {
-    while let Some(start) = rest.find("![") {
-        rest = &rest[start + 2..];
-        let Some(split) = rest.find("](") else {
-            continue;
-        };
-        let after = &rest[split + 2..];
-        let Some(end) = after.find(')') else {
-            continue;
-        };
-        let destination = &after[..end];
-        let src = destination.trim();
-        // The Markdown parser keeps an explicit break as a newline and
-        // treats an image with a split destination as literal text.
-        let split_destination = destination.match_indices('\n').any(|(newline, _)| {
-            super::markdown::hard_break_prefix(&destination[..newline]).is_some()
-        });
-        if !src.is_empty() && !is_remote(src) && !split_destination {
-            out.push(src.to_string());
-        }
-        rest = &after[end + 1..];
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn push_file(
     folder: &Path,
@@ -928,6 +892,9 @@ fn descriptor_inside(file: &fs::File, root: &Path) -> bool {
 }
 
 pub fn image_file(folder: &Path, src: &str) -> Option<PathBuf> {
+    if !is_local_image(src) {
+        return None;
+    }
     let path = resolve_inside(folder, src).ok()?;
     path.is_file().then_some(path)
 }
@@ -1102,11 +1069,6 @@ pub fn validate_id(id: &str) -> Result<(), String> {
         return Err("draft id must be a short token".into());
     }
     Ok(())
-}
-
-fn is_remote(src: &str) -> bool {
-    let lower = src.to_ascii_lowercase();
-    lower.contains("://") || lower.starts_with("cid:") || lower.starts_with("data:")
 }
 
 #[cfg(test)]

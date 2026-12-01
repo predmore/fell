@@ -1449,7 +1449,7 @@ impl DraftSession {
                     name: workspace::attachment_basename(path).to_owned(),
                     bytes: 0,
                     inline: inline_paths
-                        .get_or_insert_with(|| workspace::inline_image_paths(&self.body))
+                        .get_or_insert_with(|| super::inline_image_paths(&self.body))
                         .iter()
                         .any(|inline| inline == path),
                     missing: true,

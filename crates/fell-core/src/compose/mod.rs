@@ -34,6 +34,7 @@ pub use markdown::{
     Block, BlockBody, Inline, StyleKind, StyleSpan, StyledDoc, doc_to_html, hard_break_prefix,
     html_to_doc, is_heading, line_styles, list_marker, markdown_to_doc, verbatim_markdown,
 };
+pub(crate) use markdown::{inline_image_destinations, inline_image_paths};
 pub use merge::HunkKind;
 pub use mime::{Outgoing, ResolvedFile};
 pub use paste::{PASTE_HTML_LIMIT, Pasted, paste, paste_text};
@@ -61,7 +62,6 @@ pub use session::{
     AddressView, AttachmentView, DraftSession, HunkView, ReplyContext, SendLock, SentCopy,
     Snapshot, append_signature, signature_block,
 };
-pub(crate) use workspace::inline_image_paths;
 pub use workspace::{
     MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_FILES, attachment_basename, control_dir,
     draft_file_is_symlink, draft_folder, draft_root, draft_socket_path, image_file, materialize_in,

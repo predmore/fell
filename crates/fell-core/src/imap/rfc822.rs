@@ -8,7 +8,7 @@
 //! bytes are not kept.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use mail_parser::{DateTime, HeaderForm, MessageParser, MessageRef, PartKind};
@@ -228,7 +228,17 @@ pub(crate) fn parse_draft(
         .references()
         .map(|ids| ids.iter().map(str::to_string).collect())
         .unwrap_or_default();
-    let paths = crate::compose::inline_image_paths(&body);
+    let destinations = crate::compose::inline_image_destinations(&body);
+    let image_ids: Vec<_> = destinations
+        .into_iter()
+        .map(|(range, path)| {
+            let cid = path
+                .strip_prefix("cid:")
+                .map_or_else(|| crate::compose::draft_content_id(&path), str::to_owned);
+            (range, cid)
+        })
+        .collect();
+    let mut restored_paths = HashMap::new();
     let mut files = Vec::new();
     let mut bytes = 0_u64;
     for part in parsed.attachments() {
@@ -241,16 +251,15 @@ pub(crate) fn parse_draft(
         }
         let mime = mime_type(&part);
         let name = crate::parts::sanitize_filename(part.attachment_name(), &mime);
-        let inline_src = part.content_id().and_then(|cid| {
-            paths.iter().find(|path| {
-                crate::compose::draft_content_id(path) == cid
-                    || path.strip_prefix("cid:") == Some(cid)
-            })
-        });
-        let path = if let Some(src) = inline_src {
+        let inline_cid = part
+            .content_id()
+            .filter(|cid| image_ids.iter().any(|(_, image_id)| image_id == cid));
+        let path = if let Some(cid) = inline_cid {
             let basename = name.replace(['(', ')'], "_");
             let path = format!("files/{index:02}-{basename}");
-            body = body.replace(&format!("]({src})"), &format!("]({path})"));
+            restored_paths
+                .entry(cid.to_owned())
+                .or_insert_with(|| path.clone());
             path
         } else {
             format!("files/{index:02}-{name}")
@@ -259,8 +268,13 @@ pub(crate) fn parse_draft(
             path,
             display_name: name,
             bytes: part.decoded().into_owned(),
-            inline: inline_src.is_some(),
+            inline: inline_cid.is_some(),
         });
+    }
+    for (range, cid) in image_ids.into_iter().rev() {
+        if let Some(path) = restored_paths.get(&cid) {
+            body.replace_range(range, path);
+        }
     }
     Ok(StoredCompose {
         id: id.to_string(),
@@ -1237,6 +1251,63 @@ mod tests {
             assert_eq!(draft.body, "Meet at **noon**.");
             assert!(draft.reply.is_empty());
         }
+    }
+
+    #[test]
+    fn a_server_draft_restores_wrapped_inline_image_destinations() {
+        use crate::compose::{
+            DraftFields, ReplyParts, ResolvedFile, StoredCompose, server_draft_payload,
+        };
+
+        let account = AccountId("fixture".into());
+        let identity = crate::Identity {
+            address: "me@example.test".into(),
+            name: "Me".into(),
+            signature: None,
+        };
+        let saved = StoredCompose {
+            id: "draft".into(),
+            account_id: account.clone(),
+            fields: DraftFields {
+                from: identity.from_header(),
+                ..DraftFields::default()
+            },
+            body: concat!(
+                "![Port map](./port\nmap.png)\n\n",
+                "> > **![港](./port map.png\n> > )**\n\n",
+                "`![Example](./port map.png)`\n",
+            )
+            .into(),
+            files: vec![ResolvedFile {
+                path: "./port map.png".into(),
+                display_name: "port map.png".into(),
+                bytes: b"image bytes".to_vec(),
+                inline: true,
+            }],
+            identities: vec![identity.address.clone()],
+            managed_signature: None,
+            owner: String::new(),
+            reply: ReplyParts::default(),
+        };
+
+        let (_, outgoing) = server_draft_payload(&saved, &saved.files);
+        let restored = parse_draft(&account, &[identity], "imported", &outgoing.mime).unwrap();
+        let [file] = restored.files.as_slice() else {
+            panic!("expected one restored image");
+        };
+        assert!(file.inline);
+        assert_eq!(file.bytes, saved.files[0].bytes);
+        assert_eq!(
+            restored.body.trim_end(),
+            format!(
+                "![Port map]({0})\n\n> > **![港]({0})**\n\n`![Example](./port map.png)`",
+                file.path,
+            ),
+        );
+        assert_eq!(
+            crate::compose::inline_image_paths(&restored.body),
+            [file.path.clone(), file.path.clone()]
+        );
     }
 
     #[test]
