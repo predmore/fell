@@ -400,9 +400,14 @@ impl Inbox {
 /// person's address alone or with their name, as a To line takes it; the
 /// subject whole.
 pub(super) fn copy_rows(target: &CopyTarget) -> Vec<(&'static str, MenuItem)> {
+    if target.is_empty() {
+        return Vec::new();
+    }
     match target {
         CopyTarget::Person { name, email } => {
-            let (address, notice) = crate::present::address_copy(email).unwrap_or_default();
+            let Some((address, notice)) = crate::present::address_copy(email) else {
+                return Vec::new();
+            };
             let both = crate::present::name_and_address(name.as_deref(), &address);
             vec![
                 ("Copy address", MenuItem::CopyText(address, notice)),
@@ -1342,6 +1347,13 @@ impl Inbox {
 #[cfg(test)]
 mod tests {
     use super::{CopyTarget, MenuItem, copy_rows};
+
+    #[test]
+    fn nothing_safe_to_copy_offers_no_rows() {
+        assert!(copy_rows(&CopyTarget::person(Some("Ada"), "\u{202e}")).is_empty());
+        assert!(copy_rows(&CopyTarget::subject("\u{202e} \u{2066}")).is_empty());
+        assert!(CopyTarget::person(None, "\u{202e}").is_empty());
+    }
 
     #[test]
     fn a_person_offers_their_address_with_and_without_their_name() {

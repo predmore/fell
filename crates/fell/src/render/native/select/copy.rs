@@ -55,6 +55,20 @@ impl CopyTarget {
         }
     }
 
+    /// Nothing is left once the text is made safe to copy: no button, no
+    /// menu rows.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text().trim().is_empty()
+    }
+
+    /// What the status bar says when there is nothing to copy.
+    pub(crate) fn nothing(&self) -> &'static str {
+        match self {
+            Self::Person { .. } => "No address to copy",
+            Self::Subject(_) => "No subject to copy",
+        }
+    }
+
     /// What the status bar says once it is copied.
     pub(crate) fn notice(&self) -> String {
         match self {

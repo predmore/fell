@@ -591,7 +591,9 @@ pub struct Session {
     pub merge_sources: Vec<String>,
     pub merge_choices: Vec<PickerChoice>,
     pub account_choices: Vec<PickerChoice>,
-    address_choices: Vec<PickerChoice>,
+    /// The address picker's rows, each with the display name it is found
+    /// by: your own row reads "me" but still answers to your name.
+    address_choices: Vec<(PickerChoice, Option<String>)>,
     pub all_inboxes: bool,
     pub merge_search: u64,
     pub merge_loading: bool,
@@ -1286,7 +1288,11 @@ impl Session {
             let typed = self.folder_query.trim();
             let query = keymap::fuzzy_query(typed);
             if query.is_empty() {
-                return self.address_choices.clone();
+                return self
+                    .address_choices
+                    .iter()
+                    .map(|(choice, _)| choice.clone())
+                    .collect();
             }
             // A thread's addresses often share a domain, which would match
             // almost any letters. Match the domain only when it is typed.
@@ -1294,7 +1300,7 @@ impl Session {
             let mut choices: Vec<_> = self
                 .address_choices
                 .iter()
-                .filter_map(|choice| {
+                .filter_map(|(choice, name)| {
                     let address = if whole {
                         choice.name.as_str()
                     } else {
@@ -1305,8 +1311,11 @@ impl Session {
                     } else {
                         keymap::fuzzy_score(&query, &choice.title)
                     };
+                    let name = name
+                        .as_deref()
+                        .and_then(|name| keymap::fuzzy_score(&query, name));
                     let address = keymap::fuzzy_score(&query, address);
-                    Some((title.max(address)?, choice))
+                    Some((title.max(name).max(address)?, choice))
                 })
                 .collect();
             choices.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
@@ -1452,29 +1461,33 @@ impl Session {
                 let title = name
                     .map(|name| present::display_safe(&present::one_line(name)))
                     .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&email));
-                Some(PickerChoice {
+                let choice = PickerChoice {
                     title: title.clone().unwrap_or_else(|| email.clone()),
                     // A bare address is its own title.
-                    detail: title.map(|_| email.clone()),
+                    detail: title.as_ref().map(|_| email.clone()),
                     name: email,
                     date: None,
                     mark: None,
                     divider: false,
                     unavailable: false,
-                })
+                };
+                Some((choice, title))
             })
             .collect::<Vec<_>>();
         // You come last, as "me", as the rest of the app names you.
         let me = self.account_email.trim();
         let (mine, others): (Vec<_>, Vec<_>) = choices
             .into_iter()
-            .partition(|choice| !me.is_empty() && choice.name.eq_ignore_ascii_case(me));
+            .partition(|(choice, _)| !me.is_empty() && choice.name.eq_ignore_ascii_case(me));
         self.address_choices = others
             .into_iter()
-            .chain(mine.into_iter().map(|choice| PickerChoice {
-                title: "me".into(),
-                detail: Some(choice.name.clone()),
-                ..choice
+            .chain(mine.into_iter().map(|(choice, name)| {
+                let choice = PickerChoice {
+                    title: "me".into(),
+                    detail: Some(choice.name.clone()),
+                    ..choice
+                };
+                (choice, name)
             }))
             .collect();
         self.folder_intent = FolderIntent::CopyAddress;
@@ -4381,7 +4394,7 @@ mod tests {
         session.account_email = "Tessa@harbor.test".into();
         let mut first = empty_message(false);
         first.email = "tessa@harbor.test".into();
-        first.sender_name = Some("Tessa".into());
+        first.sender_name = Some("Tessa Grace".into());
         let mut second = empty_message(true);
         second.email = "bo@harbor.test".into();
         second.sender_name = Some("Bo".into());
@@ -4397,6 +4410,16 @@ mod tests {
                 ("Bo".to_owned(), "bo@harbor.test".to_owned()),
                 ("me".to_owned(), "tessa@harbor.test".to_owned()),
             ]
+        );
+        // Your row reads "me" but still answers to your name.
+        session.folder_query = "grace".into();
+        assert_eq!(
+            session
+                .picker_choices()
+                .into_iter()
+                .map(|choice| choice.title)
+                .collect::<Vec<_>>(),
+            ["me"]
         );
     }
 

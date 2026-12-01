@@ -12815,7 +12815,12 @@ fn conversation(
                     let inbox = cx.weak_entity();
                     std::rc::Rc::new(move |target, _, cx| {
                         let _ = inbox.update(cx, |inbox, cx| {
-                            inbox.copy_text(target.text(), target.notice(), cx);
+                            // Never write an empty string over the clipboard.
+                            if target.is_empty() {
+                                inbox.nothing_to_copy(target.nothing(), cx);
+                            } else {
+                                inbox.copy_text(target.text(), target.notice(), cx);
+                            }
                         });
                     })
                 })
@@ -20748,6 +20753,32 @@ mod tests {
         forget_copies(&mut app);
         type_leader_chord(&mut app, inbox, "ys");
         check(&mut app, HEADER_SUBJECT, "space y s");
+    }
+
+    /// An address that is nothing but controls offers no copy button, so a
+    /// click can never write an empty clipboard.
+    #[test]
+    fn an_address_with_nothing_safe_to_copy_shows_no_button() {
+        let (mut app, inbox, _) = header_reader();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.messages[0].email = "\u{202e}".into();
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let over = header_point(&mut app, inbox, "Ada Lovelace", 1);
+        visual.simulate_mouse_move(over, None, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.copy_button())
+                .unwrap()
+                .is_none()
+        );
+        // The subject still offers one.
+        let (_, _) = hover_copy_button(&mut app, inbox, &mut visual, HEADER_SUBJECT);
     }
 
     /// An address with a direction override copies, and is named in the

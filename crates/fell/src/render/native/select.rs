@@ -3005,7 +3005,8 @@ impl Element for Region {
                 let first = state.0.borrow().leaves.len();
                 child.prepaint(window, cx);
                 let visible = bounds.intersect(&window.content_mask().bounds);
-                if !visible.is_empty() {
+                // Text with nothing safe to copy offers no button.
+                if !visible.is_empty() && !target.is_empty() {
                     let mut state = state.0.borrow_mut();
                     let leaves = first..state.leaves.len();
                     state.copy.register(
