@@ -280,9 +280,9 @@ fn resume_held(
 pub(crate) fn requeue_held_writes(
     config: &crate::AccountConfig,
     store: &Store,
-) -> crate::Result<Vec<i64>> {
+) -> crate::Result<crate::HeldResend> {
     if !config.write_back {
-        return Ok(Vec::new());
+        return Ok(crate::HeldResend::default());
     }
     let guard = store.try_lock_mailbox_operation(".write-back")?;
     if guard.is_none() && store.db_path().is_some() {
@@ -293,7 +293,7 @@ pub(crate) fn requeue_held_writes(
     let account = AccountId(config.id.clone());
     let rows = outbox::endpoint::held(store, &account)?;
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok(crate::HeldResend::default());
     }
     let imap = config.imap_config()?;
     let mut session = WriteSession::open(&imap)?;
@@ -332,7 +332,7 @@ pub(crate) fn requeue_held_writes(
                     .and_then(by_role)
             })
     };
-    let mut queued = Vec::new();
+    let mut result = crate::HeldResend::default();
     for row in rows {
         if row.error == outbox::UNIDENTIFIED_SPLIT_MOVE
             || row.reverses.is_some()
@@ -344,10 +344,14 @@ pub(crate) fn requeue_held_writes(
             continue;
         }
         if row.follows_move.is_some() {
-            if let Some(target) = mailbox(&row.target_folder, row.target_role)
-                && outbox::endpoint::requeue_following_move(store, config, &row, target)?
-            {
-                queued.push(row.id);
+            let target = mailbox(&row.target_folder, row.target_role);
+            match outbox::endpoint::requeue_following_move(store, config, &row, target)? {
+                outbox::endpoint::FollowOn::Queued => result.queued.push(row.id),
+                outbox::endpoint::FollowOn::Unconfirmed => {
+                    result.unconfirmed += 1;
+                    crate::diagnostic!(WARN, "IMAP MOVE follow-on unconfirmed");
+                }
+                outbox::endpoint::FollowOn::Unchanged => {}
             }
             continue;
         }
@@ -378,7 +382,7 @@ pub(crate) fn requeue_held_writes(
                     target,
                     &original,
                 )? {
-                    queued.push(row.id);
+                    result.queued.push(row.id);
                 }
             }
             Ok(None) | Err(WriteError::Refused(_)) => {}
@@ -386,7 +390,7 @@ pub(crate) fn requeue_held_writes(
         }
     }
     session.logout();
-    Ok(queued)
+    Ok(result)
 }
 
 fn locate_for_resend(

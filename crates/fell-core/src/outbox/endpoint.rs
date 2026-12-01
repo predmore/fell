@@ -3,8 +3,21 @@ use rusqlite::params;
 use crate::{AccountConfig, AccountId, Result, Store};
 
 use super::{
-    ENTRY_COLS, OutboxEntry, UNIDENTIFIED_SPLIT_MOVE, enabled, generation, select_entries,
+    ENTRY_COLS, OutboxEntry, UNCONFIRMED_HELD_MOVE, UNIDENTIFIED_SPLIT_MOVE, enabled, generation,
+    now_unix, select_entries,
 };
+
+#[derive(Debug, Default)]
+pub struct HeldResend {
+    pub queued: Vec<i64>,
+    pub unconfirmed: usize,
+}
+
+pub(crate) enum FollowOn {
+    Queued,
+    Unconfirmed,
+    Unchanged,
+}
 
 impl Store {
     pub fn held_write_count(&self, account: &AccountId) -> Result<usize> {
@@ -160,12 +173,12 @@ pub(crate) fn requeue_following_move(
     store: &Store,
     config: &AccountConfig,
     row: &OutboxEntry,
-    target: &str,
-) -> Result<bool> {
+    target: Option<&str>,
+) -> Result<FollowOn> {
     let account = AccountId(config.id.clone());
     let tx = crate::store::immediate_transaction(store.connection())?;
     if !crate::store::matches_imap_connection(&tx, config)? || !enabled(&tx, &account)? {
-        return Ok(false);
+        return Ok(FollowOn::Unchanged);
     }
     let changed = tx.execute(
         "UPDATE server_outbox AS child
@@ -194,8 +207,28 @@ pub(crate) fn requeue_following_move(
             UNIDENTIFIED_SPLIT_MOVE
         ],
     )?;
+    let outcome = if changed != 0 {
+        FollowOn::Queued
+    } else if tx.execute(
+        "UPDATE server_outbox SET state = 'dropped', error = ?3, settled_unix = ?4
+         WHERE id = ?1 AND account_id = ?2 AND state = 'held' AND kind = 'move'
+           AND follows_move IS NOT NULL AND reverses = 0 AND error != ?5",
+        params![
+            row.id,
+            config.id,
+            UNCONFIRMED_HELD_MOVE,
+            now_unix(),
+            UNIDENTIFIED_SPLIT_MOVE
+        ],
+    )? != 0
+    {
+        super::keep_notice_subject(&tx, row.id)?;
+        FollowOn::Unconfirmed
+    } else {
+        FollowOn::Unchanged
+    };
     tx.commit()?;
-    Ok(changed != 0)
+    Ok(outcome)
 }
 
 pub(crate) fn requeue(

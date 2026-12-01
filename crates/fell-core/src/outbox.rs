@@ -143,6 +143,12 @@ CREATE INDEX IF NOT EXISTS idx_server_outbox_message ON server_outbox(account_id
 
 /// Columns added after the tables first shipped on a branch build.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("server_outbox", "notice_subject", "TEXT"),
+    (
+        "server_outbox",
+        "notice_dismissed",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
     ("server_outbox", "source_message_id", "TEXT"),
     (
         "server_outbox",
@@ -426,6 +432,18 @@ pub struct DroppedWrite {
     pub reason: DropReason,
 }
 
+pub use endpoint::HeldResend;
+
+/// A server MOVE outcome that still needs to be shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnconfirmedServerMove {
+    pub id: i64,
+    pub subject: Option<String>,
+    pub source_folder: String,
+    pub target_folder: String,
+    pub reason: DropReason,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
     /// The source mailbox's UIDVALIDITY changed: its UIDs name other
@@ -633,23 +651,55 @@ impl Store {
         tx.commit()
     }
 
-    /// Unverified server undos retained in the outbox history. The folder
-    /// names describe the attempted reverse MOVE.
-    pub fn unconfirmed_server_undos(&self, account: &AccountId) -> Result<Vec<DroppedWrite>> {
+    /// Unacknowledged MOVE outcomes, oldest first.
+    pub fn unconfirmed_server_moves(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<UnconfirmedServerMove>> {
         let mut query = self.connection().prepare_cached(
-            "SELECT source_folder, target_folder FROM server_outbox
-             WHERE account_id = ?1 AND state = 'dropped' AND kind = 'move' AND error = ?2
-             ORDER BY id DESC",
+            "SELECT o.id, COALESCE(o.notice_subject, m.subject), o.source_folder, o.target_folder,
+                    o.error = ?2
+             FROM server_outbox o LEFT JOIN messages m USING (account_id, message_id)
+             WHERE o.account_id = ?1 AND o.state = 'dropped' AND o.kind = 'move'
+               AND o.error IN (?2, ?3) AND NOT o.notice_dismissed
+             ORDER BY o.id",
         )?;
-        let rows = query.query_map(params![account.as_str(), UNCONFIRMED_SERVER_UNDO], |row| {
-            Ok(DroppedWrite {
-                kind: OutboxKind::Move,
-                source_folder: row.get(0)?,
-                target_folder: row.get(1)?,
-                reason: DropReason::UnconfirmedReverse,
-            })
-        })?;
+        let rows = query.query_map(
+            params![
+                account.as_str(),
+                UNCONFIRMED_SERVER_UNDO,
+                UNCONFIRMED_HELD_MOVE
+            ],
+            |row| {
+                Ok(UnconfirmedServerMove {
+                    id: row.get(0)?,
+                    subject: row.get(1)?,
+                    source_folder: row.get(2)?,
+                    target_folder: row.get(3)?,
+                    reason: if row.get::<_, bool>(4)? {
+                        DropReason::UnconfirmedReverse
+                    } else {
+                        DropReason::UnconfirmedMove
+                    },
+                })
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn dismiss_unconfirmed_server_move(&self, account: &AccountId, id: i64) -> Result<()> {
+        self.connection().execute(
+            "UPDATE server_outbox SET notice_dismissed = 1
+             WHERE account_id = ?1 AND id = ?2 AND state = 'dropped' AND kind = 'move'
+               AND error IN (?3, ?4)",
+            params![
+                account.as_str(),
+                id,
+                UNCONFIRMED_SERVER_UNDO,
+                UNCONFIRMED_HELD_MOVE
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn outbox_state(&self, account_id: &AccountId, id: i64) -> Result<Option<OutboxState>> {
@@ -1435,6 +1485,18 @@ fn inbound(
 }
 
 pub(crate) const UNCONFIRMED_SERVER_UNDO: &str = "server undo unconfirmed";
+pub(crate) const UNCONFIRMED_HELD_MOVE: &str = "server follow-on move unconfirmed";
+
+fn keep_notice_subject(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE server_outbox AS o SET notice_subject = (
+             SELECT m.subject FROM messages m
+             WHERE m.account_id = o.account_id AND m.message_id = o.message_id
+         ) WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
 
 pub(crate) const UNIDENTIFIED_SPLIT_MOVE: &str =
     "The original copy could not be identified after the message split";
@@ -1700,8 +1762,10 @@ pub(crate) fn unfinished(
                            WHERE pending.reverses = settled.id AND pending.state IN ('pending', 'held'))
            AND NOT EXISTS (SELECT 1 FROM server_outbox pending
                            WHERE pending.follows_move = settled.id AND pending.state IN ('pending', 'held'))
-           AND NOT (kind = 'append_draft' AND state = 'dropped' AND append_checks > 0 AND generation = ?3)",
-        params![account_id.as_str(), now_unix() - KEEP_SETTLED_SECS, generation(&tx, account_id)?],
+           AND NOT (kind = 'append_draft' AND state = 'dropped' AND append_checks > 0 AND generation = ?3)
+           AND NOT (kind = 'move' AND error IN (?4, ?5) AND NOT notice_dismissed)",
+        params![account_id.as_str(), now_unix() - KEEP_SETTLED_SECS, generation(&tx, account_id)?,
+            UNCONFIRMED_SERVER_UNDO, UNCONFIRMED_HELD_MOVE],
     )?;
     let generation = generation(&tx, account_id)?;
     if allow_writes != 0 {
@@ -2260,6 +2324,9 @@ pub(crate) fn settle(
                         .and_then(DropReason::notice_code)
                 ],
             )?;
+            if error == UNCONFIRMED_SERVER_UNDO {
+                keep_notice_subject(&tx, entry.id)?;
+            }
             tx.commit()?;
             return Ok(settled.unwrap_or(Settled::Recorded));
         }

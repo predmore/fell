@@ -888,6 +888,93 @@ fn resending_a_held_follow_on_uses_only_its_parents_placement() {
 }
 
 #[test]
+fn resending_an_unverifiable_follow_on_drops_it_without_using_an_old_uid() {
+    for sent in [false, true] {
+        let fx = Fixture::new();
+        let account = &fx.account.id;
+        let alpha = fx.thread("INBOX", "Alpha");
+        fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+        fx.store
+            .move_thread(account, &alpha, "Archive", "Work")
+            .unwrap();
+        let rows = fx.store.outbox(account).unwrap();
+        let child = rows[1].id;
+        assert_eq!(rows[1].follows_move, Some(rows[0].id));
+        // Stop before the second dispatch, then cover both a queued child
+        // and a process that recorded attempting that child before restart.
+        fx.store
+            .connection()
+            .execute(
+                "UPDATE server_outbox SET retry_unix = ?2 WHERE id = ?1",
+                rusqlite::params![child, i64::MAX],
+            )
+            .unwrap();
+        assert_eq!(fx.replay_as_window().sent, 1);
+        let parent = &fx.store.outbox(account).unwrap()[0];
+        assert_eq!(parent.state, OutboxState::Done);
+        let old_uid = parent.placed_uid.unwrap();
+        if sent {
+            fx.store
+                .connection()
+                .execute(
+                    "UPDATE server_outbox
+                 SET sent = 1, source_mailbox = 'Archive', uid = ?2, uidvalidity = ?3
+                 WHERE id = ?1",
+                    rusqlite::params![child, old_uid, parent.placed_uidvalidity],
+                )
+                .unwrap();
+        }
+
+        let next_server = TestServer::spawn(state_with(vec![
+            mailbox("INBOX", "", 7, &[]),
+            mailbox(
+                "Archive",
+                "\\Archive",
+                30,
+                &[(old_uid, "Other"), (70, "Alpha")],
+            ),
+            mailbox("Work", "", 43, &[]),
+        ]));
+        next_server.use_patient_reads();
+        next_server.writes.lock().unwrap().moves = true;
+        let next = crate::AccountConfig {
+            port: next_server.addr.port(),
+            ..fx.account_config()
+        };
+        fx.store.configure_connection(&next).unwrap();
+        assert_eq!(fx.store.held_write_count(account).unwrap(), 1);
+        let result = next.resend_held_writes_with_outcomes(&fx.store).unwrap();
+        assert_eq!(result.unconfirmed, 1);
+        assert!(result.queued.is_empty());
+        assert_eq!(fx.store.held_write_count(account).unwrap(), 0);
+        assert_eq!(
+            fx.store.outbox_state(account, child).unwrap(),
+            Some(OutboxState::Dropped)
+        );
+        assert_eq!(next.replay_outbox(&fx.store).unwrap().sent, 0);
+        assert_eq!(
+            fx.store.unconfirmed_server_moves(account).unwrap(),
+            [crate::UnconfirmedServerMove {
+                id: child,
+                subject: Some("Alpha".into()),
+                source_folder: "Archive".into(),
+                target_folder: "Work".into(),
+                reason: DropReason::UnconfirmedMove,
+            }]
+        );
+        let state = next_server.state.lock().unwrap();
+        assert!(
+            !state
+                .commands
+                .iter()
+                .any(|command| command.contains(" UID MOVE "))
+        );
+        assert_eq!(state.mailboxes[1].messages.len(), 2);
+        assert!(state.mailboxes[2].messages.is_empty());
+    }
+}
+
+#[test]
 fn archive_moves_the_right_uid_and_undo_moves_it_back() {
     let fx = Fixture::new();
     let bravo = fx.thread("INBOX", "Bravo");
@@ -7312,11 +7399,12 @@ fn a_server_without_uidplus_can_move_but_cannot_authorize_reverse() {
         log.lines()
             .any(|line| line.ends_with(" IMAP MOVE undo unconfirmed"))
     );
-    let notice = fx.store.unconfirmed_server_undos(account).unwrap();
+    let notice = fx.store.unconfirmed_server_moves(account).unwrap();
     assert_eq!(
         notice,
-        [crate::outbox::DroppedWrite {
-            kind: OutboxKind::Move,
+        [crate::UnconfirmedServerMove {
+            id: fx.store.outbox(account).unwrap()[1].id,
+            subject: Some("Alpha".into()),
             source_folder: "Archive".into(),
             target_folder: "INBOX".into(),
             reason: DropReason::UnconfirmedReverse,
@@ -7324,8 +7412,19 @@ fn a_server_without_uidplus_can_move_but_cannot_authorize_reverse() {
     );
     drop(fx.store);
     fx.store = Store::open(&path).unwrap();
-    assert_eq!(fx.store.unconfirmed_server_undos(account).unwrap(), notice);
+    assert_eq!(fx.store.unconfirmed_server_moves(account).unwrap(), notice);
+    fx.store
+        .dismiss_unconfirmed_server_move(account, notice[0].id)
+        .unwrap();
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
     assert_eq!(fx.replay_as_window(), Default::default());
+    assert!(
+        fx.store
+            .unconfirmed_server_moves(account)
+            .unwrap()
+            .is_empty()
+    );
     assert!(fx.writes().is_empty());
     assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
 }

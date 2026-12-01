@@ -616,7 +616,6 @@ pub struct Session {
     pub write_back_notice: Option<Toast>,
     pub all_inboxes_read_notice: Option<Toast>,
     pub startup_crash_notice: Option<Toast>,
-    pub server_undo_notice: Option<Toast>,
     /// Counts notices shown; see [`Session::toast_generation`].
     toast_generation: u64,
     /// The manual sync acknowledgement, until the worker sends status.
@@ -749,7 +748,6 @@ impl Session {
             write_back_notice: None,
             all_inboxes_read_notice: None,
             startup_crash_notice: None,
-            server_undo_notice: None,
             worker_outages: HashSet::new(),
             toast_generation: 0,
             sync_notice: None,
@@ -2368,9 +2366,6 @@ impl Session {
 
     pub fn on_key_in_view(&mut self, key: KeyId, page_rows: usize, note_visible: bool) -> Step {
         if key == KeyId::Escape {
-            if self.status_notice().is_none() && self.chord.is_empty() && self.count.is_empty() {
-                self.server_undo_notice = None;
-            }
             self.startup_crash_notice = None;
         }
         self.apply_input(|session| session.handle_key(key, page_rows, note_visible))
@@ -8064,22 +8059,6 @@ mod tests {
         assert!(session.clear_toast_if(second));
         assert!(session.toast.is_none());
         assert!(!session.clear_toast_if(second), "nothing left to clear");
-    }
-
-    #[test]
-    fn escape_dismisses_the_server_undo_notice_after_canceling_input() {
-        let mut session = Session::new("", "", SyncKind::LocalOffline, Keymap::default());
-        let undo = Toast::plain("Server undo unconfirmed · Archive to Inbox", true);
-        session.server_undo_notice = Some(undo.clone());
-        session.show_toast("Archived", false);
-        session.clear_toast();
-        session.on_key(KeyId::Char('5'), 10);
-        assert_eq!(session.count, "5");
-        session.on_key(KeyId::Escape, 10);
-        assert!(session.count.is_empty());
-        assert_eq!(session.server_undo_notice, Some(undo));
-        session.on_key(KeyId::Escape, 10);
-        assert!(session.server_undo_notice.is_none());
     }
 
     #[test]

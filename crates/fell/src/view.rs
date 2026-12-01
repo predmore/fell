@@ -37,7 +37,7 @@ use std::sync::{Arc, OnceLock};
 use fell_core::{
     AccountConfig, AccountId, CidRepairBatch, CidRepairProgress, DropReason, DroppedWrite,
     FlagChange, FolderRole, FolderRoles, FolderSpan, ListKey, MessageId, OutboxKind, ThreadId,
-    WriteBackStatus,
+    UnconfirmedServerMove, WriteBackStatus,
 };
 use futures::StreamExt;
 use gpui::{
@@ -813,6 +813,27 @@ fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> Str
     }
 }
 
+fn unconfirmed_move_notice(session: &Session, outcome: UnconfirmedServerMove) -> (i64, Toast) {
+    let action = if outcome.reason == DropReason::UnconfirmedReverse {
+        "Server undo unconfirmed"
+    } else {
+        "Server move unconfirmed"
+    };
+    let mail = match outcome.subject.as_deref().map(str::trim) {
+        Some("") => " for “(no subject)”".into(),
+        Some(subject) => format!(
+            " for “{}”",
+            subject.split_whitespace().collect::<Vec<_>>().join(" ")
+        ),
+        None => String::new(),
+    };
+    let source = session.folder_text(&outcome.source_folder);
+    let target = session.folder_text(&outcome.target_folder);
+    let mut toast = Toast::plain(format!("{action}{mail} · {source} to {target}"), true);
+    toast.hint = Some(("Esc".into(), " to dismiss"));
+    (outcome.id, toast)
+}
+
 /// Height of one thread row. Rows never change height, so the list can
 /// place, scroll to and animate any row from its index.
 #[cfg(test)]
@@ -935,6 +956,9 @@ struct Inbox {
     store: StoreClient,
     startup_crash: Option<std::path::PathBuf>,
     worker_restart_notice: Option<(Worker, u64)>,
+    server_move_notices: Vec<(i64, Toast)>,
+    dismissed_server_moves: HashSet<i64>,
+    visible_server_move: Option<i64>,
     /// Cursor observed before the first inbox read, consumed after it paints.
     cid_repair: Option<futures::channel::oneshot::Receiver<fell_core::Result<CidRepairProgress>>>,
     account_id: AccountId,
@@ -1287,6 +1311,9 @@ impl Inbox {
             store,
             startup_crash: None,
             worker_restart_notice: None,
+            server_move_notices: Vec::new(),
+            dismissed_server_moves: HashSet::new(),
+            visible_server_move: None,
             cid_repair: None,
             theme,
             list_scroll: UniformListScrollHandle::new(),
@@ -1727,11 +1754,14 @@ impl Inbox {
                                 cx.notify();
                                 return;
                             }
-                            SyncEvent::UnconfirmedServerUndos(undos) => {
-                                inbox.session.server_undo_notice = (!undos.is_empty()).then(|| {
-                                    let text = write_back_notice(&inbox.session, &undos, false);
-                                    crate::model::Toast::plain(text, true)
-                                });
+                            SyncEvent::UnconfirmedServerMoves(moves) => {
+                                inbox.server_move_notices = moves
+                                    .into_iter()
+                                    .filter(|outcome| {
+                                        !inbox.dismissed_server_moves.contains(&outcome.id)
+                                    })
+                                    .map(|outcome| unconfirmed_move_notice(&inbox.session, outcome))
+                                    .collect();
                                 cx.notify();
                                 return;
                             }
@@ -5858,6 +5888,9 @@ impl Inbox {
         let Some(mut key) = key else {
             return;
         };
+        if key == KeyId::Escape && !event.is_held {
+            self.dismiss_visible_server_move(cx);
+        }
         if self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.session.chord.is_empty()
@@ -5942,6 +5975,43 @@ impl Inbox {
         }
         self.apply_step_with_input(step, before, key == KeyId::Enter, Some(window), cx);
         cx.stop_propagation();
+    }
+
+    fn dismiss_visible_server_move(&mut self, cx: &mut Context<Self>) {
+        if self.session.overlay != Overlay::None
+            || !self.session.chord.is_empty()
+            || !self.session.count.is_empty()
+            || self.session.status_notice().is_some()
+            || self.session.worker_outage().is_some()
+        {
+            return;
+        }
+        let Some(id) = self.visible_server_move.take() else {
+            return;
+        };
+        let account = self.account_id.clone();
+        let reply = self
+            .store
+            .call(move |store| store.dismiss_unconfirmed_server_move(&account, id));
+        cx.spawn(async move |this, cx| {
+            finish_mailbox_change(reply, |result| {
+                let _ = this.update(cx, |inbox, cx| {
+                    if result.is_ok() {
+                        inbox.dismissed_server_moves.insert(id);
+                        inbox
+                            .server_move_notices
+                            .retain(|(notice_id, _)| *notice_id != id);
+                    } else {
+                        inbox
+                            .session
+                            .show_toast("Couldn't dismiss the server notice", true);
+                    }
+                    cx.notify();
+                });
+            })
+            .await;
+        })
+        .detach();
     }
 
     fn swallow_switch_enter(&self, held: bool, now: Instant) -> bool {
@@ -7754,24 +7824,30 @@ impl Render for Inbox {
             || !self.session.count.is_empty()
             || status_labels.visual_count > 0
             || !status_labels.visual_prefix.is_empty();
+        // A saved undo outcome gives up the status slot during active feedback.
         let active = session_notice.or(image_notice.as_ref().map(|notice| &notice.toast));
-        let notice = active.or_else(|| {
-            self.session
-                .server_undo_notice
-                .as_ref()
-                .or(self.session.write_back_notice.as_ref())
-                .filter(|_| {
-                !typing
-                    && link_preview.visible.is_none()
-                    && self.session.worker_outage().is_none()
-                    && visible_overlay == Overlay::None
-                    && self
-                        .motion
-                        .closing_overlay(now)
-                        .is_none_or(|(_, fade)| fade.surface <= 0.)
-            })
+        let show_write_back =
+            active.is_none()
+                && !typing
+                && link_preview.visible.is_none()
+                && self.session.worker_outage().is_none()
+                && visible_overlay == Overlay::None
+                && self
+                    .motion
+                    .closing_overlay(now)
+                    .is_none_or(|(_, fade)| fade.surface <= 0.)
+        ;
+        let server_move = self.server_move_notices.first().filter(|_| show_write_back);
+        let notice = active.or(server_move.map(|(_, toast)| toast)).or_else(|| {
+            self.session.write_back_notice.as_ref().filter(|_| show_write_back)
         });
         self.motion.observe_notice(notice, chord_active, now);
+        self.visible_server_move = server_move.and_then(|(id, _)| {
+            let frame = self.motion.status(now);
+            let entering = frame.notice.is_some_and(|(_, opacity)| opacity > 0.);
+            let leaving = frame.leaving.is_some_and(|(_, opacity)| opacity > 0.);
+            (entering && !leaving).then_some(*id)
+        });
         if session_notice.is_none() {
             status_labels.image_failure = image_notice.and_then(|notice| notice.failure_paint);
         }

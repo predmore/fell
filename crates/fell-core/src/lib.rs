@@ -62,7 +62,8 @@ pub use message::{
     PartRole, RemoteId, TransferEncoding,
 };
 pub use outbox::{
-    DropReason, DroppedWrite, OutboxEntry, OutboxKind, OutboxState, ReplayReport, WriteBackStatus,
+    DropReason, DroppedWrite, HeldResend, OutboxEntry, OutboxKind, OutboxState, ReplayReport,
+    UnconfirmedServerMove, WriteBackStatus,
 };
 pub use parts::{CachedPart, PartCache, PartEvent, PartFetcher, PartJob, PartRequest};
 pub use search::{

@@ -735,7 +735,7 @@ impl AccountConfig {
     }
 
     /// Re-queue held changes whose exact Message-ID exists on this server.
-    /// Returns the number re-queued. The rest stay available to discard.
+    /// Returns the number re-queued. Unverifiable follow-on moves are dropped.
     pub fn resend_held_writes(&self, store: &crate::Store) -> Result<usize> {
         self.requeue_held_writes(store).map(|rows| rows.len())
     }
@@ -743,6 +743,16 @@ impl AccountConfig {
     /// Re-queue matching held changes and return their outbox IDs so callers
     /// can report completion once replay confirms the writes.
     pub fn requeue_held_writes(&self, store: &crate::Store) -> Result<Vec<i64>> {
+        self.resend_held_writes_with_outcomes(store)
+            .map(|result| result.queued)
+    }
+
+    /// Re-queue matching held changes and count follow-on moves that could
+    /// not be safely retried after the endpoint change.
+    pub fn resend_held_writes_with_outcomes(
+        &self,
+        store: &crate::Store,
+    ) -> Result<crate::HeldResend> {
         crate::imap::requeue_held_writes(self, store)
     }
 

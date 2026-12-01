@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fell_core::{
     Account, AccountConfig, BackendKind, DroppedWrite, InboxWait, OutboxState, ReaderBodyFetcher,
-    ReplyToBackfill, ReplyToProgress, Store, SyncFailureKind, SyncReport, WriteBackStatus,
+    ReplyToBackfill, ReplyToProgress, Store, SyncFailureKind, SyncReport, UnconfirmedServerMove, WriteBackStatus,
     diagnostic, fetch_missing_bodies, sync_connection_until,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -68,7 +68,7 @@ pub enum SyncEvent {
     TrashExpungeAvailability(bool),
     HeldChanges(usize),
     WriteBackStatus(WriteBackStatus),
-    UnconfirmedServerUndos(Vec<DroppedWrite>),
+    UnconfirmedServerMoves(Vec<UnconfirmedServerMove>),
     HeldAction {
         result: Result<usize, String>,
         resend: bool,
@@ -326,19 +326,19 @@ fn run(
             .unbounded_send(SyncEvent::WriteBackStatus(status))
             .is_ok()
     };
-    let mut last_undos = Vec::new();
-    let mut report_unconfirmed_undos = || {
-        if let Ok(undos) = store.unconfirmed_server_undos(&account.id)
-            && last_undos != undos
+    let mut last_moves = Vec::new();
+    let mut report_unconfirmed_moves = || {
+        if let Ok(moves) = store.unconfirmed_server_moves(&account.id)
+            && last_moves != moves
         {
-            last_undos.clone_from(&undos);
+            last_moves.clone_from(&moves);
             return events
-                .unbounded_send(SyncEvent::UnconfirmedServerUndos(undos))
+                .unbounded_send(SyncEvent::UnconfirmedServerMoves(moves))
                 .is_ok();
         }
         true
     };
-    if !report_unconfirmed_undos() {
+    if !report_unconfirmed_moves() {
         return;
     }
     let mut resending = Vec::new();
@@ -377,7 +377,7 @@ fn run(
                 return;
             }
         }
-        if !report_write_back_status() || !report_unconfirmed_undos() {
+        if !report_write_back_status() || !report_unconfirmed_moves() {
             return;
         }
         let mut resent = 0;
@@ -516,9 +516,11 @@ fn run(
                     shown |= ask == Ask::Sync;
                     if let Ask::HeldChanges { resend } = ask {
                         let result = if resend {
-                            match config.requeue_held_writes(&store) {
-                                Ok(rows) if !rows.is_empty() => {
-                                    resending.extend(rows);
+                            match config.resend_held_writes_with_outcomes(&store) {
+                                Ok(outcome)
+                                    if !outcome.queued.is_empty() || outcome.unconfirmed > 0 =>
+                                {
+                                    resending.extend(outcome.queued);
                                     continue;
                                 }
                                 // An earlier Resend is still replaying; its
