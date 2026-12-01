@@ -848,6 +848,53 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_image_paths_agree_in_compose_attachments_and_mime() {
+        use super::super::markdown::BlockBody;
+        use super::super::workspace::{image_file, list_closure, resolve_closure};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("port map.png");
+        std::fs::write(&path, b"png-bytes").unwrap();
+        let fields = DraftFields::default();
+
+        for source in [
+            "![Port map](./port\nmap.png)",
+            "![Port map](./port map.png\n)",
+            "![Port map](./port map.png)",
+        ] {
+            let doc = markdown_to_doc(source);
+            let [block] = doc.blocks.as_slice() else {
+                panic!("expected one block for {source:?}");
+            };
+            let BlockBody::Image { src, .. } = &block.body else {
+                panic!("expected an image for {source:?}");
+            };
+            assert_eq!(src, "./port map.png");
+            assert_eq!(
+                image_file(temp.path(), src),
+                Some(path.canonicalize().unwrap())
+            );
+
+            let (listed, issues) = list_closure(temp.path(), &fields, source);
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(&listed[0].path, src);
+            assert!(listed[0].inline);
+
+            let closure = resolve_closure(temp.path(), &fields, source);
+            assert!(closure.issues.is_empty(), "{:?}", closure.issues);
+            assert_eq!(closure.files.len(), 1);
+            assert_eq!(&closure.files[0].path, src);
+            assert!(closure.files[0].inline);
+
+            let outgoing = sample(source, closure.files);
+            assert!(outgoing.html.contains("src=\"cid:port map.png\""));
+            let mime = String::from_utf8(outgoing.mime).unwrap();
+            assert!(mime.contains("Content-ID: <port map.png>"));
+        }
+    }
+
+    #[test]
     fn base64_wraps_every_payload_line() {
         let wrapped = base64_wrapped(&vec![0x61; 300]);
         for line in wrapped.split("\r\n") {

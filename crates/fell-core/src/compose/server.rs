@@ -105,7 +105,7 @@ impl StoredCompose {
         let declared = parsed.as_ref().map_or(&self.fields.attachments, |parsed| {
             &parsed.fields.attachments
         });
-        let inline = workspace::inline_image_paths(&self.body);
+        let inline = super::inline_image_paths(&self.body);
         let mut seen = HashSet::new();
         let unavailable = declared
             .iter()
