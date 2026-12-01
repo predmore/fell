@@ -1196,6 +1196,10 @@ pub fn address_copy(email: &str) -> Option<(String, String)> {
 /// first `<` as the address.
 pub fn name_and_address(name: Option<&str>, email: &str) -> String {
     let email = copyable_address(email);
+    // A name with no address left to copy would paste as a broken `Name <>`.
+    if email.is_empty() {
+        return String::new();
+    }
     let Some(name) = name
         .map(|name| display_safe(&one_line(&name.replace(['<', '>'], " "))))
         .filter(|name| !name.is_empty())
@@ -1709,6 +1713,8 @@ mod tests {
 
     #[test]
     fn name_and_address_reads_as_a_to_line_takes_it() {
+        assert_eq!(name_and_address(Some("Ada"), ""), "");
+        assert_eq!(name_and_address(Some("Ada"), "\u{202E}"), "");
         assert_eq!(name_and_address(None, "ada@x.org"), "ada@x.org");
         assert_eq!(name_and_address(Some("  "), "ada@x.org"), "ada@x.org");
         assert_eq!(
