@@ -1012,11 +1012,13 @@ async fn post(
     mode_generation: u64,
 ) -> zbus::Result<Active> {
     let mut hints = HashMap::from([("desktop-entry", Value::from(APP_ID))]);
-    let timeout = if !notice.kind.is_mail() {
+    let timeout = if notice.kind.is_feedback() {
         hints.insert("transient", Value::from(true));
         FEEDBACK_TIMEOUT_MS
     } else {
-        hints.insert("category", Value::from("email.arrived"));
+        if notice.kind.is_mail() {
+            hints.insert("category", Value::from("email.arrived"));
+        }
         -1
     };
     let reply = conn

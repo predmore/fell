@@ -971,14 +971,8 @@ impl Inbox {
                         self.session
                             .show_toast("The agent is waiting on you · Space a p", false);
                     }
-                    // An inactive account may still be in a focused Fell window.
-                    // Ask the window directly before posting a desktop notice.
-                    if let Some(queue) = &self.notifications
-                        && let Some(handle) = cx.try_global::<super::InboxWindow>().copied()
-                        && handle
-                            .0
-                            .update(cx, |_, window, _| !window.is_window_active())
-                            .unwrap_or(false)
+                    if cx.active_window().is_none()
+                        && let Some(queue) = &self.notifications
                     {
                         queue.agent_waiting();
                     }
