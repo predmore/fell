@@ -668,7 +668,7 @@ impl Store {
             params![
                 account.as_str(),
                 UNCONFIRMED_SERVER_UNDO,
-                UNCONFIRMED_HELD_MOVE
+                UNCONFIRMED_FOLLOW_ON
             ],
             |row| {
                 Ok(UnconfirmedServerMove {
@@ -696,7 +696,7 @@ impl Store {
                 account.as_str(),
                 id,
                 UNCONFIRMED_SERVER_UNDO,
-                UNCONFIRMED_HELD_MOVE
+                UNCONFIRMED_FOLLOW_ON
             ],
         )?;
         Ok(())
@@ -1485,7 +1485,7 @@ fn inbound(
 }
 
 pub(crate) const UNCONFIRMED_SERVER_UNDO: &str = "server undo unconfirmed";
-pub(crate) const UNCONFIRMED_HELD_MOVE: &str = "server follow-on move unconfirmed";
+pub(crate) const UNCONFIRMED_FOLLOW_ON: &str = "server follow-on move unconfirmed";
 
 fn keep_notice_subject(conn: &Connection, id: i64) -> Result<()> {
     conn.execute(
@@ -1765,7 +1765,7 @@ pub(crate) fn unfinished(
            AND NOT (kind = 'append_draft' AND state = 'dropped' AND append_checks > 0 AND generation = ?3)
            AND NOT (kind = 'move' AND error IN (?4, ?5) AND NOT notice_dismissed)",
         params![account_id.as_str(), now_unix() - KEEP_SETTLED_SECS, generation(&tx, account_id)?,
-            UNCONFIRMED_SERVER_UNDO, UNCONFIRMED_HELD_MOVE],
+            UNCONFIRMED_SERVER_UNDO, UNCONFIRMED_FOLLOW_ON],
     )?;
     let generation = generation(&tx, account_id)?;
     if allow_writes != 0 {
@@ -2324,7 +2324,7 @@ pub(crate) fn settle(
                         .and_then(DropReason::notice_code)
                 ],
             )?;
-            if error == UNCONFIRMED_SERVER_UNDO {
+            if matches!(error, UNCONFIRMED_SERVER_UNDO | UNCONFIRMED_FOLLOW_ON) {
                 keep_notice_subject(&tx, entry.id)?;
             }
             tx.commit()?;

@@ -7,17 +7,16 @@
 //!
 //! Before a row's first `UID MOVE`, replay records the target's UIDVALIDITY
 //! and UIDNEXT (`STATUS`), then marks the row sent. When the reply is lost
-//! or has no `COPYUID`, the server may have moved the message without
-//! saying where, so a missing `COPYUID` is never taken as done. Replay
-//! checks the bounded range of UIDs allocated since the recorded UIDNEXT
-//! and verifies the exact Message-ID. Replay rearms a MOVE only after
-//! confirming the destination did not get it and the original UID remains
-//! in the source. Other misses back off. At the retry limit a confirmed
-//! source copy is restored to its folder in Fell.
+//! or a tagged NO has no `COPYUID`, the server may have moved the message
+//! without saying where. Replay rearms a MOVE only when it can account
+//! for every destination allocation since dispatch and the original UID
+//! remains in the source. A tagged OK from a server without UIDPLUS
+//! settles the move without giving later writes a destination UID.
+//! At the retry limit a confirmed source copy is restored in Fell.
 //!
-//! A refusal (NO or BAD) is retried with backoff and the row is dropped
-//! after [`MAX_ATTEMPTS`]. A dropped connection ends the pass. An oversized
-//! line during recovery counts as an inconclusive check. Moves keep their queue order
+//! Refusals and inconclusive checks back off up to [`MAX_ATTEMPTS`].
+//! A dropped connection ends the pass. An oversized line during recovery
+//! counts as an inconclusive check. Moves keep their queue order
 //! because a move can change a later write's UID. A refused STORE can
 //! retry on its own. A STORE with an unknown outcome holds its copy until
 //! replay can check what reached the server.
@@ -1525,6 +1524,8 @@ impl Pass<'_> {
             }
             return Ok(());
         }
+        // A tagged NO can leave copies in both mailboxes without COPYUID
+        // (RFC 6851 §§3.3, 4.3). Source presence alone cannot authorize retry.
         // A partial response can account for every newly allocated UID.
         // Allow the other UIDs to retry only when that span is complete
         // and their original copies are still present.
@@ -1808,6 +1809,12 @@ impl Pass<'_> {
     }
 
     fn drop_row(&mut self, index: usize, reason: DropReason, message: &str) -> Result<(), Stop> {
+        if reason == DropReason::UnconfirmedMove && self.entries[index].follows_move.is_some() {
+            if self.drop_quietly(index, outbox::UNCONFIRMED_FOLLOW_ON)? != Settled::Retired {
+                crate::diagnostic!(WARN, "IMAP MOVE follow-on unconfirmed");
+            }
+            return Ok(());
+        }
         let unconfirmed_undo = reason == DropReason::UnconfirmedReverse;
         let message = if unconfirmed_undo {
             outbox::UNCONFIRMED_SERVER_UNDO

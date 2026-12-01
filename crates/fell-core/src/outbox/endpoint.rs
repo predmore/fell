@@ -3,7 +3,7 @@ use rusqlite::params;
 use crate::{AccountConfig, AccountId, Result, Store};
 
 use super::{
-    ENTRY_COLS, OutboxEntry, UNCONFIRMED_HELD_MOVE, UNCONFIRMED_SERVER_UNDO,
+    ENTRY_COLS, OutboxEntry, UNCONFIRMED_FOLLOW_ON, UNCONFIRMED_SERVER_UNDO,
     UNIDENTIFIED_SPLIT_MOVE, enabled, generation, now_unix, select_entries,
 };
 
@@ -215,7 +215,7 @@ pub(crate) fn requeue_dependent_move(
     let notice = if row.reverses.is_some() {
         UNCONFIRMED_SERVER_UNDO
     } else {
-        UNCONFIRMED_HELD_MOVE
+        UNCONFIRMED_FOLLOW_ON
     };
     let outcome = if changed != 0 {
         DependentMove::Queued

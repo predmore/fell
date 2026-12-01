@@ -863,8 +863,12 @@ fn resending_a_held_follow_on_uses_only_its_parents_placement() {
 
         let report = next.replay_outbox(&fx.store).unwrap();
         assert_eq!(report.sent, if uidplus { 2 } else { 1 });
+        assert!(report.dropped.is_empty());
         if !uidplus {
-            assert_eq!(report.dropped[0].reason, DropReason::UnconfirmedMove);
+            let notice = fx.store.unconfirmed_server_moves(account).unwrap();
+            assert_eq!(notice.len(), 1);
+            assert_eq!(notice[0].id, rows[1].id);
+            assert_eq!(notice[0].reason, DropReason::UnconfirmedMove);
         }
         let state = next_server.state.lock().unwrap();
         let moves: Vec<_> = state
@@ -3398,9 +3402,11 @@ fn a_synced_same_message_id_copy_cannot_supply_a_dependent_move() {
     assert!(fx.copy_recorded("Archive", 1));
     fx.clear_commands();
 
-    let mut dropped = fx.replay_until_dropped();
-    dropped.extend(fx.replay_as_window().dropped);
-    assert!(dropped.iter().any(|drop| drop.target_folder == "Work"));
+    fx.replay_until_dropped();
+    fx.replay_as_window();
+    let notice = fx.store.unconfirmed_server_moves(account).unwrap();
+    assert_eq!(notice.len(), 1);
+    assert_eq!(notice[0].target_folder, "Work");
     assert_eq!(fx.replay_as_window().sent, 1);
     assert!(
         !fx.commands()
@@ -7477,6 +7483,39 @@ fn sent_filing_stops_showing_a_retry_when_server_filing_is_selected() {
 }
 
 #[test]
+fn a_move_no_without_copyuid_does_not_duplicate_a_partial_copy() {
+    let fx = Fixture::new();
+    let account = &fx.account.id;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+    {
+        let mut writes = fx.server.writes.lock().unwrap();
+        writes.uidplus = false;
+        writes.partial_move = Some(1);
+        writes.retain_partial_move_source = true;
+    }
+    fx.clear_commands();
+
+    assert_eq!(fx.replay_as_window().waiting, 1);
+    assert!(fx.store.outbox(account).unwrap()[0].sent);
+    for _ in 1..super::write_back::MAX_ATTEMPTS {
+        fx.make_due();
+        fx.replay_as_window();
+    }
+    assert_eq!(fx.replay_as_window(), Default::default());
+    let moves: Vec<_> = without_tags(&fx.commands())
+        .into_iter()
+        .filter(|line| line.starts_with("UID MOVE "))
+        .collect();
+    assert_eq!(moves, ["UID MOVE 1 \"Archive\""]);
+    assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+    assert_eq!(
+        fx.on_server("INBOX"),
+        [(1, "Alpha".into()), (2, "Bravo".into())]
+    );
+}
+
+#[test]
 fn an_upgrade_keeps_a_legacy_guessed_trash_placement() {
     let fx = with_trash_and_junk();
     let account = &fx.account.id;
@@ -7643,6 +7682,55 @@ fn a_server_without_uidplus_can_move_but_cannot_authorize_reverse() {
     );
     assert!(fx.writes().is_empty());
     assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+}
+
+#[test]
+fn a_follow_on_without_a_verified_placement_keeps_a_named_notice() {
+    let (_temp, path) = write_back_db("follow-on-notice");
+    let mut fx = Fixture::with_store(Store::open(&path).unwrap());
+    let account = &fx.account.id;
+    fx.server.writes.lock().unwrap().uidplus = false;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+    fx.store
+        .move_thread(account, &alpha, "Archive", "Work")
+        .unwrap();
+    let child = fx.store.outbox(account).unwrap()[1].id;
+    fx.clear_commands();
+
+    let report = fx.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (1, 0));
+    assert!(report.dropped.is_empty(), "the durable notice is enough");
+    assert_eq!(
+        without_tags(&fx.writes()),
+        ["SELECT \"INBOX\"", "UID MOVE 1 \"Archive\""]
+    );
+    assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+    assert!(fx.on_server("Work").is_empty());
+
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert_eq!(
+        fx.store.unconfirmed_server_moves(account).unwrap(),
+        [crate::UnconfirmedServerMove {
+            id: child,
+            subject: Some("Alpha".into()),
+            source_folder: "Archive".into(),
+            target_folder: "Work".into(),
+            reason: DropReason::UnconfirmedMove,
+        }]
+    );
+    fx.store
+        .dismiss_unconfirmed_server_move(account, child)
+        .unwrap();
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert!(
+        fx.store
+            .unconfirmed_server_moves(account)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

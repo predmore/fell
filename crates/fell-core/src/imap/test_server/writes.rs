@@ -22,6 +22,8 @@ pub(in crate::imap) struct WriteFixture {
     pub refuse: Option<String>,
     /// Move only this many UIDs from the next set, then reply with NO.
     pub partial_move: Option<usize>,
+    /// Leave the originals in place when a partial MOVE returns NO.
+    pub retain_partial_move_source: bool,
     /// Run the hook when the next `SELECT` arrives, then answer it with NO.
     pub before_refusing_select: Option<Box<dyn FnOnce() + Send>>,
     pub refuse_select_mailbox: Option<String>,
@@ -605,7 +607,9 @@ fn place(
         if !copyuid.is_empty() {
             reply.push_str(&format!("* OK {copyuid}moved\r\n"));
         }
-        reply.push_str(&take_out(state, from, &picked));
+        if partial.is_none() || !writes.retain_partial_move_source {
+            reply.push_str(&take_out(state, from, &picked));
+        }
         let status = if partial.is_some() {
             "NO MOVE partially completed"
         } else {
