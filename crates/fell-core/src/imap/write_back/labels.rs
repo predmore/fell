@@ -3,7 +3,7 @@ use super::{
 };
 use crate::Error;
 use crate::imap::{folder_name, utf7::encode_modified_utf7};
-use crate::outbox::labels::{self, Applied};
+use crate::outbox::labels::{self, Applied, LabelDependency};
 
 impl Pass<'_> {
     pub(super) fn replay_label(
@@ -20,10 +20,19 @@ impl Pass<'_> {
             return Ok(());
         }
         if let Some(id) = entry.reverses {
-            match labels::settled_original(self.store, id)? {
-                Some(true) => {}
-                Some(false) => return self.finish_label(index, &entry, Applied::Unchanged),
-                None => return Ok(()),
+            match labels::label_dependency(self.store, id)? {
+                LabelDependency::Waiting => return Ok(()),
+                LabelDependency::Applied => {}
+                LabelDependency::Unconfirmed if entry.kind == OutboxKind::BridgeLabel => {
+                    return self.drop_row(
+                        index,
+                        DropReason::NotFound,
+                        "previous server label change could not be confirmed",
+                    );
+                }
+                LabelDependency::NotApplied | LabelDependency::Unconfirmed => {
+                    return self.finish_label(index, &entry, Applied::Unchanged);
+                }
             }
         }
         let add = entry

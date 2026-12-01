@@ -1616,6 +1616,53 @@ fn bridge_label_removal_reports_a_copy_created_by_another_client() {
 }
 
 #[test]
+fn bridge_label_removal_reports_an_unconfirmed_add_before_sync() {
+    for undo in [false, true] {
+        let mut state = state();
+        state.mailboxes.push(mailbox("Labels/Review", "", 8, &[]));
+        let fx = Fixture::with_server_for_backend(
+            Store::open_in_memory().unwrap(),
+            TestServer::spawn(state),
+            BackendKind::Bridge,
+        );
+        let account = &fx.account.id;
+        let alpha = fx.thread("INBOX", "Alpha");
+        fx.store
+            .label_thread(account, &alpha, crate::LabelChange::Add("Review".into()))
+            .unwrap();
+        fx.server.writes.lock().unwrap().lose_reply_to = Some("COPY");
+        assert!(fx.replay().interrupted.is_some());
+        assert_eq!(fx.on_server("Labels/Review"), [(1, "Alpha".into())]);
+        assert!(!fx.copy_recorded("Labels/Review", 1));
+
+        if undo {
+            fx.store.undo(account).unwrap();
+        } else {
+            fx.store
+                .label_thread(account, &alpha, crate::LabelChange::Remove("Review".into()))
+                .unwrap();
+        }
+        fx.make_due();
+        fx.clear_commands();
+        let report = fx.replay_as_window();
+        assert_eq!(report.waiting, 0);
+        assert_eq!(report.dropped.len(), 2);
+        assert!(report.dropped.iter().all(|write| {
+            write.reason == DropReason::NotFound && write.target_folder == "Labels/Review"
+        }));
+        let rows = fx.store.outbox(account).unwrap();
+        assert_eq!(rows[1].reverses, Some(rows[0].id));
+        assert_eq!((rows[1].state, rows[1].sent), (OutboxState::Dropped, false));
+        assert!(fx.writes().is_empty());
+
+        fx.sync();
+        assert!(fx.copy_recorded("Labels/Review", 1));
+        assert_eq!(fx.replay_as_window(), Default::default());
+        assert_eq!(fx.on_server("Labels/Review"), [(1, "Alpha".into())]);
+    }
+}
+
+#[test]
 fn bridge_label_undo_leaves_both_copies_after_an_interrupted_copy() {
     let server = TestServer::spawn(state());
     {

@@ -258,20 +258,33 @@ pub(crate) fn pending(store: &Store, account: &AccountId, id: i64) -> Result<Opt
     )?.pop())
 }
 
-pub(crate) fn settled_original(store: &Store, id: i64) -> Result<Option<bool>> {
-    let state: Option<String> = store
+pub(crate) enum LabelDependency {
+    Waiting,
+    Applied,
+    NotApplied,
+    Unconfirmed,
+}
+
+pub(crate) fn label_dependency(store: &Store, id: i64) -> Result<LabelDependency> {
+    let original: Option<(String, bool)> = store
         .connection()
         .query_row(
-            "SELECT state FROM server_outbox WHERE id = ?1",
+            "SELECT state, sent FROM server_outbox WHERE id = ?1",
             [id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(match state.as_deref() {
-        Some("pending") => None,
-        Some("done") => Some(true),
-        _ => Some(false),
-    })
+    Ok(
+        match original
+            .as_ref()
+            .map(|(state, sent)| (state.as_str(), *sent))
+        {
+            Some(("pending", _)) => LabelDependency::Waiting,
+            Some(("done", _)) => LabelDependency::Applied,
+            Some(("dropped", true)) => LabelDependency::Unconfirmed,
+            _ => LabelDependency::NotApplied,
+        },
+    )
 }
 
 /// A settled add records the exact placement returned by COPYUID. Bind a
