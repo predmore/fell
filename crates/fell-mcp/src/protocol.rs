@@ -8,15 +8,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::io::{BufRead, Write};
+use std::sync::{Mutex, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use fell_core::{AccountId, Store};
+use fell_core::{AccountId, AgentGrant, Store};
 use serde_json::{Value, json};
 
 use crate::tools;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+const GRANT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const TOOLS_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
 
 pub struct Session {
     pub(crate) store: Store,
@@ -26,6 +30,8 @@ pub struct Session {
     /// Aliases for headers that are not already safe tokens.
     ids: RefCell<ShownIds>,
     initialized: bool,
+    client_ready: bool,
+    last_grant: Option<AgentGrant>,
 }
 
 /// Shown id to stored header. A shown id is never reused for a second row.
@@ -106,6 +112,8 @@ impl Session {
             mutations: MutationBudget::production(),
             ids: RefCell::new(ShownIds::new()),
             initialized: false,
+            client_ready: false,
+            last_grant: None,
         })
     }
 
@@ -202,8 +210,9 @@ impl Session {
         let method = obj.get("method").and_then(Value::as_str);
         let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
         if !has_id {
-            // Notifications, including `notifications/initialized`, have no
-            // response. Tools are accepted once `initialize` has succeeded.
+            if jsonrpc_ok && self.initialized && method == Some("notifications/initialized") {
+                self.client_ready = true;
+            }
             return None;
         }
         let Some(method) = method else {
@@ -216,26 +225,55 @@ impl Session {
         Some(self.handle_request(method, &id, &params))
     }
 
-    pub fn serve<R: BufRead, W: Write>(
+    pub fn serve<R: BufRead, W: Write + Send>(
         &mut self,
         mut reader: R,
-        mut writer: W,
+        writer: W,
     ) -> std::io::Result<()> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                return Ok(());
+        // Keep the grant read and the frame it produces under the same lock.
+        // A stale tools/list response cannot overtake a change notification.
+        let io = Mutex::new((self, writer));
+        thread::scope(|scope| {
+            let (_stop, stopped) = mpsc::channel::<()>();
+            let io = &io;
+            thread::Builder::new()
+                .name("fell-mcp-grants".into())
+                .spawn_scoped(scope, move || {
+                    while let Err(mpsc::RecvTimeoutError::Timeout) =
+                        stopped.recv_timeout(GRANT_POLL_INTERVAL)
+                    {
+                        let (session, writer) = &mut *io.lock().unwrap();
+                        if session.grant_changed() && write_frame(writer, TOOLS_CHANGED).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    return Ok(());
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let (session, writer) = &mut *io.lock().unwrap();
+                if let Some(response) = session.handle_line(&line) {
+                    write_frame(writer, &response)?;
+                }
             }
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(response) = self.handle_line(line.trim_end_matches(['\r', '\n'])) {
-                writer.write_all(response.as_bytes())?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
-            }
+        })
+    }
+
+    fn grant_changed(&mut self) -> bool {
+        if !self.client_ready {
+            return false;
         }
+        let Ok(grant) = self.store.agent_grant(&self.account_id, &self.agent_id) else {
+            return false;
+        };
+        self.last_grant.replace(grant) != Some(grant)
     }
 
     fn handle_request(&mut self, method: &str, id: &Value, params: &Value) -> String {
@@ -269,25 +307,30 @@ impl Session {
             PROTOCOL_VERSION
         };
         self.initialized = true;
+        let grant = self.store.agent_grant(&self.account_id, &self.agent_id);
+        self.last_grant = grant.as_ref().ok().copied();
         rpc_result(
             id,
             json!({
                 "protocolVersion": version,
-                "capabilities": { "tools": { "listChanged": false } },
+                "capabilities": { "tools": { "listChanged": true } },
                 "serverInfo": {
                     "name": "fell-mcp",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": self.instructions(),
+                "instructions": self.instructions(grant),
             }),
         )
     }
 
-    fn tools_list(&self, id: &Value) -> String {
+    fn tools_list(&mut self, id: &Value) -> String {
         let grant = match self.store.agent_grant(&self.account_id, &self.agent_id) {
             Ok(grant) => grant,
             Err(err) => return rpc_error(id, -32603, &err.to_string()),
         };
+        // The watcher compares against what the client was last told, so a
+        // scope turned on and off again between polls is still announced.
+        self.last_grant = Some(grant);
         let tools = tools::visible(&grant)
             .into_iter()
             .filter(|tool| !crate::tools::transmits(tool.name))
@@ -320,14 +363,14 @@ impl Session {
         }
     }
 
-    fn instructions(&self) -> String {
+    fn instructions(&self, grant: fell_core::Result<AgentGrant>) -> String {
         let mut text = format!(
             "Fell agent `{}` on account `{}`. This server speaks stdio only. Tools search and read the local mailbox, list folders, threads and labels, triage (label, move, archive, star, mark read or unread, snooze, unsnooze), leave notes and suggestions, and save drafts for a person to review in Fell. Triage and annotation each require their own scope. Mailbox changes are rate-limited. request_send only opens the compose editor. There is no send tool that transmits. Mail leaves the machine only from the Fell window. {} ",
             self.agent_id,
             self.account_id.as_str(),
             crate::untrusted::UNTRUSTED_NOTE
         );
-        match self.store.agent_grant(&self.account_id, &self.agent_id) {
+        match grant {
             Ok(grant) if grant.enabled => {
                 let mut scopes = Vec::new();
                 if grant.read {
@@ -362,6 +405,11 @@ impl Session {
         }
         text
     }
+}
+
+fn write_frame(writer: &mut impl Write, frame: &str) -> std::io::Result<()> {
+    writeln!(writer, "{frame}")?;
+    writer.flush()
 }
 
 fn rpc_result(id: &Value, result: Value) -> String {
@@ -547,6 +595,16 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn agent_matcher_names_equal_the_served_tools() {
+        let grant = AgentGrant::enabled(true, true, true).with_annotation(true);
+        let (mut session, _) = session_with(grant, "bot");
+        init(&mut session);
+        let mut names = tool_names(&mut session);
+        names.sort_unstable();
+        assert_eq!(names, fell_agent::FELL_MCP_TOOLS);
     }
 
     #[test]
@@ -847,6 +905,33 @@ mod tests {
             .set_agent_grant(&session.account_id, "bot", AgentGrant::DISABLED)
             .unwrap();
         assert!(tool_names(&mut session).is_empty());
+    }
+
+    #[test]
+    fn tools_list_records_the_grant_it_served() {
+        let (mut session, _) = session_with(AgentGrant::DISABLED, "bot");
+        // `init` sends `notifications/initialized`: the watcher is live.
+        init(&mut session);
+        assert!(session.client_ready);
+        let read = AgentGrant::enabled(true, false, false);
+        session
+            .store
+            .set_agent_grant(&session.account_id, "bot", read)
+            .unwrap();
+        // The client lists tools before the watcher polls: that list already
+        // told it about Read, so the poll has nothing new to announce.
+        assert!(!tool_names(&mut session).is_empty());
+        assert_eq!(session.last_grant, Some(read));
+        assert!(!session.grant_changed());
+        // Read on and off again between polls: what the client was last
+        // told (Read) differs, so the revocation is announced.
+        assert!(!tool_names(&mut session).is_empty());
+        session
+            .store
+            .set_agent_grant(&session.account_id, "bot", AgentGrant::DISABLED)
+            .unwrap();
+        assert!(session.grant_changed());
+        assert!(!session.grant_changed());
     }
 
     #[test]

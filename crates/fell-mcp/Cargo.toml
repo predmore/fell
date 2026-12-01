@@ -27,9 +27,16 @@ thiserror.workspace = true
 toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
+async-io = "2"
+fell-agent = { path = "../fell-agent" }
+futures = "0.3"
 # Tests index and rank with a tiny test embedder (`Store::testing_*`). Dev
 # only: `cargo build -p fell-mcp --release` does not enable `test-utils`.
 fell-core = { workspace = true, features = ["test-utils"] }
 
 # Isolated XDG roots for the real stdio binary test.
 tempfile = "3"
+
+[[test]]
+name = "acp"
+harness = false

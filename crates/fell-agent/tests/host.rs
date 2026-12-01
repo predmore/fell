@@ -12,7 +12,7 @@ use async_io::{Async, Timer, block_on};
 use fell_agent::{
     AcpHost, AgentHost, ContextRef, ExitInfo, HostClosed, HostError, HostEvent, HostEvents,
     LaunchSpec, McpSource, McpTool, ModeId, OptionId, PermissionId, PermissionKind, PlanStatus,
-    Prompt, SessionSpec, ToolKind, ToolStatus, TurnEndReason, TurnId, resolve_program,
+    Prompt, SessionSpec, ToolKind, ToolStatus, TurnEndReason, TurnId, fell_tool, resolve_program,
 };
 use futures::future::{Either, select};
 use futures::io::{AsyncBufReadExt, BufReader};
@@ -222,6 +222,104 @@ fn permission() -> Value {
             {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
         ]
     })
+}
+
+#[test]
+fn matches_fell_tools_only_in_verified_permission_shapes() {
+    use fell_agent::HarnessId;
+
+    isolated(
+        "matches_fell_tools_only_in_verified_permission_shapes",
+        true,
+        |root| {
+            // Claude v0.113.0 repeats the raw tool name in the permission
+            // call. Servers are named per session, as Fell names them.
+            const SERVER: &str = "fell_0123456789abcdef";
+            const OTHER: &str = "fell_fedcba9876543210";
+            let claude = json!({
+                "toolCallId": "claude", "name": format!("mcp__{SERVER}__search"), "kind": "other",
+                "title": "fell: search", "status": "pending", "rawInput": {"query": "invoice"},
+                "_meta": {"claudeCode": {"toolName": format!("mcp__{SERVER}__search"), "mcpServer": {"name": SERVER, "source": "project"}}}
+            });
+            // Gemini v0.71.1 supplies the server and tool in its own
+            // namespace, but trims the server name, so a user-config server
+            // keyed "fell " reads as "fell": never trusted.
+            let gemini = json!({
+                "toolCallId": "gemini", "title": "archive", "status": "pending",
+                "_meta": {"gemini-cli": {"mcp": {"server_name": SERVER, "tool_name": "archive"}}}
+            });
+            let cases = [
+                (HarnessId::ClaudeCode, claude.clone(), Some("search")),
+                (HarnessId::Gemini, gemini.clone(), None),
+                (HarnessId::ClaudeCode, gemini.clone(), None),
+                (HarnessId::Gemini, claude.clone(), None),
+                (
+                    HarnessId::ClaudeCode,
+                    json!({"toolCallId": "title", "title": format!("mcp__{SERVER}__search")}),
+                    None,
+                ),
+                (
+                    HarnessId::ClaudeCode,
+                    json!({"toolCallId": "prefix", "name": format!("mcp__{SERVER}-other__search")}),
+                    None,
+                ),
+                (
+                    HarnessId::ClaudeCode,
+                    json!({"toolCallId": "unknown", "name": format!("mcp__{SERVER}__send")}),
+                    None,
+                ),
+                (
+                    HarnessId::Gemini,
+                    json!({"toolCallId": "other", "_meta": {"gemini-cli": {"mcp": {"server_name": "Fell", "tool_name": "search"}}}}),
+                    None,
+                ),
+                (HarnessId::Codex, claude.clone(), None),
+                (HarnessId::OpenCode, claude.clone(), None),
+                (HarnessId::Goose, claude.clone(), None),
+                (
+                    HarnessId::Custom {
+                        id: "claude-code".into(),
+                        label: "Custom".into(),
+                        program: "custom".into(),
+                        args: vec![],
+                    },
+                    claude,
+                    None,
+                ),
+            ];
+            let actions: Vec<_> = cases
+                .iter()
+                .map(|(_, call, _)| {
+                    let mut action = permission();
+                    action["tool_call"] = call.clone();
+                    action
+                })
+                .collect();
+            let fixture = Fixture::new(root, json!({"turns": [actions]}));
+            let (mut host, mut events) = fixture.start();
+            started(&mut events);
+            let turn = prompt(&mut host, "Check the request identities");
+            turn_started(&mut events, turn);
+            for (preset, call, expected) in cases {
+                let event = next(&mut events);
+                let HostEvent::Permission { id, tool_call, .. } = event else {
+                    panic!("expected a permission request, got {event:?}");
+                };
+                assert_eq!(tool_call.id, call["toolCallId"].as_str().unwrap());
+                assert_eq!(
+                    fell_tool(&preset, SERVER, &tool_call),
+                    expected,
+                    "{preset:?}: {call}"
+                );
+                // Another session's server, or plain `fell`, never matches.
+                assert_eq!(fell_tool(&preset, OTHER, &tool_call), None);
+                assert_eq!(fell_tool(&preset, "fell", &tool_call), None);
+                host.answer_permission(id, Some(OptionId("deny".into())));
+            }
+            turn_ended(&mut events, turn, TurnEndReason::EndTurn);
+            clean_exit(&mut host, &mut events);
+        },
+    );
 }
 
 fn read_permission(events: &mut HostEvents) -> PermissionId {
