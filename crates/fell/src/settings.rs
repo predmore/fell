@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use fell_core::NotificationMode;
 use toml_edit::{DocumentMut, Item, Value};
 
+use crate::agent_layout::PANEL_WIDTH_PX;
 use crate::density::Density;
 use crate::mailbox;
 use crate::motion::Motion;
@@ -27,6 +28,7 @@ pub enum Preference {
     FontSize,
     Density,
     PaneSplit,
+    AgentPanelWidth,
     ReduceMotion,
     ReadDwell,
     WebViewDefault,
@@ -36,11 +38,12 @@ pub enum Preference {
 }
 
 impl Preference {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Theme,
         Self::FontSize,
         Self::Density,
         Self::PaneSplit,
+        Self::AgentPanelWidth,
         Self::ReduceMotion,
         Self::ReadDwell,
         Self::WebViewDefault,
@@ -55,6 +58,7 @@ impl Preference {
             Self::FontSize => "font_size",
             Self::Density => "density",
             Self::PaneSplit => "pane_split",
+            Self::AgentPanelWidth => "agent_panel_width",
             Self::ReduceMotion => "reduce_motion",
             Self::ReadDwell => "read_dwell_ms",
             Self::WebViewDefault => "web_view_for_bulk",
@@ -70,6 +74,7 @@ impl Preference {
             Self::FontSize => "Font size",
             Self::Density => "Density",
             Self::PaneSplit => "Pane split",
+            Self::AgentPanelWidth => "Agent panel width",
             Self::ReduceMotion => "Reduce motion",
             Self::ReadDwell => "Mark-read delay",
             Self::WebViewDefault => "Web view default",
@@ -85,6 +90,7 @@ impl Preference {
             Self::FontSize => "Settings: Font size",
             Self::Density => "Settings: Density",
             Self::PaneSplit => "Settings: Pane split",
+            Self::AgentPanelWidth => "Settings: Agent panel width",
             Self::ReduceMotion => "Settings: Reduce motion",
             Self::ReadDwell => "Settings: Mark-read delay",
             Self::WebViewDefault => "Settings: Web view default",
@@ -100,6 +106,7 @@ impl Preference {
             Self::FontSize => "Inbox and composer text.",
             Self::Density => "Row spacing in the thread list.",
             Self::PaneSplit => "List width beside the conversation.",
+            Self::AgentPanelWidth => "Agent panel width beside the mail panes.",
             Self::ReduceMotion => "Limit interface animations.",
             Self::ReadDwell => "Wait before marking an open thread read.",
             Self::WebViewDefault if values.reading.web_view_for_bulk => {
@@ -132,6 +139,9 @@ impl Preference {
                 .map_or_else(|| "System".into(), |px| format!("{px} px")),
             Self::Density => values.density.label().into(),
             Self::PaneSplit => format!("{}%", (values.pane_split + 5) / 10),
+            Self::AgentPanelWidth => values
+                .agent_panel_width
+                .map_or_else(|| "Automatic".into(), |width| format!("{width} px")),
             Self::ReduceMotion => match values.reduce_motion {
                 None => "Follow desktop",
                 Some(true) => "On",
@@ -183,6 +193,14 @@ impl Preference {
             },
             Self::Density => values.density.cycle(backwards).as_str().into(),
             Self::PaneSplit => split_value(step_split(values.pane_split, backwards)),
+            Self::AgentPanelWidth => match step(
+                &[0, 340, 400, 460, 520, 560],
+                values.agent_panel_width.map_or(0, u64::from),
+                backwards,
+            ) {
+                0 => "auto".into(),
+                width => Value::from(width as i64),
+            },
             Self::ReduceMotion => match cycle(
                 &[None, Some(true), Some(false)],
                 values.reduce_motion,
@@ -239,6 +257,14 @@ impl Preference {
                 values.pane_split = SPLIT_RANGE
                     .contains(&split)
                     .then(|| (split * 1000.0).round() as u16)?;
+            }
+            Self::AgentPanelWidth => {
+                values.agent_panel_width = if item.as_str() == Some("auto") {
+                    None
+                } else {
+                    let width = u16::try_from(item.as_integer()?).ok()?;
+                    Some(PANEL_WIDTH_PX.contains(&width).then_some(width)?)
+                };
             }
             Self::ReduceMotion => {
                 values.reduce_motion = if item.as_str() == Some("system") {
@@ -349,6 +375,7 @@ pub struct Values {
     /// The list's share of the window in thousandths, within
     /// [`SPLIT_THOUSANDTHS`]. ui.toml's dragged value is the default.
     pub pane_split: u16,
+    pub agent_panel_width: Option<u16>,
     /// None follows GTK, even if a legacy environment override is set.
     pub reduce_motion: Option<bool>,
     pub read_dwell_ms: u64,
@@ -364,6 +391,7 @@ impl Default for Values {
             font_size: None,
             density: Density::default(),
             pane_split: 380,
+            agent_panel_width: None,
             reduce_motion: Motion::environment_preference(),
             read_dwell_ms: 0,
             reading: ReadingDefaults::default(),
@@ -484,6 +512,7 @@ pub enum Edit {
     Notifications(NotificationMode),
     /// The divider was dragged to this split, in thousandths.
     PaneSplit(u16),
+    AgentPanelWidth(u16),
 }
 
 pub fn save(path: &Path, defaults: Values, edit: Edit) -> io::Result<Snapshot> {
@@ -498,6 +527,12 @@ pub fn save(path: &Path, defaults: Values, edit: Edit) -> io::Result<Snapshot> {
         Edit::PaneSplit(split) => (
             Preference::PaneSplit,
             split_value(split.clamp(*SPLIT_THOUSANDTHS.start(), *SPLIT_THOUSANDTHS.end())),
+        ),
+        Edit::AgentPanelWidth(width) => (
+            Preference::AgentPanelWidth,
+            Value::from(i64::from(
+                width.clamp(*PANEL_WIDTH_PX.start(), *PANEL_WIDTH_PX.end()),
+            )),
         ),
     };
     if let Some(existing) = document.get_mut(preference.key()) {
@@ -579,6 +614,24 @@ mod tests {
             assert!(saved.notice().is_none());
             assert_eq!(Snapshot::read(Some(&path), defaults), saved);
         }
+    }
+
+    #[test]
+    fn the_agent_panel_width_is_saved_and_loaded_with_the_list_split() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        fs::write(&path, "pane_split = 0.43\n").unwrap();
+        let defaults = Values::default();
+        assert_eq!(
+            Snapshot::read(Some(&path), defaults)
+                .values
+                .agent_panel_width,
+            None
+        );
+        save(&path, defaults, Edit::AgentPanelWidth(487)).unwrap();
+        let settings = Snapshot::read(Some(&path), defaults);
+        assert_eq!(settings.values.agent_panel_width, Some(487));
+        assert_eq!(settings.values.pane_split, 430);
     }
 
     #[test]

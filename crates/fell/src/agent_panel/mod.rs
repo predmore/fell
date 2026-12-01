@@ -199,6 +199,9 @@ impl Panel {
 
     fn place(&mut self, cursor: Cursor, now: Instant) {
         if self.cursor != Some(cursor) {
+            if cursor != Cursor::Prompt {
+                self.prompt.cancel_composition();
+            }
             let was_card = self.cursor.is_some_and(|cursor| self.arms(cursor));
             let card = self.arms(cursor);
             // Moving between rows of one card keeps it armed; arriving from
@@ -440,7 +443,7 @@ impl Panel {
     fn send(&mut self, context: &Context, steer: bool) -> Vec<Effect> {
         // No prompt on screen (a harness that never ran failed): nothing
         // to send, and the draft stays where it is.
-        if !self.has_prompt() {
+        if !self.has_prompt() || self.prompt.marked().is_some() {
             return Vec::new();
         }
         let text = self.prompt.take();
@@ -540,7 +543,10 @@ impl Panel {
         // Alt-h/l and Ctrl-w belong to the window everywhere but in insert
         // mode's Ctrl-w, which deletes a word.
         match key {
-            Key::Alt('h' | 'l') => return Outcome::Pass,
+            Key::Alt('h' | 'l') => {
+                self.prompt.cancel_composition();
+                return Outcome::Pass;
+            }
             Key::Alt('k') if cursor == Cursor::Prompt => {
                 return self.up_from_prompt(now);
             }
@@ -595,6 +601,18 @@ impl Panel {
     }
 
     fn insert_key(&mut self, key: Key, context: &Context, now: Instant) -> Outcome {
+        if self.prompt.marked().is_some() {
+            match &key {
+                Key::Enter { .. } => return Outcome::done(),
+                Key::Escape | Key::Backspace => {
+                    self.prompt.cancel_composition();
+                    return Outcome::done();
+                }
+                // Wayland can report single-character IME commits as keys.
+                Key::Text(_) => {}
+                _ => self.prompt.cancel_composition(),
+            }
+        }
         match key {
             Key::Text(text) => self.prompt.insert(&text),
             Key::Enter { shift: true, .. } => self.prompt.newline(),

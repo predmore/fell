@@ -8,10 +8,11 @@
 
 use crate::present::NARROW_WIDTH;
 
+pub const PANEL_WIDTH_PX: std::ops::RangeInclusive<u16> = 340..=560;
 /// The panel is never narrower than this beside another pane.
-pub const PANEL_MIN_PX: f32 = 340.0;
+pub const PANEL_MIN_PX: f32 = *PANEL_WIDTH_PX.start() as f32;
 /// Nor wider, when its width is the remembered one.
-pub const PANEL_MAX_PX: f32 = 560.0;
+pub const PANEL_MAX_PX: f32 = *PANEL_WIDTH_PX.end() as f32;
 /// Share of the window a panel takes before it has been dragged.
 pub const PANEL_DEFAULT_SHARE: f32 = 0.30;
 /// The divider between the conversation and the panel.

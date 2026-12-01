@@ -1201,7 +1201,7 @@ impl Inbox {
             reveal_attachment: false,
             forwarding_attachments: false,
             note_view: agent_notes::NoteView::default(),
-            agent: agent_panel::AgentView::default(),
+            agent: agent_panel::AgentView::new(values.agent_panel_width),
             conv_note_slot: false,
             instant_conversation_scroll: false,
             reader_column_settle: ColumnSettle::default(),
@@ -8519,6 +8519,7 @@ fn shell(
         .capture_any_mouse_up(cx.listener(|inbox, event: &MouseUpEvent, _, cx| {
             if inbox.agent.dragging && event.button == MouseButton::Left {
                 inbox.agent.dragging = false;
+                inbox.save_dragged_agent_width(cx);
                 cx.notify();
             }
             if inbox.dragging && event.button == MouseButton::Left {

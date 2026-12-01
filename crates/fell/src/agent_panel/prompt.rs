@@ -1,7 +1,9 @@
 //! The panel's prompt: a small multi-line editor with Vim's insert and
 //! normal modes, matching the compose body's set. No GPUI.
 
-use crate::text_field::delete_word_before;
+use std::ops::Range;
+
+use crate::text_field::{delete_word_before, from_utf16};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -25,6 +27,8 @@ pub struct Prompt {
     text: String,
     /// Byte offset of the caret, always on a char boundary.
     caret: usize,
+    /// The IME's uncommitted text, measured in bytes.
+    marked: Option<Range<usize>>,
     pub mode: Mode,
     /// The column `j`/`k` keep, in chars.
     preferred: Option<usize>,
@@ -44,6 +48,23 @@ impl Prompt {
 
     pub fn caret(&self) -> usize {
         self.caret
+    }
+
+    pub fn marked(&self) -> Option<Range<usize>> {
+        self.marked.clone()
+    }
+
+    pub fn unmark(&mut self) {
+        self.marked = None;
+    }
+
+    pub fn cancel_composition(&mut self) {
+        let Some(range) = self.marked.take() else {
+            return;
+        };
+        self.caret = range.start;
+        self.text.replace_range(range, "");
+        self.preferred = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -99,6 +120,7 @@ impl Prompt {
 
     /// `Esc` or `Ctrl-c` in insert mode: normal mode, caret one left, as Vim.
     pub fn normal_mode(&mut self) {
+        self.cancel_composition();
         if self.mode == Mode::Insert && self.caret > self.line_start() {
             self.caret = self.prev_char(self.caret);
         }
@@ -109,13 +131,41 @@ impl Prompt {
 
     /// Typed text, or a paste.
     pub fn insert(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
+        if !text.is_empty() {
+            self.replace_input(None, text);
         }
-        self.snapshot();
-        self.text.insert_str(self.caret, text);
-        self.caret += text.len();
+    }
+
+    pub fn replace_input(&mut self, range: Option<Range<usize>>, text: &str) -> Range<usize> {
+        let marked = self.marked.take();
+        let composing = marked.is_some();
+        let range = range
+            .map(|range| from_utf16(&self.text, range))
+            .or(marked)
+            .unwrap_or(self.caret..self.caret);
+        if !composing && (!range.is_empty() || !text.is_empty()) {
+            self.snapshot();
+        }
+        let inserted = range.start..range.start + text.len();
+        self.text.replace_range(range, text);
+        self.caret = inserted.end;
         self.preferred = None;
+        inserted
+    }
+
+    pub fn mark_input(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+    ) {
+        let inserted = self.replace_input(range, text);
+        if !inserted.is_empty() {
+            if let Some(selection) = selection {
+                self.caret = inserted.start + from_utf16(text, selection).end;
+            }
+            self.marked = Some(inserted);
+        }
     }
 
     pub fn newline(&mut self) {

@@ -123,6 +123,41 @@ fn opening_from_closed_types_into_the_prompt() {
 }
 
 #[test]
+fn the_prompt_sends_ime_text_only_after_it_is_committed() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    type_text(&mut panel, "📬 ", now);
+    panel.prompt.mark_input(None, "に", Some(0..1));
+    assert_eq!(panel.prompt.text(), "📬 に");
+    assert_eq!(press(&mut panel, enter(), now), Outcome::done());
+    assert!(panel.session().unwrap().items.is_empty());
+
+    panel.prompt.mark_input(None, "にほん", None);
+    panel.prompt.replace_input(None, "日本");
+    assert_eq!(panel.prompt.text(), "📬 日本");
+    assert_eq!(
+        press(&mut panel, enter(), now),
+        Outcome::one(Effect::Send {
+            text: "📬 日本".into(),
+            chips: vec![],
+        })
+    );
+}
+
+#[test]
+fn a_key_commit_replaces_preedit_and_escape_cancels_it() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.prompt.mark_input(None, "input", None);
+    type_text(&mut panel, "a", now);
+    assert_eq!(panel.prompt.text(), "a");
+    panel.prompt.mark_input(None, "preedit", None);
+    press(&mut panel, Key::Escape, now);
+    assert_eq!(panel.prompt.text(), "a");
+    assert_eq!(panel.prompt.mode, Mode::Insert);
+}
+
+#[test]
 fn shift_enter_adds_a_line_and_the_chip_rides_along() {
     let now = Instant::now();
     let mut panel = ready_panel(now);

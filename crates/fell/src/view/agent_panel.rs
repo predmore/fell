@@ -33,6 +33,8 @@ use crate::theme::Theme;
 
 use super::{FontOpt, Inbox, SPLITTER_PX};
 
+mod input;
+
 /// The panel's header lines up with the conversation's subject band.
 const HEADER_PX: f32 = 68.;
 const PAD_PX: f32 = 14.;
@@ -128,6 +130,7 @@ pub(super) struct AgentView {
     pub pair: Pair,
     /// The panel's dragged width.
     pub width: Option<f32>,
+    pub width_saves: usize,
     pub dragging: bool,
     /// The panel arriving (true) or leaving.
     fade: Option<(Transition, bool)>,
@@ -154,8 +157,8 @@ pub(super) struct AgentView {
     last_width: f32,
 }
 
-impl Default for AgentView {
-    fn default() -> Self {
+impl AgentView {
+    pub(super) fn new(width: Option<u16>) -> Self {
         Self {
             hosts: HashMap::new(),
             generation: 0,
@@ -164,7 +167,8 @@ impl Default for AgentView {
             items: Rc::new(Vec::new()),
             docs: Docs::default(),
             pair: Pair::default(),
-            width: None,
+            width: width.map(f32::from),
+            width_saves: 0,
             dragging: false,
             fade: None,
             revealed: None,
@@ -1293,7 +1297,15 @@ impl Inbox {
             .filter(|_| panel.has_prompt())
             .map(|session| {
                 prompt_area(
-                    theme, panel, session, chip, cursor, focused, &entity, content,
+                    theme,
+                    panel,
+                    session,
+                    chip,
+                    cursor,
+                    focused,
+                    &entity,
+                    &self.focus,
+                    content,
                 )
             });
         let enter = motion::lerp(motion::PANE_SLIDE_PX, 0., fade);
@@ -2539,6 +2551,7 @@ fn prompt_area(
     cursor: Option<Cursor>,
     focused: bool,
     entity: &Entity<Inbox>,
+    focus: &gpui::FocusHandle,
     content: f32,
 ) -> AnyElement {
     let on = focused && cursor == Some(Cursor::Prompt);
@@ -2573,7 +2586,10 @@ fn prompt_area(
                             .w(px(if insert { 2. } else { theme.ui_px * 0.55 }))
                             .h(px(line_px))
                             .bg(rgb(theme.accent))
-                            .when(!insert, |block| block.opacity(0.45)),
+                            .when(!insert, |block| block.opacity(0.45))
+                            .when(insert, |caret| {
+                                caret.child(input::caret_input(focus.clone(), entity.clone()))
+                            }),
                     )
                     .child(after.to_owned());
             } else {

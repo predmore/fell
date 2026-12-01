@@ -8,6 +8,8 @@ use gpui::{
     point, px, rgb, size,
 };
 
+use crate::text_field::{from_utf16, to_utf16};
+
 use super::{Control, Field, Onboarding};
 
 #[derive(Default)]
@@ -386,23 +388,4 @@ impl EntityInputHandler for Onboarding {
     ) -> Option<usize> {
         None
     }
-}
-
-fn from_utf16(text: &str, range: Range<usize>) -> Range<usize> {
-    let offset = |target: usize| {
-        let mut units = 0;
-        for (index, ch) in text.char_indices() {
-            if units >= target {
-                return index;
-            }
-            units += ch.len_utf16();
-        }
-        text.len()
-    };
-    let start = offset(range.start);
-    start..offset(range.end).max(start)
-}
-
-fn to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
-    text[..range.start].encode_utf16().count()..text[..range.end].encode_utf16().count()
 }
