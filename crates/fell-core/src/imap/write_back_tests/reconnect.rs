@@ -623,6 +623,52 @@ fn imap_keyword_removal_drops_after_offline_uid_reuse() {
 }
 
 #[test]
+fn sent_append_with_a_lost_reply_is_not_recreated_after_another_client_expunge() {
+    let (_dir, path) = write_back_db("sent-client-expunge");
+    let fx = Fixture::with(
+        Store::open(&path).unwrap(),
+        state_with(vec![
+            mailbox("INBOX", "", 7, &[(1, "Alpha")]),
+            mailbox("Filed mail", "\\Sent", 65, &[]),
+        ]),
+    );
+    record_reply(&fx, true);
+    let mut fx = fx.offline_then_restart(&path);
+    fx.server.writes.lock().unwrap().lose_reply_to = Some("APPEND");
+    assert!(fx.replay_as_window().interrupted.is_some());
+    assert_eq!(fx.on_server("Filed mail"), [(1, "Re: Alpha".into())]);
+    assert_eq!(fx.mutations(), ["APPEND Filed mail"]);
+
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    let other = message("other-client@x", "Other client's mail");
+    fx.edit_from_another_client(|client| {
+        assert_eq!(client.select("Filed mail").unwrap(), 65);
+        assert_eq!(
+            client.append(r#""Filed mail""#, &other, false).unwrap(),
+            Some((65, 2))
+        );
+        client.mark_deleted(1).unwrap();
+        client.expunge_uid(1).unwrap();
+    });
+    for _ in 0..super::super::write_back::MAX_APPEND_CHECKS {
+        fx.make_due();
+        let report = fx.replay_as_window();
+        assert_eq!(report.sent, 0);
+        assert!(fx.mutations().is_empty());
+        if let Some(drop) = report.dropped.first() {
+            assert_eq!(drop.reason, DropReason::UnconfirmedAppend);
+            assert_eq!(
+                fx.on_server("Filed mail"),
+                [(2, "Other client's mail".into())]
+            );
+            return;
+        }
+    }
+    panic!("uncertain Sent copy did not settle with a visible outcome");
+}
+
+#[test]
 fn a_draft_replaced_by_another_client_offline_keeps_both_edits() {
     let (dir, path) = write_back_db("draft-client-edit");
     let fx = draft_fixture(Store::open(&path).unwrap());
