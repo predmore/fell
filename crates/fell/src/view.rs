@@ -7671,7 +7671,10 @@ impl Render for Inbox {
                     && link_preview.visible.is_none()
                     && self.session.worker_outage().is_none()
                     && visible_overlay == Overlay::None
-                    && self.motion.closing_overlay(now).is_none_or(|(_, fade)| fade.surface <= 0.)
+                    && self
+                        .motion
+                        .closing_overlay(now)
+                        .is_none_or(|(_, fade)| fade.surface <= 0.)
             })
         });
         self.motion.observe_notice(notice, chord_active, now);
