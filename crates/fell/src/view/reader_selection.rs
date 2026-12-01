@@ -10,8 +10,8 @@ use gpui::{
 use super::{Inbox, Overlay, Pane, key_from};
 use crate::keymap::{self, Action, KeyId, SeqMatch};
 use crate::render::{
-    SelectionFind, SelectionMove as Move, SelectionObject, SelectionOnScreen, VisualKind,
-    VisualStart,
+    CopyTarget, SelectionFind, SelectionMove as Move, SelectionObject, SelectionOnScreen,
+    VisualKind, VisualStart,
 };
 
 /// Space kept between the visual head's line and the reader's edges.
@@ -91,9 +91,45 @@ impl Inbox {
     }
 
     fn copy_reader_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.copy_text(text, "Copied", cx);
+    }
+
+    /// Put `text` on the clipboard and the primary selection, and say so in
+    /// the status bar on the same frame.
+    pub(super) fn copy_text(
+        &mut self,
+        text: String,
+        notice: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
         cx.write_to_primary(ClipboardItem::new_string(text.clone()));
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.session.show_toast("Copied", false);
+        self.session.show_toast(notice, false);
+        self.expire_action_notice(cx);
+        cx.notify();
+    }
+
+    /// `Space y y` or `Ctrl-c` with nothing selected: say so, with the key
+    /// that starts a selection.
+    pub(super) fn nothing_selected(&mut self, cx: &mut Context<Self>) {
+        let keymap = &self.session.keymap;
+        let key = keymap
+            .bindings_for(Action::ReaderVisual)
+            .into_iter()
+            .find_map(|binding| match binding.keys.as_slice() {
+                [key] => Some(keymap::key_label(*key, &keymap.leader_name)),
+                _ => None,
+            });
+        let notice = match key {
+            Some(key) => format!("No text selected · {key}"),
+            None => "No text selected".to_owned(),
+        };
+        self.nothing_to_copy(notice, cx);
+    }
+
+    /// Say why a copy command found nothing to copy.
+    pub(super) fn nothing_to_copy(&mut self, notice: impl Into<String>, cx: &mut Context<Self>) {
+        self.session.show_toast(notice, false);
         self.expire_action_notice(cx);
         cx.notify();
     }
@@ -101,27 +137,75 @@ impl Inbox {
     /// Copy the address of the message being read (or the thread's
     /// latest, from the list), including when the address is clipped in the header.
     pub(super) fn copy_sender_address(&mut self, cx: &mut Context<Self>) {
-        // The conversation on screen must be the selected row's, as for a
-        // reply: right after a move it can still be the last one's.
-        let loaded = self.open_thread.is_some() && self.open_thread == self.session.cursor_id;
-        let Some(email) = self
-            .session
-            .reply_target()
-            .filter(|_| loaded)
-            .map(|message| message.email.trim().to_owned())
-            .filter(|email| !email.is_empty())
+        let Some((email, notice)) = self
+            .reader_copy_target()
+            .and_then(|message| crate::present::address_copy(&message.email))
         else {
-            self.session
-                .show_toast("No message to copy an address from", false);
-            self.expire_action_notice(cx);
-            cx.notify();
+            self.nothing_to_copy("No message to copy an address from", cx);
             return;
         };
-        cx.write_to_primary(ClipboardItem::new_string(email.clone()));
-        cx.write_to_clipboard(ClipboardItem::new_string(email.clone()));
-        self.session.show_toast(format!("Copied {email}"), false);
-        self.expire_action_notice(cx);
-        cx.notify();
+        self.copy_text(email, notice, cx);
+    }
+
+    /// The message a copy command reads: the one under the reader's cursor,
+    /// or the thread's latest from the list. Drafts count, unlike for a
+    /// reply.
+    fn reader_copy_target(&self) -> Option<&crate::present::ConvMessage> {
+        // After a row move, the reader can still be showing the previous thread.
+        let loaded = self.open_thread.is_some() && self.open_thread == self.session.cursor_id;
+        if !loaded {
+            return None;
+        }
+        match self.session.pane {
+            Pane::Conversation => self.session.messages.get(self.session.message_cursor),
+            Pane::List => self.session.messages.last(),
+        }
+    }
+
+    /// `Space y r`: everyone the message went to openly, To and Cc. A Bcc
+    /// is left out, and the notice says so: pasted into another message it
+    /// would show who was blind-copied. The button, the menu and `Space y p`
+    /// still copy that person on purpose.
+    pub(super) fn copy_recipients(&mut self, cx: &mut Context<Self>) {
+        let groups = self
+            .reader_copy_target()
+            .and_then(|message| message.recipients.as_ref())
+            .map_or(&[][..], |line| line.groups.as_slice());
+        let (blind, open): (Vec<_>, Vec<_>) = groups.iter().partition(|group| group.label == "bcc");
+        let addresses: Vec<_> = open
+            .iter()
+            .flat_map(|group| &group.addresses)
+            .map(|address| {
+                crate::present::name_and_address(address.name.as_deref(), &address.email)
+            })
+            .filter(|address| !address.is_empty())
+            .collect();
+        let left_out = blind.iter().any(|group| !group.addresses.is_empty());
+        let copied = match addresses.len() {
+            0 if left_out => {
+                return self.nothing_to_copy("No To or Cc recipients · bcc left out", cx);
+            }
+            0 => return self.nothing_to_copy("No recipients to copy", cx),
+            1 => "Copied 1 address".to_owned(),
+            count => format!("Copied {count} addresses"),
+        };
+        let notice = if left_out {
+            format!("{copied} · bcc left out")
+        } else {
+            copied
+        };
+        self.copy_text(addresses.join(", "), notice, cx);
+    }
+
+    pub(super) fn copy_subject(&mut self, cx: &mut Context<Self>) {
+        // The same text the subject's copy button and menu copy.
+        let subject = self
+            .reader_copy_target()
+            .map(|_| CopyTarget::subject(&self.shown_subject()));
+        match subject.filter(|subject| !subject.text().trim().is_empty()) {
+            Some(subject) => self.copy_text(subject.text(), subject.notice(), cx),
+            None => self.nothing_to_copy("No subject to copy", cx),
+        }
     }
 
     /// The reply key, when it will answer the same message as the menu.
@@ -198,6 +282,35 @@ impl Inbox {
             .group()
             .and_then(|group| self.selection_reply_key(group.as_ref(), note_visible))
             .map(|key| keymap::key_label(key, &self.session.keymap.leader_name));
+        // Teach the key where there is one: the sender of the message being
+        // read, and the subject.
+        let copy_key = |action| {
+            self.session
+                .chord
+                .is_empty()
+                .then(|| keymap::binding_text(&self.session.keymap, action))
+                .filter(|keys| !keys.is_empty())
+        };
+        let sender = self
+            .reader_copy_target()
+            .map(|message| message.email.trim());
+        let mut copy_rows = target
+            .copy
+            .as_ref()
+            .map_or_else(Vec::new, copy_rows)
+            .into_iter()
+            .map(|(name, item)| {
+                let key = match (&target.copy, name) {
+                    (Some(CopyTarget::Person { email, .. }), "Copy address")
+                        if sender.is_some_and(|sender| sender.eq_ignore_ascii_case(email)) =>
+                    {
+                        copy_key(Action::CopySenderAddress)
+                    }
+                    (Some(CopyTarget::Subject(_)), _) => copy_key(Action::CopySubject),
+                    _ => None,
+                };
+                (name, key, item)
+            });
         let rows = [
             target.has_text.then(|| {
                 (
@@ -209,6 +322,8 @@ impl Inbox {
                     MenuItem::Copy,
                 )
             }),
+            copy_rows.next(),
+            copy_rows.next(),
             target
                 .link
                 .map(|link| ("Copy link", None, MenuItem::CopyLink(link))),
@@ -281,18 +396,53 @@ impl Inbox {
     }
 }
 
+/// What the menu offers for a person or the subject under the pointer: a
+/// person's address alone or with their name, as a To line takes it; the
+/// subject whole.
+pub(super) fn copy_rows(target: &CopyTarget) -> Vec<(&'static str, MenuItem)> {
+    if target.is_empty() {
+        return Vec::new();
+    }
+    match target {
+        CopyTarget::Person { name, email } => {
+            let Some((address, notice)) = crate::present::address_copy(email) else {
+                return Vec::new();
+            };
+            let both = crate::present::name_and_address(name.as_deref(), &address);
+            vec![
+                ("Copy address", MenuItem::CopyText(address, notice)),
+                (
+                    "Copy name and address",
+                    MenuItem::CopyText(both.clone(), format!("Copied {both}")),
+                ),
+            ]
+        }
+        CopyTarget::Subject(_) => vec![(
+            "Copy subject",
+            MenuItem::CopyText(target.text(), target.notice()),
+        )],
+    }
+}
+
 /// A row of the right-click menu.
-enum MenuItem {
+#[derive(Debug, PartialEq)]
+pub(super) enum MenuItem {
     Copy,
     CopyLink(std::sync::Arc<str>),
+    /// A person or the subject whole: the text, and the notice.
+    CopyText(String, String),
     Reply,
 }
 
 impl Inbox {
-    fn menu_item(&mut self, item: &MenuItem, cx: &mut Context<Self>) {
+    pub(super) fn menu_item(&mut self, item: &MenuItem, cx: &mut Context<Self>) {
         match item {
             MenuItem::Copy => {
                 self.copy_reader_selection(cx);
+            }
+            MenuItem::CopyText(text, notice) => {
+                self.reader_selection.close_menu();
+                self.copy_text(text.clone(), notice.clone(), cx);
             }
             MenuItem::CopyLink(link) => {
                 self.reader_selection.close_menu();
@@ -1191,5 +1341,50 @@ impl Inbox {
         if target != offset {
             self.glide_conversation(offset, target);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CopyTarget, MenuItem, copy_rows};
+
+    #[test]
+    fn nothing_safe_to_copy_offers_no_rows() {
+        assert!(copy_rows(&CopyTarget::person(Some("Ada"), "\u{202e}")).is_empty());
+        assert!(copy_rows(&CopyTarget::subject("\u{202e} \u{2066}")).is_empty());
+        assert!(CopyTarget::person(None, "\u{202e}").is_empty());
+    }
+
+    #[test]
+    fn a_person_offers_their_address_with_and_without_their_name() {
+        let rows = copy_rows(&CopyTarget::person(Some("Lovelace, Ada"), "ada@x.test"));
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Copy address",
+                    MenuItem::CopyText("ada@x.test".into(), "Copied ada@x.test".into())
+                ),
+                (
+                    "Copy name and address",
+                    MenuItem::CopyText(
+                        "\"Lovelace, Ada\" <ada@x.test>".into(),
+                        "Copied \"Lovelace, Ada\" <ada@x.test>".into()
+                    )
+                ),
+            ]
+        );
+        let nameless = copy_rows(&CopyTarget::person(None, "bo@x.test"));
+        assert_eq!(
+            nameless[1].1,
+            MenuItem::CopyText("bo@x.test".into(), "Copied bo@x.test".into())
+        );
+        assert_eq!(
+            copy_rows(&CopyTarget::subject("Tide\n report")),
+            [(
+                "Copy subject",
+                MenuItem::CopyText("Tide report".into(), "Copied subject".into())
+            )]
+        );
     }
 }

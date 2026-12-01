@@ -5716,6 +5716,9 @@ impl Inbox {
         self.settle_motion();
         self.regroup_motion = None;
         self.regroup_selection = None;
+        if self.session.overlay == Overlay::None && self.session.chord.is_empty() {
+            self.remember_focused_link(window, cx);
+        }
         window.focus(&self.focus);
         if self.session.overlay == Overlay::Help {
             let now = self.motion.clock.now();
@@ -5767,7 +5770,7 @@ impl Inbox {
         if let Some(trace) = trace {
             trace.key(started, step.action.map_or("Inbox input", Action::label));
         }
-        self.apply_step_with_input(step, before, key == KeyId::Enter, cx);
+        self.apply_step_with_input(step, before, key == KeyId::Enter, Some(window), cx);
         cx.stop_propagation();
     }
 
@@ -5812,7 +5815,7 @@ impl Inbox {
     }
 
     fn apply_step(&mut self, step: Step, before: StepBefore, cx: &mut Context<Self>) {
-        self.apply_step_with_input(step, before, false, cx);
+        self.apply_step_with_input(step, before, false, None, cx);
     }
 
     fn toggle_frame_times(&mut self, cx: &mut Context<Self>) {
@@ -5826,6 +5829,7 @@ impl Inbox {
         step: Step,
         before: StepBefore,
         confirmed_with_enter: bool,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
         let StepBefore {
@@ -5898,11 +5902,29 @@ impl Inbox {
         {
             self.start_reader_visual(start, cx);
         }
-        if step.action == Some(Action::CopySenderAddress) {
-            self.copy_sender_address(cx);
+        match step.action {
+            Some(Action::CopySelection) => {
+                if !self.copy_reader_selection(cx) {
+                    self.nothing_selected(cx);
+                }
+            }
+            Some(Action::CopySenderAddress) => self.copy_sender_address(cx),
+            Some(Action::CopyRecipients) => self.copy_recipients(cx),
+            Some(Action::CopySubject) => self.copy_subject(cx),
+            Some(Action::CopyLink) => self.copy_reader_link(window, cx),
+            Some(Action::CopyAddressPicker) => {
+                // Right after a row move, the reader still holds the last
+                // conversation's people.
+                if self.open_thread.is_some() && self.open_thread == self.session.cursor_id {
+                    self.session.open_address_picker();
+                } else {
+                    self.nothing_to_copy("No conversation open", cx);
+                }
+            }
+            _ => {}
         }
-        if step.action == Some(Action::CopySelection) {
-            self.copy_reader_selection(cx);
+        if self.session.chord.is_empty() && self.session.overlay != Overlay::Palette {
+            self.reader_links.command_target = None;
         }
         if step.toggle_frame_times {
             self.toggle_frame_times(cx);
@@ -5952,6 +5974,13 @@ impl Inbox {
             self.motion.finish_empty_list_entry();
         }
         let search_changed = self.after_search_step(&step, searching, search_generation, cx);
+        if let Some((address, notice)) = step
+            .copy_address
+            .as_deref()
+            .and_then(crate::present::address_copy)
+        {
+            self.copy_text(address, notice, cx);
+        }
         if search_editing
             && self
                 .session
@@ -10333,7 +10362,56 @@ fn thread_row(
 }
 
 const THREAD_LINE_GAP: f32 = 8.0;
+/// The room the attachment mark takes: what this glyph would. The mark
+/// itself is a drawn paperclip, so it never looks like the reader's copy
+/// button (two sheets) and needs no font to have the glyph.
 const THREAD_ATTACHMENT_MARK: &str = "⧉";
+
+/// A paperclip, drawn in `color` and centred in a `width`-wide slot of the
+/// line.
+fn attachment_mark(color: u32, width: f32) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            // A clip in an 8 × 14 box: the inner leg, a bend over the
+            // top, the long right leg, a bend under the bottom, and the
+            // outer leg back up. It leans 40°, as paperclips are drawn,
+            // and the leaning box fits the slot.
+            let (sin, cos) = 40f32.to_radians().sin_cos();
+            let unit = (f32::from(bounds.size.width) / (8. * cos + 14. * sin))
+                .min(f32::from(bounds.size.height) / (8. * sin + 14. * cos));
+            let center = bounds.center();
+            let at = |x: f32, y: f32| {
+                let (x, y) = ((x - 4.) * unit, (y - 7.) * unit);
+                center + gpui::point(px(x * cos - y * sin), px(x * sin + y * cos))
+            };
+            let mut path = gpui::PathBuilder::stroke(px((1.2 * unit).max(1.)));
+            path.move_to(at(2.5, 10.));
+            path.line_to(at(2.5, 3.5));
+            path.arc_to(
+                gpui::point(px(1.75 * unit), px(1.75 * unit)),
+                px(0.),
+                false,
+                true,
+                at(6., 3.5),
+            );
+            path.line_to(at(6., 11.));
+            path.arc_to(
+                gpui::point(px(2.5 * unit), px(2.5 * unit)),
+                px(0.),
+                false,
+                true,
+                at(1., 11.),
+            );
+            path.line_to(at(1., 4.));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, gpui::rgb(color));
+            }
+        },
+    )
+    .w(px(width.max(0.)))
+    .h(px(15.))
+}
 const DRAFT_MARKER_SIZE: f32 = 7.0;
 const DRAFT_MARKER_GAP: f32 = 6.0;
 
@@ -10468,9 +10546,8 @@ fn thread_line_one(
                     line.child(
                         div()
                             .flex_none()
-                            .text_color(rgb(dim))
                             .opacity(look.attachment_alpha)
-                            .child(THREAD_ATTACHMENT_MARK),
+                            .child(attachment_mark(dim, attachment_width - THREAD_LINE_GAP)),
                     )
                 })
                 .when(row.muted, |line| {
@@ -12613,7 +12690,12 @@ fn conversation(
                                 let incoming = match title_message.filter(|_| selectable) {
                                     Some(message) => crate::render::selection_group(
                                         message.id.clone(),
-                                        incoming.into_any_element(),
+                                        crate::render::copy_region(
+                                            "subject",
+                                            crate::render::CopyTarget::subject(&subject),
+                                            theme.background,
+                                            incoming.into_any_element(),
+                                        ),
                                     )
                                     .into_any_element(),
                                     None => incoming.into_any_element(),
@@ -12729,6 +12811,19 @@ fn conversation(
         Some(((state, (color, head), motion), now)) => {
             crate::render::SelectionScope::new(state, content, (now, motion), color, scroll)
                 .head_color(head)
+                .copy_buttons(copy_button_colors(theme), {
+                    let inbox = cx.weak_entity();
+                    std::rc::Rc::new(move |target, _, cx| {
+                        let _ = inbox.update(cx, |inbox, cx| {
+                            // Never write an empty string over the clipboard.
+                            if target.is_empty() {
+                                inbox.nothing_to_copy(target.nothing(), cx);
+                            } else {
+                                inbox.copy_text(target.text(), target.notice(), cx);
+                            }
+                        });
+                    })
+                })
                 .into_any_element()
         }
         None => content,
@@ -12802,6 +12897,19 @@ fn opening_reader_card(
         tests::READER_OPENING_CARDS.with(|count| count.set(count.get() + 1));
     });
     card
+}
+
+/// The reader's copy buttons: as quiet as the address beside them until
+/// the pointer reaches one.
+fn copy_button_colors(theme: &Theme) -> crate::render::CopyColors {
+    let fills = [theme.background, theme.surface];
+    let readable = |color| crate::theme::ensure_all(color, &fills, crate::theme::TEXT_CONTRAST);
+    crate::render::CopyColors {
+        icon: readable(theme.dimmed),
+        hover_icon: readable(theme.foreground),
+        hover_fill: theme.recipient_selection,
+        done: crate::theme::ensure_all(theme.accent, &fills, crate::theme::LINK_TEXT_CONTRAST),
+    }
 }
 
 fn expanded_card_fill(theme: &Theme, focus: f32) -> u32 {
@@ -13517,34 +13625,56 @@ fn expanded_message_header(
             FontWeight::SEMIBOLD,
             theme.foreground,
         );
+        let identity = [
+            (
+                fitted_sender,
+                sender.as_str(),
+                "sender-name",
+                HeaderPart::Sender,
+            ),
+            (
+                fitted_email,
+                email.as_str(),
+                "sender-address",
+                HeaderPart::SenderAddress,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(line, full, id, part)| {
+            line.map(|line| {
+                header_line(line, line_height).when(active && live.0, |line| {
+                    line.selectable(id.into(), part).full_text(full)
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+        // The name and address are one person, with one copy button.
+        let identity = (!identity.is_empty()).then(|| {
+            let identity = div()
+                .flex()
+                .items_center()
+                .gap(px(MESSAGE_HEADER_GAP_PX))
+                .children(identity)
+                .into_any_element();
+            if active && live.0 && !message.email.trim().is_empty() {
+                crate::render::copy_region(
+                    format!("{}/from", message.id),
+                    crate::render::CopyTarget::person(
+                        message.sender_name.as_deref(),
+                        &message.email,
+                    ),
+                    fill,
+                    identity,
+                )
+            } else {
+                identity
+            }
+        });
         let row = div()
             .flex()
             .items_center()
             .gap(px(MESSAGE_HEADER_GAP_PX))
-            .children(
-                [
-                    (
-                        fitted_sender,
-                        sender.as_str(),
-                        "sender-name",
-                        HeaderPart::Sender,
-                    ),
-                    (
-                        fitted_email,
-                        email.as_str(),
-                        "sender-address",
-                        HeaderPart::SenderAddress,
-                    ),
-                ]
-                .into_iter()
-                .filter_map(|(line, full, id, part)| {
-                    line.map(|line| {
-                        header_line(line, line_height).when(active && live.0, |line| {
-                            line.selectable(id.into(), part).full_text(full)
-                        })
-                    })
-                }),
-            )
+            .children(identity)
             .children(wake.map(|line| paint_shaped_text(line, line_height, false)))
             .children(
                 mute_width
@@ -13730,7 +13860,7 @@ fn expanded_message(
                     ),
                     frame.disclosures().recipients.get(&message.id).copied(),
                     index,
-                    columns.card.width,
+                    (columns.card.width, fill),
                     &message.folders,
                     status,
                     live,
@@ -15110,7 +15240,7 @@ fn recipient_lines(
     open: bool,
     reveal: Option<f32>,
     index: usize,
-    width: f32,
+    (width, fill): (f32, u32),
     folders: &[String],
     status: Option<ReaderStatusSlot<'_>>,
     live: Live,
@@ -15197,7 +15327,6 @@ fn recipient_lines(
                             .flex_wrap()
                             .flex_1()
                             .min_w(px(0.))
-                            .gap_x(px(6.))
                             .text_color(rgb(theme.foreground))
                             .children(group.people.iter().enumerate().map(|(at, person)| {
                                 // The name leads; the address is quieter.
@@ -15207,7 +15336,7 @@ fn recipient_lines(
                                         (name, &person[name.len()..])
                                     });
                                 let comma = if at < last { "," } else { "" };
-                                div()
+                                let person_text = div()
                                     .id(ElementId::named_usize("person", at))
                                     .flex()
                                     .min_w(px(0.))
@@ -15224,7 +15353,26 @@ fn recipient_lines(
                                             &format!("{address}{comma}"),
                                             HeaderPart::RecipientAddress(field),
                                         ),
-                                    ))
+                                    ));
+                                // Each person offers a copy button of their own, in
+                                // room kept after them so it never covers the next.
+                                let person_text = match group.addresses.get(at).filter(|_| live.0) {
+                                    Some(person) => crate::render::copy_region(
+                                        format!("{index}/{}/{at}", group.label),
+                                        crate::render::CopyTarget::person(
+                                            person.name.as_deref(),
+                                            &person.email,
+                                        ),
+                                        fill,
+                                        person_text.into_any_element(),
+                                    ),
+                                    None => person_text.into_any_element(),
+                                };
+                                div()
+                                    .flex()
+                                    .min_w(px(0.))
+                                    .child(person_text)
+                                    .child(div().flex_none().w(px(crate::render::COPY_SLOT_PX)))
                             }))
                             .children(group.only_you.then(|| {
                                 div()
@@ -16341,19 +16489,20 @@ fn card_fit(
             Some(present::card_height(rows_px.sum(), PALETTE_MAX_PX, room))
         }
         Overlay::Folders => {
-            let empty_label = choices.is_empty()
+            let empty_row = choices.is_empty()
                 && matches!(
                     session.folder_intent,
                     FolderIntent::Label
                         | FolderIntent::LabelList
                         | FolderIntent::Merge
                         | FolderIntent::Account
+                        | FolderIntent::CopyAddress
                 );
             Some(picker_card_height(
                 choices
                     .iter()
                     .map(|choice| choice.divider)
-                    .chain(empty_label.then_some(false)),
+                    .chain(empty_row.then_some(false)),
                 room,
             ))
         }
@@ -16602,7 +16751,7 @@ fn palette(
                                 let page = inbox.page_rows();
                                 let before = inbox.before_step();
                                 let step = inbox.session.confirm_palette(choice.clone(), page);
-                                inbox.apply_step(step, before, cx);
+                                inbox.apply_step_with_input(step, before, false, Some(window), cx);
                             }),
                         )
                         .when(is_about, |row| {
@@ -16710,9 +16859,10 @@ fn folder_picker(
     );
     let merging = session.folder_intent == FolderIntent::Merge;
     let accounts = session.folder_intent == FolderIntent::Account;
+    let copying_address = session.folder_intent == FolderIntent::CopyAddress;
     let selected = session.folder_index;
     let match_query = session.folder_query.trim().to_ascii_lowercase();
-    let inset = if labeling || merging || accounts {
+    let inset = if labeling || merging || accounts || copying_address {
         2.0 * MARGIN
     } else {
         0.0
@@ -16758,7 +16908,9 @@ fn folder_picker(
     div()
         .w(px(width))
         .max_w_full()
-        .when(labeling || merging || accounts, |card| card.mx(px(MARGIN)))
+        .when(labeling || merging || accounts || copying_address, |card| {
+            card.mx(px(MARGIN))
+        })
         .min_w_0()
         .max_h(px(PICKER_MAX_PX))
         .bg(rgb(theme.surface))
@@ -16840,7 +16992,7 @@ fn folder_picker(
                 .track_scroll(scroll)
                 .my(px(present::CARD_ROW_INSET_PX))
                 .children(
-                    ((labeling || merging || accounts || session.all_inboxes)
+                    ((labeling || merging || accounts || copying_address || session.all_inboxes)
                         && choices.is_empty())
                     .then(|| {
                         div()
@@ -16860,6 +17012,8 @@ fn folder_picker(
                                 }
                             } else if accounts {
                                 "No matching accounts"
+                            } else if copying_address {
+                                "No one matches"
                             } else if session.all_inboxes
                                 && session.folder_intent == FolderIntent::Move
                             {
@@ -16873,10 +17027,14 @@ fn folder_picker(
                 )
                 .children(choices.iter().enumerate().map(|(index, choice)| {
                     let selected = !choice.unavailable && index == selected;
-                    let detail = choice.detail.as_deref().map(present::display_safe);
+                    let detail = choice
+                        .detail
+                        .as_deref()
+                        .filter(|&detail| !copying_address || detail != choice.title)
+                        .map(present::display_safe);
                     let note_room = detail
                         .as_deref()
-                        .filter(|_| choice.unavailable)
+                        .filter(|_| choice.unavailable || copying_address)
                         .map(|text| measure(text).min(label_room * 0.58));
                     let label = present::display_safe(&choice.title);
                     let room = label_room
@@ -16896,7 +17054,7 @@ fn folder_picker(
                         clip_shaped(window, &style, text, room, FontWeight::NORMAL, None)
                             .filter(|line| f32::from(line.width).ceil() <= room)
                     };
-                    let label = if labeling || merging || accounts {
+                    let label = if labeling || merging || accounts || copying_address {
                         clip(&label)
                     } else {
                         fit_folder_path(&label, FolderFit::Picker(&match_query), clip, |line| {
@@ -20001,21 +20159,19 @@ mod tests {
     fn the_senders_address_copies_from_the_message_being_read() {
         let (mut app, inbox) = pending_inbox();
         let email = inbox
-            .update(&mut app, |inbox, _, cx| {
+            .update(&mut app, |inbox, window, cx| {
                 inbox.session.pane = super::Pane::Conversation;
                 inbox.session.message_cursor = inbox.session.messages.len() - 1;
                 let email = inbox.session.messages.last().unwrap().email.clone();
-                inbox.copy_sender_address(cx);
+                window.focus(&inbox.focus);
+                cx.notify();
                 email
             })
             .unwrap();
         assert!(!email.is_empty());
-        assert_eq!(
-            app.read_from_clipboard()
-                .and_then(|clipboard| clipboard.text())
-                .as_deref(),
-            Some(email.as_str())
-        );
+        draw_header_reader(&mut app, inbox);
+        dispatch_reader_keys(&mut app, inbox, "space y a");
+        assert_reader_copy(&mut app, inbox, Some(&email), &format!("Copied {email}"));
     }
 
     #[test]
@@ -20031,6 +20187,223 @@ mod tests {
             })
             .unwrap();
         assert!(app.read_from_clipboard().is_none());
+    }
+
+    pub(super) fn dispatch_reader_keys(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        keys: &str,
+    ) {
+        for key in keys.split_whitespace() {
+            // GPUI's simulated IME turns "enter" into a newline. The
+            // equivalent "return" keeps the named key for dispatch.
+            let key = if key == "enter" { "return" } else { key };
+            app.dispatch_keystroke(inbox.into(), Keystroke::parse(key).unwrap());
+        }
+    }
+
+    fn assert_reader_copy(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        text: Option<&str>,
+        notice: &str,
+    ) {
+        assert_eq!(
+            app.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            text
+        );
+        inbox
+            .update(app, |inbox, _, _| {
+                assert_eq!(
+                    inbox
+                        .session
+                        .status_notice()
+                        .map(|toast| toast.text.as_str()),
+                    Some(notice)
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_copy_selection_chord_yanks_and_says_so_on_the_key_frame() {
+        let (mut app, inbox, _) = visual_reader(&["The tide is rising."]);
+        type_reader_keys(&mut app, inbox, "vll");
+        dispatch_reader_keys(&mut app, inbox, "space y y");
+        assert_reader_copy(&mut app, inbox, Some("The"), "Copied");
+    }
+
+    #[test]
+    fn the_copy_link_chord_uses_the_visual_head_or_shows_the_focus_binding() {
+        use crate::keymap::{Action, KeyId};
+
+        let target = "https://example.test/tide";
+        let (mut app, inbox, _) = visual_reader(&[target]);
+        type_reader_keys(&mut app, inbox, "v");
+        dispatch_reader_keys(&mut app, inbox, "space y l");
+        assert_reader_copy(&mut app, inbox, Some(target), "Copied link");
+
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.reader_selection.clear();
+                let binding = inbox
+                    .session
+                    .keymap
+                    .bindings
+                    .iter_mut()
+                    .find(|binding| binding.action == Action::FocusLinks)
+                    .unwrap();
+                binding.keys = vec![KeyId::Alt('t')];
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y l");
+        assert_reader_copy(&mut app, inbox, Some(target), "No link focused · alt-t");
+    }
+
+    #[test]
+    fn the_recipients_and_subject_copy_from_the_loaded_reader_on_the_key_frame() {
+        let (mut app, inbox, _) = visual_reader(&["Body"]);
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                let mut newer = inbox.session.messages.pop().unwrap();
+                newer.recipients = None;
+                let mut focused = newer.clone();
+                focused.id = "older@example.test".into();
+                focused.recipients = Some(crate::present::RecipientLine {
+                    short: String::new(),
+                    hidden: 0,
+                    bcc: None,
+                    names: Vec::new(),
+                    budget: 0,
+                    groups: [
+                        ("to", Some("Lovelace, Ada"), "ada@example.test"),
+                        ("cc", Some("Grace \"Amazing\" Hopper"), "grace@example.test"),
+                        ("bcc", None, "archive@example.test"),
+                    ]
+                    .into_iter()
+                    .map(|(label, name, email)| crate::present::RecipientGroup {
+                        label,
+                        addresses: vec![fell_core::Address {
+                            name: name.map(str::to_owned),
+                            email: email.into(),
+                        }],
+                        people: Vec::new(),
+                        only_you: label == "bcc",
+                    })
+                    .collect(),
+                });
+                inbox.session.set_messages(vec![focused, newer]);
+                inbox.session.message_cursor = 0;
+                inbox.session.threads[0].subject = "Tide report".into();
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        // Nothing selected: say so, with the key that selects.
+        dispatch_reader_keys(&mut app, inbox, "space y y");
+        assert_reader_copy(&mut app, inbox, None, "No text selected · v");
+        dispatch_reader_keys(&mut app, inbox, "space y r");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some(
+                r#""Lovelace, Ada" <ada@example.test>, "Grace \"Amazing\" Hopper" <grace@example.test>"#,
+            ),
+            "Copied 2 addresses · bcc left out",
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.messages[0]
+                    .recipients
+                    .as_mut()
+                    .unwrap()
+                    .groups
+                    .truncate(1);
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y r");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some(r#""Lovelace, Ada" <ada@example.test>"#),
+            "Copied 1 address",
+        );
+        dispatch_reader_keys(&mut app, inbox, "space y s");
+        assert_reader_copy(&mut app, inbox, Some("Tide report"), "Copied subject");
+        // A draft's header copies as any message's does, and the subject
+        // keeps every character the button would copy.
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.threads[0].draft = Some("draft-1".into());
+                inbox.session.threads[0].subject = "Pair \u{1f469}\u{200d}\u{1f4bb} review".into();
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y r");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some(r#""Lovelace, Ada" <ada@example.test>"#),
+            "Copied 1 address",
+        );
+        dispatch_reader_keys(&mut app, inbox, "space y s");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some("Pair \u{1f469}\u{200d}\u{1f4bb} review"),
+            "Copied subject",
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.threads[0].draft = None;
+                inbox.session.threads[0].subject = "Tide report".into();
+                inbox.session.cursor_id = Some("still loading".into());
+            })
+            .unwrap();
+        let last = "Pair \u{1f469}\u{200d}\u{1f4bb} review";
+        dispatch_reader_keys(&mut app, inbox, "space y s");
+        assert_reader_copy(&mut app, inbox, Some(last), "No subject to copy");
+        dispatch_reader_keys(&mut app, inbox, "space y r");
+        assert_reader_copy(&mut app, inbox, Some(last), "No recipients to copy");
+    }
+
+    #[test]
+    fn the_address_picker_copies_the_highlighted_address_on_enter() {
+        let (mut app, inbox, _) = visual_reader(&["Body"]);
+        inbox
+            .update(&mut app, |inbox, window, _| {
+                let mut first = inbox.session.messages.last().unwrap().clone();
+                first.id = "first@example.test".into();
+                first.email = "ada@example.test".into();
+                first.recipients = None;
+                let mut last = first.clone();
+                last.id = "last@example.test".into();
+                last.email = "grace@example.test".into();
+                inbox.session.set_messages(vec![first, last]);
+                window.focus(&inbox.focus);
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y p down enter");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some("grace@example.test"),
+            "Copied grace@example.test",
+        );
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.session.overlay, super::Overlay::None);
+                inbox.open_thread = None;
+            })
+            .unwrap();
+        dispatch_reader_keys(&mut app, inbox, "space y p");
+        assert_reader_copy(
+            &mut app,
+            inbox,
+            Some("grace@example.test"),
+            "No conversation open",
+        );
     }
 
     /// The inbox with its latest message open in the reader, showing
@@ -20101,6 +20474,7 @@ mod tests {
                 inbox.session.message_cursor = 0;
                 inbox.session.threads[0].subject = HEADER_SUBJECT.into();
                 message.sender = "Ada Lovelace".into();
+                message.sender_name = Some("Ada Lovelace".into());
                 message.email = "ada@example.test".into();
                 message.recipients = Some(crate::present::RecipientLine {
                     short: "to me".into(),
@@ -20111,6 +20485,10 @@ mod tests {
                     groups: vec![crate::present::RecipientGroup {
                         label: "to",
                         people: vec![format!("me{RECIPIENT_ADDRESS}")],
+                        addresses: vec![fell_core::Address {
+                            name: Some("Beatrice Webb".into()),
+                            email: "beatrice@example.test".into(),
+                        }],
                         only_you: false,
                     }],
                 });
@@ -20171,6 +20549,536 @@ mod tests {
             click_count,
             ..Default::default()
         });
+    }
+
+    /// Hover `text`, and return the copy button that shows for it.
+    fn hover_copy_button(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        visual: &mut gpui::VisualTestContext,
+        text: &str,
+    ) -> (crate::render::CopyTarget, gpui::Point<gpui::Pixels>) {
+        let over = header_point(app, inbox, text, 1);
+        visual.simulate_mouse_move(over, None, Modifiers::default());
+        draw_header_reader(app, inbox);
+        let (target, rect) = inbox
+            .update(app, |inbox, _, _| inbox.reader_selection.copy_button())
+            .unwrap()
+            .unwrap_or_else(|| panic!("no copy button over {text:?}"));
+        (target, rect.center())
+    }
+
+    /// Click at `position`, and read the clipboard and the status notice
+    /// before anything draws. The copy runs inside the release itself;
+    /// GPUI's test input settles pending work after each event.
+    fn click_and_read_now(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        position: gpui::Point<gpui::Pixels>,
+    ) -> (Option<String>, String) {
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), app);
+        visual.simulate_click(position, Modifiers::default());
+        let clipboard = app
+            .read_from_clipboard()
+            .and_then(|clipboard| clipboard.text());
+        (clipboard, notice(app, inbox))
+    }
+
+    fn notice(app: &mut gpui::TestAppContext, inbox: gpui::WindowHandle<super::Inbox>) -> String {
+        inbox
+            .update(app, |inbox, _, _| {
+                inbox.session.toast.as_ref().map(|toast| toast.text.clone())
+            })
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn copy_buttons_copy_the_sender_a_recipient_and_the_subject_on_the_click() {
+        let (mut app, inbox, id) = header_reader();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.toggle_recipients(0);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        let open = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| inbox.session.recipients_are_open(&id))
+                .unwrap()
+        };
+        assert!(open(&mut app));
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        // Nothing shows at rest.
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.copy_button())
+                .unwrap()
+                .is_none()
+        );
+
+        for (text, copied, said) in [
+            (
+                "Ada Lovelace",
+                "ada@example.test",
+                "Copied ada@example.test",
+            ),
+            (
+                "ada@example.test",
+                "ada@example.test",
+                "Copied ada@example.test",
+            ),
+            (
+                "me",
+                "beatrice@example.test",
+                "Copied beatrice@example.test",
+            ),
+            (HEADER_SUBJECT, HEADER_SUBJECT, "Copied subject"),
+        ] {
+            let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, text);
+            app.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            // Copied, and said so, within the click itself: nothing runs
+            // between the release and these reads.
+            let (clipboard, shown) = click_and_read_now(&mut app, inbox, button);
+            assert_eq!(clipboard.as_deref(), Some(copied), "{text}");
+            assert_eq!(shown, said, "{text}");
+            // The button takes the click: no selection starts beneath it,
+            // and the recipient row stays as it was.
+            app.executor().run_until_parked();
+            draw_header_reader(&mut app, inbox);
+            assert!(open(&mut app), "{text}");
+            assert!(
+                !inbox
+                    .update(&mut app, |inbox, _, _| inbox.reader_selection.is_active())
+                    .unwrap(),
+                "{text}"
+            );
+        }
+
+        // Away from the header, the button goes.
+        let body = header_point(&mut app, inbox, HEADER_BODY, 4);
+        visual.simulate_mouse_move(body, None, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.copy_button())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn read_primary(app: &gpui::TestAppContext) -> Option<String> {
+        app.update(|cx| cx.read_from_primary())
+            .and_then(|item| item.text())
+    }
+
+    fn forget_copies(app: &mut gpui::TestAppContext) {
+        app.update(|cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            cx.write_to_primary(gpui::ClipboardItem::new_string(String::new()));
+        });
+    }
+
+    fn type_leader_chord(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        keys: &str,
+    ) {
+        inbox
+            .update(app, |inbox, window, cx| {
+                inbox.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: stroke("space", " ", false),
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        type_reader_keys(app, inbox, keys);
+    }
+
+    /// #404: every copy also sets the primary selection, for middle-click.
+    #[test]
+    fn every_copy_path_sets_the_clipboard_and_the_primary_selection() {
+        let (mut app, inbox, _) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let check = |app: &mut gpui::TestAppContext, expected: &str, path: &str| {
+            assert_eq!(clipboard_text(app).as_deref(), Some(expected), "{path}");
+            assert_eq!(read_primary(app).as_deref(), Some(expected), "{path}");
+        };
+
+        let word = header_point(&mut app, inbox, HEADER_BODY, 5);
+        click_header(&mut visual, word, 2);
+        forget_copies(&mut app);
+        type_reader_keys(&mut app, inbox, "^c");
+        check(&mut app, "tide", "ctrl-c");
+
+        forget_copies(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.menu_item(&super::reader_selection::MenuItem::Copy, cx)
+            })
+            .unwrap();
+        check(&mut app, "tide", "right-click Copy");
+
+        forget_copies(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.menu_item(
+                    &super::reader_selection::MenuItem::CopyText(
+                        "Ada Lovelace <ada@example.test>".into(),
+                        "Copied".into(),
+                    ),
+                    cx,
+                )
+            })
+            .unwrap();
+        check(
+            &mut app,
+            "Ada Lovelace <ada@example.test>",
+            "right-click Copy name and address",
+        );
+
+        let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, "Ada Lovelace");
+        forget_copies(&mut app);
+        visual.simulate_click(button, Modifiers::default());
+        check(&mut app, "ada@example.test", "copy button");
+
+        forget_copies(&mut app);
+        type_leader_chord(&mut app, inbox, "ya");
+        check(&mut app, "ada@example.test", "space y a");
+        forget_copies(&mut app);
+        type_leader_chord(&mut app, inbox, "ys");
+        check(&mut app, HEADER_SUBJECT, "space y s");
+    }
+
+    /// An address that is nothing but controls offers no copy button, so a
+    /// click can never write an empty clipboard.
+    #[test]
+    fn an_address_with_nothing_safe_to_copy_shows_no_button() {
+        let (mut app, inbox, _) = header_reader();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.messages[0].email = "\u{202e}".into();
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let over = header_point(&mut app, inbox, "Ada Lovelace", 1);
+        visual.simulate_mouse_move(over, None, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.copy_button())
+                .unwrap()
+                .is_none()
+        );
+        // The subject still offers one.
+        let (_, _) = hover_copy_button(&mut app, inbox, &mut visual, HEADER_SUBJECT);
+    }
+
+    /// An address with a direction override copies, and is named in the
+    /// notice, the same way from every path: without the override.
+    #[test]
+    fn every_address_copy_path_drops_direction_overrides() {
+        let (mut app, inbox, _) = header_reader();
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                let message = &mut inbox.session.messages[0];
+                message.email = "ada\u{202e}@example.test".into();
+                let group = &mut message.recipients.as_mut().unwrap().groups[0];
+                group.addresses[0].email = "bea\u{202e}trice@example.test".into();
+                inbox.session.toggle_recipients(0);
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        let check = |app: &mut gpui::TestAppContext, expected: &str, path: &str| {
+            assert_eq!(clipboard_text(app).as_deref(), Some(expected), "{path}");
+            assert_eq!(read_primary(app).as_deref(), Some(expected), "{path}");
+            assert_eq!(notice(app, inbox), format!("Copied {expected}"), "{path}");
+        };
+
+        type_leader_chord(&mut app, inbox, "ya");
+        check(&mut app, "ada@example.test", "space y a");
+
+        type_leader_chord(&mut app, inbox, "yr");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("Beatrice Webb <beatrice@example.test>"),
+            "space y r"
+        );
+
+        type_leader_chord(&mut app, inbox, "yp");
+        let shown = inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox
+                    .session
+                    .picker_choices()
+                    .into_iter()
+                    .map(|choice| choice.name)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(shown, ["ada@example.test", "beatrice@example.test"]);
+        dispatch_reader_keys(&mut app, inbox, "enter");
+        check(&mut app, "ada@example.test", "picker");
+
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        for (text, expected) in [
+            ("Ada Lovelace", "ada@example.test"),
+            ("me", "beatrice@example.test"),
+        ] {
+            let (target, button) = hover_copy_button(&mut app, inbox, &mut visual, text);
+            visual.simulate_click(button, Modifiers::default());
+            check(&mut app, expected, "copy button");
+            let super::reader_selection::MenuItem::CopyText(menu, said) =
+                super::reader_selection::copy_rows(&target).swap_remove(0).1
+            else {
+                panic!("no Copy address row");
+            };
+            assert_eq!(
+                (menu.as_str(), said),
+                (expected, format!("Copied {expected}"))
+            );
+        }
+    }
+
+    /// #404: a reply quotes only the selected text. A copy button beside
+    /// the header takes its click without letting go of that selection.
+    #[test]
+    fn a_copy_button_keeps_the_selection_a_reply_quotes() {
+        let (mut app, inbox, id) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let word = header_point(&mut app, inbox, HEADER_BODY, 5);
+        click_header(&mut visual, word, 2);
+        let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, "Ada Lovelace");
+        visual.simulate_click(button, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
+        let (selected, excerpt) = inbox
+            .update(&mut app, |inbox, _, _| {
+                (inbox.reader_selection.text(), inbox.reply_excerpt(&id))
+            })
+            .unwrap();
+        assert_eq!(selected.as_deref(), Some("tide"));
+        let (lines, _) = excerpt.expect("the reply quotes the selection");
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["tide"]
+        );
+    }
+
+    /// The same person in two messages: the button goes beside the row
+    /// the pointer is on.
+    #[test]
+    fn a_repeated_sender_gets_the_button_on_the_row_under_the_pointer() {
+        let (mut app, inbox, _) = header_reader();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let first = inbox.session.messages[0].clone();
+                let second = crate::present::ConvMessage {
+                    id: format!("{}-again", first.id),
+                    ..first.clone()
+                };
+                inbox.session.set_messages(vec![first, second]);
+                inbox.session.message_cursor = 1;
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        draw_header_reader(&mut app, inbox);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        for nth in [1, 0] {
+            let over = inbox
+                .update(&mut app, |inbox, window, _| {
+                    inbox
+                        .reader_selection
+                        .nth_point_in_text("Ada Lovelace", nth, 1, window)
+                })
+                .unwrap()
+                .unwrap_or_else(|| panic!("no sender {nth}"));
+            visual.simulate_mouse_move(over, None, Modifiers::default());
+            draw_header_reader(&mut app, inbox);
+            let (_, rect) = inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.copy_button())
+                .unwrap()
+                .unwrap_or_else(|| panic!("no button on sender {nth}"));
+            assert!(
+                (rect.center().y - over.y).abs() < gpui::px(4.),
+                "sender {nth}: button at {:?}, pointer at {:?}",
+                rect.center(),
+                over
+            );
+        }
+    }
+
+    fn dispatch_now<E: gpui::InputEvent>(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+        event: E,
+    ) {
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), app);
+        visual.simulate_event(event);
+        draw_header_reader(app, inbox);
+    }
+
+    #[test]
+    fn the_copy_button_answers_a_right_click_and_closes_an_open_menu() {
+        let (mut app, inbox, _) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let (target, button) = hover_copy_button(&mut app, inbox, &mut visual, "Ada Lovelace");
+        let menu = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| {
+                    inbox
+                        .reader_selection
+                        .menu_open()
+                        .then(|| inbox.reader_selection.menu_copy_target())
+                        .flatten()
+                })
+                .unwrap()
+        };
+        // A right-click on the button is one on its person.
+        dispatch_now(
+            &mut app,
+            inbox,
+            gpui::MouseDownEvent {
+                position: button,
+                button: gpui::MouseButton::Right,
+                click_count: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(menu(&mut app), Some(target));
+        // A click on the button copies and lets go of the menu.
+        let (clipboard, _) = click_and_read_now(&mut app, inbox, button);
+        assert_eq!(clipboard.as_deref(), Some("ada@example.test"));
+        draw_header_reader(&mut app, inbox);
+        assert_eq!(menu(&mut app), None);
+    }
+
+    #[test]
+    fn leaving_the_window_lets_the_copy_button_go() {
+        let (mut app, inbox, _) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, "Ada Lovelace");
+        dispatch_now(
+            &mut app,
+            inbox,
+            gpui::MouseExitEvent {
+                position: button,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            },
+        );
+        draw_header_reader(&mut app, inbox);
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.copy_button())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A row that comes to name someone else while its button shows copies
+    /// who it names now.
+    #[test]
+    fn a_shown_copy_button_follows_its_row_when_the_person_changes() {
+        let (mut app, inbox, _) = header_reader();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                inbox.session.toggle_recipients(0);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let (_, button) = hover_copy_button(&mut app, inbox, &mut visual, "me");
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let group = &mut inbox.session.messages[0]
+                    .recipients
+                    .as_mut()
+                    .unwrap()
+                    .groups[0];
+                group.addresses[0].email = "bea@example.test".into();
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        let (clipboard, _) = click_and_read_now(&mut app, inbox, button);
+        assert_eq!(clipboard.as_deref(), Some("bea@example.test"));
+    }
+
+    #[test]
+    fn a_drag_across_the_header_shows_no_copy_button() {
+        let (mut app, inbox, _) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let body = header_point(&mut app, inbox, HEADER_BODY, 4);
+        let sender = header_point(&mut app, inbox, "Ada Lovelace", 2);
+        let button = gpui::MouseButton::Left;
+        visual.simulate_mouse_down(body, button, Modifiers::default());
+        visual.simulate_mouse_move(sender, button, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.copy_button())
+                .unwrap()
+                .is_none()
+        );
+        visual.simulate_mouse_up(sender, button, Modifiers::default());
+    }
+
+    #[test]
+    fn right_click_on_a_person_offers_them_whole_beside_the_word() {
+        let (mut app, inbox, _) = header_reader();
+        let mut visual = gpui::VisualTestContext::from_window(inbox.into(), &app);
+        let sender = header_point(&mut app, inbox, "Ada Lovelace", 2);
+        visual.simulate_mouse_move(sender, None, Modifiers::default());
+        draw_header_reader(&mut app, inbox);
+        visual.simulate_event(gpui::MouseDownEvent {
+            position: sender,
+            button: gpui::MouseButton::Right,
+            click_count: 1,
+            ..Default::default()
+        });
+        visual.simulate_event(gpui::MouseUpEvent {
+            position: sender,
+            button: gpui::MouseButton::Right,
+            click_count: 1,
+            ..Default::default()
+        });
+        draw_header_reader(&mut app, inbox);
+        let (target, text) = inbox
+            .update(&mut app, |inbox, _, _| {
+                (
+                    inbox.reader_selection.menu_copy_target(),
+                    inbox.reader_selection.text(),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            target,
+            Some(crate::render::CopyTarget::person(
+                Some("Ada Lovelace"),
+                "ada@example.test"
+            ))
+        );
+        // The word under the pointer is selected too, as on any text.
+        assert_eq!(text.as_deref(), Some("Ada"));
+        assert!(
+            inbox
+                .update(&mut app, |inbox, _, _| inbox.reader_selection.menu_open())
+                .unwrap()
+        );
     }
 
     #[test]
@@ -20408,6 +21316,10 @@ mod tests {
                     .push(crate::present::RecipientGroup {
                         label: "cc",
                         people: vec![cc_address.into()],
+                        addresses: vec![fell_core::Address {
+                            name: Some("Clara".into()),
+                            email: "clara@example.test".into(),
+                        }],
                         only_you: false,
                     });
                 inbox.session.toggle_recipients(0);

@@ -74,6 +74,10 @@ pub enum Action {
     ReselectText,
     CopySelection,
     CopySenderAddress,
+    CopyRecipients,
+    CopySubject,
+    CopyLink,
+    CopyAddressPicker,
     FocusAttachments,
     PreviousAttachment,
     NextAttachment,
@@ -171,6 +175,10 @@ impl Action {
             Self::ReselectText => "Reselect text",
             Self::CopySelection => "Copy selection",
             Self::CopySenderAddress => "Copy sender's address",
+            Self::CopyRecipients => "Copy recipients",
+            Self::CopySubject => "Copy subject",
+            Self::CopyLink => "Copy link",
+            Self::CopyAddressPicker => "Copy an address…",
             Self::FocusAttachments => "Focus attachments",
             Self::PreviousAttachment => "Previous attachment",
             Self::NextAttachment => "Next attachment",
@@ -294,12 +302,21 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::AllowSenderImages,
             Action::BlockSenderImages,
             Action::FocusLinks,
+        ],
+    ),
+    (
+        "Copy and select",
+        &[
+            Action::CopySelection,
+            Action::CopySenderAddress,
+            Action::CopyRecipients,
+            Action::CopyAddressPicker,
+            Action::CopySubject,
+            Action::CopyLink,
             Action::ReaderVisual,
             Action::ReaderVisualLine,
             Action::ReaderVisualBlock,
             Action::ReselectText,
-            Action::CopySelection,
-            Action::CopySenderAddress,
         ],
     ),
     (
@@ -579,19 +596,28 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('#')], Action::Delete, None);
     bind(&[KeyId::Char('!')], Action::Spam, None);
     bind(&[KeyId::Char('u')], Action::Undo, None);
-    for (key, action) in [
-        ('s', Action::SplitThread),
-        ('m', Action::MergeThreads),
-        ('v', Action::ReaderVisual),
-        ('V', Action::ReaderVisualLine),
-        ('b', Action::ReaderVisualBlock),
-        ('y', Action::CopySelection),
-        ('a', Action::CopySenderAddress),
-    ] {
+    for (key, action) in [('s', Action::SplitThread), ('m', Action::MergeThreads)] {
         bind(
             &[KeyId::Leader, KeyId::Char('c'), KeyId::Char(key)],
             action,
             Some("Conversations"),
+        );
+    }
+    for (key, action) in [
+        ('y', Action::CopySelection),
+        ('a', Action::CopySenderAddress),
+        ('r', Action::CopyRecipients),
+        ('p', Action::CopyAddressPicker),
+        ('s', Action::CopySubject),
+        ('l', Action::CopyLink),
+        ('v', Action::ReaderVisual),
+        ('V', Action::ReaderVisualLine),
+        ('b', Action::ReaderVisualBlock),
+    ] {
+        bind(
+            &[KeyId::Leader, KeyId::Char('y'), KeyId::Char(key)],
+            action,
+            Some("Copy and select"),
         );
     }
     bind(&[KeyId::Char('x')], Action::ToggleSelect, None);
@@ -1342,17 +1368,66 @@ mod tests {
     }
 
     #[test]
+    fn copy_and_select_chords_are_grouped_and_searchable() {
+        let keymap = Keymap::default();
+        let leader = which_key(&keymap, &[KeyId::Leader]);
+        assert!(
+            leader.iter().any(|item| {
+                item.key == "y" && item.label == "Copy and select" && item.is_group
+            })
+        );
+        let copy = which_key(&keymap, &[KeyId::Leader, KeyId::Char('y')]);
+        assert_eq!(
+            copy.iter()
+                .map(|item| (item.key.as_str(), item.label.as_str(), item.is_group))
+                .collect::<Vec<_>>(),
+            [
+                ("y", "Copy selection", false),
+                ("a", "Copy sender's address", false),
+                ("r", "Copy recipients", false),
+                ("p", "Copy an address…", false),
+                ("s", "Copy subject", false),
+                ("l", "Copy link", false),
+                ("v", "Select text", false),
+                ("⇧V", "Select text by line", false),
+                ("b", "Select text by block", false),
+            ]
+        );
+        let conversations = which_key(&keymap, &[KeyId::Leader, KeyId::Char('c')]);
+        assert_eq!(
+            conversations
+                .iter()
+                .map(|item| item.key.as_str())
+                .collect::<Vec<_>>(),
+            ["s", "m"],
+        );
+        for (action, query, binding) in [
+            (Action::CopyRecipients, "copy", "space y r"),
+            (Action::CopySubject, "subject", "space y s"),
+            (Action::CopyLink, "link", "space y l"),
+            (Action::CopyAddressPicker, "address", "space y p"),
+        ] {
+            let matches = palette_items(&keymap, query, &[]);
+            assert!(
+                matches
+                    .iter()
+                    .any(|item| item.action == action && item.binding == binding)
+            );
+        }
+    }
+
+    #[test]
     fn visual_block_is_in_which_key_and_the_palette() {
         let keymap = Keymap::default();
         assert!(
-            which_key(&keymap, &[KeyId::Leader, KeyId::Char('c')])
+            which_key(&keymap, &[KeyId::Leader, KeyId::Char('y')])
                 .iter()
                 .any(|item| item.key == "b" && item.label == "Select text by block")
         );
         let item = &palette_items(&keymap, "select text by block", &[])[0];
         assert_eq!(item.action, Action::ReaderVisualBlock);
         assert!(item.binding.contains("ctrl-v"));
-        assert!(item.binding.contains("space c b"));
+        assert!(item.binding.contains("space y b"));
     }
 
     #[test]

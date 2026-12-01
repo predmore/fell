@@ -184,6 +184,7 @@ pub(super) struct ReaderLinks {
     placements: RefCell<HashMap<ElementId, Weak<Placement>>>,
     hovered: Option<FocusHandle>,
     pub(super) pending: Option<(String, bool)>,
+    pub(super) command_target: Option<Arc<str>>,
     current: Option<LinkPreview>,
     outgoing: Option<(LinkPreview, f32, Transition)>,
     incoming: Option<Transition>,
@@ -358,6 +359,36 @@ pub(crate) fn notice(window: &mut Window, cx: &mut App, text: &'static str, aler
 }
 
 impl Inbox {
+    pub(super) fn remember_focused_link(&mut self, window: &Window, cx: &App) {
+        // The first key of a chord or palette command gives focus back to
+        // the inbox. Keep the destination from before that handoff.
+        self.reader_links.command_target = window
+            .focused(cx)
+            .filter(|_| self.link_view_current())
+            .and_then(|focus| self.reader_links.placement(&focus)?.target.clone());
+    }
+
+    pub(super) fn copy_reader_link(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        let focused = self.reader_links.command_target.take();
+        if self.link_view_current()
+            && let Some(target) =
+                focused.or_else(|| self.reader_selection.visual_head_link(window?))
+        {
+            self.copy_text(target.to_string(), "Copied link", cx);
+        } else {
+            let binding = crate::keymap::binding_text(
+                &self.session.keymap,
+                crate::keymap::Action::FocusLinks,
+            );
+            let notice = if binding.is_empty() {
+                "No link focused".to_owned()
+            } else {
+                format!("No link focused · {binding}")
+            };
+            self.nothing_to_copy(notice, cx);
+        }
+    }
+
     pub(super) fn queue_link_focus(&mut self, backward: bool) {
         self.reader_links.pending = self.session.cursor_id.clone().map(|id| (id, backward));
     }
@@ -651,6 +682,30 @@ mod tests {
                 .as_deref(),
             Some("https://example.test/stored"),
         );
+    }
+
+    #[test]
+    fn the_link_copy_chord_and_palette_keep_the_tab_focused_destination() {
+        use super::super::tests::dispatch_reader_keys;
+
+        let target = "https://example.test/stored";
+        let html = r#"<p><a href="https://example.test/stored">Release notes</a></p>"#;
+        for keys in ["space y l", ": c o p y space l i n k enter"] {
+            let (mut app, inbox) = handoff_to_formatted_body(html);
+            dispatch_reader_keys(&mut app, inbox, keys);
+            assert_eq!(
+                app.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(target),
+                "{keys}",
+            );
+            inbox
+                .update(&mut app, |inbox, _, _| {
+                    assert_eq!(inbox.session.status_notice().unwrap().text, "Copied link");
+                })
+                .unwrap();
+        }
     }
 
     #[test]

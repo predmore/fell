@@ -23,8 +23,8 @@ use fell_render::{ListLabelStyle, QuoteCellPosition, QuoteTable, QuoteTableCell}
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, LineLayout,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
-    SharedString, TextRun, Window, point, px, size,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, SharedString, TextRun, Window, point, px, size,
 };
 use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
@@ -33,6 +33,8 @@ use super::{LIST_BULLETS, PRE_CONTINUATION_PX, SOFT_HYPHEN, WrappedMail};
 use crate::motion::{self, Motion, Transition};
 
 mod block;
+mod copy;
+pub(crate) use copy::{COPY_SLOT_PX, CopyColors, CopyTarget, OnCopy};
 mod header;
 pub(crate) use header::{HeaderField, HeaderPart, header_line};
 mod snapshot;
@@ -1041,6 +1043,8 @@ pub(crate) struct MenuTarget {
     pub at: Point<Pixels>,
     pub has_text: bool,
     pub link: Option<Arc<str>>,
+    /// The person or subject under the pointer, to copy whole.
+    pub copy: Option<CopyTarget>,
 }
 
 /// What the inbox draws of the menu this frame.
@@ -1074,6 +1078,8 @@ struct State {
     pointer: Option<Point<Pixels>>,
     menu: Option<Menu>,
     menu_leaving: Option<(MenuTarget, f32, Option<Transition>)>,
+    /// Copy buttons beside people and the subject.
+    copy: copy::CopyButtons,
     /// Keyboard visual mode, while on.
     visual: Option<visual::Visual>,
     /// The selection visual mode last left, for `gv`.
@@ -1169,6 +1175,9 @@ impl ReaderSelection {
         if !state.scoped {
             state.menu = None;
             state.menu_leaving = None;
+            // Copy buttons belong to drawn text, and a hidden reader must
+            // not keep frames coming for them.
+            state.copy.reset();
         }
         state.scoped = false;
     }
@@ -1342,6 +1351,7 @@ impl ReaderSelection {
         state.press = None;
         state.menu = None;
         state.menu_leaving = None;
+        state.copy.reset();
         state.visual = None;
         state.last_visual = None;
         state.cursor = None;
@@ -1376,6 +1386,7 @@ impl ReaderSelection {
                 .menu_leaving
                 .as_ref()
                 .is_some_and(|(_, _, fade)| fade.is_none_or(|fade| fade.running(now)))
+            || state.copy.animating(now)
     }
 
     /// The menu row under the pointer.
@@ -1410,6 +1421,18 @@ impl ReaderSelection {
         self.0.borrow_mut().close_menu();
     }
 
+    /// The copy button on screen, and where.
+    #[cfg(test)]
+    pub(crate) fn copy_button(&self) -> Option<(CopyTarget, Bounds<Pixels>)> {
+        self.0.borrow().copy.shown()
+    }
+
+    /// What the open menu offers to copy whole.
+    #[cfg(test)]
+    pub(crate) fn menu_copy_target(&self) -> Option<CopyTarget> {
+        self.0.borrow().menu.as_ref()?.target.copy.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn leaf_texts(&self) -> Vec<String> {
         self.0
@@ -1429,11 +1452,23 @@ impl ReaderSelection {
         offset: usize,
         window: &Window,
     ) -> Option<Point<Pixels>> {
+        self.nth_point_in_text(text, 0, offset, window)
+    }
+
+    /// [`Self::point_in_text`] in the `nth` leaf drawing `text`.
+    pub(crate) fn nth_point_in_text(
+        &self,
+        text: &str,
+        nth: usize,
+        offset: usize,
+        window: &Window,
+    ) -> Option<Point<Pixels>> {
         let state = self.0.borrow();
         let leaf = state
             .leaves
             .iter()
-            .find(|leaf| leaf.text.as_str() == text)?;
+            .filter(|leaf| leaf.text.as_str() == text)
+            .nth(nth)?;
         let (row, range) = leaf.line_of(offset);
         let (shaped, origin) = leaf.shape(row, window);
         let x = shaped.layout().x_for_index(offset - range.start);
@@ -2100,6 +2135,7 @@ impl State {
         self.link_hitboxes.clear();
         self.non_text.clear();
         self.index.clear();
+        self.copy.begin_frame();
         self.scoped = true;
         self.now = Some(now);
         self.motion = Some(motion);
@@ -2137,8 +2173,17 @@ impl State {
         // A collapsed or replaced card can take the menu's target away.
         // A link-only menu belongs at the link where it was opened.
         let menu_lost = self.menu.as_ref().is_some_and(|menu| {
+            // A person or subject menu belongs where it was opened, even
+            // with text selected elsewhere.
+            if let Some(target) = &menu.target.copy
+                && !self.copy.has_region_at(target, menu.target.at)
+            {
+                return true;
+            }
             if menu.target.has_text {
                 self.current_span.is_none()
+            } else if menu.target.copy.is_some() {
+                false
             } else {
                 !self.link_hitboxes.iter().any(|(hitbox, link)| {
                     menu.target.link.as_ref() == Some(link)
@@ -2855,6 +2900,9 @@ enum RegionKind {
     Message(SharedString),
     HeaderRow,
     NonText,
+    /// A person or the subject, which a button beside it copies whole:
+    /// the row's key, what it copies, and the fill the button covers.
+    Copy(SharedString, CopyTarget, u32),
 }
 
 pub(crate) struct Region {
@@ -2868,6 +2916,21 @@ pub(crate) fn group(id: impl Into<SharedString>, child: AnyElement) -> Region {
         kind: RegionKind::Message(id.into()),
         child,
     }
+}
+
+/// Offer to copy `target` whole beside the text drawn inside `child`.
+/// `key` tells this row from others naming the same person.
+pub(crate) fn copy_region(
+    key: impl Into<SharedString>,
+    target: CopyTarget,
+    fill: u32,
+    child: AnyElement,
+) -> AnyElement {
+    Region {
+        kind: RegionKind::Copy(key.into(), target, fill),
+        child,
+    }
+    .into_any_element()
 }
 
 /// Paint continuous selection across the layout gaps of a header row.
@@ -2938,6 +3001,22 @@ impl Element for Region {
                 child.prepaint(window, cx);
                 return Some(first..state.0.borrow().leaves.len());
             }
+            (RegionKind::Copy(key, target, fill), Some(state)) => {
+                let first = state.0.borrow().leaves.len();
+                child.prepaint(window, cx);
+                let visible = bounds.intersect(&window.content_mask().bounds);
+                // Text with nothing safe to copy offers no button.
+                if !visible.is_empty() && !target.is_empty() {
+                    let mut state = state.0.borrow_mut();
+                    let leaves = first..state.leaves.len();
+                    state.copy.register(
+                        (key.clone(), target.clone(), *fill),
+                        visible,
+                        leaves,
+                        window,
+                    );
+                }
+            }
             (RegionKind::NonText, Some(state)) => {
                 let bounds = bounds.intersect(&window.content_mask().bounds);
                 if !bounds.is_empty() {
@@ -2988,6 +3067,7 @@ pub(crate) struct Scope {
     color: u32,
     head_color: u32,
     scroll: Option<ScrollHandle>,
+    copy: Option<(CopyColors, OnCopy)>,
 }
 
 impl Scope {
@@ -3006,7 +3086,15 @@ impl Scope {
             color,
             head_color: color,
             scroll,
+            copy: None,
         }
+    }
+
+    /// Show copy buttons beside people and the subject, in `colors`. A
+    /// click on one calls `on_copy`.
+    pub(crate) fn copy_buttons(mut self, colors: CopyColors, on_copy: OnCopy) -> Self {
+        self.copy = Some((colors, on_copy));
+        self
     }
 
     /// The colour of visual mode's mark on the head.
@@ -3069,10 +3157,17 @@ impl Element for Scope {
             .covered_gap_bands()
             .map(|bounds| window.insert_hitbox(bounds, HitboxBehavior::Normal))
             .collect();
-        (
-            window.insert_hitbox(visible, HitboxBehavior::Normal),
-            arrows,
-        )
+        let hitbox = window.insert_hitbox(visible, HitboxBehavior::Normal);
+        let mut state = self.state.0.borrow_mut();
+        let state = &mut *state;
+        if self.copy.is_some() {
+            state
+                .copy
+                .settle(&state.leaves, visible, (self.now, self.motion), window);
+        } else {
+            state.copy.reset();
+        }
+        (hitbox, arrows)
     }
 
     fn paint(
@@ -3109,10 +3204,16 @@ impl Element for Scope {
         if self.state.0.borrow().animating() {
             window.request_animation_frame();
         }
+        if let Some((colors, on_copy)) = self.copy.clone() {
+            self.paint_copy_buttons(colors, on_copy, window);
+        }
         let state = self.state.clone();
         let target = hitbox.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
-            if phase != DispatchPhase::Capture || !target.is_hovered(window) {
+            // A right-click on a copy button is one on its person.
+            let on_button =
+                || event.button == MouseButton::Right && state.0.borrow().copy.over_button(window);
+            if phase != DispatchPhase::Capture || !(target.is_hovered(window) || on_button()) {
                 return;
             }
             match event.button {
@@ -3125,9 +3226,12 @@ impl Element for Scope {
                     if state.press.is_some() {
                         return;
                     }
+                    let copy = state.copy.target_under(window);
                     // Nothing selected: the word under the pointer is, as
-                    // in other text views, and the menu acts on it.
-                    if !state.has_text() {
+                    // in other text views, and the menu acts on it. A
+                    // person or the subject is offered whole as well, and
+                    // alone from its copy button, which covers no word.
+                    if !state.has_text() && !state.copy.over_button(window) {
                         state.select_word_at(event.position, window);
                     }
                     let has_text = state.has_text();
@@ -3137,13 +3241,14 @@ impl Element for Scope {
                         .rev()
                         .find(|(hitbox, _)| hitbox.is_hovered(window))
                         .map(|(_, target)| target.clone());
-                    let show_menu = has_text || link.is_some();
+                    let show_menu = has_text || link.is_some() || copy.is_some();
                     if show_menu {
                         state.menu = Some(Menu {
                             target: MenuTarget {
                                 at: event.position,
                                 has_text,
                                 link,
+                                copy,
                             },
                             fade: None,
                             drawn: false,
@@ -3193,6 +3298,85 @@ impl Element for Scope {
 }
 
 impl Scope {
+    /// Draw the copy buttons over the text, and let them follow the
+    /// pointer and take their own clicks.
+    fn paint_copy_buttons(&self, colors: CopyColors, on_copy: OnCopy, window: &mut Window) {
+        {
+            let mut state = self.state.0.borrow_mut();
+            let pressing = state.press.is_some();
+            // A scroll or a reflow can move the text under a still pointer.
+            // Only a move can tell that the left button came up unseen.
+            if state.copy.track(window, (pressing, true, false)) || state.copy.animating(self.now) {
+                window.request_animation_frame();
+            }
+            state.copy.paint(colors, self.now, window);
+        }
+        let state = self.state.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let mut state = state.0.borrow_mut();
+            let pressing = state.press.is_some();
+            let left_held = event.pressed_button == Some(MouseButton::Left);
+            if state.copy.track(window, (pressing, left_held, true)) {
+                window.refresh();
+            }
+        });
+        let state = self.state.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let mut state = state.0.borrow_mut();
+            // The button covers the text and the recipient row: a press on
+            // it is its own. A right-click opens its person's menu instead.
+            let left = event.button == MouseButton::Left;
+            if state.press.is_none()
+                && event.button != MouseButton::Right
+                && state.copy.press(window, left)
+            {
+                if left {
+                    state.close_menu();
+                }
+                cx.stop_propagation();
+                window.refresh();
+            }
+        });
+        let state = self.state.clone();
+        window.on_mouse_event(move |event: &MouseExitEvent, phase, window, _| {
+            if phase == DispatchPhase::Capture
+                && state
+                    .0
+                    .borrow_mut()
+                    .copy
+                    .leave_window(event.pressed_button == Some(MouseButton::Left))
+            {
+                window.refresh();
+            }
+        });
+        let state = self.state.clone();
+        let motion = self.motion;
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture
+                || event.button != MouseButton::Left
+                || !state.0.borrow().copy.pressed()
+            {
+                return;
+            }
+            let copied = {
+                let mut state = state.0.borrow_mut();
+                let now = state.now.unwrap_or_else(Instant::now);
+                state.copy.release(window, (now, motion))
+            };
+            if let Some(target) = copied {
+                on_copy(&target, window, cx);
+            }
+            cx.stop_propagation();
+            window.refresh();
+        });
+    }
+
     /// While a drag is past the top or bottom of the reader, scroll toward
     /// it, faster the farther out it is.
     fn edge_scroll(&self, scroll: &ScrollHandle, bounds: Bounds<Pixels>, window: &mut Window) {

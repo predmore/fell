@@ -60,6 +60,9 @@ pub struct ConvMessage {
     pub id: String,
     pub sender: String,
     pub email: String,
+    /// The `From:` display name as the message gives it, for copying the
+    /// sender's name with their address (`sender` may read "me").
+    pub sender_name: Option<String>,
     /// The message's own `From:` and `Subject:`, which the HTML body is
     /// prepared with: a forward's subject keeps its history open, and a
     /// logo named for the sender draws no `Image blocked` line.
@@ -271,6 +274,8 @@ pub struct RecipientGroup {
     /// "to", "cc", or "bcc".
     pub label: &'static str,
     pub people: Vec<String>,
+    /// The same people as their messages name them, for copying.
+    pub addresses: Vec<fell_core::Address>,
     /// Bcc on the person's own mail: shown to them alone.
     pub only_you: bool,
 }
@@ -328,6 +333,7 @@ pub fn recipient_line(message: &Message, me: &str) -> Option<RecipientLine> {
         full.push(RecipientGroup {
             label: full_label,
             only_you: label == "bcc",
+            addresses: people.to_vec(),
             people: people
                 .iter()
                 .zip(&names)
@@ -1008,6 +1014,7 @@ pub fn conversation(
                 merged_by_you: false,
                 mail_headers: mail_headers(message),
                 sender: display_name(&message.headers.from.name, &email, me),
+                sender_name: message.headers.from.name.clone(),
                 email,
                 folders: message
                     .folders
@@ -1163,6 +1170,50 @@ pub fn cursor_after_nudge(
     match top {
         Some(top) if !(downward && top < current) => top,
         _ => current,
+    }
+}
+
+/// An address as every copy path puts it on the clipboard and in its
+/// notice: on one line, without the direction overrides and other controls
+/// that could make a paste, or the status bar, read differently.
+pub fn copyable_address(email: &str) -> String {
+    display_safe(&one_line(email))
+}
+
+/// One address copied whole: the text and the notice that names it.
+/// `None` when nothing is left to copy.
+pub fn address_copy(email: &str) -> Option<(String, String)> {
+    let address = copyable_address(email);
+    (!address.is_empty()).then(|| {
+        let notice = format!("Copied {address}");
+        (address, notice)
+    })
+}
+
+/// An address as a To line takes it: `Name <email>`, or the bare address
+/// without a name. A name with punctuation that would split it is quoted.
+/// Angle brackets leave the name: a To line, Fell's own included, takes the
+/// first `<` as the address.
+pub fn name_and_address(name: Option<&str>, email: &str) -> String {
+    let email = copyable_address(email);
+    // A name with no address left to copy would paste as a broken `Name <>`.
+    if email.is_empty() {
+        return String::new();
+    }
+    let Some(name) = name
+        .map(|name| display_safe(&one_line(&name.replace(['<', '>'], " "))))
+        .filter(|name| !name.is_empty())
+    else {
+        return email;
+    };
+    if name.eq_ignore_ascii_case(&email) {
+        return email;
+    }
+    if name.chars().any(|ch| "()<>[]:;@\\,.\"".contains(ch)) {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\" <{email}>")
+    } else {
+        format!("{name} <{email}>")
     }
 }
 
@@ -1660,6 +1711,61 @@ mod tests {
         assert_eq!(rows[0].labels, ["Travel", "$Projects"]);
     }
 
+    #[test]
+    fn name_and_address_reads_as_a_to_line_takes_it() {
+        assert_eq!(name_and_address(Some("Ada"), ""), "");
+        assert_eq!(name_and_address(Some("Ada"), "\u{202E}"), "");
+        assert_eq!(name_and_address(None, "ada@x.org"), "ada@x.org");
+        assert_eq!(name_and_address(Some("  "), "ada@x.org"), "ada@x.org");
+        assert_eq!(
+            name_and_address(Some("Ada  Lovelace"), "ada@x.org"),
+            "Ada Lovelace <ada@x.org>"
+        );
+        assert_eq!(
+            name_and_address(Some("Lovelace, Ada"), "ada@x.org"),
+            "\"Lovelace, Ada\" <ada@x.org>"
+        );
+        assert_eq!(
+            name_and_address(Some("Ada \"Countess\" L."), "ada@x.org"),
+            "\"Ada \\\"Countess\\\" L.\" <ada@x.org>"
+        );
+        assert_eq!(
+            name_and_address(Some("ADA@x.org"), "ada@x.org"),
+            "ada@x.org"
+        );
+        assert_eq!(
+            name_and_address(Some("Jon\u{202e} Smith"), "jon@x.org"),
+            "Jon Smith <jon@x.org>"
+        );
+        // What it copies pastes back into a draft's To line whole.
+        let hearts = name_and_address(Some("Jules <3"), "jules@x.org");
+        assert_eq!(hearts, "Jules 3 <jules@x.org>");
+        let line = [hearts, name_and_address(Some("Lovelace, Ada"), "ada@x.org")].join(", ");
+        let parsed = fell_core::compose::parse_address_line(&line).unwrap();
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|item| fell_core::compose::email_of(item))
+                .collect::<Vec<_>>(),
+            [Some("jules@x.org".into()), Some("ada@x.org".into())]
+        );
+        // Every copy path copies, and names, the same safe address.
+        assert_eq!(
+            address_copy(" ada\u{202e}@x.org "),
+            Some(("ada@x.org".into(), "Copied ada@x.org".into()))
+        );
+        assert_eq!(address_copy("\u{202e}"), None);
+        // A quoted name comes back as it was, for the draft to write once.
+        let grace = name_and_address(Some("Grace \"Amazing\" Hopper"), "grace@x.org");
+        assert_eq!(
+            fell_core::compose::mailbox_parts(&grace),
+            Some((
+                Some("Grace \"Amazing\" Hopper".into()),
+                "grace@x.org".into()
+            ))
+        );
+    }
+
     fn shown_message(id: &str, state: fell_core::BodyState, body: &str) -> ConvMessage {
         ConvMessage {
             muted: false,
@@ -1669,6 +1775,7 @@ mod tests {
             merged_by_you: false,
             sender: "Ada".into(),
             email: "ada@x".into(),
+            sender_name: None,
             mail_headers: Vec::new(),
             folders: vec!["Inbox".into()],
             date_unix: 0,

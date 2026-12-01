@@ -227,12 +227,38 @@ pub fn mailbox_parts(raw: &str) -> Option<(Option<String>, String)> {
     if display_name_is_an_address(name) {
         return None;
     }
-    let name = name.trim_matches('"').trim();
+    let name = unquote_name(name);
+    let name = name.trim();
     if name.is_empty() {
         Some((None, email))
     } else {
         Some((Some(name.to_string()), email))
     }
+}
+
+/// A display name as written: a quoted one loses its quotes and its
+/// backslash escapes (`"Grace \"Amazing\" Hopper"`), so writing it out again
+/// escapes it once.
+fn unquote_name(name: &str) -> String {
+    let Some(inner) = name
+        .strip_prefix('"')
+        .and_then(|name| name.strip_suffix('"'))
+    else {
+        return name.trim_matches('"').to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn bare_email(text: &str) -> Option<String> {
@@ -644,6 +670,29 @@ mod tests {
         assert_eq!(
             email_of("\"Predmore, Ada\" <ada@example.com>").as_deref(),
             Some("ada@example.com")
+        );
+    }
+
+    #[test]
+    fn a_quoted_display_name_loses_its_escapes() {
+        assert_eq!(
+            mailbox_parts(r#""Grace \"Amazing\" Hopper" <grace@example.com>"#),
+            Some((
+                Some(r#"Grace "Amazing" Hopper"#.to_string()),
+                "grace@example.com".to_string()
+            ))
+        );
+        assert_eq!(
+            mailbox_parts(r#""Back\\slash, Ada" <ada@example.com>"#)
+                .unwrap()
+                .0,
+            Some(r"Back\slash, Ada".to_string())
+        );
+        assert_eq!(
+            mailbox_parts("\"Predmore, Ada\" <ada@example.com>")
+                .unwrap()
+                .0,
+            Some("Predmore, Ada".to_string())
         );
     }
 
