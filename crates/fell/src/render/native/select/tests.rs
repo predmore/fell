@@ -1313,9 +1313,9 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
         window.draw(cx).clear();
         window.focus_prev();
         assert_eq!(window.focused(cx).as_ref(), Some(&last));
-        window.draw(cx).clear();
+        // Deliver the next key before the platform has presented another frame.
+        assert!(window.dispatch_keystroke(gpui::Keystroke::parse("y").unwrap(), cx));
     });
-    window.simulate_keystrokes("y");
     assert_eq!(
         app.read_from_clipboard()
             .and_then(|item| item.text())
@@ -1329,17 +1329,16 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
         assert_eq!(window.focused(cx).as_ref(), Some(&last));
     });
     assert!(selection.0.borrow().leaves.last().unwrap().hitbox.is_some());
-    window.update(|window, cx| {
-        window.focus_prev();
-        window.draw(cx).clear();
-    });
-    window.simulate_keystrokes("y");
-    assert_eq!(
-        app.read_from_clipboard()
-            .and_then(|item| item.text())
-            .as_deref(),
-        Some("https://example.test/depot/1998"),
-    );
+    for (key, depot) in [("return", 1998), ("o", 1997)] {
+        window.update(|window, cx| {
+            window.focus_prev();
+            assert!(window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx));
+            assert_eq!(
+                cx.global::<OpenedLinks>().0.last().map(AsRef::as_ref),
+                Some(format!("https://example.test/depot/{depot}").as_str()),
+            );
+        });
+    }
 
     scroll.set_offset(point(px(0.), px(0.)));
     window.update(|window, cx| window.draw(cx).clear());
