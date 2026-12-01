@@ -810,7 +810,6 @@ impl Session {
                 )
             })
             .or(self.all_inboxes_read_notice.as_ref())
-            .or(self.server_undo_notice.as_ref())
     }
 
     pub fn clear_toast(&mut self) {
@@ -2369,6 +2368,9 @@ impl Session {
 
     pub fn on_key_in_view(&mut self, key: KeyId, page_rows: usize, note_visible: bool) -> Step {
         if key == KeyId::Escape {
+            if self.status_notice().is_none() && self.chord.is_empty() && self.count.is_empty() {
+                self.server_undo_notice = None;
+            }
             self.startup_crash_notice = None;
         }
         self.apply_input(|session| session.handle_key(key, page_rows, note_visible))
@@ -8065,14 +8067,19 @@ mod tests {
     }
 
     #[test]
-    fn the_server_undo_notice_remains_after_an_ordinary_toast() {
+    fn escape_dismisses_the_server_undo_notice_after_canceling_input() {
         let mut session = Session::new("", "", SyncKind::LocalOffline, Keymap::default());
-        let undo = Toast::plain("Server undo unconfirmed · Inbox → Archive", true);
+        let undo = Toast::plain("Server undo unconfirmed · Archive to Inbox", true);
         session.server_undo_notice = Some(undo.clone());
-        assert_eq!(session.status_notice(), Some(&undo));
         session.show_toast("Archived", false);
         session.clear_toast();
-        assert_eq!(session.status_notice(), Some(&undo));
+        session.on_key(KeyId::Char('5'), 10);
+        assert_eq!(session.count, "5");
+        session.on_key(KeyId::Escape, 10);
+        assert!(session.count.is_empty());
+        assert_eq!(session.server_undo_notice, Some(undo));
+        session.on_key(KeyId::Escape, 10);
+        assert!(session.server_undo_notice.is_none());
     }
 
     #[test]

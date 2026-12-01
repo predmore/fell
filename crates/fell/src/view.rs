@@ -794,9 +794,9 @@ fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> Str
             let target = session.folder_text(&write.target_folder);
             if write.reason == DropReason::UnconfirmedReverse {
                 return if count == 1 {
-                    format!("Server undo unconfirmed · {target} → {folder}")
+                    format!("Server undo unconfirmed · {folder} to {target}")
                 } else {
-                    format!("Server undo unconfirmed · {count} moves {target} → {folder}")
+                    format!("Server undo unconfirmed · {count} moves {folder} to {target}")
                 };
             }
             let moves = if count == 1 { "move" } else { "moves" };
@@ -1852,12 +1852,13 @@ impl Inbox {
                                     );
                                 }
                                 dropped.retain(|write| {
-                                    !matches!(
-                                        write.kind,
-                                        OutboxKind::AppendSent
-                                            | OutboxKind::AppendDraft
-                                            | OutboxKind::DeleteDraft
-                                    )
+                                    write.reason != DropReason::UnconfirmedReverse
+                                        && !matches!(
+                                            write.kind,
+                                            OutboxKind::AppendSent
+                                                | OutboxKind::AppendDraft
+                                                | OutboxKind::DeleteDraft
+                                        )
                                 });
                                 let mut lines = Vec::new();
                                 let local_save_failed =
@@ -7755,7 +7756,11 @@ impl Render for Inbox {
             || !status_labels.visual_prefix.is_empty();
         let active = session_notice.or(image_notice.as_ref().map(|notice| &notice.toast));
         let notice = active.or_else(|| {
-            self.session.write_back_notice.as_ref().filter(|_| {
+            self.session
+                .server_undo_notice
+                .as_ref()
+                .or(self.session.write_back_notice.as_ref())
+                .filter(|_| {
                 !typing
                     && link_preview.visible.is_none()
                     && self.session.worker_outage().is_none()
@@ -25150,7 +25155,7 @@ mod tests {
         };
         assert_eq!(
             write_back_notice(&session, &[reverse.clone(), reverse], false),
-            "Server undo unconfirmed · 2 moves Inbox → Archive"
+            "Server undo unconfirmed · 2 moves Archive to Inbox"
         );
         for reason in [
             DropReason::UnconfirmedMove,
