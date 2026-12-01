@@ -1656,32 +1656,6 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn check_transfer(
-        &mut self,
-        session: &mut WriteSession,
-        row: usize,
-        target: &str,
-        bound: Option<outbox::Bound>,
-        taken: &[Option<(u32, u32)>],
-    ) -> Result<Option<(u32, u32)>, Stop> {
-        let entry = &self.entries[row];
-        let message = "cannot identify the label copy";
-        match self.locate(session, &entry.message_id, target, bound, taken, None) {
-            Ok(Transfer::Placed(placed)) => Ok(Some(placed)),
-            Ok(_) => {
-                self.retry(row, DropReason::NotFound, message)?;
-                Ok(None)
-            }
-            Err(Stop::Connection(error @ Error::ImapLineLimit { .. })) => {
-                // The reader has closed the session. Spend the check before
-                // stopping the pass, so repeated oversized lines cannot stall it.
-                self.retry(row, DropReason::NotFound, message)?;
-                Err(Stop::Connection(error))
-            }
-            Err(stop) => Err(stop),
-        }
-    }
-
     /// The copy of the row's message the move put in `target`, when the
     /// server did not say. Only the bounded UID range allocated since
     /// the first write counts, under the same UIDVALIDITY, and only

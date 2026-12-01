@@ -1443,7 +1443,6 @@ fn bridge_labels_create_copy_and_remove_only_the_label_copy() {
         let mut writes = server.writes.lock().unwrap();
         writes.uidplus = true;
         writes.moves = true;
-        writes.lose_reply_to = Some("COPY");
     }
     let account = super::sync_tests::account("bridge", BackendKind::Bridge);
     let store = Store::open_in_memory().unwrap();
@@ -1466,12 +1465,7 @@ fn bridge_labels_create_copy_and_remove_only_the_label_copy() {
         .label_threads(&account.id, &threads, crate::LabelChange::Add(label.into()))
         .unwrap();
     let replay = || replay_outbox(&backend.imap, &account.id, &store, true, false).unwrap();
-    assert!(replay().interrupted.is_some());
-    assert_eq!(
-        replay().waiting,
-        0,
-        "recover the lost reply without copying again"
-    );
+    assert_eq!(replay().waiting, 0);
     let page = store
         .label_page(
             &account.id,
@@ -1547,7 +1541,7 @@ fn bridge_labels_create_copy_and_remove_only_the_label_copy() {
 }
 
 #[test]
-fn bridge_label_undo_survives_a_fetch_after_an_interrupted_copy() {
+fn bridge_label_undo_leaves_both_copies_after_an_interrupted_copy() {
     let server = TestServer::spawn(state());
     {
         let mut writes = server.writes.lock().unwrap();
@@ -1573,6 +1567,30 @@ fn bridge_label_undo_survives_a_fetch_after_an_interrupted_copy() {
     let replay = || replay_outbox(&backend.imap, &account.id, &store, true, false).unwrap();
     assert!(replay().interrupted.is_some());
     assert_eq!(store.undo(&account.id).unwrap().id, action.id);
+    {
+        let mut state = server.state.lock().unwrap();
+        let other = state
+            .mailboxes
+            .iter()
+            .find(|mailbox| mailbox.name == "Labels/Field notes")
+            .unwrap()
+            .messages[0]
+            .raw
+            .clone();
+        let label = state
+            .mailboxes
+            .iter_mut()
+            .find(|mailbox| mailbox.name == "Labels/Field notes")
+            .unwrap();
+        label.messages.push(FixtureMessage {
+            uid: 20,
+            flags: vec!["\\Seen".into()],
+            modseq: 7,
+            body_form: BodyForm::Literal,
+            raw: other,
+        });
+        label.uidnext = Some(21);
+    }
     sync_once(&account, &backend, &store).unwrap();
     assert_eq!(store.list_labels(&account.id).unwrap(), [label]);
     assert!(
@@ -1581,12 +1599,28 @@ fn bridge_label_undo_survives_a_fetch_after_an_interrupted_copy() {
             .is_empty()
     );
 
-    assert_eq!(replay().waiting, 0);
-    sync_once(&account, &backend, &store).unwrap();
+    let report = replay();
+    assert_eq!(report.waiting, 0);
+    assert_eq!(report.dropped[0].reason, DropReason::NotFound);
+    let state = server.state.lock().unwrap();
+    let label = state
+        .mailboxes
+        .iter()
+        .find(|mailbox| mailbox.name == "Labels/Field notes")
+        .unwrap();
+    assert_eq!(
+        label
+            .messages
+            .iter()
+            .map(|copy| copy.uid)
+            .collect::<Vec<_>>(),
+        [1, 20]
+    );
     assert!(
-        store.thread_messages(&account.id, &thread).unwrap()[0]
-            .labels
-            .is_empty()
+        !state
+            .commands
+            .iter()
+            .any(|line| line.contains(" UID EXPUNGE ") || line.contains(" UID STORE "))
     );
 }
 
@@ -1636,13 +1670,28 @@ fn bridge_label_removal_resumes_each_copy_after_a_lost_reply() {
                 assert_eq!(copies.len(), 1);
             }
         }
+        {
+            let mut state = server.state.lock().unwrap();
+            let raw = state.mailboxes[0].messages[0].raw.clone();
+            state.mailboxes[1].messages.push(FixtureMessage {
+                uid: 20,
+                flags: vec!["\\Seen".into()],
+                modseq: 7,
+                body_form: BodyForm::Literal,
+                raw,
+            });
+            state.mailboxes[1].uidnext = Some(21);
+        }
+        sync_once(&account, &backend, &store).unwrap();
         assert_eq!(replay().waiting, 0, "{command}");
-        assert_eq!(
-            store.outbox(&account.id).unwrap()[0].state,
-            OutboxState::Done
-        );
+        let rows = store.outbox(&account.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.state == OutboxState::Done));
         let state = server.state.lock().unwrap();
-        assert!(state.mailboxes[1].messages.is_empty());
+        let copies = &state.mailboxes[1].messages;
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].uid, 20);
+        assert_eq!(copies[0].flags, ["\\Seen"]);
         assert_eq!(state.mailboxes[0].messages[0].flags, ["\\Seen"]);
         for (verb, count) in [(" UID EXPUNGE ", 2), (" UID STORE ", 2)] {
             assert_eq!(
