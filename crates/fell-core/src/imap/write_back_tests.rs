@@ -7471,7 +7471,11 @@ fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
     fx.server.writes.lock().unwrap().close_on_login = true;
     fx.clear_commands();
     assert!(config.replay_outbox(&fx.store).is_err());
-    assert!(fx.commands().iter().any(|cmd| cmd.contains(" LOGIN ")));
+    assert!(
+        fx.commands()
+            .iter()
+            .any(|cmd| matches!(cmd.as_str(), "LOGIN" | "LOGIN literal"))
+    );
     assert_eq!(fx.store.write_back_status(account).unwrap().retrying, 1);
     assert_eq!(fx.on_server("INBOX").len(), 2);
     drop(fx.store);
