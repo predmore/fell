@@ -28,6 +28,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 - A one-line header above the list shows the account, the current folder, and the unread count; a one-line status bar at the bottom shows mode, sync state and, after the leader, which-key hints. It shows no key hints at rest; a count or a chord's prefix shows while it is typed.
 - Pane split is resizable and remembered. Drag the divider, or set Pane split in Settings › Appearance; each follows the other. `Enter`/`o` focuses the conversation, `Esc`/`h` returns to the list. `Alt-h`/`Alt-l` move focus to the left or right pane as Vim moves between windows, and so do Vim's own `Ctrl-w h`/`Ctrl-w l`, Control held or not (`Ctrl-w w` for the other pane, `Ctrl-w p` for the previous one). They work in visual mode too and keep marks, a range and any text selection; `Esc` in the list lets go of the selection. `Alt-j` moves from a message into its files and `Alt-k` back out. From the search field, `Alt-h`/`Alt-l` leave it with the query kept. In search, the `:` palette and the pickers, `Ctrl-w` deletes the word before the caret and `Ctrl-u` clears the field. A key toggles a full-width conversation for long mail.
 - Narrow windows (Hyprland tiles): below a width threshold show one pane at a time with the same keys, never a cramped split.
+- The agent panel (`Space a p`) is a third pane to the right of the conversation, in the same pane keys; with less room the window shows two panes or one by focus. See docs/agents.md, "The agent panel".
 
 ## Folders and threads
 - One inbox, no automatic splits or tabs.
@@ -92,7 +93,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 
 ## Leader key, chords, which-key and command palette
 - Leader key defaults to `Space` and is configurable in the keymap file.
-- Chords live under the leader, grouped by mnemonic, for example `Space f` folders (`Space f i` inbox, `Space f m` move), `Space s` search, `Space t` toggles (web view, theme, density), `Space a` agents (M4).
+- Chords live under the leader, grouped by mnemonic, for example `Space f` folders (`Space f i` inbox, `Space f m` move), `Space s` search, `Space t` toggles (web view, theme, density), `Space a` agents (`Space a p` the agent panel, `Space a c` stop the agent, `Space a +` new session, `Space a g` the agent's mail access).
 - Which-key: after the leader or any chord prefix, a popup lists the next keys and their actions within one frame of a short delay (default 300 ms, configurable; 0 shows it immediately). `Esc` cancels; `Backspace` steps back a level.
 - Direct vim keys (`j`, `e`, `gi`...) stay as they are; the leader is for less frequent actions and discovery, not a replacement.
 - Command palette (`:` and `Ctrl-Shift-p`): fuzzy search over every action, showing each action's key binding; recent actions first; runs on Enter with the current selection as the target.

@@ -486,6 +486,8 @@ pub struct Step {
     pub reveal_search_hit: bool,
     pub agents: Option<agents::Request>,
     pub activity: Option<activity::Request>,
+    /// What the agent panel asks the window to do.
+    pub agent: Vec<crate::agent_panel::Effect>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -543,6 +545,17 @@ pub struct Session {
     pub pane: Pane,
     pub full_width: bool,
     reading_return_pane: Pane,
+    /// The agent panel, and whether it has the keyboard. The mail panes
+    /// keep `pane` while it does.
+    pub agent_panel: crate::agent_panel::Panel,
+    pub agent_focused: bool,
+    /// `z` in the panel: the panel full width.
+    pub agent_full: bool,
+    /// The window shows the conversation and the panel as a pair, so the
+    /// mail side shows one pane, as a narrow window does.
+    pub agent_pair: bool,
+    /// The pane before the last pane key, for `Ctrl-w p`.
+    previous_focus: crate::agent_layout::Focus,
     pub messages: Vec<ConvMessage>,
     pub agent_notes: AgentNotes,
     pub message_cursor: usize,
@@ -671,6 +684,11 @@ impl Session {
             pane: Pane::List,
             full_width: false,
             reading_return_pane: Pane::List,
+            agent_panel: crate::agent_panel::Panel::default(),
+            agent_focused: false,
+            agent_full: false,
+            agent_pair: false,
+            previous_focus: crate::agent_layout::Focus::List,
             messages: Vec::new(),
             agent_notes: AgentNotes::default(),
             message_cursor: 0,
@@ -1137,6 +1155,15 @@ impl Session {
     }
 
     pub fn mode_label(&self) -> &'static str {
+        if self.agent_focused && self.agent_panel.open && self.overlay == Overlay::None {
+            return match (self.agent_panel.cursor, self.agent_panel.prompt.mode) {
+                (Some(crate::agent_panel::Cursor::Prompt), crate::agent_panel::Mode::Insert) => {
+                    "insert"
+                }
+                (Some(crate::agent_panel::Cursor::Prompt), _) => "normal",
+                _ => "agent",
+            };
+        }
         if self.search.as_ref().is_some_and(|search| search.editing)
             && self.overlay == Overlay::None
         {
@@ -3148,7 +3175,124 @@ impl Session {
         self.apply_input(|session| session.run(action, page_rows))
     }
 
+    /// Which pane has the keyboard.
+    pub fn pane_focus(&self) -> crate::agent_layout::Focus {
+        use crate::agent_layout::Focus;
+        if self.agent_focused {
+            Focus::Agent
+        } else if self.pane == Pane::Conversation {
+            Focus::Conversation
+        } else {
+            Focus::List
+        }
+    }
+
+    /// `Space a p`: open and focus, focus, or close (docs/agents.md).
+    pub fn toggle_agent_panel(&mut self) {
+        let now = std::time::Instant::now();
+        if self.all_inboxes {
+            // A session belongs to one account; All inboxes has none.
+            self.show_toast("Switch to an account to use the agent panel", false);
+            return;
+        }
+        if !self.agent_panel.open {
+            self.previous_focus = self.pane_focus();
+            self.agent_panel.open_from_closed(now);
+            self.agent_focused = true;
+        } else if !self.agent_focused {
+            self.previous_focus = self.pane_focus();
+            self.agent_panel.enter(now);
+            self.agent_focused = true;
+        } else {
+            self.close_agent_panel();
+        }
+    }
+
+    pub fn close_agent_panel(&mut self) {
+        self.agent_panel.open = false;
+        self.agent_panel.grants_open = false;
+        self.agent_full = false;
+        if self.agent_focused {
+            self.agent_focused = false;
+            // Back to the pane the panel was opened from.
+            if self.previous_focus == crate::agent_layout::Focus::List {
+                self.leave_attachments();
+                self.pane = Pane::List;
+            }
+        }
+    }
+
+    /// `h` in the panel: the conversation, as `Alt-h`.
+    pub fn agent_leave_left(&mut self) -> Step {
+        let mut step = Step::default();
+        self.agent_pane_move(Action::FocusPaneLeft, &mut step);
+        step
+    }
+
+    /// A thread a tool line names: open it in the conversation pane, as a
+    /// search hit opens. Focus stays in the panel.
+    pub fn open_thread_from_agent(&mut self, id: &str) -> Option<Step> {
+        if !self.select_if_present(id) {
+            return None;
+        }
+        let mut step = Step::default();
+        self.pane = Pane::Conversation;
+        self.opened(&mut step);
+        Some(step)
+    }
+
+    /// The pane keys with the panel open: list, conversation, panel.
+    fn agent_pane_move(&mut self, action: Action, step: &mut Step) {
+        use crate::agent_layout::{Focus, pane_cycle, pane_move};
+        let from = self.pane_focus();
+        let can_open =
+            !self.in_drafts() && self.cursor_id.is_some() && self.cursor_draft().is_none();
+        let target = match action {
+            Action::FocusPaneLeft => pane_move(from, false, true, can_open),
+            Action::FocusPaneRight => pane_move(from, true, true, can_open),
+            Action::FocusPaneOther => pane_cycle(from, true, can_open),
+            _ => Some(self.previous_focus).filter(|focus| *focus != from),
+        };
+        let Some(target) = target else {
+            return;
+        };
+        // Pane keys first leave a full-width pane.
+        self.agent_full = false;
+        self.previous_focus = from;
+        match target {
+            Focus::Agent => {
+                self.agent_focused = true;
+                self.agent_panel.enter(std::time::Instant::now());
+            }
+            Focus::Conversation => {
+                self.agent_focused = false;
+                if self.pane == Pane::List && can_open {
+                    self.pane = Pane::Conversation;
+                    self.opened(step);
+                }
+            }
+            Focus::List => {
+                self.agent_focused = false;
+                self.leave_attachments();
+                self.pane = Pane::List;
+            }
+        }
+    }
+
     fn run(&mut self, action: Action, page_rows: usize) -> Step {
+        // `gg` in the panel goes to its first item; the panel handles the
+        // rest of its own motions before they reach the keymap.
+        if self.agent_focused && self.overlay == Overlay::None && action == Action::First {
+            self.count.clear();
+            self.agent_panel.first(std::time::Instant::now());
+            return Step::default();
+        }
+        // While the panel has the keyboard, only window-level actions run:
+        // a mail key's habit must not archive or mark anything from it.
+        if self.agent_focused && self.overlay == Overlay::None && !agent_focus_allows(action) {
+            self.count.clear();
+            return Step::default();
+        }
         if self.all_inboxes
             && matches!(
                 action,
@@ -3156,6 +3300,20 @@ impl Session {
             )
         {
             self.show_toast("Switch to an account to use this action", false);
+            return Step::default();
+        }
+        // A session belongs to one account. In All inboxes no panel can show,
+        // so none of these may take the keyboard.
+        if self.all_inboxes
+            && matches!(
+                action,
+                Action::AgentGrants
+                    | Action::NewAgentSession
+                    | Action::AgentMode
+                    | Action::StopAgent
+            )
+        {
+            self.show_toast("Switch to an account to use the agent panel", false);
             return Step::default();
         }
         if self.all_inboxes
@@ -3382,8 +3540,18 @@ impl Session {
             Action::FocusPaneLeft
             | Action::FocusPaneRight
             | Action::FocusPaneOther
+            | Action::FocusPanePrevious
+                if self.agent_panel.open =>
+            {
+                self.count.clear();
+                self.agent_pane_move(action, &mut step);
+            }
+            Action::FocusPaneLeft
+            | Action::FocusPaneRight
+            | Action::FocusPaneOther
             | Action::FocusPanePrevious => {
                 self.count.clear();
+                self.previous_focus = self.pane_focus();
                 let to_list = match action {
                     Action::FocusPaneLeft => true,
                     Action::FocusPaneRight => false,
@@ -3400,6 +3568,22 @@ impl Session {
                 {
                     self.pane = Pane::Conversation;
                     self.opened(&mut step);
+                }
+            }
+            // In the panel, up into the transcript and down to the prompt.
+            Action::FocusPaneUp | Action::FocusPaneDown if self.agent_focused => {
+                self.count.clear();
+                let key = if action == Action::FocusPaneUp {
+                    crate::agent_panel::Key::Alt('k')
+                } else {
+                    crate::agent_panel::Key::Alt('j')
+                };
+                let context = crate::agent_panel::Context::default();
+                if let crate::agent_panel::Outcome::Handled(effects) =
+                    self.agent_panel
+                        .key(key, &context, std::time::Instant::now())
+                {
+                    step.agent.extend(effects);
                 }
             }
             // Below a message, its files; back up, the message.
@@ -3820,6 +4004,38 @@ impl Session {
                 self.count.clear();
                 self.overlay = Overlay::Agents;
                 step.agents = self.agents.open();
+            }
+            Action::AgentPanel => {
+                self.count.clear();
+                self.toggle_agent_panel();
+            }
+            Action::StopAgent => {
+                self.count.clear();
+                step.agent.extend(self.agent_panel.stop());
+            }
+            Action::NewAgentSession => {
+                self.count.clear();
+                if !self.agent_panel.open {
+                    self.toggle_agent_panel();
+                }
+                if self.agent_panel.open {
+                    step.agent.push(crate::agent_panel::Effect::NewSession);
+                }
+            }
+            Action::AgentGrants => {
+                self.count.clear();
+                if !self.agent_panel.open {
+                    self.toggle_agent_panel();
+                }
+                // Focus only goes to a panel that's open.
+                if self.agent_panel.open {
+                    self.agent_focused = true;
+                    self.agent_panel.toggle_grants(std::time::Instant::now());
+                }
+            }
+            Action::AgentMode => {
+                self.count.clear();
+                step.agent.push(crate::agent_panel::Effect::PickMode);
             }
             Action::AgentActivity => {
                 let filter = if self.overlay == Overlay::Agents {
@@ -4390,9 +4606,71 @@ fn signed_count(count: usize) -> i32 {
     i32::try_from(count).unwrap_or(i32::MAX).clamp(1, 10_000)
 }
 
+/// What runs from the keymap while the agent panel has the keyboard: pane
+/// keys, the palette and leader menus, folders, settings and the agent's
+/// own actions. Nothing that changes mail.
+fn agent_focus_allows(action: Action) -> bool {
+    matches!(
+        action,
+        Action::FocusPaneLeft
+            | Action::FocusPaneRight
+            | Action::FocusPaneUp
+            | Action::FocusPaneDown
+            | Action::FocusPaneOther
+            | Action::FocusPanePrevious
+            | Action::Inbox
+            | Action::Sent
+            | Action::Drafts
+            | Action::Snoozed
+            | Action::Muted
+            | Action::FolderPicker
+            | Action::AccountPicker
+            | Action::LabelList
+            | Action::Undo
+            | Action::SyncNow
+            | Action::Palette
+            | Action::Help
+            | Action::About
+            | Action::Settings
+            | Action::Setting(_)
+            | Action::Agents
+            | Action::AgentActivity
+            | Action::OpenDiagnosticLog
+            | Action::OpenCrashReport
+            | Action::ToggleFrameTimes
+            | Action::CycleDensity
+            | Action::Notifications(_)
+            | Action::AgentPanel
+            | Action::StopAgent
+            | Action::NewAgentSession
+            | Action::AgentGrants
+            | Action::AgentMode
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agent_panel_lets_only_window_actions_through() {
+        for action in [
+            Action::Archive,
+            Action::Delete,
+            Action::ToggleUnread,
+            Action::Reply,
+        ] {
+            assert!(!agent_focus_allows(action), "{action:?}");
+        }
+        for action in [
+            Action::Inbox,
+            Action::Palette,
+            Action::FocusPaneLeft,
+            Action::Undo,
+        ] {
+            assert!(agent_focus_allows(action), "{action:?}");
+        }
+    }
     use crate::keymap::keymap_from_text;
     use crate::present::NameSpan;
 
@@ -4707,6 +4985,37 @@ mod tests {
             server_save_failed: false,
             draft_attachment_notice: None,
         }
+    }
+
+    #[test]
+    fn in_all_inboxes_agent_keys_never_take_the_keyboard() {
+        let mut session = session();
+        session.all_inboxes = true;
+        session.set_threads(vec![row("a"), row("b")]);
+        session.cursor_id = Some("a".into());
+        // `Space a g`, `Space a +`, `Space a m`, `Space a c`: no panel can
+        // show, so none of them may focus it.
+        for action in [
+            Action::AgentGrants,
+            Action::NewAgentSession,
+            Action::AgentMode,
+            Action::StopAgent,
+        ] {
+            let step = session.perform(action, 10);
+            assert!(step.agent.is_empty(), "{action:?}");
+            assert!(!session.agent_focused, "{action:?}");
+            assert!(!session.agent_panel.open, "{action:?}");
+        }
+        // The keys still resolve, and say once that the panel works per
+        // account; nothing is left pending to swallow the next key.
+        for key in [KeyId::Leader, KeyId::Char('a'), KeyId::Char('g')] {
+            session.on_key(key, 10);
+        }
+        assert!(session.chord.is_empty());
+        assert!(!session.agent_focused);
+        // Mail keys still work: `j` moves the list.
+        session.on_key(KeyId::Char('j'), 10);
+        assert_eq!(session.cursor_id.as_deref(), Some("b"));
     }
 
     #[test]

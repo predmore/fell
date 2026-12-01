@@ -435,8 +435,10 @@ fn recipient_name(person: &fell_core::Address, me: &str) -> String {
     }
 }
 
-pub fn visible_panes(width: f32, pane: Pane, full_width: bool) -> (bool, bool) {
-    if width < NARROW_WIDTH {
+/// `pair`: the agent panel shows beside the conversation, so the mail
+/// side shows one pane, as a narrow window does.
+pub fn visible_panes(width: f32, pane: Pane, full_width: bool, pair: bool) -> (bool, bool) {
+    if width < NARROW_WIDTH || pair {
         return (pane == Pane::List, pane == Pane::Conversation);
     }
     if full_width && pane == Pane::Conversation {
@@ -2643,17 +2645,32 @@ mod tests {
 
     #[test]
     fn narrow_window_shows_one_pane() {
-        assert_eq!(visible_panes(640.0, Pane::List, false), (true, false));
         assert_eq!(
-            visible_panes(640.0, Pane::Conversation, false),
+            visible_panes(640.0, Pane::List, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            visible_panes(640.0, Pane::Conversation, false, false),
             (false, true)
         );
-        assert_eq!(visible_panes(1200.0, Pane::List, false), (true, true));
         assert_eq!(
-            visible_panes(1200.0, Pane::Conversation, true),
+            visible_panes(1200.0, Pane::List, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            visible_panes(1200.0, Pane::Conversation, true, false),
             (false, true)
         );
-        assert_eq!(visible_panes(1200.0, Pane::List, true), (true, true));
+        assert_eq!(visible_panes(1200.0, Pane::List, true, false), (true, true));
+        // Beside the agent panel the mail side shows one pane.
+        assert_eq!(
+            visible_panes(1200.0, Pane::List, false, true),
+            (true, false)
+        );
+        assert_eq!(
+            visible_panes(1200.0, Pane::Conversation, false, true),
+            (false, true)
+        );
     }
 
     #[test]

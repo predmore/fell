@@ -199,6 +199,7 @@ impl Layout {
                 f32::from(window.viewport_size().width),
                 session.pane,
                 session.full_width,
+                session.agent_pair,
             )
             .1;
         Self::measure(

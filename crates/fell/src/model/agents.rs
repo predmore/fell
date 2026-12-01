@@ -83,6 +83,11 @@ impl Control {
         Some(grant.enabled && granted)
     }
 
+    /// This scope switched, the rest kept: the change the panel's rows make.
+    pub fn toggled(self, grant: AgentGrant) -> AgentGrant {
+        self.toggle(grant)
+    }
+
     fn toggle(self, grant: AgentGrant) -> AgentGrant {
         let mut grant = if grant.enabled {
             grant

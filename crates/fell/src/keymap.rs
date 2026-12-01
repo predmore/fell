@@ -139,6 +139,11 @@ pub enum Action {
     ScrollAgentNoteUp,
     AcceptAgentSuggestion,
     ThreadsWithSuggestions,
+    AgentPanel,
+    StopAgent,
+    NewAgentSession,
+    AgentGrants,
+    AgentMode,
 }
 
 impl Action {
@@ -244,6 +249,11 @@ impl Action {
             Self::ScrollAgentNoteUp => "Scroll agent note up",
             Self::AcceptAgentSuggestion => "Accept first agent suggestion",
             Self::ThreadsWithSuggestions => "Threads with suggestions",
+            Self::AgentPanel => "Agent panel",
+            Self::StopAgent => "Stop agent",
+            Self::NewAgentSession => "New agent session",
+            Self::AgentGrants => "Agent mail access",
+            Self::AgentMode => "Agent mode",
         }
     }
 
@@ -363,6 +373,11 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
     (
         "Agents",
         &[
+            Action::AgentPanel,
+            Action::StopAgent,
+            Action::NewAgentSession,
+            Action::AgentGrants,
+            Action::AgentMode,
             Action::Agents,
             Action::ReopenReview,
             Action::AgentActivity,
@@ -707,12 +722,12 @@ fn default_bindings() -> Vec<Binding> {
     bind(
         &[KeyId::Leader, KeyId::Char('a'), KeyId::Char('s')],
         Action::SaveAllAttachments,
-        Some("Attachments / agents"),
+        Some("Agents and attachments"),
     );
     bind(
         &[KeyId::Leader, KeyId::Char('a'), KeyId::Char('R')],
         Action::RetryAttachment,
-        Some("Attachments / agents"),
+        Some("Agents and attachments"),
     );
     bind(
         &[KeyId::Leader, KeyId::Char('a'), KeyId::Char('a')],
@@ -724,6 +739,19 @@ fn default_bindings() -> Vec<Binding> {
         Action::ReopenReview,
         Some("Agents"),
     );
+    for (key, action) in [
+        ('p', Action::AgentPanel),
+        ('c', Action::StopAgent),
+        ('+', Action::NewAgentSession),
+        ('g', Action::AgentGrants),
+        ('m', Action::AgentMode),
+    ] {
+        bind(
+            &[KeyId::Leader, KeyId::Char('a'), KeyId::Char(key)],
+            action,
+            Some("Agents"),
+        );
+    }
     for (key, action) in [
         ('l', Action::AgentActivity),
         ('n', Action::ToggleAgentNote),
@@ -1264,11 +1292,9 @@ mod tests {
                 .iter()
                 .any(|item| item.key == "s" && item.label == "Sync now" && !item.is_group)
         );
-        assert!(
-            leader.iter().any(|item| item.key == "a"
-                && item.label == "Attachments / agents"
-                && item.is_group)
-        );
+        assert!(leader.iter().any(|item| item.key == "a"
+            && item.label == "Agents and attachments"
+            && item.is_group));
 
         let agents = which_key(&keymap, &[KeyId::Leader, KeyId::Char('a')]);
         let review = agents.iter().find(|item| item.key == "r").unwrap();

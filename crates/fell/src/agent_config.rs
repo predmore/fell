@@ -374,6 +374,29 @@ pub fn save_choice(path: &Path, id: &str) -> Result<Config, Problem> {
     edit_choice(path, |_| (id.to_owned(), ())).map(|(config, ())| config)
 }
 
+/// Forget the saved choice ("Choose another" on a harness that can't run),
+/// keeping comments and every other setting. Returns the config without one.
+pub fn clear_choice(path: &Path) -> Result<Config, Problem> {
+    let file = file::LockedFile::open(path, file::WriteAccess::OwnerOnly)?;
+    let text = file.text()?.unwrap_or_default();
+    // The choice goes first and the rest is checked after, so a choice that
+    // is itself the mistake (`harness = 42`) can still be cleared. A file
+    // that's still wrong without it is left as it was.
+    let mut edited = document(text)?.into_mut();
+    let removed = edited
+        .get_mut("panel")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|panel| panel.remove("harness"))
+        .is_some();
+    let new_text = edited.to_string();
+    let config = parse_config(&document(&new_text)?)?;
+    if removed {
+        file.write(&new_text)
+            .map_err(|error| Problem::Save(error.to_string()))?;
+    }
+    Ok(config)
+}
+
 pub(crate) fn cycle_choice(path: &Path, backwards: bool) -> Result<(Config, Vec<Choice>), Problem> {
     edit_choice(path, |config| {
         let choices = choices(config);
@@ -667,6 +690,65 @@ args = ["--acp", "one argument with spaces"]
         );
         // The file is as it was.
         assert_eq!(fs::read_to_string(&real).unwrap(), SETTINGS);
+    }
+
+    #[test]
+    fn choosing_another_forgets_the_choice_and_lists_every_preset() {
+        let root = TempDir::new().unwrap();
+        let config = root.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let path = config.join("agents.toml");
+        fs::write(&path, SETTINGS).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cleared = clear_choice(&path).unwrap();
+        assert_eq!(cleared.selected(), None);
+        // The file keeps its comments and every harness, minus the choice.
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Panel preferences"), "{text}");
+        assert!(text.contains("[harness.my-agent]"), "{text}");
+        assert!(!text.contains("harness  =  \"claude-code\""), "{text}");
+        assert_eq!(read(&path).unwrap().selected(), None);
+        // The chooser lists the presets as well as custom harnesses.
+        let ids: Vec<String> = choices(&cleared)
+            .into_iter()
+            .map(|choice| choice.id)
+            .collect();
+        for preset in [
+            "claude-code",
+            "codex",
+            "gemini",
+            "opencode",
+            "goose",
+            "my-agent",
+        ] {
+            assert!(ids.iter().any(|id| id == preset), "{preset} in {ids:?}");
+        }
+        // Nothing saved: clearing again changes nothing.
+        clear_choice(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn a_choice_that_is_itself_the_mistake_can_be_cleared() {
+        let root = TempDir::new().unwrap();
+        let config = root.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let path = config.join("agents.toml");
+        fs::write(&path, "[panel]\nharness = 42\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read(&path).is_err());
+        assert_eq!(clear_choice(&path).unwrap().selected(), None);
+        assert_eq!(read(&path).unwrap().selected(), None);
+        // Then a preset can be chosen.
+        assert_eq!(
+            save_choice(&path, "codex").unwrap().selected(),
+            Some("codex")
+        );
+        // A file still wrong without the choice is left alone.
+        let broken = "[panel]\nharness = 42\n\n[harness.x]\nfoo = 1\n";
+        fs::write(&path, broken).unwrap();
+        assert!(clear_choice(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
     }
 
     #[test]

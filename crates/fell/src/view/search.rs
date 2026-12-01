@@ -1689,8 +1689,12 @@ pub(super) fn rows(
             inbox.queue_search_previews(range.clone(), window, cx);
             let highlighted = inbox.session.highlighted();
             let width = f32::from(window.viewport_size().width);
-            let (_, beside) =
-                present::visible_panes(width, inbox.session.pane, inbox.session.full_width);
+            let (_, beside) = present::visible_panes(
+                width,
+                inbox.session.pane,
+                inbox.session.full_width,
+                inbox.session.agent_pair,
+            );
             let width = if beside {
                 list_width(width, inbox.split)
             } else {

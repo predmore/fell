@@ -1222,8 +1222,13 @@ impl AccountWindow {
             }
         }
         let width = f32::from(window.viewport_size().width);
-        if present::visible_panes(width, inbox.session.pane, inbox.session.full_width).1
-            && inbox.open_thread != inbox.session.cursor_id
+        if present::visible_panes(
+            width,
+            inbox.session.pane,
+            inbox.session.full_width,
+            inbox.session.agent_pair,
+        )
+        .1 && inbox.open_thread != inbox.session.cursor_id
             && inbox.session.error_fault != Some(QueryFault::Message)
         {
             return;

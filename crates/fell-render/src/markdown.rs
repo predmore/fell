@@ -189,14 +189,21 @@ fn push_block(stack: &mut [Frame], block: Block) {
 }
 
 fn push_inline(stack: &mut [Frame], inline: Inline) {
-    if let Some(
-        Frame::Inlines(inlines)
-        | Frame::Link {
-            children: inlines, ..
+    match stack.last_mut() {
+        Some(
+            Frame::Inlines(inlines)
+            | Frame::Link {
+                children: inlines, ..
+            },
+        ) => inlines.push(inline),
+        // A tight list item's text comes without a paragraph around it.
+        Some(Frame::Item(blocks)) => match blocks.last_mut() {
+            Some(Block::Paragraph { inlines }) => inlines.push(inline),
+            _ => blocks.push(Block::Paragraph {
+                inlines: vec![inline],
+            }),
         },
-    ) = stack.last_mut()
-    {
-        inlines.push(inline);
+        _ => {}
     }
 }
 
@@ -204,6 +211,21 @@ fn push_inline(stack: &mut [Frame], inline: Inline) {
 mod tests {
     use super::*;
     use crate::document::{Block, Inline};
+
+    #[test]
+    fn tight_list_items_keep_their_text() {
+        let doc = markdown_to_document("Intro:\n\n- **Ada** asked.\n- Bo sent.\n");
+        let Some(Block::List { items, .. }) = doc.blocks.get(1) else {
+            panic!("a list after the intro");
+        };
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            items[0].blocks.as_slice(),
+            [Block::Paragraph { inlines }]
+                if matches!(inlines.as_slice(), [Inline::Strong(_), Inline::Text(text)] if text == " asked.")
+        ));
+        assert!(doc.plain_text().contains("Bo sent."));
+    }
 
     #[test]
     fn compose_markdown_uses_the_same_blocks_as_html() {
