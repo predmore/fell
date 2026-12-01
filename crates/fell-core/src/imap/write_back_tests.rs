@@ -5666,10 +5666,20 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
     assert_eq!(fx.replay().sent, 0);
     assert_eq!(draft_appends(&fx), 0);
     fx.store.set_write_back(&fx.account.id, true).unwrap();
+    // A previous Trash purge already showed the capability notice.
+    assert!(
+        !crate::outbox::note_capability_missing(
+            &fx.store,
+            &fx.account.id,
+            crate::outbox::Capability::UidPlus,
+            true,
+        )
+        .unwrap()
+    );
     queue("Server support required");
     assert_eq!(
         fx.replay_as_window().dropped[0].reason,
-        DropReason::NoUidPlus
+        DropReason::DraftAppendUnavailable
     );
     assert_eq!(draft_appends(&fx), 0);
 
@@ -5681,7 +5691,7 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
     fx.clear_commands();
     queue("Updated");
     let report = fx.replay_as_window();
-    assert_eq!(report.dropped[0].reason, DropReason::NoUidPlus);
+    assert_eq!(report.dropped[0].reason, DropReason::DraftAppendUnavailable);
     assert!(!report.draft_copy_placed);
     assert_eq!(draft_appends(&fx), 0);
 

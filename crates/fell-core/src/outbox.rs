@@ -424,6 +424,8 @@ pub enum DropReason {
     MoveSourceGone,
     /// Sync could not identify a unique copy to move back for undo.
     UnconfirmedReverse,
+    /// The server cannot replace individual copies in Drafts.
+    DraftAppendUnavailable,
     /// The previous Drafts copy could not be removed.
     DraftCleanup,
     /// The folder, or the message in it, never turned up on the server.

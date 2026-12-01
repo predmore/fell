@@ -620,7 +620,7 @@ impl Pass<'_> {
                 self.retry_append(index, &message, AppendRetry::CleanupRefused)
             }
             Err(Stop::DraftAppendUnavailable(message)) => {
-                self.drop_row(index, DropReason::NoUidPlus, &message)
+                self.drop_row(index, DropReason::DraftAppendUnavailable, &message)
             }
             Err(Stop::DraftCleanupBlocked(message)) => self.drop_draft_cleanup(index, &message),
             Err(Stop::AppendCheck(message)) => {

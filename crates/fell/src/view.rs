@@ -692,6 +692,8 @@ fn write_back_notice(
     }
 }
 
+const DRAFT_APPEND_UNAVAILABLE: &str = "This server can’t replace individual drafts";
+
 fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> String {
     let folder = session.folder_text(&write.source_folder);
     if write.kind != OutboxKind::Move {
@@ -741,6 +743,7 @@ fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> Str
             format!("Couldn't confirm {count} {moves} from {folder} to {target}, {detail}")
         }
         DropReason::UnconfirmedAppend => "Sent · server copy unconfirmed".to_string(),
+        DropReason::DraftAppendUnavailable => DRAFT_APPEND_UNAVAILABLE.into(),
         DropReason::DraftCleanup => "An older draft copy remains on the server".to_string(),
     }
 }
@@ -1729,6 +1732,9 @@ impl Inbox {
                                 let cleanup_failed = dropped
                                     .iter()
                                     .any(|write| write.reason == DropReason::DraftCleanup);
+                                let draft_append_unavailable = dropped.iter().any(|write| {
+                                    write.reason == DropReason::DraftAppendUnavailable
+                                });
                                 let draft_failed = dropped.iter().any(|write| {
                                     write.kind == OutboxKind::AppendDraft
                                         && write.reason != DropReason::DraftCleanup
@@ -1768,6 +1774,9 @@ impl Inbox {
                                 }
                                 if cleanup_failed {
                                     lines.push("An older draft copy may still be in Drafts".into());
+                                }
+                                if draft_append_unavailable {
+                                    lines.push(DRAFT_APPEND_UNAVAILABLE.into());
                                 }
                                 if !dropped.is_empty() || flag_recovery_delayed {
                                     lines.push(write_back_notice(
