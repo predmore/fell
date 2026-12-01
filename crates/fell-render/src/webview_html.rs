@@ -9,7 +9,7 @@ use crate::html;
 
 mod layout;
 use layout::style_applies;
-pub(crate) use layout::{LayoutStyles, VisibilityRules};
+pub(crate) use layout::{LayoutStyles, VisibilityRules, has_visible_padding};
 
 /// Largest scroll width that can be captured in a single raster.
 pub const WEB_SNAPSHOT_WIDTH_LIMIT: i32 = 8192;

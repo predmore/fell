@@ -829,7 +829,7 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
             VisibilityRules(
                 rules
                     .iter()
-                    .fold(0, |mask, rule| mask | VisibilityRules::property(rule)),
+                    .fold(0, |mask, rule| mask | VisibilityRules::can_reveal(rule)),
             )
         });
         // A browser keeps the valid declarations of a rule with an error.
@@ -1026,7 +1026,7 @@ impl LayoutStyles {
     }
 }
 
-/// A responsive font rule cannot make a display:none preheader visible.
+/// Hiding mechanisms a conditional rule could undo.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct VisibilityRules(u8);
 
@@ -1037,19 +1037,31 @@ impl VisibilityRules {
     pub const VISIBILITY: u8 = 8;
     const ALL: Self = Self(Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY);
 
-    fn property(declaration: &Declaration) -> u8 {
+    fn can_reveal(declaration: &Declaration) -> u8 {
+        let value = declaration.value.as_str();
         match declaration.name.as_str() {
             "all" => Self::ALL.0,
-            "display" => Self::DISPLAY | Self::BOX,
+            "display" if value != "none" => Self::DISPLAY | Self::BOX,
             "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
-            | "max-block-size" | "overflow" | "overflow-x" | "overflow-y" => Self::BOX,
-            "font" | "font-size" => Self::FONT,
-            "visibility" => Self::VISIBILITY,
+            | "max-block-size"
+                if !html::is_zero_length(value) =>
+            {
+                Self::BOX
+            }
+            "overflow" | "overflow-y"
+                if !matches!(
+                    value.split_ascii_whitespace().next_back(),
+                    Some("hidden" | "clip")
+                ) =>
+            {
+                Self::BOX
+            }
+            "overflow-x" => Self::BOX,
+            "font" => Self::FONT,
+            "font-size" if !html::is_zero_length(value) => Self::FONT,
+            "visibility" if value != "hidden" => Self::VISIBILITY,
             name if name.starts_with("padding")
-                && !declaration
-                    .value
-                    .split_ascii_whitespace()
-                    .all(html::is_zero_length) =>
+                && !value.split_ascii_whitespace().all(html::is_zero_length) =>
             {
                 Self::BOX
             }
@@ -1746,6 +1758,31 @@ fn box_edges(style: &[Declaration], property: &str) -> [Option<Length>; 4] {
         }
     }
     edges.map(|edge| edge.map(|(_, length)| length))
+}
+
+pub(crate) fn has_visible_padding(style: &[Declaration]) -> bool {
+    let mut edges = [None; 4];
+    for declaration in style {
+        let Some(axis) = property_axis(&declaration.name, "padding") else {
+            continue;
+        };
+        let mut values = declaration.value.split_ascii_whitespace();
+        if axis.starts_with("block") || axis.starts_with("inline") {
+            // Logical sides depend on the writing mode and direction.
+            if !values.all(html::is_zero_length) {
+                return true;
+            }
+            continue;
+        }
+        let max_values = if axis.is_empty() { 4 } else { 1 };
+        let count = values.clone().count();
+        let known = (1..=max_values).contains(&count)
+            && values.clone().all(|value| Length::parse(value).is_some());
+        // Unresolved values might leave visible padding in a clipped box.
+        let values = values.map(|value| Some(!known || !html::is_zero_length(value)));
+        update_edges(&mut edges, edge_values(axis, values), declaration.important);
+    }
+    edges.into_iter().flatten().any(|(_, visible)| visible)
 }
 
 fn shorthand_font(mut value: &str) -> Option<(Length, &str, &str)> {

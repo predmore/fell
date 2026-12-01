@@ -2568,11 +2568,7 @@ fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> 
         || ["min-height", "min-block-size"]
             .into_iter()
             .any(|name| declared_value(style, name).is_some_and(|value| !is_zero_length(value)))
-        // Padding stays visible, as in responsive aspect-ratio wrappers.
-        || style.iter().any(|declaration| {
-            declaration.name.starts_with("padding")
-                && !declaration.value.split_ascii_whitespace().all(is_zero_length)
-        })
+        || crate::webview_html::has_visible_padding(style)
         || declared_value(style, "all").is_some()
     {
         return false;
@@ -2623,10 +2619,13 @@ pub(crate) fn has_zero_font_size(
                 .is_some_and(|size| matches!(size.trim(), "1" | "2" | "3" | "4" | "5" | "6" | "7"));
         return inherited && !absolute;
     };
-    if font.name == "font" || declared_value(style, "all").is_some() {
+    if declared_value(style, "all").is_some() {
         return false;
     }
     let size = font.value.as_str();
+    if font.name == "font" {
+        return inherited && matches!(size, "inherit" | "unset");
+    }
     is_zero_length(size)
         || (inherited
             && (matches!(size, "inherit" | "unset" | "smaller" | "larger")
@@ -3031,6 +3030,59 @@ mod tests {
                 "Keep resized first line",
             ] {
                 assert!(output.contains(label), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_hiding_rules_and_winning_shorthands_omit_preheaders() {
+        let source = concat!(
+            "<style>@media (max-width:620px) {",
+            ".repeat {display:none!important;visibility:hidden!important;font-size:0!important}",
+            ".repeat-clip {height:0!important;overflow:hidden!important;padding:0!important}",
+            ".reveal {display:block!important}.resize {font-size:16px!important}",
+            ".unclip {overflow:visible!important}",
+            ".show {visibility:visible!important}",
+            "}</style>",
+            "<span class=repeat style='display:none'>Hide display</span>",
+            "<span class=repeat style='visibility:hidden'>Hide visibility</span>",
+            "<span class=repeat style='font-size:0'>Hide repeated font</span>",
+            "<div class=repeat-clip style='height:0;overflow:hidden'>Hide repeated clip</div>",
+            "<div style='height:0;overflow:hidden;padding:10px;padding:0!important'>Hide padding</div>",
+            "<div style='height:0;overflow:hidden;padding-bottom:10px;padding:0'>Hide side</div>",
+            "<div style='height:0;overflow:hidden;padding:0;padding-bottom:10px'>Keep side</div>",
+            "<div style='height:0;overflow:hidden;padding:0 4px 0;padding-left:0'>Keep right</div>",
+            "<div style='height:0;overflow:hidden;padding-top:4px!important;padding:0'>Keep important</div>",
+            "<div style='height:0;overflow:hidden;padding:4px;padding:0 invalid'>Keep invalid reset</div>",
+            "<div style='height:0;overflow:hidden;padding:10px;",
+            "padding-top:0;padding-right:0;padding-bottom:0;padding-left:0'>Hide all sides</div>",
+            "<div style='height:0;overflow:hidden;padding:0;padding-inline:4px'>Keep logical</div>",
+            "<div style='font-size:0'>",
+            "<span style='font:inherit'>Hide inherited</span>",
+            "<span style='font-size:16px;font:unset'>Hide unset</span>",
+            "<span style='font:16px serif'>Keep absolute</span>",
+            "<span class=resize>Keep responsive font</span></div>",
+            "<span class=reveal style='display:none'>Keep responsive display</span>",
+            "<div class=unclip style='height:0;overflow:hidden'>Keep responsive overflow</div>",
+            "<span class=show style='visibility:hidden'>Keep responsive visibility</span>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "side",
+                "right",
+                "important",
+                "invalid reset",
+                "logical",
+                "absolute",
+                "responsive font",
+                "responsive display",
+                "responsive overflow",
+                "responsive visibility",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
             }
         }
     }
