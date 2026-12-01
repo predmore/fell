@@ -336,12 +336,19 @@ pub(crate) fn requeue_held_writes(
     for row in rows {
         if row.error == outbox::UNIDENTIFIED_SPLIT_MOVE
             || row.reverses.is_some()
-            || row.follows_move.is_some()
             || !matches!(
                 row.kind,
                 OutboxKind::Move | OutboxKind::Seen | OutboxKind::Flagged | OutboxKind::Keyword
             )
         {
+            continue;
+        }
+        if row.follows_move.is_some() {
+            if let Some(target) = mailbox(&row.target_folder, row.target_role)
+                && outbox::endpoint::requeue_following_move(store, config, &row, target)?
+            {
+                queued.push(row.id);
+            }
             continue;
         }
         let original = if row.kind == OutboxKind::Move {

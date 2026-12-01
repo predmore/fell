@@ -153,6 +153,51 @@ pub(crate) fn resume_verified(
     Ok(())
 }
 
+/// A held follow-on may resume once its parent is queued on this
+/// connection. It still has no source UID and replay requires COPYUID from
+/// the parent before it can move anything.
+pub(crate) fn requeue_following_move(
+    store: &Store,
+    config: &AccountConfig,
+    row: &OutboxEntry,
+    target: &str,
+) -> Result<bool> {
+    let account = AccountId(config.id.clone());
+    let tx = crate::store::immediate_transaction(store.connection())?;
+    if !crate::store::matches_imap_connection(&tx, config)? || !enabled(&tx, &account)? {
+        return Ok(false);
+    }
+    let changed = tx.execute(
+        "UPDATE server_outbox AS child
+         SET state = 'pending', generation = ?3, target_mailbox = ?4,
+             source_mailbox = NULL, uidvalidity = NULL,
+             held_endpoint = NULL, held_server = NULL, held_from = NULL,
+             held_source_epoch = NULL, held_target_epoch = NULL,
+             attempts = 0, retry_unix = 0, error = '', settled_unix = NULL,
+             trash_purge_action_id = NULL
+         WHERE child.id = ?1 AND child.account_id = ?2 AND child.state = 'held'
+           AND child.kind = 'move' AND NOT child.sent AND child.uid IS NULL
+           AND child.action_id IS NOT NULL AND child.reverses = 0 AND child.error != ?5
+           AND EXISTS (
+               SELECT 1 FROM server_outbox AS parent
+               WHERE parent.id = child.follows_move AND parent.id < child.id
+                 AND parent.account_id = child.account_id AND parent.message_id = child.message_id
+                 AND parent.kind = 'move' AND parent.generation = ?3
+                 AND parent.state IN ('pending', 'done')
+                 AND parent.target_folder = child.source_folder AND parent.target_mailbox != ?4
+           )",
+        params![
+            row.id,
+            config.id,
+            generation(&tx, &account)?,
+            target,
+            UNIDENTIFIED_SPLIT_MOVE
+        ],
+    )?;
+    tx.commit()?;
+    Ok(changed != 0)
+}
+
 pub(crate) fn requeue(
     store: &Store,
     config: &AccountConfig,

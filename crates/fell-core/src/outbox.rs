@@ -813,7 +813,8 @@ fn migrate_move_placements(conn: &Connection) -> Result<()> {
         "UPDATE server_outbox AS purge
          SET kind = CASE WHEN purge.sent THEN 'unflag_trash' ELSE 'expunge' END,
              state = CASE WHEN purge.sent THEN 'pending' ELSE 'abandoned' END,
-             retry_unix = 0, settled_unix = ?1, error = 'Trash placement unconfirmed'
+             retry_unix = 0, settled_unix = CASE WHEN purge.sent THEN NULL ELSE ?1 END,
+             error = 'Trash placement unconfirmed'
          WHERE purge.kind = 'expunge' AND purge.state = 'pending'
            AND EXISTS (
                SELECT 1 FROM server_outbox m
