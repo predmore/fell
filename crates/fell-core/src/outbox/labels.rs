@@ -69,7 +69,7 @@ pub(crate) fn queue(
           uidvalidity, uid, target_folder, created_unix, generation, flag_value, reverses)
          VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
-    let deferred = earlier_add.or_else(|| (copy_rows.is_empty() && !bridge_remove).then_some(0));
+    let deferred = earlier_add.or_else(|| copy_rows.is_empty().then_some(0));
     for (copy, parent) in copy_rows
         .iter()
         .map(|copy| (Some(copy), 0))

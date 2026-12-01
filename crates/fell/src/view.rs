@@ -694,6 +694,13 @@ fn write_back_notice(
 
 fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> String {
     let folder = session.folder_text(&write.source_folder);
+    if matches!(write.kind, OutboxKind::BridgeLabel | OutboxKind::Keyword) {
+        let label = write
+            .target_folder
+            .strip_prefix("Labels/")
+            .unwrap_or(&write.target_folder);
+        return format!("Couldn’t confirm the server label change for “{label}”");
+    }
     if write.kind != OutboxKind::Move {
         return match write.reason {
             DropReason::FolderReset => {
