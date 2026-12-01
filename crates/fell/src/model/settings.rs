@@ -58,6 +58,7 @@ impl Section {
         match self {
             Self::Accounts => &[
                 AccountSetup,
+                WriteBack,
                 EditAccount,
                 ImportIdentities,
                 RemoveAccount,
@@ -92,6 +93,7 @@ pub enum Row {
     ReconnectAccount,
     ResendChanges,
     DiscardChanges,
+    WriteBack,
     EditAccount,
     ImportIdentities,
     EffectiveBindings,
@@ -114,6 +116,7 @@ impl Row {
             Self::ResendChanges => "Settings: Resend unsynced changes",
             Self::DiscardChanges => "Settings: Discard unsynced changes",
             Self::AccountSetup => "Settings: Add account",
+            Self::WriteBack => "Settings: Send changes to server",
             Self::EditAccount => "Settings: Edit account file",
             Self::ImportIdentities => "Settings: Import sender addresses",
             Self::EffectiveBindings => "Settings: Show effective bindings",
@@ -137,6 +140,7 @@ pub enum Request {
     HeldChanges { index: usize, resend: bool },
     ConfirmAccountRemoval(usize),
     RemoveAccount { delete: bool },
+    ToggleWriteBack,
     EditAccount,
     ReadIdentityCandidates,
     ToggleIdentityCandidate(usize),
@@ -210,7 +214,7 @@ impl Availability {
             Row::AccountSetup => self.account_setup,
             Row::Account(index) => index < self.accounts,
             Row::RemoveAccount => self.accounts > 0,
-            Row::EditConnection => self.active_account.is_some(),
+            Row::EditConnection | Row::WriteBack => self.active_account.is_some(),
             Row::ReconnectAccount => self.kept_accounts,
             Row::ResendChanges | Row::DiscardChanges => self.held_changes,
             Row::EditAccount => self.edit_account,
@@ -245,8 +249,11 @@ impl Nav {
             0
         };
         let rows = (0..accounts).flat_map(move |index| {
-            let active = (self.availability.active_account == Some(index))
-                .then_some([Row::EditAccount, Row::ImportIdentities]);
+            let active = (self.availability.active_account == Some(index)).then_some([
+                Row::WriteBack,
+                Row::EditAccount,
+                Row::ImportIdentities,
+            ]);
             std::iter::once(Row::Account(index)).chain(active.into_iter().flatten())
         });
         rows.chain(

@@ -146,6 +146,8 @@ pub struct AccountConfig {
     pub save_sent: SaveSent,
     /// Allow server moves, flag changes and Sent appends.
     pub write_back: bool,
+    /// Preserve a configured opt-out even when false is the current default.
+    pub write_back_explicitly_disabled: bool,
     pub notifications: NotificationMode,
     /// The configured receiver strips inbound copies of X-Fell-Verified-Sender
     /// and sets its own only after authenticating the complete From mailbox.
@@ -244,6 +246,7 @@ impl AccountConfig {
             folders: Vec::new(),
             save_sent: SaveSent::Auto,
             write_back: false,
+            write_back_explicitly_disabled: false,
             notifications: NotificationMode::On,
             trust_verified_sender_header: false,
         }
@@ -389,8 +392,7 @@ impl AccountConfig {
         };
         let write_back = get("write_back")
             .map(|value| value.flag("write_back"))
-            .transpose()?
-            .unwrap_or(false);
+            .transpose()?;
         let notifications =
             NotificationMode::parse(get("notifications"), get("notification_content"))?;
         let trust_verified_sender_header = get("trust_verified_sender_header")
@@ -417,7 +419,8 @@ impl AccountConfig {
             smtp_security,
             folders,
             save_sent,
-            write_back,
+            write_back: write_back.unwrap_or(false),
+            write_back_explicitly_disabled: write_back == Some(false),
             notifications,
             trust_verified_sender_header,
         };
@@ -550,6 +553,8 @@ impl AccountConfig {
         }
         if self.write_back {
             out.push_str("write_back = true\n");
+        } else if self.write_back_explicitly_disabled {
+            out.push_str("write_back = false\n");
         }
         if self.notifications != NotificationMode::On {
             push(&mut out, "notifications", self.notifications.as_str());
@@ -1337,10 +1342,12 @@ signature = "Primary signature"
         let on = AccountConfig::parse(&format!("{base}write_back = true # sync triage\n")).unwrap();
         assert!(on.write_back);
         assert_eq!(AccountConfig::parse(&on.render()).unwrap(), on);
-        assert!(
-            !AccountConfig::parse(&format!("{base}write_back = false\n"))
-                .unwrap()
-                .write_back
+        let opted_out = AccountConfig::parse(&format!("{base}write_back = false\n")).unwrap();
+        assert!(!opted_out.write_back);
+        assert!(opted_out.render().contains("write_back = false\n"));
+        assert_eq!(
+            AccountConfig::parse(&opted_out.render()).unwrap(),
+            opted_out
         );
         for line in [
             "write_back = \"true\"\n",
