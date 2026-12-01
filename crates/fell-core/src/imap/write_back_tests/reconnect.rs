@@ -623,6 +623,57 @@ fn imap_keyword_removal_drops_after_offline_uid_reuse() {
 }
 
 #[test]
+fn a_draft_replaced_by_another_client_offline_keeps_both_edits() {
+    let (dir, path) = write_back_db("draft-client-edit");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    {
+        let hub = draft_hub(&dir.path().join("drafts"), &fx);
+        queue_draft_body(&hub, "Starting revision");
+        assert_eq!(fx.replay_as_window().sent, 1);
+        queue_draft_body(&hub, "Fell revision");
+    }
+    let fx = fx.offline_then_restart(&path);
+    let original = {
+        let server = fx.server.state.lock().unwrap();
+        String::from_utf8(server.mailboxes[1].messages[0].raw.clone()).unwrap()
+    };
+    let other = original.replace("Starting revision", "Other client revision");
+    assert_ne!(original, other);
+    fx.edit_from_another_client(|client| {
+        assert_eq!(client.select(SERVER_DRAFTS).unwrap(), 64);
+        assert_eq!(
+            client
+                .append(&format!("{SERVER_DRAFTS:?}"), other.as_bytes(), true)
+                .unwrap(),
+            Some((64, 2))
+        );
+        client.mark_deleted(1).unwrap();
+        client.expunge_uid(1).unwrap();
+    });
+
+    assert_eq!(fx.replay_as_window().sent, 1);
+    let commands = fx.mutations();
+    assert_eq!(fx.replay_as_window().sent, 0);
+    assert_eq!(fx.mutations(), commands);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|cmd| cmd.starts_with("APPEND "))
+            .count(),
+        1
+    );
+    assert_eq!(
+        fx.on_server(SERVER_DRAFTS),
+        [(2, "Weekly notes".into()), (3, "Weekly notes".into())]
+    );
+    let server = fx.server.state.lock().unwrap();
+    let drafts = &server.mailboxes[1].messages;
+    assert_eq!(drafts[0].raw, other.as_bytes());
+    assert!(!drafts[0].flags.iter().any(|flag| flag == "\\Deleted"));
+    assert!(String::from_utf8_lossy(&drafts[1].raw).contains("Fell revision"));
+}
+
+#[test]
 fn loopback_sessions_keep_their_own_selected_mailbox() {
     let server = TestServer::spawn_parallel(
         state_with(vec![
