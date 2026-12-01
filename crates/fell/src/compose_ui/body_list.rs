@@ -1031,17 +1031,18 @@ mod tests {
         let mut app = gpui::TestAppContext::single();
         let (view, cx) = app.add_window_view(|_, cx| {
             let mut compose = ComposeView::new(hub, "draft", folder, cx);
-            compose.start_editing();
+            compose.field = Field::Body;
             compose.editor.row = 0;
             compose
         });
         let before = view.read_with(cx, |compose, _| {
             [1, 2, 3].map(|row| bounds_for_row(compose, row))
         });
-        for _ in 0..2 {
+        for row in 1..=2 {
             view.update(cx, |compose, cx| key(compose, "j", cx));
             cx.run_until_parked();
             let after = view.read_with(cx, |compose, _| {
+                assert_eq!(compose.editor.row, row);
                 [1, 2, 3].map(|row| bounds_for_row(compose, row))
             });
             assert_eq!(after, before);
@@ -1058,7 +1059,7 @@ mod tests {
         let mut app = gpui::TestAppContext::single();
         let (view, cx) = app.add_window_view(|_, cx| {
             let mut compose = ComposeView::new(hub, "draft", folder, cx);
-            compose.start_editing();
+            compose.field = Field::Body;
             compose.editor.row = 0;
             compose.editor.col = 0;
             compose.editor.mode = Mode::Insert;
