@@ -873,29 +873,33 @@ impl Pass<'_> {
         next: u32,
     ) -> Result<Option<u32>, Stop> {
         let sent = entry.kind == OutboxKind::AppendSent;
-        if sent && (pending.validity == 0 || validity != pending.validity) {
-            return Err(Stop::AppendFolderReset(
-                "Sent mailbox reset while filing was unconfirmed".into(),
-            ));
-        }
+        let sent_reset = sent && (pending.validity == 0 || validity != pending.validity);
         let candidates = session
             .search_message_id(&entry.message_id, RECOVERY_UID_LIMIT, None)
             .map_err(append_check_error)?;
         if !candidates.is_empty() {
-            let (found, _) = Self::check_append_headers(
+            let (found, complete) = Self::check_append_headers(
                 session,
                 entry.message_id.as_str(),
                 mailbox,
                 validity,
                 &candidates,
             )?;
-            return if found.is_some() {
-                Ok(found)
-            } else {
-                Err(Stop::AppendCheck(
+            if found.is_some() && (!sent_reset || complete) {
+                return Ok(found);
+            }
+            if !sent_reset {
+                return Err(Stop::AppendCheck(
                     "APPEND Message-ID check found no exact match".into(),
-                ))
-            };
+                ));
+            }
+        }
+        // An exact header can confirm the existing copy in the new epoch.
+        // The old allocation bound cannot authorize a new APPEND there.
+        if sent_reset {
+            return Err(Stop::AppendFolderReset(
+                "Sent mailbox reset while filing was unconfirmed".into(),
+            ));
         }
         if pending.validity != 0 && validity != pending.validity {
             return Ok(None);

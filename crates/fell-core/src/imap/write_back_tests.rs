@@ -4938,6 +4938,50 @@ fn sent_append_does_not_recreate_a_copy_deleted_after_a_lost_reply() {
 }
 
 #[test]
+fn a_sent_mailbox_reset_confirms_a_surviving_copy_without_appending() {
+    let fixture = sent_fixture();
+    let thread = record_reply(&fixture, true);
+    fixture.server.writes.lock().unwrap().lose_reply_to = Some("APPEND");
+    assert!(fixture.replay().interrupted.is_some());
+    {
+        let mut state = fixture.server.state.lock().unwrap();
+        let sent = &mut state.mailboxes[1];
+        assert_eq!(sent.messages[0].uid, 1);
+        sent.uidvalidity += 1;
+        sent.messages[0].uid = 42;
+    }
+    fixture.make_due();
+    fixture.clear_commands();
+
+    let report = fixture.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (1, 0));
+    assert!(report.dropped.is_empty());
+    assert!(
+        fixture
+            .commands()
+            .iter()
+            .any(|command| command.contains(" UID SEARCH "))
+    );
+    assert!(
+        !fixture
+            .commands()
+            .iter()
+            .any(|command| command.contains(" APPEND "))
+    );
+    assert_eq!(fixture.on_server("Filed mail"), [(42, "Re: Alpha".into())]);
+    fixture.sync();
+    assert!(fixture.copy_recorded("Filed mail", 42));
+    assert_eq!(
+        fixture
+            .store
+            .thread_messages(&fixture.account.id, &thread)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn a_sent_mailbox_reset_drops_the_uncertain_append_with_a_notice() {
     let fixture = sent_fixture();
     lose_sent_append(&fixture);
@@ -5696,6 +5740,10 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
     );
     assert_eq!(draft_appends(&fx), 0);
     assert_eq!(status(), Some(DraftSaveStatus::Local));
+    // A read session may see a different CAPABILITY response.
+    fx.server.writes.lock().unwrap().uidplus = true;
+    fx.sync();
+    fx.server.writes.lock().unwrap().uidplus = false;
     queue("Still local");
     assert!(fx.replay_as_window().dropped.is_empty());
     assert_eq!(status(), Some(DraftSaveStatus::Local));
