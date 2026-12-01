@@ -1050,6 +1050,31 @@ mod tests {
     }
 
     #[test]
+    fn moving_focus_to_a_header_keeps_empty_and_signed_bodies_steady() {
+        for (source, last_row) in [("", 0), ("\n\n-- \nStudio\n", 2)] {
+            let (_root, folder, hub) = compose_review_fixture(source);
+            let mut app = gpui::TestAppContext::single();
+            let (view, cx) = app.add_window_view(|_, cx| {
+                let mut compose = ComposeView::new(hub, "draft", folder, cx);
+                compose.editor.row = 0;
+                compose
+            });
+            let bounds = |compose: &ComposeView| {
+                (0..=last_row)
+                    .map(|row| bounds_for_row(compose, row))
+                    .collect::<Vec<_>>()
+            };
+            let before = view.read_with(cx, |compose, _| bounds(compose));
+            view.update(cx, |compose, cx| {
+                compose.focus_header(Field::Subject);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(view.read_with(cx, |compose, _| bounds(compose)), before);
+        }
+    }
+
+    #[test]
     fn a_large_paste_into_the_body_keeps_the_previous_lines_in_view() {
         let body = format!(
             "Before the paste.\n\n{}",
