@@ -3529,6 +3529,10 @@ fn a_server_without_move_keeps_the_change_local_and_says_so_once() {
     let report = fx.replay_as_window();
     assert_eq!(report.dropped.len(), 1);
     assert_eq!(report.dropped[0].reason, DropReason::NoMove);
+    assert_eq!(
+        fx.store.write_back_status(&fx.account.id, true).unwrap(),
+        Default::default()
+    );
     assert!(fx.writes().is_empty(), "{:?}", fx.writes());
 
     // The next archive stays local too, and the notice is not repeated.
@@ -3539,6 +3543,10 @@ fn a_server_without_move_keeps_the_change_local_and_says_so_once() {
     let report = fx.replay_as_window();
     assert!(report.dropped.is_empty(), "{report:?}");
     assert_eq!(report.sent, 0);
+    assert_eq!(
+        fx.store.write_back_status(&fx.account.id, true).unwrap(),
+        Default::default()
+    );
     assert!(fx.writes().is_empty(), "{:?}", fx.writes());
     assert_eq!(fx.on_server("INBOX").len(), 2);
     assert!(fx.on_server("Archive").is_empty());
@@ -7464,7 +7472,7 @@ fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
     let alpha = fx.thread("INBOX", "Alpha");
     fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
     assert_eq!(
-        fx.store.write_back_status(account).unwrap(),
+        fx.store.write_back_status(account, true).unwrap(),
         Default::default()
     );
 
@@ -7476,20 +7484,26 @@ fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
             .iter()
             .any(|cmd| matches!(cmd.as_str(), "LOGIN" | "LOGIN literal"))
     );
-    assert_eq!(fx.store.write_back_status(account).unwrap().retrying, 1);
+    assert_eq!(
+        fx.store.write_back_status(account, true).unwrap().retrying,
+        1
+    );
     assert_eq!(fx.on_server("INBOX").len(), 2);
     drop(fx.store);
     fx.store = Store::open(&path).unwrap();
 
-    assert_eq!(fx.store.write_back_status(account).unwrap().retrying, 1);
+    assert_eq!(
+        fx.store.write_back_status(account, true).unwrap().retrying,
+        1
+    );
     fx.server.writes.lock().unwrap().close_on_login = false;
     fx.server.state.lock().unwrap().mailboxes[0].uidvalidity += 1;
     assert_eq!(
         fx.replay_as_window().dropped[0].reason,
         DropReason::FolderReset
     );
-    let status = fx.store.write_back_status(account).unwrap();
-    assert_eq!((status.retrying, status.dropped), (0, 1));
+    let status = fx.store.write_back_status(account, true).unwrap();
+    assert_eq!((status.retrying, status.notice_ids.len()), (0, 1));
     assert_eq!(
         status.latest_drop.as_ref().unwrap().reason,
         DropReason::FolderReset
@@ -7499,10 +7513,53 @@ fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
     drop(fx.store);
     fx.store = Store::open(&path).unwrap();
     assert_eq!(fx.replay_as_window(), Default::default());
-    assert_eq!(fx.store.write_back_status(account).unwrap(), status);
-    fx.store.acknowledge_write_back(account).unwrap();
+    assert_eq!(fx.store.write_back_status(account, true).unwrap(), status);
+    let bravo = fx.thread("INBOX", "Bravo");
+    fx.store.archive_thread(account, &bravo, "INBOX").unwrap();
     assert_eq!(
-        fx.store.write_back_status(account).unwrap(),
+        fx.replay_as_window().dropped[0].reason,
+        DropReason::FolderReset
+    );
+    fx.store
+        .acknowledge_write_back(account, &status.notice_ids)
+        .unwrap();
+    let new = fx.store.write_back_status(account, true).unwrap();
+    assert_eq!(new.notice_ids.len(), 1);
+    assert_ne!(new.notice_ids, status.notice_ids);
+    fx.store
+        .acknowledge_write_back(account, &new.notice_ids)
+        .unwrap();
+    assert_eq!(
+        fx.store.write_back_status(account, true).unwrap(),
         Default::default()
     );
+}
+
+#[test]
+fn sent_filing_stops_showing_a_retry_when_server_filing_is_selected() {
+    let fx = sent_fixture();
+    let account = &fx.account.id;
+    let mut config = fx.account_config();
+    record_reply(&fx, true);
+    fx.server.writes.lock().unwrap().refuse_append = true;
+    assert!(config.replay_outbox(&fx.store).unwrap().sent_append_delayed);
+    assert_eq!(
+        fx.store
+            .write_back_status(account, config.append_sent())
+            .unwrap()
+            .retrying,
+        1
+    );
+
+    config.save_sent = crate::SaveSent::Server;
+    assert_eq!(
+        fx.store
+            .write_back_status(account, config.append_sent())
+            .unwrap(),
+        Default::default()
+    );
+    fx.make_due();
+    fx.clear_commands();
+    assert_eq!(config.replay_outbox(&fx.store).unwrap(), Default::default());
+    assert!(fx.commands().is_empty());
 }

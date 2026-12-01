@@ -652,6 +652,7 @@ impl Session {
         self.withdraw_purge();
         self.purge_ready = None;
         self.cancel_read_delay();
+        self.write_back_notice = None;
         self.worker_outages.clear();
     }
 

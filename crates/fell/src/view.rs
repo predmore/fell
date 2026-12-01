@@ -37,6 +37,7 @@ use std::sync::{Arc, OnceLock};
 use fell_core::{
     AccountConfig, AccountId, CidRepairBatch, CidRepairProgress, DropReason, DroppedWrite,
     FlagChange, FolderRole, FolderRoles, FolderSpan, ListKey, MessageId, OutboxKind, ThreadId,
+    WriteBackStatus,
 };
 use futures::StreamExt;
 use gpui::{
@@ -707,7 +708,7 @@ const DRAFT_APPEND_UNAVAILABLE: &str = "This server can’t replace individual d
 
 fn persistent_write_back_notice(
     session: &Session,
-    status: &fell_core::WriteBackStatus,
+    status: &WriteBackStatus,
 ) -> Option<crate::model::Toast> {
     let mut parts = Vec::new();
     match status.retrying {
@@ -715,8 +716,15 @@ fn persistent_write_back_notice(
         1 => parts.push("1 server change retrying".into()),
         count => parts.push(format!("{count} server changes retrying")),
     }
-    match (&status.latest_drop, status.dropped) {
-        (Some(write), 1) => parts.push(match (write.kind, write.reason) {
+    if let Some(write) = &status.latest_drop {
+        let count = status.notice_ids.len();
+        if count > 1 {
+            parts.push(format!("{count} server changes need attention"));
+        }
+        parts.push(match (write.kind, write.reason) {
+            (OutboxKind::AppendSent, DropReason::Refused) => {
+                "Sent · server copy could not be saved".into()
+            }
             (OutboxKind::AppendSent, _) => "Sent · server copy unconfirmed".into(),
             (_, DropReason::DraftCleanup) => "An older draft copy may still be in Drafts".into(),
             (_, DropReason::DraftAppendUnavailable) => DRAFT_APPEND_UNAVAILABLE.into(),
@@ -728,9 +736,7 @@ fn persistent_write_back_notice(
                 "Label changes failed to sync".into()
             }
             _ => write_back_notice(session, std::slice::from_ref(write), false),
-        }),
-        (_, count) if count > 1 => parts.push(format!("{count} server changes failed to sync")),
-        _ => {}
+        });
     }
     (!parts.is_empty()).then(|| crate::model::Toast::plain(parts.join(" · "), true))
 }
@@ -1023,6 +1029,8 @@ struct Inbox {
     merge_feedback_at: Option<Instant>,
     /// Background sync for the account file. `None` for the demo mailbox.
     sync: Option<SyncHandle>,
+    write_back_status: WriteBackStatus,
+    dismissed_write_back_notices: HashSet<i64>,
     held_changes: usize,
     retired: bool,
     compose_ready: futures::future::Shared<futures::channel::oneshot::Receiver<()>>,
@@ -1315,6 +1323,8 @@ impl Inbox {
             regroup_selection: None,
             merge_feedback_at: None,
             sync: None,
+            write_back_status: WriteBackStatus::default(),
+            dismissed_write_back_notices: HashSet::new(),
             held_changes: 0,
             retired: false,
             compose_ready: futures::FutureExt::shared(compose_ready),
@@ -1691,9 +1701,17 @@ impl Inbox {
                         let kind = match event {
                             SyncEvent::Status(kind) => kind,
                             SyncEvent::WriteBackStatus(status) => {
-                                inbox.session.write_back_notice =
-                                    persistent_write_back_notice(&inbox.session, &status);
-                                cx.notify();
+                                // The sync thread may have read this before
+                                // the store acknowledged the notices.
+                                if status
+                                    .notice_ids
+                                    .iter()
+                                    .all(|id| !inbox.dismissed_write_back_notices.contains(id))
+                                {
+                                    inbox.dismissed_write_back_notices.clear();
+                                    inbox.set_write_back_status(status);
+                                    cx.notify();
+                                }
                                 return;
                             }
                             SyncEvent::HeldChanges(count) => {
@@ -4104,6 +4122,53 @@ impl Inbox {
         }
     }
 
+    fn set_write_back_status(&mut self, status: WriteBackStatus) {
+        self.session.write_back_notice = persistent_write_back_notice(&self.session, &status);
+        self.write_back_status = status;
+    }
+
+    fn dismiss_write_back_notices(&mut self, cx: &mut Context<Self>) {
+        let Some(sync) = &self.sync else {
+            return;
+        };
+        if self.write_back_status.notice_ids.is_empty() {
+            return;
+        }
+        let append_sent = sync.append_sent();
+        let account = self.account_id.clone();
+        let ids = self.write_back_status.notice_ids.clone();
+        let reply = self.store.call(move |store| {
+            store.acknowledge_write_back(&account, &ids)?;
+            Ok((ids, store.write_back_status(&account, append_sent)?))
+        });
+        cx.spawn(async move |this, cx| {
+            finish_mailbox_change(reply, |result| {
+                let _ = this.update(cx, |inbox, cx| match result {
+                    Ok((ids, status)) if !inbox.retired => {
+                        inbox.dismissed_write_back_notices.extend(ids);
+                        if inbox
+                            .write_back_status
+                            .notice_ids
+                            .iter()
+                            .any(|id| inbox.dismissed_write_back_notices.contains(id))
+                        {
+                            inbox.set_write_back_status(status);
+                            cx.notify();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => fell_core::diagnostic!(
+                        WARN,
+                        "Could not dismiss write-back notices",
+                        error = &error as &dyn std::error::Error
+                    ),
+                });
+            })
+            .await;
+        })
+        .detach();
+    }
+
     /// Say so in the status bar when a review window an agent opened closes,
     /// so the person knows the draft was kept and nothing was sent.
     fn watch_reviews(&mut self, cx: &mut Context<Self>) {
@@ -6151,10 +6216,8 @@ impl Inbox {
         {
             self.remove_threads(ids, Removal::Purge { server_expunge }, cx);
         }
-        if step.dismiss_write_back
-            && let Some(sync) = &self.sync
-        {
-            sync.dismiss_write_back_notices();
+        if step.dismiss_write_back {
+            self.dismiss_write_back_notices(cx);
         }
         if let Some(file) = step.open_diagnostic {
             self.open_diagnostic(file, cx);

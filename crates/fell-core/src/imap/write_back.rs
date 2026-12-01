@@ -1940,7 +1940,10 @@ impl Pass<'_> {
     }
 
     fn drop_row(&mut self, index: usize, reason: DropReason, message: &str) -> Result<(), Stop> {
-        if self.settle_drop(index, message, Some(reason))? == Settled::Retired {
+        // The account already reports capability limits once via report_for_status.
+        let notice =
+            (!matches!(reason, DropReason::NoMove | DropReason::NoUidPlus)).then_some(reason);
+        if self.settle_drop(index, message, notice)? == Settled::Retired {
             return Ok(());
         }
         self.note_drop(index, reason);

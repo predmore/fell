@@ -503,7 +503,7 @@ impl DropReason {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteBackStatus {
     pub retrying: usize,
-    pub dropped: usize,
+    pub notice_ids: Vec<i64>,
     /// The latest retained outcome, even after a process restart.
     pub latest_drop: Option<DroppedWrite>,
 }
@@ -557,40 +557,44 @@ impl Store {
     }
 
     /// Write-back failures visible to the window, without raw server text.
-    pub fn write_back_status(&self, account: &AccountId) -> Result<WriteBackStatus> {
+    pub fn write_back_status(
+        &self,
+        account: &AccountId,
+        append_sent: bool,
+    ) -> Result<WriteBackStatus> {
         let conn = self.connection();
         let retrying = conn.query_row(
             "SELECT count(*)
              FROM server_outbox AS pending
              JOIN write_back_accounts AS wb ON wb.account_id = pending.account_id
              WHERE pending.account_id = ?1 AND pending.state = 'pending'
+               AND (?2 OR pending.kind != 'append_sent')
                AND (kind = 'unflag_trash' OR (wb.enabled AND pending.generation = wb.generation))
                AND (pending.error != '' OR wb.replay_interrupted)",
-            [account.as_str()],
+            params![account.as_str(), append_sent],
             |row| row.get::<_, i64>(0).map(|count| count as usize),
         )?;
-        let dropped = conn.query_row(
-            "SELECT count(*) FROM server_outbox
-             WHERE account_id = ?1 AND notice_reason IS NOT NULL",
-            [account.as_str()],
-            |row| row.get::<_, i64>(0).map(|count| count as usize),
-        )?;
-        let latest = conn
-            .query_row(
-                "SELECT kind, source_folder, target_folder, notice_reason FROM server_outbox
+        let mut notices = conn.prepare_cached(
+            "SELECT id, kind, source_folder, target_folder, notice_reason FROM server_outbox
              WHERE account_id = ?1 AND notice_reason IS NOT NULL
-             ORDER BY settled_unix DESC, id DESC LIMIT 1",
-                [account.as_str()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
+             ORDER BY settled_unix DESC, id DESC",
+        )?;
+        let mut rows = notices.query([account.as_str()])?;
+        let mut notice_ids = Vec::new();
+        let latest = if let Some(row) = rows.next()? {
+            notice_ids.push(row.get(0)?);
+            Some((
+                row.get::<_, String>(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        } else {
+            None
+        };
+        while let Some(row) = rows.next()? {
+            notice_ids.push(row.get(0)?);
+        }
         let latest_drop = latest
             .map(|(kind, source_folder, target_folder, code)| {
                 let reason = DropReason::from_code(&code);
@@ -613,18 +617,23 @@ impl Store {
             .transpose()?;
         Ok(WriteBackStatus {
             retrying,
-            dropped,
+            notice_ids,
             latest_drop,
         })
     }
 
-    pub fn acknowledge_write_back(&self, account: &AccountId) -> Result<()> {
-        self.connection().execute(
-            "UPDATE server_outbox SET notice_reason = NULL
-             WHERE account_id = ?1 AND notice_reason IS NOT NULL",
-            [account.as_str()],
-        )?;
-        Ok(())
+    pub fn acknowledge_write_back(&self, account: &AccountId, ids: &[i64]) -> Result<()> {
+        let tx = crate::store::immediate_transaction(self.connection())?;
+        {
+            let mut clear = tx.prepare_cached(
+                "UPDATE server_outbox SET notice_reason = NULL
+                 WHERE account_id = ?1 AND id = ?2 AND notice_reason IS NOT NULL",
+            )?;
+            for id in ids {
+                clear.execute(params![account.as_str(), id])?;
+            }
+        }
+        tx.commit()
     }
 
     pub fn outbox_state(&self, account_id: &AccountId, id: i64) -> Result<Option<OutboxState>> {

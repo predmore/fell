@@ -129,7 +129,6 @@ enum Ask {
     Sync,
     /// A local edit was queued for the server: send it now, quietly.
     WriteBack,
-    DismissWriteBackNotices,
     HeldChanges {
         resend: bool,
     },
@@ -142,6 +141,7 @@ pub struct SyncHandle {
     stopping: Arc<AtomicBool>,
     /// `write_back` in the account file.
     write_back: bool,
+    append_sent: bool,
 }
 
 impl SyncHandle {
@@ -150,8 +150,8 @@ impl SyncHandle {
         self.ask(Ask::Sync);
     }
 
-    pub fn dismiss_write_back_notices(&self) {
-        self.ask(Ask::DismissWriteBackNotices);
+    pub fn append_sent(&self) -> bool {
+        self.append_sent
     }
 
     pub fn held_changes(&self, resend: bool) {
@@ -197,6 +197,7 @@ fn start_with(
     let (events_tx, events) = unbounded();
     let (wake, wake_rx) = mpsc::channel();
     let write_back = config.write_back;
+    let append_sent = config.append_sent();
     let stopping = Arc::new(AtomicBool::new(false));
     let stop = stopping.clone();
     let thread = std::thread::Builder::new()
@@ -225,6 +226,7 @@ fn start_with(
             thread: Arc::new(Mutex::new(Some(thread))),
             stopping,
             write_back,
+            append_sent,
         },
         events,
     )
@@ -312,7 +314,7 @@ fn run(
     };
     let mut last_write_back_status = WriteBackStatus::default();
     let mut report_write_back_status = || {
-        let Ok(status) = store.write_back_status(&account.id) else {
+        let Ok(status) = store.write_back_status(&account.id, config.append_sent()) else {
             return true;
         };
         if last_write_back_status == status {
@@ -496,18 +498,6 @@ fn run(
                 let mut shown = false;
                 for ask in std::iter::once(ask).chain(wake.try_iter()) {
                     shown |= ask == Ask::Sync;
-                    if ask == Ask::DismissWriteBackNotices {
-                        if let Err(error) = store.acknowledge_write_back(&account.id) {
-                            diagnostic!(
-                                WARN,
-                                "Could not dismiss write-back notices",
-                                error = &error as &dyn std::error::Error
-                            );
-                        }
-                        if !report_write_back_status() {
-                            return;
-                        }
-                    }
                     if let Ask::HeldChanges { resend } = ask {
                         let result = if resend {
                             match config.requeue_held_writes(&store) {
