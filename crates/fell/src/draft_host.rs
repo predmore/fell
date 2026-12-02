@@ -112,13 +112,15 @@ struct AttachmentHeader {
 fn send_compose(path: &Path, draft: &ComposeLaunch) -> io::Result<()> {
     let deadline = std::time::Instant::now() + SOCKET_TIMEOUT;
     let mut stream = loop {
-        match UnixStream::connect(path) {
+        match fell_core::compose::connect_draft_socket(path) {
             Ok(stream) => break stream,
             // The winner can have the lock before it has bound the socket.
             Err(err)
                 if matches!(
                     err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::PermissionDenied
                 ) && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(10));

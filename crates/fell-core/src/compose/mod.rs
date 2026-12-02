@@ -25,8 +25,9 @@ pub use frontmatter::{
 };
 pub use hub::{
     AccountDraftRemoval, ClosedDraftSave, DraftCloseNotice, DraftHub, HubEvent,
-    LOCAL_SENT_COPY_FAILED, MAYBE_SENT_NOTICE, editor_is_running, file_fallback_edit,
-    file_fallback_get, file_fallback_replace_body, request_send_without_editor, rpc_call,
+    LOCAL_SENT_COPY_FAILED, MAYBE_SENT_NOTICE, connect_draft_socket, editor_is_running,
+    file_fallback_edit, file_fallback_get, file_fallback_replace_body, request_send_without_editor,
+    rpc_call,
 };
 pub(crate) use markdown::content_id as draft_content_id;
 pub use markdown::{

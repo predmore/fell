@@ -134,7 +134,7 @@ fn runtime_home() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn ensure_runtime_dir(path: &Path, uid: u32) -> io::Result<()> {
+pub(super) fn ensure_runtime_dir(path: &Path, uid: u32) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
