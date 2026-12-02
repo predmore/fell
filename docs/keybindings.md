@@ -45,6 +45,8 @@ See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor c
 | Next search hit | `n` |
 | Previous search hit | `N` |
 
+While editing, type `is:`, `priority:`, or `category:` to see matching values. Use Up and Down to cycle through them and `Tab` to complete the selected value.
+
 ## Reading
 
 | Action | Keys |

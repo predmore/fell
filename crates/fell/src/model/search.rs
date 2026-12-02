@@ -156,7 +156,7 @@ impl SearchReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionField {
     Mailbox(SearchField),
-    Flag(&'static str),
+    Values(&'static [&'static str]),
 }
 
 impl CompletionField {
@@ -212,8 +212,10 @@ pub fn completion(query: &str, caret: usize) -> Option<Completion<'_>> {
         "label" => CompletionField::Mailbox(SearchField::Label),
         "from" => CompletionField::Mailbox(SearchField::Sender),
         "to" => CompletionField::Mailbox(SearchField::Recipient),
-        "has" => CompletionField::Flag("attachment"),
-        "is" => CompletionField::Flag("unread"),
+        "has" => CompletionField::Values(&["attachment"]),
+        key @ ("is" | "priority" | "category") => {
+            CompletionField::Values(fell_core::search::operator_values(key))
+        }
         _ => return None,
     };
     let value_start = start + key.len() + 1;

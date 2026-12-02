@@ -1403,10 +1403,14 @@ fn search_suggestions(
         CompletionField::Mailbox(field) => store
             .search_suggestions(account, field, prefix, SUGGESTION_LIMIT)
             .unwrap_or_default(),
-        CompletionField::Flag(flag) if flag.starts_with(&prefix.to_ascii_lowercase()) => {
-            vec![flag.to_owned()]
+        CompletionField::Values(values) => {
+            let prefix = prefix.to_ascii_lowercase();
+            values
+                .iter()
+                .filter(|value| value.starts_with(&prefix))
+                .map(|value| (*value).to_owned())
+                .collect()
         }
-        CompletionField::Flag(_) => Vec::new(),
     }
     .into_iter()
     .filter(|value| !value.eq_ignore_ascii_case(prefix))
@@ -2709,6 +2713,31 @@ fn old_correspondent_rows_cannot_accept_during_or_after_a_new_query() {
     view.completion_pending = false;
     assert!(!view.correspondent_rows_current(shown));
     assert!(view.correspondent_rows_current(latest));
+}
+
+#[test]
+fn triage_search_completion_uses_the_current_operator_and_prefix() {
+    let store = Store::open_in_memory().unwrap();
+    let account = AccountId("fixture".into());
+    let excluded = HashSet::new();
+    for (query, expected) in [
+        ("is:", &["unread", "needs-reply"][..]),
+        ("invoice is:ne", &["needs-reply"][..]),
+        ("priority:U", &["urgent"][..]),
+        ("category:no", &["notifications"][..]),
+        ("category:finance", &[][..]),
+    ] {
+        let active = crate::model::search::completion(query, query.len()).unwrap();
+        let values: Vec<_> =
+            search_suggestions(&store, &account, active.field, active.prefix, &excluded)
+                .into_iter()
+                .map(|suggestion| match suggestion {
+                    Suggestion::Value(value) => value,
+                    Suggestion::Correspondent(_) => panic!("expected a fixed operator value"),
+                })
+                .collect();
+        assert_eq!(values, expected, "{query}");
+    }
 }
 
 #[test]
