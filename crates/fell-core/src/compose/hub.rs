@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
+use std::ops::Range;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path};
@@ -17,12 +18,43 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::persist::SEND_IN_PROGRESS;
-use super::session::{DraftSession, SendLock};
+use super::session::{DraftFrame, DraftSession, SendLock};
 use super::workspace::{self, draft_socket_path};
 use crate::AccountId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HubEvent;
+
+/// The body text and exact byte range an open editor offered for assistance.
+/// Only Fell holds this scope. A harness returns replacement text.
+pub struct DraftBodyEdit {
+    id: String,
+    account: AccountId,
+    frame: DraftFrame,
+    shown_at: Instant,
+    range: Range<usize>,
+    text: String,
+}
+
+impl DraftBodyEdit {
+    pub fn account(&self) -> &AccountId {
+        &self.account
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DraftBodyEditError {
+    #[error("The draft changed or closed. Try again from Compose.")]
+    DraftChanged,
+    #[error("The draft body selection is no longer valid.")]
+    InvalidSelection,
+    #[error("The edit would change the draft’s inline images.")]
+    InlineImagesChanged,
+}
 
 /// The draft socket and the lock that makes this process its only server.
 pub struct HubListener {
@@ -431,6 +463,80 @@ impl DraftHub {
             self.emit();
         }
         Some(value)
+    }
+
+    /// Capture a range from the current Compose frame. `None` selects the
+    /// entire body. An empty range selects an insertion point.
+    pub fn capture_body_edit(
+        &self,
+        id: &str,
+        frame: &DraftFrame,
+        range: Option<Range<usize>>,
+    ) -> Result<DraftBodyEdit, DraftBodyEditError> {
+        self.with_session(id, |session| {
+            let shown_at = self.shown.lock().expect("shown");
+            let Some((_, opened_at)) = shown_at.as_ref().filter(|(current, _)| current == id)
+            else {
+                return Err(DraftBodyEditError::DraftChanged);
+            };
+            if !session.is_open()
+                || session.send_lock().is_some()
+                || !session.frame_is_current(frame)
+            {
+                return Err(DraftBodyEditError::DraftChanged);
+            }
+            let body = session.body();
+            let range = range.unwrap_or(0..body.len());
+            let text = body
+                .get(range.clone())
+                .ok_or(DraftBodyEditError::InvalidSelection)?;
+            Ok(DraftBodyEdit {
+                id: id.to_string(),
+                account: session.account_id().clone(),
+                frame: frame.clone(),
+                shown_at: *opened_at,
+                range,
+                text: text.to_string(),
+            })
+        })
+        .ok_or(DraftBodyEditError::DraftChanged)?
+    }
+
+    /// Apply the validated text through the regular agent body edit and undo
+    /// path. Revision checking and mutation share the same session lock.
+    pub fn apply_body_edit(
+        &self,
+        edit: DraftBodyEdit,
+        replacement: &str,
+    ) -> Result<bool, DraftBodyEditError> {
+        self.with_session(&edit.id, |session| {
+            let shown_at = self.shown.lock().expect("shown");
+            if !shown_at
+                .as_ref()
+                .is_some_and(|(id, opened_at)| id == &edit.id && *opened_at == edit.shown_at)
+                || !session.is_open()
+                || session.send_lock().is_some()
+                || !session.frame_is_current(&edit.frame)
+            {
+                return Err(DraftBodyEditError::DraftChanged);
+            }
+            let mut body = session.body().to_string();
+            body.replace_range(edit.range, replacement);
+            if super::inline_image_paths(&body) != super::inline_image_paths(session.body()) {
+                return Err(DraftBodyEditError::InlineImagesChanged);
+            }
+            // The workspace format supplies a final newline. An edit that
+            // only changes that newline has no review hunk in that format.
+            if super::frontmatter::write_draft(session.fields(), &body) == session.serialize() {
+                return Ok(false);
+            }
+            session
+                .replace_body(&body)
+                .map_err(|_| DraftBodyEditError::DraftChanged)?;
+            let _ = session.flush();
+            Ok(true)
+        })
+        .ok_or(DraftBodyEditError::DraftChanged)?
     }
 
     pub fn confirm_synced_sends(&self, account: &crate::AccountId, ids: &[String]) {
@@ -1444,6 +1550,131 @@ mod tests {
         request["draft_id"] = json!("d1");
         request["agent"] = json!("agent:bot");
         serde_json::from_str(&hub.handle_line(&request.to_string())).unwrap()
+    }
+
+    fn show_d1(hub: &DraftHub) -> DraftFrame {
+        assert!(hub.show("d1"));
+        hub.note_shown("d1");
+        hub.with_session("d1", |session| session.snapshot().frame)
+            .unwrap()
+    }
+
+    #[test]
+    fn assisted_edit_uses_the_exact_body_selection_and_is_reviewable() {
+        let (_temp, hub) = hub_with_d1();
+        let body = "café café\n";
+        let fields = hub
+            .with_session("d1", |session| {
+                session.set_body_from_user(body.into());
+                session.fields().clone()
+            })
+            .unwrap();
+        let frame = show_d1(&hub);
+        assert!(matches!(
+            hub.capture_body_edit("d1", &frame, Some(4..5)),
+            Err(DraftBodyEditError::InvalidSelection)
+        ));
+        let edit = hub.capture_body_edit("d1", &frame, Some(6..11)).unwrap();
+        assert_eq!(edit.account(), &AccountId("a".into()));
+        assert_eq!(edit.text(), "café");
+        assert!(hub.apply_body_edit(edit, "tea").unwrap());
+
+        hub.with_session("d1", |session| {
+            let snap = session.snapshot();
+            assert_eq!(session.fields(), &fields);
+            assert_eq!(snap.body, "café tea\n");
+            assert!(snap.send_requested_by.is_none());
+            assert_eq!(snap.unreviewed, 1);
+            assert_eq!(snap.hunks[0].kind, super::super::HunkKind::Body);
+            assert!(session.undo());
+            assert_eq!(session.body(), body);
+            assert_eq!(session.snapshot().unreviewed, 0);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn assisted_edit_keeps_headers_and_inline_files_out_of_its_scope() {
+        let (_temp, hub) = hub_with_d1();
+        let body = "alpha\n\n![Chart](chart.png)\n";
+        hub.with_session("d1", |session| session.set_body_from_user(body.into()));
+        let frame = show_d1(&hub);
+        for replacement in [
+            "alpha\n",
+            "alpha\n![Chart](different.png)\n",
+            "```\n![Chart](chart.png)\n```\n",
+            "![Chart](chart.png)\n![New](extra.png)\n",
+        ] {
+            let edit = hub.capture_body_edit("d1", &frame, None).unwrap();
+            assert_eq!(
+                hub.apply_body_edit(edit, replacement),
+                Err(DraftBodyEditError::InlineImagesChanged)
+            );
+        }
+        let fields = hub
+            .with_session("d1", |session| {
+                assert_eq!(session.body(), body);
+                assert!(session.frame_is_current(&frame));
+                assert_eq!(session.snapshot().unreviewed, 0);
+                session.fields().clone()
+            })
+            .unwrap();
+        let edit = hub.capture_body_edit("d1", &frame, Some(0..5)).unwrap();
+        let injected = "---\nto: [other@example.test]\nbcc: [hidden@example.test]\nsubject: Changed\nattachments: [secret.pdf]\n---";
+        assert!(hub.apply_body_edit(edit, injected).unwrap());
+        hub.with_session("d1", |session| {
+            assert!(session.body().starts_with(injected));
+            assert_eq!(session.fields(), &fields);
+            let snap = session.snapshot();
+            assert_eq!(snap.unreviewed, 1);
+            assert!(session.reject_hunk(snap.hunks[0].id));
+            assert_eq!(session.body(), body);
+            assert_eq!(session.fields(), &fields);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn assisted_edit_refuses_a_changed_or_reopened_draft() {
+        let (_temp, hub) = hub_with_d1();
+        let frame = show_d1(&hub);
+        let edit = hub.capture_body_edit("d1", &frame, None).unwrap();
+        hub.with_session("d1", |session| {
+            session.set_body_from_user("new typing\n".into())
+        });
+        assert_eq!(
+            hub.apply_body_edit(edit, "discard the typing"),
+            Err(DraftBodyEditError::DraftChanged)
+        );
+        let frame = show_d1(&hub);
+        let edit = hub.capture_body_edit("d1", &frame, None).unwrap();
+        hub.note_hidden("d1");
+        show_d1(&hub);
+        assert_eq!(
+            hub.apply_body_edit(edit, "replace the reopened draft"),
+            Err(DraftBodyEditError::DraftChanged)
+        );
+        hub.with_session("d1", |session| {
+            assert_eq!(session.body(), "new typing\n");
+            assert_eq!(session.snapshot().unreviewed, 0);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn assisted_edit_can_insert_and_ignores_a_serialized_noop() {
+        let (_temp, hub) = hub_with_d1();
+        let frame = show_d1(&hub);
+        let edit = hub.capture_body_edit("d1", &frame, None).unwrap();
+        assert!(!hub.apply_body_edit(edit, "alpha").unwrap());
+        let edit = hub.capture_body_edit("d1", &frame, Some(6..6)).unwrap();
+        assert!(edit.text().is_empty());
+        assert!(hub.apply_body_edit(edit, "beta").unwrap());
+        hub.with_session("d1", |session| {
+            assert_eq!(session.body(), "alpha\nbeta");
+            assert_eq!(session.snapshot().unreviewed, 1);
+        })
+        .unwrap();
     }
 
     #[test]
