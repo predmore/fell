@@ -1163,7 +1163,7 @@ fn display_may_reveal(value: &str) -> Option<bool> {
     for word in std::iter::once(first).chain(words) {
         match word {
             "block" | "inline" | "run-in" if !outside => outside = true,
-            "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" | "math"
+            "flow" | "flow-root" | "table" | "flex" | "grid" | "grid-lanes" | "ruby" | "math"
                 if inside.is_none() =>
             {
                 inside = Some(word);
@@ -1201,12 +1201,14 @@ fn keyword_may_reveal(property: &str, value: &str) -> Option<bool> {
             | "contents"
             | "flex"
             | "grid"
+            | "grid-lanes"
             | "table"
             | "ruby"
             | "math"
             | "inline-block"
             | "inline-flex"
             | "inline-grid"
+            | "inline-grid-lanes"
             | "inline-table"
             | "table-caption"
             | "table-cell"

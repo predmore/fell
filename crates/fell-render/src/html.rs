@@ -3369,6 +3369,8 @@ mod tests {
             ".bad-function {display:none; display:bogus(foo)!important}",
             ".bad-list {display:none; display:inline flex list-item!important}",
             ".list {display:list-item inline flow-root}",
+            ".lanes {display:inline grid-lanes}",
+            ".inline-lanes {display:inline-grid-lanes}",
             ".variable {display:var(--layout)}",
             ".collapsed {visibility:collapse}",
             ".forced {visibility:force-hidden}",
@@ -3378,6 +3380,8 @@ mod tests {
             "<div class=bad-function style='display:none'>Hide invalid function</div>",
             "<div class=bad-list style='display:none'>Hide invalid list</div>",
             "<div class=list style='display:none'>Keep list display</div>",
+            "<div class=lanes style='display:none'>Keep grid lanes</div>",
+            "<div class=inline-lanes style='display:none'>Keep inline grid lanes</div>",
             "<div class=variable style='display:none'>Keep variable display</div>",
             "<div class=collapsed style='visibility:hidden'>Hide collapsed box",
             "<span style='visibility:visible'>Keep visible child</span></div>",
@@ -3392,6 +3396,8 @@ mod tests {
             assert!(!output.contains("Hide"), "{output}");
             for label in [
                 "list display",
+                "grid lanes",
+                "inline grid lanes",
                 "variable display",
                 "visible child",
                 "visible row",
