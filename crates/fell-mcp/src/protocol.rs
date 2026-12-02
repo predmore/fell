@@ -856,6 +856,18 @@ mod tests {
         );
         assert_eq!(huge["result"]["isError"], true, "{huge}");
         assert!(tool_text(&huge).contains("cursor is not a page token"));
+
+        session
+            .store
+            .select_embedding_index(&session.account_id, None, None)
+            .unwrap();
+        let off = tool_json(&call(
+            &mut session,
+            "search",
+            json!({ "query": "invoice", "mode": "hybrid" }),
+        ));
+        assert_eq!(off["mode"], "keyword");
+        assert_eq!(off["hits"].as_array().unwrap().len(), 1);
     }
 
     #[test]

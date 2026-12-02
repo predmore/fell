@@ -27,7 +27,7 @@ pub mod context;
 pub(crate) mod copies;
 pub(crate) mod correspondents;
 mod dates;
-mod embedding_indexes;
+pub(crate) mod embedding_indexes;
 mod imap_namespace;
 pub(crate) mod inbox_arrivals;
 pub(crate) mod intents;
@@ -772,6 +772,7 @@ impl Store {
         crate::embed::ensure_embedding_schema(&conn)?;
         conn.execute_batch(embedding_indexes::SCHEMA)?;
         conn.execute_batch(embedding_indexes::SELECTION_SCHEMA)?;
+        embedding_indexes::ensure_search_log(&conn)?;
         // Summaries first: every write transaction refreshes them on commit,
         // including the one that installs the threading triggers. Then the
         // threading tables, which the version 3 upgrade below already reads.
@@ -2259,7 +2260,7 @@ impl Store {
         let snapshot = crate::search::semantic::Snapshot::begin(&self.conn)?;
         let results = if options.semantic {
             let mut semantic = self.semantic.borrow_mut();
-            let ready = semantic.ready(&self.conn);
+            let ready = semantic.ready(&self.conn, account_id);
             crate::search::reached(crate::search::Step::Refreshed);
             crate::search::execute(&self.conn, account_id, query, ready)?
         } else {
@@ -2317,9 +2318,26 @@ impl Store {
     }
 
     /// `true` when [`Store::search`] ranks with a local sentence model as
-    /// well as the words. Waits for the model to load when it has not yet.
+    /// well as the words for the mailbox's account. Waits for the model to
+    /// load when it has not yet.
     pub fn semantic_search_active(&self) -> bool {
-        self.semantic.borrow_mut().ready(&self.conn).is_some()
+        let Ok(Some(account)) = crate::search::semantic::mailbox_account(&self.conn) else {
+            return false;
+        };
+        self.semantic_search_active_for(&account)
+    }
+
+    /// Whether the account has a ready semantic index and matching query model.
+    pub fn semantic_search_active_for(&self, account: &AccountId) -> bool {
+        let Ok(snapshot) = crate::search::semantic::Snapshot::begin(&self.conn) else {
+            return false;
+        };
+        let active = self
+            .semantic
+            .borrow_mut()
+            .ready(&self.conn, account)
+            .is_some();
+        snapshot.commit().is_ok() && active
     }
 
     /// Connection for [`crate::actions`]. The UI does not call this.

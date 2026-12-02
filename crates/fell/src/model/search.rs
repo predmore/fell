@@ -1058,6 +1058,7 @@ mod tests {
             Ok(fell_core::SearchResults {
                 hits,
                 did_you_mean: correction.map(str::to_owned),
+                mode: fell_core::SearchMode::Keyword,
             }),
             HashMap::new(),
             locations,

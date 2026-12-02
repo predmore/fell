@@ -9,10 +9,10 @@
 //! plus 4 for a MiniLM row, so about 39 MB at 100k messages). A query is a
 //! brute-force dot product over the rows of one account. The matrix is loaded
 //! once per store, in one read transaction, and then follows the index
-//! through `embedding_changes`: every write to `message_embeddings` appends
-//! the message's key there (a trigger), whichever process the indexer runs
-//! in. Each search reads the entries past the last one it applied. A search
-//! that fell behind further than the log keeps loads the matrix again.
+//! through `embedding_changes`: database triggers log legacy and keyed
+//! embedding writes in any process. Each search reads the entries past the
+//! last one it applied and refreshes only from the matrix's own source. A
+//! search that falls further behind reloads the matrix.
 //!
 //! Everything here reads. In WAL mode a read never waits for a writer, so
 //! search does not block on the indexer or sync.
@@ -24,10 +24,11 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, params};
 
-use crate::Result;
 use crate::embed::{CHANGES_KEPT, EmbedderId, EmbedderSource, SendEmbedder};
+use crate::store::embedding_indexes::{SearchSelection, search_selection};
+use crate::{AccountId, ProviderKind, Result};
 
 /// Cosine similarity below which a message is not related to the query.
 /// Unrelated mail scores about 0 to 0.2 with all-MiniLM-L6-v2.
@@ -52,17 +53,22 @@ enum State {
     Unstarted,
     /// Loading on a background thread.
     Warming(JoinHandle<State>),
-    Ready(Box<Ready>),
+    Loaded(Box<Loaded>),
     /// No model is installed, or the installed one is the placeholder.
     Off,
     /// The files are there but did not load. Tried again after [`RETRY_LOAD`].
     Failed(Instant),
 }
 
-/// What a search needs: the query model and the matrix of its vectors.
-pub(crate) struct Ready {
+struct Loaded {
     embedder: SendEmbedder,
-    pub(crate) index: VectorIndex,
+    index: Option<VectorIndex>,
+}
+
+/// What a search needs: the query model and the matrix of its vectors.
+pub(crate) struct Ready<'a> {
+    embedder: &'a dyn crate::BodyEmbedder,
+    pub(crate) index: &'a VectorIndex,
 }
 
 impl Semantic {
@@ -97,7 +103,7 @@ impl Semantic {
         let spawned = std::thread::Builder::new()
             .name("fell-search-warm".into())
             .spawn(move || match open_reader(&path) {
-                Ok(conn) => load(&source, &conn),
+                Ok(conn) => warm(&source, &conn).unwrap_or(State::Unstarted),
                 Err(_) => State::Unstarted,
             });
         if let Ok(handle) = spawned {
@@ -108,7 +114,16 @@ impl Semantic {
     /// The loaded model and matrix, brought up to date with the index, or
     /// `None` when search should be keyword only. Loads on this thread when
     /// no warm-up ran, and waits for one that is still running.
-    pub(crate) fn ready(&mut self, conn: &Connection) -> Option<&mut Ready> {
+    pub(crate) fn ready(&mut self, conn: &Connection, account: &AccountId) -> Option<Ready<'_>> {
+        let selection = search_selection(conn, account).ok()?;
+        if matches!(selection, SearchSelection::Off) {
+            match &mut self.state {
+                State::Loaded(loaded) => loaded.index = None,
+                State::Warming(_) => self.state = State::Unstarted,
+                _ => {}
+            }
+            return None;
+        }
         loop {
             match std::mem::replace(&mut self.state, State::Off) {
                 State::Off => return None,
@@ -116,25 +131,29 @@ impl Semantic {
                     self.state = State::Failed(at);
                     return None;
                 }
-                State::Failed(_) | State::Unstarted => self.state = load(&self.source, conn),
+                State::Failed(_) | State::Unstarted => self.state = load_model(&self.source),
                 State::Warming(handle) => {
                     self.state = handle
                         .join()
                         .unwrap_or_else(|_| State::Failed(Instant::now()));
                 }
-                State::Ready(ready) => {
-                    self.state = State::Ready(ready);
+                State::Loaded(loaded) => {
+                    self.state = State::Loaded(loaded);
                     break;
                 }
             }
         }
-        let State::Ready(ready) = &mut self.state else {
+        let State::Loaded(loaded) = &mut self.state else {
             return None;
         };
-        // A failed read leaves the matrix as it was. The next search retries,
-        // and this one is keyword only rather than an error.
-        ready.index.refresh(conn).ok()?;
-        Some(ready)
+        // A failed index read leaves search keyword only. The next call
+        // retries without advancing the change-log cursor.
+        let index = loaded.index_for(conn, account, selection).ok()??;
+        index.refresh(conn).ok()?;
+        Some(Ready {
+            embedder: loaded.embedder.as_ref(),
+            index: loaded.index.as_ref()?,
+        })
     }
 }
 
@@ -143,14 +162,17 @@ impl Semantic {
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn use_embedder(&mut self, embedder: SendEmbedder, conn: &Connection) -> Result<()> {
         let index = VectorIndex::load(conn, embedder.id(), embedder.dims())?;
-        self.state = State::Ready(Box::new(Ready { embedder, index }));
+        self.state = State::Loaded(Box::new(Loaded {
+            embedder,
+            index: Some(index),
+        }));
         Ok(())
     }
 
     /// Tests: rows, matrix bytes, and key bytes of the loaded matrix.
     #[cfg(test)]
     pub(crate) fn sizes(&mut self, conn: &Connection) -> Option<(usize, usize, usize)> {
-        let ready = self.ready(conn)?;
+        let ready = self.ready(conn, &mailbox_account(conn).ok()??)?;
         Some((
             ready.index.len(),
             ready.index.matrix_bytes(),
@@ -168,19 +190,79 @@ pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn load(source: &EmbedderSource, conn: &Connection) -> State {
-    let embedder = match source.load_semantic() {
-        Ok(Some(embedder)) => embedder,
-        Ok(None) => return State::Off,
-        Err(_) => return State::Failed(Instant::now()),
+pub(crate) fn mailbox_account(conn: &Connection) -> Result<Option<AccountId>> {
+    Ok(conn
+        .query_row("SELECT id FROM accounts ORDER BY id LIMIT 1", [], |row| {
+            row.get(0).map(AccountId)
+        })
+        .optional()?)
+}
+
+fn warm(source: &EmbedderSource, conn: &Connection) -> Result<State> {
+    let snapshot = Snapshot::begin(conn)?;
+    let Some(account) = mailbox_account(conn)? else {
+        return Ok(State::Unstarted);
     };
-    match VectorIndex::load(conn, embedder.id(), embedder.dims()) {
-        Ok(index) => State::Ready(Box::new(Ready { embedder, index })),
+    let selection = search_selection(conn, &account)?;
+    if matches!(selection, SearchSelection::Off) {
+        return Ok(State::Unstarted);
+    }
+    let mut state = load_model(source);
+    if let State::Loaded(loaded) = &mut state {
+        loaded.index_for(conn, &account, selection)?;
+    }
+    snapshot.commit()?;
+    Ok(state)
+}
+
+fn load_model(source: &EmbedderSource) -> State {
+    match source.load_semantic() {
+        Ok(Some(embedder)) => State::Loaded(Box::new(Loaded {
+            embedder,
+            index: None,
+        })),
+        Ok(None) => State::Off,
         Err(_) => State::Failed(Instant::now()),
     }
 }
 
-impl Ready {
+impl Loaded {
+    fn index_for(
+        &mut self,
+        conn: &Connection,
+        account: &AccountId,
+        selection: SearchSelection,
+    ) -> Result<Option<&mut VectorIndex>> {
+        let id = self.embedder.id();
+        let dims = self.embedder.dims();
+        let source = match selection {
+            SearchSelection::Legacy => VectorSource::Legacy(id),
+            SearchSelection::Active(index_id, provider)
+                if provider.kind == ProviderKind::Local
+                    && provider.model == id.model
+                    && provider.revision == id.version
+                    && provider.dims == dims =>
+            {
+                VectorSource::Keyed(index_id, account.clone())
+            }
+            _ => {
+                self.index = None;
+                return Ok(None);
+            }
+        };
+        if self
+            .index
+            .as_ref()
+            .is_none_or(|index| index.source != source)
+        {
+            self.index = None;
+            self.index = Some(VectorIndex::load_from(conn, source, dims)?);
+        }
+        Ok(self.index.as_mut())
+    }
+}
+
+impl Ready<'_> {
     /// The query's vector, or `None` when the model gave none (an error, or
     /// text with no word pieces).
     pub(crate) fn embed_query(&self, text: &str) -> Option<Vec<f32>> {
@@ -212,9 +294,26 @@ impl<'conn> Snapshot<'conn> {
     }
 }
 
-/// Every stored vector of one model, as int8 rows.
+#[derive(Clone, PartialEq, Eq)]
+enum VectorSource {
+    Legacy(EmbedderId),
+    Keyed(i64, AccountId),
+}
+
+impl VectorSource {
+    /// Legacy queries bind model and version. Keyed queries bind the
+    /// numeric key and account instead. Both bind dimensions next.
+    fn bindings(&self) -> [&dyn ToSql; 2] {
+        match self {
+            Self::Legacy(id) => [&id.model, &id.version],
+            Self::Keyed(id, account) => [id, &account.0],
+        }
+    }
+}
+
+/// Every stored vector of one index, as int8 rows.
 pub(crate) struct VectorIndex {
-    id: EmbedderId,
+    source: VectorSource,
     dims: usize,
     /// The last `embedding_changes` entry applied.
     seen: i64,
@@ -235,16 +334,18 @@ impl VectorIndex {
     /// Every row `id` stored with `dims` values, read in one snapshot: the
     /// caller's transaction when it is in one, else its own. An embedder
     /// with no dimensions is an error.
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn load(conn: &Connection, id: EmbedderId, dims: usize) -> Result<Self> {
+        Self::load_from(conn, VectorSource::Legacy(id), dims)
+    }
+
+    fn load_from(conn: &Connection, source: VectorSource, dims: usize) -> Result<Self> {
         if dims == 0 {
-            return Err(crate::Error::Invalid(format!(
-                "embedder {} has no dimensions",
-                id.model
-            )));
+            return Err(crate::Error::Invalid("embedder has no dimensions".into()));
         }
         let tx = Snapshot::begin(conn)?;
         let mut index = Self {
-            id,
+            source,
             dims,
             seen: 0,
             codes: Vec::new(),
@@ -259,29 +360,34 @@ impl VectorIndex {
             [],
             |row| row.get(0),
         )?;
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM message_embeddings
-             WHERE model = ?1 AND model_version = ?2 AND dims = ?3",
-            params![id.model, id.version, index.dims_i64()],
-            |row| row.get(0),
-        )?;
+        let (count_sql, rows_sql) = match index.source {
+            VectorSource::Legacy(_) => (
+                "SELECT COUNT(*) FROM message_embeddings
+                 WHERE model = ?1 AND model_version = ?2 AND dims = ?3",
+                "SELECT account_id, message_id, vector FROM message_embeddings
+                 WHERE model = ?1 AND model_version = ?2 AND dims = ?3
+                   AND length(vector) = ?3 * 4",
+            ),
+            VectorSource::Keyed(_, _) => (
+                "SELECT COUNT(*) FROM embedding_index_passages
+                 WHERE index_id = ?1 AND ordinal = 0 AND dims = ?3",
+                "SELECT ?2, message_id, vector FROM embedding_index_passages
+                 WHERE index_id = ?1 AND ordinal = 0 AND dims = ?3",
+            ),
+        };
+        let [first, second] = index.source.bindings();
+        let count: i64 =
+            conn.query_row(count_sql, params![first, second, index.dims_i64()], |row| {
+                row.get(0)
+            })?;
         let count = usize::try_from(count).unwrap_or(0);
         index.codes.reserve_exact(count * dims);
         index.scales.reserve_exact(count);
         index.owners.reserve_exact(count);
         index.keys.reserve_exact(count);
         {
-            let mut stmt = conn.prepare(
-                "SELECT account_id, message_id, vector FROM message_embeddings
-                 WHERE model = ?1 AND model_version = ?2 AND dims = ?3
-                   AND length(vector) = ?4",
-            )?;
-            let mut rows = stmt.query(params![
-                id.model,
-                id.version,
-                index.dims_i64(),
-                index.dims_i64() * 4
-            ])?;
+            let mut stmt = conn.prepare(rows_sql)?;
+            let mut rows = stmt.query(params![first, second, index.dims_i64()])?;
             while let Some(row) = rows.next()? {
                 let account: String = row.get(0)?;
                 let message: String = row.get(1)?;
@@ -347,7 +453,7 @@ impl VectorIndex {
         let pruned = first.is_some_and(|first| first > self.seen + 1);
         if last < self.seen || pruned || last - self.seen > CHANGES_KEPT {
             drop(tx);
-            *self = Self::load(conn, self.id, self.dims)?;
+            *self = Self::load_from(conn, self.source.clone(), self.dims)?;
             return Ok(());
         }
         let mut keys = conn.prepare(
@@ -360,23 +466,24 @@ impl VectorIndex {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(keys);
-        let mut vector = conn.prepare(
-            "SELECT vector FROM message_embeddings
-             WHERE account_id = ?1 AND message_id = ?2
-               AND model = ?3 AND model_version = ?4 AND dims = ?5
-               AND length(vector) = ?6",
-        )?;
+        let sql = match self.source {
+            VectorSource::Legacy(_) => {
+                "SELECT vector FROM message_embeddings
+                 WHERE model = ?1 AND model_version = ?2 AND dims = ?3
+                   AND account_id = ?4 AND message_id = ?5 AND length(vector) = ?3 * 4"
+            }
+            VectorSource::Keyed(_, _) => {
+                "SELECT vector FROM embedding_index_passages
+                 WHERE index_id = ?1 AND ?2 = ?4 AND dims = ?3
+                   AND message_id = ?5 AND ordinal = 0"
+            }
+        };
+        let mut vector = conn.prepare(sql)?;
         for (account, message) in changed {
+            let [first, second] = self.source.bindings();
             let blob: Option<Vec<u8>> = vector
                 .query_row(
-                    params![
-                        account,
-                        message,
-                        self.id.model,
-                        self.id.version,
-                        self.dims_i64(),
-                        self.dims_i64() * 4
-                    ],
+                    params![first, second, self.dims_i64(), account, message],
                     |row| row.get(0),
                 )
                 .optional()?;

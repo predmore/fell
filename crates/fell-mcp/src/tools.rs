@@ -165,13 +165,14 @@ fn search(session: &Session, args: &Value) -> Result<Value, String> {
     let query = require_string(args, "query")?;
     let cursor = optional_string(args, "cursor")?;
     let hybrid = match optional_string(args, "mode")?.as_deref() {
-        None => session.store.semantic_search_active(),
         Some("keyword") => false,
-        Some("hybrid") => session.store.semantic_search_active(),
+        None | Some("hybrid") => session
+            .store
+            .semantic_search_active_for(&session.account_id),
         Some(_) => return Err("mode must be keyword or hybrid".into()),
     };
-    if hybrid {
-        return hybrid_search(session, &query, cursor.as_deref());
+    if hybrid && let Some(response) = hybrid_search(session, &query, cursor.as_deref())? {
+        return Ok(response);
     }
     let page = session
         .store
@@ -190,17 +191,24 @@ fn search(session: &Session, args: &Value) -> Result<Value, String> {
 }
 
 /// One page of the fused, per-thread ranking. Operators apply to both sides.
-fn hybrid_search(session: &Session, query: &str, cursor: Option<&str>) -> Result<Value, String> {
+fn hybrid_search(
+    session: &Session,
+    query: &str,
+    cursor: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let results = session
+        .store
+        .search(&session.account_id, query)
+        .map_err(store_error)?;
+    if results.mode == fell_core::SearchMode::Keyword {
+        return Ok(None);
+    }
     let offset = match cursor.map(str::trim).filter(|raw| !raw.is_empty()) {
         None => 0,
         Some(raw) => raw
             .parse::<usize>()
             .map_err(|_| "cursor is not a page token".to_string())?,
     };
-    let results = session
-        .store
-        .search(&session.account_id, query)
-        .map_err(store_error)?;
     let hits = results
         .hits
         .iter()
@@ -212,14 +220,14 @@ fn hybrid_search(session: &Session, query: &str, cursor: Option<&str>) -> Result
     let next = offset
         .checked_add(SEARCH_PAGE_ROWS)
         .ok_or_else(|| "cursor is not a page token".to_string())?;
-    Ok(json!({
+    Ok(Some(json!({
         "mode": "hybrid",
         "hits": hits,
         "next_cursor": (results.hits.len() > next).then(|| next.to_string()),
         // Set when the query as typed matched no word and these hits are
         // for this spelling correction instead, on both sides.
         "did_you_mean": results.did_you_mean,
-    }))
+    })))
 }
 
 fn hit_json(session: &Session, hit: &fell_core::SearchHit, related: Option<bool>) -> Value {

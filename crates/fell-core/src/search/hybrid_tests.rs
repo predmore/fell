@@ -487,6 +487,95 @@ fn hybrid(store: &Store, query: &str) -> SearchResults {
     store.search(&account_id(), query).unwrap()
 }
 
+#[test]
+fn search_reads_only_the_promoted_key_and_follows_its_changes() {
+    use crate::{EmbeddingIndexKey, EmbeddingInput, ProviderId, ProviderKind};
+
+    let _reset = EmbedderReset;
+    testing_embedder(Some(concepts));
+    let store = Store::open_in_memory().unwrap();
+    let message = mail("bill", "ada@vendor.test", "Invoice", "Payment due", 1);
+    fill(&store, std::slice::from_ref(&message));
+    index_with(&store, &Concepts);
+    let account = account_id();
+    let local = ProviderId {
+        kind: ProviderKind::Local,
+        model: Concepts.id().model.into(),
+        revision: Concepts.id().version.into(),
+        dims: Concepts.dims(),
+    };
+    let remote = ProviderId {
+        kind: ProviderKind::Remote,
+        dims: 2,
+        ..local.clone()
+    };
+    let local_key = EmbeddingIndexKey {
+        account: account.clone(),
+        provider: local.clone(),
+    };
+    let remote_key = EmbeddingIndexKey {
+        account: account.clone(),
+        provider: remote.clone(),
+    };
+    let message_id = &message.headers.message_id;
+    let save = |key, vectors: &[Vec<f32>]| {
+        assert!(
+            store
+                .replace_indexed_passages(
+                    key,
+                    message_id,
+                    EmbeddingInput {
+                        subject: "Invoice",
+                        body: "Payment due",
+                        hash: "test"
+                    },
+                    vectors,
+                )
+                .unwrap()
+        );
+    };
+    let search = || hybrid(&store, "money owed");
+
+    assert_eq!(ids(&search()), ["bill"]);
+    store
+        .select_embedding_index(&account, Some(&local), None)
+        .unwrap();
+    assert_eq!(search().mode, SearchMode::Keyword);
+    // The legacy vector still matches, but the promoted key does not.
+    save(&local_key, &[Concepts.embed("contractor").unwrap()]);
+    assert!(store.promote_embedding_index(&local_key).unwrap());
+    assert_eq!(search().mode, SearchMode::Hybrid);
+    assert!(search().hits.is_empty());
+    save(&local_key, &[Concepts.embed("payment").unwrap()]);
+    assert_eq!(ids(&search()), ["bill"]);
+
+    store
+        .select_embedding_index(&account, Some(&remote), Some(&local))
+        .unwrap();
+    save(&remote_key, &[vec![1.0, 0.0]]);
+    assert_eq!(ids(&search()), ["bill"]);
+    assert!(store.promote_embedding_index(&remote_key).unwrap());
+    // Only the local query model is available here.
+    assert_eq!(search().mode, SearchMode::Keyword);
+    assert!(search().hits.is_empty());
+
+    store
+        .select_embedding_index(&account, Some(&local), None)
+        .unwrap();
+    assert!(store.promote_embedding_index(&local_key).unwrap());
+    assert_eq!(ids(&search()), ["bill"]);
+    store.select_embedding_index(&account, None, None).unwrap();
+    save(&local_key, &[]);
+    store
+        .select_embedding_index(&account, Some(&local), None)
+        .unwrap();
+    assert!(store.promote_embedding_index(&local_key).unwrap());
+    assert!(search().hits.is_empty());
+    store.purge_embedding_index(&local_key).unwrap();
+    assert_eq!(search().mode, SearchMode::Keyword);
+    assert!(search().hits.is_empty());
+}
+
 fn recall_at_10(found: &[String], relevant: &[&str]) -> f64 {
     let top: Vec<&str> = found.iter().take(10).map(String::as_str).collect();
     let hit = relevant.iter().filter(|id| top.contains(id)).count();
@@ -579,7 +668,10 @@ fn operators_filter_the_semantic_side() {
     assert!(found("money owed before:2000-01-01").is_empty());
     assert!(found("money owed has:nothing").is_empty());
     // Operators alone have no words to embed: that is keyword search.
-    assert_eq!(hybrid(&store, "in:München"), keyword(&store, "in:München"));
+    assert_eq!(
+        hybrid(&store, "in:München").hits,
+        keyword(&store, "in:München").hits
+    );
     drop(reset);
 }
 

@@ -14,7 +14,60 @@ CREATE INDEX IF NOT EXISTS idx_embedding_selection_target
     ON embedding_index_selection(target_id);
 CREATE INDEX IF NOT EXISTS idx_embedding_selection_active
     ON embedding_index_selection(active_id);
+
+CREATE TABLE IF NOT EXISTS embedding_index_managed (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE
+) WITHOUT ROWID;
+
+INSERT OR IGNORE INTO embedding_index_managed (account_id)
+SELECT account_id FROM embedding_index_selection;
 "#;
+
+pub(crate) fn ensure_search_log(conn: &Connection) -> Result<()> {
+    // A passage replacement and its parent change commit together. Also log
+    // inactive writes in case a key is reactivated between two searches.
+    for (event, row) in [("INSERT", "new"), ("DELETE", "old")] {
+        let keep = crate::embed::CHANGES_KEPT;
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS embedding_index_logged_{event}
+             AFTER {event} ON embedding_index_messages
+             BEGIN
+                 INSERT INTO embedding_changes (account_id, message_id)
+                 VALUES ({row}.account_id, {row}.message_id);
+                 DELETE FROM embedding_changes WHERE seq <= last_insert_rowid() - {keep};
+             END;"
+        ))?;
+    }
+    Ok(())
+}
+
+pub(crate) enum SearchSelection {
+    Legacy,
+    Off,
+    Active(i64, ProviderId),
+}
+
+pub(crate) fn search_selection(conn: &Connection, account: &AccountId) -> Result<SearchSelection> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT k.provider_kind, k.model, k.dims, k.revision, k.id
+             FROM embedding_index_managed m
+             LEFT JOIN embedding_index_selection s ON s.account_id = m.account_id
+             LEFT JOIN embedding_index_keys k ON k.id = s.active_id AND k.account_id = m.account_id
+             WHERE m.account_id = ?1",
+        )?
+        .query_row([account.as_str()], |row| {
+            match row.get::<_, Option<i64>>(4)? {
+                Some(id) => Ok(SearchSelection::Active(
+                    id,
+                    read_key(row, account)?.provider,
+                )),
+                None => Ok(SearchSelection::Off),
+            }
+        })
+        .optional()?
+        .unwrap_or(SearchSelection::Legacy))
+}
 
 /// Progress for the selected provider. During a rebuild the active key may
 /// refer to an authorized previous provider. A build can keep filling its
@@ -38,14 +91,20 @@ impl Store {
         target: Option<&ProviderId>,
         authorized_active: Option<&ProviderId>,
     ) -> Result<()> {
+        let tx = immediate_transaction(&self.conn)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO embedding_index_managed (account_id)
+             SELECT id FROM accounts WHERE id = ?1",
+            [account.as_str()],
+        )?;
         let Some(target) = target else {
-            self.conn.execute(
+            tx.execute(
                 "DELETE FROM embedding_index_selection WHERE account_id = ?1",
                 [account.as_str()],
             )?;
+            tx.commit()?;
             return Ok(());
         };
-        let tx = immediate_transaction(&self.conn)?;
         let target = EmbeddingIndexKey {
             account: account.clone(),
             provider: target.clone(),
