@@ -2,10 +2,35 @@ use std::collections::HashMap;
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CornerEdges {
+    pub left: Pixels,
+    pub right: Pixels,
+}
+
+impl CornerEdges {
+    pub(super) fn at(leaf: &Leaf, offset: usize, saved: Option<Self>, window: &Window) -> Self {
+        let (left, right) = leaf.glyph_edges(offset, window);
+        saved.map_or(Self { left, right }, |saved| saved.shift(left))
+    }
+
+    pub(super) fn shift(self, x: Pixels) -> Self {
+        Self {
+            left: self.left + x,
+            right: self.right + x,
+        }
+    }
+
+    pub(super) fn center(self) -> Pixels {
+        (self.left + self.right) / 2.
+    }
+}
+
 pub(super) struct Block {
     anchor: TextPoint,
     head: TextPoint,
     to_end: bool,
+    edges: [Option<CornerEdges>; 2],
     geometry: Vec<LeafGeometry>,
     bounds: Bounds<Pixels>,
     rows: Vec<BlockRow>,
@@ -120,6 +145,7 @@ impl Block {
         self.anchor == selection.anchor.0
             && self.head == selection.head
             && self.to_end == selection.block_to_end
+            && self.edges == selection.block_edges
     }
 
     pub(super) fn update(
@@ -171,10 +197,10 @@ impl Block {
         } else {
             (a_top, a_top + first.line_height.max(last.line_height))
         };
-        let (a_left, a_right) = first.glyph_edges(anchor.1, window);
-        let (h_left, h_right) = last.glyph_edges(head.1, window);
-        let left = a_left.min(h_left);
-        let right = (!selection.block_to_end).then(|| a_right.max(h_right));
+        let a = CornerEdges::at(first, anchor.1, selection.block_edges[0], window);
+        let h = CornerEdges::at(last, head.1, selection.block_edges[1], window);
+        let left = a.left.min(h.left);
+        let right = (!selection.block_to_end).then(|| a.right.max(h.right));
         let mut geometry = Vec::new();
         let mut lines = Vec::new();
         let mut ranges = HashMap::new();
@@ -244,6 +270,7 @@ impl Block {
             anchor: selection.anchor.0.clone(),
             head: selection.head.clone(),
             to_end: selection.block_to_end,
+            edges: selection.block_edges,
             geometry,
             bounds: Bounds::from_corners(
                 point(left, top) - first.bounds.origin,
@@ -251,7 +278,7 @@ impl Block {
             ),
             rows,
             ranges,
-            head_on_right: h_left >= a_left,
+            head_on_right: h.left >= a.left,
         })
     }
 

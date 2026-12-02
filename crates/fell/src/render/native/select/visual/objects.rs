@@ -67,6 +67,7 @@ impl ReaderSelection {
             current.unit = if lines { Unit::Line } else { Unit::Char };
             current.inclusive = !lines;
             current.block_to_end = false;
+            current.block_edges = [None; 2];
         }
         if let Some(visual) = state.visual.as_mut() {
             // `ip` and `ap` select whole lines, and the others characters,

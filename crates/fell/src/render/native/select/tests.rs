@@ -837,6 +837,94 @@ fn a_missing_bracket_object_keeps_the_visual_block() {
 }
 
 #[test]
+fn swapping_block_corners_keeps_the_same_columns_in_proportional_text() {
+    let (_app, mut window, state) =
+        reader("<p>mmmm</p><p>iiiiiiiiiiiiiiii</p><p>iiiiiiiiiiiiiiii</p>");
+    start_block_at(&mut window, &state, 0);
+    moved(&mut window, &state, Move::Down, 1);
+    moved(&mut window, &state, Move::Right, 5);
+    redraw(&mut window);
+    let before = state.text().unwrap();
+    let head = || state.0.borrow().current.as_ref().unwrap().head.clone();
+    let original_head = head();
+
+    moved(&mut window, &state, Move::SwapCorners, 1);
+    redraw(&mut window);
+    assert_ne!(head(), original_head);
+    assert_eq!(state.text().as_deref(), Some(before.as_str()));
+    assert!(
+        state
+            .0
+            .borrow()
+            .current_block
+            .as_ref()
+            .is_some_and(|block| !block.head_on_right)
+    );
+
+    moved(&mut window, &state, Move::SwapCorners, 1);
+    redraw(&mut window);
+    assert_eq!(head(), original_head);
+    assert_eq!(state.text().as_deref(), Some(before.as_str()));
+
+    moved(&mut window, &state, Move::SwapCorners, 1);
+    moved(&mut window, &state, Move::Down, 1);
+    redraw(&mut window);
+    let last_line = before.lines().last().unwrap();
+    assert_eq!(
+        state.text().as_deref(),
+        Some(format!("{before}\n{last_line}").as_str())
+    );
+    moved(&mut window, &state, Move::Right, 1);
+    redraw(&mut window);
+    assert_eq!(state.text().unwrap().lines().last(), Some(&last_line[1..]));
+}
+
+#[test]
+fn a_proportional_corner_restores_its_edges_after_crossing_a_short_row() {
+    let receipt = "<p>mmmm</p><p>iiiiiiiiiiiiiiii</p><p>i</p><p>iiiiiiiiiiiiiiii</p>";
+    let copy_after = |steps: &[usize]| {
+        let (_app, mut window, state) = reader(receipt);
+        start_block_at(&mut window, &state, 0);
+        moved(&mut window, &state, Move::Down, 1);
+        moved(&mut window, &state, Move::Right, 5);
+        moved(&mut window, &state, Move::SwapCorners, 1);
+        let head_width = || {
+            let state = state.0.borrow();
+            let edges = state.current.as_ref().unwrap().block_edges[1]?;
+            Some(edges.right - edges.left)
+        };
+        let original = head_width();
+        assert!(original.is_some());
+        for &steps in steps {
+            moved(&mut window, &state, Move::Down, steps);
+        }
+        redraw(&mut window);
+        assert_eq!(head_width(), original);
+        state.text().unwrap()
+    };
+    assert_eq!(copy_after(&[1, 1]), copy_after(&[2]));
+}
+
+#[test]
+fn a_short_row_clamps_the_block_after_swapping_corners() {
+    let (_app, mut window, state) = reader("<pre>abcdefgh\nab\nabcdefgh</pre>");
+    start_block_at(&mut window, &state, 5);
+    moved(&mut window, &state, Move::Down, 2);
+    moved(&mut window, &state, Move::Left, 5);
+    moved(&mut window, &state, Move::SwapCorners, 1);
+    redraw(&mut window);
+    assert_eq!(state.text().as_deref(), Some("abcdef\nab\nabcdef"));
+
+    moved(&mut window, &state, Move::Up, 1);
+    redraw(&mut window);
+    assert_eq!(state.text().as_deref(), Some("ab\nab"));
+
+    moved(&mut window, &state, Move::Down, 1);
+    redraw(&mut window);
+    assert_eq!(state.text().as_deref(), Some("abcdef\nab\nabcdef"));
+}
+
+#[test]
 fn visual_block_swaps_corners_on_or_across_rows() {
     let (_app, mut window, state) = reader("<pre>abcde\nxy\n0123456</pre>");
     start_block_at(&mut window, &state, 1);
@@ -925,6 +1013,56 @@ fn visual_block_joins_wrapped_table_cell_lines_with_spaces() {
     let expected = format!("{note}\tXYZ\nClear\tXYZ");
     assert_eq!(state.text().as_deref(), Some(expected.as_str()));
     assert_eq!(state.reply_text().as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn visual_block_starts_inside_a_wrapped_cell_and_keeps_the_empty_field() {
+    let note = "rain snow wind hail fog ".repeat(8);
+    let (_app, mut window, state) = reader(&format!(
+        "<table><tr><td>{}</td><td></td><td>Head<br>Tail</td></tr>
+         <tr><td>Clear</td><td>48</td><td>XYZ</td></tr></table>",
+        note.trim_end()
+    ));
+    window.simulate_resize(gpui::size(px(360.), px(700.)));
+    redraw(&mut window);
+    let (start, rest) = {
+        let state = state.0.borrow();
+        let note = &state.leaves[0];
+        assert!(note.line_count() > 1);
+        let start = note.line_range(1).start;
+        assert!(start > 0);
+        (
+            start,
+            note.text[start..]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    };
+    place(&mut window, &state, 0, start);
+    state.set_visual_kind(VisualKind::Block);
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    redraw(&mut window);
+    let expected = format!("{rest}\t\tTail\nClear\t48\tXYZ");
+    assert_eq!(state.text().as_deref(), Some(expected.as_str()));
+    assert_eq!(state.reply_text().as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn visual_block_copies_prose_and_table_rows_in_reading_order() {
+    let (_app, mut window, state) = reader(concat!(
+        "<p>Before the table</p>",
+        "<table><tr><td>One</td><td>23</td></tr><tr><td>Two</td><td>42</td></tr></table>",
+        "<p>After the table</p>"
+    ));
+    assert!(state.start_visual_as("message", whole(), VisualStart::Block));
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    moved(&mut window, &state, Move::LineEnd, 1);
+    redraw(&mut window);
+    let expected = "Before the table\nOne\t23\nTwo\t42\nAfter the table";
+    assert_eq!(state.text().as_deref(), Some(expected));
+    assert_eq!(state.reply_text().as_deref(), Some(expected));
 }
 
 #[test]

@@ -38,6 +38,7 @@ pub(super) struct Visual {
     pub kind: VisualKind,
     /// The column `j` and `k` keep, set by the first of a run of them.
     pub goal_x: Option<Pixels>,
+    goal_edges: Option<CornerEdges>,
     /// With `goal_x`, the screen line within its source line `j` and `k`
     /// keep: together, Vim's column on a line that wraps.
     pub goal_row: Option<usize>,
@@ -50,11 +51,18 @@ pub(super) struct Visual {
     goal_from: Option<(super::LeafId, Pixels, Pixels, usize)>,
 }
 
+enum HeadColumn {
+    Glyph,
+    Keep,
+    Step,
+}
+
 impl Visual {
     pub(super) fn new(kind: VisualKind) -> Self {
         Self {
             kind,
             goal_x: None,
+            goal_edges: None,
             goal_row: None,
             line_end: false,
             goal_from: None,
@@ -500,7 +508,7 @@ impl ReaderSelection {
         // A motion that fails (nothing to move to) keeps the column, as in
         // Vim. One that names a column (`$`, `0`, `^`, `gg`, `G`) sets it
         // even where the head already is.
-        if head == start
+        let failed = head == start
             && matches!(
                 motion,
                 Move::Left
@@ -521,15 +529,20 @@ impl ReaderSelection {
                     | Move::RepeatFind { .. }
                     | Move::MatchBracket
                     | Move::Percent
-            )
-        {
+            );
+        if failed {
             state.visual = goal_before;
         }
-        let point = state.point(head.0, head.1);
+        let column = match motion {
+            _ if failed => HeadColumn::Keep,
+            Move::Down | Move::Up | Move::ScreenDown | Move::ScreenUp => HeadColumn::Keep,
+            Move::Left | Move::Right => HeadColumn::Step,
+            _ => HeadColumn::Glyph,
+        };
+        state.move_visual_head(head, column, window);
         let to_end =
             kind == VisualKind::Block && state.visual.is_some_and(|visual| visual.line_end);
         if let Some(current) = state.current.as_mut() {
-            current.head = point;
             current.block_to_end = to_end;
         }
         state.head_line()
@@ -561,6 +574,7 @@ impl ReaderSelection {
         let head = state.point(at, offset);
         if let Some(current) = state.current.as_mut() {
             current.head = head;
+            current.block_edges[1] = None;
             current.block_to_end = false;
         }
         state.head_line()
@@ -608,10 +622,7 @@ impl ReaderSelection {
             visual.goal_row = None;
         }
         let (at, offset) = state.page(distance, window)?;
-        let head = state.point(at, offset);
-        if let Some(current) = state.current.as_mut() {
-            current.head = head;
-        }
+        state.move_visual_head((at, offset), HeadColumn::Keep, window);
         Some((before, state.head_line()?))
     }
 
@@ -715,11 +726,15 @@ impl State {
         };
         visual.kind = kind;
         if let Some(current) = self.current.as_mut() {
-            current.unit = match kind {
+            let unit = match kind {
                 VisualKind::Char => Unit::Char,
                 VisualKind::Line => Unit::Line,
                 VisualKind::Block => Unit::Block,
             };
+            if unit != current.unit {
+                current.block_edges = [None; 2];
+            }
+            current.unit = unit;
             current.inclusive = kind != VisualKind::Line;
             current.block_to_end = kind == VisualKind::Block && visual.line_end;
         }
@@ -885,6 +900,7 @@ impl State {
                 unit: Unit::Char,
                 inclusive: true,
                 block_to_end: false,
+                block_edges: [None; 2],
             });
             self.visual = Some(Visual::new(VisualKind::Char));
             return true;
@@ -944,6 +960,7 @@ impl State {
             unit: Unit::Char,
             inclusive: true,
             block_to_end: false,
+            block_edges: [None; 2],
         });
         self.visual = Some(Visual::new(VisualKind::Char));
         true
@@ -1346,35 +1363,72 @@ impl State {
 
     fn swap_ends(&mut self, same_row: bool, window: &Window) -> Option<()> {
         let current = self.current.as_ref()?;
-        let (anchor, head) = if same_row {
+        let (anchor, head, block_edges) = if same_row {
             let anchor = self.resolve(&current.anchor.0)?;
             let head = self.resolve(&current.head)?;
-            (
-                self.block_corner(anchor, head, window)?,
-                self.block_corner(head, anchor, window)?,
-            )
+            let [anchor_edges, head_edges] = current.block_edges;
+            let anchor_edges =
+                CornerEdges::at(&self.leaves[anchor.0], anchor.1, anchor_edges, window);
+            let head_edges = CornerEdges::at(&self.leaves[head.0], head.1, head_edges, window);
+            let (anchor, a) = self.block_corner(anchor, head_edges, window)?;
+            let (head, h) = self.block_corner(head, anchor_edges, window)?;
+            (anchor, head, [Some(a), Some(h)])
         } else {
-            (current.head.clone(), current.anchor.0.clone())
+            (
+                current.head.clone(),
+                current.anchor.0.clone(),
+                [current.block_edges[1], current.block_edges[0]],
+            )
         };
         let current = self.current.as_mut()?;
         current.head = head;
         current.anchor = (anchor.clone(), anchor);
         current.block_to_end = false;
+        current.block_edges = block_edges;
         Some(())
     }
 
     fn block_corner(
         &self,
         (at, offset): (usize, usize),
-        from: (usize, usize),
+        edges: CornerEdges,
         window: &Window,
-    ) -> Option<TextPoint> {
+    ) -> Option<(TextPoint, CornerEdges)> {
         let row = &self.leaves[at];
-        let (left, right) = self.leaves[from.0].glyph_edges(from.1, window);
-        let x = (left + right) / 2.;
         let y = row.bounds.top() + row.line_height * (row.line_of(offset).0 as f32 + 0.5);
-        let (at, hit) = self.hit(point(x, y), row.group.as_ref(), true, window)?;
-        Some(self.point(at, hit.under))
+        let (at, hit) = self.hit(point(edges.center(), y), row.group.as_ref(), true, window)?;
+        let left = self.leaves[at].glyph_edges(hit.under, window).0;
+        Some((self.point(at, hit.under), edges.shift(-left)))
+    }
+
+    fn move_visual_head(
+        &mut self,
+        (at, offset): (usize, usize),
+        column: HeadColumn,
+        window: &Window,
+    ) {
+        let head = self.point(at, offset);
+        if let Some(selection) = self.current.as_mut() {
+            selection.block_edges[1] = match column {
+                HeadColumn::Glyph => None,
+                // The edges are relative to the head glyph, so moving it
+                // horizontally shifts the whole band by one glyph.
+                HeadColumn::Step => selection.block_edges[1],
+                HeadColumn::Keep if selection.head == head => selection.block_edges[1],
+                HeadColumn::Keep => self
+                    .visual
+                    .and_then(|visual| visual.goal_x.and(visual.goal_edges))
+                    .and_then(|edges| {
+                        let (left, right) = self.leaves[at].glyph_edges(offset, window);
+                        // Clamp the drawn block on short rows and keep the
+                        // exact goal for a later row that reaches it.
+                        (left..=right)
+                            .contains(&edges.center())
+                            .then(|| edges.shift(-left))
+                    }),
+            };
+            selection.head = head;
+        }
     }
 
     pub(super) fn remember_visual(&mut self) {
@@ -1588,10 +1642,15 @@ impl State {
         match self.visual.and_then(|visual| visual.goal_x) {
             Some(goal) => goal,
             None => {
-                let (left, right) = self.leaves[at].glyph_edges(offset, window);
-                let x = (left + right) / 2.;
+                let saved = self
+                    .current
+                    .as_ref()
+                    .and_then(|selection| selection.block_edges[1]);
+                let edges = CornerEdges::at(&self.leaves[at], offset, saved, window);
+                let x = edges.center();
                 if let Some(visual) = self.visual.as_mut() {
                     visual.goal_x = Some(x);
+                    visual.goal_edges = saved.map(|_| edges);
                 }
                 self.keep_goal_from(at);
                 x
