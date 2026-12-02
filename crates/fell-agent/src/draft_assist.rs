@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::ai::{AiCancel, AiError, AiFeature, AiInputId, AiTaskOutput, AiTaskSpec};
 
@@ -170,7 +170,6 @@ impl DraftAssistOutput {
         if body.len() > MAX_TEXT_BYTES {
             return Err(AiError::InvalidOutput);
         }
-        let mut has_visible_text = false;
         body.retain(|ch| match ch {
             '\n' | '\t' => true,
             // These characters shape adjacent text or emoji.
@@ -201,11 +200,18 @@ impl DraftAssistOutput {
             {
                 false
             }
-            _ => {
-                // The Braille blank has no dots and isn't Unicode whitespace.
-                has_visible_text |= !ch.is_whitespace() && ch != '\u{2800}';
-                true
-            }
+            _ => true,
+        });
+        let has_visible_text = body.chars().any(|ch| {
+            // The Braille blank is a symbol with no dots.
+            ch != '\u{2800}'
+                && matches!(
+                    ch.general_category_group(),
+                    GeneralCategoryGroup::Letter
+                        | GeneralCategoryGroup::Number
+                        | GeneralCategoryGroup::Punctuation
+                        | GeneralCategoryGroup::Symbol
+                )
         });
         if !has_visible_text {
             return Err(AiError::InvalidOutput);
@@ -414,5 +420,27 @@ mod tests {
         );
         let body = DraftAssistOutput::parse(runner.run(task).unwrap()).unwrap();
         assert_eq!(body.into_body(), "Hello again");
+    }
+
+    #[test]
+    fn scripted_answers_require_more_than_combining_marks() {
+        let accented = "Cafe\u{0301}";
+        let runner = ScriptedRunner::new([
+            ScriptedResponse::json(json!({"body": "\u{200c}\u{0301}\u{0903}\u{20e3}"})),
+            ScriptedResponse::json(json!({"body": accented})),
+            ScriptedResponse::json(json!({"body": "?"})),
+        ]);
+        let task = spec(DraftAssistTask::Continue { text: "Hi" });
+        assert_eq!(
+            runner
+                .run(task.clone())
+                .and_then(DraftAssistOutput::parse)
+                .err(),
+            Some(AiError::InvalidOutput)
+        );
+        let body = DraftAssistOutput::parse(runner.run(task.clone()).unwrap()).unwrap();
+        assert_eq!(body.into_body(), accented);
+        let body = DraftAssistOutput::parse(runner.run(task).unwrap()).unwrap();
+        assert_eq!(body.into_body(), "?");
     }
 }
