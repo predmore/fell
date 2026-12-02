@@ -1082,7 +1082,6 @@ pub fn binding_key_label(key: KeyId, keymap: &Keymap) -> String {
 
 pub fn key_label(key: KeyId, leader_name: &str) -> String {
     match key {
-        KeyId::Char(ch) if ch.is_ascii_uppercase() => format!("⇧{ch}"),
         KeyId::Char(ch) => ch.to_string(),
         KeyId::Space => "space".into(),
         KeyId::Leader => leader_name.to_string(),
@@ -1109,7 +1108,7 @@ pub fn prefix_text(keys: &[KeyId], leader_name: &str) -> String {
 
 /// A key sequence as help, the palette and which-key write it. Vim's own
 /// two-key commands that start with `g` or `z` read as one chord (`gv`,
-/// `gg`, `g⇧E`), as Vim's documentation writes them. Leader and `ctrl-w`
+/// `gg`, `gE`), as Vim's documentation writes them. Leader and `ctrl-w`
 /// chords keep a space between keys, since they read as separate presses.
 pub fn sequence_text(keys: &[KeyId], label: impl Fn(KeyId) -> String) -> String {
     let chord = matches!(keys, [KeyId::Char('g' | 'z'), KeyId::Char(_)]);
@@ -1419,7 +1418,7 @@ mod tests {
                 ("s", "Copy subject", false),
                 ("l", "Copy link", false),
                 ("v", "Select text", false),
-                ("⇧V", "Select text by line", false),
+                ("V", "Select text by line", false),
                 ("b", "Select text by block", false),
             ]
         );
@@ -1484,6 +1483,13 @@ mod tests {
     }
 
     #[test]
+    fn vim_chords_keep_the_case_of_each_key() {
+        let chord = |key| prefix_text(&[KeyId::Char('g'), KeyId::Char(key)], "space");
+        assert_eq!(chord('e'), "ge");
+        assert_eq!(chord('E'), "gE");
+    }
+
+    #[test]
     fn c_composes_and_the_palette_says_so() {
         let keymap = Keymap::default();
         assert_eq!(
@@ -1505,7 +1511,7 @@ mod tests {
         let keymap = Keymap::default();
         for (key, binding, action, label) in [
             ('r', "r", Action::Reply, "Reply"),
-            ('R', "⇧R", Action::ReplyAll, "Reply all"),
+            ('R', "R", Action::ReplyAll, "Reply all"),
             ('f', "f", Action::Forward, "Forward"),
         ] {
             assert_eq!(
