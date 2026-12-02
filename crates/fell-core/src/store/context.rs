@@ -1,12 +1,18 @@
 //! An account-scoped, reproducible selection of mail for AI tasks.
 
-use rusqlite::params;
+use std::collections::HashSet;
+
+use rusqlite::{Connection, Row, params};
 use sha2::{Digest, Sha256};
 
-use crate::{AccountId, BodyState, Error, FolderRole, MessageId, Result, Store, ThreadId};
+use crate::message::decode_addresses;
+use crate::{
+    AccountId, BodyState, Error, FolderRole, FolderRoles, MessageId, Result, Store, ThreadId,
+};
 
 pub const DEFAULT_CONTEXT_TOKENS: usize = 12_000;
 pub const MAX_CONTEXT_TOKENS: usize = 32_000;
+pub const MAX_RELATED_CONTEXT_ITEMS: usize = 20;
 const MAX_CONTEXT_ITEMS: usize = 64;
 const MAX_PLAIN_INPUT_BYTES: usize = 64 * 1024;
 const CONTEXT_COLUMNS: &str = "m.message_id, m.from_email, m.date_unix, m.subject,
@@ -15,7 +21,7 @@ const CONTEXT_COLUMNS: &str = "m.message_id, m.from_email, m.date_unix, m.subjec
     EXISTS(SELECT 1 FROM message_bodies b
         WHERE b.account_id = m.account_id AND b.message_id = m.message_id
         AND b.html IS NOT NULL AND b.plain IS NULL),
-    m.folders";
+    m.folders, m.thread_id";
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContextOptions {
@@ -188,11 +194,12 @@ impl<'a> ContextBuilder<'a> {
         reply_to: Option<&MessageId>,
     ) -> Result<AiContext> {
         let snapshot = self.store.conn.unchecked_transaction()?;
-        let thread_size = snapshot.query_row(
-            "SELECT count(*) FROM messages WHERE account_id = ?1 AND thread_id = ?2",
+        let (thread_size, earliest): (i64, Option<i64>) = snapshot.query_row(
+            "SELECT count(*), min(nullif(date_unix, 0))
+             FROM messages WHERE account_id = ?1 AND thread_id = ?2",
             params![account.as_str(), thread.as_str()],
-            |row| row.get::<_, i64>(0),
-        )? as usize;
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         if thread_size == 0 {
             return Err(Error::UnknownThread);
         }
@@ -212,7 +219,7 @@ impl<'a> ContextBuilder<'a> {
             MAX_PLAIN_INPUT_BYTES as i64,
             target_id,
         ])?;
-        let mut target_row = target_rows.next()?;
+        let target_row = target_rows.next()?;
         if target_id.is_some() && target_row.is_none() {
             return Err(Error::ReplyTargetUnavailable);
         }
@@ -228,71 +235,203 @@ impl<'a> ContextBuilder<'a> {
             (MAX_CONTEXT_ITEMS - usize::from(target_id.is_some())) as i64,
             target_id,
         ])?;
-        let mut context = AiContext::default();
-        let mut remaining = options.budget_tokens.min(MAX_CONTEXT_TOKENS);
-        loop {
-            let row = match target_row.take() {
-                Some(row) => row,
-                None if remaining > 0 => match rows.next()? {
-                    Some(row) => row,
-                    None => break,
-                },
-                None => break,
-            };
-            let message_id = MessageId(row.get(0)?);
-            let subject: String = row.get(3)?;
-            let html_only: bool = row.get(6)?;
-            let html = if html_only {
-                super::bodies::read_body_text(&snapshot, account, message_id.as_str())?
-                    .and_then(|parts| parts.html)
-            } else {
-                None
-            };
-            let (body, is_html, mut truncated) = match html {
-                Some(html) => (html, true, false),
-                None => (row.get::<_, String>(4)?, false, row.get::<_, bool>(5)?),
-            };
-            let body_state = if body.is_empty() {
-                super::bodies::reader_states(&snapshot, account, message_id.as_str())?.0
-            } else {
-                BodyState::Stored
-            };
-            let paragraphs = if is_html {
-                // Stored parts already have a decompressed size limit. Parse
-                // the whole part so a long stylesheet or quote cannot hide
-                // a short, complete reply from the budget.
-                fell_render::authored_html_paragraphs(&body, &subject)
-            } else {
-                let body = &body[..body.floor_char_boundary(MAX_PLAIN_INPUT_BYTES)];
-                fell_render::authored_paragraphs(body, &subject)
-            };
-            let newest = context.items.is_empty();
-            let (text, clipped) = fit_paragraphs(&paragraphs, remaining, newest);
-            truncated |= clipped;
-            if text.is_empty() && truncated && !newest {
-                continue;
-            }
-            remaining -= text.len();
-            context.omitted.truncated += usize::from(truncated);
-            let folders = row.get::<_, String>(7)?;
-            let has_role = |role| folders.split('\u{1e}').any(|folder| roles.is(role, folder));
-            context.items.push(ContextItem {
-                citation_key: format!("m{}", context.items.len() + 1),
-                message_id,
-                thread_id: thread.clone(),
-                sender: row.get(1)?,
-                date_unix: row.get(2)?,
-                role: ContextRole::Thread,
-                reasons: vec![ContextReason::SameThread],
-                draft: has_role(FolderRole::Drafts) && !has_role(FolderRole::Sent),
-                body_state,
-                text,
-                truncated,
-            });
+        let mut reader = ContextRead {
+            conn: &snapshot,
+            account,
+            roles: &roles,
+            remaining: options.budget_tokens.min(MAX_CONTEXT_TOKENS),
+            context: AiContext::default(),
+        };
+        if let Some(row) = target_row {
+            reader.append(row, ContextRole::Thread, ContextReason::SameThread)?;
         }
-        context.omitted.thread = thread_size - context.items.len();
-        Ok(context)
+        while reader.has_room()
+            && let Some(row) = rows.next()?
+        {
+            reader.append(row, ContextRole::Thread, ContextReason::SameThread)?;
+        }
+        reader.context.omitted.thread = thread_size as usize - reader.context.items.len();
+        if options.include_related
+            && options.related_limit > 0
+            && reader.has_room()
+            && let Some(before) = earliest
+        {
+            reader.append_earlier(
+                thread,
+                before,
+                options.related_limit.min(MAX_RELATED_CONTEXT_ITEMS),
+            )?;
+        }
+        Ok(reader.context)
     }
+}
+
+struct ContextRead<'a> {
+    conn: &'a Connection,
+    account: &'a AccountId,
+    roles: &'a FolderRoles,
+    remaining: usize,
+    context: AiContext,
+}
+
+impl ContextRead<'_> {
+    fn has_room(&self) -> bool {
+        self.remaining > 0 && self.context.items.len() < MAX_CONTEXT_ITEMS
+    }
+
+    fn append(&mut self, row: &Row<'_>, role: ContextRole, reason: ContextReason) -> Result<()> {
+        let message_id = MessageId(row.get(0)?);
+        let subject: String = row.get(3)?;
+        let html = if row.get::<_, bool>(6)? {
+            super::bodies::read_body_text(self.conn, self.account, message_id.as_str())?
+                .and_then(|parts| parts.html)
+        } else {
+            None
+        };
+        let (body, is_html, mut truncated) = match html {
+            Some(html) => (html, true, false),
+            None => (row.get::<_, String>(4)?, false, row.get::<_, bool>(5)?),
+        };
+        let body_state = if body.is_empty() {
+            super::bodies::reader_states(self.conn, self.account, message_id.as_str())?.0
+        } else {
+            BodyState::Stored
+        };
+        let paragraphs = if is_html {
+            // Parse the stored part before budgeting its authored text.
+            fell_render::authored_html_paragraphs(&body, &subject)
+        } else {
+            let body = &body[..body.floor_char_boundary(MAX_PLAIN_INPUT_BYTES)];
+            fell_render::authored_paragraphs(body, &subject)
+        };
+        let newest = self.context.items.is_empty();
+        let (text, clipped) = fit_paragraphs(&paragraphs, self.remaining, newest);
+        truncated |= clipped;
+        if text.is_empty() && (role == ContextRole::Related || (truncated && !newest)) {
+            return Ok(());
+        }
+        self.remaining -= text.len();
+        self.context.omitted.truncated += usize::from(truncated);
+        let folders = row.get::<_, String>(7)?;
+        let has_role = |role| {
+            folders
+                .split('\u{1e}')
+                .any(|folder| self.roles.is(role, folder))
+        };
+        self.context.items.push(ContextItem {
+            citation_key: format!("m{}", self.context.items.len() + 1),
+            message_id,
+            thread_id: ThreadId(row.get(8)?),
+            sender: row.get(1)?,
+            date_unix: row.get(2)?,
+            role,
+            reasons: vec![reason],
+            draft: has_role(FolderRole::Drafts) && !has_role(FolderRole::Sent),
+            body_state,
+            text,
+            truncated,
+        });
+        Ok(())
+    }
+
+    fn thread_people(&self, thread: &ThreadId) -> Result<HashSet<String>> {
+        let address: String = self.conn.query_row(
+            "SELECT email FROM accounts WHERE id = ?1",
+            [self.account.as_str()],
+            |row| row.get(0),
+        )?;
+        let mut own = HashSet::from([address.to_ascii_lowercase()]);
+        let mut people = HashSet::new();
+        let mut statement = self.conn.prepare_cached(
+            "SELECT from_email, to_line, cc_line, arrived_via FROM messages
+             WHERE account_id = ?1 AND thread_id = ?2
+             ORDER BY date_unix DESC, rowid DESC LIMIT ?3",
+        )?;
+        let mut rows = statement.query(params![
+            self.account.as_str(),
+            thread.as_str(),
+            MAX_CONTEXT_ITEMS as i64
+        ])?;
+        while let Some(row) = rows.next()? {
+            own.extend(
+                super::split_field(&row.get::<_, String>(3)?)
+                    .into_iter()
+                    .map(|address| address.trim().to_ascii_lowercase()),
+            );
+            people.extend(participants(row, 0)?);
+        }
+        people.retain(|address| !own.contains(address));
+        Ok(people)
+    }
+
+    fn earlier_ids(&self, thread: &ThreadId, before: i64, limit: usize) -> Result<Vec<MessageId>> {
+        let people = self.thread_people(thread)?;
+        if people.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare_cached(
+            "SELECT message_id, from_email, to_line, cc_line, folders FROM messages
+             WHERE account_id = ?1 AND thread_id <> ?2 AND date_unix <> 0 AND date_unix < ?3
+             ORDER BY date_unix DESC, rowid DESC",
+        )?;
+        let mut rows = statement.query(params![self.account.as_str(), thread.as_str(), before])?;
+        let mut ids = Vec::new();
+        while ids.len() < limit
+            && let Some(row) = rows.next()?
+        {
+            let folders = row.get::<_, String>(4)?;
+            let excluded = folders.split('\u{1e}').any(|folder| {
+                matches!(
+                    self.roles.role_of(folder),
+                    Some(FolderRole::Trash | FolderRole::Junk | FolderRole::Drafts)
+                )
+            });
+            if !excluded && participants(row, 1)?.any(|address| people.contains(&address)) {
+                ids.push(MessageId(row.get(0)?));
+            }
+        }
+        Ok(ids)
+    }
+
+    fn append_earlier(&mut self, thread: &ThreadId, before: i64, limit: usize) -> Result<()> {
+        let candidates = self.earlier_ids(thread, before, limit)?;
+        let previous = self.context.items.len();
+        let conn = self.conn;
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT {CONTEXT_COLUMNS} FROM messages m
+             WHERE m.account_id = ?1 AND m.message_id = ?2",
+        ))?;
+        for id in &candidates {
+            if !self.has_room() {
+                break;
+            }
+            let mut rows = statement.query(params![
+                self.account.as_str(),
+                id.as_str(),
+                MAX_PLAIN_INPUT_BYTES as i64
+            ])?;
+            if let Some(row) = rows.next()? {
+                self.append(row, ContextRole::Related, ContextReason::SharedParticipant)?;
+            }
+        }
+        self.context.omitted.related = candidates.len() - (self.context.items.len() - previous);
+        Ok(())
+    }
+}
+
+fn participants(row: &Row<'_>, from_column: usize) -> Result<impl Iterator<Item = String> + use<>> {
+    let from = row.get::<_, String>(from_column)?;
+    let to = row.get::<_, String>(from_column + 1)?;
+    let cc = row.get::<_, String>(from_column + 2)?;
+    Ok(std::iter::once(from)
+        .chain(
+            decode_addresses(&to)
+                .into_iter()
+                .chain(decode_addresses(&cc))
+                .map(|address| address.email),
+        )
+        .map(|address| address.trim().to_ascii_lowercase())
+        .filter(|address| !address.is_empty()))
 }
 
 fn fit_paragraphs(paragraphs: &[String], budget: usize, keep_prefix: bool) -> (String, bool) {
@@ -531,5 +670,69 @@ mod tests {
         assert_eq!(context.items[0].text, "Thanks!");
         assert!(!context.items[0].truncated);
         assert_eq!(context.omitted.truncated, 0);
+    }
+
+    #[test]
+    fn earlier_public_participants_fill_the_budget_after_the_thread() {
+        let fixture = Fixture::new();
+        fixture.insert("new@example.test", 10, "Here");
+        fixture.insert("sender@example.test", 3, "Older sender mail");
+        fixture.insert("recipient@example.test", 4, "Older recipient mail");
+        fixture.insert("bcc@example.test", 5, "Private recipient only");
+        fixture.insert("own@example.test", 6, "Only the mailbox matches");
+        fixture.insert("trash@example.test", 7, "Trashed mail");
+        fixture.insert("future@example.test", 11, "Later mail");
+        let conn = &fixture.store.conn;
+        conn.execute_batch(
+            "UPDATE messages SET thread_id = 'earlier-threads' WHERE message_id <> 'new@example.test';
+             UPDATE messages SET from_email = 'other@example.test', to_line = 'me@bench.test'
+             WHERE message_id IN ('recipient@example.test', 'own@example.test', 'bcc@example.test');
+             UPDATE messages SET to_line = 'Ada' || char(31) || 'ADA@example.test'
+             WHERE message_id = 'recipient@example.test';
+             UPDATE messages SET bcc_line = 'ada@example.test' WHERE message_id = 'bcc@example.test';
+             UPDATE messages SET to_line = 'me@bench.test' WHERE message_id = 'new@example.test';
+             UPDATE messages SET folders = 'Trash' WHERE message_id = 'trash@example.test';",
+        )
+        .unwrap();
+
+        let context = fixture.build(500);
+        assert_eq!(
+            context
+                .items
+                .iter()
+                .map(|item| item.message_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "new@example.test",
+                "recipient@example.test",
+                "sender@example.test"
+            ],
+        );
+        for item in &context.items[1..] {
+            assert_eq!(item.role, ContextRole::Related);
+            assert_eq!(item.reasons, [ContextReason::SharedParticipant]);
+            assert_eq!(item.thread_id.as_str(), "earlier-threads");
+        }
+        assert_eq!(context.content_hash(), fixture.build(500).content_hash());
+        assert_eq!(fixture.build(4).items.len(), 1);
+        let builder = ContextBuilder::new(&fixture.store);
+        for (include_related, related_limit, expected) in [(false, 20, 1), (true, 1, 2)] {
+            assert_eq!(
+                builder
+                    .build(
+                        &fixture.account,
+                        &fixture.thread,
+                        ContextOptions {
+                            include_related,
+                            related_limit,
+                            ..ContextOptions::default()
+                        },
+                    )
+                    .unwrap()
+                    .items
+                    .len(),
+                expected,
+            );
+        }
     }
 }
