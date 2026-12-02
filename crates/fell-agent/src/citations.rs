@@ -21,65 +21,74 @@ pub fn offered_mail_citations(
     if server.is_empty() || call.status != ToolStatus::Completed {
         return Vec::new();
     }
-    let (rows, root_thread) = match fell_tool(preset, server, call) {
+    let (list, root_thread) = match fell_tool(preset, server, call) {
         Some("search") => ("hits", false),
         Some("list_threads") => ("threads", false),
         Some("read_thread") => ("messages", true),
         Some("get_thread_context") => ("items", true),
         _ => return Vec::new(),
     };
-
-    let parsed;
-    let output = if let Some(raw) = &call.raw_output
+    let parse = |value: &Value| result_citations(value, list, root_thread);
+    if let Some(raw) = &call.raw_output
         && !call.truncated.raw_output
     {
-        if let Some(text) = raw.as_str() {
-            parsed = serde_json::from_str(text).ok();
-            parsed.as_ref()
+        let result = if let Some(text) = raw.as_str() {
+            serde_json::from_str(text).ok().as_ref().and_then(parse)
         } else {
-            Some(raw)
+            parse(raw)
+        };
+        if let Some(citations) = result {
+            return citations;
         }
-    } else if !call.truncated.content {
-        parsed = serde_json::from_str(&call.content).ok();
-        parsed.as_ref()
-    } else {
-        None
-    };
-    let Some(output) = output else {
-        return Vec::new();
-    };
+    }
+    if !call.truncated.content
+        && let Ok(value) = serde_json::from_str(&call.content)
+    {
+        return parse(&value).unwrap_or_default();
+    }
+    Vec::new()
+}
+
+/// An explicit tool error returns an empty list and ends the search for output.
+fn result_citations(output: &Value, list: &str, root_thread: bool) -> Option<Vec<MailCitation>> {
     let result = if output["jsonrpc"] == "2.0" {
-        &output["result"]
+        if output.get("error").is_some() {
+            return Some(Vec::new());
+        }
+        output.get("result")?
     } else {
         output
     };
     if result["isError"] == true {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let unwrapped;
-    let body = if let Some(content) = result.get("content") {
-        let Some([text]) = content.as_array().map(Vec::as_slice) else {
-            return Vec::new();
+    let content = result
+        .get("content")
+        .or_else(|| result.is_array().then_some(result));
+    let body = if let Some(content) = content {
+        let [text] = content.as_array()?.as_slice() else {
+            return None;
         };
-        let Some(text) = text["text"].as_str().filter(|_| text["type"] == "text") else {
-            return Vec::new();
-        };
-        let Ok(value) = serde_json::from_str(text) else {
-            return Vec::new();
-        };
-        unwrapped = value;
+        let text = text["text"].as_str().filter(|_| text["type"] == "text")?;
+        unwrapped = serde_json::from_str(text).ok()?;
         &unwrapped
     } else {
         result
     };
-    let Some(rows) = body[rows].as_array() else {
-        return Vec::new();
-    };
+    let rows = body[list].as_array()?;
     let mut citations = Vec::new();
     if root_thread && let Some(id) = id_field(body, "thread_id") {
         citations.push(MailCitation::Thread(id.to_owned()));
     }
-    for row in rows.iter().take(64) {
+    // read_thread returns older mail first. The context tool starts with
+    // the newest messages, and both list tools return one bounded page.
+    let start = if list == "messages" {
+        rows.len().saturating_sub(64)
+    } else {
+        0
+    };
+    for row in rows.iter().skip(start).take(64) {
         if let Some(id) = id_field(row, "message_id") {
             citations.push(MailCitation::Message(id.to_owned()));
         }
@@ -87,21 +96,32 @@ pub fn offered_mail_citations(
             citations.push(MailCitation::Thread(id.to_owned()));
         }
     }
-    citations
+    Some(citations)
 }
 
 fn id_field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
-    body[key].as_str().filter(|id| valid_id(id))
+    body[key]
+        .as_str()
+        .filter(|id| valid_id(id) && !session_alias(id))
+}
+
+/// An MCP alias is scoped to the MCP process that issued it.
+fn session_alias(id: &str) -> bool {
+    id.strip_prefix("fellid:")
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-/// Ranges include the brackets so the rendered label and selections can
-/// keep the original spelling of a citation.
+/// Return non-overlapping ranges that cover the original citation text.
 pub fn mail_citation_tags(text: &str) -> impl Iterator<Item = (Range<usize>, MailCitation)> + '_ {
-    text.match_indices('[').filter_map(|(start, _)| {
+    let mut previous_end = 0;
+    text.match_indices('[').filter_map(move |(start, _)| {
+        if start < previous_end {
+            return None;
+        }
         let rest = text.get(start + 1..)?;
         let id = rest
             .strip_prefix("m:")
@@ -123,7 +143,8 @@ pub fn mail_citation_tags(text: &str) -> impl Iterator<Item = (Range<usize>, Mai
         } else {
             MailCitation::Thread(token)
         };
-        Some((start..start + end + 4, citation))
+        previous_end = start + end + 4;
+        Some((start..previous_end, citation))
     })
 }
 
@@ -142,6 +163,36 @@ mod tests {
         assert_eq!(&text[tags[0].0.clone()], "[m:note@[192.0.2.4]]");
         assert_eq!(&text[tags[1].0.clone()], "[t:proton:abc]");
         assert_eq!(tags[0].1, MailCitation::Message("note@[192.0.2.4]".into()));
+    }
+
+    #[test]
+    fn nested_tags_are_part_of_the_outer_id() {
+        let text = "[m:a[t:b]@x] and [t:another]";
+        let tags: Vec<_> = mail_citation_tags(text).collect();
+        assert_eq!(
+            tags,
+            [
+                (0..12, MailCitation::Message("a[t:b]@x".into())),
+                (17..28, MailCitation::Thread("another".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_thread_offers_the_newest_messages_and_skips_session_aliases() {
+        let mut messages: Vec<_> = (0..65)
+            .map(|index| json!({"message_id": format!("{index}@x")}))
+            .collect();
+        messages.push(json!({"message_id": "fellid:0123456789abcdef0123456789abcdef"}));
+        let value = json!({"thread_id":"thread@x", "messages":messages});
+        let citations = result_citations(&value, "messages", true).unwrap();
+        assert_eq!(citations.len(), 64);
+        assert_eq!(citations[0], MailCitation::Thread("thread@x".into()));
+        assert_eq!(citations[1], MailCitation::Message("2@x".into()));
+        assert_eq!(
+            citations.last(),
+            Some(&MailCitation::Message("64@x".into()))
+        );
     }
 
     #[test]
@@ -185,6 +236,15 @@ mod tests {
         call.truncated.raw_output = true;
         assert!(offered_mail_citations(&preset, server, &call).is_empty());
         call.truncated.raw_output = false;
+        call.content = response.to_string();
+        call.raw_output = Some(json!("unexpected output"));
+        assert_eq!(offered_mail_citations(&preset, server, &call).len(), 2);
+        call.raw_output = Some(json!({
+            "jsonrpc": "2.0",
+            "result": { "isError": true }
+        }));
+        assert!(offered_mail_citations(&preset, server, &call).is_empty());
+        call.raw_output = None;
         call.status = ToolStatus::Failed;
         assert!(offered_mail_citations(&preset, server, &call).is_empty());
     }
