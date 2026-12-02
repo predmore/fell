@@ -620,9 +620,9 @@ impl ReaderSelection {
         state.head_line()
     }
 
-    /// The tops of the first and last lines of the head's message, as last
-    /// drawn: where `Ctrl-f` and `Ctrl-b` stop.
-    pub(crate) fn message_extent(&self) -> Option<(Pixels, Pixels)> {
+    /// Where paging stops at the message's edges. A tall image at the
+    /// end can be paged up to its bottom.
+    pub(crate) fn message_extent(&self, page_height: Pixels) -> Option<(Pixels, Pixels)> {
         let state = self.0.borrow();
         let (at, _) = state
             .current
@@ -635,7 +635,11 @@ impl ReaderSelection {
                 continue;
             }
             let first_top = leaf.bounds.top();
-            let last_top = leaf.bounds.top() + leaf.line_height * (leaf.line_count() - 1) as f32;
+            let last_top = if leaf.is_object() {
+                first_top.max(leaf.bounds.bottom() - page_height)
+            } else {
+                first_top + leaf.line_height * (leaf.line_count() - 1) as f32
+            };
             extent = Some(match extent {
                 None => (first_top, last_top),
                 Some((first, last)) => (first.min(first_top), last.max(last_top)),
@@ -649,6 +653,7 @@ impl ReaderSelection {
     pub(crate) fn visual_page(
         &self,
         distance: Pixels,
+        viewport: Bounds<Pixels>,
         window: &Window,
     ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
         let mut state = self.0.borrow_mut();
@@ -661,7 +666,7 @@ impl ReaderSelection {
         if let Some(visual) = state.visual.as_mut() {
             visual.goal_row = None;
         }
-        let (at, offset) = state.page(distance, window)?;
+        let (at, offset) = state.page(distance, viewport, window)?;
         state.move_visual_head((at, offset), HeadColumn::Keep, window);
         Some((before, state.head_line()?))
     }
@@ -706,6 +711,20 @@ impl ReaderSelection {
                     .any(|rect| !rect.intersect(&hitbox.bounds).is_empty())
                     .then(|| target.clone())
             })
+    }
+
+    pub(crate) fn image_on_screen(image: Bounds<Pixels>, viewport: Bounds<Pixels>) -> bool {
+        let height = image.bottom().min(viewport.bottom()) - image.top().max(viewport.top());
+        height > px(0.) && height >= image.size.height.min(viewport.size.height).min(px(20.))
+    }
+
+    pub(crate) fn head_is_object(&self) -> bool {
+        let state = self.0.borrow();
+        state
+            .current
+            .as_ref()
+            .and_then(|current| state.resolve(&current.head))
+            .is_some_and(|(at, _)| state.leaves[at].is_object())
     }
 
     pub(crate) fn head_is_pinned(&self) -> bool {
@@ -1265,6 +1284,13 @@ impl State {
         let mut rows: Vec<(Pixels, usize, usize, Pixels)> = Vec::new();
         for leaf_at in self.siblings(at) {
             let leaf = &self.leaves[leaf_at];
+            if leaf.is_object() {
+                let top = leaf.bounds.top().max(viewport.top());
+                if ReaderSelection::image_on_screen(leaf.bounds, viewport) {
+                    rows.push((top, leaf_at, 0, px(1.)));
+                }
+                continue;
+            }
             if leaf.line_height <= px(0.) {
                 continue;
             }
@@ -1435,6 +1461,9 @@ impl State {
         window: &Window,
     ) -> Option<(TextPoint, CornerEdges)> {
         let row = &self.leaves[at];
+        if row.is_object() {
+            return Some((self.point(at, offset), edges.shift(-row.bounds.left())));
+        }
         let y = row.bounds.top() + row.line_height * (row.line_of(offset).0 as f32 + 0.5);
         let (at, hit) = self.hit(point(edges.center(), y), row.group.as_ref(), true, window)?;
         let left = self.leaves[at].glyph_edges(hit.under, window).0;
@@ -1700,7 +1729,11 @@ impl State {
                 let leaf = &self.leaves[at];
                 let layout = GoalLayout::of(leaf);
                 let edges = CornerEdges::at(leaf, offset, saved, window);
-                let x = edges.center();
+                let x = if leaf.is_object() && saved.is_none() {
+                    edges.left
+                } else {
+                    edges.center()
+                };
                 if let Some(visual) = self.visual.as_mut() {
                     visual.goal_x = Some(x);
                     visual.goal_edges = saved.map(|_| edges);
@@ -1751,7 +1784,11 @@ impl State {
             if head_changed || origin.layout != layout {
                 let offset = floor_char(&leaf.text, origin.offset.min(leaf.text.len()));
                 let edges = CornerEdges::at(leaf, offset, origin.edges, window);
-                visual.goal_x = Some(edges.center());
+                visual.goal_x = Some(if leaf.is_object() && origin.edges.is_none() {
+                    edges.left
+                } else {
+                    edges.center()
+                });
                 visual.goal_edges = origin.edges.map(|_| edges);
                 visual.goal_row = Some(source_screen_row(leaf, offset));
                 origin.layout = layout;
@@ -1765,7 +1802,12 @@ impl State {
     /// Paging: the line about `distance` below (or above, if negative) the
     /// head's line on screen, by position rather than line by line, so a
     /// tall image between paragraphs counts as its height.
-    fn page(&mut self, distance: Pixels, window: &Window) -> Option<(usize, usize)> {
+    fn page(
+        &mut self,
+        distance: Pixels,
+        viewport: Bounds<Pixels>,
+        window: &Window,
+    ) -> Option<(usize, usize)> {
         let (at, offset) = self
             .current
             .as_ref()
@@ -1774,8 +1816,17 @@ impl State {
         let (line, _) = self.leaves[at].line_of(offset);
         let from = &self.leaves[at];
         let top = from.bounds.top() + from.line_height * line as f32;
-        let target = top + distance;
         let down = distance > px(0.);
+        let from_y = if !from.is_object() {
+            top
+        } else if down && from.bounds.bottom() <= viewport.bottom() {
+            // The end of the image is already visible. Another half page
+            // should reach the following text even at the scroll limit.
+            from.bounds.bottom()
+        } else {
+            viewport.top().clamp(top, from.bounds.bottom())
+        };
+        let target = from_y + distance;
         let siblings = self.siblings(at);
         let siblings = || {
             siblings
@@ -1783,6 +1834,30 @@ impl State {
                 .copied()
                 .filter(|&at| !self.leaves[at].pinned())
         };
+        if let Some(object) = siblings()
+            .filter(|&other| {
+                let leaf = &self.leaves[other];
+                leaf.is_object()
+                    && target >= leaf.bounds.top()
+                    && target < leaf.bounds.bottom()
+                    && (at == other
+                        || leaf.ctx.cell.is_none()
+                        || (leaf.bounds.left()..=leaf.bounds.right()).contains(&goal))
+            })
+            .min_by(|&a, &b| {
+                let distance = |other: usize| {
+                    let bounds = self.leaves[other].bounds;
+                    f32::from(
+                        (bounds.left() - goal)
+                            .max(goal - bounds.right())
+                            .max(px(0.)),
+                    )
+                };
+                distance(a).total_cmp(&distance(b))
+            })
+        {
+            return Some((object, 0));
+        }
         let along = |y: Pixels| if down { y } else { -y };
         let mut reached: Option<Pixels> = None;
         let mut edge: Option<Pixels> = None;
@@ -1871,7 +1946,8 @@ impl State {
             let better = match found {
                 None => true,
                 Some((_, _, best_top, best_distance)) => {
-                    let row = (line_top - best_top).abs() < leaf.line_height / 2.;
+                    let row =
+                        !leaf.is_object() && (line_top - best_top).abs() < leaf.line_height / 2.;
                     if row {
                         distance < best_distance
                     } else if down {
@@ -1907,7 +1983,9 @@ impl LineBands {
         let mut row_slack = px(0.);
         leaves.retain(|&at| {
             let leaf = &state.leaves[at];
-            row_slack = row_slack.max(leaf.line_height / 2.);
+            if !leaf.is_object() {
+                row_slack = row_slack.max(leaf.line_height / 2.);
+            }
             leaf.line_height > px(0.) && leaf.line_count() > 0
         });
         // Pixel offsets are signed when the reader is scrolled.

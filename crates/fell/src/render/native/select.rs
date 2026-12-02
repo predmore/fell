@@ -37,9 +37,11 @@ mod copy;
 pub(crate) use copy::{COPY_SLOT_PX, CopyColors, CopyTarget, OnCopy};
 mod header;
 pub(crate) use header::{HeaderField, HeaderPart, header_line};
+mod object;
 mod snapshot;
 mod text_motion;
 use block::{Block, CornerEdges};
+pub(super) use object::visual_object;
 pub(super) use snapshot::SnapshotLayout;
 
 /// How a leaf joins the text copied before it.
@@ -644,6 +646,7 @@ pub(super) enum Lines {
         full_text: Option<SharedString>,
     },
     Snapshot(SnapshotLayout),
+    Object(SharedString),
 }
 
 enum Shaped<'a> {
@@ -714,6 +717,8 @@ impl Leaf {
                 full_text: Some(full),
                 ..
             } if range == (0..self.text.len()) => (full.as_str(), 0..full.len()),
+            Lines::Object(alt) if !range.is_empty() => (alt.as_str(), 0..alt.len()),
+            Lines::Object(_) => ("", 0..0),
             _ => (self.text.as_str(), range),
         };
         Piece {
@@ -730,13 +735,16 @@ impl Leaf {
         !matches!(self.lines, Lines::Snapshot(_))
     }
 
+    fn is_object(&self) -> bool {
+        matches!(self.lines, Lines::Object(_))
+    }
+
     fn line_count(&self) -> usize {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines.len(),
             Lines::Pre { rows, .. } => rows.len(),
-            // Snapshot text has no lines of its own here: as one line, so
-            // anything asking for lines gets an answer rather than a panic.
-            Lines::Header { .. } | Lines::Snapshot(_) => 1,
+            // Snapshot text and native images each occupy one logical line.
+            Lines::Header { .. } | Lines::Snapshot(_) | Lines::Object(_) => 1,
         }
     }
 
@@ -744,7 +752,7 @@ impl Leaf {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines[line].range.clone(),
             Lines::Pre { rows, .. } => rows[line].0.clone(),
-            Lines::Header { .. } | Lines::Snapshot(_) => 0..self.text.len(),
+            Lines::Header { .. } | Lines::Snapshot(_) | Lines::Object(_) => 0..self.text.len(),
         }
     }
 
@@ -758,7 +766,7 @@ impl Leaf {
                 .lines
                 .partition_point(|line| line.range.start <= offset),
             Lines::Pre { rows, .. } => rows.partition_point(|(range, _)| range.start <= offset),
-            Lines::Header { .. } | Lines::Snapshot(_) => 1,
+            Lines::Header { .. } | Lines::Snapshot(_) | Lines::Object(_) => 1,
         }
         .saturating_sub(1);
         (line, self.line_range(line))
@@ -827,7 +835,7 @@ impl Leaf {
                 Shaped::Header(layout, &self.text),
                 point(self.bounds.left(), top),
             ),
-            Lines::Snapshot(_) => unreachable!("snapshot uses measured rectangles"),
+            Lines::Snapshot(_) | Lines::Object(_) => unreachable!("leaf has no shaped lines"),
         }
     }
 
@@ -835,6 +843,9 @@ impl Leaf {
     /// past the end of a short line. Web view text answers from its
     /// measured runs, as its I-beam does.
     fn over_glyphs(&self, position: Point<Pixels>, window: &Window) -> bool {
+        if self.is_object() {
+            return false;
+        }
         if let Lines::Snapshot(layout) = &self.lines {
             return layout.hit(position, true).is_some();
         }
@@ -855,6 +866,9 @@ impl Leaf {
     /// The caret and the character under `position`. Above the leaf is its
     /// start and below it its end.
     fn hit(&self, position: Point<Pixels>, window: &Window) -> LineHit {
+        if self.is_object() {
+            return LineHit { caret: 0, under: 0 };
+        }
         if let Lines::Snapshot(layout) = &self.lines {
             return layout
                 .hit(position, false)
@@ -1002,6 +1016,12 @@ struct Selection {
     block_to_end: bool,
     /// Exact corner edges after `O`, relative to each corner's current glyph.
     block_edges: [Option<CornerEdges>; 2],
+}
+
+impl Selection {
+    fn includes_images(&self) -> bool {
+        self.inclusive || matches!(self.unit, Unit::Line | Unit::Block)
+    }
 }
 
 /// Leaf indices and offsets of a selection's ends this frame.
@@ -1233,7 +1253,8 @@ impl ReaderSelection {
         block: impl FnOnce(&Block, &State) -> R,
     ) -> Option<R> {
         let state = self.0.borrow();
-        if state.current.as_ref()?.unit == Unit::Block {
+        let selection = state.current.as_ref()?;
+        if selection.unit == Unit::Block {
             return Some(block(state.block_now()?, &state));
         }
         let ((first, start), (last, end)) = state.span_now()?;
@@ -1252,6 +1273,8 @@ impl ReaderSelection {
             let to = if at == last { end } else { leaf.text.len() };
             match &leaf.lines {
                 Lines::Snapshot(layout) => pieces.extend(layout.pieces(from..to)),
+                Lines::Object(alt)
+                    if !selection.includes_images() || alt.is_empty() || from == to => {}
                 _ => pieces.push(leaf.copy_piece(from..to)),
             }
         }
@@ -1470,6 +1493,7 @@ impl ReaderSelection {
             .borrow()
             .leaves
             .iter()
+            .filter(|leaf| !leaf.is_object())
             .map(|leaf| leaf.text.to_string())
             .collect()
     }
@@ -1498,7 +1522,7 @@ impl ReaderSelection {
         let leaf = state
             .leaves
             .iter()
-            .filter(|leaf| leaf.text.as_str() == text)
+            .filter(|leaf| !leaf.is_object() && leaf.text.as_str() == text)
             .nth(nth)?;
         let (row, range) = leaf.line_of(offset);
         let (shaped, origin) = leaf.shape(row, window);
@@ -1655,6 +1679,9 @@ impl State {
             .iter()
             .enumerate()
             .filter(|(_, leaf)| {
+                if leaf.is_object() {
+                    return false;
+                }
                 if keyed {
                     leaf.keyed() && leaf.group.as_ref() == group
                 } else {
@@ -1941,7 +1968,11 @@ impl State {
                     } else {
                         leaf.bounds.top() - position.y
                     };
-                    leaf.keyed() && within_x(leaf.bounds) && gap >= px(0.) && gap <= reach
+                    leaf.keyed()
+                        && !leaf.is_object()
+                        && within_x(leaf.bounds)
+                        && gap >= px(0.)
+                        && gap <= reach
                 })
                 .min_by(|&a, &b| {
                     let gap = |at: usize| {
@@ -1993,7 +2024,10 @@ impl State {
         self.non_text
             .iter()
             .filter_map(|item| {
-                let gap = self.gap_bounds(item.next_leaf.checked_sub(1)?, item.next_leaf)?;
+                let below =
+                    (item.next_leaf..self.leaves.len()).find(|&at| !self.leaves[at].is_object())?;
+                let above = (0..item.next_leaf).rfind(|&at| !self.leaves[at].is_object())?;
+                let gap = self.gap_bounds(above, below)?;
                 let covered = gap.intersect(&item.bounds);
                 (!covered.is_empty()).then_some((gap, covered))
             })
@@ -2401,7 +2435,7 @@ impl State {
         let mut out = SmallVec::new();
         let mut add =
             |selection: &Selection, span: Option<Span>, block: Option<&Block>, alpha: f32| {
-                if alpha <= 0. {
+                if alpha <= 0. || (self.leaves[at].is_object() && !selection.includes_images()) {
                     return;
                 }
                 if selection.unit == Unit::Block {

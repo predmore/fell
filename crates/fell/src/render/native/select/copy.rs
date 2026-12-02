@@ -542,7 +542,7 @@ fn place(
     window: &Window,
 ) -> Option<Bounds<Pixels>> {
     let (end, top, height) = match leaves.get(region.leaves.clone()).and_then(<[Leaf]>::last) {
-        Some(leaf) if leaf.keyed() && leaf.line_count() > 0 => {
+        Some(leaf) if leaf.keyed() && !leaf.is_object() && leaf.line_count() > 0 => {
             let line = leaf.line_count() - 1;
             let (shaped, origin) = leaf.shape(line, window);
             let end = if leaf.rtl() {

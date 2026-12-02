@@ -306,6 +306,7 @@ fn leaf_bounds(state: &ReaderSelection) -> Vec<Bounds<Pixels>> {
         .borrow()
         .leaves
         .iter()
+        .filter(|leaf| !leaf.is_object())
         .map(|leaf| leaf.bounds)
         .collect()
 }
@@ -319,7 +320,12 @@ fn x_of(
 ) -> Pixels {
     window.update(|window, _| {
         let state = state.0.borrow();
-        let leaf = &state.leaves[at];
+        let leaf = state
+            .leaves
+            .iter()
+            .filter(|leaf| !leaf.is_object())
+            .nth(at)
+            .unwrap();
         let (shaped, origin) = leaf.shape(0, window);
         origin.x + shaped.layout().x_for_index(offset)
     })
@@ -4305,14 +4311,14 @@ fn paging_moves_the_head_by_distance_on_screen() {
     let leaves = leaf_bounds(&state);
     // As far as the third paragraph is below the first.
     let distance = leaves[2].top() - leaves[0].top();
-    let moved = window.update(|window, _| state.visual_page(distance, window));
+    let moved = window.update(|window, _| state.visual_page(distance, whole(), window));
     let (before, after) = moved.unwrap();
     assert_eq!(before.top(), leaves[0].top());
     assert_eq!(after.top(), leaves[2].top());
     // Past the end: the last line, not nothing.
-    let moved = window.update(|window, _| state.visual_page(px(10_000.), window));
+    let moved = window.update(|window, _| state.visual_page(px(10_000.), whole(), window));
     assert_eq!(moved.map(|(_, after)| after.top()), Some(leaves[4].top()));
-    let moved = window.update(|window, _| state.visual_page(px(-10_000.), window));
+    let moved = window.update(|window, _| state.visual_page(px(-10_000.), whole(), window));
     assert_eq!(moved.map(|(_, after)| after.top()), Some(leaves[0].top()));
 }
 
@@ -4465,6 +4471,41 @@ fn an_adjacent_table_cells_text_is_not_part_of_the_starting_gap() {
 }
 
 #[test]
+fn a_blocked_image_is_one_visual_stop_and_copies_only_its_alt_text() {
+    for (alt, expected) in [("Trail map", Some("Trail map")), ("", None)] {
+        let html = format!(
+            "<p>Before</p><img src='https://example.test/map.png' alt='{alt}'><p>After</p>"
+        );
+        let (_app, mut window, state) = reader(&html);
+        assert!(state.start_visual("message", whole()));
+        moved(&mut window, &state, Move::Down, 1);
+        assert!(state.head_is_object());
+        moved(&mut window, &state, Move::Down, 1);
+        assert!(!state.head_is_object());
+        moved(&mut window, &state, Move::Up, 1);
+        assert!(state.head_is_object());
+
+        state.end_visual();
+        assert!(state.start_visual("message", whole()));
+        assert!(state.head_is_object());
+        assert_eq!(state.text().as_deref(), expected);
+        state.set_visual_kind(VisualKind::Line);
+        assert_eq!(state.text().as_deref(), expected);
+        assert!(state.reply_excerpt().is_none());
+    }
+}
+
+#[test]
+fn a_visual_yank_keeps_an_inline_images_alt_with_its_list_item() {
+    let (_app, mut window, state) = reader(
+        "<ul><li>See <img src='https://example.test/chart.png' alt='Chart'> below</li></ul>",
+    );
+    assert!(state.start_visual("message", whole()));
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    assert_eq!(state.text().as_deref(), Some("• See\nChart\nbelow"));
+}
+
+#[test]
 fn a_drag_beside_a_short_inline_image_does_not_start_selecting() {
     // A 12 × 4 PNG leaves the total gap shorter than 28 px.
     let (_app, mut window, state) = reader(concat!(
@@ -4534,7 +4575,7 @@ fn paging_down_a_grid_table_keeps_to_the_column() {
     moved(&mut window, &state, Move::WordNext, 2);
     assert_eq!(state.text().as_deref(), Some("Left 0\tR"));
     let row = leaves[right + 2].top() - leaves[right].top();
-    let moved = window.update(|window, _| state.visual_page(row * 2., window));
+    let moved = window.update(|window, _| state.visual_page(row * 2., whole(), window));
     assert!(moved.is_some());
     // Two rows down, still in the right column.
     let text = state.text().unwrap();
@@ -4560,7 +4601,7 @@ fn paging_to_a_staggered_table_row_checks_columns_on_both_sides_of_the_target() 
     assert!(right > second, "left {second:?}, right {right:?}");
     let distance = (right + second) / 2. - at;
     let (_, after) = window
-        .update(|window, _| state.visual_page(distance, window))
+        .update(|window, _| state.visual_page(distance, whole(), window))
         .unwrap();
     assert_eq!(after.top(), second);
     assert_eq!(state.text().as_deref(), Some("One\nT"));
