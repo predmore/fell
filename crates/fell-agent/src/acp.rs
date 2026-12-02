@@ -255,8 +255,8 @@ impl ConnectionState {
             ));
         }
 
-        let (delta, input_truncated) = tool_update(request.tool_call);
-        if input_truncated {
+        let delta = tool_update(request.tool_call);
+        if delta.truncated.input {
             return responder.respond(wire::RequestPermissionResponse::new(
                 wire::RequestPermissionOutcome::Cancelled,
             ));
@@ -338,7 +338,7 @@ impl ConnectionState {
                 HostEvent::ToolCall(tool_call(call))
             }
             wire::SessionUpdate::ToolCallUpdate(update) if valid_id(&update.tool_call_id.0) => {
-                HostEvent::ToolCallUpdate(tool_update(update).0)
+                HostEvent::ToolCallUpdate(tool_update(update))
             }
             wire::SessionUpdate::Plan(plan) => HostEvent::Plan(
                 plan.entries

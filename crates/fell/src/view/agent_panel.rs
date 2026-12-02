@@ -2330,11 +2330,14 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                     .font_family_opt(theme.mono_family.clone())
                     .text_color(rgb(theme.dimmed))
                     .child(input.to_owned())
+                    .when(line.input_truncated(), |out| {
+                        out.child(div().pt(px(2.)).child("Arguments cut short"))
+                    })
                     .when(!output.is_empty(), |out| {
                         out.child(div().pt(px(4.)).child(output.to_owned()))
                     })
-                    .when(line.details_truncated(), |out| {
-                        out.child(div().pt(px(2.)).child("Cut short"))
+                    .when(line.output_truncated(), |out| {
+                        out.child(div().pt(px(2.)).child("Result cut short"))
                     })
             }))
         })
@@ -3618,7 +3621,7 @@ mod tests {
                 tool: tool.into(),
                 source: McpSource::Name,
             }),
-            truncated: false,
+            truncated: Default::default(),
         }
     }
 
@@ -3706,7 +3709,7 @@ mod tests {
                 raw_input: None,
                 raw_output: None,
                 content: None,
-                truncated: false,
+                truncated: Default::default(),
                 mcp_tool: None,
             }),
             now,

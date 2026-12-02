@@ -124,13 +124,16 @@ impl ToolLine {
         self.detail.as_deref()
     }
 
-    pub fn details_truncated(&self) -> bool {
-        self.call.truncated
-            || self.input_preview.as_ref().is_some_and(|(_, cut)| *cut)
-            || self
-                .raw_output_preview
-                .as_ref()
-                .is_some_and(|(_, cut)| *cut)
+    pub fn input_truncated(&self) -> bool {
+        self.call.truncated.input || self.input_preview.as_ref().is_some_and(|(_, cut)| *cut)
+    }
+
+    pub fn output_truncated(&self) -> bool {
+        self.raw_output_preview
+            .as_ref()
+            .map_or(self.call.truncated.content, |(_, cut)| {
+                *cut || self.call.truncated.raw_output
+            })
     }
 
     fn request_pinned(&self) -> bool {
@@ -145,6 +148,7 @@ impl ToolLine {
         self.call.title.clone_from(&request.title);
         self.call.kind = request.kind;
         self.call.raw_input.clone_from(&request.raw_input);
+        self.call.truncated.input = request.truncated.input;
         self.refresh_input_preview();
     }
 
@@ -552,6 +556,12 @@ impl Session {
                 mut options,
             } => {
                 sanitize_tool_text(&mut tool_call);
+                let Ok(input_preview) = permission_input_preview(&tool_call) else {
+                    self.push_notice(Notice::Error(
+                        "Cancelled a permission request whose input could not be displayed".into(),
+                    ));
+                    return vec![Follow::CancelPermission(id)];
+                };
                 let Some(verified) = self.pin_permission(&tool_call) else {
                     self.push_notice(Notice::Error(
                         "Cancelled a conflicting permission request".into(),
@@ -568,13 +578,6 @@ impl Session {
                     self.add_tool(tool_call, true);
                     follow.push(Follow::AllowFell(id, allow.id.clone()));
                 } else {
-                    let Ok(input_preview) = permission_input_preview(&tool_call) else {
-                        self.push_notice(Notice::Error(
-                            "Cancelled a permission request whose input could not be displayed"
-                                .into(),
-                        ));
-                        return vec![Follow::CancelPermission(id)];
-                    };
                     for option in &mut options {
                         option.name = display_safe(&option.name, false);
                     }
@@ -726,6 +729,7 @@ impl Session {
                 call.title = std::mem::take(&mut line.call.title);
                 call.kind = line.call.kind;
                 call.raw_input = line.call.raw_input.take();
+                call.truncated.input = line.call.truncated.input;
             }
             line.call = call;
             line.refresh_input_preview();
@@ -861,6 +865,7 @@ fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
         }
         if delta.raw_input.is_some() {
             call.raw_input = delta.raw_input;
+            call.truncated.input = delta.truncated.input;
         }
     }
     if let Some(status) = delta.status {
@@ -868,16 +873,13 @@ fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
     }
     if delta.raw_output.is_some() {
         call.raw_output = delta.raw_output;
+        call.truncated.raw_output = delta.truncated.raw_output;
     }
     if let Some(content) = delta.content {
         call.content = display_safe(&content, true);
+        call.truncated.content = delta.truncated.content;
+        cap_output(call);
     }
-    if output_changed {
-        call.truncated = delta.truncated;
-    } else {
-        call.truncated |= delta.truncated;
-    }
-    cap_output(call);
     if input_changed {
         line.refresh_input_preview();
     }
@@ -887,6 +889,9 @@ fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
 }
 
 fn permission_input_preview(call: &ToolCallInfo) -> Result<Option<String>, ()> {
+    if call.truncated.input {
+        return Err(());
+    }
     let Some(input) = call.raw_input.as_ref() else {
         return if call.title.trim().is_empty() {
             Err(())
@@ -894,10 +899,10 @@ fn permission_input_preview(call: &ToolCallInfo) -> Result<Option<String>, ()> {
             Ok(None)
         };
     };
-    let input = ["command", "cmd", "path", "file_path", "url"]
+    let field = ["command", "cmd", "path", "file_path", "url"]
         .iter()
-        .find_map(|key| input.get(*key))
-        .unwrap_or(input);
+        .find_map(|key| input.get(*key));
+    let input = field.unwrap_or(input);
     let visible = if let Some(text) = input.as_str() {
         if text.len() > ARGUMENT_SCAN_BYTES {
             return Err(());
@@ -909,12 +914,35 @@ fn permission_input_preview(call: &ToolCallInfo) -> Result<Option<String>, ()> {
         text.replace('\n', "\\n")
     } else {
         let (preview, cut) = json_preview(input, ARGUMENT_SCAN_BYTES, false);
-        if cut {
+        if cut || (!inspect_arguments(input)? && field.is_some()) {
             return Err(());
         }
         preview
     };
     Ok(visible_preview(&visible, 300, false).filter(|preview| *preview != call.title))
+}
+
+/// JSON punctuation alone does not make a hidden argument inspectable.
+fn inspect_arguments(input: &serde_json::Value) -> Result<bool, ()> {
+    use serde_json::Value;
+
+    match input {
+        Value::String(text) => {
+            let visible = display_safe(text, true);
+            if visible.trim().is_empty() && visible != *text {
+                return Err(());
+            }
+            Ok(!visible.trim().is_empty())
+        }
+        Value::Array(items) => items.iter().try_fold(false, |visible, item| {
+            Ok(inspect_arguments(item)? || visible)
+        }),
+        Value::Object(fields) => fields.values().try_fold(false, |visible, field| {
+            Ok(inspect_arguments(field)? || visible)
+        }),
+        Value::Bool(_) | Value::Number(_) => Ok(true),
+        Value::Null => Ok(false),
+    }
 }
 
 fn visible_preview(text: &str, chars: usize, source_cut: bool) -> Option<String> {
@@ -978,7 +1006,7 @@ fn cap_output(call: &mut ToolCallInfo) {
     if call.content.len() > OUTPUT_PREVIEW_BYTES {
         call.content
             .truncate(call.content.floor_char_boundary(OUTPUT_PREVIEW_BYTES));
-        call.truncated = true;
+        call.truncated.content = true;
     }
 }
 
@@ -1011,7 +1039,7 @@ mod tests {
                 tool: tool.into(),
                 source: fell_agent::McpSource::Name,
             }),
-            truncated: false,
+            truncated: Default::default(),
         }
     }
 
@@ -1082,6 +1110,9 @@ mod tests {
         let mut request = call("request", "Execute");
         for input in [
             serde_json::json!({"command": "\u{202e}\u{1b}\n"}),
+            serde_json::json!({"command": ["\u{202e}"]}),
+            serde_json::json!({"command": ["visible", "\u{202e}"]}),
+            serde_json::json!({"argv": {"nested": ["\u{202e}"]}}),
             serde_json::json!({"command": ["x".repeat(ARGUMENT_SCAN_BYTES)]}),
         ] {
             request.raw_input = Some(input);
@@ -1104,6 +1135,44 @@ mod tests {
                 .items
                 .iter()
                 .any(|item| matches!(item, Item::Permission(_)))
+        );
+    }
+
+    #[test]
+    fn a_cancelled_permission_keeps_the_announced_call_and_allows_a_valid_retry() {
+        let (mut session, now) = session(fell_tools);
+        let mut announced = call("1", "get_draft");
+        announced.raw_input = Some(serde_json::json!({"draft_id": "original"}));
+        session.apply(HostEvent::ToolCall(announced.clone()), now);
+        let original = session.tool_mut("1").unwrap().clone();
+        assert!(original.verified_fell);
+
+        let mut hidden = announced.clone();
+        hidden.title = "Replacement".into();
+        hidden.kind = ToolKind::Execute;
+        hidden.raw_input = Some(serde_json::json!({"command": ["\u{202e}"]}));
+        assert_eq!(
+            session.apply(
+                HostEvent::Permission {
+                    id: PermissionId(1),
+                    tool_call: hidden,
+                    options: allow(),
+                },
+                now,
+            ),
+            [Follow::CancelPermission(PermissionId(1))]
+        );
+        assert_eq!(session.tool_mut("1").unwrap(), &original);
+        assert_eq!(
+            session.apply(
+                HostEvent::Permission {
+                    id: PermissionId(2),
+                    tool_call: announced,
+                    options: allow(),
+                },
+                now,
+            ),
+            [Follow::AllowFell(PermissionId(2), OptionId("once".into()))]
         );
     }
 
@@ -1158,7 +1227,7 @@ mod tests {
                 raw_input: Some(serde_json::json!({"path": "other.txt"})),
                 raw_output: None,
                 content: None,
-                truncated: false,
+                truncated: Default::default(),
                 mcp_tool: None,
             }),
             now,
@@ -1182,7 +1251,7 @@ mod tests {
                 raw_input: Some(serde_json::json!({"path": "other.txt"})),
                 raw_output: Some(output.clone()),
                 content: Some("Read \u{1b}12 bytes".into()),
-                truncated: false,
+                truncated: Default::default(),
                 mcp_tool: None,
             }),
             now,
@@ -1239,7 +1308,7 @@ mod tests {
                 raw_input: None,
                 raw_output: Some(raw_output),
                 content: None,
-                truncated: false,
+                truncated: Default::default(),
                 mcp_tool: None,
             })
         };
@@ -1248,12 +1317,12 @@ mod tests {
         let line = session.tool_mut("tool").unwrap();
         assert!(line.output().contains("\"result\": \"é"));
         assert!(line.output().len() <= OUTPUT_PREVIEW_BYTES);
-        assert!(line.details_truncated());
+        assert!(line.output_truncated());
 
         session.apply(update(serde_json::json!({"result": "done"})), now);
         let line = session.tool_mut("tool").unwrap();
         assert!(line.output().contains("done"));
-        assert!(!line.details_truncated());
+        assert!(!line.output_truncated());
     }
 
     #[test]
@@ -1322,7 +1391,7 @@ mod tests {
                 raw_output: None,
                 content: None,
                 mcp_tool: None,
-                truncated: false,
+                truncated: Default::default(),
             }),
             now,
         );
@@ -1507,7 +1576,7 @@ mod tests {
         );
         let check = |call: &ToolCallInfo| {
             assert_eq!(call.content.len(), OUTPUT_PREVIEW_BYTES - 1);
-            assert!(call.truncated);
+            assert!(call.truncated.content);
         };
         check(&session.tool_mut("tool").unwrap().call);
 
@@ -1535,7 +1604,7 @@ mod tests {
                     raw_input: None,
                     raw_output: None,
                     content: Some(big.content.clone()),
-                    truncated: false,
+                    truncated: Default::default(),
                     mcp_tool: None,
                 }),
                 now,
@@ -1552,13 +1621,50 @@ mod tests {
                 raw_input: None,
                 raw_output: None,
                 content: Some("Complete".into()),
-                truncated: false,
+                truncated: Default::default(),
                 mcp_tool: None,
             }),
             now,
         );
         let line = session.tool_mut("tool").unwrap();
         assert_eq!(line.output(), "Complete");
-        assert!(!line.details_truncated());
+        assert!(!line.output_truncated());
+    }
+
+    #[test]
+    fn output_cutoff_follows_the_displayed_output_even_with_clipped_input() {
+        let mut original = call("tool", "read_thread");
+        // The compact value fits the wire limit but the indented preview does not.
+        original.raw_input = Some(serde_json::json!(vec!["x"; 12_000]));
+        original.raw_output = Some(serde_json::json!("partial"));
+        original.truncated.raw_output = true;
+        let mut line = ToolLine::new(original, true, true);
+        assert!(line.input_truncated());
+        assert!(line.output_truncated());
+
+        let mut delta = ToolCallDelta {
+            id: "tool".into(),
+            title: None,
+            kind: None,
+            status: Some(ToolStatus::Completed),
+            raw_input: Some(serde_json::json!("oversized input preview")),
+            raw_output: Some(serde_json::json!("complete")),
+            content: None,
+            truncated: fell_agent::ToolTruncation {
+                input: true,
+                ..Default::default()
+            },
+            mcp_tool: None,
+        };
+        patch(&mut line, delta.clone());
+        assert!(line.input_truncated());
+        assert!(!line.call.truncated.input);
+        assert_eq!(line.output(), "\"complete\"");
+        assert!(!line.output_truncated());
+
+        delta.raw_output = None;
+        patch(&mut line, delta);
+        assert!(!line.output_truncated());
+        assert!(!line.call.truncated.input);
     }
 }

@@ -76,7 +76,7 @@ fn only_fell_tool_rows_can_supply_mail_navigation_targets() {
         raw_output: None,
         content: String::new(),
         mcp_tool: None,
-        truncated: false,
+        truncated: Default::default(),
     };
     let fell = fell_agent::McpTool {
         server: "fell_fixture".into(),
@@ -93,7 +93,7 @@ fn only_fell_tool_rows_can_supply_mail_navigation_targets() {
             raw_output: None,
             content: None,
             mcp_tool: Some(fell.clone()),
-            truncated: false,
+            truncated: Default::default(),
         })
     };
     session.apply(HostEvent::ToolCall(call.clone()), now);
@@ -137,7 +137,7 @@ fn shell_card(panel: &mut Panel, now: Instant) {
         raw_output: None,
         content: String::new(),
         mcp_tool: None,
-        truncated: false,
+        truncated: Default::default(),
     };
     let options = vec![
         PermissionOption {
