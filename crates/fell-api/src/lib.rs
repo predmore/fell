@@ -7,9 +7,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blobs;
 mod error;
 pub mod mailbox;
+pub mod reader;
 
+pub use blobs::Blobs;
 pub use error::{ApiError, ErrorCode};
 pub use mailbox::Mailbox;
 
