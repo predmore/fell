@@ -3362,6 +3362,65 @@ mod tests {
     }
 
     #[test]
+    fn responsive_preheaders_ignore_invalid_display_and_extra_hiding() {
+        let source = concat!(
+            "<style>@media (max-width:620px) {",
+            ".bad-keywords {display:none; display:none extra!important}",
+            ".bad-function {display:none; display:bogus(foo)!important}",
+            ".bad-list {display:none; display:inline flex list-item!important}",
+            ".list {display:list-item inline flow-root}",
+            ".lanes {display:inline Grid-Lanes}",
+            ".inline-lanes {display:inline-grid-lanes}",
+            ".flex {display:Inline Flex}",
+            ".attribute {display:Attr(data-layout)}",
+            r".escaped {display:\49 nline \46 lex}",
+            r".escaped-function {display:\41 ttr(data-layout)}",
+            ".variable {display:var(--layout)}",
+            ".collapsed {visibility:collapse}",
+            ".forced {visibility:force-hidden}",
+            ".fallback {visibility:visible; visibility:force-hidden}",
+            "}</style>",
+            "<div class=bad-keywords style='display:none'>Hide invalid keywords</div>",
+            "<div class=bad-function style='display:none'>Hide invalid function</div>",
+            "<div class=bad-list style='display:none'>Hide invalid list</div>",
+            "<div class=list style='display:none'>Keep list display</div>",
+            "<div class=lanes style='display:none'>Keep grid lanes</div>",
+            "<div class=inline-lanes style='display:none'>Keep inline grid lanes</div>",
+            "<div class=flex style='display:none'>Keep mixed-case flex</div>",
+            "<div class=attribute style='display:none'>Keep mixed-case function</div>",
+            "<div class=escaped style='display:none'>Keep escaped flex</div>",
+            "<div class=escaped-function style='display:none'>Keep escaped function</div>",
+            "<div class=variable style='display:none'>Keep variable display</div>",
+            "<div class=collapsed style='visibility:hidden'>Hide collapsed box",
+            "<span style='visibility:visible'>Keep visible child</span></div>",
+            "<table><tr class=collapsed style='visibility:hidden'><td>Hide collapsed row</td></tr>",
+            "<tr><td>Keep visible row</td></tr></table>",
+            "<div class=forced style='visibility:hidden'>Hide forced box</div>",
+            "<div class=fallback style='visibility:hidden'>Keep visibility fallback</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "list display",
+                "grid lanes",
+                "inline grid lanes",
+                "mixed-case flex",
+                "mixed-case function",
+                "escaped flex",
+                "escaped function",
+                "variable display",
+                "visible child",
+                "visible row",
+                "visibility fallback",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
     fn media_zero_lengths_accept_mixed_case_units() {
         let source = concat!(
             "<style>.clip {height:0;overflow:hidden}",
