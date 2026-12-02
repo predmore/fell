@@ -4,6 +4,7 @@
 
 mod acp;
 pub mod ai;
+mod citations;
 mod events;
 mod fell_tool;
 mod harness;
@@ -23,6 +24,7 @@ use std::time::Duration;
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use serde_json::Value;
 
+pub use citations::{MailCitation, mail_citation_tags, offered_mail_citations};
 pub use events::HostEvents;
 pub use fell_tool::{FELL_MCP_TOOLS, fell_tool};
 pub use harness::{HarnessId, HarnessPreset, LaunchSpec};
