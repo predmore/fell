@@ -294,15 +294,15 @@ const SUB_ROW_INSET: f32 = 12.;
 /// Chords are written as Vim writes them (`gv`), as `binding_text` writes
 /// them in the action rows, with two spaces between keys.
 const VISUAL_MODE_KEYS: &[(&str, &str)] = &[
-    ("In visual mode", "o  ⇧O  v  ⇧V  ctrl-v  gv  y  ⇧Y"),
-    ("Motions, with counts", "hjkl  (  )  {  }  %  gg  ⇧G"),
-    ("Words", "w  b  e  ge  ⇧W  ⇧B  ⇧E  g⇧E"),
+    ("In visual mode", "o  O  v  V  ctrl-v  gv  y  Y"),
+    ("Motions, with counts", "hjkl  (  )  {  }  %  gg  G"),
+    ("Words", "w  b  e  ge  W  B  E  gE"),
     ("Source lines", "0  ^  $  g_"),
     ("Screen lines", "gj  gk  g0  g$"),
-    ("Find on the line", "f  ⇧F  t  ⇧T  ;  ,"),
-    ("On screen", "⇧H  ⇧M  ⇧L"),
+    ("Find on the line", "f  F  t  T  ;  ,"),
+    ("On screen", "H  M  L"),
     ("Pages", "ctrl-d  ctrl-u  ctrl-f  ctrl-b"),
-    ("Words after i or a", "w  ⇧W  s  p"),
+    ("Words after i or a", "w  W  s  p"),
     ("Pairs after i or a", "\"  '  `  (  [  {  <"),
 ];
 
