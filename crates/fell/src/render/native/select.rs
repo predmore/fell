@@ -2468,6 +2468,7 @@ pub(super) fn active() -> bool {
 #[derive(Clone)]
 struct TableRowBounds {
     id: (u32, u32),
+    parent: Option<(u32, u32)>,
     group: Option<SharedString>,
     quote: u8,
     bounds: Bounds<Pixels>,
@@ -2485,6 +2486,7 @@ pub(super) struct RowspanContinuation {
 /// Record the entire row, including cells which have no selectable text.
 pub(super) fn register_table_row(
     id: (u32, u32),
+    parent: Option<(u32, u32)>,
     quote: u8,
     cells: Vec<Bounds<Pixels>>,
     continuations: Option<Rc<[RowspanContinuation]>>,
@@ -2498,6 +2500,7 @@ pub(super) fn register_table_row(
         };
         selection.0.borrow_mut().table_rows.push(TableRowBounds {
             id,
+            parent,
             group: group.clone(),
             quote,
             bounds,
