@@ -218,14 +218,27 @@ messages or text were left out. The same selection produces the same
 context hash for summary caching. Context marks unsent drafts and message
 bodies that are pending or too large to download.
 
+When there is room after the thread, context can add earlier mail that
+shares an address in From, To, or Cc. Related items have their own thread
+IDs and are marked as shared-participant matches. Fell ignores the
+mailbox's own delivery addresses and excludes Trash, Junk, and drafts
+from this lookup. Fell skips sending addresses found in any Sent or Drafts
+copy in the thread. It checks up to 2,000 eligible messages in a scan of
+at most 4,000 earlier messages. Fell reads up to forty matching bodies
+to fill the related-item limit, skipping empty or quote-only text.
+
 The read scope includes `get_thread_context`. Pass a thread ID and an
-optional body budget (12,000 by default, up to 32,000). Pass a message ID as
-`reply_to` to read that target first and use any remaining space for newer
-and older messages from the same thread, newest first. The read fails if
-the target is outside that thread or cannot fit in the response. Text is
-returned in `untrusted_email_content`. Each item has a `citation_key`, a `message_id`,
+optional body budget (12,000 by default, up to 32,000). Set
+`include_related` to false to read only the thread. `related_limit`
+defaults to eight earlier items and caps at twenty. Requests from a
+headless task pinned to one thread read only that thread. Text is returned
+in `untrusted_email_content`. Each item has a `citation_key`, a `message_id`,
 and a `thread_id`. Fell caps the serialized response at 256 KiB and counts
 items left out.
+
+Pass a message ID as `reply_to` to read that target first, followed by
+other messages from the same thread, newest first. The read fails if the
+target is outside that thread or cannot fit in the response.
 
 Use `[m:<message_id>]` or `[t:<thread_id>]` to cite a Fell tool result in an
 agent answer, using the ID as returned. Short citation keys such as `m1`

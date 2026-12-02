@@ -1041,18 +1041,17 @@ mod tests {
     fn task_thread_context_is_pinned_to_one_thread() {
         let grant = AgentGrant::enabled(true, true, true).with_annotation(true);
         let (mut session, unrelated) = session_with(grant, "bot");
-        let thread = session
-            .store
-            .upsert_message(&message(
-                "a1",
-                "pinnéd@x",
-                "Pinned thread",
-                "task context",
-                "billing",
-            ))
-            .unwrap();
-        session.task_scope = Some(tools::TaskScope::ThreadContext(thread.clone()));
+        let mut pinned = message("a1", "pinnéd@x", "Pinned thread", "task context", "billing");
+        pinned.headers.date_unix = 60;
+        let thread = session.store.upsert_message(&pinned).unwrap();
         init(&mut session);
+        let full = tool_json(&call(
+            &mut session,
+            "get_thread_context",
+            json!({"thread_id": thread.as_str()}),
+        ));
+        assert_eq!(full["items"][1]["message_id"], "root@x");
+        session.task_scope = Some(tools::TaskScope::ThreadContext(thread.clone()));
         assert_eq!(tool_names(&mut session), ["get_thread_context"]);
         let allowed = tool_json(&call(
             &mut session,
@@ -1062,12 +1061,14 @@ mod tests {
         let alias = allowed["thread_id"].as_str().unwrap();
         assert!(alias.starts_with("fellid:"));
         let reply_to = allowed["items"][0]["message_id"].as_str().unwrap();
-        let by_alias = tool_json(&call(
-            &mut session,
-            "get_thread_context",
-            json!({"thread_id": alias, "reply_to": reply_to}),
-        ));
-        assert_eq!(by_alias, allowed);
+        for args in [
+            json!({"thread_id": alias, "include_related": true, "related_limit": 20}),
+            json!({"thread_id": alias, "reply_to": reply_to, "include_related": true}),
+        ] {
+            let by_alias = tool_json(&call(&mut session, "get_thread_context", args));
+            assert_eq!(by_alias, allowed);
+        }
+        assert_eq!(allowed["items"].as_array().unwrap().len(), 1);
         assert!(
             allowed["items"]
                 .as_array()
@@ -1096,6 +1097,37 @@ mod tests {
             call(&mut session, "search", json!({"query": "invoice"}))["error"]["code"],
             -32602
         );
+    }
+
+    #[test]
+    fn thread_context_can_disable_or_limit_earlier_mail() {
+        let (mut session, thread) = session_with(AgentGrant::enabled(true, false, false), "bot");
+        init(&mut session);
+        for (id, date) in [("recent@x", 20), ("old@x", 10)] {
+            let mut mail = message("a1", id, "Earlier invoice", "Earlier details", "");
+            mail.headers.date_unix = date;
+            session.store.upsert_message(&mail).unwrap();
+        }
+        let context = |session: &mut Session, mut args: Value| {
+            args["thread_id"] = json!(thread.as_str());
+            tool_json(&call(session, "get_thread_context", args))
+        };
+        let result = context(&mut session, json!({}));
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1]["message_id"], "recent@x");
+        assert_eq!(items[1]["reasons"], json!(["shared_participant"]));
+        assert_eq!(items[1]["role"], "related");
+        assert_eq!(items[1]["citation_key"], "m2");
+        assert_eq!(items[2]["message_id"], "old@x");
+        for (options, count) in [
+            (json!({ "include_related": false }), 1),
+            (json!({ "related_limit": 0 }), 1),
+            (json!({ "related_limit": 1 }), 2),
+        ] {
+            let limited = context(&mut session, options);
+            assert_eq!(limited["items"].as_array().unwrap().len(), count);
+        }
     }
 
     #[test]
