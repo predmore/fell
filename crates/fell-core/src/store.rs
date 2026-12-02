@@ -52,7 +52,9 @@ mod write_lock;
 
 pub(crate) use bodies::html_excerpt_text;
 pub use bodies::{BodyRequest, PartKinds, PartStamp};
-pub use embedding_indexes::{EmbeddingIndexKey, EmbeddingInput, IndexedPassages};
+pub use embedding_indexes::{
+    EmbeddingIndexKey, EmbeddingIndexStatus, EmbeddingInput, IndexedPassages,
+};
 pub use intents::PendingFlags;
 pub(crate) use summaries::folder_names as message_folder_names;
 pub(crate) use summaries::label_names;
@@ -744,6 +746,7 @@ impl Store {
         // exist before that backfill runs.
         crate::embed::ensure_embedding_schema(&conn)?;
         conn.execute_batch(embedding_indexes::SCHEMA)?;
+        conn.execute_batch(embedding_indexes::SELECTION_SCHEMA)?;
         // Summaries first: every write transaction refreshes them on commit,
         // including the one that installs the threading triggers. Then the
         // threading tables, which the version 3 upgrade below already reads.

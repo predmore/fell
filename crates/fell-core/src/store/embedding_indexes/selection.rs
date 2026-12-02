@@ -1,0 +1,229 @@
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::{EmbeddingIndexKey, Store, immediate_transaction, register_index};
+use crate::{AccountId, Error, ProviderId, ProviderKind, Result};
+
+pub(crate) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS embedding_index_selection (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    target_id INTEGER NOT NULL REFERENCES embedding_index_keys(id) ON DELETE CASCADE,
+    active_id INTEGER REFERENCES embedding_index_keys(id) ON DELETE SET NULL
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_embedding_selection_target
+    ON embedding_index_selection(target_id);
+CREATE INDEX IF NOT EXISTS idx_embedding_selection_active
+    ON embedding_index_selection(active_id);
+"#;
+
+/// Progress for the selected provider. During a rebuild the active key may
+/// refer to an authorized previous provider. A build can keep filling its
+/// index after that index has become active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingIndexStatus {
+    pub active_key: Option<EmbeddingIndexKey>,
+    pub building_key: Option<EmbeddingIndexKey>,
+    pub indexed: u64,
+    pub total: u64,
+}
+
+impl Store {
+    /// Select the provider to build. An existing search index can remain
+    /// active if it is the target or matches the explicitly authorized
+    /// previous provider. Selecting `None` clears the search selection.
+    pub fn select_embedding_index(
+        &self,
+        account: &AccountId,
+        target: Option<&ProviderId>,
+        authorized_previous: Option<&ProviderId>,
+    ) -> Result<()> {
+        let Some(target) = target else {
+            self.conn.execute(
+                "DELETE FROM embedding_index_selection WHERE account_id = ?1",
+                [account.as_str()],
+            )?;
+            return Ok(());
+        };
+        let tx = immediate_transaction(&self.conn)?;
+        let target = EmbeddingIndexKey {
+            account: account.clone(),
+            provider: target.clone(),
+        };
+        register_index(&tx, &target)?;
+        let target_id = key_id(&tx, &target)?
+            .ok_or_else(|| Error::Invalid("embedding index key is missing".into()))?;
+        let allowed_id = match authorized_previous {
+            Some(provider) => key_id(
+                &tx,
+                &EmbeddingIndexKey {
+                    account: account.clone(),
+                    provider: provider.clone(),
+                },
+            )?,
+            None => None,
+        };
+        tx.execute(
+            "INSERT INTO embedding_index_selection (account_id, target_id)
+             VALUES (?1, ?2)
+             ON CONFLICT (account_id) DO UPDATE SET
+                target_id = excluded.target_id,
+                active_id = CASE WHEN active_id IN (excluded.target_id, ?3) THEN active_id END",
+            params![account.as_str(), target_id, allowed_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Give search the current key without counting indexed messages.
+    pub fn active_embedding_index(&self, account: &AccountId) -> Result<Option<EmbeddingIndexKey>> {
+        self.conn
+            .query_row(
+                "SELECT k.provider_kind, k.model, k.dims, k.revision
+             FROM embedding_index_selection s
+             JOIN embedding_index_keys k ON k.id = s.active_id AND k.account_id = s.account_id
+             WHERE s.account_id = ?1",
+                [account.as_str()],
+                |row| read_key(row, account),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Report the target's progress and the active search key in one snapshot.
+    /// An account without a selection has no status.
+    pub fn embedding_index_status(
+        &self,
+        account: &AccountId,
+    ) -> Result<Option<EmbeddingIndexStatus>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some((target_id, active_id)) = selected_ids(&tx, account)? else {
+            return Ok(None);
+        };
+        let active_key = active_id
+            .map(|id| read_key_id(&tx, account, id))
+            .transpose()?;
+        let (indexed, total) = coverage(&tx, account, target_id)?;
+        let building_key = if active_id == Some(target_id) && indexed == total {
+            None
+        } else {
+            Some(read_key_id(&tx, account, target_id)?)
+        };
+        tx.commit()?;
+        Ok(Some(EmbeddingIndexStatus {
+            active_key,
+            building_key,
+            indexed,
+            total,
+        }))
+    }
+
+    /// Promote a build after it covers at least 20 percent and all of the
+    /// newest 2,000 messages. Returns true if this key is now active.
+    pub fn promote_embedding_index(&self, key: &EmbeddingIndexKey) -> Result<bool> {
+        let tx = immediate_transaction(&self.conn)?;
+        let Some((target_id, active_id)) = selected_ids(&tx, &key.account)? else {
+            return Ok(false);
+        };
+        if key_id(&tx, key)? != Some(target_id) {
+            return Ok(false);
+        }
+        if active_id == Some(target_id) {
+            return Ok(true);
+        }
+        let (indexed, total) = coverage(&tx, &key.account, target_id)?;
+        if indexed < total.div_ceil(5) || !newest_complete(&tx, &key.account, target_id)? {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE embedding_index_selection SET active_id = target_id WHERE account_id = ?1",
+            [key.account.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+}
+
+fn key_id(conn: &Connection, key: &EmbeddingIndexKey) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM embedding_index_keys WHERE account_id = ?1 AND provider_kind = ?2
+         AND model = ?3 AND dims = ?4 AND revision = ?5",
+        params![
+            key.account.as_str(),
+            key.provider_kind(),
+            key.provider.model,
+            key.dims()?,
+            key.provider.revision
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn selected_ids(conn: &Connection, account: &AccountId) -> Result<Option<(i64, Option<i64>)>> {
+    conn.query_row(
+        "SELECT target_id, active_id FROM embedding_index_selection WHERE account_id = ?1",
+        [account.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn read_key_id(conn: &Connection, account: &AccountId, id: i64) -> Result<EmbeddingIndexKey> {
+    conn.query_row(
+        "SELECT provider_kind, model, dims, revision FROM embedding_index_keys
+         WHERE id = ?1 AND account_id = ?2",
+        params![id, account.as_str()],
+        |row| read_key(row, account),
+    )
+    .map_err(Into::into)
+}
+
+fn read_key(row: &rusqlite::Row<'_>, account: &AccountId) -> rusqlite::Result<EmbeddingIndexKey> {
+    let kind = match row.get::<_, String>(0)?.as_str() {
+        "local" => ProviderKind::Local,
+        "remote" => ProviderKind::Remote,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let dims: i64 = row.get(2)?;
+    let dims =
+        usize::try_from(dims).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, dims))?;
+    Ok(EmbeddingIndexKey {
+        account: account.clone(),
+        provider: ProviderId {
+            kind,
+            model: row.get(1)?,
+            dims,
+            revision: row.get(3)?,
+        },
+    })
+}
+
+fn coverage(conn: &Connection, account: &AccountId, index_id: i64) -> Result<(u64, u64)> {
+    conn.query_row(
+        "SELECT (SELECT count(*) FROM embedding_index_messages WHERE index_id = ?1),
+                (SELECT count(*) FROM messages WHERE account_id = ?2)",
+        params![index_id, account.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .map_err(Into::into)
+}
+
+fn newest_complete(conn: &Connection, account: &AccountId, index_id: i64) -> Result<bool> {
+    conn.query_row(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM (
+                SELECT message_id FROM messages WHERE account_id = ?1
+                ORDER BY date_unix DESC, rowid DESC LIMIT 2000
+            ) newest
+            WHERE NOT EXISTS (
+                SELECT 1 FROM embedding_index_messages e
+                WHERE e.index_id = ?2 AND e.message_id = newest.message_id
+            )
+         )",
+        params![account.as_str(), index_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}

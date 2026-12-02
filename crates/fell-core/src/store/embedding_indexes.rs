@@ -1,10 +1,14 @@
 //! Durable passage vectors for one account and provider identity.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Store, immediate_transaction};
 use crate::embed::{decode_vector, encode_vector};
 use crate::{AccountId, Error, MessageId, ProviderId, ProviderKind, Result};
+
+mod selection;
+pub use selection::EmbeddingIndexStatus;
+pub(super) use selection::SCHEMA as SELECTION_SCHEMA;
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS embedding_index_keys (
@@ -97,19 +101,7 @@ impl Store {
     /// Prepare durable storage for this key. A worker can reuse the same key
     /// after restart, with the passages already written under it.
     pub fn register_embedding_index(&self, key: &EmbeddingIndexKey) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO embedding_index_keys (account_id, provider_kind, model, dims, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (account_id, provider_kind, model, dims, revision) DO NOTHING",
-            params![
-                key.account.as_str(),
-                key.provider_kind(),
-                key.provider.model,
-                key.dims()?,
-                key.provider.revision
-            ],
-        )?;
-        Ok(())
+        register_index(&self.conn, key)
     }
 
     /// Remove one key and its passages, leaving other accounts and keys alone.
@@ -237,6 +229,22 @@ impl Store {
     }
 }
 
+fn register_index(conn: &Connection, key: &EmbeddingIndexKey) -> Result<()> {
+    conn.execute(
+        "INSERT INTO embedding_index_keys (account_id, provider_kind, model, dims, revision)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (account_id, provider_kind, model, dims, revision) DO NOTHING",
+        params![
+            key.account.as_str(),
+            key.provider_kind(),
+            key.provider.model,
+            key.dims()?,
+            key.provider.revision
+        ],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +281,164 @@ mod tests {
             body: "Due Friday",
             hash: "test-hash",
         }
+    }
+
+    #[test]
+    fn an_authorized_previous_index_stays_active_until_the_build_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let store = Store::open_mailbox(&path, false, true).unwrap();
+        let old = key("a", ProviderKind::Local, 2);
+        let new = key("a", ProviderKind::Remote, 3);
+        let id = seed(&store, &old.account);
+        store
+            .select_embedding_index(&old.account, Some(&old.provider), None)
+            .unwrap();
+        assert!(
+            store
+                .active_embedding_index(&old.account)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.promote_embedding_index(&old).unwrap());
+        assert!(
+            store
+                .replace_indexed_passages(&old, &id, input(), &[vec![1.0, 0.0]])
+                .unwrap()
+        );
+        assert!(store.promote_embedding_index(&old).unwrap());
+
+        store
+            .select_embedding_index(&old.account, Some(&new.provider), Some(&old.provider))
+            .unwrap();
+        assert!(!store.promote_embedding_index(&old).unwrap());
+        assert!(!store.promote_embedding_index(&new).unwrap());
+        drop(store);
+
+        let store = Store::open_existing_without_index(&path).unwrap();
+        let status = store.embedding_index_status(&old.account).unwrap().unwrap();
+        assert_eq!(status.active_key.as_ref(), Some(&old));
+        assert_eq!(status.building_key.as_ref(), Some(&new));
+        assert_eq!((status.indexed, status.total), (0, 1));
+        assert!(
+            store
+                .replace_indexed_passages(&new, &id, input(), &[vec![0.0, 1.0, 0.0]])
+                .unwrap()
+        );
+        assert!(store.promote_embedding_index(&new).unwrap());
+        let status = store.embedding_index_status(&new.account).unwrap().unwrap();
+        assert_eq!(status.active_key.as_ref(), Some(&new));
+        assert!(status.building_key.is_none());
+        assert_eq!(
+            store
+                .indexed_passages(status.active_key.as_ref().unwrap(), &id)
+                .unwrap()
+                .unwrap()
+                .vectors[0]
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn selecting_without_previous_authorization_and_turning_off_clear_the_active_key() {
+        let store = Store::open_in_memory().unwrap();
+        let previous = key("a", ProviderKind::Remote, 3);
+        let next = key("a", ProviderKind::Local, 2);
+        let id = seed(&store, &previous.account);
+        store
+            .select_embedding_index(&previous.account, Some(&previous.provider), None)
+            .unwrap();
+        assert!(
+            store
+                .replace_indexed_passages(&previous, &id, input(), &[])
+                .unwrap()
+        );
+        assert!(store.promote_embedding_index(&previous).unwrap());
+
+        store
+            .select_embedding_index(&next.account, Some(&next.provider), None)
+            .unwrap();
+        assert!(
+            store
+                .active_embedding_index(&next.account)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.promote_embedding_index(&previous).unwrap());
+        assert!(
+            store
+                .replace_indexed_passages(&next, &id, input(), &[])
+                .unwrap()
+        );
+        assert!(store.promote_embedding_index(&next).unwrap());
+        store.purge_embedding_index(&next).unwrap();
+        assert!(
+            store
+                .active_embedding_index(&next.account)
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .select_embedding_index(&previous.account, Some(&previous.provider), None)
+            .unwrap();
+        assert!(store.promote_embedding_index(&previous).unwrap());
+        store
+            .select_embedding_index(&previous.account, None, Some(&previous.provider))
+            .unwrap();
+        assert!(
+            store
+                .embedding_index_status(&previous.account)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.promote_embedding_index(&previous).unwrap());
+    }
+
+    #[test]
+    fn promotion_requires_both_minimum_coverage_and_the_newest_mail() {
+        let store = Store::open_in_memory().unwrap();
+        let target = key("a", ProviderKind::Local, 2);
+        seed(&store, &target.account);
+        store.conn.execute_batch(
+            "WITH RECURSIVE dates(n) AS (VALUES (2) UNION ALL SELECT n + 1 FROM dates WHERE n < 10001)
+             INSERT INTO messages (account_id, message_id, remote_id, thread_id, references_header,
+                                    from_email, subject, date_unix, snippet)
+             SELECT 'a', n || '@x', '', 'thread', '', 'sender@example.test', 'Invoice', n, '' FROM dates;"
+        ).unwrap();
+        store
+            .select_embedding_index(&target.account, Some(&target.provider), None)
+            .unwrap();
+        // The newest 2,000 fall just below 20% of this mailbox.
+        store.conn.execute_batch(
+            "INSERT INTO embedding_index_messages (index_id, account_id, message_id, input_hash)
+             SELECT s.target_id, m.account_id, m.message_id, 'completed'
+             FROM messages m JOIN embedding_index_selection s ON s.account_id = m.account_id
+             WHERE m.date_unix >= 8002;"
+        ).unwrap();
+        assert!(!store.promote_embedding_index(&target).unwrap());
+        // Complete enough older messages to clear 20%, then lose the newest.
+        store.conn.execute_batch(
+            "INSERT INTO embedding_index_messages (index_id, account_id, message_id, input_hash)
+             SELECT s.target_id, m.account_id, m.message_id, 'completed'
+             FROM messages m JOIN embedding_index_selection s ON s.account_id = m.account_id
+             WHERE m.date_unix < 3;
+             DELETE FROM embedding_index_messages WHERE message_id = '10001@x';"
+        ).unwrap();
+        assert!(!store.promote_embedding_index(&target).unwrap());
+        store.conn.execute_batch(
+            "INSERT INTO embedding_index_messages (index_id, account_id, message_id, input_hash)
+             SELECT target_id, account_id, '10001@x', 'completed' FROM embedding_index_selection;"
+        ).unwrap();
+        assert!(store.promote_embedding_index(&target).unwrap());
+        let status = store
+            .embedding_index_status(&target.account)
+            .unwrap()
+            .unwrap();
+        assert_eq!((status.indexed, status.total), (2002, 10001));
+        assert_eq!(status.active_key.as_ref(), Some(&target));
+        assert_eq!(status.building_key.as_ref(), Some(&target));
     }
 
     #[test]
