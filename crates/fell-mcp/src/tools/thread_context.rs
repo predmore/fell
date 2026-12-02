@@ -70,7 +70,9 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
         }
         // Preserve priority order even when JSON escaping or unusually long
         // ids take the serialized result over the wire cap.
-        items.pop();
+        if items.pop().is_none() {
+            return Err("thread context exceeds the tool response limit".into());
+        }
         let item = &context.items[items.len()];
         match item.role {
             ContextRole::Thread => omitted.thread += 1,
