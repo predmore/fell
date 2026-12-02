@@ -705,11 +705,17 @@ impl Inbox {
         }
     }
 
-    fn latest_agent_reply(&mut self) {
+    fn leave_agent_visual(&mut self) {
         self.agent.selection.cancel_visual_request();
         if self.agent.selection.visual().is_some() {
             self.agent.selection.leave_visual();
+            self.visual_count = 0;
+            self.visual_pending = super::reader_selection::VisualPending::None;
         }
+    }
+
+    fn latest_agent_reply(&mut self) {
+        self.leave_agent_visual();
         self.session.agent_panel.latest(Instant::now());
         self.agent.revealed = self.session.agent_panel.cursor;
         let list = &self.agent.list;
@@ -1354,10 +1360,7 @@ impl Inbox {
             self.agent.mode_picker = None;
         }
         if !arrangement.panel_visible() || !self.session.agent_focused {
-            self.agent.selection.cancel_visual_request();
-            if self.agent.selection.visual().is_some() {
-                self.agent.selection.leave_visual();
-        }
+            self.leave_agent_visual();
         }
         if !arrangement.panel_visible() && !closing && !leaving_pair {
             self.agent.latest_glide = None;
@@ -3081,6 +3084,7 @@ fn prompt_area(
                 .cursor_text()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     click.update(cx, |inbox, cx| {
+                        inbox.leave_agent_visual();
                         inbox.session.agent_focused = true;
                         inbox.session.agent_panel.focus_prompt_insert();
                         cx.notify();
@@ -3248,6 +3252,20 @@ mod tests {
             "gv stayed in the new reply"
         );
 
+        app.simulate_keystrokes(handle, "v 3 f");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.visual_count, 3);
+                assert_eq!(inbox.visual_pending.label(), "f");
+                inbox.latest_agent_reply();
+                assert_eq!(inbox.agent.selection.visual(), None);
+                assert_eq!(inbox.visual_count, 0);
+                assert_eq!(inbox.visual_pending.label(), "");
+            })
+            .unwrap();
+        draw(&mut app);
+        app.simulate_keystrokes(handle, "v 3 f");
+
         app.simulate_window_resize(handle, gpui::size(px(1800.), px(900.)));
         inbox
             .update(&mut app, |inbox, window, cx| {
@@ -3276,6 +3294,9 @@ mod tests {
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert!(inbox.agent.selection.has_group(&reply_group(0)));
+                assert_eq!(inbox.agent.selection.visual(), None);
+                assert_eq!(inbox.visual_count, 0);
+                assert_eq!(inbox.visual_pending.label(), "");
             })
             .unwrap();
         app.simulate_keystrokes(handle, "tab tab shift-tab y");
