@@ -11284,7 +11284,8 @@ mod tests {
 
     #[test]
     fn send_waits_for_a_frame_after_a_recipient_edit() {
-        let (_root, session) = crate::tests::real_session("draft");
+        let (_root, session) =
+            crate::tests::test_session("draft", fell_core::AccountId("local".into()));
         let folder = session.folder().to_path_buf();
         let hub = std::sync::Arc::new(fell_core::compose::DraftHub::new());
         hub.insert(session);
