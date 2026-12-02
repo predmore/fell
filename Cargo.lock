@@ -2226,6 +2226,7 @@ dependencies = [
  "fs4",
  "futures-lite 2.6.1",
  "inventory",
+ "jiff 0.2.46",
  "libc",
  "mail-parser",
  "miniz_oxide 0.8.9",
