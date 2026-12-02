@@ -67,23 +67,17 @@ pub(crate) fn call(session: &mut Session, name: &str, args: &Value) -> CallResul
     {
         return CallResult::Tool(tool_err(err));
     }
-    let result = dispatch(session, name, args);
-    CallResult::Tool(match result {
+    if is_compose_tool(name) {
+        return CallResult::Tool(call_compose(session, name, args));
+    }
+    CallResult::Tool(match dispatch(session, name, args) {
         Ok(body) => {
             fell_core::diagnostic!(DEBUG, "MCP tool completed");
-            if is_compose_tool(name) {
-                tool_compose(body, false)
-            } else {
-                tool_ok(body)
-            }
+            tool_ok(body)
         }
         Err(err) => {
             fell_core::diagnostic!(DEBUG, "MCP tool failed");
-            if is_compose_tool(name) {
-                tool_compose(json!({ "error": err }), true)
-            } else {
-                tool_err(err)
-            }
+            tool_err(err)
         }
     })
 }
@@ -132,11 +126,6 @@ fn dispatch(session: &Session, name: &str, args: &Value) -> Result<Value, String
         "annotate_thread" => annotate_thread(session, args),
         "create_draft" => create_draft(session, args),
         "list_drafts" => list_drafts(session, args),
-        "get_draft" => get_draft(session, args),
-        "get_compose_context" => get_compose_context(session, args),
-        "edit_draft" => edit_draft(session, args),
-        "replace_draft_body" => replace_draft_body(session, args),
-        "request_send" => request_send(session, args),
         "undo" => undo(session),
         _ => Err(format!("unknown tool {name}")),
     }
@@ -644,10 +633,45 @@ fn compose_id(args: &Value) -> Result<String, String> {
     Err("draft_id is required".into())
 }
 
-fn draft_rpc(op: &str, args: &Value, extra: Value) -> Result<Value, String> {
+fn call_compose(session: &Session, name: &str, args: &Value) -> Value {
+    let workspace = compose_id(args).and_then(|id| {
+        let cwd = authorize_compose(session, &id)?;
+        Ok((id, cwd))
+    });
+    let (id, cwd) = match workspace {
+        Ok(workspace) => workspace,
+        Err(err) => return tool_compose(json!({ "ok": false, "error": err }), true),
+    };
+    let result = match name {
+        "get_draft" => get_draft(session, &id),
+        "get_compose_context" => get_compose_context(session, &id),
+        "edit_draft" => edit_draft(session, &id, args),
+        "replace_draft_body" => replace_draft_body(session, &id, args),
+        "request_send" => request_send(session, &id),
+        _ => unreachable!("compose tool registry and dispatch disagree"),
+    };
+    match result {
+        Ok(body) => {
+            fell_core::diagnostic!(DEBUG, "MCP tool completed");
+            tool_compose(body, false)
+        }
+        Err(err) => {
+            fell_core::diagnostic!(DEBUG, "MCP tool failed");
+            tool_compose(
+                json!({
+                    "ok": false, "transmitted": false,
+                    "draft_id": id, "cwd": cwd, "error": err,
+                }),
+                true,
+            )
+        }
+    }
+}
+
+fn draft_rpc(op: &str, id: &str, extra: Value) -> Result<Value, String> {
     let mut request = serde_json::Map::new();
     request.insert("op".into(), Value::String(op.into()));
-    request.insert("draft_id".into(), Value::String(compose_id(args)?));
+    request.insert("draft_id".into(), Value::String(id.into()));
     request.insert(
         "agent".into(),
         extra.get("agent").cloned().unwrap_or(Value::Null),
@@ -673,15 +697,13 @@ fn draft_rpc(op: &str, args: &Value, extra: Value) -> Result<Value, String> {
     }
 }
 
-fn get_draft(session: &Session, args: &Value) -> Result<Value, String> {
-    let id = compose_id(args)?;
-    authorize_compose(session, &id)?;
+fn get_draft(session: &Session, id: &str) -> Result<Value, String> {
     let mut extra = serde_json::Map::new();
     extra.insert("agent".into(), Value::String(actor_name(session)));
-    match draft_rpc("get_draft", args, Value::Object(extra.clone())) {
+    match draft_rpc("get_draft", id, Value::Object(extra)) {
         Ok(value) => Ok(value),
         Err(err) if err.contains("not running") => fell_core::compose::file_fallback_get(
-            &id,
+            id,
             &actor_name(session),
             session.account_id.as_str(),
         )
@@ -695,16 +717,14 @@ fn get_draft(session: &Session, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn get_compose_context(session: &Session, args: &Value) -> Result<Value, String> {
-    authorize_compose(session, &compose_id(args)?)?;
+fn get_compose_context(session: &Session, id: &str) -> Result<Value, String> {
     let mut extra = serde_json::Map::new();
     extra.insert("agent".into(), Value::String(actor_name(session)));
-    match draft_rpc("get_compose_context", args, Value::Object(extra)) {
+    match draft_rpc("get_compose_context", id, Value::Object(extra)) {
         Ok(value) => Ok(value),
         Err(err) if err.contains("not running") => {
-            let id = compose_id(args)?;
             let folder = fell_core::compose::open_owned_draft(
-                &id,
+                id,
                 &actor_name(session),
                 session.account_id.as_str(),
             )?;
@@ -720,9 +740,7 @@ fn get_compose_context(session: &Session, args: &Value) -> Result<Value, String>
     }
 }
 
-fn edit_draft(session: &Session, args: &Value) -> Result<Value, String> {
-    let id = compose_id(args)?;
-    authorize_compose(session, &id)?;
+fn edit_draft(session: &Session, id: &str, args: &Value) -> Result<Value, String> {
     let edits = args
         .get("edits")
         .cloned()
@@ -734,7 +752,7 @@ fn edit_draft(session: &Session, args: &Value) -> Result<Value, String> {
         args.get("base_revision").cloned().unwrap_or(Value::from(0)),
     );
     extra.insert("edits".into(), edits.clone());
-    match draft_rpc("edit_draft", args, Value::Object(extra)) {
+    match draft_rpc("edit_draft", id, Value::Object(extra)) {
         Ok(value) => Ok(value),
         Err(err) if err.contains("not running") => {
             let list = edits.as_array().ok_or("edits must be a list")?;
@@ -744,7 +762,7 @@ fn edit_draft(session: &Session, args: &Value) -> Result<Value, String> {
                 let new = edit.get("new").and_then(Value::as_str).unwrap_or("");
                 last = fell_core::compose::file_fallback_edit(
                     &session.store,
-                    &id,
+                    id,
                     &actor_name(session),
                     session.account_id.as_str(),
                     old,
@@ -757,17 +775,16 @@ fn edit_draft(session: &Session, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn replace_draft_body(session: &Session, args: &Value) -> Result<Value, String> {
-    authorize_compose(session, &compose_id(args)?)?;
+fn replace_draft_body(session: &Session, id: &str, args: &Value) -> Result<Value, String> {
     let body = require_string(args, "body")?;
     let mut extra = serde_json::Map::new();
     extra.insert("agent".into(), Value::String(actor_name(session)));
     extra.insert("body".into(), Value::String(body.clone()));
-    match draft_rpc("replace_draft_body", args, Value::Object(extra)) {
+    match draft_rpc("replace_draft_body", id, Value::Object(extra)) {
         Ok(value) => Ok(value),
         Err(err) if err.contains("not running") => fell_core::compose::file_fallback_replace_body(
             &session.store,
-            &compose_id(args)?,
+            id,
             &actor_name(session),
             session.account_id.as_str(),
             &body,
@@ -776,13 +793,10 @@ fn replace_draft_body(session: &Session, args: &Value) -> Result<Value, String> 
     }
 }
 
-fn request_send(session: &Session, args: &Value) -> Result<Value, String> {
-    authorize_compose(session, &compose_id(args)?)?;
-    let _ = args.get("send");
-    let _ = args.get("confirm");
+fn request_send(session: &Session, id: &str) -> Result<Value, String> {
     let mut extra = serde_json::Map::new();
     extra.insert("agent".into(), Value::String(actor_name(session)));
-    match draft_rpc("request_send", args, Value::Object(extra)) {
+    match draft_rpc("request_send", id, Value::Object(extra)) {
         Ok(value) => {
             if value.get("transmitted").and_then(Value::as_bool) == Some(true) {
                 return Err("request_send refused to transmit".into());
@@ -976,7 +990,7 @@ fn actor_name(session: &Session) -> String {
     format!("agent:{}", session.agent_id)
 }
 
-fn authorize_compose(session: &Session, compose_id: &str) -> Result<(), String> {
+fn authorize_compose(session: &Session, compose_id: &str) -> Result<std::path::PathBuf, String> {
     let caller = actor_name(session);
     let account = session.account_id.as_str();
     if let Some(owner) = review_actor(session, compose_id)?
@@ -997,15 +1011,8 @@ fn authorize_compose(session: &Session, compose_id: &str) -> Result<(), String> 
         .map_err(|_| "draft is not open".to_string())?;
     let owner = recorded.as_ref().map(|draft| draft.owner.as_str());
     let owner = owner.filter(|value| !value.is_empty());
-    if !folder.join("draft.md").is_file() {
-        return match owner {
-            Some(name) if name == caller => Ok(()),
-            Some(_) => Err("this draft belongs to another agent".into()),
-            None => Err("draft is not open".into()),
-        };
-    }
     match owner {
-        Some(name) if name == caller => Ok(()),
+        Some(name) if name == caller => Ok(folder),
         Some(_) => Err("this draft belongs to another agent".into()),
         None => Err("draft is not open".into()),
     }
@@ -1103,11 +1110,21 @@ fn tool_compose(body: Value, is_error: bool) -> Value {
     if text.len() > MAX_TOOL_TEXT_BYTES
         && let Some(fields) = body.as_object_mut()
     {
-        fields.remove("untrusted_email_content");
+        if let Some(content) = fields.remove("untrusted_email_content")
+            && let Some(reason) = content["error"].as_str().and_then(|err| err.lines().next())
+        {
+            let reason: String = reason.chars().take(256).collect();
+            fields.insert("untrusted_email_content".into(), json!({ "error": reason }));
+        }
         fields.insert("content_omitted".into(), Value::Bool(true));
-        fields.insert("content_notice".into(), json!(
-            "The draft text exceeded the result limit. Read draft.md in cwd, or call get_compose_context for its location."
-        ));
+        let notice = if fields.contains_key("cwd") {
+            "The draft text exceeded the result limit. Read draft.md in cwd."
+        } else if fields.contains_key("draft_id") {
+            "The draft text exceeded the result limit. Call get_compose_context for its location."
+        } else {
+            "The draft text exceeded the result limit."
+        };
+        fields.insert("content_notice".into(), json!(notice));
         text = body.to_string();
     }
     tool_reply(text, is_error)

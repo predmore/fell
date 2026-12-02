@@ -223,6 +223,38 @@ fn debug_log_excludes_draft_text_and_tool_inputs() {
             .contains(body)
     );
 
+    let long_body = format!("{body}\n{}", "x".repeat(256 * 1024));
+    let replaced = server.request(
+        4,
+        "tools/call",
+        json!({"name": "replace_draft_body", "arguments": {
+            "draft_id": response["compose_id"], "body": long_body
+        }}),
+    );
+    assert_eq!(replaced["isError"], false);
+    let rejected = server.request(
+        5,
+        "tools/call",
+        json!({"name": "edit_draft", "arguments": {
+            "draft_id": response["compose_id"], "base_revision": 1,
+            "edits": [{"old": "no matching line", "new": token}]
+        }}),
+    );
+    assert_eq!(rejected["isError"], true);
+    let text = rejected["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() < 1024);
+    assert!(!text.contains(body));
+    let rejection: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(rejection["ok"], false);
+    assert_eq!(rejection["transmitted"], false);
+    assert_eq!(rejection["content_omitted"], true);
+    assert_eq!(rejection["draft_id"], response["compose_id"]);
+    assert_eq!(rejection["cwd"], response["cwd"]);
+    assert_eq!(
+        rejection["untrusted_email_content"]["error"],
+        "the text you tried to edit has changed"
+    );
+
     let path = sandbox.path().join("state/fell/logs/fell.log");
     let log = std::fs::read_to_string(&path).unwrap();
     assert!(log.contains("MCP tool completed"));
