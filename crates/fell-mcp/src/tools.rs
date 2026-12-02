@@ -30,6 +30,26 @@ pub(crate) enum ToolScope {
     Undo,
 }
 
+/// A ceiling on the live grant for one headless task.
+pub(crate) enum TaskScope {
+    Read,
+    ReadAnnotate,
+    ThreadContext(ThreadId),
+}
+
+impl TaskScope {
+    fn allows(&self, name: &str, scope: ToolScope) -> bool {
+        match self {
+            Self::Read => scope == ToolScope::Read,
+            Self::ReadAnnotate => {
+                scope == ToolScope::Read
+                    || (scope == ToolScope::Annotate && name == "annotate_thread")
+            }
+            Self::ThreadContext(_) => scope == ToolScope::Read && name == "get_thread_context",
+        }
+    }
+}
+
 pub(crate) struct Tool {
     pub name: &'static str,
     pub description: &'static str,
@@ -61,6 +81,9 @@ pub(crate) fn call(session: &mut Session, name: &str, args: &Value) -> CallResul
     let Some(scope) = scope_of(name) else {
         return CallResult::UnknownTool;
     };
+    if !task_allows(session.task_scope.as_ref(), name, scope) {
+        return CallResult::UnknownTool;
+    }
     if let Err(err) = authorize(session, scope) {
         return CallResult::Tool(tool_err(err));
     }
@@ -83,6 +106,10 @@ pub(crate) fn call(session: &mut Session, name: &str, args: &Value) -> CallResul
             tool_err(err)
         }
     })
+}
+
+pub(crate) fn task_allows(task: Option<&TaskScope>, name: &str, scope: ToolScope) -> bool {
+    task.is_none_or(|task| task.allows(name, scope))
 }
 
 fn is_compose_tool(name: &str) -> bool {

@@ -6,10 +6,11 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use fell_core::{Account, AccountId, AgentGrant, AgentSummary, Store};
+use fell_core::{Account, AccountId, AgentGrant, AgentSummary, Store, ThreadId};
 
 use crate::protocol::Session;
 use crate::setup::{self, Env, Harness, ServerSpec, Written};
+use crate::tools::TaskScope;
 
 const HELP: &str = "\
 fell-mcp — local MCP server for Fell
@@ -21,7 +22,7 @@ Usage:
   fell-mcp list [--account ID]
   fell-mcp revoke AGENT [--account ID]
   fell-mcp grant  AGENT [--read] [--triage] [--draft] [--annotate] [--account ID]
-  fell-mcp serve  --account ID --agent ID [--store PATH]
+  fell-mcp serve  --account ID --agent ID [--store PATH] [--task-scope SCOPE] [--task-thread ID]
   fell-mcp --version
 
 Harnesses: claude-code, codex, gemini, opencode, goose.
@@ -37,6 +38,9 @@ Scopes:
              unsnooze, and undo of those
   --draft    create_draft, list_drafts, and undo of those
   --annotate annotate_thread and undo of agent notes
+
+Task sessions can narrow serve with --task-scope read, read-annotate or
+thread-context. The thread-context scope requires --task-thread ID.
 
 Every command uses Fell's mailbox ($FELL_STORE, else
 $XDG_DATA_HOME/fell/mail.db) unless --store is given, and the only account
@@ -193,6 +197,8 @@ struct Opts {
     store: Option<PathBuf>,
     account: Option<String>,
     agent: Option<String>,
+    task_scope: Option<String>,
+    task_thread: Option<String>,
     read: bool,
     triage: bool,
     draft: bool,
@@ -204,6 +210,25 @@ struct Opts {
 impl Opts {
     fn any_scope(&self) -> bool {
         self.read || self.triage || self.draft || self.annotate
+    }
+
+    fn task_scope(&self) -> Result<Option<TaskScope>, CliError> {
+        let scope = match (self.task_scope.as_deref(), self.task_thread.as_deref()) {
+            (None, None) => return Ok(None),
+            (Some("read"), None) => TaskScope::Read,
+            (Some("read-annotate"), None) => TaskScope::ReadAnnotate,
+            (Some("thread-context"), Some(thread)) if !thread.is_empty() => {
+                TaskScope::ThreadContext(ThreadId(thread.to_string()))
+            }
+            (Some("thread-context"), _) => {
+                return Err(CliError::new("thread-context needs --task-thread ID"));
+            }
+            (_, Some(_)) => {
+                return Err(CliError::new("--task-thread requires thread-context scope"));
+            }
+            (Some(_), None) => return Err(CliError::new("unknown task scope")),
+        };
+        Ok(Some(scope))
     }
 }
 
@@ -264,6 +289,15 @@ fn parse(args: &[OsString]) -> Result<(Command, Opts), CliError> {
             "--store" => opts.store = Some(PathBuf::from(value("--store")?)),
             "--account" => opts.account = Some(arg_str(&value("--account")?)?.to_string()),
             "--agent" => opts.agent = Some(arg_str(&value("--agent")?)?.to_string()),
+            "--task-scope" if opts.task_scope.is_none() => {
+                opts.task_scope = Some(arg_str(&value(flag)?)?.to_string());
+            }
+            "--task-thread" if opts.task_thread.is_none() => {
+                opts.task_thread = Some(arg_str(&value(flag)?)?.to_string());
+            }
+            "--task-scope" | "--task-thread" => {
+                return Err(CliError::new(format!("{flag} can only be passed once")));
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::new(format!("unknown flag {other}")));
             }
@@ -278,6 +312,9 @@ fn parse(args: &[OsString]) -> Result<(Command, Opts), CliError> {
     }
     if (opts.write || opts.print) && command != Command::Add {
         return Err(CliError::new("--write and --print are for add"));
+    }
+    if command != Command::Serve && (opts.task_scope.is_some() || opts.task_thread.is_some()) {
+        return Err(CliError::new("task scope flags are for serve"));
     }
     match command {
         Command::Add => {
@@ -1084,11 +1121,13 @@ fn revoke(opts: &Opts, io: &mut Io<'_>) -> Result<(), CliError> {
 }
 
 fn serve(opts: &Opts, io: &mut Io<'_>) -> Result<(), CliError> {
+    let task_scope = opts.task_scope()?;
     fell_core::diagnostic!(INFO, "MCP server starting");
     let (_, store) = open_store(opts, io)?;
     let account = resolve_account(&store, opts.account.as_deref(), io)?.id;
     let agent = opts.agent.clone().unwrap_or_default();
-    let mut session = Session::new(store, account, agent).map_err(CliError::new)?;
+    let mut session =
+        Session::new_scoped(store, account, agent, task_scope).map_err(CliError::new)?;
     // `cli_main` already holds the stdin lock in `io.input`; std's stdin
     // lock is not reentrant, so serve over the same handles.
     session

@@ -1163,3 +1163,52 @@ fn serve_speaks_mcp_over_the_handles_it_was_given() {
     assert!(ran.out.contains(r#""id":1"#), "{}", ran.out);
     assert!(ran.out.contains(r#""id":2"#), "{}", ran.out);
 }
+
+#[test]
+fn serve_task_thread_scope_requires_a_thread_and_narrows_the_grant() {
+    let ctx = Ctx::new();
+    Store::open(ctx.store())
+        .unwrap()
+        .set_agent_grant(
+            &AccountId("demo".into()),
+            "bot",
+            AgentGrant::enabled(true, true, true),
+        )
+        .unwrap();
+    let mut args = [
+        "fell-mcp",
+        "serve",
+        "--account",
+        "demo",
+        "--agent",
+        "bot",
+        "--task-scope",
+        "thread-context",
+    ]
+    .to_vec();
+    assert_eq!(
+        ctx.run(&args, "", false).result.unwrap_err().to_string(),
+        "thread-context needs --task-thread ID"
+    );
+    args.extend(["--task-thread", "thread-id"]);
+    for (flag, value) in [
+        ("--task-scope", "read-annotate"),
+        ("--task-thread", "other-thread"),
+    ] {
+        let repeated = [args.as_slice(), &[flag, value]].concat();
+        let error = ctx.run(&repeated, "", false).result.unwrap_err();
+        assert_eq!(error.to_string(), format!("{flag} can only be passed once"));
+    }
+    let request = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+    );
+    let ran = ctx.run(&args, request, false);
+    assert!(ran.result.is_ok(), "{:?} {}", ran.result, ran.err);
+    let response: Value = serde_json::from_str(ran.out.lines().nth(1).unwrap()).unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "get_thread_context");
+}
