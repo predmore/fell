@@ -547,7 +547,7 @@ mod tests {
         let text = rich("<p>Wow!<a href=\"https://example.com/i.png\">the chart</a></p>");
         assert_eq!(text, "Wow\\![the chart](https://example.com/i.png)");
         let doc = markdown_to_doc(&text);
-        let BlockBody::Paragraph { inlines } = &doc.blocks[0].body else {
+        let BlockBody::Paragraph { inlines, .. } = &doc.blocks[0].body else {
             panic!("{doc:?}");
         };
         assert!(
@@ -644,6 +644,14 @@ mod tests {
         assert_eq!(
             rich(html),
             "**Ada**\n\\- not a list\n1\\. not a number\n\na\\*b\\_c \\[x\\]"
+        );
+    }
+
+    #[test]
+    fn a_rich_pasted_link_keeps_its_existing_line_break() {
+        assert_eq!(
+            rich("<p><a href='https://example.com/'>line<br>two</a></p>"),
+            "[line](https://example.com/)\n[two](https://example.com/)"
         );
     }
 }

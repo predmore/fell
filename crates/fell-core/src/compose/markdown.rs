@@ -32,6 +32,9 @@ pub enum BlockBody {
     },
     Paragraph {
         inlines: Vec<Inline>,
+        /// Source rows that begin after a rendered hard break, relative to
+        /// the start of the paragraph. Absent for paragraphs parsed from HTML.
+        break_rows: Vec<usize>,
     },
     List {
         ordered: bool,
@@ -103,6 +106,15 @@ struct SrcLine<'a> {
 
 /// Write the native HTML document in the editor's Markdown dialect.
 pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
+    markdown_blocks_from_html(blocks, false)
+}
+
+/// Recover hard breaks when opening a draft whose only body is HTML.
+pub(crate) fn html_draft_to_markdown(blocks: &[fell_render::Block]) -> String {
+    markdown_blocks_from_html(blocks, true)
+}
+
+fn markdown_blocks_from_html(blocks: &[fell_render::Block], keep_breaks: bool) -> String {
     use fell_render::{Block, StyledDocument};
     blocks
         .iter()
@@ -112,10 +124,20 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                     format!(
                         "{} {}",
                         "#".repeat((*level).into()),
-                        markdown_inlines(inlines)
+                        markdown_inlines(inlines, false)
                     )
                 }
-                Block::Paragraph { inlines } => markdown_inlines(inlines),
+                Block::Paragraph { inlines } => {
+                    let mut text = markdown_inlines(inlines, keep_breaks);
+                    if keep_breaks {
+                        let end = text
+                            .trim_end_matches([' ', '\t'])
+                            .trim_end_matches("\\\n")
+                            .len();
+                        text.truncate(end);
+                    }
+                    text
+                }
                 Block::List {
                     ordered,
                     start,
@@ -130,7 +152,7 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                         } else {
                             "- ".into()
                         };
-                        let body = document_to_markdown(&item.blocks);
+                        let body = markdown_blocks_from_html(&item.blocks, false);
                         format!(
                             "{prefix}{}",
                             body.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -138,7 +160,7 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),
-                Block::Quote { blocks } => document_to_markdown(blocks)
+                Block::Quote { blocks } => markdown_blocks_from_html(blocks, keep_breaks)
                     .split('\n')
                     .map(|line| format!("> {line}"))
                     .collect::<Vec<_>>()
@@ -157,7 +179,7 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
                 }
                 Block::Image { source, alt } => markdown_image(source, alt),
                 Block::Small { blocks } | Block::ReplyHeader { blocks } => {
-                    document_to_markdown(blocks)
+                    markdown_blocks_from_html(blocks, keep_breaks)
                 }
                 Block::Table { .. } => StyledDocument::blocks_text(std::slice::from_ref(block))
                     .split('\n')
@@ -172,19 +194,19 @@ pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
         .join("\n\n")
 }
 
-fn markdown_inlines(inlines: &[fell_render::Inline]) -> String {
+fn markdown_inlines(inlines: &[fell_render::Inline], keep_breaks: bool) -> String {
     use fell_render::{Inline, StyledDocument};
     let mut text = String::new();
     for inline in inlines {
         match inline {
             Inline::Text(value) => text.push_str(&escape_markdown(value)),
             Inline::Emphasis(children) => {
-                let value = markdown_inlines(children);
+                let value = markdown_inlines(children, keep_breaks);
                 let marker = if value.contains('*') { "_" } else { "*" };
                 text.push_str(&format!("{marker}{value}{marker}"));
             }
             Inline::Strong(children) => {
-                let value = markdown_inlines(children);
+                let value = markdown_inlines(children, keep_breaks);
                 let marker = if value.starts_with('*') || value.ends_with('*') {
                     "__"
                 } else {
@@ -192,7 +214,7 @@ fn markdown_inlines(inlines: &[fell_render::Inline]) -> String {
                 };
                 text.push_str(&format!("{marker}{value}{marker}"));
             }
-            Inline::Strike(children) => text.push_str(&markdown_inlines(children)),
+            Inline::Strike(children) => text.push_str(&markdown_inlines(children, keep_breaks)),
             Inline::Code(value) if !value.contains('`') => text.push_str(&format!("`{value}`")),
             Inline::Code(value) => text.push_str(&escape_markdown(value)),
             Inline::Link { href, children } => {
@@ -200,6 +222,11 @@ fn markdown_inlines(inlines: &[fell_render::Inline]) -> String {
                 let label = StyledDocument::blocks_text(&[fell_render::Block::Paragraph {
                     inlines: children.clone(),
                 }]);
+                let label = if keep_breaks {
+                    label.replace('\n', "\\\n")
+                } else {
+                    label
+                };
                 text.push_str(&format!(
                     "[{}]({})",
                     label.replace("](", "] ("),
@@ -210,7 +237,7 @@ fn markdown_inlines(inlines: &[fell_render::Inline]) -> String {
                 escape_trailing_bang(&mut text);
                 text.push_str(&markdown_image(source, alt));
             }
-            Inline::LineBreak => text.push(' '),
+            Inline::LineBreak => text.push_str(if keep_breaks { "\\\n" } else { " " }),
         }
     }
     text
@@ -362,14 +389,21 @@ fn parse_block_inlines(
     start: usize,
     map: &SourceMap,
     images: Option<&mut ImageScan<'_>>,
-) -> Vec<Inline> {
-    match images {
-        None => parse_inlines(text, 0, &mut |_, _| {}),
-        Some(images) => parse_inlines(text, start, &mut |path, range| {
-            let range = source_offset(map, range.start)..source_offset(map, range.end);
-            (images.visit)(path, range);
-        }),
-    }
+) -> (Vec<Inline>, Vec<usize>) {
+    let mut breaks = Vec::new();
+    let inlines = match images {
+        None => parse_inlines(text, start, &mut |_, _| {}, &mut breaks),
+        Some(images) => parse_inlines(
+            text,
+            start,
+            &mut |path, range| {
+                let range = source_offset(map, range.start)..source_offset(map, range.end);
+                (images.visit)(path, range);
+            },
+            &mut breaks,
+        ),
+    };
+    (inlines, breaks)
 }
 
 /// Image collection runs during paint. Share the block boundaries and inline
@@ -407,7 +441,7 @@ fn markdown_blocks(
             let level = heading_level(line.text);
             let content = line.text[level as usize..].trim_start();
             let marker = line.text.len() - content.len();
-            let inlines =
+            let (inlines, _) =
                 parse_block_inlines(content, line.start + marker, map, images.as_deref_mut());
             if !images_only {
                 blocks.push(Block {
@@ -446,9 +480,15 @@ fn markdown_blocks(
             continue;
         }
         let track_source = images.as_ref().is_some_and(|scan| scan.track_source);
-        let (text, paragraph_map) = join_paragraph(&lines[index..next], map, track_source);
+        let mut break_candidates = Vec::new();
+        let (text, paragraph_map) = join_paragraph(
+            &lines[index..next],
+            map,
+            track_source,
+            &mut break_candidates,
+        );
         let trimmed = text.trim_start();
-        let inlines = parse_block_inlines(
+        let (inlines, breaks) = parse_block_inlines(
             trimmed.trim_end(),
             text.len() - trimmed.len(),
             &paragraph_map,
@@ -467,9 +507,22 @@ fn markdown_blocks(
                 },
             });
         } else {
+            let mut break_candidates = break_candidates.into_iter();
+            let break_rows = breaks
+                .into_iter()
+                .map(|at| {
+                    let (_, row) = break_candidates
+                        .find(|&(offset, _)| offset == at)
+                        .expect("parsed newline came from a source hard break");
+                    row
+                })
+                .collect();
             blocks.push(Block {
                 source: Some((lines[index].start, end)),
-                body: BlockBody::Paragraph { inlines },
+                body: BlockBody::Paragraph {
+                    inlines,
+                    break_rows,
+                },
             });
         }
         index = next;
@@ -495,7 +548,10 @@ pub fn html_to_doc(html: &str) -> StyledDoc {
         let inlines = std::mem::take(paragraph);
         blocks.push(Block {
             source: None,
-            body: BlockBody::Paragraph { inlines },
+            body: BlockBody::Paragraph {
+                inlines,
+                break_rows: Vec::new(),
+            },
         });
     };
     while index < bytes.len() {
@@ -931,7 +987,7 @@ fn take_list(
         let text = content.trim_end();
         if !images_only || text.contains("![") {
             let offset = line.start + line.text.len() - content.len();
-            let inlines = parse_block_inlines(text, offset, map, images.as_deref_mut());
+            let (inlines, _) = parse_block_inlines(text, offset, map, images.as_deref_mut());
             if !images_only {
                 items.push(inlines);
             }
@@ -986,6 +1042,7 @@ fn join_paragraph(
     lines: &[SrcLine<'_>],
     map: &SourceMap,
     track_source: bool,
+    break_candidates: &mut Vec<(usize, usize)>,
 ) -> (String, Vec<(usize, usize)>) {
     let mut text = String::new();
     let mut paragraph_map = Vec::new();
@@ -1008,6 +1065,9 @@ fn join_paragraph(
         }
         text.push_str(content);
         if continues {
+            if hard_break {
+                break_candidates.push((text.len(), offset + 1));
+            }
             text.push(if hard_break { '\n' } else { ' ' });
         }
     }
@@ -1018,6 +1078,7 @@ fn parse_inlines(
     text: &str,
     offset: usize,
     visit_image: &mut impl FnMut(&str, Range<usize>),
+    breaks: &mut Vec<usize>,
 ) -> Vec<Inline> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
@@ -1034,6 +1095,7 @@ fn parse_inlines(
             buf.truncate(buf.trim_end_matches(' ').len());
             flush(&mut buf, &mut out);
             out.push(Inline::LineBreak);
+            breaks.push(offset + index + usize::from(escaped_break));
             index += 1 + usize::from(escaped_break);
             continue;
         }
@@ -1065,6 +1127,7 @@ fn parse_inlines(
                     &text[index + 2..close],
                     offset + index + 2,
                     visit_image,
+                    breaks,
                 )));
                 index = close + 2;
                 continue;
@@ -1083,6 +1146,7 @@ fn parse_inlines(
                     &text[index + 1..close],
                     offset + index + 1,
                     visit_image,
+                    breaks,
                 )));
                 index = close + 1;
                 continue;
@@ -1107,6 +1171,11 @@ fn parse_inlines(
             && let Some((label, href, end)) = link_at(&text[index..])
         {
             flush(&mut buf, &mut out);
+            breaks.extend(
+                label
+                    .match_indices('\n')
+                    .map(|(at, _)| offset + index + 1 + at),
+            );
             out.push(Inline::Link {
                 text: label_with_breaks(label, "\n"),
                 href: href.to_string(),
@@ -1250,7 +1319,7 @@ fn block_html(block: &Block) -> String {
                 inner = inlines_html(inlines)
             )
         }
-        BlockBody::Paragraph { inlines } => {
+        BlockBody::Paragraph { inlines, .. } => {
             format!(
                 "<p style=\"margin:0.4em 0\">{inner}</p>",
                 inner = inlines_html(inlines)
@@ -1557,7 +1626,7 @@ mod tests {
             let [block] = doc.blocks.as_slice() else {
                 panic!("a hard break belongs to the same paragraph");
             };
-            let BlockBody::Paragraph { inlines } = &block.body else {
+            let BlockBody::Paragraph { inlines, .. } = &block.body else {
                 panic!("expected paragraph");
             };
             assert!(matches!(inlines[1], Inline::LineBreak));
@@ -1637,7 +1706,7 @@ mod tests {
             ) {
                 for block in blocks {
                     match &block.body {
-                        BlockBody::Paragraph { inlines } => {
+                        BlockBody::Paragraph { inlines, .. } => {
                             out.push(format!("{depth}:{}", text(inlines)))
                         }
                         BlockBody::Quote { blocks } => walk(blocks, depth + 1, text, out),

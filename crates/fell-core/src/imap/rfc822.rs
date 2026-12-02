@@ -298,7 +298,7 @@ pub(crate) fn html_draft_body(html: &str) -> String {
     if doc.plain_text().trim().is_empty() {
         return String::new();
     }
-    crate::compose::document_to_markdown(&doc.blocks)
+    crate::compose::html_draft_to_markdown(&doc.blocks)
 }
 
 /// Parse the exact outgoing MIME without inventing a server copy or UID.
@@ -1496,6 +1496,33 @@ mod tests {
         assert_eq!(
             html_draft_body(html),
             "c. Outline\nd. Revise\n\nII. Read\nIII. Send"
+        );
+    }
+
+    #[test]
+    fn html_only_draft_breaks_survive_saving_again() {
+        let identity = crate::Identity {
+            address: "me@example.test".into(),
+            name: "Me".into(),
+            signature: None,
+        };
+        let raw = concat!(
+            "From: me@example.test\r\nContent-Type: text/html\r\n\r\n",
+            "<p>First<br><strong>second</strong><br>Third<br></p>",
+        );
+        let imported = parse_draft(
+            &AccountId("fixture".into()),
+            &[identity],
+            "imported",
+            raw.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(imported.body, "First\\\n**second**\\\nThird");
+        let (_, outgoing) = crate::compose::server_draft_payload(&imported, &[]);
+        assert!(
+            outgoing
+                .html
+                .contains("First<br><strong>second</strong><br>Third")
         );
     }
 

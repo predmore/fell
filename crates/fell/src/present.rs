@@ -821,7 +821,7 @@ fn mark_unavailable_images(blocks: &mut [fell_core::compose::Block], unavailable
 
     for block in blocks {
         match &mut block.body {
-            BlockBody::Heading { inlines, .. } | BlockBody::Paragraph { inlines } => {
+            BlockBody::Heading { inlines, .. } | BlockBody::Paragraph { inlines, .. } => {
                 mark_inlines(inlines, unavailable);
             }
             BlockBody::List { items, .. } => {
@@ -835,6 +835,7 @@ fn mark_unavailable_images(blocks: &mut [fell_core::compose::Block], unavailable
                     inlines: vec![Inline::Em(vec![Inline::Text(
                         unavailable_attachment_label(src),
                     )])],
+                    break_rows: Vec::new(),
                 };
             }
             _ => {}
@@ -877,7 +878,7 @@ pub fn markdown_snippet(body: &str, subject: &str) -> String {
         for block in items {
             match &block.body {
                 BlockBody::Heading { inlines: items, .. }
-                | BlockBody::Paragraph { inlines: items } => {
+                | BlockBody::Paragraph { inlines: items, .. } => {
                     draft_inline_text(out, items);
                     out.push(" ".into());
                 }
@@ -2026,7 +2027,7 @@ mod tests {
         let [BodyBlock::Markdown { doc, .. }] = reader[0].body.blocks.as_slice() else {
             panic!("expected a styled draft");
         };
-        let BlockBody::Paragraph { inlines } = &doc.blocks[0].body else {
+        let BlockBody::Paragraph { inlines, .. } = &doc.blocks[0].body else {
             panic!("expected a paragraph");
         };
         assert!(inlines.contains(&Inline::Text(" [chart.png unavailable] ".into())));
