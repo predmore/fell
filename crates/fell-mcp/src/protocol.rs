@@ -20,6 +20,7 @@ use crate::tools;
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const GRANT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_REQUEST_ID_BYTES: usize = 256;
 const TOOLS_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
 
 pub struct Session {
@@ -205,24 +206,29 @@ impl Session {
         let Some(obj) = value.as_object() else {
             return Some(rpc_error(&Value::Null, -32600, "invalid request"));
         };
-        let has_id = obj.contains_key("id");
-        let id = obj.get("id").cloned().unwrap_or(Value::Null);
         let method = obj.get("method").and_then(Value::as_str);
         let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
-        if !has_id {
+        let Some(id) = obj.get("id") else {
             if jsonrpc_ok && self.initialized && method == Some("notifications/initialized") {
                 self.client_ready = true;
             }
             return None;
+        };
+        if !matches!(id, Value::Null | Value::Number(_))
+            && !id
+                .as_str()
+                .is_some_and(|id| id.len() <= MAX_REQUEST_ID_BYTES)
+        {
+            return Some(rpc_error(&Value::Null, -32600, "invalid request id"));
         }
         let Some(method) = method else {
-            return Some(rpc_error(&id, -32600, "invalid request"));
+            return Some(rpc_error(id, -32600, "invalid request"));
         };
         if !jsonrpc_ok {
-            return Some(rpc_error(&id, -32600, "invalid request"));
+            return Some(rpc_error(id, -32600, "invalid request"));
         }
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        Some(self.handle_request(method, &id, &params))
+        let params = obj.get("params").unwrap_or(&Value::Null);
+        Some(self.handle_request(method, id, params))
     }
 
     pub fn serve<R: BufRead, W: Write + Send>(
@@ -1167,6 +1173,22 @@ mod tests {
     }
 
     #[test]
+    fn request_ids_cannot_bypass_the_response_limit() {
+        let (mut session, _) = session_with(AgentGrant::DISABLED, "bot");
+        for id in [
+            json!({ "text": "not an id" }),
+            json!("a".repeat(MAX_REQUEST_ID_BYTES + 1)),
+        ] {
+            let response = rpc(
+                &mut session,
+                json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+            );
+            assert!(response["id"].is_null());
+            assert_eq!(response["error"]["code"], -32600);
+        }
+    }
+
+    #[test]
     fn triage_tools_stay_off_without_the_scope_and_mutations_are_limited() {
         let (mut session, _thread) = session_with(AgentGrant::enabled(true, false, false), "bot");
         init(&mut session);
@@ -1409,7 +1431,13 @@ mod tests {
             }),
         ));
         assert_eq!(edited["transmitted"], false);
-        assert!(edited["draft_md"].as_str().unwrap().contains("beta"));
+        assert!(edited.get("draft_md").is_none());
+        assert!(
+            edited["untrusted_email_content"]["draft_md"]
+                .as_str()
+                .unwrap()
+                .contains("beta")
+        );
         let requested = tool_json(&call(
             &mut session,
             "request_send",

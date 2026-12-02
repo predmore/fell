@@ -932,6 +932,16 @@ impl DraftHub {
         };
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+        if !matches!(
+            op,
+            "get_draft"
+                | "get_compose_context"
+                | "edit_draft"
+                | "replace_draft_body"
+                | "request_send"
+        ) {
+            return denied(&id, "unknown draft op");
+        }
         let draft_id = request
             .get("draft_id")
             .and_then(Value::as_str)
@@ -953,15 +963,7 @@ impl DraftHub {
         let Some(session) = sessions.get(&draft_id) else {
             return denied(&id, "unknown draft");
         };
-        if matches!(
-            op,
-            "get_draft"
-                | "get_compose_context"
-                | "edit_draft"
-                | "replace_draft_body"
-                | "request_send"
-        ) && !session.allows_agent(&agent)
-        {
+        if !session.allows_agent(&agent) {
             return denied(&id, "this draft belongs to another agent");
         }
         let writes = matches!(op, "edit_draft" | "replace_draft_body" | "request_send");
@@ -1011,12 +1013,18 @@ impl DraftHub {
             (None, sessions)
         };
         let session = sessions.get_mut(&draft_id).expect("checked live draft");
+        let changes = session.take_user_changes(&agent, op == "get_draft");
+        if matches!(op, "edit_draft" | "replace_draft_body")
+            && let Err(error) = &changes
+        {
+            return denied(&id, error);
+        }
+        let changes = changes.ok();
         let mut flush = false;
         let mut reveal = None;
         let mut reply = match op {
-            "get_draft" => ok_draft(id, session, &agent),
+            "get_draft" => draft_reply(id, session, changes),
             "get_compose_context" => {
-                let changes = session.take_user_changes(&agent);
                 json!({
                     "id": id,
                     "ok": true,
@@ -1029,7 +1037,6 @@ impl DraftHub {
                 })
             }
             "edit_draft" => {
-                let changes = session.take_user_changes(&agent);
                 let base = request
                     .get("base_revision")
                     .and_then(Value::as_u64)
@@ -1053,6 +1060,8 @@ impl DraftHub {
                         "id": id,
                         "ok": false,
                         "transmitted": false,
+                        "draft_id": session.id(),
+                        "cwd": session.folder(),
                         "error": err,
                         "revision": session.revision(),
                         "draft_md": session.serialize(),
@@ -1060,29 +1069,31 @@ impl DraftHub {
                     }),
                     None => {
                         flush = true;
-                        ok_draft_with(id, session, &agent, changes)
+                        draft_reply(id, session, changes)
                     }
                 }
             }
             "replace_draft_body" => {
-                let changes = session.take_user_changes(&agent);
                 let body = request.get("body").and_then(Value::as_str).unwrap_or("");
-                match session.replace_body(body) {
+                let replaced = if changes.as_ref().is_some_and(|diff| !diff.is_empty()) {
+                    Err("the user edited the draft since your last read. Review the current draft before replacing it".into())
+                } else {
+                    session.replace_body(body)
+                };
+                match replaced {
                     Ok(()) => {
                         flush = true;
-                        ok_draft_with(id, session, &agent, changes)
+                        draft_reply(id, session, changes)
                     }
-                    Err(err) => json!({
-                        "id": id,
-                        "ok": false,
-                        "transmitted": false,
-                        "error": err,
-                        "user_changes_since_your_last_read": changes,
-                    }),
+                    Err(err) => {
+                        let mut reply = draft_reply(id, session, changes);
+                        reply["ok"] = Value::Bool(false);
+                        reply["error"] = Value::String(err);
+                        reply
+                    }
                 }
             }
             "request_send" => {
-                let changes = session.take_user_changes(&agent);
                 let transmitted = session.request_send();
                 session.note_send_request(&agent);
                 *self.focused.lock().expect("focused") = Some(draft_id.clone());
@@ -1096,6 +1107,7 @@ impl DraftHub {
                     "opened": false,
                     "focused": false,
                     "draft_id": snap.id,
+                    "cwd": session.folder(),
                     "revision": snap.revision,
                     "to": snap.to.iter().map(|item| item.raw.clone()).collect::<Vec<_>>(),
                     "cc": snap.cc.iter().map(|item| item.raw.clone()).collect::<Vec<_>>(),
@@ -1111,12 +1123,7 @@ impl DraftHub {
                     "note": "Nothing was sent. Mail leaves only when the person presses send in the compose editor.",
                 })
             }
-            _ => json!({
-                "id": id,
-                "ok": false,
-                "transmitted": false,
-                "error": "unknown draft op"
-            }),
+            _ => unreachable!("draft operation validated before dispatch"),
         };
         drop(access);
         if flush {
@@ -1266,12 +1273,7 @@ fn denied(id: &Value, error: &str) -> String {
     .to_string()
 }
 
-fn ok_draft(id: Value, session: &mut DraftSession, agent: &str) -> Value {
-    let changes = session.take_user_changes(agent);
-    ok_draft_with(id, session, agent, changes)
-}
-
-fn ok_draft_with(id: Value, session: &DraftSession, _agent: &str, changes: String) -> Value {
+fn draft_reply(id: Value, session: &DraftSession, changes: Option<String>) -> Value {
     let snap = session.snapshot();
     json!({
         "id": id,
@@ -1383,6 +1385,7 @@ pub fn file_fallback_edit(
         "ok": true,
         "transmitted": false,
         "draft_id": draft_id,
+        "cwd": folder,
         "draft_md": snap.text,
         "in_reply_to": snap.in_reply_to,
         "unreviewed": snap.unreviewed,
@@ -1402,6 +1405,9 @@ pub fn file_fallback_replace_body(
     let access = store
         .lock_agent_draft_access(session.account_id(), agent)
         .map_err(|err| err.to_string())?;
+    if !super::session::draft_recovery_fits(session.body()) {
+        return Err("the previous body is too large to return as a backup; use targeted edits or open the draft in Compose".into());
+    }
     let previous = session.body().to_string();
     session.replace_body(body)?;
     drop(access);
@@ -1410,6 +1416,7 @@ pub fn file_fallback_replace_body(
         "ok": true,
         "transmitted": false,
         "draft_id": draft_id,
+        "cwd": folder,
         "draft_md": session.serialize(),
         "previous_body": previous,
         "in_reply_to": session.fields().in_reply_to,
@@ -1432,10 +1439,100 @@ mod tests {
     use crate::AccountId;
     use std::fs;
 
+    fn call_d1(hub: &DraftHub, mut request: Value) -> Value {
+        request["id"] = json!(1);
+        request["draft_id"] = json!("d1");
+        request["agent"] = json!("agent:bot");
+        serde_json::from_str(&hub.handle_line(&request.to_string())).unwrap()
+    }
+
+    #[test]
+    fn live_edits_require_a_read_and_replace_preserves_newer_typing() {
+        let (_temp, hub) = hub_with_d1();
+        grant_d1(&hub);
+        let context = call_d1(&hub, json!({"op": "get_compose_context"}));
+        assert_eq!(context["ok"], true);
+        assert!(context["user_changes_since_your_last_read"].is_null());
+        hub.with_session("d1", |session| {
+            session.set_body_from_user("Typing before the first read\n".into());
+        });
+
+        let edit =
+            json!({"op": "edit_draft", "edits": [{"old": "Hi", "new": "Different subject"}]});
+        let replace = json!({"op": "replace_draft_body", "body": "replacement"});
+        for request in [edit, replace.clone()] {
+            let denied = call_d1(&hub, request);
+            assert_eq!(denied["ok"], false);
+            assert!(denied["error"].as_str().unwrap().contains("call get_draft"));
+        }
+        let read = call_d1(&hub, json!({"op": "get_draft"}));
+        assert_eq!(read["body"], "Typing before the first read\n");
+        assert_eq!(read["subject"], "Hi");
+
+        hub.with_session("d1", |session| {
+            session.set_body_from_user("Typing after the first read\n".into());
+        });
+        let denied = call_d1(&hub, replace.clone());
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["body"], "Typing after the first read\n");
+        assert!(
+            denied["user_changes_since_your_last_read"]
+                .as_str()
+                .unwrap()
+                .contains("+Typing after the first read")
+        );
+        hub.with_session("d1", |session| {
+            assert_eq!(session.body(), "Typing after the first read\n");
+        });
+        assert_eq!(call_d1(&hub, replace)["ok"], true);
+    }
+
+    #[test]
+    fn a_withheld_live_draft_blocks_agent_edits() {
+        for read_before_typing in [false, true] {
+            let (_temp, hub) = hub_with_d1();
+            grant_d1(&hub);
+            let call = |request| call_d1(&hub, request);
+            if read_before_typing {
+                let read = call(json!({"op": "get_draft"}));
+                assert_eq!(read["user_changes_since_your_last_read"], "");
+            }
+
+            let body = format!("alpha\n{}\n", "x".repeat(256 * 1024));
+            let revision = hub.with_session("d1", |session| {
+                session.set_body_from_user(body.clone());
+                session.revision()
+            });
+            let read = call(json!({"op": "get_draft"}));
+            assert!(read["user_changes_since_your_last_read"].is_null());
+            let folder = hub
+                .with_session("d1", |session| session.folder().to_path_buf())
+                .unwrap();
+            assert_eq!(read["cwd"], json!(folder));
+
+            for request in [
+                json!({"op": "edit_draft", "edits": [{"old": "alpha", "new": "beta"}]}),
+                json!({"op": "replace_draft_body", "body": "replacement"}),
+            ] {
+                let denied = call(request);
+                assert_eq!(denied["ok"], false);
+                assert_eq!(denied["transmitted"], false);
+                assert!(denied["error"].as_str().unwrap().contains("too large"));
+            }
+            hub.with_session("d1", |session| {
+                assert_eq!(session.body(), body);
+                assert_eq!(Some(session.revision()), revision);
+            });
+            let read = call(json!({"op": "get_draft"}));
+            assert!(read["user_changes_since_your_last_read"].is_null());
+        }
+    }
+
     #[test]
     fn request_send_and_edit_never_transmit() {
         let (_temp, hub) = hub_with_d1();
         grant_d1(&hub);
+        assert_eq!(call_d1(&hub, json!({"op": "get_draft"}))["ok"], true);
         let edited = hub.handle_line(
             &json!({
                 "id": 1,

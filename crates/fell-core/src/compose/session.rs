@@ -25,6 +25,14 @@ use super::writer::{
 
 const DEBOUNCE_MS: u64 = 150;
 
+/// Leave room in the 256 KiB MCP result for metadata and error text.
+const DRAFT_RECOVERY_BYTES: usize = 192 * 1024;
+
+pub(super) fn draft_recovery_fits(text: &str) -> bool {
+    text.len() <= DRAFT_RECOVERY_BYTES
+        && serde_json::to_string(text).is_ok_and(|json| json.len() <= DRAFT_RECOVERY_BYTES)
+}
+
 const CHANGED_ATTACHMENT: &str = "an attachment changed after it was shown";
 const CHECKING_ATTACHMENT: &str =
     "still checking an attachment that was just shown; try sending again in a moment";
@@ -1179,16 +1187,31 @@ impl DraftSession {
         Ok(())
     }
 
-    pub fn take_user_changes(&mut self, agent: &str) -> String {
+    /// The first complete draft or a later bounded diff establishes what the
+    /// agent has seen. A partial reply cannot establish the initial baseline.
+    pub fn take_user_changes(
+        &mut self,
+        agent: &str,
+        includes_full_draft: bool,
+    ) -> Result<String, &'static str> {
+        const TOO_LARGE: &str = "the current draft or unread user edits are too large to review through MCP. Open the draft in Compose";
         let current = self.user_serialized();
-        let previous = self
-            .agent_seen
-            .get(agent)
-            .cloned()
-            .unwrap_or_else(|| current.clone());
-        let diff = merge::unified_diff(&previous, &current);
+        let diff = if let Some(previous) = self.agent_seen.get(agent) {
+            merge::unified_diff(previous, &current)
+        } else {
+            if !draft_recovery_fits(&self.serialize()) {
+                return Err(TOO_LARGE);
+            }
+            if !includes_full_draft {
+                return Err("call get_draft before editing this live draft");
+            }
+            String::new()
+        };
+        if !draft_recovery_fits(&diff) {
+            return Err(TOO_LARGE);
+        }
         self.agent_seen.insert(agent.to_string(), current);
-        diff
+        Ok(diff)
     }
 
     pub fn draft_disk(&self) -> Option<DraftDisk> {
@@ -2692,12 +2715,25 @@ mod tests {
     #[test]
     fn user_changes_are_coalesced_for_the_agent() {
         let (_temp, mut session) = temp_session("alpha\n");
-        assert!(session.take_user_changes("bot").is_empty());
+        assert_eq!(session.take_user_changes("bot", true).as_deref(), Ok(""));
         session.set_body_from_user("alpha!\n".into());
         session.set_body_from_user("alpha!!\n".into());
-        let diff = session.take_user_changes("bot");
+        let diff = session.take_user_changes("bot", true).unwrap();
         assert!(diff.contains("alpha!!"), "{diff}");
         assert!(!diff.contains("alpha!\n-") && diff.matches("alpha!").count() >= 1);
+    }
+
+    #[test]
+    fn an_oversized_user_diff_stays_pending() {
+        let (_temp, mut session) = temp_session("alpha\n");
+        assert_eq!(session.take_user_changes("bot", true).as_deref(), Ok(""));
+        session.set_body_from_user(format!("{}\n", "\\".repeat(DRAFT_RECOVERY_BYTES / 2)));
+        assert!(session.take_user_changes("bot", true).is_err());
+        assert!(session.take_user_changes("bot", true).is_err());
+        session.set_body_from_user("alpha revised\n".into());
+        let diff = session.take_user_changes("bot", true).unwrap();
+        assert!(diff.contains("-alpha\n"));
+        assert!(diff.contains("+alpha revised\n"));
     }
 
     #[test]
