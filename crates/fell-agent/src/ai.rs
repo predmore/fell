@@ -111,26 +111,22 @@ impl AiTaskOutput {
 
     /// Decode, validate and sanitize a reply within the task's byte limit.
     pub fn parse(raw: &str, task: &AiTaskSpec) -> Result<Self, AiError> {
-        Self::validate(
-            raw,
-            task.max_output_bytes,
-            &compile_schema(&task.output_schema)?,
-        )
+        Self::validate(raw, task, &compile_schema(&task.output_schema)?)
     }
 
     fn validate(
         raw: &str,
-        max_output_bytes: usize,
+        task: &AiTaskSpec,
         schema: &jsonschema::Validator,
     ) -> Result<Self, AiError> {
-        if raw.len() > max_output_bytes {
+        if raw.len() > task.max_output_bytes {
             return Err(AiError::InvalidOutput);
         }
         let mut value = serde_json::from_str(raw).map_err(|_| AiError::InvalidOutput)?;
         if !schema.is_valid(&value) {
             return Err(AiError::InvalidOutput);
         }
-        sanitize(&mut value)?;
+        sanitize(&mut value, task.feature == AiFeature::DraftAssist)?;
         if !schema.is_valid(&value) {
             return Err(AiError::InvalidOutput);
         }
@@ -142,22 +138,43 @@ fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, AiError> {
     jsonschema::validator_for(schema).map_err(|_| AiError::RunnerFailed)
 }
 
-fn sanitize(value: &mut Value) -> Result<(), AiError> {
+fn sanitize(value: &mut Value, preserve_draft_shaping: bool) -> Result<(), AiError> {
     match value {
         Value::String(text) => text.retain(safe_character),
-        Value::Array(items) => items.iter_mut().try_for_each(sanitize)?,
+        Value::Array(items) => items
+            .iter_mut()
+            .try_for_each(|item| sanitize(item, false))?,
         Value::Object(fields) => {
             for (key, value) in fields {
                 // Rewriting a key could change its meaning or overwrite another field.
                 if !key.chars().all(|ch| !ch.is_control() && safe_character(ch)) {
                     return Err(AiError::InvalidOutput);
                 }
-                sanitize(value)?;
+                if preserve_draft_shaping
+                    && key == "body"
+                    && let Value::String(text) = value
+                {
+                    text.retain(|ch| is_text_shaping_control(ch) || safe_character(ch));
+                } else {
+                    sanitize(value, false)?;
+                }
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+pub(super) fn is_text_shaping_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
+            | '\u{200c}'
+            | '\u{200d}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
 }
 
 fn safe_character(ch: char) -> bool {
@@ -383,6 +400,24 @@ mod tests {
         task.output_schema = json!({"type": "object"});
         assert_eq!(
             AiTaskOutput::parse(r#"{"\u0000":null}"#, &task),
+            Err(AiError::InvalidOutput)
+        );
+    }
+
+    #[test]
+    fn only_an_assisted_draft_body_keeps_shaping_controls() {
+        let shaped = "❤\u{fe0f}\u{200d}🔥";
+        let raw = json!({"body": shaped, "other": shaped}).to_string();
+        let mut task = task();
+        task.max_output_bytes = 128;
+        let summary = AiTaskOutput::parse(&raw, &task).unwrap();
+        assert_eq!(summary.into_json(), json!({"body": "❤🔥", "other": "❤🔥"}));
+
+        task.feature = AiFeature::DraftAssist;
+        let draft = AiTaskOutput::parse(&raw, &task).unwrap();
+        assert_eq!(draft.into_json(), json!({"body": shaped, "other": "❤🔥"}));
+        assert_eq!(
+            AiTaskOutput::parse(r#"{"b\u200dody":"Hello"}"#, &task),
             Err(AiError::InvalidOutput)
         );
     }

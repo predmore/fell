@@ -5,7 +5,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
-use crate::ai::{AiCancel, AiError, AiFeature, AiInputId, AiTaskOutput, AiTaskSpec};
+use crate::ai::{
+    AiCancel, AiError, AiFeature, AiInputId, AiTaskOutput, AiTaskSpec, is_text_shaping_control,
+};
 
 const MAX_TEXT_BYTES: usize = 24 * 1024;
 const MAX_INSTRUCTION_BYTES: usize = 4 * 1024;
@@ -172,13 +174,7 @@ impl DraftAssistOutput {
         }
         body.retain(|ch| match ch {
             '\n' | '\t' => true,
-            // These characters shape adjacent text or emoji.
-            '\u{180b}'..='\u{180d}'
-            | '\u{180f}'
-            | '\u{200c}'
-            | '\u{200d}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{e0100}'..='\u{e01ef}' => true,
+            _ if is_text_shaping_control(ch) => true,
             // Default-ignorable characters outside the Format category.
             '\u{034f}'
             | '\u{115f}'..='\u{1160}'
