@@ -433,6 +433,7 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.agent.latest_glide = None;
         if self.focus_agent_link(item, back, window, cx) {
             return;
         }
@@ -504,6 +505,7 @@ impl Inbox {
         ) {
             return false;
         }
+        self.agent.latest_glide = None;
         let group = reply_group(item);
         if selection
             .group()
@@ -704,6 +706,10 @@ impl Inbox {
     }
 
     fn latest_agent_reply(&mut self) {
+        self.agent.selection.cancel_visual_request();
+        if self.agent.selection.visual().is_some() {
+            self.agent.selection.leave_visual();
+        }
         self.session.agent_panel.latest(Instant::now());
         self.agent.revealed = self.session.agent_panel.cursor;
         let list = &self.agent.list;
