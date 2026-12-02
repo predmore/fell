@@ -7,6 +7,7 @@
 //! Every other MIME part is listed by its IMAP section ([`MimePart`]); its
 //! bytes are not kept.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -467,12 +468,18 @@ fn parse_message(
         .and_then(|date| valid_date(&date))
         .unwrap_or(0);
     let proton_conversation_id = parsed.as_ref().and_then(proton_conversation);
+    let parts = parsed.as_ref().map(body_parts).unwrap_or_default();
     let body_text = parsed
         .as_ref()
-        .and_then(|message| message.body_text(0))
-        .map(|body| body.into_owned())
+        .and_then(|message| {
+            if parts.plain.is_none() {
+                canonical_html_body(message)
+                    .map(|html| mail_parser::decoders::html::html_to_text(&html))
+            } else {
+                message.body_text(0).map(Cow::into_owned)
+            }
+        })
         .filter(|body| !body.trim().is_empty());
-    let parts = parsed.as_ref().map(body_parts).unwrap_or_default();
     let snippet = html_only_snippet_text(&parts)
         .map(|text| cap_snippet(&text).to_owned())
         .unwrap_or_else(|| snippet(body_text.as_deref().unwrap_or(&subject)));
@@ -633,19 +640,25 @@ pub(crate) fn fetched_body_parts(
     if trusted {
         keep_sender_attestation(&message, &mut parts);
     }
-    // Use the same first text-body entry as sync's body_text(0). For
-    // HTML-only mail, it is the original HTML before the reader joins parts.
     let canonical_html = if foreground && parts.plain.is_none() {
-        message
-            .text_body()
-            .next()
-            .filter(|part| matches!(part.kind(), PartKind::Html))
-            .and_then(|part| part.text())
-            .map(|html| html.into_owned())
+        canonical_html_body(&message).map(Cow::into_owned)
     } else {
         None
     };
     (id, parts, canonical_html)
+}
+
+/// The original HTML used for search when there is no usable plain part.
+/// A blank plain alternative can occupy the first text-body slot. In that
+/// case take the first HTML alternative, before the reader joins later parts.
+fn canonical_html_body<'a>(message: &'a mail_parser::Message<'_>) -> Option<Cow<'a, str>> {
+    let is_html = |part: &mail_parser::MessagePart<'_>| matches!(part.kind(), PartKind::Html);
+    message
+        .text_body()
+        .next()
+        .filter(is_html)
+        .or_else(|| message.html_body().find(is_html))
+        .and_then(|part| part.text())
 }
 
 fn keep_sender_attestation(message: &mail_parser::Message<'_>, parts: &mut MessageParts) {
