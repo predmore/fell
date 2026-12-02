@@ -1212,3 +1212,29 @@ fn serve_task_thread_scope_requires_a_thread_and_narrows_the_grant() {
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "get_thread_context");
 }
+
+#[test]
+fn summary_scope_requires_a_thread_and_lowercase_context_hash() {
+    let mut opts = Opts {
+        task_scope: Some("summary-context".into()),
+        ..Opts::default()
+    };
+    assert!(opts.task_scope().is_err());
+    opts.task_thread = Some("summary-thread".into());
+    for invalid in [None, Some("1234".into()), Some("A".repeat(64))] {
+        opts.task_context_hash = invalid;
+        assert!(opts.task_scope().is_err());
+    }
+    opts.task_context_hash = Some("b".repeat(64));
+    let Some(TaskScope::SummaryContext {
+        thread,
+        context_hash,
+    }) = opts.task_scope().unwrap()
+    else {
+        panic!("expected a summary context scope");
+    };
+    assert_eq!(thread.as_str(), "summary-thread");
+    assert_eq!(context_hash, "b".repeat(64));
+    opts.task_scope = Some("thread-context".into());
+    assert!(opts.task_scope().is_err());
+}

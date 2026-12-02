@@ -185,6 +185,13 @@ suggestions. The `thread-context` profile serves `get_thread_context` for one
 named thread with related mail excluded.
 Each call also checks the current agent grant.
 
+The `summary-context` profile serves `get_thread_context` for the thread
+and context hash Fell assigned. It uses the default context budget and
+includes earlier related mail selected by the context builder. It checks
+summary consent and the current harness override. If the current context
+has a different hash, the tool returns an error so the task can retry with
+a new context. The result includes the hash and its original citation keys.
+
 The runner accepts a single JSON value in the harness's answer. It checks the
 byte limit and validates against the schema before and after removing control
 characters and invisible formatting. Newlines and tabs stay in text fields.

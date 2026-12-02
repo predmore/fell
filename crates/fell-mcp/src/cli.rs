@@ -22,7 +22,7 @@ Usage:
   fell-mcp list [--account ID]
   fell-mcp revoke AGENT [--account ID]
   fell-mcp grant  AGENT [--read] [--triage] [--draft] [--annotate] [--account ID]
-  fell-mcp serve  --account ID --agent ID [--store PATH] [--task-scope SCOPE] [--task-thread ID]
+  fell-mcp serve  --account ID --agent ID [--store PATH] [--task-scope SCOPE] [--task-thread ID] [--task-context-hash HASH]
   fell-mcp --version
 
 Harnesses: claude-code, codex, gemini, opencode, goose.
@@ -40,7 +40,8 @@ Scopes:
   --annotate annotate_thread and undo of agent notes
 
 Task sessions can narrow serve with --task-scope read, read-annotate or
-thread-context. The thread-context scope requires --task-thread ID.
+thread-context, or summary-context. Both context scopes require --task-thread ID.
+The summary-context scope also requires --task-context-hash HASH (64 lowercase hex digits).
 
 Every command uses Fell's mailbox ($FELL_STORE, else
 $XDG_DATA_HOME/fell/mail.db) unless --store is given, and the only account
@@ -199,6 +200,7 @@ struct Opts {
     agent: Option<String>,
     task_scope: Option<String>,
     task_thread: Option<String>,
+    task_context_hash: Option<String>,
     read: bool,
     triage: bool,
     draft: bool,
@@ -213,6 +215,29 @@ impl Opts {
     }
 
     fn task_scope(&self) -> Result<Option<TaskScope>, CliError> {
+        if self.task_scope.as_deref() == Some("summary-context") {
+            let thread = self.task_thread.as_deref().filter(|id| !id.is_empty());
+            let Some(thread) = thread else {
+                return Err(CliError::new("summary-context needs --task-thread ID"));
+            };
+            let hash = self.task_context_hash.as_deref().filter(|hash| {
+                hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            let Some(context_hash) = hash else {
+                return Err(CliError::new(
+                    "summary-context needs a valid --task-context-hash",
+                ));
+            };
+            return Ok(Some(TaskScope::SummaryContext {
+                thread: ThreadId(thread.to_owned()),
+                context_hash: context_hash.to_owned(),
+            }));
+        }
+        if self.task_context_hash.is_some() {
+            return Err(CliError::new(
+                "--task-context-hash requires summary-context scope",
+            ));
+        }
         let scope = match (self.task_scope.as_deref(), self.task_thread.as_deref()) {
             (None, None) => return Ok(None),
             (Some("read"), None) => TaskScope::Read,
@@ -295,7 +320,10 @@ fn parse(args: &[OsString]) -> Result<(Command, Opts), CliError> {
             "--task-thread" if opts.task_thread.is_none() => {
                 opts.task_thread = Some(arg_str(&value(flag)?)?.to_string());
             }
-            "--task-scope" | "--task-thread" => {
+            "--task-context-hash" if opts.task_context_hash.is_none() => {
+                opts.task_context_hash = Some(arg_str(&value(flag)?)?.to_string());
+            }
+            "--task-scope" | "--task-thread" | "--task-context-hash" => {
                 return Err(CliError::new(format!("{flag} can only be passed once")));
             }
             other if other.starts_with('-') => {
@@ -313,7 +341,11 @@ fn parse(args: &[OsString]) -> Result<(Command, Opts), CliError> {
     if (opts.write || opts.print) && command != Command::Add {
         return Err(CliError::new("--write and --print are for add"));
     }
-    if command != Command::Serve && (opts.task_scope.is_some() || opts.task_thread.is_some()) {
+    if command != Command::Serve
+        && (opts.task_scope.is_some()
+            || opts.task_thread.is_some()
+            || opts.task_context_hash.is_some())
+    {
         return Err(CliError::new("task scope flags are for serve"));
     }
     match command {

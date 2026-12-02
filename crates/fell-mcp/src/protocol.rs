@@ -121,7 +121,7 @@ impl Session {
         }
         // Load the search model and vectors on their own thread now, so the
         // agent's first hybrid search does not wait for them.
-        if !matches!(task_scope, Some(tools::TaskScope::ThreadContext(_))) {
+        if tools::task_allows(task_scope.as_ref(), "search", tools::ToolScope::Read) {
             store.warm_search();
         }
         Ok(Self {
@@ -1128,6 +1128,89 @@ mod tests {
             let limited = context(&mut session, options);
             assert_eq!(limited["items"].as_array().unwrap().len(), count);
         }
+    }
+
+    #[test]
+    fn summary_context_requires_consent_and_the_exact_snapshot() {
+        use fell_core::ai_policy::{AiFeature, AiFeatureSettings};
+        use fell_core::store::context::format_context_hash;
+        use fell_core::{ContextBuilder, ContextOptions};
+
+        let (mut session, earlier) = session_with(AgentGrant::enabled(true, true, true), "bot");
+        let mut mail = message("a1", "summary@x", "Summary", "Later details", "");
+        mail.headers.date_unix = 60;
+        let thread = session.store.upsert_message(&mail).unwrap();
+        let context = ContextBuilder::new(&session.store)
+            .build(&session.account_id, &thread, ContextOptions::default())
+            .unwrap();
+        let hash = format_context_hash(context.content_hash());
+        session.task_scope = Some(tools::TaskScope::SummaryContext {
+            thread: thread.clone(),
+            context_hash: hash.clone(),
+        });
+        init(&mut session);
+        let read = |session: &mut Session, args: Value| call(session, "get_thread_context", args);
+        let args = json!({"thread_id": thread.as_str()});
+        let enable = |session: &Session, override_id: &str| {
+            session
+                .store
+                .set_ai_feature_settings(
+                    &session.account_id,
+                    AiFeature::Summary,
+                    &AiFeatureSettings {
+                        enabled: true,
+                        harness_override: Some(override_id.into()),
+                    },
+                )
+                .unwrap();
+        };
+        for override_id in [None, Some("other-harness")] {
+            if let Some(override_id) = override_id {
+                enable(&session, override_id);
+            }
+            let denied = read(&mut session, args.clone());
+            assert_eq!(denied["result"]["isError"], true);
+            assert_eq!(
+                tool_text(&denied),
+                "AI summaries are disabled for this harness"
+            );
+        }
+        enable(&session, "bot");
+        assert_eq!(tool_names(&mut session), ["get_thread_context"]);
+        let result = tool_json(&read(&mut session, args.clone()));
+        assert_eq!(result["context_hash"], hash);
+        assert_eq!(result["items"][0]["message_id"], "summary@x");
+        assert_eq!(result["items"][1]["message_id"], "root@x");
+        assert_eq!(result["items"][1]["role"], "related");
+        session
+            .store
+            .set_ai_feature_settings(
+                &session.account_id,
+                AiFeature::Summary,
+                &AiFeatureSettings::default(),
+            )
+            .unwrap();
+        let denied = read(&mut session, args.clone());
+        assert_eq!(
+            tool_text(&denied),
+            "AI summaries are disabled for this harness"
+        );
+        enable(&session, "bot");
+        let denied = read(&mut session, json!({"thread_id": earlier.as_str()}));
+        assert_eq!(tool_text(&denied), "thread is outside this task's scope");
+        let denied = read(
+            &mut session,
+            json!({"thread_id": thread.as_str(), "budget_tokens": 1}),
+        );
+        assert_eq!(tool_text(&denied), "summary context uses fixed options");
+
+        let mut reply = message("a1", "new@x", "Re: Summary", "Changed snapshot", "");
+        reply.headers.in_reply_to = Some(mail.headers.message_id);
+        reply.headers.date_unix = 61;
+        assert_eq!(session.store.upsert_message(&reply).unwrap(), thread);
+        let changed = read(&mut session, args);
+        assert_eq!(changed["result"]["isError"], true);
+        assert_eq!(tool_text(&changed), "summary context changed; try again");
     }
 
     #[test]
