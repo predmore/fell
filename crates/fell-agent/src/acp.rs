@@ -126,6 +126,8 @@ impl Commands {
 struct State {
     session_id: Option<wire::SessionId>,
     current_mode: Option<ModeId>,
+    starting_modes: Vec<(wire::SessionId, ModeId)>,
+    bypass_modes: Vec<ModeId>,
     turn: Option<TurnId>,
     cancelling: bool,
     next_permission: u64,
@@ -157,10 +159,23 @@ impl ConnectionState {
         }
     }
 
-    fn start_turn(&self, turn: TurnId) {
+    fn start_turn(&self, turn: TurnId) -> bool {
         let mut state = self.session.lock().unwrap();
+        if state.current_mode.as_ref().is_some_and(|mode| {
+            matches!(self.mode, SessionMode::Headless { .. })
+                && mode.skips_prompts(&state.bypass_modes)
+        }) {
+            self.events
+                .send_terminal(HostEvent::Error(HostError::TaskPermissionMode));
+            self.events.send_terminal(HostEvent::TurnEnded {
+                turn,
+                reason: TurnEndReason::Cancelled,
+            });
+            return false;
+        }
         state.turn = Some(turn);
         self.emit(&mut state, HostEvent::TurnStarted { turn });
+        true
     }
 
     pub(crate) fn finish_turn(&self, reason: TurnEndReason) {
@@ -320,22 +335,27 @@ impl ConnectionState {
 
     fn update(&self, notification: wire::SessionNotification) {
         let mut state = self.session.lock().unwrap();
+        if let wire::SessionUpdate::CurrentModeUpdate(update) = &notification.update {
+            if valid_id(&update.current_mode_id.0) {
+                let mode = ModeId(update.current_mode_id.0.to_string());
+                if state.session_id.as_ref() == Some(&notification.session_id) {
+                    self.change_mode(&mut state, mode);
+                } else if matches!(self.mode, SessionMode::Headless { .. })
+                    && state.session_id.is_none()
+                    && valid_id(&notification.session_id.0)
+                {
+                    self.keep_starting_mode(&mut state, notification.session_id, mode);
+                }
+            }
+            return;
+        }
         if state.session_id.as_ref() != Some(&notification.session_id) {
             return;
         }
-        let update = match notification.update {
-            wire::SessionUpdate::CurrentModeUpdate(update) => {
-                if valid_id(&update.current_mode_id.0) {
-                    self.change_mode(&mut state, ModeId(update.current_mode_id.0.to_string()));
-                }
-                return;
-            }
-            update => update,
-        };
         let Some(turn) = state.turn else {
             return;
         };
-        let event = match update {
+        let event = match notification.update {
             wire::SessionUpdate::AgentMessageChunk(chunk) => match self.mode {
                 SessionMode::Panel => HostEvent::MessageChunk {
                     turn,
@@ -373,10 +393,39 @@ impl ConnectionState {
         self.emit(&mut state, event);
     }
 
+    fn keep_starting_mode(&self, state: &mut State, session: wire::SessionId, mode: ModeId) {
+        if let Some((_, current)) = state
+            .starting_modes
+            .iter_mut()
+            .find(|(id, _)| id == &session)
+        {
+            *current = mode;
+        } else if state.starting_modes.len() < MAX_ITEMS {
+            // session/new may still be pending. Use only the update for the
+            // session it returns, and bound updates for unfamiliar session IDs.
+            state.starting_modes.push((session, mode));
+        } else {
+            self.emit(
+                state,
+                HostEvent::Error(HostError::Protocol(
+                    "too many ACP session IDs in startup mode updates".into(),
+                )),
+            );
+        }
+    }
+
     fn change_mode(&self, state: &mut State, mode: ModeId) {
         if state.current_mode.as_ref() != Some(&mode) {
             state.current_mode = Some(mode.clone());
-            self.emit(state, HostEvent::ModeChanged { mode });
+            let event = if matches!(self.mode, SessionMode::Headless { .. })
+                && state.turn.is_some()
+                && mode.skips_prompts(&state.bypass_modes)
+            {
+                HostEvent::Error(HostError::TaskPermissionMode)
+            } else {
+                HostEvent::ModeChanged { mode }
+            };
+            self.emit(state, event);
         }
     }
 }
@@ -498,19 +547,22 @@ pub(crate) async fn connect(
                 if !valid_id(&session.session_id.0) {
                     return Err(protocol_error("invalid ACP session ID"));
                 }
-                let (modes, current_mode) = initial_modes(session.modes);
-                if matches!(state.mode, SessionMode::Headless { .. })
-                    && current_mode
-                        .as_ref()
-                        .is_some_and(|id| id.skips_prompts(&modes))
-                {
-                    state
-                        .events
-                        .send_terminal(HostEvent::Error(HostError::TaskPermissionMode));
-                    return Ok(ConnectionOutcome::Closed);
-                }
+                let (modes, mut current_mode) = initial_modes(session.modes);
                 {
                     let mut shared = state.session.lock().unwrap();
+                    if matches!(state.mode, SessionMode::Headless { .. }) {
+                        shared.bypass_modes = modes
+                            .iter()
+                            .filter(|mode| mode.skips_prompts())
+                            .map(|mode| mode.id.clone())
+                            .collect();
+                        if let Some((_, mode)) = std::mem::take(&mut shared.starting_modes)
+                            .into_iter()
+                            .find(|(id, _)| id == &session.session_id)
+                        {
+                            current_mode = Some(mode);
+                        }
+                    }
                     shared.session_id = Some(session.session_id.clone());
                     shared.current_mode = current_mode.clone();
                     state.emit(
@@ -615,11 +667,13 @@ async fn run_turns(
                 pending::<()>().await;
             }
             if let Some((turn, prompt)) = commands.prompts.pop_front() {
-                state.start_turn(turn);
                 let request = wire::PromptRequest::new(
                     session_id.clone(),
                     prompt_blocks(prompt, rules_pending.then(|| rules.clone())),
                 );
+                if !state.start_turn(turn) {
+                    return Ok(());
+                }
                 prompt_call = cx.send_request(request).block_task().boxed().fuse();
             }
         }
@@ -823,4 +877,41 @@ pub(crate) fn error_text(error: sdk::Error) -> String {
         text.push_str(&detail[..detail.floor_char_boundary(LABEL_LIMIT - text.len())]);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_a_mode_change_after_startup_before_sending_a_headless_prompt() {
+        let (events, mut received) = crate::events::channel();
+        let state = ConnectionState::new(
+            events,
+            SessionMode::Headless {
+                max_output_bytes: 64,
+            },
+        );
+        let session_id = wire::SessionId::new("session");
+        {
+            let mut shared = state.session.lock().unwrap();
+            shared.session_id = Some(session_id.clone());
+            shared.current_mode = Some(ModeId("read".into()));
+            shared.bypass_modes.push(ModeId("permissive".into()));
+        }
+        state.update(wire::SessionNotification::new(
+            session_id,
+            wire::SessionUpdate::CurrentModeUpdate(wire::CurrentModeUpdate::new("permissive")),
+        ));
+        assert!(!state.start_turn(TurnId(1)));
+        assert!(state.session.lock().unwrap().turn.is_none());
+        assert!(matches!(
+            async_io::block_on(received.next()),
+            Some(HostEvent::ModeChanged { .. })
+        ));
+        assert!(matches!(
+            async_io::block_on(received.next()),
+            Some(HostEvent::Error(HostError::TaskPermissionMode))
+        ));
+    }
 }

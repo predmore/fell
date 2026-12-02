@@ -33,6 +33,7 @@ struct Script {
     list_auth_method: bool,
     new_error: bool,
     bypass_permissions: bool,
+    bypass_during_new: bool,
     standard_prompt: bool,
     wait_for_initialize: bool,
     wait_for_new: bool,
@@ -438,7 +439,7 @@ async fn serve(script: Script, report: Arc<Report>, script_path: &Path) -> sdk::
             sdk::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: wire::NewSessionRequest, responder, _| {
+            async move |request: wire::NewSessionRequest, responder, cx| {
                 session_log.log("new", serde_json::to_value(&request).unwrap());
                 if script.wait_for_new {
                     wait_for_gate(&new_gate).await;
@@ -456,8 +457,18 @@ async fn serve(script: Script, report: Arc<Report>, script_path: &Path) -> sdk::
                     wire::SessionMode::new("read", "Read"),
                     wire::SessionMode::new("plan", "Plan"),
                 ];
-                let current_mode = if script.bypass_permissions {
+                if script.bypass_permissions || script.bypass_during_new {
                     modes.push(wire::SessionMode::new("permissive", "Bypass permissions"));
+                }
+                if script.bypass_during_new {
+                    cx.send_notification(wire::SessionNotification::new(
+                        SESSION_ID,
+                        wire::SessionUpdate::CurrentModeUpdate(wire::CurrentModeUpdate::new(
+                            "permissive",
+                        )),
+                    ))?;
+                }
+                let current_mode = if script.bypass_permissions {
                     "permissive"
                 } else {
                     "read"

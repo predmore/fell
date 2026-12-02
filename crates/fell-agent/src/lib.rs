@@ -75,11 +75,8 @@ impl Mode {
 }
 
 impl ModeId {
-    fn skips_prompts(&self, advertised: &[Mode]) -> bool {
-        permission_bypass(&self.0)
-            || advertised
-                .iter()
-                .any(|mode| &mode.id == self && mode.skips_prompts())
+    fn skips_prompts(&self, bypass_modes: &[ModeId]) -> bool {
+        permission_bypass(&self.0) || bypass_modes.contains(self)
     }
 }
 

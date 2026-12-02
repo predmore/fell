@@ -131,7 +131,6 @@ async fn run_turn(
     deadline: Instant,
 ) -> Result<String, AiError> {
     let mut output = String::new();
-    let mut modes = Vec::new();
     let mut prompt = Some(prompt);
     let mut turn = None;
     let cancelled = pin!(task.cancel.cancelled());
@@ -144,17 +143,11 @@ async fn run_turn(
             Either::Right((None, _)) => return Err(AiError::HarnessStopped),
         };
         match event {
-            HostEvent::Started {
-                modes: advertised, ..
-            } => {
-                modes = advertised;
+            HostEvent::Started { .. } => {
                 let prompt = prompt.take().ok_or(AiError::RunnerFailed)?;
                 // If the worker stopped as the prompt was submitted, its event
                 // stream may still hold the error that explains the failure.
                 turn = host.prompt(prompt).ok();
-            }
-            HostEvent::ModeChanged { mode } if mode.skips_prompts(&modes) => {
-                return Err(AiError::UnsafeHarnessMode);
             }
             HostEvent::MessageChunk { turn: id, text } if Some(id) == turn => {
                 if text.len() > task.max_output_bytes.saturating_sub(output.len()) {

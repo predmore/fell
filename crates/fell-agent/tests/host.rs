@@ -372,13 +372,18 @@ fn headless_task_refuses_permission_bypass_before_prompting() {
         "headless_task_refuses_permission_bypass_before_prompting",
         true,
         |root| {
-            let fixture = Fixture::new(root, json!({"bypass_permissions": true}));
-            assert_eq!(
-                ai_runner(&fixture).run(ai_task()),
-                Err(AiError::UnsafeHarnessMode)
-            );
-            assert_eq!(fixture.records("new").len(), 1);
-            assert!(fixture.records("prompt").is_empty());
+            for flag in ["bypass_permissions", "bypass_during_new"] {
+                let case_dir = root.join(flag);
+                fs::create_dir(&case_dir).unwrap();
+                let fixture = Fixture::new(&case_dir, json!({(flag): true}));
+                assert_eq!(
+                    ai_runner(&fixture).run(ai_task()),
+                    Err(AiError::UnsafeHarnessMode),
+                    "{flag}"
+                );
+                assert_eq!(fixture.records("new").len(), 1);
+                assert!(fixture.records("prompt").is_empty());
+            }
         },
     );
 }
