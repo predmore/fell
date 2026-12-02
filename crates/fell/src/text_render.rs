@@ -8,7 +8,9 @@ use std::{
     sync::Arc,
 };
 
-use fell_render::{Block, is_forward_subject, plain_list_runs};
+use fell_render::{
+    Block, PlainHistory, is_quote_line, is_signature_rule, plain_history, plain_list_runs,
+};
 use gpui::SharedString;
 
 /// A message body the conversation view can paint.
@@ -96,72 +98,16 @@ pub fn render_stored_body(body_text: Option<&str>, snippet: &str, subject: &str)
             blocks: vec![BodyBlock::Text(shared(snippet.trim()))],
         };
     }
-    let (head, history) = split_outlook_history(&raw, subject);
     let mut blocks = Vec::new();
-    if let ("", Some(forward)) = (head, history) {
-        push_text(forward, &mut blocks);
-    } else {
-        blocks = split_blocks(head);
-        blocks.extend(history.map(|quote| BodyBlock::Quote(shared(quote))));
+    match plain_history(&raw, subject) {
+        PlainHistory::Forward | PlainHistory::QuotedForward { .. } => push_text(&raw, &mut blocks),
+        PlainHistory::Reply { start } if !raw[..start].trim().is_empty() => {
+            blocks = split_blocks(&raw[..start]);
+            blocks.push(BodyBlock::Quote(shared(raw[start..].trim())));
+        }
+        _ => blocks = split_blocks(&raw),
     }
     RenderedBody { blocks }
-}
-
-/// Outlook quotes no `>`: under the reply it writes a `From:` / `Sent:` /
-/// `Subject:` header (or `-----Original Message-----`) and then the earlier
-/// mail. Everything from that header on is history. The `From:` line must
-/// name an address, as a reply header's does, so a sender's own template
-/// lines stay. A forward stays open. Nothing is split off
-/// when no reply text would be left above it, or no quoted text under it.
-fn split_outlook_history<'a>(raw: &'a str, subject: &str) -> (&'a str, Option<&'a str>) {
-    let open_forward = || ("", Some(raw));
-    if is_forward_subject(subject) {
-        return open_forward();
-    }
-    let lines: Vec<(usize, &str)> = raw
-        .split_inclusive('\n')
-        .scan(0, |at, line| {
-            let start = *at;
-            *at += line.len();
-            Some((start, line))
-        })
-        .collect();
-    for (index, (start, line)) in lines.iter().enumerate() {
-        let delimiter = line.trim().starts_with("-----Original Message-----");
-        let header_start = index + usize::from(delimiter);
-        let next = &lines[header_start..(header_start + 6).min(lines.len())];
-        let mut header_end = delimiter.then_some(header_start);
-        if next
-            .first()
-            .is_some_and(|(_, line)| fell_render::is_quoted_from_line(line))
-        {
-            let has = |prefix: &str| next.iter().any(|(_, l)| l.trim().starts_with(prefix));
-            let subject = next
-                .iter()
-                .enumerate()
-                .find_map(|(at, (_, line))| Some((at, line.trim().strip_prefix("Subject:")?)));
-            if let Some((at, value)) = subject
-                && (has("Sent:") || has("Date:"))
-            {
-                if is_forward_subject(value) {
-                    return open_forward();
-                }
-                header_end = Some(header_start + at + 1);
-            }
-        }
-        let Some(header_end) = header_end else {
-            continue;
-        };
-        let head = &raw[..*start];
-        let quoted = lines[header_end..]
-            .iter()
-            .any(|(_, l)| !l.trim().is_empty());
-        if head.trim().is_empty() || !quoted {
-            return (raw, None);
-        }
-        return (head, Some(raw[*start..].trim()));
-    }
-    (raw, None)
 }
 
 /// Longest signature shown in place, as the HTML path does.
@@ -216,7 +162,7 @@ fn split_blocks(raw: &str) -> Vec<BodyBlock> {
 
     for line in raw.lines() {
         let trimmed = line.trim_end();
-        if is_quote(trimmed) {
+        if is_quote_line(trimmed) {
             flush_text(&mut text, &mut blocks);
             flush_signature(&mut signature, &mut blocks);
             in_signature = false;
@@ -261,10 +207,6 @@ fn push_text(text: &str, blocks: &mut Vec<BodyBlock>) {
     push_prose(&text[at..], blocks);
 }
 
-fn is_quote(line: &str) -> bool {
-    line.trim_start().starts_with('>')
-}
-
 /// Drop one quote marker and at most one space after it, so `>>` stays nested.
 fn strip_one_quote_marker(line: &str) -> String {
     let rest = line.trim_start();
@@ -274,14 +216,6 @@ fn strip_one_quote_marker(line: &str) -> String {
     };
     let rest = rest.strip_prefix(' ').unwrap_or(rest);
     format!("{}{rest}", &line[..indent_len])
-}
-
-/// RFC 3676 signature delimiter: two dashes, one space, then only whitespace.
-fn is_signature_rule(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("-- ") else {
-        return false;
-    };
-    rest.trim().is_empty()
 }
 
 #[cfg(test)]

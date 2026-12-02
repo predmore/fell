@@ -14,6 +14,7 @@ mod fixtures;
 mod history;
 mod html;
 mod markdown;
+mod plain_history;
 mod plain_links;
 mod quote;
 mod quote_table;
@@ -29,7 +30,8 @@ pub use document::{
 };
 pub use fixtures::{Fixture, fixture, fixtures};
 pub use history::{
-    Fold, FoldedDocument, Section, fold_history, is_forward_subject, is_quoted_from_line,
+    Fold, FoldedDocument, Section, fold_history, is_forward_line, is_forward_subject,
+    is_phone_signature, is_quoted_from_line,
 };
 pub use html::html_to_quote_document;
 pub use html::{
@@ -38,6 +40,7 @@ pub use html::{
     looks_like_html, plain_to_document,
 };
 pub use markdown::markdown_to_document;
+pub use plain_history::{PlainHistory, is_quote_line, is_signature_rule, plain_history};
 pub use plain_links::{
     UriComponentError, decode_uri_component, plain_link_targets, reader_link_target,
 };

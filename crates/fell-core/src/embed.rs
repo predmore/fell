@@ -42,6 +42,7 @@ use crate::{Error, Result};
 
 pub(crate) mod model_files;
 mod onnx;
+mod passages;
 mod wordpiece;
 
 pub use model_files::{
@@ -84,6 +85,19 @@ pub trait BodyEmbedder {
     fn id(&self) -> EmbedderId;
     fn dims(&self) -> usize;
     fn embed(&self, body: &str) -> std::result::Result<Vec<f32>, ModelError>;
+
+    /// Vectors for a message's authored passages, in body order. The first
+    /// passage includes its subject. Models without a token window can use
+    /// the default single-vector implementation. Query text uses `embed`.
+    fn embed_passages(
+        &self,
+        subject: &str,
+        body: &str,
+    ) -> std::result::Result<Vec<Vec<f32>>, ModelError> {
+        let body = passages::authored_text(subject, body);
+        self.embed(&format!("{subject}\n{body}"))
+            .map(|vector| vec![vector])
+    }
 }
 
 /// How many times in a row the indexer tries one message body with one model

@@ -81,6 +81,13 @@ Misspellings use a character-trigram index of words from subject, sender, recipi
 
 ## Local embeddings
 
+`BodyEmbedder::embed` embeds query text directly. Its `embed_passages` method
+uses the plain reader's reply and signature rules to prepare message text,
+keeps inline answers and forwarded content, and skips common mail footers.
+MiniLM fits each passage to its WordPiece window, with overlap and the
+subject in the first passage. Long messages contribute at most eight
+passages, including the final passage.
+
 Each message body has one row in `message_embeddings` in the mailbox SQLite file (the same `mail.db` the account's messages already use), keyed by account id and message id. Deleting that file deletes the index. Deleting a message deletes its row in that transaction. A body change drops a stale row. The row stores a model id, a model version, and a little-endian `f32` blob.
 
 The embedder is the `BodyEmbedder` trait. Which one fills the index depends on what is on disk:
