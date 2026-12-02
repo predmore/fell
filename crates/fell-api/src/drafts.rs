@@ -33,6 +33,8 @@ pub struct ComposeDraftPreview {
     pub updated_unix: i64,
     /// A send that may have gone out.
     pub maybe_sent: bool,
+    /// Another revision of this draft was preserved on the server.
+    pub conflicted_copy: bool,
     /// A save warning for a draft that has yet to reach the upstream mailbox.
     pub not_on_server: bool,
     pub save_failure: Option<DraftSaveFailure>,
