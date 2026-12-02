@@ -30,6 +30,12 @@ pub use theme::{Palette, ThemeKind};
 
 use std::sync::Arc;
 
+pub(crate) fn selection_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("FELL_TRACE_SELECTION").is_some_and(|value| value == "1"))
+}
+
 use fell_render::{RenderMode, WebMail, fixture, prepare};
 use gpui::{Context, FocusHandle, KeyDownEvent, Render, SharedString, Window, div, prelude::*, px};
 

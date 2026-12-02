@@ -109,6 +109,7 @@ pub(super) fn disclosure(
     width: f32,
     open: bool,
     reveal: Option<f32>,
+    minimum_opacity: f32,
     summary: impl FnOnce() -> AnyElement,
     details: impl FnOnce() -> AnyElement,
 ) -> AnyElement {
@@ -120,7 +121,7 @@ pub(super) fn disclosure(
         return details();
     }
 
-    let (summary_alpha, details_alpha) = disclosure_opacities(shown);
+    let (summary_alpha, details_alpha) = disclosure_opacities(shown, minimum_opacity);
     layered(
         width,
         [summary(), details()],
@@ -130,10 +131,14 @@ pub(super) fn disclosure(
     )
 }
 
-/// A fade-through at a common top edge, so the two sets of glyphs do not
-/// overprint one another.
-fn disclosure_opacities(shown: f32) -> (f32, f32) {
-    ((1.0 - 2.0 * shown).max(0.0), (2.0 * shown - 1.0).max(0.0))
+/// Swap at a common top edge without overprinting the two sets of glyphs.
+/// The opacity floor determines how visible each layer is at the swap.
+fn disclosure_opacities(shown: f32, minimum: f32) -> (f32, f32) {
+    if shown < 0.5 {
+        (motion::lerp(1.0, minimum, 2.0 * shown), 0.0)
+    } else {
+        (0.0, motion::lerp(minimum, 1.0, 2.0 * shown - 1.0))
+    }
 }
 
 /// Two separately laid-out measures at one origin. The row below sees an
@@ -401,11 +406,20 @@ mod tests {
 
     #[test]
     fn a_disclosure_fades_through_before_the_other_layer_appears() {
-        assert_eq!(disclosure_opacities(0.0), (1.0, 0.0));
-        assert_eq!(disclosure_opacities(0.25), (0.5, 0.0));
-        assert_eq!(disclosure_opacities(0.5), (0.0, 0.0));
-        assert_eq!(disclosure_opacities(0.75), (0.0, 0.5));
-        assert_eq!(disclosure_opacities(1.0), (0.0, 1.0));
+        assert_eq!(disclosure_opacities(0.0, 0.0), (1.0, 0.0));
+        assert_eq!(disclosure_opacities(0.25, 0.0), (0.5, 0.0));
+        assert_eq!(disclosure_opacities(0.5, 0.0), (0.0, 0.0));
+        assert_eq!(disclosure_opacities(0.75, 0.0), (0.0, 0.5));
+        assert_eq!(disclosure_opacities(1.0, 0.0), (0.0, 1.0));
+    }
+
+    #[test]
+    fn recipients_have_one_readable_layer_through_the_handoff() {
+        for step in 0..=20 {
+            let (summary, details) = disclosure_opacities(step as f32 / 20., 0.75);
+            assert!((summary == 0. && details >= 0.75) || (details == 0. && summary >= 0.75));
+        }
+        assert_eq!(disclosure_opacities(0.5, 0.75), (0.0, 0.75));
     }
 
     #[test]

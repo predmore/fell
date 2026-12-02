@@ -2630,6 +2630,254 @@ mod tests {
     const DAY: i64 = 24 * 60 * 60;
 
     #[test]
+    fn malformed_parent_headers_do_not_block_a_subject_join() {
+        let store = Store::open_in_memory().unwrap();
+        let acct = account();
+        store.upsert_account(&acct).unwrap();
+        let start = crate::search::parse_ymd("2026-01-01").unwrap();
+        let original = mail("root@x", "Quarterly numbers", "me@x", "ada@x", start);
+        let original_thread = store.upsert_message(&original).unwrap();
+        let reply = |uid, id, headers| {
+            let raw = format!(
+                "From: ada@x\r\nTo: me@x\r\nSubject: Re: Quarterly numbers\r\n\
+                 Message-ID: <{id}>\r\nDate: Fri, 02 Jan 2026 01:00:00 +0000\r\n\
+                 {headers}\r\nBody for {id}\r\n"
+            );
+            crate::imap::to_message(&acct.id, "INBOX", "INBOX", 1, uid, &[], raw.as_bytes())
+        };
+        let malformed = reply(
+            2,
+            "malformed@x",
+            "References: see ada@x\r\nIn-Reply-To: <invalid id>\r\n",
+        );
+        assert!(malformed.headers.parent_ids().next().is_none());
+        let mut missing = reply(3, "missing@x", "References: not-synced@x\r\n");
+        missing.headers.date_unix += DAY;
+        assert_eq!(missing.headers.references, [MessageId::new("not-synced@x")]);
+        store.upsert_message(&malformed).unwrap();
+        store.upsert_message(&missing).unwrap();
+        assert_eq!(thread_of(&store, "malformed@x"), original_thread.0);
+        assert_ne!(thread_of(&store, "missing@x"), original_thread.0);
+        assert_eq!(
+            store
+                .thread_subject_joins(&acct.id, &original_thread)
+                .unwrap(),
+            HashSet::from([malformed.headers.message_id])
+        );
+    }
+
+    #[test]
+    fn a_bracketed_legacy_parent_with_spaces_still_matches_its_message_id() {
+        for (case, original_id, reply_header) in [
+            (
+                "single line",
+                b"older client@x".as_slice(),
+                b"In-Reply-To: <older client@x>".as_slice(),
+            ),
+            (
+                "folded ID",
+                b"older\r\n\tclient@x".as_slice(),
+                b"In-Reply-To: <older\r\n\tclient@x>".as_slice(),
+            ),
+            (
+                "Latin-1 comment",
+                b"older client@x".as_slice(),
+                b"References: <older client@x> (Jos\xe9)".as_slice(),
+            ),
+            (
+                "Latin-1 ID",
+                b"older cl\xe9nt@x".as_slice(),
+                b"References: <older cl\xe9nt@x>".as_slice(),
+            ),
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            let acct = account();
+            store.upsert_account(&acct).unwrap();
+            let original = [
+                b"From: me@x\r\nTo: ada@x\r\nSubject: Quarterly numbers\r\nMessage-ID: <"
+                    .as_slice(),
+                original_id,
+                b">\r\n\r\nThe original message.\r\n",
+            ]
+            .concat();
+            let reply = [
+                b"From: ada@x\r\nTo: me@x\r\nSubject: Revised accounts\r\nMessage-ID: <new@x>\r\n"
+                    .as_slice(),
+                reply_header,
+                b"\r\n\r\nThe reply.\r\n",
+            ]
+            .concat();
+            let parse =
+                |uid, raw| crate::imap::to_message(&acct.id, "INBOX", "INBOX", 1, uid, &[], raw);
+            let original = parse(1, &original);
+            let reply = parse(2, &reply);
+            assert_eq!(
+                reply.headers.parent_ids().next(),
+                Some(&original.headers.message_id),
+                "{case}"
+            );
+            let parent = store.upsert_message(&original).unwrap();
+            assert_eq!(store.upsert_message(&reply).unwrap(), parent, "{case}");
+        }
+    }
+
+    #[test]
+    fn list_rewrites_need_an_exact_fingerprint_sender_and_recent_date() {
+        const START: i64 = 1_700_000_000;
+        let body = "The Tuesday workshop starts at three in the large conference room.";
+        for (id, sender, content, delay, collapse) in [
+            (
+                "original@x",
+                "list@x",
+                "List rewrote the whole body.",
+                60,
+                true,
+            ),
+            ("echo@x", "ada@x", body, 60, true),
+            (
+                "footer@x",
+                "ada@x",
+                &format!("{body}\nUnsubscribe here."),
+                60,
+                false,
+            ),
+            ("other@x", "bob@x", body, 60, false),
+            ("later@x", "ada@x", body, 7 * 60 * 60, false),
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            let acct = account();
+            store.upsert_account(&acct).unwrap();
+            let mut sent = message(
+                "original@x",
+                None,
+                &[],
+                None,
+                "Sent",
+                "ada@x",
+                body,
+                START,
+                None,
+            );
+            sent.headers.subject = "Tuesday workshop".into();
+            let mut delivered = message(
+                id,
+                None,
+                &[],
+                None,
+                "INBOX",
+                sender,
+                content,
+                START + delay,
+                Some("workshop@x"),
+            );
+            delivered.headers.subject = "[workshop] Tuesday workshop".into();
+            delivered.arrived_via = vec!["alias@x".into()];
+            run(&store, &Op::Batch(vec![sent, delivered]));
+            let threads = store.list_threads(&acct.id).unwrap();
+            assert_eq!(
+                threads
+                    .iter()
+                    .map(|thread| thread.message_count)
+                    .sum::<usize>(),
+                if collapse { 1 } else { 2 },
+                "{id}"
+            );
+            if collapse {
+                let rows = store
+                    .thread_messages(&acct.id, &threads[0].thread_id)
+                    .unwrap();
+                let mut folders = rows[0].folders.clone();
+                folders.sort_unstable();
+                assert_eq!(folders, ["INBOX", "Sent"], "{id}");
+                assert_eq!(rows[0].arrived_via, ["alias@x"], "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn merging_many_threads_keeps_their_messages_and_undo_routes_late_replies() {
+        const CONVERSATIONS: usize = 8;
+        const ORIGINALS: usize = 24;
+        let store = Store::open_in_memory().unwrap();
+        let acct = account();
+        store.upsert_account(&acct).unwrap();
+        let id = |group, index| format!("g{group}-{index}@x");
+        let arrival = |group, index: usize, references: Vec<String>| {
+            let id = id(group, index);
+            message(
+                &id,
+                None,
+                &references,
+                None,
+                if index.is_multiple_of(2) {
+                    "INBOX"
+                } else {
+                    "Sent"
+                },
+                "author@x",
+                &format!("body of {id}"),
+                1_700_000_000 + index as i64,
+                None,
+            )
+        };
+        let mut originals = Vec::new();
+        for group in 0..CONVERSATIONS {
+            // Replies arrive before the root and name the root and their
+            // immediate predecessor in References alone.
+            originals.extend(
+                (1..ORIGINALS)
+                    .rev()
+                    .map(|index| arrival(group, index, vec![id(group, 0), id(group, index - 1)])),
+            );
+            originals.push(arrival(group, 0, Vec::new()));
+        }
+        run(&store, &Op::Batch(originals));
+        let threads: Vec<_> = (0..CONVERSATIONS)
+            .map(|group| ThreadId(thread_of(&store, &id(group, 0))))
+            .collect();
+        assert_eq!(threads.iter().collect::<HashSet<_>>().len(), CONVERSATIONS);
+        for thread in &threads {
+            assert_eq!(
+                store.thread_messages(&acct.id, thread).unwrap().len(),
+                ORIGINALS
+            );
+        }
+
+        let (target, sources) = threads.split_first().unwrap();
+        assert_eq!(
+            applied(store.merge_threads(&acct.id, sources, target)),
+            *target
+        );
+        let late: Vec<_> = (0..CONVERSATIONS)
+            .map(|group| {
+                arrival(
+                    group,
+                    ORIGINALS,
+                    vec![id(group, 0), id(group, ORIGINALS - 1)],
+                )
+            })
+            .collect();
+        run(&store, &Op::Batch(late));
+        assert_eq!(store.list_threads(&acct.id).unwrap().len(), 1);
+        assert_eq!(
+            store.thread_messages(&acct.id, target).unwrap().len(),
+            CONVERSATIONS * (ORIGINALS + 1)
+        );
+
+        assert_eq!(
+            store.undo(&acct.id).unwrap().kind,
+            crate::ActionKind::MergeThreads
+        );
+        for (group, thread) in threads.iter().enumerate() {
+            assert_eq!(thread_of(&store, &id(group, ORIGINALS)), thread.0);
+            assert_eq!(
+                store.thread_messages(&acct.id, thread).unwrap().len(),
+                ORIGINALS + 1
+            );
+        }
+    }
+
+    #[test]
     fn a_reply_without_headers_joins_its_original_by_subject() {
         for reply_first in [false, true] {
             let store = Store::open_in_memory().unwrap();

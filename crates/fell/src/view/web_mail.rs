@@ -288,11 +288,14 @@ impl Key {
     }
 
     fn same_raster(&self, other: &Self) -> bool {
+        self.width == other.width && self.same_raster_except_width(other)
+    }
+
+    fn same_raster_except_width(&self, other: &Self) -> bool {
         // Once history has been mapped, its native disclosure sits outside
         // the raster. Opening it can use the same page without a new capture.
         self.id == other.id
             && Arc::ptr_eq(&self.mail, &other.mail)
-            && self.width == other.width
             && self.scheme == other.scheme
             && self.background == other.background
             && self.text == other.text
@@ -2485,12 +2488,18 @@ impl Reader {
             } else if web
                 && !failed
                 && shown.picture_key.as_ref().is_some_and(|picture| {
-                    (picture.same_raster(&key) || picture.output.wide && key.output.wide)
-                        && (!picture.images || key.images)
+                    (!picture.images || key.images)
+                        && (picture.same_raster(&key)
+                            || picture.output.wide && key.output.wide
+                            || waiting_for_web
+                                && (!width_fallback
+                                    || estimate == Some(Err(WebHeightLimit::ClippedWidth)))
+                                && picture.same_raster_except_width(&key))
                 })
             {
-                // Keep the painted blocked page during an explicit allow.
-                // A cold open waits for a raster with its current permission.
+                // Keep the painted page while WebKit checks a resized
+                // width, including an inconclusive clipped-height estimate.
+                // An explicit image allow can also keep the blocked page.
                 shown.body.clone()
             } else if blocking_web || shown.reallow_caption.is_some() {
                 shown.body.clone()
@@ -3811,6 +3820,124 @@ mod tests {
                 frames["newer"].prompt.as_ref().unwrap().incoming,
                 Some(Prompt::Loading { .. })
             ));
+        });
+    }
+
+    #[test]
+    fn a_fitted_web_snapshot_stays_visible_while_its_width_changes() {
+        check_web_snapshot_during_resize(false);
+    }
+
+    #[test]
+    fn a_clipped_web_snapshot_stays_visible_until_webkit_confirms_overflow() {
+        check_web_snapshot_during_resize(true);
+    }
+
+    fn check_web_snapshot_during_resize(tall: bool) {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.session.messages[0].expanded = false;
+            if tall {
+                inbox.session.messages[1].rich =
+                    Rich::Html(Arc::new(crate::mail_body::prepare_html(
+                        "<div style='width:600px;height:10000px'>Newsletter</div>",
+                        &[],
+                    )));
+            }
+            let message = &inbox.session.messages[1];
+            let Rich::Html(body) = &message.rich else {
+                panic!("HTML fixture");
+            };
+            inbox
+                .web_mail
+                .preferences
+                .insert(message.email.clone(), (Some(true), false));
+            let before = inbox.web_mail.key(message, body, &inbox.theme, 700, false);
+            let mut original = snapshot_with_size(700, 400);
+            original.clipped = tall;
+            if tall {
+                assert!(
+                    before
+                        .mail
+                        .snapshot_height(700., before.text.as_ref())
+                        .is_ok()
+                );
+                assert_eq!(
+                    before.mail.snapshot_height(560., before.text.as_ref()),
+                    Err(WebHeightLimit::ClippedWidth)
+                );
+            }
+            let original_id = original.image.id;
+            inbox.web_mail.cache.push_back(Cached {
+                key: before.clone(),
+                picture: Some(original),
+                overflow: None,
+                image_failure: None,
+            });
+            let now = Instant::now();
+            let render = |inbox: &mut Inbox, width: f32, cx: &mut Context<Inbox>| {
+                inbox
+                    .web_mail
+                    .frames(
+                        &inbox.session.messages,
+                        (Some(1), &[false, true], &HashSet::new()),
+                        &inbox.theme,
+                        width,
+                        (Motion::new(false), now, now),
+                        cx,
+                    )
+                    .remove("newer")
+                    .unwrap()
+            };
+            for width in [700., 520., 560.] {
+                assert!(matches!(
+                    render(inbox, width, cx).body,
+                    Body::Web(picture) if picture.image.id == original_id
+                ));
+            }
+            assert_eq!(inbox.web_mail.pending.as_ref().unwrap().key.width, 560);
+
+            if tall {
+                inbox.web_mail.cache.push_back(Cached {
+                    key: Key {
+                        width: 560,
+                        ..before
+                    },
+                    picture: None,
+                    overflow: Some(RenderError::TooWide),
+                    image_failure: None,
+                });
+                let frame = render(inbox, 560., cx);
+                assert!(matches!(frame.body, Body::Native));
+                assert!(frame.offer_wide);
+                return;
+            }
+
+            let replacement = snapshot_with_size(560, 480);
+            let replacement_id = replacement.image.id;
+            inbox.web_mail.cache.push_back(Cached {
+                key: Key {
+                    width: 560,
+                    ..before.clone()
+                },
+                picture: Some(replacement),
+                overflow: None,
+                image_failure: None,
+            });
+            assert!(matches!(
+                render(inbox, 560., cx).body,
+                Body::Web(picture) if picture.image.id == replacement_id
+            ));
+            inbox.web_mail.cache.push_back(Cached {
+                key: Key {
+                    width: 500,
+                    ..before
+                },
+                picture: None,
+                overflow: None,
+                image_failure: None,
+            });
+            assert!(matches!(render(inbox, 500., cx).body, Body::Native));
         });
     }
 

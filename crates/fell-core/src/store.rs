@@ -8243,6 +8243,61 @@ mod tests {
     }
 
     #[test]
+    fn unicode_spaces_separate_search_terms_and_operators() {
+        let store = seed_search();
+        let account = AccountId("a1".into());
+        let invoice_thread = ThreadId::from_message_id(&MessageId::new("ada@msg"));
+        for separator in ['\u{a0}', '\u{202f}', '\u{3000}'] {
+            for query in [
+                format!("march{separator}pay"),
+                format!("FROM:ada{separator}invoice{separator}in:INBOX"),
+            ] {
+                let results = store.search(&account, &query).unwrap();
+                assert_eq!(results.hits.len(), 1, "query {query:?}");
+                assert_eq!(results.hits[0].thread_id, invoice_thread);
+                assert!(results.did_you_mean.is_none());
+            }
+            let corrected = store
+                .search(&account, &format!("from:ada{separator}invioce"))
+                .unwrap();
+            assert_eq!(
+                corrected.did_you_mean,
+                Some(format!("from:ada{separator}invoice"))
+            );
+            assert_eq!(corrected.hits[0].message_id.as_str(), "ada@msg");
+        }
+    }
+
+    #[test]
+    fn unicode_search_with_doubled_quotes_ranks_the_matching_subject_first() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        for message in [
+            msg("subject@x", None, None, "Café \"Bleu\"", "Meet at noon"),
+            msg("body@x", None, None, "Plans", "Café \"Bleu\""),
+            msg("reverse@x", None, None, "Bleu Café", "Friday"),
+        ] {
+            store.upsert_message(&message).unwrap();
+        }
+        let ids = |query| {
+            let results = store.search(&account.id, query).unwrap();
+            assert!(results.did_you_mean.is_none());
+            results
+                .hits
+                .into_iter()
+                .map(|hit| hit.message_id)
+                .collect::<Vec<_>>()
+        };
+        let subject = MessageId::new("subject@x");
+        assert_eq!(
+            ids(r#""CAFE ""bleu""""#),
+            [subject.clone(), MessageId::new("body@x")]
+        );
+        assert_eq!(ids(r#"subject:"CAFE ""bleu""""#), [subject]);
+    }
+
+    #[test]
     fn search_stays_inside_the_account() {
         let store = seed_search();
         let local = store.search(&AccountId("a1".into()), "invoice").unwrap();
@@ -8251,6 +8306,43 @@ mod tests {
         assert_eq!(foreign.hits.len(), 1);
         assert_eq!(foreign.hits[0].message_id.as_str(), "foreign@msg");
         assert_ne!(local.hits[0].message_id, foreign.hits[0].message_id);
+    }
+
+    #[test]
+    fn label_search_matches_unicode_case_and_keeps_distinct_stored_spellings() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        for (id, labels) in [
+            ("a@msg", vec!["Équipe", "Followup"]),
+            ("b@msg", vec!["éQUIPE"]),
+            ("c@msg", vec!["Equipe"]),
+            ("d@msg", vec!["Équipe Europe"]),
+        ] {
+            let mut message = msg(id, None, None, "Project budget", "Quarterly plan");
+            message.labels = labels.into_iter().map(str::to_owned).collect();
+            store.upsert_message(&message).unwrap();
+        }
+        for (query, expected) in [
+            ("label:Équipe", &["a@msg", "b@msg"][..]),
+            ("label:équipe", &["a@msg", "b@msg"][..]),
+            ("label:ÉQUIPE label:followup budget", &["a@msg"][..]),
+            ("label:equipe", &["c@msg"][..]),
+            ("label:\"équipe europe\"", &["d@msg"][..]),
+        ] {
+            let found = store.search(&account.id, query).unwrap();
+            let mut ids: Vec<_> = found
+                .hits
+                .iter()
+                .map(|hit| hit.message_id.as_str())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{query}");
+            assert_eq!(found.did_you_mean, None);
+        }
+        let labels = store.list_labels(&account.id).unwrap();
+        assert!(labels.iter().any(|label| label == "Équipe"));
+        assert!(labels.iter().any(|label| label == "éQUIPE"));
     }
 
     #[test]

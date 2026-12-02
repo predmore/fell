@@ -4,10 +4,11 @@
 //! network listener, and no request on it transmits mail.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
@@ -1155,31 +1156,41 @@ impl DraftHub {
     /// lock beside it is held for as long as the returned listener lives, and
     /// a second process gets an error instead of taking the path over. A
     /// socket file left by a process that exited is replaced.
-    pub fn bind(path: &Path) -> std::io::Result<HubListener> {
+    pub fn bind(path: &Path) -> io::Result<HubListener> {
         use fs4::fs_std::FileExt;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
+        let uid = rustix::process::geteuid().as_raw();
+        let parent = socket_parent(path, uid)?;
+        workspace::ensure_runtime_dir(parent, uid)?;
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let lock = std::fs::OpenOptions::new()
+        let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&lock_path)?;
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))?;
+        let metadata = lock.metadata()?;
+        if !metadata.is_file() || metadata.uid() != uid || metadata.nlink() != 1 {
+            return Err(insecure_socket_path());
+        }
+        lock.set_permissions(fs::Permissions::from_mode(0o600))?;
         if !lock.try_lock_exclusive()? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AddrInUse,
                 "another Fell is serving agent drafts",
             ));
         }
-        if path.exists() {
-            std::fs::remove_file(path)?;
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.uid() == uid && metadata.file_type().is_socket() => {
+                fs::remove_file(path)?;
+            }
+            Ok(_) => return Err(insecure_socket_path()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok(HubListener {
             listener,
             _lock: lock,
@@ -1204,6 +1215,50 @@ impl DraftHub {
         let mut listeners = self.listeners.lock().expect("listeners");
         listeners.retain(|listener| listener());
     }
+}
+
+fn insecure_socket_path() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "insecure draft socket path",
+    )
+}
+
+/// Trust only directory entries that another local UID cannot replace.
+fn socket_parent(path: &Path, uid: u32) -> io::Result<&Path> {
+    let parent = path
+        .parent()
+        .filter(|_| {
+            path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
+        })
+        .ok_or_else(insecure_socket_path)?;
+    let ancestors: Vec<_> = parent.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        let owner = metadata.uid();
+        if !metadata.is_dir()
+            || (owner != 0 && owner != uid)
+            || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0)
+        {
+            return Err(insecure_socket_path());
+        }
+    }
+    Ok(parent)
+}
+
+/// Connect only through Fell's private directory and to an owned socket.
+pub fn connect_draft_socket(path: &Path) -> io::Result<UnixStream> {
+    let uid = rustix::process::geteuid().as_raw();
+    let parent = fs::symlink_metadata(socket_parent(path, uid)?)?;
+    if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o7777 != 0o700 {
+        return Err(insecure_socket_path());
+    }
+    let socket = fs::symlink_metadata(path)?;
+    // The private parent protects the socket while the listener sets its mode.
+    if !socket.file_type().is_socket() || socket.uid() != uid {
+        return Err(insecure_socket_path());
+    }
+    UnixStream::connect(path)
 }
 
 fn denied(id: &Value, error: &str) -> String {
@@ -1239,7 +1294,7 @@ fn draft_reply(id: Value, session: &DraftSession, changes: Option<String>) -> Va
 
 pub fn rpc_call(request: &Value) -> Result<Value, String> {
     let path = draft_socket_path().map_err(|err| err.to_string())?;
-    let mut stream = UnixStream::connect(&path).map_err(|err| {
+    let mut stream = connect_draft_socket(&path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound
             || err.kind() == std::io::ErrorKind::ConnectionRefused
         {
@@ -1290,7 +1345,7 @@ fn open_draft_for_agent(
 }
 
 pub fn editor_is_running() -> bool {
-    draft_socket_path().is_ok_and(|path| UnixStream::connect(path).is_ok())
+    draft_socket_path().is_ok_and(|path| connect_draft_socket(&path).is_ok())
 }
 
 pub fn file_fallback_get(draft_id: &str, agent: &str, account: &str) -> Result<Value, String> {
@@ -1855,10 +1910,80 @@ mod tests {
             Some(std::io::ErrorKind::AddrInUse)
         );
         // The first server still owns the path it bound.
-        assert!(UnixStream::connect(&path).is_ok());
+        assert!(connect_draft_socket(&path).is_ok());
         drop(first);
         // A socket file left behind is replaced once nobody holds the lock.
         let _again = DraftHub::bind(&path).unwrap();
+    }
+
+    #[test]
+    fn compose_socket_and_lock_stay_in_a_private_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = temp.path().join("run");
+        let path = run.join("live.sock");
+        let _listener = DraftHub::bind(&path).unwrap();
+        let file_mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+        assert_eq!(file_mode(&run), 0o700);
+        assert_eq!(file_mode(&path), 0o600);
+        assert_eq!(file_mode(&run.join("live.sock.lock")), 0o600);
+        assert!(connect_draft_socket(&path).is_ok());
+
+        // Bind exposes the socket before setting its final mode. The parent
+        // must already protect it, and the same user can connect immediately.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(connect_draft_socket(&path).is_ok());
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            connect_draft_socket(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn socket_bind_refuses_symlinks_and_untrusted_ancestors() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let run = root.join("run");
+        fs::create_dir(&run).unwrap();
+        let link = root.join("link");
+        symlink(&run, &link).unwrap();
+        assert_eq!(
+            DraftHub::bind(&link.join("live.sock"))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let lock = run.join("live.sock.lock");
+        let unrelated = root.join("unrelated");
+        fs::write(&unrelated, "keep its contents").unwrap();
+        symlink(&unrelated, &lock).unwrap();
+        let socket = run.join("live.sock");
+        assert_eq!(
+            DraftHub::bind(&socket).err().unwrap().raw_os_error(),
+            Some(libc::ELOOP)
+        );
+        assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep its contents");
+        fs::remove_file(&lock).unwrap();
+
+        fs::write(&socket, "leave it alone").unwrap();
+        assert_eq!(
+            DraftHub::bind(&socket).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_to_string(&socket).unwrap(), "leave it alone");
+
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            DraftHub::bind(&run.join("nested/live.sock"))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
     }
 
     #[test]

@@ -2046,6 +2046,88 @@ fn bridge_label_removal_reports_an_unconfirmed_add_before_sync() {
 }
 
 #[test]
+fn bridge_label_removal_after_a_refused_copy_reports_only_an_unbound_explicit_remove() {
+    for (undo, observed) in [(false, false), (true, false), (false, true)] {
+        let (_dir, path) = write_back_db("bridge-refused-copy");
+        let mut state = state();
+        state.mailboxes.push(mailbox("Labels/Review", "", 80, &[]));
+        let mut fx = Fixture::with_server_for_backend(
+            Store::open(&path).unwrap(),
+            TestServer::spawn(state),
+            BackendKind::Bridge,
+        );
+        let account = &fx.account.id;
+        let alpha = fx.thread("INBOX", "Alpha");
+        fx.store
+            .label_thread(account, &alpha, crate::LabelChange::Add("Review".into()))
+            .unwrap();
+        // Another client has the same message in this label. Fell's local
+        // add was queued before an IMAP sync could observe that copy.
+        let message = fx.server.state.lock().unwrap().mailboxes[0].messages[0]
+            .raw
+            .clone();
+        fx.deliver("Labels/Review", 11, message);
+        fx.server.writes.lock().unwrap().refuse = Some("COPY refused".into());
+
+        if undo || observed {
+            // Preserve the sent state by dropping the refusal reply.
+            fx.server.writes.lock().unwrap().lose_reply_to = Some("COPY");
+            assert!(fx.replay_as_window().interrupted.is_some());
+        }
+        if observed {
+            fx.sync();
+            assert!(fx.copy_recorded("Labels/Review", 11));
+        }
+        if undo {
+            fx.store.undo(account).unwrap();
+        } else {
+            fx.store
+                .label_thread(account, &alpha, crate::LabelChange::Remove("Review".into()))
+                .unwrap();
+        }
+
+        fx.make_due();
+        fx.clear_commands();
+        assert_eq!(fx.replay_as_window().waiting, 0, "{undo:?}, {observed:?}");
+        assert_eq!(fx.replay_as_window(), Default::default());
+        let writes = without_tags(&fx.writes());
+        if observed {
+            assert!(writes.iter().any(|cmd| cmd == "UID EXPUNGE 11"));
+            assert!(fx.on_server("Labels/Review").is_empty());
+        } else {
+            assert!(
+                writes.iter().all(|cmd| {
+                    !cmd.starts_with("UID STORE ") && !cmd.starts_with("UID EXPUNGE ")
+                })
+            );
+            assert_eq!(fx.on_server("Labels/Review"), [(11, "Alpha".into())]);
+        }
+        assert_eq!(
+            fx.on_server("INBOX"),
+            [(1, "Alpha".into()), (2, "Bravo".into())]
+        );
+
+        let status = fx.store.write_back_status(account, true).unwrap();
+        assert_eq!(status.retrying, 0);
+        if !undo && !observed {
+            assert_eq!(status.notices.len(), 1);
+            let (id, notice) = &status.notices[0];
+            assert_eq!(notice.kind, OutboxKind::BridgeLabel);
+            assert_eq!(notice.reason, DropReason::NotFound);
+            assert_eq!(notice.target_folder, "Labels/Review");
+            drop(fx.store);
+            fx.store = Store::open(&path).unwrap();
+            assert_eq!(fx.store.write_back_status(account, true).unwrap(), status);
+            fx.store.acknowledge_write_back(account, &[*id]).unwrap();
+        }
+        assert_eq!(
+            fx.store.write_back_status(account, true).unwrap(),
+            Default::default()
+        );
+    }
+}
+
+#[test]
 fn bridge_label_undo_leaves_both_copies_after_an_interrupted_copy() {
     let server = TestServer::spawn(state());
     {
@@ -6289,7 +6371,8 @@ fn server_draft_rescan_keeps_the_floor_after_an_interrupted_mailbox_walk() {
 #[test]
 fn server_draft_cleanup_never_targets_a_header_match_after_uidvalidity_reset() {
     let dir = tempfile::tempdir().unwrap();
-    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+    let path = dir.path().join("mail.db");
+    let fx = draft_fixture(Store::open(&path).unwrap());
     let hub = draft_hub(&dir.path().join("drafts"), &fx);
     queue_draft_body(&hub, "Original");
     assert_eq!(fx.replay().sent, 1);
@@ -6316,6 +6399,16 @@ fn server_draft_cleanup_never_targets_a_header_match_after_uidvalidity_reset() {
         !fx.commands()
             .iter()
             .any(|line| { line.contains(" UID STORE ") || line.contains(" UID EXPUNGE ") })
+    );
+    let status = fx.store.write_back_status(&fx.account.id, true).unwrap();
+    assert_eq!(status.notices.len(), 1);
+    assert_eq!(status.notices[0].1, report.dropped[0]);
+    drop(hub);
+    drop(fx.store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.write_back_status(&fx.account.id, true).unwrap(),
+        status
     );
 }
 

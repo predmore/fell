@@ -162,6 +162,6 @@ Jon chose the simplest model (2026-11-16): two protections, nothing more.
 
    Agents may propose to/cc/bcc changes; they show up as agent changes like any other edit.
 
-**Test:** one CI test proves that no fell-mcp tool path reaches SMTP, and that sending requires the editor's own send action.
-
-**Not doing (by choice, to keep it simple):** typed untrusted-content envelopes, fence neutralization, a hostile-email corpus, per-harness tool gating for context files, paragraph locks, and the per-draft share toggle. Normal hygiene still applies where it's just good engineering (sane result-size limits, the store file being private to the user, recipients parsed correctly).
+See [Security](security.md) for the current send and agent boundaries, the
+untrusted-content envelopes, the hostile-mail corpus, and the tests that
+exercise them.

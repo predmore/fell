@@ -12,6 +12,7 @@ mod diagnostics;
 pub(crate) mod disclosure;
 mod frame_readout;
 mod help;
+pub use help::key_reference_markdown;
 #[cfg(test)]
 mod native_growth_tests;
 mod notification_actions;
@@ -1039,8 +1040,7 @@ struct Inbox {
     /// Text selected in the reader.
     reader_selection: crate::render::ReaderSelection,
     recipient_click: Option<RecipientClick>,
-    /// A count typed in reader visual mode, as in `3w`.
-    visual_count: usize,
+    reader_visual_input: reader_selection::VisualInput,
     /// The thread a `v` or `gv` from the list waits on, until its reader
     /// shows, and which of them it was.
     pending_visual: Option<(String, crate::render::VisualStart)>,
@@ -1052,9 +1052,6 @@ struct Inbox {
     /// The conversation's scroll offset as the last frame drew it: where
     /// the reader's lines are, for paging.
     conv_drawn_y: f32,
-    /// A prefix typed in visual mode, such as the `g` of `gg`, waiting for
-    /// the key that completes it.
-    visual_pending: reader_selection::VisualPending,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1364,12 +1361,11 @@ impl Inbox {
             native_scroll_adjustment: Rc::default(),
             reader_selection: crate::render::ReaderSelection::default(),
             recipient_click: None,
-            visual_count: 0,
+            reader_visual_input: Default::default(),
             pending_visual: None,
             held_visual_keys: Default::default(),
             visual_start_thread: None,
             conv_drawn_y: 0.,
-            visual_pending: Default::default(),
             preview_padding: false,
             preview_laid_out: false,
             renderer_tail: None,
@@ -4164,7 +4160,7 @@ impl Inbox {
         self.picker_move_undo = None;
         // Retain the current view while the write runs. It will be
         // reread once the store can see the change.
-        self.begin_search_refresh(cx);
+        self.begin_search_refresh();
         let reply = self.store.call(change);
         cx.spawn(async move |this, cx| {
             finish_mailbox_change(reply, |result| {
@@ -7167,6 +7163,7 @@ impl Render for Inbox {
         let previous_reading = self.motion.reading_target();
         self.frame_now = now;
         self.reader_selection.frame_started();
+        self.agent.selection.frame_started();
         let window_width = f32::from(window.viewport_size().width);
         // The agent panel takes its slot first; the mail panes lay out in
         // what's left, as in a narrower window.
@@ -7827,35 +7824,10 @@ impl Render for Inbox {
             };
         self.update_reader_visual(window, cx);
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
-        // A start waiting for its text says so at once, as Vim shows
-        // `-- VISUAL --` on `v`: the keys typed meanwhile are held for it.
-        status_labels.reader_visual = self
-            .reader_selection
-            .visual()
-            .map(crate::render::VisualKind::label)
-            .or_else(|| {
-                self.visual_start_waiting().map(|start| {
-                    use crate::render::{VisualKind, VisualStart};
-                    match start {
-                        VisualStart::Char => VisualKind::Char,
-                        VisualStart::Line => VisualKind::Line,
-                        VisualStart::Block => VisualKind::Block,
-                        // The last selection is this thread's only once
-                        // the reader shows it.
-                        VisualStart::Reselect => self
-                            .reader_selection
-                            .last_visual_kind()
-                            .filter(|_| {
-                                self.open_thread.is_some()
-                                    && self.open_thread == self.session.cursor_id
-                            })
-                            .unwrap_or(VisualKind::Char),
-                    }
-                    .label()
-                })
-            });
-        status_labels.visual_count = self.visual_count;
-        status_labels.visual_prefix = self.visual_pending.label();
+        let (visual_label, visual_input) = self.focused_visual_status();
+        status_labels.reader_visual = visual_label;
+        status_labels.visual_count = visual_input.count;
+        status_labels.visual_prefix = visual_input.pending.label();
         status_labels.pan_focused = self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.web_mail.pan_focused();
@@ -7863,7 +7835,8 @@ impl Render for Inbox {
         self.update_link_focus(refreshing_body && self.body_refresh.is_empty(), window, cx);
         let (link_preview, link_fading) = self.reader_links.frame(
             &self.focus,
-            panes.1 && preview_current && self.session.overlay == Overlay::None,
+            ((panes.1 && preview_current) || self.session.agent_focused)
+                && self.session.overlay == Overlay::None,
             self.motion.motion,
             now,
             window,
@@ -8231,6 +8204,9 @@ impl Render for Inbox {
         // A press in the reader can end on a frame that draws no reader.
         .child(crate::render::selection_release(
             self.reader_selection.clone(),
+        ))
+        .child(crate::render::selection_release(
+            self.agent.selection.clone(),
         ))
         .when(frames.is_some() || frame_sample.is_some(), |root| {
             if let Some(frames) = &frames {
@@ -8768,6 +8744,13 @@ fn shell(
         .on_key_down(cx.listener(|inbox, event: &KeyDownEvent, window, cx| {
             inbox.on_key_down(event, window, cx);
         }))
+        .when(crate::render::selection_trace_enabled(), |root| {
+            root.child(reader_selection::trace_pointer(
+                !session.agent_focused && session.pane == Pane::Conversation,
+                show_conv,
+                active_overlay.is_some(),
+            ))
+        })
         .child(observe_wheel(conv_scroll.clone(), show_conv, cx))
         .on_mouse_move(cx.listener(|inbox, event: &MouseMoveEvent, window, cx| {
             if inbox
@@ -15551,6 +15534,7 @@ fn fold_section(
         width,
         folds.open,
         reveal,
+        0.0,
         || {
             summary
                 .place(folded_line(theme, &label, folds, cx))
@@ -15927,7 +15911,14 @@ fn recipient_lines(
                         .id("recipient-disclosure")
                         .w(px(recipient_width))
                         .when(live.0, |body| body.cursor_pointer().on_click(toggle))
-                        .child(disclosure(recipient_width, open, reveal, summary, details)),
+                        .child(disclosure(
+                            recipient_width,
+                            open,
+                            reveal,
+                            0.75,
+                            summary,
+                            details,
+                        )),
                 )
                 .children((folder.is_some() || status.is_some()).then(|| {
                     div()
@@ -22084,12 +22075,12 @@ mod tests {
         type_reader_keys(&mut app, inbox, "v3g");
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.visual_count, 3);
+                assert_eq!(inbox.reader_visual_input.count, 3);
                 assert_eq!(
-                    inbox.visual_pending,
+                    inbox.reader_visual_input.pending,
                     super::reader_selection::VisualPending::G
                 );
-                assert_eq!(inbox.visual_pending.label(), "g");
+                assert_eq!(inbox.reader_visual_input.pending.label(), "g");
             })
             .unwrap();
         // `3gg`: line 3. `^[` leaves, and `gv` in the reader brings it back.
@@ -22097,7 +22088,7 @@ mod tests {
         let selected = "One\nTwo\nThree";
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.visual_pending, Default::default());
+                assert_eq!(inbox.reader_visual_input.pending, Default::default());
                 assert_eq!(inbox.reader_selection.text().as_deref(), Some(selected));
             })
             .unwrap();
@@ -22126,7 +22117,7 @@ mod tests {
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert_eq!(inbox.reader_selection.visual(), None);
-                assert_eq!(inbox.visual_pending, Default::default());
+                assert_eq!(inbox.reader_visual_input.pending, Default::default());
                 // A range of conversations armed in the list, then `V` in
                 // the reader: one visual mode at a time.
                 inbox.session.visual = true;
@@ -22395,8 +22386,8 @@ mod tests {
         type_reader_keys(&mut app, inbox, "v2f");
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.visual_pending.label(), "f");
-                assert_eq!(inbox.visual_count, 2);
+                assert_eq!(inbox.reader_visual_input.pending.label(), "f");
+                assert_eq!(inbox.reader_visual_input.count, 2);
             })
             .unwrap();
         // `2fo`: the second "o".
@@ -22651,7 +22642,7 @@ mod tests {
         type_reader_keys(&mut app, inbox, "va");
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.visual_pending.label(), "a");
+                assert_eq!(inbox.reader_visual_input.pending.label(), "a");
             })
             .unwrap();
         type_reader_keys(&mut app, inbox, "(y");
@@ -22887,7 +22878,7 @@ mod tests {
                 .update(app, |inbox, _, _| {
                     (
                         inbox.session.pane,
-                        inbox.visual_pending.label(),
+                        inbox.reader_visual_input.pending.label(),
                         inbox.reader_selection.visual().is_some(),
                         inbox.reader_selection.text().map(|text| text.to_string()),
                     )
@@ -23259,6 +23250,9 @@ mod tests {
                     assert_eq!(inbox.session.pane, Pane::Conversation);
                     if refreshing_search {
                         assert!(!inbox.session.search_results_current());
+                        let search = inbox.session.search.as_ref().unwrap();
+                        assert!(!search.show_pending_feedback());
+                        assert_eq!(inbox.session.threads.len(), 1);
                     }
                     if ready_while_closed {
                         assert!(!inbox.session.messages.is_empty());
@@ -23915,6 +23909,63 @@ mod tests {
     }
 
     #[test]
+    fn starting_visual_mode_keeps_the_accepted_search_count_during_a_refresh() {
+        use crate::model::search::{Hit, MatchLanding, SearchReply};
+
+        let (mut app, inbox, id) = visual_reader(&["Harbor checkpoint."]);
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let row = inbox.session.threads[0].clone();
+                inbox.session.on_key(KeyId::Char('/'), 10);
+                inbox.session.type_search("Harbor");
+                let generation = inbox.session.search_generation;
+                let mut reply = SearchReply {
+                    rows: vec![row.clone()],
+                    hits: [(
+                        row.id.clone(),
+                        Hit {
+                            message: fell_core::MessageId(id),
+                            related: false,
+                            preview: None,
+                            folder: Some("INBOX".into()),
+                        },
+                    )]
+                    .into(),
+                    correction: None,
+                    error: None,
+                };
+                assert!(inbox.session.apply_search_reply(generation, &mut reply));
+                inbox.session.search.as_mut().unwrap().editing = false;
+                inbox.session.pane = super::Pane::Conversation;
+                inbox.session.set_search_matches(
+                    generation,
+                    &row.id,
+                    Vec::new(),
+                    MatchLanding::Best,
+                );
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        type_reader_keys(&mut app, inbox, "v");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.reader_selection.visual().is_some());
+                assert!(inbox.begin_search_refresh());
+                assert_eq!(inbox.session.threads.len(), 1);
+                assert!(
+                    !inbox
+                        .session
+                        .search
+                        .as_ref()
+                        .unwrap()
+                        .show_pending_feedback()
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn open_search_match_holds_its_height_through_the_post_sync_reread() {
         use crate::model::search::{Hit, MatchLanding, SearchReply};
         use fell_core::{MessageId, SearchMatch, SearchPreview};
@@ -23983,7 +24034,7 @@ mod tests {
                     inbox.read_selected_messages(true, cx);
                     assert!(inbox.search_view.refresh_open_after_reply);
                 } else {
-                    assert!(inbox.session.refresh_search(now));
+                    assert!(inbox.session.refresh_search());
                 }
                 assert_eq!(line(inbox, now), (previous_height, false));
                 let generation = inbox.session.search_generation;

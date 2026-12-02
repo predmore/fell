@@ -1438,6 +1438,15 @@ impl ReaderSelection {
         state.leaves[first].group.clone()
     }
 
+    pub(crate) fn has_group(&self, group: &str) -> bool {
+        let state = self.0.borrow();
+        state.scoped
+            && state
+                .leaves
+                .iter()
+                .any(|leaf| leaf.group.as_ref().map(SharedString::as_str) == Some(group))
+    }
+
     /// Close the context menu; it fades out.
     pub(crate) fn close_menu(&self) {
         self.0.borrow_mut().close_menu();
@@ -2954,6 +2963,10 @@ pub(crate) fn without_selection_scope<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
+pub(super) fn active_group() -> Option<SharedString> {
+    ACTIVE.with_borrow(|active| active.as_ref()?.1.clone())
+}
+
 /// Share the drawn link fragments with the reader's context menu.
 pub(super) fn register_link(
     target: &Arc<str>,
@@ -3294,15 +3307,43 @@ impl Element for Scope {
         let state = self.state.clone();
         let target = hitbox.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
             // A right-click on a copy button is one on its person.
             let on_button =
                 || event.button == MouseButton::Right && state.0.borrow().copy.over_button(window);
-            if phase != DispatchPhase::Capture || !(target.is_hovered(window) || on_button()) {
+            let hovered = target.is_hovered(window);
+            let trace = event.button == MouseButton::Left
+                && crate::render::selection_trace_enabled()
+                && target.bounds.contains(&event.position);
+            if !hovered && !on_button() {
+                if trace {
+                    eprintln!("fell-selection reader down obscured");
+                }
                 return;
             }
             match event.button {
                 MouseButton::Left => {
-                    state.0.borrow_mut().press(event, window);
+                    let mut state = state.0.borrow_mut();
+                    state.press(event, window);
+                    if trace {
+                        let web_leaves = state
+                            .leaves
+                            .iter()
+                            .filter(|leaf| matches!(leaf.lines, Lines::Snapshot(_)))
+                            .count();
+                        let start = match state.press.as_ref() {
+                            Some(press) if press.gap.is_some() => "gap",
+                            Some(press) if press.dragging => "selection",
+                            Some(press) if press.anchor.is_some() => "text",
+                            _ => "no-text",
+                        };
+                        eprintln!(
+                            "fell-selection reader down start={start} leaves={} web_leaves={web_leaves}",
+                            state.leaves.len(),
+                        );
+                    }
                     window.refresh();
                 }
                 MouseButton::Right => {
@@ -3354,13 +3395,20 @@ impl Element for Scope {
             }
             if event.pressed_button != Some(MouseButton::Left) {
                 // The release happened where the window could not see it.
+                if crate::render::selection_trace_enabled() {
+                    eprintln!("fell-selection reader move lost-left-button");
+                }
                 if state.0.borrow_mut().release() {
                     write_primary(&state, window, cx);
                 }
                 window.refresh();
                 return;
             }
-            if state.0.borrow_mut().drag(event.position, window) {
+            let changed = state.0.borrow_mut().drag(event.position, window);
+            if crate::render::selection_trace_enabled() {
+                eprintln!("fell-selection reader drag changed={changed}");
+            }
+            if changed {
                 window.refresh();
             }
         });
@@ -3373,7 +3421,11 @@ impl Element for Scope {
             if !had_press {
                 return;
             }
-            if state.0.borrow_mut().release() {
+            let publish = state.0.borrow_mut().release();
+            if crate::render::selection_trace_enabled() {
+                eprintln!("fell-selection reader up publish={publish}");
+            }
+            if publish {
                 write_primary(&state, window, cx);
             }
             window.refresh();
@@ -3526,7 +3578,11 @@ pub(crate) fn release(state: ReaderSelection) -> impl IntoElement {
 
 fn write_primary(state: &ReaderSelection, window: &Window, cx: &mut App) {
     state.refresh_block(window);
-    if let Some(text) = state.text() {
+    let text = state.text();
+    if crate::render::selection_trace_enabled() {
+        eprintln!("fell-selection reader primary has_text={}", text.is_some());
+    }
+    if let Some(text) = text {
         cx.write_to_primary(ClipboardItem::new_string(text));
     }
 }

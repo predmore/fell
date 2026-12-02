@@ -49,6 +49,11 @@ PY
     if [[ $tag == *-rc* ]]; then prerelease=true; fi
     printf 'version=%s\nprerelease=%s\n' "${tag#v}" "$prerelease"
     ;;
+  notes-base)
+    # Candidate tags must not cut changes out of the final release notes.
+    git -C "$root" describe --first-parent --abbrev=0 --tags \
+      --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude 'v*-*' "${2:-HEAD}"
+    ;;
   pkgver)
     check_version "$2"
     pkgver "$2"
@@ -75,7 +80,7 @@ PY
     sha256sum -c SHA256SUMS
     ;;
   *)
-    echo "usage: $0 plan TAG|--candidate | pkgver VERSION | pkgfile VERSION ARCH | assemble VERSION ASSET_DIR" >&2
+    echo "usage: $0 plan TAG|--candidate | notes-base [REV] | pkgver VERSION | pkgfile VERSION ARCH | assemble VERSION ASSET_DIR" >&2
     exit 2
     ;;
 esac

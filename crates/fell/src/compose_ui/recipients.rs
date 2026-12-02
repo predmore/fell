@@ -650,6 +650,10 @@ mod tests {
             }
             assert!(compose.field == Field::To);
             assert_eq!(compose.to_line, "Ada <ada@example.com>");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |compose, cx| {
             compose.send(cx);
             assert_eq!(
                 compose.sending.as_deref(),

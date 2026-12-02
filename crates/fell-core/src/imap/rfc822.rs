@@ -7,6 +7,7 @@
 //! Every other MIME part is listed by its IMAP section ([`MimePart`]); its
 //! bytes are not kept.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -428,22 +429,12 @@ fn parse_message(
 ) -> Message {
     let parsed = MessageParser::new().parse(raw);
     let message_id = message_id_or_uid(parsed.as_ref(), mailbox_raw, uidvalidity, uid, bridge);
-    let in_reply_to = parsed.as_ref().and_then(|message| {
-        message
-            .in_reply_to()
-            .and_then(|ids| ids.first())
-            .filter(|id| !id.is_empty())
-            .map(MessageId::new)
-    });
+    let in_reply_to = parsed
+        .as_ref()
+        .and_then(|message| thread_parent_ids(message.headers().get("In-Reply-To")).next());
     let mut references = parsed
         .as_ref()
-        .and_then(|message| message.references())
-        .map(|ids| {
-            ids.iter()
-                .filter(|id| !id.is_empty())
-                .map(MessageId::new)
-                .collect::<Vec<_>>()
-        })
+        .map(|message| thread_parent_ids(message.headers().get("References")).collect::<Vec<_>>())
         .unwrap_or_default();
     if let Some(parent) = &in_reply_to
         && !references.iter().any(|id| id == parent)
@@ -467,12 +458,18 @@ fn parse_message(
         .and_then(|date| valid_date(&date))
         .unwrap_or(0);
     let proton_conversation_id = parsed.as_ref().and_then(proton_conversation);
+    let parts = parsed.as_ref().map(body_parts).unwrap_or_default();
     let body_text = parsed
         .as_ref()
-        .and_then(|message| message.body_text(0))
-        .map(|body| body.into_owned())
+        .and_then(|message| {
+            if parts.plain.is_none() {
+                canonical_html_body(message)
+                    .map(|html| mail_parser::decoders::html::html_to_text(&html))
+            } else {
+                message.body_text(0).map(Cow::into_owned)
+            }
+        })
         .filter(|body| !body.trim().is_empty());
-    let parts = parsed.as_ref().map(body_parts).unwrap_or_default();
     let snippet = html_only_snippet_text(&parts)
         .map(|text| cap_snippet(&text).to_owned())
         .unwrap_or_else(|| snippet(body_text.as_deref().unwrap_or(&subject)));
@@ -525,6 +522,41 @@ fn parse_message(
         attachment_names: attachment_names(&parts.mime_parts),
         parts: Some(parts),
     }
+}
+
+fn thread_parent_ids(
+    header: Option<mail_parser::Header<'_>>,
+) -> impl Iterator<Item = MessageId> + '_ {
+    let raw = header.as_ref().map(mail_parser::Header::raw_value);
+    let bracketed = OnceCell::new();
+    header
+        .and_then(|header| header.value().as_text_list())
+        .into_iter()
+        .flat_map(|ids| ids.iter())
+        .map(str::trim)
+        .filter(move |id| {
+            if id.is_empty()
+                || id.contains(|ch: char| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
+            {
+                return false;
+            }
+            // Bare prose can masquerade as a parent and block subject
+            // fallback. Keep bracketed legacy IDs exactly as parsed, including
+            // folding whitespace, so they can match stored Message-IDs.
+            !id.contains(char::is_whitespace)
+                || (id.contains('@')
+                    && bracketed
+                        .get_or_init(|| {
+                            String::from_utf8_lossy(raw.unwrap_or_default())
+                                .split('<')
+                                .skip(1)
+                                .filter_map(|span| span.split_once('>'))
+                                .map(|(id, _)| id.trim().to_owned())
+                                .collect::<HashSet<_>>()
+                        })
+                        .contains(*id))
+        })
+        .map(MessageId::new)
 }
 
 pub(super) fn valid_date(date: &DateTime) -> Option<i64> {
@@ -633,19 +665,25 @@ pub(crate) fn fetched_body_parts(
     if trusted {
         keep_sender_attestation(&message, &mut parts);
     }
-    // Use the same first text-body entry as sync's body_text(0). For
-    // HTML-only mail, it is the original HTML before the reader joins parts.
     let canonical_html = if foreground && parts.plain.is_none() {
-        message
-            .text_body()
-            .next()
-            .filter(|part| matches!(part.kind(), PartKind::Html))
-            .and_then(|part| part.text())
-            .map(|html| html.into_owned())
+        canonical_html_body(&message).map(Cow::into_owned)
     } else {
         None
     };
     (id, parts, canonical_html)
+}
+
+/// The original HTML used for search when there is no usable plain part.
+/// A blank plain alternative can occupy the first text-body slot. In that
+/// case take the first HTML alternative, before the reader joins later parts.
+fn canonical_html_body<'a>(message: &'a mail_parser::Message<'_>) -> Option<Cow<'a, str>> {
+    let is_html = |part: &mail_parser::MessagePart<'_>| matches!(part.kind(), PartKind::Html);
+    message
+        .text_body()
+        .next()
+        .filter(is_html)
+        .or_else(|| message.html_body().find(is_html))
+        .and_then(|part| part.text())
 }
 
 fn keep_sender_attestation(message: &mail_parser::Message<'_>, parts: &mut MessageParts) {
@@ -1227,6 +1265,8 @@ pub(crate) fn snippet(text: &str) -> String {
     cap_snippet(&collapse_snippet(text)).to_owned()
 }
 
+#[cfg(test)]
+mod robustness_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

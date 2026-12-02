@@ -70,6 +70,7 @@ pub fn run_compose(request: compose_launch::ComposeLaunch) -> Result<(), String>
 pub use compose_ui::{ComposeView, SendFailure, ThemeKind, open_demo, send_from_editor};
 pub use embeddings::embeddings_command;
 pub use setup::account_command;
+pub use view::key_reference_markdown;
 
 #[cfg(feature = "bench-store")]
 #[doc(hidden)]
@@ -141,6 +142,13 @@ mod tests {
     }
 
     fn real_session(name: &str) -> (tempfile::TempDir, fell_core::compose::DraftSession) {
+        test_session(name, AccountId("mailbox".into()))
+    }
+
+    pub(super) fn test_session(
+        name: &str,
+        account: AccountId,
+    ) -> (tempfile::TempDir, fell_core::compose::DraftSession) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let fields = fell_core::compose::DraftFields {
@@ -149,18 +157,12 @@ mod tests {
             subject: "Hello".into(),
             ..fell_core::compose::DraftFields::default()
         };
-        let folder = fell_core::compose::materialize_in(
-            root,
-            name,
-            &fields,
-            "body\n",
-            &AccountId("mailbox".into()),
-        )
-        .unwrap();
+        let folder =
+            fell_core::compose::materialize_in(root, name, &fields, "body\n", &account).unwrap();
         let mut session = fell_core::compose::DraftSession::testing_create_local(
             folder,
             name,
-            AccountId("mailbox".into()),
+            account.clone(),
             fields,
             "body\n",
         )
@@ -170,7 +172,7 @@ mod tests {
         fell_core::Store::open(&db)
             .unwrap()
             .upsert_account(&fell_core::Account {
-                id: AccountId("mailbox".into()),
+                id: account,
                 display_name: "Jon".into(),
                 email: "jon@example.com".into(),
                 backend_kind: fell_core::BackendKind::Bridge,

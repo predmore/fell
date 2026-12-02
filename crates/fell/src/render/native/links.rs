@@ -344,6 +344,7 @@ fn link_state<'a>(
         let place = Rc::new(Placement {
             line: Cell::default(),
             visible: Cell::default(),
+            group: super::select::active_group(),
             target: Some(target.clone()),
             preview: link_preview(label, target),
             wide: RefCell::default(),
@@ -448,7 +449,7 @@ fn positioned_link(
                                 cx.stop_propagation();
                                 return;
                             }
-                            reader_links::clicked(window, cx);
+                            reader_links::clicked(window, cx, &handle);
                             window.focus(&handle);
                             open(target.clone(), window, cx);
                             cx.stop_propagation();

@@ -169,6 +169,7 @@ impl LinkPreview {
 pub(crate) struct Placement {
     pub line: Cell<(f32, f32)>,
     pub visible: Cell<bool>,
+    pub group: Option<gpui::SharedString>,
     pub target: Option<Arc<str>>,
     pub preview: Option<LinkPreview>,
     pub wide: RefCell<Option<WidePlacement>>,
@@ -337,10 +338,14 @@ pub(crate) fn hover(window: &mut Window, cx: &mut App, handle: &FocusHandle, hov
     }
 }
 
-pub(crate) fn clicked(window: &mut Window, cx: &mut App) {
+pub(crate) fn clicked(window: &mut Window, cx: &mut App, handle: &FocusHandle) {
     if let Some(inbox) = super::accounts::active_inbox(window, cx) {
         inbox.update(cx, |inbox, cx| {
-            if inbox.session.pane == Pane::List {
+            if let Some(item) = inbox.agent_link_item(handle) {
+                inbox.focus_agent_reply(item);
+                cx.notify();
+            } else if inbox.session.agent_focused || inbox.session.pane == Pane::List {
+                inbox.session.agent_focused = false;
                 inbox.focus_message(inbox.session.message_cursor);
                 cx.notify();
             }
@@ -359,6 +364,52 @@ pub(crate) fn notice(window: &mut Window, cx: &mut App, text: &'static str, aler
 }
 
 impl Inbox {
+    pub(super) fn agent_link_item(&self, handle: &FocusHandle) -> Option<usize> {
+        let place = self.reader_links.placement(handle)?;
+        super::agent_panel::reply_group_item(place.group.as_deref()?)
+    }
+
+    pub(super) fn focus_agent_link(
+        &mut self,
+        item: usize,
+        backward: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> bool {
+        self.reader_links.clear_hover();
+        let original = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let mut first = None;
+        loop {
+            if backward {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            let Some(handle) = window.focused(cx) else {
+                break;
+            };
+            if first.as_ref() == Some(&handle) {
+                break;
+            }
+            if self.agent_link_item(&handle) == Some(item)
+                && let Some(place) = self.reader_links.placement(&handle)
+            {
+                let (top, bottom) = place.line.get();
+                self.reveal_agent_line(
+                    gpui::Bounds {
+                        origin: gpui::point(self.agent_viewport().left(), gpui::px(top)),
+                        size: gpui::size(gpui::px(0.), gpui::px(bottom - top)),
+                    },
+                    gpui::px(0.),
+                );
+                return true;
+            }
+            first.get_or_insert(handle);
+        }
+        window.focus(&original);
+        false
+    }
+
     pub(super) fn remember_focused_link(&mut self, window: &Window, cx: &App) {
         // The first key of a chord or palette command gives focus back to
         // the inbox. Keep the destination from before that handoff.
@@ -402,17 +453,29 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> bool {
         self.reader_links.clear_hover();
-        if backward {
-            window.focus_prev();
-        } else {
-            window.focus_next();
-        }
-        let focused_link = |window: &Window| {
-            let focus = window.focused(cx)?;
-            let place = self.reader_links.placement(&focus)?;
-            Some((focus, place))
+        let advance = |window: &mut Window, backward| {
+            let mut first_agent = None;
+            loop {
+                if backward {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                let focus = window.focused(cx)?;
+                if self.agent_link_item(&focus).is_none() {
+                    return self
+                        .reader_links
+                        .placement(&focus)
+                        .map(|place| (focus, place));
+                }
+                if first_agent.as_ref() == Some(&focus) {
+                    window.focus(&self.focus);
+                    return None;
+                }
+                first_agent.get_or_insert(focus);
+            }
         };
-        let Some((mut focus, mut place)) = focused_link(window) else {
+        let Some((mut focus, mut place)) = advance(window, backward) else {
             if preferred.is_some() {
                 window.focus(&self.focus);
             }
@@ -430,8 +493,7 @@ impl Inbox {
                     (focus, place) = next;
                     break;
                 }
-                window.focus_next();
-                let Some(candidate) = focused_link(window).filter(|(next, _)| *next != first)
+                let Some(candidate) = advance(window, false).filter(|(next, _)| *next != first)
                 else {
                     if preferred.is_some() {
                         window.focus(&self.focus);
@@ -470,7 +532,8 @@ impl Inbox {
     }
 
     fn link_view_current(&self) -> bool {
-        self.session.pane == Pane::Conversation
+        !self.session.agent_focused
+            && self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.open_thread.is_some()
             && self.open_thread == self.session.cursor_id
