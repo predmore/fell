@@ -118,9 +118,7 @@ fn send_compose(path: &Path, draft: &ComposeLaunch) -> io::Result<()> {
             Err(err)
                 if matches!(
                     err.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::PermissionDenied
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1002,7 +1000,7 @@ pub(crate) mod tests {
     }
 
     fn call(socket: &std::path::Path, request: Value) -> Value {
-        let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        let mut stream = fell_core::compose::connect_draft_socket(socket).unwrap();
         writeln!(stream, "{request}").unwrap();
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();

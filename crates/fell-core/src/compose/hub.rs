@@ -1249,7 +1249,8 @@ pub fn connect_draft_socket(path: &Path) -> io::Result<UnixStream> {
         return Err(insecure_socket_path());
     }
     let socket = fs::symlink_metadata(path)?;
-    if !socket.file_type().is_socket() || socket.uid() != uid || socket.mode() & 0o7777 != 0o600 {
+    // The private parent protects the socket while the listener sets its mode.
+    if !socket.file_type().is_socket() || socket.uid() != uid {
         return Err(insecure_socket_path());
     }
     UnixStream::connect(path)
@@ -1862,7 +1863,7 @@ mod tests {
             Some(std::io::ErrorKind::AddrInUse)
         );
         // The first server still owns the path it bound.
-        assert!(UnixStream::connect(&path).is_ok());
+        assert!(connect_draft_socket(&path).is_ok());
         drop(first);
         // A socket file left behind is replaced once nobody holds the lock.
         let _again = DraftHub::bind(&path).unwrap();
@@ -1879,7 +1880,7 @@ mod tests {
         assert_eq!(file_mode(&path), 0o600);
         assert_eq!(file_mode(&run.join("live.sock.lock")), 0o600);
         assert!(connect_draft_socket(&path).is_ok());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             connect_draft_socket(&path).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
@@ -1896,17 +1897,41 @@ mod tests {
         fs::create_dir(&run).unwrap();
         let link = root.join("link");
         symlink(&run, &link).unwrap();
-        assert!(DraftHub::bind(&link.join("live.sock")).is_err());
+        assert_eq!(
+            DraftHub::bind(&link.join("live.sock"))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
 
         let lock = run.join("live.sock.lock");
         let unrelated = root.join("unrelated");
         fs::write(&unrelated, "keep its contents").unwrap();
         symlink(&unrelated, &lock).unwrap();
-        assert!(DraftHub::bind(&run.join("live.sock")).is_err());
+        let socket = run.join("live.sock");
+        assert_eq!(
+            DraftHub::bind(&socket).err().unwrap().raw_os_error(),
+            Some(libc::ELOOP)
+        );
         assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep its contents");
+        fs::remove_file(&lock).unwrap();
+
+        fs::write(&socket, "leave it alone").unwrap();
+        assert_eq!(
+            DraftHub::bind(&socket).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_to_string(&socket).unwrap(), "leave it alone");
 
         fs::set_permissions(&run, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(DraftHub::bind(&run.join("nested/live.sock")).is_err());
+        assert_eq!(
+            DraftHub::bind(&run.join("nested/live.sock"))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
     }
 
     #[test]
