@@ -261,13 +261,13 @@ fn backspace_on_an_empty_prompt_drops_the_chip_for_one_message() {
         ..Context::default()
     };
     panel.key(Key::Backspace, &context, now);
-    assert!(panel.chip(&context).is_none());
+    assert!(panel.chip_label(&context).is_none());
     panel.key(enter(), &context, now);
-    assert!(panel.chip(&context).is_none());
+    assert!(panel.chip_label(&context).is_none());
     start_turn(&mut panel, now);
     panel.key(enter(), &context, now);
     assert!(panel.session().unwrap().queue.is_none());
-    assert!(panel.chip(&context).is_none());
+    assert!(panel.chip_label(&context).is_none());
     panel.key(text("hi"), &context, now);
     panel.key(enter(), &context, now);
     assert!(
@@ -280,7 +280,7 @@ fn backspace_on_an_empty_prompt_drops_the_chip_for_one_message() {
             .chips
             .is_empty()
     );
-    assert!(panel.chip(&context).is_some());
+    assert!(panel.chip_label(&context).is_some());
 }
 
 #[test]
@@ -996,19 +996,27 @@ fn up_on_the_queue_drops_a_pending_send_now_and_shows_every_chip() {
         id: id.into(),
         subject: id.into(),
     };
-    for id in ["t1", "t2"] {
+    let draft = Chip::Draft {
+        id: "d1".into(),
+        subject: "Quarterly notes".into(),
+    };
+    for next in [chip("t1"), draft.clone(), chip("t2")] {
         let context = Context {
-            chip: Some(chip(id)),
+            chip: Some(next),
             ..Context::default()
         };
-        panel.key(text(id), &context, now);
+        panel.key(text("Check this"), &context, now);
         panel.key(enter(), &context, now);
     }
     panel.send_now();
     panel.key(Key::Up, &Context::default(), now);
     assert!(!panel.session().unwrap().steering);
-    assert!(matches!(
-        panel.chip(&Context::default()),
-        Some(Chip::Threads { ids, .. }) if ids == ["t1", "t2"]
-    ));
+    assert_eq!(
+        panel.chip_label(&Context::default()).as_deref(),
+        Some("Draft · Quarterly notes · 2 threads")
+    );
+    assert_eq!(
+        panel.chips(&Context::default()),
+        [chip("t1"), draft, chip("t2")]
+    );
 }

@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -131,7 +131,7 @@ pub struct DraftHub {
     sessions: Mutex<HashMap<String, DraftSession>>,
     listeners: Mutex<Vec<Listener>>,
     focused: Mutex<Option<String>>,
-    shown: Mutex<Option<String>>,
+    shown: Mutex<Option<(String, Instant)>>,
     shown_cv: Condvar,
     /// Bumped by every `request_send`, so a host can bring the editor up
     /// again for a draft that is already focused.
@@ -400,12 +400,7 @@ impl DraftHub {
         for id in ids {
             sessions.remove(id);
         }
-        for slot in [&self.focused, &self.shown, &self.last_closed] {
-            let mut slot = slot.lock().expect("draft window");
-            if slot.as_ref().is_some_and(|id| ids.contains(id)) {
-                *slot = None;
-            }
-        }
+        self.clear_editor_references(ids);
         drop(opening);
         drop(sessions);
         self.wake_server_draft(account);
@@ -500,7 +495,7 @@ impl DraftHub {
     /// Called only by the compose window. Agent request_send can reveal a
     /// window but does not grant permission to publish that draft.
     pub fn poll_server_draft(&self, id: &str, now_ms: u64) {
-        if self.shown.lock().expect("shown").as_deref() != Some(id) {
+        if !self.is_shown(id) {
             return;
         }
         self.with_session(id, |session| {
@@ -521,7 +516,7 @@ impl DraftHub {
             .expect("sessions")
             .values_mut()
             .filter_map(|session| {
-                if shown.as_deref() == Some(session.id())
+                if shown.as_ref().is_some_and(|(id, _)| id == session.id())
                     && let Some(wake) = self.server_draft_wake(session.account_id())
                 {
                     session.flush_server_if_due(None, &wake);
@@ -538,11 +533,38 @@ impl DraftHub {
     /// The compose window calls this after it is showing `id`.
     pub fn note_shown(&self, id: &str) {
         let mut shown = self.shown.lock().expect("shown");
-        if shown.as_deref() == Some(id) {
+        if shown.as_ref().is_some_and(|(current, _)| current == id) {
             return;
         }
-        *shown = Some(id.to_string());
+        *shown = Some((id.to_string(), Instant::now()));
+        drop(shown);
         self.shown_cv.notify_all();
+        self.emit();
+    }
+
+    /// The draft currently displayed in Compose and when it first appeared.
+    pub fn shown_context(&self) -> Option<(String, crate::AccountId, String, Instant)> {
+        let (id, shown_at) = self.shown.lock().expect("shown").clone()?;
+        let (account, subject) = self.with_session(&id, |session| {
+            (
+                session.account_id().clone(),
+                session.fields().subject.clone(),
+            )
+        })?;
+        Some((id, account, subject, shown_at))
+    }
+
+    fn clear_editor_references(&self, ids: &[String]) {
+        for slot in [&self.focused, &self.last_closed] {
+            let mut slot = slot.lock().expect("draft window");
+            if slot.as_ref().is_some_and(|id| ids.contains(id)) {
+                *slot = None;
+            }
+        }
+        let mut shown = self.shown.lock().expect("shown");
+        if shown.as_ref().is_some_and(|(id, _)| ids.contains(id)) {
+            *shown = None;
+        }
     }
 
     /// The compose window showing `id` closed. A later `request_send` waits
@@ -550,7 +572,7 @@ impl DraftHub {
     pub fn note_hidden(&self, id: &str) {
         let was_shown = {
             let mut shown = self.shown.lock().expect("shown");
-            let was = shown.as_deref() == Some(id);
+            let was = shown.as_ref().is_some_and(|(current, _)| current == id);
             if was {
                 *shown = None;
             }
@@ -763,25 +785,30 @@ impl DraftHub {
             .collect()
     }
 
+    fn is_shown(&self, id: &str) -> bool {
+        self.shown
+            .lock()
+            .expect("shown")
+            .as_ref()
+            .is_some_and(|(current, _)| current == id)
+    }
+
     fn wait_shown(&self, id: &str) -> bool {
-        {
-            let shown = self.shown.lock().expect("shown");
-            if shown.as_deref() == Some(id) {
-                return true;
-            }
+        if self.is_shown(id) {
+            return true;
         }
         if self.listeners.lock().expect("listeners").is_empty() {
             return false;
         }
         let shown = self.shown.lock().expect("shown");
-        if shown.as_deref() == Some(id) {
+        if shown.as_ref().is_some_and(|(current, _)| current == id) {
             return true;
         }
         let (shown, _) = self
             .shown_cv
             .wait_timeout(shown, Duration::from_millis(500))
             .expect("shown");
-        shown.as_deref() == Some(id)
+        shown.as_ref().is_some_and(|(current, _)| current == id)
     }
 
     pub fn snapshot_ids(&self) -> Vec<String> {
@@ -828,12 +855,7 @@ impl DraftHub {
             }
         }
         let released: Vec<_> = ids.iter().filter_map(|id| sessions.remove(id)).collect();
-        for slot in [&self.focused, &self.shown, &self.last_closed] {
-            let mut slot = slot.lock().expect("draft window");
-            if slot.as_ref().is_some_and(|id| ids.contains(id)) {
-                *slot = None;
-            }
-        }
+        self.clear_editor_references(&ids);
         drop(sessions);
         drop(released);
         self.emit();

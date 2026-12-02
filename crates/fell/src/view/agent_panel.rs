@@ -376,7 +376,7 @@ impl Inbox {
         if matches!(key, Key::Ctrl('c')) {
             self.reader_selection.refresh_block(window);
         }
-        let context = self.agent_context();
+        let context = self.agent_context(cx);
         match self.session.agent_panel.key(key, &context, Instant::now()) {
             Outcome::Pass => false,
             Outcome::Dropped => true,
@@ -390,11 +390,16 @@ impl Inbox {
         }
     }
 
-    /// What a message would carry now: a list selection, else the open
-    /// conversation.
-    fn agent_context(&self) -> PanelContext {
+    /// What a message would carry now: the newer of the list selection and
+    /// the open draft on this account, otherwise the open conversation.
+    fn agent_context(&self, cx: &App) -> PanelContext {
         let session = &self.session;
-        let chip = if !session.picked.is_empty() {
+        let selection = if let Some(rows) = session.visual_rows() {
+            Some(Chip::Threads {
+                ids: rows.iter().map(|row| row.id.clone()).collect(),
+                subjects: rows.iter().map(|row| row.subject.clone()).collect(),
+            })
+        } else if !session.picked.is_empty() {
             let mut ids: Vec<&String> = session.picked.keys().collect();
             ids.sort();
             Some(Chip::Threads {
@@ -404,6 +409,20 @@ impl Inbox {
                     .collect(),
                 ids: ids.into_iter().cloned().collect(),
             })
+        } else {
+            None
+        };
+        let draft = cx
+            .try_global::<crate::draft_host::AgentDrafts>()
+            .and_then(|drafts| drafts.0.shown_context())
+            .filter(|(_, account, _, shown_at)| {
+                *account == self.account_id
+                    && (selection.is_none()
+                        || session.agent_selection_at.is_none_or(|at| at <= *shown_at))
+            })
+            .map(|(id, _, subject, _)| Chip::Draft { id, subject });
+        let chip = if draft.is_some() || selection.is_some() {
+            draft.or(selection)
         } else if session.pane == crate::present::Pane::Conversation
             && let Some(id) = session.cursor_id.clone()
         {
@@ -1293,7 +1312,7 @@ impl Inbox {
         } else {
             (state_card, None)
         };
-        let chip = panel.chip(&self.agent_context());
+        let chip = panel.chip_label(&self.agent_context(cx));
         let prompt = panel
             .session()
             .filter(|_| panel.has_prompt())
@@ -1706,6 +1725,11 @@ fn sign_in_command(agent_id: &str) -> &'static str {
 
 fn context_refs(account: &str, chip: &Chip) -> Vec<ContextRef> {
     match chip {
+        Chip::Draft { id, subject } => vec![ContextRef::Draft {
+            account: account.to_owned(),
+            draft_id: id.clone(),
+            subject: subject.clone(),
+        }],
         Chip::Thread { id, subject } => vec![ContextRef::Thread {
             account: account.to_owned(),
             thread_id: id.clone(),
@@ -2549,7 +2573,7 @@ fn prompt_area(
     theme: &Theme,
     panel: &agent_panel::Panel,
     session: &Session,
-    chip: Option<Chip>,
+    chip: Option<String>,
     cursor: Option<Cursor>,
     focused: bool,
     entity: &Entity<Inbox>,
@@ -2689,7 +2713,7 @@ fn prompt_area(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(chip.label()),
+                        .child(chip),
                 )
                 .child(
                     div()
@@ -2757,7 +2781,7 @@ fn prompt_area(
                                 {
                                     inbox.session.agent_panel.stop()
                                 } else {
-                                    let context = inbox.agent_context();
+                                    let context = inbox.agent_context(cx);
                                     inbox.session.agent_panel.send_click(&context)
                                 };
                                 inbox.apply_agent_effects(effects, cx);

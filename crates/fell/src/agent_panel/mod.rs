@@ -409,28 +409,24 @@ impl Panel {
     /// The chip shown above the prompt. Several (a recalled queue from
     /// more than one conversation) show as one chip naming them all, so
     /// nothing is sent that the prompt doesn't show.
-    pub fn chip(&self, context: &Context) -> Option<Chip> {
+    pub fn chip_label(&self, context: &Context) -> Option<String> {
         let chips = self.chips(context);
         if chips.len() < 2 {
-            return chips.into_iter().next();
+            return chips.first().map(Chip::label);
         }
-        let (mut ids, mut subjects) = (Vec::new(), Vec::new());
+        let mut threads = 0;
+        let mut labels = Vec::new();
         for chip in chips {
             match chip {
-                Chip::Thread { id, subject } => {
-                    ids.push(id);
-                    subjects.push(subject);
-                }
-                Chip::Threads {
-                    ids: more,
-                    subjects: titles,
-                } => {
-                    ids.extend(more);
-                    subjects.extend(titles);
-                }
+                Chip::Thread { .. } => threads += 1,
+                Chip::Threads { ids, .. } => threads += ids.len(),
+                Chip::Draft { .. } => labels.push(chip.label()),
             }
         }
-        Some(Chip::Threads { ids, subjects })
+        if threads > 0 {
+            labels.push(format!("{threads} threads"));
+        }
+        Some(labels.join(" · "))
     }
 
     /// The chip's ×, or `Backspace` at the start of an empty prompt.

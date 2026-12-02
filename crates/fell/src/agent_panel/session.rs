@@ -50,6 +50,10 @@ impl HostState {
 /// Which context a message carried, as the chip showed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chip {
+    Draft {
+        id: String,
+        subject: String,
+    },
     Thread {
         id: String,
         subject: String,
@@ -63,6 +67,8 @@ pub enum Chip {
 impl Chip {
     pub fn label(&self) -> String {
         match self {
+            Self::Draft { subject, .. } if subject.trim().is_empty() => "Draft".into(),
+            Self::Draft { subject, .. } => format!("Draft · {subject}"),
             Self::Thread { subject, .. } => subject.clone(),
             Self::Threads { ids, .. } => format!("{} threads", ids.len()),
         }
