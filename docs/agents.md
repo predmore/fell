@@ -145,6 +145,14 @@ Each row has a palette entry. A harness change applies to the next session. A ru
 
 CI can't install the real harnesses, so it uses a scripted fake ACP agent (`cargo test -p fell-agent --all-features`; the fixture binary needs the `test-agent` feature). Manual QA uses whichever real harness installs in the dev VM.
 
+## AI tasks
+
+One-shot AI features share `fell-agent`'s `AiRunner` contract. A task carries
+its account and feature, instructions, mailbox IDs, an output schema, a
+deadline and a reply size limit. The caller can cancel it while it runs.
+Feature tests can use `ScriptedRunner` to supply canned replies and failures
+without starting a harness or connecting to the network.
+
 ## Thread notes
 
 Turn on Annotate for an agent in Fell's Agents section, or run `fell-mcp grant AGENT --annotate` with any other scope flags the agent should retain. The scope starts off. `annotate_thread` takes a thread ID, a reason for the action log, and a plain-text summary of up to 1,024 UTF-8 bytes, suggested actions, or both. An agent's newest note replaces its previous note on the thread.

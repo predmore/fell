@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 
 mod acp;
+pub mod ai;
 mod events;
 mod fell_tool;
 mod harness;

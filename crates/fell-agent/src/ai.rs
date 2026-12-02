@@ -1,0 +1,270 @@
+//! Shared contract for one-shot AI features and their network-free tests.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_io::Timer;
+use futures::channel::oneshot;
+use futures::future::{self, Either, FutureExt, Shared};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AiFeature {
+    Summary,
+    Ask,
+    Triage,
+    PlainEnglishSearch,
+    DraftAssist,
+}
+
+impl AiFeature {
+    pub const ALL: [Self; 5] = [
+        Self::Summary,
+        Self::Ask,
+        Self::Triage,
+        Self::PlainEnglishSearch,
+        Self::DraftAssist,
+    ];
+
+    /// Stable key used for per-feature policy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Ask => "ask",
+            Self::Triage => "triage",
+            Self::PlainEnglishSearch => "plain_english_search",
+            Self::DraftAssist => "draft_assist",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum AiInputId {
+    Thread(String),
+    Message(String),
+}
+
+#[derive(Clone)]
+pub struct AiTaskSpec {
+    pub account: String,
+    pub feature: AiFeature,
+    /// Feature-owned instructions and user input. Read mail through Fell's MCP envelope.
+    pub instructions: String,
+    pub input_ids: Vec<AiInputId>,
+    pub output_schema: Value,
+    pub timeout: Duration,
+    /// Maximum UTF-8 bytes in a harness reply, including whitespace.
+    pub max_output_bytes: usize,
+    pub cancel: AiCancel,
+}
+
+/// Cooperative cancellation. Clones signal the same task and can be used from any thread.
+#[derive(Clone)]
+pub struct AiCancel {
+    sender: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    receiver: Shared<oneshot::Receiver<()>>,
+}
+
+impl Default for AiCancel {
+    fn default() -> Self {
+        let (sender, receiver) = oneshot::channel();
+        Self {
+            sender: Arc::new(Mutex::new(Some(sender))),
+            receiver: receiver.shared(),
+        }
+    }
+}
+
+impl AiCancel {
+    pub fn cancel(&self) {
+        if let Some(sender) = self.sender.lock().unwrap().take() {
+            let _ = sender.send(());
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.sender.lock().unwrap().is_none()
+    }
+
+    pub async fn cancelled(&self) {
+        let _ = self.receiver.clone().await;
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct AiTaskOutput(Value);
+
+impl AiTaskOutput {
+    pub fn json(&self) -> &Value {
+        &self.0
+    }
+
+    pub fn into_json(self) -> Value {
+        self.0
+    }
+
+    /// Decode a harness reply within the task's byte limit.
+    pub fn parse(raw: &str, task: &AiTaskSpec) -> Result<Self, AiError> {
+        if raw.len() > task.max_output_bytes {
+            return Err(AiError::InvalidOutput);
+        }
+        serde_json::from_str(raw)
+            .map(Self)
+            .map_err(|_| AiError::InvalidOutput)
+    }
+}
+
+impl std::fmt::Debug for AiTaskOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiTaskOutput").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AiError {
+    #[error("AI is off for this feature")]
+    PolicyDenied,
+    #[error("AI harness was not found")]
+    HarnessMissing,
+    #[error("Sign in to the AI harness first")]
+    NeedsAuth,
+    #[error("AI task timed out")]
+    TimedOut,
+    #[error("AI returned an invalid answer")]
+    InvalidOutput,
+    #[error("AI task requested permission")]
+    PermissionDenied,
+    #[error("AI task was cancelled")]
+    Cancelled,
+    #[error("AI harness stopped before answering")]
+    HarnessStopped,
+    #[error("AI task failed")]
+    RunnerFailed,
+}
+
+pub trait AiRunner: Send + Sync {
+    /// Run on a worker thread. This call may block until the task ends.
+    fn run(&self, task: AiTaskSpec) -> Result<AiTaskOutput, AiError>;
+}
+
+pub struct ScriptedResponse {
+    delay: Duration,
+    result: Result<String, AiError>,
+}
+
+impl ScriptedResponse {
+    pub fn json(value: Value) -> Self {
+        Self::raw(value.to_string())
+    }
+
+    pub fn raw(value: impl Into<String>) -> Self {
+        Self {
+            delay: Duration::ZERO,
+            result: Ok(value.into()),
+        }
+    }
+
+    pub fn error(error: AiError) -> Self {
+        Self {
+            delay: Duration::ZERO,
+            result: Err(error),
+        }
+    }
+
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+}
+
+/// A FIFO of canned replies. It starts no harness and makes no network calls.
+pub struct ScriptedRunner(Mutex<VecDeque<ScriptedResponse>>);
+
+impl ScriptedRunner {
+    pub fn new(responses: impl IntoIterator<Item = ScriptedResponse>) -> Self {
+        Self(Mutex::new(responses.into_iter().collect()))
+    }
+}
+
+impl AiRunner for ScriptedRunner {
+    fn run(&self, task: AiTaskSpec) -> Result<AiTaskOutput, AiError> {
+        if task.cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        if task.timeout.is_zero() {
+            return Err(AiError::TimedOut);
+        }
+        let response = self
+            .0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or(AiError::RunnerFailed)?;
+        let delay = response.delay.min(task.timeout);
+        if !delay.is_zero() {
+            let cancelled = std::pin::pin!(task.cancel.cancelled());
+            let end = async_io::block_on(future::select(cancelled, Timer::after(delay)));
+            if matches!(end, Either::Left(_)) {
+                return Err(AiError::Cancelled);
+            }
+        }
+        if response.delay >= task.timeout {
+            return Err(AiError::TimedOut);
+        }
+        AiTaskOutput::parse(&response.result?, &task)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn task() -> AiTaskSpec {
+        AiTaskSpec {
+            account: "fixture".into(),
+            feature: AiFeature::Summary,
+            instructions: "Summarize the thread".into(),
+            input_ids: vec![AiInputId::Thread("sample".into())],
+            output_schema: json!({"type": "object"}),
+            timeout: Duration::from_secs(1),
+            max_output_bytes: 32,
+            cancel: AiCancel::default(),
+        }
+    }
+
+    #[test]
+    fn scripted_answers_are_fifo_and_bounded() {
+        let good = json!({"summary": "hello"});
+        let runner = ScriptedRunner::new([
+            ScriptedResponse::json(good.clone()),
+            ScriptedResponse::raw("not JSON"),
+            ScriptedResponse::raw(format!("\"{}\"", "é".repeat(16))),
+            ScriptedResponse::error(AiError::NeedsAuth),
+        ]);
+        let output = runner.run(task()).unwrap();
+        assert_eq!(output.json(), &good);
+        assert!(!format!("{output:?}").contains("hello"));
+        assert_eq!(runner.run(task()), Err(AiError::InvalidOutput));
+        assert_eq!(runner.run(task()), Err(AiError::InvalidOutput));
+        assert_eq!(runner.run(task()), Err(AiError::NeedsAuth));
+        assert_eq!(runner.run(task()), Err(AiError::RunnerFailed));
+    }
+
+    #[test]
+    fn scripted_delay_can_time_out_and_pre_cancel_leaves_script_intact() {
+        let runner = ScriptedRunner::new([
+            ScriptedResponse::json(json!({})).with_delay(Duration::from_secs(2)),
+            ScriptedResponse::json(json!({})),
+        ]);
+        let mut timed = task();
+        timed.timeout = Duration::from_millis(1);
+        assert_eq!(runner.run(timed), Err(AiError::TimedOut));
+        let cancelled = task();
+        cancelled.cancel.clone().cancel();
+        assert_eq!(runner.run(cancelled), Err(AiError::Cancelled));
+        assert_eq!(runner.run(task()).unwrap().into_json(), json!({}));
+    }
+}
