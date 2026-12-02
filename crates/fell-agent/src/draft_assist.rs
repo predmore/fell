@@ -156,10 +156,30 @@ impl DraftAssistOutput {
         if body.len() > MAX_TEXT_BYTES {
             return Err(AiError::InvalidOutput);
         }
-        body.retain(|ch| {
-            matches!(ch, '\n' | '\t')
-                || !(ch.is_control()
-                    || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        body.retain(|ch| match ch {
+            // Keep the join controls used to shape text and emoji.
+            '\n' | '\t' | '\u{200c}' | '\u{200d}' => true,
+            // Unicode Default_Ignorable_Code_Point, including tag characters
+            // that can carry text invisible in the editor.
+            '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}' => false,
+            _ => !ch.is_control(),
         });
         if body.trim().is_empty() {
             return Err(AiError::InvalidOutput);
@@ -247,11 +267,14 @@ mod tests {
         let runner = ScriptedRunner::new([
             ScriptedResponse::json(json!({"body":at_limit})),
             ScriptedResponse::json(json!({"body":"Looks good\n\u{202e}Thanks\0"})),
+            ScriptedResponse::json(json!({
+                "body": "Thanks\u{200b}\u{2060}\u{feff}\u{e0041}\u{e0042}\nمی\u{200c}روم 👩\u{200d}💻"
+            })),
             ScriptedResponse::json(json!({"body":"Looks good","bcc":["hidden@example.test"]})),
             ScriptedResponse::json(json!({"body":"Looks good","attachments":["private.pdf"]})),
             ScriptedResponse::json(json!({"body":"Looks good","op":"request_send"})),
             ScriptedResponse::json(json!({"body":42})),
-            ScriptedResponse::json(json!({"body":"\u{202e} \0"})),
+            ScriptedResponse::json(json!({"body":"\u{202e} \u{e0041}\0\u{feff}"})),
             ScriptedResponse::json(json!({"body":format!("{at_limit}界")})),
         ]);
         let task = spec(DraftAssistTask::Continue { text: "Hi" });
@@ -264,6 +287,8 @@ mod tests {
         assert_eq!(good.into_body(), at_limit);
         let good = DraftAssistOutput::parse(runner.run(task.clone()).unwrap()).unwrap();
         assert_eq!(good.into_body(), "Looks good\nThanks");
+        let good = DraftAssistOutput::parse(runner.run(task.clone()).unwrap()).unwrap();
+        assert_eq!(good.into_body(), "Thanks\nمی\u{200c}روم 👩\u{200d}💻");
         for _ in 0..6 {
             assert_eq!(
                 runner
