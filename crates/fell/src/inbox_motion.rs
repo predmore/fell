@@ -2807,6 +2807,7 @@ mod tests {
             owner: String::new(),
             updated_unix: 1_000,
             maybe_sent: false,
+            conflicted_copy: false,
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,

@@ -589,8 +589,8 @@ pub fn draft_id_from_row(id: &str) -> Option<&str> {
 pub const REPLY_GONE: &str = "a message not in this mailbox";
 
 /// Rows for compose drafts, shown above the synced Drafts folder: who the
-/// draft is to, `check Sent` when it may have gone out, and the agent it
-/// belongs to. Inside Drafts every row is a draft, so none says so.
+/// draft is to, its status, and the agent it belongs to. Inside Drafts
+/// every row is a draft, so none says so.
 pub fn draft_rows(drafts: &[DraftSummary]) -> Vec<ThreadRow> {
     drafts
         .iter()
@@ -607,6 +607,9 @@ pub fn draft_rows(drafts: &[DraftSummary]) -> Vec<ThreadRow> {
             let mut labels = Vec::new();
             if draft.maybe_sent {
                 labels.push("check Sent".to_string());
+            }
+            if draft.conflicted_copy {
+                labels.push("Conflicted copy".into());
             }
             let agent: String = draft
                 .owner
@@ -2045,6 +2048,7 @@ mod tests {
             owner: String::new(),
             updated_unix: 1_000,
             maybe_sent: false,
+            conflicted_copy: false,
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,
@@ -2058,6 +2062,19 @@ mod tests {
     }
 
     const STYLED: &str = "Some **bold** text, a [link](https://example.com) and a list:\n\n- one\n";
+
+    #[test]
+    fn the_fell_draft_row_marks_a_conflicted_copy() {
+        let ordinary = draft("Draft body");
+        let conflicted = DraftSummary {
+            conflicted_copy: true,
+            ..ordinary.clone()
+        };
+        let rows = draft_rows(&[ordinary, conflicted]);
+        assert!(rows[0].labels.is_empty());
+        assert_eq!(rows[1].labels, ["Conflicted copy"]);
+        assert!(!rows[1].not_on_server);
+    }
 
     #[test]
     fn a_draft_snippet_is_the_text_without_markdown() {

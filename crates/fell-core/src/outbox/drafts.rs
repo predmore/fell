@@ -1,9 +1,9 @@
-//! A draft has one current server copy. An APPEND row keeps its new UID
-//! until the previous copy is gone. The next revision waits behind it, so
-//! a crash between APPEND and cleanup leaves at most two copies.
+//! Fell tracks one current server copy per draft. An APPEND row keeps its
+//! new UID until the previous copy is gone. The next revision waits behind
+//! it, so a crash between APPEND and cleanup leaves at most two Fell copies.
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{OutboxEntry, Settled, enabled, generation, now_unix};
+use super::{DropReason, OutboxEntry, Settled, enabled, generation, now_unix};
 use crate::{AccountId, FolderRole, MessageId, Result, Store};
 
 pub(crate) const DRAFT_APPEND_UNAVAILABLE: &str = "server cannot replace a single draft copy";
@@ -431,6 +431,7 @@ fn queue_delete_for(
 
 pub(crate) struct Pending {
     pub current: Option<Copy>,
+    pub current_message_id: Option<String>,
     pub placed: Option<Copy>,
     pub can_append: bool,
     pub supersedes_uncertain: bool,
@@ -447,7 +448,8 @@ pub(crate) fn pending(store: &Store, entry: &OutboxEntry) -> Result<Option<Pendi
                     FROM server_outbox p
                     WHERE p.account_id = o.account_id AND p.draft_id = o.draft_id
                       AND p.generation = o.generation AND p.kind = 'append_draft'
-                      AND p.id < o.id ORDER BY p.id DESC LIMIT 1), 0)
+                      AND p.id < o.id ORDER BY p.id DESC LIMIT 1), 0),
+                c.message_id
          FROM server_outbox o JOIN write_back_accounts a USING (account_id)
          LEFT JOIN server_draft_copies c ON c.account_id = o.account_id AND c.draft_id = o.draft_id
          WHERE o.id = ?1 AND a.enabled AND o.generation = a.generation AND o.state = 'pending'
@@ -462,6 +464,7 @@ pub(crate) fn pending(store: &Store, entry: &OutboxEntry) -> Result<Option<Pendi
             };
             Ok(Pending {
                 current: copy(0)?,
+                current_message_id: row.get(8)?,
                 placed: copy(3)?,
                 can_append: row.get(6)?,
                 supersedes_uncertain: row.get(7)?,
@@ -490,7 +493,7 @@ pub(crate) fn placed(store: &Store, entry: &OutboxEntry, copy: &Copy) -> Result<
     )? != 0)
 }
 
-pub(crate) fn finish(store: &Store, entry: &OutboxEntry) -> Result<bool> {
+pub(crate) fn finish(store: &Store, entry: &OutboxEntry, conflict: bool) -> Result<bool> {
     let tx = crate::store::immediate_transaction(store.connection())?;
     let changed = super::complete_append_in(&tx, entry)?;
     if changed {
@@ -502,6 +505,20 @@ pub(crate) fn finish(store: &Store, entry: &OutboxEntry) -> Result<bool> {
             )?;
         } else {
             promote_placed(store, &tx, entry)?;
+            if conflict {
+                tx.execute(
+                    "UPDATE compose_drafts SET conflicted_copy = 1 WHERE (account_id, id) =
+                         (SELECT account_id, draft_id FROM server_outbox WHERE id = ?1)",
+                    [entry.id],
+                )?;
+                tx.execute(
+                    "UPDATE server_outbox AS finished SET notice_reason = ?2 WHERE finished.id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM server_outbox earlier
+                         WHERE earlier.account_id = finished.account_id
+                           AND earlier.draft_id = finished.draft_id AND earlier.notice_reason = ?2)",
+                    params![entry.id, DropReason::DraftConflict.code()],
+                )?;
+            }
         }
     }
     tx.commit()?;
