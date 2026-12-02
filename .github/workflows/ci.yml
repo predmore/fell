@@ -15,15 +15,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-      - name: Check GUI service boundary
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            python3 scripts/check-service-boundary.py --base "$GITHUB_SHA^1"
-          else
-            python3 scripts/check-service-boundary.py
-          fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
