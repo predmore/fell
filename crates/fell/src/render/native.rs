@@ -1574,6 +1574,7 @@ impl TableCells<'_> {
                 TableCell {
                     content,
                     stacked_continuation,
+                    rowspan_origin: None,
                     colspan: placement
                         .filter(|_| received.is_some())
                         .map_or(1, |at| at.colspan()),
@@ -1622,6 +1623,9 @@ impl TableCells<'_> {
                         BlockColumn::full(layout.width).with_links(false),
                         None,
                     ));
+                }
+                if first {
+                    slot.rowspan_origin = Some((*origin + row_offset) as u32);
                 }
                 slot
             })
@@ -1688,6 +1692,7 @@ fn table_cell_content(
 struct TableCell {
     content: AnyElement,
     stacked_continuation: Option<AnyElement>,
+    rowspan_origin: Option<u32>,
     colspan: usize,
     continues_below: bool,
     probe: Option<crate::scroll_anchor::LayoutSlot>,
@@ -1700,6 +1705,7 @@ impl TableCell {
         Self {
             content: div().into_any_element(),
             stacked_continuation: None,
+            rowspan_origin: None,
             colspan,
             continues_below,
             probe: None,
@@ -1984,11 +1990,17 @@ impl Element for TableElement {
 }
 
 impl TableElement {
-    fn selectable_row(&self, index: usize, row: gpui::Div) -> gpui::Div {
+    fn selectable_row(
+        &self,
+        index: usize,
+        row: gpui::Div,
+        continuations: Vec<select::RowspanContinuation>,
+    ) -> gpui::Div {
         let id = (self.id, index as u32);
         let quote = self.layout.select.quote;
+        let continuations = (!continuations.is_empty()).then(|| Rc::from(continuations));
         row.on_children_prepainted(move |cells, _, _| {
-            select::register_table_row(id, quote, cells);
+            select::register_table_row(id, quote, cells, continuations.clone());
         })
     }
 
@@ -2084,12 +2096,22 @@ impl TableElement {
                 .font_weight(FontWeight::BOLD)
                 .bg(paint(self.palette.surface));
         }
+        let mut continuations = Vec::new();
+        let mut slot_index = 0;
         for column in 0..widths.len() {
             let cell = cells.next();
             let span = cell.as_ref().map_or(1, |cell| cell.colspan);
             if span == 0 {
                 continue;
             }
+            if let Some(origin) = cell.as_ref().and_then(|cell| cell.rowspan_origin) {
+                continuations.push(select::RowspanContinuation {
+                    slot: slot_index,
+                    row: origin,
+                    column: column as u32,
+                });
+            }
+            slot_index += 1;
             let range = column..column + span;
             let basis = bases.map_or_else(
                 || widths[range.clone()].iter().map(|width| width.basis).sum(),
@@ -2134,7 +2156,7 @@ impl TableElement {
                 }
             })));
         }
-        self.selectable_row(index, line)
+        self.selectable_row(index, line, continuations)
     }
 
     fn stacked(
@@ -2152,7 +2174,7 @@ impl TableElement {
                 .p_2()
                 .font_weight(FontWeight::BOLD)
                 .children(header.into_iter().map(|cell| cell.content));
-            return table.child(self.selectable_row(0, row));
+            return table.child(self.selectable_row(0, row, Vec::new()));
         }
         table
             .when(self.title_before_header, |table| {
@@ -2226,7 +2248,7 @@ impl TableElement {
                         .child(value),
                 )
             }));
-        self.selectable_row(index, row)
+        self.selectable_row(index, row, Vec::new())
     }
 
     fn row(&self) -> gpui::Div {

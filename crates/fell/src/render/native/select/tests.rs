@@ -4199,6 +4199,37 @@ fn a_table_drag_uses_the_cells_under_the_pointer_through_a_gap() {
 }
 
 #[test]
+fn a_drag_through_a_rowspan_continuation_keeps_its_source_cell() {
+    for cached in [false, true] {
+        let mut html = String::from(concat!(
+            "<table><tr><td rowspan='2'>Workshop</td><td>$15</td></tr>",
+            "<tr><td>$8</td></tr>",
+        ));
+        if cached {
+            html.push_str(&"<tr><td>Another event</td><td>$20</td></tr>".repeat(150));
+        }
+        html.push_str("</table>");
+        let scroll = ScrollHandle::new();
+        let (_app, mut window, state) = reader_with_scroll(&html, Some(scroll.clone()));
+        window.simulate_resize(gpui::size(px(980.), px(600.)));
+        redraw(&mut window);
+        scroll.set_offset(point(px(0.), px(-5.)));
+        redraw(&mut window);
+
+        let leaves = leaf_bounds(&state);
+        let start = point(x_of(&mut window, &state, 0, 0), leaves[0].center().y);
+        let y = leaves[2].center().y;
+        let continuation = point(x_of(&mut window, &state, 0, "Workshop".len()), y);
+        drag(&mut window, start, continuation);
+        assert_eq!(state.text().as_deref(), Some("Workshop"), "cached={cached}");
+
+        let price = point(x_of(&mut window, &state, 2, "$8".len()), y);
+        drag(&mut window, start, price);
+        assert!(state.text().unwrap().ends_with("$8"), "cached={cached}");
+    }
+}
+
+#[test]
 fn an_adjacent_table_cells_text_is_not_part_of_the_starting_gap() {
     let (_app, mut window, state) = reader(
         "<table><tr><td><p>One</p><p>Two</p></td><td>First<br>Second<br>Third</td></tr></table>",

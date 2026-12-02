@@ -1004,7 +1004,26 @@ struct Selection {
 
 /// Leaf indices and offsets of a selection's ends this frame.
 type Span = ((usize, usize), (usize, usize));
-type TableCellBounds = ((u32, u32), Bounds<Pixels>);
+
+#[derive(Clone, Copy)]
+enum TableCellTarget {
+    Slot((u32, u32), Bounds<Pixels>),
+    Source((u32, u32, u32)),
+}
+
+impl TableCellTarget {
+    fn matches(self, leaf: &Leaf) -> bool {
+        match self {
+            Self::Slot(id, bounds) => {
+                leaf.ctx
+                    .cell
+                    .is_some_and(|(table, row, _)| (table, row) == id)
+                    && bounds.intersects(&leaf.bounds)
+            }
+            Self::Source(cell) => leaf.ctx.cell == Some(cell),
+        }
+    }
+}
 
 struct Press {
     origin: Point<Pixels>,
@@ -1609,7 +1628,7 @@ impl State {
         position: Point<Pixels>,
         group: Option<&SharedString>,
         keyed: bool,
-        cell: Option<TableCellBounds>,
+        cell: Option<TableCellTarget>,
     ) -> Option<usize> {
         // How far `at` is outside `near..far`.
         let distance = |at: Pixels, near: Pixels, far: Pixels| {
@@ -1635,12 +1654,7 @@ impl State {
                 let key = |leaf: &Leaf| {
                     let bounds = &leaf.bounds;
                     (
-                        cell.is_some_and(|(id, cell)| {
-                            leaf.ctx
-                                .cell
-                                .is_none_or(|(table, row, _)| (table, row) != id)
-                                || !cell.intersects(bounds)
-                        }),
+                        cell.is_some_and(|cell| !cell.matches(leaf)),
                         distance(position.y, bounds.top(), bounds.bottom()),
                         distance(position.x, bounds.left(), bounds.right()),
                     )
@@ -1678,7 +1692,7 @@ impl State {
         position: Point<Pixels>,
         group: Option<&SharedString>,
         keyed: bool,
-        cell: Option<TableCellBounds>,
+        cell: Option<TableCellTarget>,
         window: &Window,
     ) -> Option<(usize, LineHit)> {
         // A pinned subject can sit over the geometry of a scrolled-out
@@ -2126,15 +2140,27 @@ impl State {
         &self,
         position: Point<Pixels>,
         group: Option<&SharedString>,
-    ) -> Option<TableCellBounds> {
+    ) -> Option<TableCellTarget> {
         self.table_rows.iter().find_map(|row| {
             let local = position - row.offset;
             if row.group.as_ref() != group || !row.bounds.contains(&local) {
                 return None;
             }
-            let mut cell = *row.cells.iter().find(|cell| cell.contains(&local))?;
+            let slot = row.cells.iter().position(|cell| cell.contains(&local))?;
+            if let Some(origin) = row
+                .continuations
+                .as_deref()
+                .and_then(|origins| origins.iter().find(|origin| origin.slot == slot))
+            {
+                return Some(TableCellTarget::Source((
+                    row.id.0,
+                    origin.row,
+                    origin.column,
+                )));
+            }
+            let mut cell = row.cells[slot];
             cell.origin += row.offset;
-            Some((row.id, cell))
+            Some(TableCellTarget::Slot(row.id, cell))
         })
     }
 
@@ -2429,11 +2455,23 @@ struct TableRowBounds {
     quote: u8,
     bounds: Bounds<Pixels>,
     cells: Rc<[Bounds<Pixels>]>,
+    continuations: Option<Rc<[RowspanContinuation]>>,
     offset: Point<Pixels>,
 }
 
+pub(super) struct RowspanContinuation {
+    pub slot: usize,
+    pub row: u32,
+    pub column: u32,
+}
+
 /// Record the entire row, including cells which have no selectable text.
-pub(super) fn register_table_row(id: (u32, u32), quote: u8, cells: Vec<Bounds<Pixels>>) {
+pub(super) fn register_table_row(
+    id: (u32, u32),
+    quote: u8,
+    cells: Vec<Bounds<Pixels>>,
+    continuations: Option<Rc<[RowspanContinuation]>>,
+) {
     ACTIVE.with_borrow(|active| {
         let Some((selection, group)) = active else {
             return;
@@ -2447,6 +2485,7 @@ pub(super) fn register_table_row(id: (u32, u32), quote: u8, cells: Vec<Bounds<Pi
             quote,
             bounds,
             cells: cells.into(),
+            continuations,
             offset: Point::default(),
         });
     });
