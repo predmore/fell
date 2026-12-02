@@ -2362,7 +2362,18 @@ impl Declaration {
             "writing-mode" | "-webkit-writing-mode" | "all" => Some(match self.value.as_str() {
                 "horizontal-tb" | "initial" => WritingMode::Horizontal,
                 "inherit" | "unset" => WritingMode::Inherited,
-                _ => WritingMode::PossiblyVertical,
+                "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr" | "revert"
+                | "revert-layer" | "lr" | "lr-tb" | "rl" | "rl-tb" | "tb" | "tb-rl" => {
+                    WritingMode::PossiblyVertical
+                }
+                value
+                    if ["var(", "env(", "attr("]
+                        .iter()
+                        .any(|prefix| value.starts_with(prefix)) =>
+                {
+                    WritingMode::PossiblyVertical
+                }
+                _ => return None,
             }),
             _ => None,
         }
@@ -3245,21 +3256,40 @@ mod tests {
             ".font {font-size:16px;font:0px sans-serif!important}",
             ".line {font:0px/0 a}",
             ".invalid-font {font-size:16px;font:0px 123!important}",
+            ".invalid-font-reset {font-size:0;font:0px 123!important}",
+            ".invalid-height {height:0;height:0px extra!important}",
+            ".invalid-overflow {overflow:hidden;overflow:bogus!important}",
+            ".calculated {padding:0 min(2px, 4px)}",
+            ".medium {font-size:medium}",
+            ".auto {height:auto}",
             "}</style>",
             "<div class=clip style='padding:0 0 0 0 0'>Hide invalid count</div>",
             "<div class=clip style='padding:0;padding:0bogus'>Hide invalid unit</div>",
             "<div class='clip pad'>Hide invalid media padding</div>",
             "<div class=font style='font-size:0'>Hide zero font</div>",
             "<div class=line style='font-size:0'>Hide zero line</div>",
+            "<div class=invalid-font-reset style='font-size:0'>Hide invalid font</div>",
+            "<div class='clip invalid-height'>Hide invalid height</div>",
+            "<div class='clip invalid-overflow'>Hide invalid overflow</div>",
             "<div class=clip style='--p:10px;padding:var(--p)'>Keep variable padding</div>",
             "<div class=clip style='padding:calc(2px + 4px)'>Keep calculated padding</div>",
+            "<div class='clip calculated'>Keep mixed calculated padding</div>",
             "<div class=invalid-font style='font-size:0'>Keep valid font</div>",
+            "<div class=medium style='font-size:0'>Keep medium font</div>",
+            "<div class='clip auto'>Keep auto height</div>",
         );
         let reader = html_to_document(source).plain_text();
         let reply = crate::quote::quote_source_html(source).unwrap();
         for output in [reader, reply] {
             assert!(!output.contains("Hide"), "{output}");
-            for label in ["variable padding", "calculated padding", "valid font"] {
+            for label in [
+                "variable padding",
+                "calculated padding",
+                "mixed calculated padding",
+                "valid font",
+                "medium font",
+                "auto height",
+            ] {
                 assert!(output.contains(&format!("Keep {label}")), "{output}");
             }
         }
@@ -3292,11 +3322,13 @@ mod tests {
             "@media (max-width:620px) {",
             ".initial {writing-mode:initial!important}",
             ".inherit {writing-mode:inherit!important}",
+            ".invalid {writing-mode:horizontal-tb;writing-mode:vertical!important}",
             "}</style>",
             "<div style='writing-mode:vertical-rl'>",
             "<div class=clip style='writing-mode:horizontal-tb'>Hide reset</div>",
             "<div class=clip style='writing-mode:initial'>Hide initial</div>",
             "<div class=clip style='writing-mode:unset'>Keep inherited vertical</div>",
+            "<div class=clip style='writing-mode:revert-layer'>Keep rolled-back mode</div>",
             "<div class='clip inherit' style='writing-mode:horizontal-tb'>Keep responsive inherit</div>",
             "<div style='all:initial'><div class=clip>Hide after all reset</div></div>",
             "</div>",
@@ -3305,6 +3337,8 @@ mod tests {
             "<div class=clip style='writing-mode:vertical-rl!important;writing-mode:horizontal-tb'>Keep important vertical</div>",
             "<div class=clip style='writing-mode:inherit'>Hide inherit</div>",
             "<div class=clip style='writing-mode:unset'>Hide unset</div>",
+            "<div class=clip style='writing-mode:horizontal-tb;writing-mode:vertical!important'>Hide invalid mode</div>",
+            "<div class='clip invalid'>Hide invalid media mode</div>",
             "<div class='clip initial'>Hide responsive initial</div>",
             "<div class='clip inherit'>Hide responsive horizontal inherit</div>",
         );
@@ -3314,6 +3348,7 @@ mod tests {
             assert!(!output.contains("Hide"), "{output}");
             for label in [
                 "inherited vertical",
+                "rolled-back mode",
                 "responsive inherit",
                 "important vertical",
             ] {

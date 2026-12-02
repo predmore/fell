@@ -1069,15 +1069,16 @@ impl VisibilityRules {
                 _ => continue,
             };
             for &property in properties {
-                let winner = winners.entry(property).or_insert(rule);
-                if rule.important || !winner.important {
-                    *winner = rule;
+                let Some(mask) = Self::reveal_mask(property, rule) else {
+                    continue;
+                };
+                let winner = winners.entry(property).or_insert((rule.important, mask));
+                if rule.important || !winner.0 {
+                    *winner = (rule.important, mask);
                 }
             }
         }
-        let mask = winners.into_iter().fold(0, |mask, (property, rule)| {
-            mask | Self::can_reveal(property, rule)
-        });
+        let mask = winners.into_values().fold(0, |mask, (_, bits)| mask | bits);
         // A rule can match elements with different writing modes.
         Self(if has_visible_padding(rules, true) {
             mask | Self::BOX
@@ -1086,43 +1087,37 @@ impl VisibilityRules {
         })
     }
 
-    fn can_reveal(property: &str, declaration: &Declaration) -> u8 {
+    /// An invalid declaration cannot win. A valid or unresolved one may reveal text.
+    fn reveal_mask(property: &str, declaration: &Declaration) -> Option<u8> {
         let name = declaration.name.as_str();
         let value = declaration.value.as_str();
-        match property {
-            "writing-mode" => match declaration.writing_mode() {
-                Some(WritingMode::PossiblyVertical) => Self::WRITING_MODE,
-                Some(WritingMode::Inherited) => Self::INHERITED_WRITING_MODE,
-                Some(WritingMode::Horizontal) | None => 0,
-            },
-            "display" if name == "all" || value != "none" => Self::DISPLAY | Self::BOX,
+        let (reveals, mask) = match property {
+            "writing-mode" => {
+                return Some(match declaration.writing_mode()? {
+                    WritingMode::PossiblyVertical => Self::WRITING_MODE,
+                    WritingMode::Inherited => Self::INHERITED_WRITING_MODE,
+                    WritingMode::Horizontal => 0,
+                });
+            }
+            "display" => (name == "all" || value != "none", Self::DISPLAY | Self::BOX),
             "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
-            | "max-block-size"
-                if name == "all" || !is_css_zero_length(value) =>
-            {
-                Self::BOX
-            }
-            "overflow-y"
-                if match name {
-                    "overflow" => !overflow_shorthand_clips(value),
-                    "overflow-y" => !matches!(value, "hidden" | "clip"),
+            | "max-block-size" => (name == "all" || css_size_may_reveal(value)?, Self::BOX),
+            "overflow-y" => (
+                name == "all" || overflow_may_reveal(value, name == "overflow")?,
+                Self::BOX,
+            ),
+            "font-size" => (
+                match name {
+                    "font-size" => css_size_may_reveal(value)?,
+                    "font" => font_shorthand_may_reveal(value)?,
                     _ => true,
-                } =>
-            {
-                Self::BOX
-            }
-            "font-size"
-                if !match name {
-                    "font-size" => is_css_zero_length(value),
-                    "font" => zero_font_shorthand(value),
-                    _ => false,
-                } =>
-            {
-                Self::FONT
-            }
-            "visibility" if name == "all" || value != "hidden" => Self::VISIBILITY,
-            _ => 0,
-        }
+                },
+                Self::FONT,
+            ),
+            "visibility" => (name == "all" || value != "hidden", Self::VISIBILITY),
+            _ => return None,
+        };
+        Some(if reveals { mask } else { 0 })
     }
 
     pub fn affects(self, property: u8) -> bool {
@@ -1130,26 +1125,51 @@ impl VisibilityRules {
     }
 }
 
-fn overflow_shorthand_clips(value: &str) -> bool {
+fn overflow_may_reveal(value: &str, shorthand: bool) -> Option<bool> {
+    if matches!(
+        value,
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+    ) || value.contains('(')
+    {
+        return Some(true);
+    }
     let mut words = value.split_ascii_whitespace();
-    let Some(horizontal) = words.next() else {
-        return false;
+    let first = words.next()?;
+    let vertical = if shorthand {
+        words.next().unwrap_or(first)
+    } else {
+        first
     };
-    let vertical = words.next().unwrap_or(horizontal);
-    words.next().is_none()
-        && matches!(vertical, "hidden" | "clip")
-        && matches!(
-            horizontal,
+    let valid = |word| {
+        matches!(
+            word,
             "visible" | "hidden" | "clip" | "auto" | "scroll" | "overlay"
         )
+    };
+    (words.next().is_none() && valid(first) && valid(vertical))
+        .then_some(!matches!(vertical, "hidden" | "clip"))
 }
 
 // A possible reset must be valid CSS. An invalid declaration leaves an earlier
 // declaration in effect even when its text resembles a zero length.
-fn is_css_zero_length(value: &str) -> bool {
+fn css_size_may_reveal(value: &str) -> Option<bool> {
+    // Functions can resolve to values outside the grammar we model.
+    if value.contains('(') {
+        return Some(true);
+    }
     let mut input = ParserInput::new(value);
     let mut parser = Parser::new(&mut input);
-    parser.next().ok().and_then(css_length) == Some(0.) && parser.is_exhausted()
+    let reveals = match parser.next().ok()? {
+        Token::Ident(_) => true,
+        token => {
+            let length = css_length(token)?;
+            if length < 0. {
+                return None;
+            }
+            length != 0.
+        }
+    };
+    parser.is_exhausted().then_some(reveals)
 }
 
 fn css_length(token: &Token<'_>) -> Option<f32> {
@@ -1170,12 +1190,15 @@ fn css_length(token: &Token<'_>) -> Option<f32> {
     }
 }
 
-fn zero_font_shorthand(value: &str) -> bool {
-    // Preheader shorthands can put the size first, followed by line height and family.
+fn font_shorthand_may_reveal(value: &str) -> Option<bool> {
+    // A shorthand that starts with a size can be checked through its family.
     let mut input = ParserInput::new(value);
     let mut parser = Parser::new(&mut input);
-    if parser.next().ok().and_then(css_length) != Some(0.) {
-        return false;
+    let Some(size) = parser.next().ok().and_then(css_length) else {
+        return Some(true);
+    };
+    if size < 0. {
+        return None;
     }
     if parser.try_parse(|parser| parser.expect_delim('/')).is_ok()
         && !parser.next().is_ok_and(|token| match token {
@@ -1184,9 +1207,9 @@ fn zero_font_shorthand(value: &str) -> bool {
             _ => css_length(token).is_some_and(|length| length.is_finite() && length >= 0.),
         })
     {
-        return false;
+        return value.contains('(').then_some(true);
     }
-    parser
+    let valid_family = parser
         .parse_comma_separated(|family| {
             if family
                 .try_parse(|family| family.expect_string().map(|_| ()))
@@ -1207,7 +1230,12 @@ fn zero_font_shorthand(value: &str) -> bool {
             }
             Ok(())
         })
-        .is_ok()
+        .is_ok();
+    if valid_family {
+        Some(size != 0.)
+    } else {
+        value.contains('(').then_some(true)
+    }
 }
 
 fn can_model(declaration: &Declaration) -> bool {
