@@ -11,7 +11,19 @@ git push origin v0.1.0
 
 Use a tag such as `v0.1.0-rc.1` for a release candidate and keep the workspace version at `0.1.0`. The tag suffix appears in the assets and build version. GitHub marks the release as a prerelease and leaves the latest stable release in place.
 
-The **Linux release** workflow builds and tests both architectures on native Ubuntu runners. It smoke-tests the tarball and AppImage on a clean Arch installation with `webkit2gtk-4.1` installed. On the same runner it repackages the tarball as an Arch package with [`packaging/arch/package.sh`](../packaging/arch/package.sh), then runs the [Arch release checks](../packaging/arch/README.md#release-checks) in a clean Arch container. These cover a launcher start, matching `fell mcp --version`, and profile-keeping upgrades from the latest release. The publish job signs the packages, builds the `[fell]` pacman repository, verifies both, and attaches the packages and signatures to the release. A stable tag then deploys the repository to GitHub Pages. Release candidates get packages but leave the repository alone. The GitHub Release includes generated notes from merged PRs, using the previous reachable `v*` tag on the first-parent history as the start when one exists. The build version uses the first 12 characters of the commit SHA and its UTC committer date.
+The **Linux release** workflow builds and tests both architectures on native Ubuntu runners. It smoke-tests the tarball and AppImage on a clean Arch installation with `webkit2gtk-4.1` installed. On the same runner it repackages the tarball as an Arch package with [`packaging/arch/package.sh`](../packaging/arch/package.sh), then runs the [Arch release checks](../packaging/arch/README.md#release-checks) in a clean Arch container. These cover a launcher start, matching `fell mcp --version`, and profile-keeping upgrades from the latest release. The publish job signs the packages, builds the `[fell]` pacman repository, verifies both, and attaches the packages and signatures to the release. A stable tag then deploys the repository to GitHub Pages. Release candidates get packages but leave the repository alone. The GitHub Release includes generated notes from merged PRs, starting at the previous stable tag on the first-parent history. Candidate tags leave that starting point unchanged. The build version uses the first 12 characters of the commit SHA and its UTC committer date.
+
+## Changelog
+
+Update `CHANGELOG.md` in the release preparation PR. Refresh the list of merged PRs from the previous stable tag through the commit you plan to release.
+
+```sh
+git fetch --tags origin
+previous=$(packaging/linux/release.sh notes-base) &&
+  git log --first-parent --reverse --format='- %s' "$previous..HEAD"
+```
+
+Review the PRs in that range for changes users will notice, including upgrades and behavior changes. Write each entry in user-facing terms, cite the merged PR, and group follow-ups that affect the same behavior. Keep entries under **Unreleased** while preparing a release candidate. When preparing the stable release, move them to the new version heading and leave older sections intact. GitHub's generated PR list covers the same stable-to-release range.
 
 ## Signing key and Pages
 
@@ -33,9 +45,9 @@ GitHub Pages must use **GitHub Actions** as its source (Settings → Pages). The
 
 A pull request that changes the release workflow or the packaging scripts builds a candidate from the branch’s workspace version. It uploads both architectures and skips publication. Instead of the release key, the assemble job signs a copy of the packages with a throwaway key. It then builds and verifies the repository with the same `packaging/arch/publish.sh`.
 
-Use **Run workflow** on **Linux release** and enter the candidate tag that matches the selected branch's workspace version. The workflow can build `v0.1.0-rc.1` before any tag exists. Download the combined `fell-0.1.0-rc.1-release` Actions artifact for the six packages and `SHA256SUMS`. The `arch-check-<arch>` artifacts hold screenshots from each launch in the Arch checks. The manual run uses read-only repository permissions and skips the publish job.
+Use **Run workflow** on **Linux release** and enter the stable or candidate tag whose base version matches the selected branch's workspace version. To rehearse a future version, use a temporary branch with that version in its workspace manifest, path dependencies and lockfile. The workflow can build `v0.1.0-rc.1` before any tag exists. Download the combined `fell-0.1.0-rc.1-release` Actions artifact for the six packages and `SHA256SUMS`. The `arch-check-<arch>` artifacts hold screenshots from each launch in the Arch checks. The manual run uses read-only repository permissions and skips the publish job.
 
-To check the plan locally, run `packaging/linux/release.sh plan v0.1.0-rc.1`. To build the matching assets locally on each architecture, export `FELL_RELEASE_VERSION=0.1.0-rc.1`, run `cargo build --release --locked -p fell`, then run `packaging/linux/package.sh`. On Arch, run `packaging/arch/package.sh dist/fell-0.1.0-rc.1-$(uname -m)-linux.tar.gz dist` as root, preferably in a clean container, to build the pacman package. Then run `packaging/arch/check.sh` with the package, the tarball and an evidence directory for the release checks. Copy all six assets into one directory and run `packaging/linux/release.sh assemble 0.1.0-rc.1 PATH` to write and verify the checksum manifest.
+To check the plan locally, run `packaging/linux/release.sh plan v0.1.0-rc.1`. To build the matching assets locally on each architecture, install `curl`, `file`, and `squashfs-tools` alongside the Rust build dependencies. Export `FELL_RELEASE_VERSION=0.1.0-rc.1`, run `cargo build --release --locked -p fell`, then run `packaging/linux/package.sh`. On Arch, run `packaging/arch/package.sh dist/fell-0.1.0-rc.1-$(uname -m)-linux.tar.gz dist` as root, preferably in a clean container, to build the pacman package. Then run `packaging/arch/check.sh` with the package, the tarball and an evidence directory for the release checks. Copy all six assets into one directory and run `packaging/linux/release.sh assemble 0.1.0-rc.1 PATH` to write and verify the checksum manifest.
 
 ## Asset names
 

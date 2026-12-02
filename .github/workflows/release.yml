@@ -8,6 +8,7 @@ on:
       - '.github/workflows/release.yml'
       - 'packaging/linux/package.sh'
       - 'packaging/linux/release.sh'
+      - 'packaging/linux/release-test.sh'
       - 'packaging/linux/*.desktop'
       - 'packaging/arch/**'
   workflow_dispatch:
@@ -15,7 +16,6 @@ on:
       tag:
         description: Release tag to simulate
         required: true
-        default: v0.1.0-rc.1
         type: string
 
 permissions:
@@ -33,6 +33,7 @@ jobs:
       prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
+      - run: packaging/linux/release-test.sh
       - id: plan
         name: Validate tag and workspace version
         env:
@@ -75,7 +76,7 @@ jobs:
             libx11-xcb-dev libxcb1-dev \
             libvulkan-dev libvulkan1 \
             libwebkit2gtk-4.1-dev \
-            curl squashfs-tools
+            curl file squashfs-tools
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
         # Releases build on Ubuntu 24.04 so the binaries run on older glibc.
@@ -239,7 +240,7 @@ jobs:
         run: |
           (cd release-assets && sha256sum -c SHA256SUMS)
           args=(--verify-tag --generate-notes --title "$TAG" --target "$(git rev-parse HEAD)")
-          if previous=$(git describe --first-parent --abbrev=0 --tags --match 'v[0-9]*' HEAD^ 2>/dev/null); then
+          if previous=$(packaging/linux/release.sh notes-base HEAD^ 2>/dev/null); then
             args+=(--notes-start-tag "$previous")
           fi
           if [[ $PRERELEASE == true ]]; then
