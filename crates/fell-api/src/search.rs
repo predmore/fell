@@ -56,7 +56,8 @@ pub struct SearchRequest {
 )]
 pub enum SearchMode {
     Keyword,
-    /// Include semantic ranking when the account has a provider ready.
+    /// Include semantic ranking when a provider is available for the account.
+    /// The first search may wait for it to load.
     #[default]
     Hybrid,
 }
@@ -84,8 +85,14 @@ pub enum SearchOutcome {
 pub enum QueryRejection {
     EmptyPhrase,
     UnterminatedQuote,
-    MissingValue { operator: TextSpan },
-    InvalidDate { value: TextSpan },
+    MissingValue {
+        /// The operator name as typed. The span ends at the colon.
+        operator: TextSpan,
+    },
+    InvalidDate {
+        /// The trimmed value inside any enclosing quotes.
+        value: TextSpan,
+    },
     InvalidTimestamp,
 }
 
