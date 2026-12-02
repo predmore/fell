@@ -593,9 +593,7 @@ fn is_rule(line: &[Inline]) -> bool {
 }
 
 fn is_rule_text(line: &str) -> bool {
-    line.trim_start()
-        .strip_prefix("-- ")
-        .is_some_and(|rest| rest.trim().is_empty())
+    crate::plain_history::is_signature_rule(line.trim_start())
 }
 
 fn first_line_is_rule(inlines: &[Inline]) -> bool {

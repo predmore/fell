@@ -1203,7 +1203,7 @@ fn quote_lines(blocks: Vec<Block>, nested: bool, mark_single_line: bool) -> Vec<
 /// Where a line's `>` mark is: the first inline is text that starts with it.
 fn quote_mark(line: &[Inline]) -> Option<()> {
     match line.first() {
-        Some(Inline::Text(text)) if text.trim_start().starts_with('>') => Some(()),
+        Some(Inline::Text(text)) if crate::plain_history::is_quote_line(text) => Some(()),
         _ => None,
     }
 }
