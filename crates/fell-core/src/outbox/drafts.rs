@@ -430,6 +430,7 @@ fn queue_delete_for(
 }
 
 pub(crate) struct Pending {
+    pub draft_id: String,
     pub current: Option<Copy>,
     pub placed: Option<Copy>,
     pub can_append: bool,
@@ -447,10 +448,14 @@ pub(crate) fn pending(store: &Store, entry: &OutboxEntry) -> Result<Option<Pendi
                     FROM server_outbox p
                     WHERE p.account_id = o.account_id AND p.draft_id = o.draft_id
                       AND p.generation = o.generation AND p.kind = 'append_draft'
-                      AND p.id < o.id ORDER BY p.id DESC LIMIT 1), 0)
+                      AND p.id < o.id ORDER BY p.id DESC LIMIT 1), 0), o.draft_id
          FROM server_outbox o JOIN write_back_accounts a USING (account_id)
          LEFT JOIN server_draft_copies c ON c.account_id = o.account_id AND c.draft_id = o.draft_id
          WHERE o.id = ?1 AND a.enabled AND o.generation = a.generation AND o.state = 'pending'
+           AND (o.kind != 'append_draft' OR NOT EXISTS (
+               SELECT 1 FROM compose_send s WHERE s.account_id = o.account_id
+                 AND s.draft_id = o.draft_id AND s.state = 'maybe-sent'
+           ))
            AND NOT EXISTS (SELECT 1 FROM server_outbox t WHERE t.account_id = o.account_id
                AND t.draft_id = o.draft_id AND t.generation = o.generation AND t.id < o.id
                AND t.state = 'pending')",
@@ -461,6 +466,7 @@ pub(crate) fn pending(store: &Store, entry: &OutboxEntry) -> Result<Option<Pendi
                 Ok(Some(Copy { mailbox: row.get(offset)?, validity: row.get(offset + 1)?, uid }))
             };
             Ok(Pending {
+                draft_id: row.get(8)?,
                 current: copy(0)?,
                 placed: copy(3)?,
                 can_append: row.get(6)?,

@@ -1624,8 +1624,11 @@ impl DraftSession {
         }
         let claimed = self.send_store().and_then(|store| {
             let guard = store
-                .lock_compose_send(&self.id)
+                .try_lock_draft_operation(&self.id)
                 .map_err(|err| err.to_string())?;
+            if guard.is_none() && store.db_path().is_some() {
+                return Err("Draft is busy. Try Send again shortly.".into());
+            }
             let lock = store
                 .claim_compose_send(&self.account_id, &self.id, Some(message_id.as_str()))
                 .map_err(|err| err.to_string())?;

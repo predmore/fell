@@ -894,6 +894,55 @@ fn imap_keyword_edits_drop_after_offline_uid_reuse() {
 }
 
 #[test]
+fn draft_upload_and_send_cannot_overlap() {
+    let (dir, path) = write_back_db("send-and-draft-upload");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    let id = crate::MessageId::new("send-and-draft-upload@x");
+    queue_draft_body(&hub, "Waiting for upload");
+    hub.with_session("draft-test", |session| session.begin_send(&id))
+        .unwrap()
+        .unwrap();
+
+    fx.clear_commands();
+    assert_eq!(fx.replay().waiting, 1);
+    assert_eq!(draft_appends(&fx), 0);
+    hub.with_session("draft-test", |session| {
+        session.end_send(Some(crate::compose::SendLock::MaybeSent));
+    })
+    .unwrap();
+    // The live lock is gone. The durable claim still prevents uploading.
+    assert_eq!(fx.replay().waiting, 1);
+    assert_eq!(draft_appends(&fx), 0);
+    hub.with_session("draft-test", |session| session.release_maybe_sent())
+        .unwrap()
+        .unwrap();
+
+    let report = crate::imap::write_back::replay_with(
+        &fx.backend.config,
+        &fx.account.id,
+        &fx.store,
+        true,
+        true,
+        &|| {
+            hub.with_session("draft-test", |session| {
+                let busy = session.begin_send(&id).unwrap_err();
+                assert!(busy.contains("Draft is busy"), "{busy}");
+            })
+            .unwrap();
+        },
+    )
+    .unwrap();
+    assert_eq!(report.sent, 1, "{report:?}");
+    assert_eq!(draft_appends(&fx), 1);
+    hub.with_session("draft-test", |session| {
+        session.begin_send(&id).unwrap();
+        session.end_send(None);
+    })
+    .unwrap();
+}
+
+#[test]
 fn a_confirmed_bridge_send_keeps_its_local_copy_if_sent_vanishes_during_drafts_cleanup() {
     for stale_draft in [false, true] {
         let (dir, path) = write_back_db("bridge-send-drafts-cleanup");
