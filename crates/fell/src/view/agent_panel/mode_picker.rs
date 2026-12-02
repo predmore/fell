@@ -36,6 +36,14 @@ impl Picker {
             scroll,
         }
     }
+
+    fn matches_session(&self, session: &Session) -> bool {
+        self.generation == session.generation
+            && self
+                .confirm
+                .as_ref()
+                .is_none_or(|id| session.modes.iter().any(|mode| &mode.id == id))
+    }
 }
 
 impl Inbox {
@@ -66,7 +74,7 @@ impl Inbox {
         self.session
             .agent_panel
             .mode_session()
-            .filter(|session| session.generation == picker.generation)
+            .filter(|session| picker.matches_session(session))
     }
 
     pub(super) fn agent_mode_key(&mut self, key: Option<KeyId>, cx: &mut Context<Self>) {
@@ -292,5 +300,28 @@ mod tests {
         assert_eq!(confirm_key(Some(KeyId::Char('n'))), Some(false));
         assert_eq!(confirm_key(Some(KeyId::Space)), None);
         assert_eq!(confirm_key(Some(KeyId::Char('y'))), Some(true));
+    }
+
+    #[test]
+    fn removing_the_pending_mode_invalidates_the_picker() {
+        let mut session = Session::new(
+            "fixture".into(),
+            "qa".into(),
+            "QA".into(),
+            super::super::never_fell,
+            std::time::Instant::now(),
+        );
+        session.modes = ["default", "bypass"]
+            .map(|name| fell_agent::Mode {
+                id: ModeId(name.into()),
+                name: name.into(),
+                description: None,
+            })
+            .into();
+        let mut picker = Picker::new(&session);
+        picker.confirm = Some(ModeId("bypass".into()));
+        assert!(picker.matches_session(&session));
+        session.modes.pop();
+        assert!(!picker.matches_session(&session));
     }
 }
