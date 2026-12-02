@@ -1196,6 +1196,7 @@ impl Session {
 
     pub fn discovers(&self, action: Action) -> bool {
         match action {
+            Action::AgentMode => !self.all_inboxes && self.agent_panel.mode_session().is_some(),
             Action::Setting(row) => self.settings_nav.availability.shows(row),
             Action::AccountPicker => self.account_choices.len() > 1,
             Action::AllInboxes => self
