@@ -464,9 +464,16 @@ impl Inbox {
     }
 
     pub(super) fn focus_agent_reply(&mut self, item: usize) {
+        self.click_agent_item(item);
+        self.agent.revealed = self.session.agent_panel.cursor;
+    }
+
+    fn click_agent_item(&mut self, item: usize) {
+        if self.session.agent_panel.cursor != Some(Cursor::Item(item)) {
+            self.leave_agent_visual();
+        }
         self.session.agent_focused = true;
         self.session.agent_panel.click_item(item, Instant::now());
-        self.agent.revealed = self.session.agent_panel.cursor;
     }
 
     fn agent_selection_key(
@@ -707,8 +714,14 @@ impl Inbox {
 
     fn leave_agent_visual(&mut self) {
         self.agent.selection.cancel_visual_request();
-        if self.agent.selection.visual().is_some() {
+        self.agent.selection.take_visual_reveal();
+        let was_visual = self.agent.selection.visual().is_some();
+        if was_visual {
             self.agent.selection.leave_visual();
+        }
+        // The selection renderer can end visual mode before a link's
+        // click handler runs. Discard any unfinished keys in that case too.
+        if was_visual || self.session.agent_focused {
             self.visual_count = 0;
             self.visual_pending = super::reader_selection::VisualPending::None;
         }
@@ -2251,8 +2264,7 @@ fn render_item(
         .when(ix + 1 == items.len(), |item| item.pb(px(PAD_PX)))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             entity.update(cx, |inbox, cx| {
-                inbox.session.agent_focused = true;
-                inbox.session.agent_panel.click_item(ix, Instant::now());
+                inbox.click_agent_item(ix);
                 cx.notify();
             });
         })
@@ -3251,6 +3263,34 @@ mod tests {
             Some("later".into()),
             "gv stayed in the new reply"
         );
+
+        app.simulate_keystrokes(handle, "v 3 f");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.agent.selection.visual().is_some());
+                inbox.click_agent_item(0);
+                assert_eq!(inbox.session.agent_panel.cursor, Some(Cursor::Item(0)));
+                assert_eq!(inbox.agent.selection.visual(), None);
+                assert_eq!(inbox.visual_count, 0);
+                assert_eq!(inbox.visual_pending.label(), "");
+            })
+            .unwrap();
+        draw(&mut app);
+
+        app.simulate_keystrokes(handle, "v 3 f");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.agent.selection.visual().is_some());
+                // Mouse-up in the selection renderer precedes the link click.
+                inbox.agent.selection.end_visual();
+                inbox.focus_agent_reply(1);
+                assert_eq!(inbox.session.agent_panel.cursor, Some(Cursor::Item(1)));
+                assert_eq!(inbox.agent.selection.visual(), None);
+                assert_eq!(inbox.visual_count, 0);
+                assert_eq!(inbox.visual_pending.label(), "");
+            })
+            .unwrap();
+        draw(&mut app);
 
         app.simulate_keystrokes(handle, "v 3 f");
         inbox
