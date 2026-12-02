@@ -62,8 +62,9 @@ pub(crate) fn call(session: &mut Session, name: &str, args: &Value) -> CallResul
     if let Err(err) = authorize(session, scope) {
         return CallResult::Tool(tool_err(err));
     }
-    if is_mutation(name)
-        && let Err(err) = session.mutations.allow()
+    let cost = mutation_cost(scope, name, args);
+    if cost != 0
+        && let Err(err) = session.mutations.allow(cost)
     {
         return CallResult::Tool(tool_err(err));
     }
@@ -89,23 +90,19 @@ fn is_compose_tool(name: &str) -> bool {
     )
 }
 
-fn is_mutation(name: &str) -> bool {
-    matches!(
-        name,
-        "label"
-            | "move"
-            | "archive"
-            | "star"
-            | "mark_read"
-            | "mark_unread"
-            | "snooze"
-            | "unsnooze"
-            | "annotate_thread"
-            | "create_draft"
-            | "undo"
-            | "edit_draft"
-            | "replace_draft_body"
-    )
+fn mutation_cost(scope: ToolScope, name: &str, args: &Value) -> u32 {
+    match (scope, name) {
+        (ToolScope::Read, _)
+        | (ToolScope::Draft, "list_drafts" | "get_draft" | "get_compose_context") => 0,
+        (ToolScope::Draft, "edit_draft") => {
+            let edits = args
+                .get("edits")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            u32::try_from(edits).unwrap_or(u32::MAX).max(1)
+        }
+        _ => 1,
+    }
 }
 
 fn dispatch(session: &Session, name: &str, args: &Value) -> Result<Value, String> {

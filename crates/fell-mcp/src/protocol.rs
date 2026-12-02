@@ -54,7 +54,7 @@ impl ShownIds {
     }
 }
 
-/// Caps mailbox changes from one agent. The default is 30 per minute.
+/// Caps mailbox changes and review requests in one session, at 30 per minute.
 pub(crate) struct MutationBudget {
     window: Duration,
     limit: u32,
@@ -72,20 +72,26 @@ impl MutationBudget {
         }
     }
 
-    pub(crate) fn allow(&mut self) -> Result<(), String> {
+    pub(crate) fn allow(&mut self, cost: u32) -> Result<(), String> {
+        if cost > self.limit {
+            return Err(format!(
+                "split the batch into at most {} changes per request",
+                self.limit
+            ));
+        }
         let now = Instant::now();
         if now.duration_since(self.started) >= self.window {
             self.started = now;
             self.used = 0;
         }
-        if self.used >= self.limit {
+        if cost > self.limit - self.used {
             return Err(format!(
-                "too many mailbox changes; at most {} every {} seconds",
+                "too many mailbox changes or review requests; at most {} every {} seconds",
                 self.limit,
                 self.window.as_secs()
             ));
         }
-        self.used += 1;
+        self.used += cost;
         Ok(())
     }
 }
@@ -371,7 +377,7 @@ impl Session {
 
     fn instructions(&self, grant: fell_core::Result<AgentGrant>) -> String {
         let mut text = format!(
-            "Fell agent `{}` on account `{}`. This server speaks stdio only. Tools search and read the local mailbox, list folders, threads and labels, triage (label, move, archive, star, mark read or unread, snooze, unsnooze), leave notes and suggestions, and save drafts for a person to review in Fell. Triage and annotation each require their own scope. Mailbox changes are rate-limited. request_send only opens the compose editor. There is no send tool that transmits. Mail leaves the machine only from the Fell window. {} ",
+            "Fell agent `{}` on account `{}`. This server speaks stdio only. Tools search and read the local mailbox, list folders, threads and labels, triage (label, move, archive, star, mark read or unread, snooze, unsnooze), leave notes and suggestions, and save drafts for a person to review in Fell. Triage and annotation each require their own scope. Mailbox changes and review requests are rate-limited. Each edit in a batch counts as one change. request_send only opens the compose editor. There is no send tool that transmits. Mail leaves the machine only from the Fell window. {} ",
             self.agent_id,
             self.account_id.as_str(),
             crate::untrusted::UNTRUSTED_NOTE
@@ -1420,6 +1426,21 @@ mod tests {
             }),
         ));
         let id = created["compose_id"].as_str().unwrap();
+        session.set_mutation_limit(2);
+        let args = json!({ "draft_id": id });
+        let before = tool_json(&call(&mut session, "get_draft", args.clone()));
+        let oversized_batch = call(
+            &mut session,
+            "edit_draft",
+            json!({
+                "draft_id": id,
+                "base_revision": 1,
+                "edits": vec![json!({ "old": "alpha", "new": "unseen" }); 3],
+            }),
+        );
+        assert!(tool_text(&oversized_batch).contains("split the batch into at most 2 changes"));
+        let after = tool_json(&call(&mut session, "get_draft", args));
+        assert_eq!(before, after);
         let edited = tool_json(&call(
             &mut session,
             "edit_draft",
@@ -1445,6 +1466,8 @@ mod tests {
         ));
         assert_eq!(requested["transmitted"], false);
         assert_eq!(requested["opened"], false);
+        let limited = call(&mut session, "request_send", json!({ "draft_id": id }));
+        assert!(tool_text(&limited).contains("too many mailbox changes"));
         let encoded = serde_json::to_string(&requested).unwrap();
         assert!(!encoded.contains("fixture-sent"));
         let context = tool_json(&call(
@@ -1455,6 +1478,7 @@ mod tests {
         let cwd = context["cwd"].as_str().unwrap();
         assert!(!std::path::Path::new(cwd).join("thread").exists());
         assert!(std::path::Path::new(cwd).join("AGENTS.md").is_file());
+        session.set_mutation_limit(30);
 
         fell_core::compose::DraftHub::new()
             .discard(&session.store, &session.account_id, &[id.to_string()])
