@@ -188,9 +188,7 @@ fn search(session: &Session, args: &Value) -> Result<Value, String> {
     let mode = optional_string(args, "mode")?;
     let hybrid = match mode.as_deref() {
         Some("keyword") => false,
-        None | Some("hybrid") => session
-            .store
-            .semantic_search_active_for(&session.account_id),
+        None | Some("hybrid") => session.store.semantic_search_active(&session.account_id),
         Some(_) => return Err("mode must be keyword or hybrid".into()),
     };
     if hybrid && let Some(response) = hybrid_search(session, &query, cursor.as_deref())? {

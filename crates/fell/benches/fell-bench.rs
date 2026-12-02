@@ -598,7 +598,7 @@ fn measure_semantic(
     let started = Instant::now();
     store.testing_search_embedder(Box::new(model))?;
     let account = mailbox::account();
-    assert!(store.semantic_search_active());
+    assert!(store.semantic_search_active(&account.id));
     for (query, _) in HYBRID_QUERIES {
         let warm = store.search(&account.id, query)?;
         assert!(warm.hits.iter().any(|hit| hit.semantic_only), "{query}");

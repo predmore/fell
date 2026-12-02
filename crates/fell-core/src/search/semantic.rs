@@ -119,10 +119,7 @@ impl Semantic {
                 State::Failed(at) if at.elapsed() < RETRY_LOAD => return,
                 _ => {}
             }
-            if matches!(
-                search_selection(conn, account),
-                Err(_) | Ok(SearchSelection::Off)
-            ) {
+            if !can_load_local(conn, account) {
                 return;
             }
             self.state = match std::mem::replace(&mut self.state, State::Off) {
@@ -140,19 +137,6 @@ impl Semantic {
             return None;
         };
         let selection = search_selection(conn, account).ok()?;
-        if matches!(selection, SearchSelection::Off) {
-            if loaded
-                .index
-                .as_ref()
-                .is_some_and(|index| match &index.source {
-                    VectorSource::Legacy(_) => index.account_slot(account.as_str()).is_some(),
-                    VectorSource::Keyed(_, owner) => owner == account,
-                })
-            {
-                loaded.index = None;
-            }
-            return None;
-        }
         // A failed index read leaves search keyword only. The next call
         // retries without advancing the change-log cursor.
         let index = loaded.index_for(conn, account, selection).ok()??;
@@ -178,10 +162,13 @@ impl Semantic {
 
     /// Tests: rows, matrix bytes, and key bytes of the loaded matrix.
     #[cfg(test)]
-    pub(crate) fn sizes(&mut self, conn: &Connection) -> Option<(usize, usize, usize)> {
-        let account = mailbox_account(conn).ok()??;
-        self.prepare_model(conn, &account);
-        let ready = self.ready(conn, &account)?;
+    pub(crate) fn sizes(
+        &mut self,
+        conn: &Connection,
+        account: &AccountId,
+    ) -> Option<(usize, usize, usize)> {
+        self.prepare_model(conn, account);
+        let ready = self.ready(conn, account)?;
         Some((
             ready.index.len(),
             ready.index.matrix_bytes(),
@@ -199,19 +186,22 @@ pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-pub(crate) fn mailbox_account(conn: &Connection) -> Result<Option<AccountId>> {
-    Ok(conn
-        .query_row("SELECT id FROM accounts ORDER BY id LIMIT 1", [], |row| {
-            row.get(0).map(AccountId)
-        })
-        .optional()?)
+fn can_load_local(conn: &Connection, account: &AccountId) -> bool {
+    match search_selection(conn, account) {
+        Ok(SearchSelection::Legacy) => true,
+        Ok(SearchSelection::Active(_, provider)) => provider.kind == ProviderKind::Local,
+        _ => false,
+    }
 }
 
 fn warm(source: &EmbedderSource, conn: &Connection) -> Result<State> {
-    let Some(account) = mailbox_account(conn)? else {
-        return Ok(State::Unstarted);
+    let accounts = {
+        let mut accounts = conn.prepare("SELECT id FROM accounts ORDER BY id")?;
+        accounts
+            .query_map([], |row| row.get(0).map(AccountId))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    if matches!(search_selection(conn, &account)?, SearchSelection::Off) {
+    if !accounts.iter().any(|account| can_load_local(conn, account)) {
         return Ok(State::Unstarted);
     }
     let mut state = load_model(source);
@@ -219,8 +209,12 @@ fn warm(source: &EmbedderSource, conn: &Connection) -> Result<State> {
         // The model can take a while to load. Start the read snapshot after
         // that and recheck the selection before loading its vectors.
         let snapshot = Snapshot::begin(conn)?;
-        let selection = search_selection(conn, &account)?;
-        loaded.index_for(conn, &account, selection)?;
+        for account in &accounts {
+            let selection = search_selection(conn, account)?;
+            if loaded.index_for(conn, account, selection)?.is_some() {
+                break;
+            }
+        }
         snapshot.commit()?;
     }
     Ok(state)
@@ -257,7 +251,16 @@ impl Loaded {
                 VectorSource::Keyed(index_id, account.clone())
             }
             _ => {
-                self.index = None;
+                if self
+                    .index
+                    .as_ref()
+                    .is_some_and(|index| match &index.source {
+                        VectorSource::Legacy(_) => index.account_slot(account.as_str()).is_some(),
+                        VectorSource::Keyed(_, owner) => owner == account,
+                    })
+                {
+                    self.index = None;
+                }
                 return Ok(None);
             }
         };
@@ -752,6 +755,47 @@ mod tests {
             panic!("keyword search discarded the warm-up");
         };
         assert!(matches!(warm_up.join().unwrap(), State::Off));
+    }
+
+    #[test]
+    fn an_unavailable_provider_preserves_another_accounts_matrix() {
+        let conn = Connection::open_in_memory().unwrap();
+        let account = AccountId("a".into());
+        let other = AccountId("b".into());
+        let model = crate::LocalHashV1;
+        let remote = || {
+            SearchSelection::Active(
+                2,
+                crate::ProviderId {
+                    kind: ProviderKind::Remote,
+                    model: "remote".into(),
+                    dims: 2,
+                    revision: "1".into(),
+                },
+            )
+        };
+        for source in [
+            VectorSource::Legacy(crate::BodyEmbedder::id(&model)),
+            VectorSource::Keyed(1, account.clone()),
+        ] {
+            let mut matrix = index(2);
+            matrix.source = source;
+            matrix.upsert(account.as_str(), "m@test", &blob(&[1.0, 0.0]));
+            let mut loaded = Loaded {
+                embedder: Box::new(model),
+                index: Some(matrix),
+            };
+
+            assert!(loaded.index_for(&conn, &other, remote()).unwrap().is_none());
+            assert_eq!(loaded.index.as_ref().unwrap().len(), 1);
+            assert!(
+                loaded
+                    .index_for(&conn, &account, remote())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(loaded.index.is_none());
+        }
     }
 
     fn blob(values: &[f32]) -> Vec<u8> {

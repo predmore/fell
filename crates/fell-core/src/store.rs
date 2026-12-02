@@ -857,8 +857,11 @@ impl Store {
 
     /// Tests: rows, matrix bytes, and key bytes of the search vector matrix.
     #[cfg(test)]
-    pub(crate) fn testing_vector_sizes(&self) -> Option<(usize, usize, usize)> {
-        self.semantic.borrow_mut().sizes(&self.conn)
+    pub(crate) fn testing_vector_sizes(
+        &self,
+        account: &AccountId,
+    ) -> Option<(usize, usize, usize)> {
+        self.semantic.borrow_mut().sizes(&self.conn, account)
     }
 
     #[cfg(test)]
@@ -2322,18 +2325,8 @@ impl Store {
             .use_embedder(embedder, &self.conn)
     }
 
-    /// `true` when [`Store::search`] ranks with a local sentence model as
-    /// well as the words for the mailbox's account. Waits for the model to
-    /// load when it has not yet.
-    pub fn semantic_search_active(&self) -> bool {
-        let Ok(Some(account)) = crate::search::semantic::mailbox_account(&self.conn) else {
-            return false;
-        };
-        self.semantic_search_active_for(&account)
-    }
-
     /// Whether the account has a ready semantic index and matching query model.
-    pub fn semantic_search_active_for(&self, account: &AccountId) -> bool {
+    pub fn semantic_search_active(&self, account: &AccountId) -> bool {
         let mut semantic = self.semantic.borrow_mut();
         semantic.prepare_model(&self.conn, account);
         let Ok(snapshot) = crate::search::semantic::Snapshot::begin(&self.conn) else {

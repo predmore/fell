@@ -610,7 +610,7 @@ fn mean_recall(store: &Store, queries: &[(&str, &[&str])], semantic: bool) -> f6
 #[test]
 fn hybrid_beats_keyword_on_paraphrased_queries() {
     let (store, _reset) = concept_store();
-    assert!(store.semantic_search_active());
+    assert!(store.semantic_search_active(&account_id()));
     let keyword_recall = mean_recall(&store, PARAPHRASES, false);
     let hybrid_recall = mean_recall(&store, PARAPHRASES, true);
     println!("recall@10 on paraphrases: keyword {keyword_recall:.2}, hybrid {hybrid_recall:.2}");
@@ -838,7 +838,7 @@ fn without_a_model_search_is_exactly_keyword_search() {
     let store = Store::open_in_memory().unwrap();
     fill(&store, &corpus_mail());
     while index_embeddings(&store.conn, 256).unwrap() > 0 {}
-    assert!(!store.semantic_search_active());
+    assert!(!store.semantic_search_active(&account_id()));
     for query in queries {
         let default = hybrid(&store, query);
         assert_eq!(default, keyword(&store, query), "{query}");
@@ -857,7 +857,7 @@ fn without_a_model_search_is_exactly_keyword_search() {
     let store = Store::open_in_memory().unwrap();
     fill(&store, &corpus_mail());
     while index_embeddings(&store.conn, 256).unwrap() > 0 {}
-    assert!(!store.semantic_search_active());
+    assert!(!store.semantic_search_active(&account_id()));
     for query in queries {
         assert_eq!(hybrid(&store, query), keyword(&store, query), "{query}");
     }
@@ -1084,7 +1084,7 @@ fn the_matrix_holds_one_byte_per_dimension_and_a_scale_per_row() {
     let messages = corpus_mail();
     fill(&store, &messages);
     index_with(&store, &Concepts);
-    let (rows, matrix, _) = store.testing_vector_sizes().unwrap();
+    let (rows, matrix, _) = store.testing_vector_sizes(&account_id()).unwrap();
     // A body with no topic word is the zero vector, which is no row.
     let nonzero = CORPUS
         .iter()
@@ -1332,12 +1332,12 @@ fn measure_hybrid_search_at_100k_messages() {
 
     let rss_before = rss_bytes();
     let loaded = Instant::now();
-    assert!(store.semantic_search_active());
+    assert!(store.semantic_search_active(&account_id()));
     println!(
         "loaded the model and the matrix in {:.1?}",
         loaded.elapsed()
     );
-    let (rows, matrix, keys) = store.testing_vector_sizes().unwrap();
+    let (rows, matrix, keys) = store.testing_vector_sizes(&account_id()).unwrap();
     assert_eq!(rows, 100_000);
     println!(
         "matrix: {rows} rows, {:.1} MB int8 codes and scales, {:.1} MB ids and lookup",
@@ -1445,6 +1445,37 @@ fn archive_and_rewrite(path: &std::path::Path, message: &str) {
         })
         .and_then(|_| writer.execute_batch("COMMIT"))
         .unwrap();
+}
+
+#[test]
+fn warm_up_skips_an_off_account_and_loads_for_another() {
+    fn load_on_warm_up_thread() -> SendEmbedder {
+        assert_eq!(std::thread::current().name(), Some("fell-search-warm"));
+        concepts()
+    }
+
+    let _reset = EmbedderReset;
+    testing_embedder(Some(load_on_warm_up_thread));
+    let (_temp, path) = temp_db("warm-up-with-off-account");
+    let store = Store::open_for_part_fetch(&path).unwrap();
+    fill(
+        &store,
+        &[mail("bill", "ada@vendor.test", "Invoice", "Payment due", 1)],
+    );
+    index_with(&store, &Concepts);
+    let off = AccountId("a".into());
+    store
+        .testing_seed_legacy_account(&Account {
+            id: off.clone(),
+            ..account()
+        })
+        .unwrap();
+    store.select_embedding_index(&off, None, None).unwrap();
+
+    store.warm_search();
+    assert!(!store.semantic_search_active(&off));
+    assert!(store.semantic_search_active(&account_id()));
+    assert_eq!(ids(&hybrid(&store, "money owed")), ["bill"]);
 }
 
 #[test]
@@ -1685,6 +1716,6 @@ fn an_embedder_with_no_dimensions_is_refused() {
     testing_embedder(Some(|| Box::new(NoDims)));
     let store = Store::open_in_memory().unwrap();
     fill(&store, &corpus_mail());
-    assert!(!store.semantic_search_active());
+    assert!(!store.semantic_search_active(&account_id()));
     assert_eq!(hybrid(&store, "invoice"), keyword(&store, "invoice"));
 }
