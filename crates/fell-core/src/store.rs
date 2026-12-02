@@ -8254,6 +8254,43 @@ mod tests {
     }
 
     #[test]
+    fn label_search_matches_unicode_case_and_keeps_distinct_stored_spellings() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        for (id, labels) in [
+            ("a@msg", vec!["Équipe", "Followup"]),
+            ("b@msg", vec!["éQUIPE"]),
+            ("c@msg", vec!["Equipe"]),
+            ("d@msg", vec!["Équipe Europe"]),
+        ] {
+            let mut message = msg(id, None, None, "Project budget", "Quarterly plan");
+            message.labels = labels.into_iter().map(str::to_owned).collect();
+            store.upsert_message(&message).unwrap();
+        }
+        for (query, expected) in [
+            ("label:Équipe", &["a@msg", "b@msg"][..]),
+            ("label:équipe", &["a@msg", "b@msg"][..]),
+            ("label:ÉQUIPE label:followup budget", &["a@msg"][..]),
+            ("label:equipe", &["c@msg"][..]),
+            ("label:\"équipe europe\"", &["d@msg"][..]),
+        ] {
+            let found = store.search(&account.id, query).unwrap();
+            let mut ids: Vec<_> = found
+                .hits
+                .iter()
+                .map(|hit| hit.message_id.as_str())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{query}");
+            assert_eq!(found.did_you_mean, None);
+        }
+        let labels = store.list_labels(&account.id).unwrap();
+        assert!(labels.iter().any(|label| label == "Équipe"));
+        assert!(labels.iter().any(|label| label == "éQUIPE"));
+    }
+
+    #[test]
     fn trigram_did_you_mean_rewrites_a_miss_and_keeps_operators() {
         let store = seed_search();
         let account = AccountId("a1".into());

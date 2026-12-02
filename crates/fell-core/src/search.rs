@@ -904,7 +904,7 @@ fn execute_keyword(
             });
         }
     };
-    resolve_folders(conn, account_id, &mut reparsed)?;
+    resolve_query_filters(conn, account_id, &mut reparsed)?;
     let corrected = run(conn, account_id, &reparsed)?;
     if corrected.is_empty() {
         return Ok(SearchResults {
@@ -918,10 +918,11 @@ fn execute_keyword(
     })
 }
 
-/// A missing folder, unknown flag, or empty date range matches nothing.
+/// A missing folder or label, unknown flag, or empty date range matches nothing.
 fn no_match_possible(parsed: &ParsedQuery) -> bool {
     parsed.unmatched_flag
         || parsed.folder_keys.iter().any(Vec::is_empty)
+        || parsed.label_keys.iter().any(Vec::is_empty)
         || matches!((parsed.after, parsed.before), (Some(after), Some(before)) if after >= before)
 }
 
@@ -997,11 +998,35 @@ fn run_filtered(
 
 fn parse_search_query(conn: &Connection, account: &AccountId, query: &str) -> Result<ParsedQuery> {
     let mut parsed = parse_query(query)?;
-    resolve_folders(conn, account, &mut parsed)?;
+    resolve_query_filters(conn, account, &mut parsed)?;
     Ok(parsed)
 }
 
-fn resolve_folders(conn: &Connection, account: &AccountId, parsed: &mut ParsedQuery) -> Result<()> {
+fn resolve_query_filters(
+    conn: &Connection,
+    account: &AccountId,
+    parsed: &mut ParsedQuery,
+) -> Result<()> {
+    if !parsed.labels.is_empty() {
+        let catalog = crate::store::label_names(conn, account)?;
+        parsed.label_keys = parsed
+            .labels
+            .iter()
+            .map(|label| {
+                let folded = label.to_lowercase();
+                // Match each catalog spelling by its stored identity. SQLite's
+                // lower() folds only ASCII, so use that same fold in the SQL key.
+                let mut keys: Vec<_> = catalog
+                    .iter()
+                    .filter(|name| name.to_lowercase() == folded)
+                    .map(|name| format!("\u{1e}{}\u{1e}", name.to_ascii_lowercase()))
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                keys
+            })
+            .collect();
+    }
     if parsed.folders.is_empty() {
         return Ok(());
     }
@@ -1064,19 +1089,18 @@ fn append_filters(sql: &mut String, params: &mut Vec<Value>, parsed: &ParsedQuer
         }
         sql.push(')');
     }
-    for label in &parsed.labels {
-        push_token_filter(sql, params, "m.labels", label);
+    for keys in &parsed.label_keys {
+        if let [key] = keys.as_slice() {
+            sql.push_str(" AND instr(char(30) || lower(m.labels) || char(30), ?) > 0");
+            params.push(Value::Text(key.clone()));
+        } else {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(?) AS label_key
+                    WHERE instr(char(30) || lower(m.labels) || char(30), label_key.value) > 0)",
+            );
+            params.push(Value::Text(serde_json::json!(keys).to_string()));
+        }
     }
-}
-
-fn push_token_filter(sql: &mut String, params: &mut Vec<Value>, column: &str, value: &str) {
-    sql.push_str(" AND (instr(char(30) || lower(");
-    sql.push_str(column);
-    sql.push_str(") || char(30), char(30) || ? || char(30)) > 0 OR instr(char(30) || ");
-    sql.push_str(column);
-    sql.push_str(" || char(30), char(30) || ? || char(30)) > 0)");
-    params.push(Value::Text(value.to_lowercase()));
-    params.push(Value::Text(value.to_string()));
 }
 
 fn query_hits(conn: &Connection, sql: &str, params: Vec<Value>) -> Result<Vec<SearchHit>> {
@@ -1406,6 +1430,7 @@ struct ParsedQuery {
     folders: Vec<String>,
     folder_keys: Vec<Vec<(String, bool)>>,
     labels: Vec<String>,
+    label_keys: Vec<Vec<String>>,
     has_attachment: bool,
     has_suggestions: bool,
     is_unread: bool,
