@@ -129,11 +129,11 @@ impl ToolLine {
     }
 
     pub fn output_truncated(&self) -> bool {
-        self.raw_output_preview
-            .as_ref()
-            .map_or(self.call.truncated.content, |(_, cut)| {
-                *cut || self.call.truncated.raw_output
-            })
+        self.call.truncated.content
+            || self
+                .raw_output_preview
+                .as_ref()
+                .is_some_and(|(_, cut)| *cut || self.call.truncated.raw_output)
     }
 
     fn request_pinned(&self) -> bool {
@@ -580,7 +580,7 @@ impl Session {
                 };
                 let Some(verified) = self.pin_permission(&tool_call) else {
                     self.push_notice(Notice::Error(
-                        "Cancelled a conflicting permission request".into(),
+                        "Cancelled a repeated permission request".into(),
                     ));
                     return vec![Follow::CancelPermission(id)];
                 };
@@ -834,12 +834,17 @@ impl Session {
     }
 
     fn pin_permission(&mut self, request: &ToolCallInfo) -> Option<bool> {
+        // One decision per ACP tool call. A repeated request cannot
+        // supersede an existing card and block the original result.
+        if self.permission_card(&request.id).is_some() {
+            return None;
+        }
         let verified = self.is_verified_fell(request);
         if let Some(line) = self.tool_mut(&request.id) {
-            let matches = same_permission_command(&line.call, request);
             if line.permission_bound {
-                return matches.then_some(line.verified_fell && verified);
+                return None;
             }
+            let matches = same_permission_command(&line.call, request);
             // An existing verified row must not switch Open to a new target.
             // Show the actual request as a card if it conflicts with that row.
             let verified = verified && (!line.verified_fell || matches);
@@ -851,9 +856,6 @@ impl Session {
                 line.permission_bound = true;
             }
             return Some(verified);
-        }
-        if let Some(previous) = self.permission_card(&request.id) {
-            return same_permission_command(&previous.call, request).then_some(false);
         }
         Some(verified)
     }
@@ -1400,6 +1402,58 @@ mod tests {
     }
 
     #[test]
+    fn a_repeat_permission_cannot_block_an_approved_result() {
+        let (mut session, now) = session(never);
+        let call = call("request", "Read file");
+        let request = |id| HostEvent::Permission {
+            id: PermissionId(id),
+            tool_call: call.clone(),
+            options: allow(),
+        };
+        assert_eq!(session.apply(request(1), now), [Follow::Notify]);
+        assert_eq!(
+            session.apply(request(2), now),
+            [Follow::CancelPermission(PermissionId(2))]
+        );
+        session.mark_answered(
+            PermissionId(1),
+            CardOutcome::Chosen {
+                kind: PermissionKind::AllowOnce,
+                label: "Allowed once".into(),
+            },
+        );
+        assert_eq!(
+            session.apply(request(3), now),
+            [Follow::CancelPermission(PermissionId(3))]
+        );
+        session.apply(
+            HostEvent::ToolCallUpdate(ToolCallDelta {
+                id: call.id,
+                title: None,
+                kind: None,
+                status: Some(ToolStatus::Completed),
+                raw_input: None,
+                raw_output: None,
+                content: Some("Read complete".into()),
+                truncated: Default::default(),
+                mcp_tool: None,
+            }),
+            now,
+        );
+        let row = session.tool_mut("request").unwrap();
+        assert_eq!(row.call.status, ToolStatus::Completed);
+        assert_eq!(row.output(), "Read complete");
+        assert_eq!(
+            session
+                .items
+                .iter()
+                .filter(|item| matches!(item, Item::Permission(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn a_permission_pins_the_command_on_a_previously_announced_row() {
         let (mut session, now) = session(never);
         let mut announced = call("request", "Read preliminary file");
@@ -1787,6 +1841,16 @@ mod tests {
         let line = session.tool_mut("tool").unwrap();
         assert_eq!(line.output(), "Complete");
         assert!(!line.output_truncated());
+    }
+
+    #[test]
+    fn result_cutoff_marks_omitted_content_beside_a_json_result() {
+        let mut call = call("tool", "read_thread");
+        call.raw_output = Some(serde_json::json!("parsed result"));
+        call.truncated.content = true;
+        let line = ToolLine::new(call, true, true);
+        assert_eq!(line.output(), "\"parsed result\"");
+        assert!(line.output_truncated());
     }
 
     #[test]

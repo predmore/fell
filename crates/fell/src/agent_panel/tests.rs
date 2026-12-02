@@ -125,6 +125,18 @@ fn only_fell_tool_rows_can_supply_mail_navigation_targets() {
         panic!("expected a tool group");
     };
     assert_eq!(group.calls[0].call.title, "Open draft");
+
+    for key in ["draft_id", "thread_id"] {
+        let mut call = group.calls[0].call.clone();
+        call.raw_input = Some(serde_json::json!({key: "ab\u{202e}c"}));
+        let line = session::ToolLine::new(call, true, true);
+        assert!(line.input_preview().contains("\"abc\""));
+        let item = Item::Tools(session::ToolGroup {
+            calls: vec![line],
+            expanded: true,
+        });
+        assert_eq!(open_target(&item), None);
+    }
 }
 
 #[test]
