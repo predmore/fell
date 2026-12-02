@@ -2,9 +2,12 @@
 
 <!-- Generated with `cargo run --quiet -p fell --example key_reference > docs/keybindings.md`. -->
 
-These are Fell's inbox and reader defaults. Press `?` in Fell for the keys available
-in the current view, or `:` for the command palette. The default leader is `space`.
-Uppercase letters use Shift. Spaces within a binding separate key presses.
+Press `?` in the inbox for the keys available in the current view, or `:` for the
+command palette. The default leader is `space`. Uppercase letters use Shift.
+
+Vim chords such as `gi` and `gE` are written together. Press their keys in order.
+A middle dot or a slash between bindings separates alternatives. Text such as
+“in the reader” tells you where a binding works.
 
 See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor controls.
 
@@ -160,6 +163,26 @@ See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor c
 | Settings: Edit connection | `e in Accounts` |
 | Settings: Resend unsynced changes | `r in Accounts` |
 | Settings: Discard unsynced changes | `x in Accounts` |
-| Open diagnostic log | `Space ? l` |
+| Open diagnostic log | `space ? l` |
 | Open crash report | `space ? c` |
 | Toggle frame times | `space ? p` |
+
+## Compose editor leader chords
+
+Press the leader in normal mode to see these chords.
+
+| Action | Keys |
+| --- | --- |
+| discard | `space m d` |
+| send | `space m s` |
+| preview | `space m p` |
+| raw | `space m r` |
+| quote | `space m q` |
+| theme | `space m t` |
+| from | `space c f` |
+| paste | `space c p` |
+| paste plain | `space c P` |
+| agent panel | `space a p` |
+| keep | `space a k` |
+| reject | `space a x` |
+| diagnostic log | `space ? l` |

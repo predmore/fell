@@ -333,17 +333,20 @@ fn help_rows(
     })
 }
 
-/// Render the default bindings shown by the in-app key reference.
+/// Render the default inbox and reader Help rows plus compose leader chords.
 pub fn key_reference_markdown() -> String {
     let mut out = String::from(
         "# Default keybindings\n\n\
          <!-- Generated with `cargo run --quiet -p fell --example key_reference > docs/keybindings.md`. -->\n\n\
-         These are Fell's inbox and reader defaults. Press `?` in Fell for the keys available\n\
-         in the current view, or `:` for the command palette. The default leader is `space`.\n\
-         Uppercase letters use Shift. Spaces within a binding separate key presses.\n\n\
+         Press `?` in the inbox for the keys available in the current view, or `:` for the\n\
+         command palette. The default leader is `space`. Uppercase letters use Shift.\n\n\
+         Vim chords such as `gi` and `gE` are written together. Press their keys in order.\n\
+         A middle dot or a slash between bindings separates alternatives. Text such as\n\
+         “in the reader” tells you where a binding works.\n\n\
          See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor controls.\n",
     );
-    for row in help_rows(&Keymap::default(), |_| true) {
+    let keymap = Keymap::default();
+    for row in help_rows(&keymap, |_| true) {
         let (label, keys) = match &row {
             HelpRow::Section(title) => {
                 let _ = write!(out, "\n## {title}\n\n| Action | Keys |\n| --- | --- |\n");
@@ -352,15 +355,30 @@ pub fn key_reference_markdown() -> String {
             HelpRow::Action(action, keys) => (action.label(), keys.as_str()),
             HelpRow::Keys(label, keys) => (*label, *keys),
         };
-        let keys = keys.replace("  ", " · ").replace('|', "\\|");
-        let formatted = if keys.contains('`') {
-            format!("`` {keys} ``")
-        } else {
-            format!("`{keys}`")
-        };
-        let _ = writeln!(out, "| {label} | {formatted} |");
+        write_key_reference_row(&mut out, label, keys);
+    }
+    out.push_str(
+        "\n## Compose editor leader chords\n\n\
+         Press the leader in normal mode to see these chords.\n\n\
+         | Action | Keys |\n| --- | --- |\n",
+    );
+    for (action, keys) in crate::compose_ui::leader_bindings(&keymap) {
+        write_key_reference_row(&mut out, action, &keys);
     }
     out
+}
+
+fn write_key_reference_row(out: &mut String, label: &str, keys: &str) {
+    let keys = keys
+        .replace("Space ", "space ")
+        .replace("  ", " · ")
+        .replace('|', "\\|");
+    let formatted = if keys.contains('`') {
+        format!("`` {keys} ``")
+    } else {
+        format!("`{keys}`")
+    };
+    let _ = writeln!(out, "| {label} | {formatted} |");
 }
 
 fn thumb_height(body: f32, page: usize, total: usize, ui_px: f32) -> f32 {

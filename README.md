@@ -7,8 +7,8 @@ A fast, native Proton Mail client written in Rust. Threads are first-class. The 
 1. Install the signed Fell package on a Wayland desktop. The Arch guide shows how to verify the key and install from the signed repository or directly from a GitHub Release. The repository installs the current stable release and gets updates through `sudo pacman -Syu`. [Arch and Omarchy install guide](packaging/arch/README.md)
 2. Install Proton Mail Bridge using Proton's Linux instructions. Bridge requires a paid Proton Mail plan. Sign in inside Bridge and keep it running. [Proton Mail Bridge for Linux](https://proton.me/support/bridge-for-linux)
 3. Open **Fell** from your app launcher or run `fell` in a terminal. Choose **Proton Mail Bridge**. Enter your mail address and the username and password from **Mailbox details** in Bridge. Enter the Bridge password only in Fell's password field or its interactive terminal prompt. Keep both passwords out of chat, issue reports, screenshots and shell commands.
-4. Choose **Test connection**. If you changed Bridge's ports or connection security, use **Edit servers** and match its Mailbox details. After both checks pass, choose **Continue**, then **Save account**. Unlock your desktop keyring if prompted. If no keyring is available, set up a Secret Service provider such as GNOME Keyring or KeePassXC and retry. [Proton's guide to Linux keyrings](https://proton.me/support/bridge-linux-login-error)
-5. Fell opens the inbox and starts downloading mail in the background. Watch the bottom status bar for progress and **synced just now**. If it says Bridge is offline, open Bridge and make sure you're signed in, then press `Space s` in Fell to sync again. Sync downloads mail to the local store. Server write-back for actions such as archive and marking read is off by default.
+4. Choose **Test connection**. If you changed Bridge's ports or connection security, use **Edit servers** and match its Mailbox details. After both checks pass, choose **Continue**, then **Save account**. Unlock your desktop keyring if prompted. If it is unavailable, start a Secret Service provider such as GNOME Keyring or KWallet and choose **Retry keyring**. **Save in file…** is also available and stores the password as plain text in a file readable by your user account. [Proton's guide to Linux keyrings](https://proton.me/support/bridge-linux-login-error)
+5. Fell opens the inbox and starts downloading mail in the background. Watch the bottom status bar for progress and **synced just now**. If it says **offline · Bridge not running**, open Bridge and make sure you're signed in, then press `Space s` in Fell to sync again. Sync downloads mail to the local store. Server write-back for actions such as archive and marking read is off by default.
 
 To try the sample inbox before connecting, run `fell --demo` with no configured account.
 
@@ -23,7 +23,7 @@ To try the sample inbox before connecting, run `fell --demo` with no configured 
 | Compose or reply | `c` / `r` |
 | Open the command palette or key reference | `:` / `?` |
 
-Pause after pressing `Space` to see available chords. Use Settings → Keymap → **Show effective bindings** to inspect the active bindings. [Default keybinding reference](docs/keybindings.md)
+Pause after pressing `Space` to see available chords. Use Settings → Keymap → **Effective bindings** to inspect the active bindings. [Default keybinding reference](docs/keybindings.md)
 
 ## Install from GitHub Releases
 
@@ -105,7 +105,7 @@ fell account setup
 fell
 ```
 
-Setup writes `~/.config/fell/accounts/mail.toml` (mode 0600) and saves the password in the desktop keyring via Secret Service. Use `--password-command 'pass show bridge'` to read it from a local password manager. If you change the login or server settings for a keyring-backed account, run setup again to save the credential for those settings.
+Setup writes `~/.config/fell/accounts/mail.toml` (mode 0600) and saves the password in the desktop keyring via Secret Service. Use `--password-command 'pass show bridge'` to read it from a local password manager. `--password-inline` prompts for the password and stores it as plain text in the account file. If you change the login or server settings for a keyring-backed account, run setup again to save the credential for those settings.
 
 Use `--imap --host imap.example.com` for an IMAP account other than Bridge. Setup also shows where mail is sent (`--smtp-host`, `--smtp-port`, `--smtp-security`; an IMAP account is asked on a terminal) and logs in there without sending anything. `fell account check` tests both logins again. Read sync uses `EXAMINE` and `BODY.PEEK`. To send mailbox actions back to the server, enable **Send changes to server** under Settings → Accounts. `Space s` syncs now. When Bridge is down or rejects the login, the status line and the empty inbox say so.
 

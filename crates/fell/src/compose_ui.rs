@@ -581,6 +581,18 @@ impl LeaderGroup {
     }
 }
 
+pub(crate) fn leader_bindings(
+    keymap: &crate::keymap::Keymap,
+) -> impl Iterator<Item = (&'static str, String)> {
+    LeaderGroup::GROUPS.iter().flat_map(move |&(_, _, group)| {
+        let prefix = group.prefix(keymap);
+        group
+            .actions()
+            .iter()
+            .map(move |&(key, action)| (action, format!("{prefix} {key}")))
+    })
+}
+
 pub struct ComposeView {
     keymap: crate::keymap::Keymap,
     hub: Arc<DraftHub>,
