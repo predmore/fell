@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::{
     AcpHost, AgentHost, HostError, HostEvent, HostEvents, LaunchSpec, Prompt, SessionMode,
-    SessionSetup, SupervisorSpec, TurnEndReason, TurnId,
+    SessionSetup, SupervisorSpec, TurnEndReason,
 };
 
 use super::{AiError, AiInputId, AiRunner, AiTaskOutput, AiTaskSpec, compile_schema};
@@ -72,10 +72,7 @@ where
             },
         )
         .map_err(host_error)?;
-        let result = host
-            .prompt(prompt)
-            .map_err(|_| AiError::HarnessStopped)
-            .and_then(|turn| async_io::block_on(collect(&mut events, turn, &task, deadline)));
+        let result = async_io::block_on(run_turn(&mut host, &mut events, prompt, &task, deadline));
         host.shutdown();
         let answer = result.and_then(|raw| {
             check_active(&task, deadline)?;
@@ -126,14 +123,17 @@ fn task_prompt(task: &AiTaskSpec) -> Prompt {
     }
 }
 
-async fn collect(
+async fn run_turn(
+    host: &mut AcpHost,
     events: &mut HostEvents,
-    turn: TurnId,
+    prompt: Prompt,
     task: &AiTaskSpec,
     deadline: Instant,
 ) -> Result<String, AiError> {
     let mut output = String::new();
     let mut modes = Vec::new();
+    let mut prompt = Some(prompt);
+    let mut turn = None;
     let cancelled = pin!(task.cancel.cancelled());
     let mut stop = pin!(select(cancelled, Timer::at(deadline)));
     loop {
@@ -146,17 +146,23 @@ async fn collect(
         match event {
             HostEvent::Started {
                 modes: advertised, ..
-            } => modes = advertised,
+            } => {
+                modes = advertised;
+                let prompt = prompt.take().ok_or(AiError::RunnerFailed)?;
+                // If the worker stopped as the prompt was submitted, its event
+                // stream may still hold the error that explains the failure.
+                turn = host.prompt(prompt).ok();
+            }
             HostEvent::ModeChanged { mode } if mode.skips_prompts(&modes) => {
                 return Err(AiError::UnsafeHarnessMode);
             }
-            HostEvent::MessageChunk { turn: id, text } if id == turn => {
+            HostEvent::MessageChunk { turn: id, text } if Some(id) == turn => {
                 if text.len() > task.max_output_bytes.saturating_sub(output.len()) {
                     return Err(AiError::InvalidOutput);
                 }
                 output.push_str(&text);
             }
-            HostEvent::TurnEnded { turn: id, reason } if id == turn => {
+            HostEvent::TurnEnded { turn: id, reason } if Some(id) == turn => {
                 return match reason {
                     TurnEndReason::EndTurn => Ok(output),
                     TurnEndReason::Cancelled => Err(AiError::Cancelled),
