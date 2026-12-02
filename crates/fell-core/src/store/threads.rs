@@ -2668,18 +2668,57 @@ mod tests {
 
     #[test]
     fn a_bracketed_legacy_parent_with_spaces_still_matches_its_message_id() {
-        let store = Store::open_in_memory().unwrap();
-        let acct = account();
-        store.upsert_account(&acct).unwrap();
-        let raw = b"From: me@x\r\nTo: ada@x\r\nSubject: Quarterly numbers\r\n\
-                    Message-ID: <older client@x>\r\n\r\nThe original message.\r\n";
-        let original = crate::imap::to_message(&acct.id, "INBOX", "INBOX", 1, 1, &[], raw);
-        let parent = store.upsert_message(&original).unwrap();
-        let raw = b"From: ada@x\r\nTo: me@x\r\nSubject: Revised accounts\r\n\
-                    Message-ID: <new@x>\r\nIn-Reply-To: <older client@x>\r\n\r\nThe reply.\r\n";
-        let reply = crate::imap::to_message(&acct.id, "INBOX", "INBOX", 1, 2, &[], raw);
-        assert_eq!(reply.headers.in_reply_to, Some(original.headers.message_id));
-        assert_eq!(store.upsert_message(&reply).unwrap(), parent);
+        for (case, original_id, reply_header) in [
+            (
+                "single line",
+                b"older client@x".as_slice(),
+                b"In-Reply-To: <older client@x>".as_slice(),
+            ),
+            (
+                "folded ID",
+                b"older\r\n\tclient@x".as_slice(),
+                b"In-Reply-To: <older\r\n\tclient@x>".as_slice(),
+            ),
+            (
+                "Latin-1 comment",
+                b"older client@x".as_slice(),
+                b"References: <older client@x> (Jos\xe9)".as_slice(),
+            ),
+            (
+                "Latin-1 ID",
+                b"older cl\xe9nt@x".as_slice(),
+                b"References: <older cl\xe9nt@x>".as_slice(),
+            ),
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            let acct = account();
+            store.upsert_account(&acct).unwrap();
+            let original = [
+                b"From: me@x\r\nTo: ada@x\r\nSubject: Quarterly numbers\r\nMessage-ID: <"
+                    .as_slice(),
+                original_id,
+                b">\r\n\r\nThe original message.\r\n",
+            ]
+            .concat();
+            let reply = [
+                b"From: ada@x\r\nTo: me@x\r\nSubject: Revised accounts\r\nMessage-ID: <new@x>\r\n"
+                    .as_slice(),
+                reply_header,
+                b"\r\n\r\nThe reply.\r\n",
+            ]
+            .concat();
+            let parse =
+                |uid, raw| crate::imap::to_message(&acct.id, "INBOX", "INBOX", 1, uid, &[], raw);
+            let original = parse(1, &original);
+            let reply = parse(2, &reply);
+            assert_eq!(
+                reply.headers.parent_ids().next(),
+                Some(&original.headers.message_id),
+                "{case}"
+            );
+            let parent = store.upsert_message(&original).unwrap();
+            assert_eq!(store.upsert_message(&reply).unwrap(), parent, "{case}");
+        }
     }
 
     #[test]

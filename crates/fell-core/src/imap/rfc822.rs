@@ -528,24 +528,26 @@ fn thread_parent_ids(
         .flat_map(|ids| ids.iter())
         .map(str::trim)
         .filter(move |id| {
-            if id.is_empty() || id.contains(char::is_control) {
+            if id.is_empty()
+                || id.contains(|ch: char| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
+            {
                 return false;
             }
             // Bare prose can masquerade as a parent and block subject
-            // fallback. Bracketed legacy IDs can match stored Message-IDs.
+            // fallback. Keep bracketed legacy IDs exactly as parsed, including
+            // folding whitespace, so they can match stored Message-IDs.
             !id.contains(char::is_whitespace)
                 || (id.contains('@')
                     && bracketed
                         .get_or_init(|| {
-                            raw.and_then(|raw| std::str::from_utf8(raw).ok())
-                                .unwrap_or_default()
+                            String::from_utf8_lossy(raw.unwrap_or_default())
                                 .split('<')
                                 .skip(1)
                                 .filter_map(|span| span.split_once('>'))
-                                .map(|(id, _)| id.trim())
+                                .map(|(id, _)| id.trim().to_owned())
                                 .collect::<HashSet<_>>()
                         })
-                        .contains(id))
+                        .contains(*id))
         })
         .map(MessageId::new)
 }
