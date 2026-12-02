@@ -14,37 +14,8 @@ use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 pub use acp_runner::{AcpRunner, AiLaunch};
+pub use fell_api::ai::AiFeature;
 pub(crate) use queue::TaskSlot;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AiFeature {
-    Summary,
-    Ask,
-    Triage,
-    PlainEnglishSearch,
-    DraftAssist,
-}
-
-impl AiFeature {
-    pub const ALL: [Self; 5] = [
-        Self::Summary,
-        Self::Ask,
-        Self::Triage,
-        Self::PlainEnglishSearch,
-        Self::DraftAssist,
-    ];
-
-    /// Stable key used for per-feature policy.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Summary => "summary",
-            Self::Ask => "ask",
-            Self::Triage => "triage",
-            Self::PlainEnglishSearch => "plain_english_search",
-            Self::DraftAssist => "draft_assist",
-        }
-    }
-}
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum AiInputId {

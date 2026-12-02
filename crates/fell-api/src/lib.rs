@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai;
 pub mod blobs;
 mod error;
 pub mod mailbox;

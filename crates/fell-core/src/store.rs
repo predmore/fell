@@ -734,6 +734,7 @@ impl Store {
         // Limit the space SQLite retains after resetting the WAL.
         conn.pragma_update(None, "journal_size_limit", WAL_BUDGET_BYTES as i64)?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::ai_policy::SCHEMA)?;
         conn.execute_batch(correspondents::QUEUE)?;
         ensure_message_columns(&conn)?;
         ensure_compose_columns(&conn)?;
