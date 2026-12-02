@@ -37,11 +37,9 @@ mod copy;
 pub(crate) use copy::{COPY_SLOT_PX, CopyColors, CopyTarget, OnCopy};
 mod header;
 pub(crate) use header::{HeaderField, HeaderPart, header_line};
-mod object;
 mod snapshot;
 mod text_motion;
 use block::{Block, CornerEdges};
-pub(super) use object::visual_object;
 pub(super) use snapshot::SnapshotLayout;
 
 /// How a leaf joins the text copied before it.
@@ -3030,10 +3028,16 @@ pub(super) fn register_link(
 enum RegionKind {
     Message(SharedString),
     HeaderRow,
-    NonText,
+    NonText(Option<ImageStop>),
     /// A person or the subject, which a button beside it copies whole:
     /// the row's key, what it copies, and the fill the button covers.
     Copy(SharedString, CopyTarget, u32),
+}
+
+struct ImageStop {
+    id: ElementId,
+    alt: SharedString,
+    ctx: TextCtx,
 }
 
 pub(crate) struct Region {
@@ -3076,7 +3080,25 @@ pub(crate) fn join_header_text(child: AnyElement) -> AnyElement {
 /// Mark the occupied space between text leaves without registering text.
 pub(super) fn non_text(child: AnyElement) -> AnyElement {
     Region {
-        kind: RegionKind::NonText,
+        kind: RegionKind::NonText(None),
+        child,
+    }
+    .into_any_element()
+}
+
+/// An image keeps its mouse geometry and is one keyboard stop.
+pub(super) fn visual_object(
+    source: usize,
+    alt: &str,
+    ctx: TextCtx,
+    child: AnyElement,
+) -> AnyElement {
+    Region {
+        kind: RegionKind::NonText(Some(ImageStop {
+            id: ElementId::NamedInteger("reader-image".into(), source as u64),
+            alt: alt.to_owned().into(),
+            ctx,
+        })),
         child,
     }
     .into_any_element()
@@ -3095,7 +3117,10 @@ impl Element for Region {
     type PrepaintState = Option<Range<usize>>;
 
     fn id(&self) -> Option<ElementId> {
-        None
+        match &self.kind {
+            RegionKind::NonText(Some(image)) => Some(image.id.clone()),
+            _ => None,
+        }
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -3114,7 +3139,7 @@ impl Element for Region {
 
     fn prepaint(
         &mut self,
-        _: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
@@ -3148,14 +3173,34 @@ impl Element for Region {
                     );
                 }
             }
-            (RegionKind::NonText, Some(state)) => {
-                let bounds = bounds.intersect(&window.content_mask().bounds);
-                if !bounds.is_empty() {
+            (RegionKind::NonText(image), Some(state)) => {
+                let visible = bounds.intersect(&window.content_mask().bounds);
+                if !visible.is_empty() {
                     let mut state = state.0.borrow_mut();
                     let next_leaf = state.leaves.len();
-                    state.non_text.push(NonText { bounds, next_leaf });
+                    state.non_text.push(NonText {
+                        bounds: visible,
+                        next_leaf,
+                    });
                 }
+                let image = id.zip(image.as_ref()).filter(|_| !bounds.is_empty());
+                let leaf = image.and_then(|(id, image)| {
+                    register(id, || LeafParts {
+                        // One addressable character, whatever the length of the alt text.
+                        text: "\u{fffc}".into(),
+                        ctx: TextCtx {
+                            omit_from_quote: true,
+                            ..image.ctx
+                        },
+                        skip: Vec::new(),
+                        bounds,
+                        hitbox: None,
+                        line_height: bounds.size.height,
+                        lines: Lines::Object(image.alt.clone()),
+                    })
+                });
                 child.prepaint(window, cx);
+                return leaf.map(|at| at..at + 1);
             }
             (_, None) => {
                 child.prepaint(window, cx);
@@ -3168,14 +3213,29 @@ impl Element for Region {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         leaves: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
         self.child.paint(window, cx);
-        if let Some(leaves) = leaves {
+        let Some(leaves) = leaves else {
+            return;
+        };
+        if matches!(self.kind, RegionKind::NonText(_)) {
+            if let Some(highlight) = Highlight::for_leaf(Some(leaves.start), px(0.)) {
+                let (color, alpha) = highlight
+                    .head
+                    .as_ref()
+                    .map_or((highlight.color, highlight.alpha()), |&(_, _, alpha)| {
+                        (highlight.head_color, alpha)
+                    });
+                let mut color = gpui::Hsla::from(gpui::rgb(color));
+                color.a *= alpha;
+                window.paint_quad(gpui::outline(bounds, color, gpui::BorderStyle::Solid));
+            }
+        } else {
             ACTIVE.with_borrow(|active| {
                 if let Some((selection, _)) = active.as_ref() {
                     selection
