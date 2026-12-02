@@ -919,6 +919,13 @@ fn a_confirmed_bridge_send_keeps_its_local_copy_if_sent_vanishes_during_drafts_c
 
         let outgoing = hub
             .with_session("draft-test", |session| {
+                assert!(
+                    session
+                        .prepare_send()
+                        .unwrap_err()
+                        .contains("on screen before send")
+                );
+                session.mark_seen();
                 let outgoing = session.prepare_send().unwrap();
                 session.begin_send(&outgoing.message_id).unwrap();
                 outgoing
