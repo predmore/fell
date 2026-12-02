@@ -7123,8 +7123,12 @@ fn safe_doc(doc: &StyledDoc) -> StyledDoc {
                 level: *level,
                 inlines: inlines(items),
             },
-            BlockBody::Paragraph { inlines: items } => BlockBody::Paragraph {
+            BlockBody::Paragraph {
+                inlines: items,
+                break_rows,
+            } => BlockBody::Paragraph {
                 inlines: inlines(items),
+                break_rows: break_rows.clone(),
             },
             BlockBody::List {
                 ordered,
@@ -7349,13 +7353,23 @@ fn render_block_with_source(
                 .text_size(px(paint.text_px * if *level <= 1 { 1.75 } else { 1.375 }))
                 .child(render_inlines(inlines, links, colors)),
         ),
-        BlockBody::Paragraph { inlines } => {
+        BlockBody::Paragraph {
+            inlines,
+            break_rows,
+        } => {
             let mut starts = source
                 .into_iter()
-                .flat_map(|source| source.paragraph_lines());
-            let mut with_row = |row| match source {
-                Some(source) => source.clickable(row, starts.next()),
-                None => row,
+                .flat_map(|source| source.paragraph_lines(break_rows));
+            let height = (!break_rows.is_empty())
+                .then_some(paint.list_line_height)
+                .flatten();
+            let mut with_row = |row: gpui::Div| {
+                let row =
+                    row.when_some(height, |row, height| row.line_height(height).min_h(height));
+                match source {
+                    Some(source) => source.clickable(row, starts.next()),
+                    None => row,
+                }
             };
             if let Some(lines) = plain_lines(inlines) {
                 // Plain text wraps at the window's edge, one line per break.
@@ -7369,10 +7383,12 @@ fn render_block_with_source(
                         };
                         column.child(with_row(div().w_full().child(line)))
                     })
-            } else if let Some(lines) = split_hard_breaks(inlines) {
-                lines.iter().fold(div().flex().flex_col(), |column, line| {
-                    column.child(with_row(render_inlines(line, links, colors)))
-                })
+            } else if let Some(lines) = split_hard_breaks(inlines, links, colors) {
+                lines
+                    .into_iter()
+                    .fold(div().flex().flex_col(), |column, line| {
+                        column.child(with_row(inline_row(line, colors)))
+                    })
             } else {
                 clickable(div().child(render_inlines(inlines, links, colors)))
             }
@@ -7466,15 +7482,17 @@ fn styled_list_item(
 /// Split an explicit break while retaining inline styling on both sides.
 fn split_hard_breaks(
     inlines: &[fell_core::compose::Inline],
-) -> Option<Vec<Vec<fell_core::compose::Inline>>> {
+    links: Links,
+    colors: Palette,
+) -> Option<Vec<Pieces>> {
     use fell_core::compose::Inline;
     if !inlines.iter().any(Inline::has_line_break) {
         return None;
     }
-    let mut rows = vec![Vec::new()];
+    let mut rows = vec![Pieces::default()];
     for inline in inlines {
         if matches!(inline, Inline::LineBreak) {
-            rows.push(Vec::new());
+            rows.push(Pieces::default());
             continue;
         }
         if let Inline::Link { text, href } = inline
@@ -7482,33 +7500,48 @@ fn split_hard_breaks(
         {
             for (index, label) in text.split('\n').enumerate() {
                 if index > 0 {
-                    rows.push(Vec::new());
+                    rows.push(Pieces::default());
                 }
-                rows.last_mut().unwrap().push(Inline::Link {
-                    text: label.to_owned(),
-                    href: href.clone(),
-                });
+                rows.last_mut().unwrap().push(Piece::Link(label.to_owned()));
+            }
+            if let Some(target) = shown_target(text, href, links) {
+                rows.last_mut().unwrap().note(target, colors.muted);
             }
             continue;
         }
         if let Inline::Em(inner) | Inline::Strong(inner) = inline
-            && let Some(children) = split_hard_breaks(inner)
+            && let Some(children) = split_hard_breaks(inner, links, colors)
         {
             for (index, child) in children.into_iter().enumerate() {
                 if index > 0 {
-                    rows.push(Vec::new());
+                    rows.push(Pieces::default());
                 }
+                let child = inline_row(child, colors);
                 let wrapped = match inline {
-                    Inline::Em(_) => Inline::Em(child),
-                    _ => Inline::Strong(child),
+                    Inline::Em(_) => div().italic().child(child),
+                    _ => div().font_weight(colors.strong()).child(child),
                 };
-                rows.last_mut().unwrap().push(wrapped);
+                rows.last_mut().unwrap().drawn(wrapped);
             }
         } else {
-            rows.last_mut().unwrap().push(inline.clone());
+            push_inline_piece(rows.last_mut().unwrap(), inline, links, colors);
         }
     }
     Some(rows)
+}
+
+#[cfg(test)]
+#[test]
+fn a_multiline_link_warns_once_based_on_its_whole_label() {
+    let inlines = [fell_core::compose::Inline::Link {
+        text: "example.com\nread more".into(),
+        href: "https://other.example/page".into(),
+    }];
+    let rows = split_hard_breaks(&inlines, Links::Label, palette(ThemeKind::Dark)).unwrap();
+    assert!(matches!(rows[0].0.as_slice(), [Piece::Link(_)]));
+    assert!(
+        matches!(rows[1].0.as_slice(), [_, Piece::Span { text, .. }] if text == "(other.example)")
+    );
 }
 
 fn quote_surface(colors: Palette) -> gpui::Div {
@@ -7601,45 +7634,58 @@ fn render_inlines(
     links: Links,
     colors: Palette,
 ) -> gpui::Div {
-    inline_pieces(inlines, links, colors).into_row(div().flex().flex_row().flex_wrap(), colors)
+    inline_row(inline_pieces(inlines, links, colors), colors)
+}
+
+fn inline_row(pieces: Pieces, colors: Palette) -> gpui::Div {
+    pieces.into_row(div().flex().flex_row().flex_wrap(), colors)
 }
 
 fn inline_pieces(inlines: &[fell_core::compose::Inline], links: Links, colors: Palette) -> Pieces {
     let mut pieces = Pieces::default();
     for inline in inlines {
-        match inline {
-            fell_core::compose::Inline::Text(text) => {
-                pieces.text(text, Piece::Words);
-            }
-            fell_core::compose::Inline::LineBreak => pieces.drawn(div().w_full().h_0().flex_none()),
-            fell_core::compose::Inline::Strong(inner) => pieces.drawn(
-                div()
-                    .font_weight(colors.strong())
-                    .child(render_inlines(inner, links, colors)),
-            ),
-            fell_core::compose::Inline::Em(inner) => {
-                pieces.drawn(div().italic().child(render_inlines(inner, links, colors)));
-            }
-            fell_core::compose::Inline::Code(text) => pieces.drawn(
-                div()
-                    .font_family("monospace")
-                    .bg(rgb(colors.code))
-                    .px_1()
-                    .rounded_sm()
-                    .child(text.clone()),
-            ),
-            fell_core::compose::Inline::Link { text, href } => {
-                pieces.push(Piece::Link(text.clone()));
-                if let Some(target) = shown_target(text, href, links) {
-                    pieces.note(target, colors.muted);
-                }
-            }
-            fell_core::compose::Inline::Image { alt, .. } => {
-                pieces.drawn(div().child(alt.clone()));
-            }
-        }
+        push_inline_piece(&mut pieces, inline, links, colors);
     }
     pieces
+}
+
+fn push_inline_piece(
+    pieces: &mut Pieces,
+    inline: &fell_core::compose::Inline,
+    links: Links,
+    colors: Palette,
+) {
+    match inline {
+        fell_core::compose::Inline::Text(text) => {
+            pieces.text(text, Piece::Words);
+        }
+        fell_core::compose::Inline::LineBreak => pieces.drawn(div().w_full().h_0().flex_none()),
+        fell_core::compose::Inline::Strong(inner) => pieces.drawn(
+            div()
+                .font_weight(colors.strong())
+                .child(render_inlines(inner, links, colors)),
+        ),
+        fell_core::compose::Inline::Em(inner) => {
+            pieces.drawn(div().italic().child(render_inlines(inner, links, colors)));
+        }
+        fell_core::compose::Inline::Code(text) => pieces.drawn(
+            div()
+                .font_family("monospace")
+                .bg(rgb(colors.code))
+                .px_1()
+                .rounded_sm()
+                .child(text.clone()),
+        ),
+        fell_core::compose::Inline::Link { text, href } => {
+            pieces.push(Piece::Link(text.clone()));
+            if let Some(target) = shown_target(text, href, links) {
+                pieces.note(target, colors.muted);
+            }
+        }
+        fell_core::compose::Inline::Image { alt, .. } => {
+            pieces.drawn(div().child(alt.clone()));
+        }
+    }
 }
 
 fn image_block(alt: &str, src: &str, folder: &Path, colors: Palette) -> gpui::Div {
@@ -10337,7 +10383,7 @@ mod tests {
             }
             let doc = fell_core::compose::markdown_to_doc(line);
             for block in &doc.blocks {
-                if let super::BlockBody::Paragraph { inlines } = &block.body {
+                if let super::BlockBody::Paragraph { inlines, .. } = &block.body {
                     check(&super::inline_pieces(inlines, Links::Target, colors), line);
                 }
             }
@@ -10597,7 +10643,7 @@ mod tests {
             assert_eq!(shown(&line, false, Urls::Fold(Links::Label)), expected);
             assert_eq!(shown(&line, true, Urls::Source), line);
             let doc = markdown_to_doc(&line);
-            let super::BlockBody::Paragraph { inlines } = &doc.blocks[0].body else {
+            let super::BlockBody::Paragraph { inlines, .. } = &doc.blocks[0].body else {
                 panic!("expected a paragraph");
             };
             let styled: String = inline_pieces(inlines, Links::Label, colors)
@@ -11729,7 +11775,7 @@ Original detail
             "Pay \u{202e}eciovni\u{202c} [here\u{200b}](https://example.com)\nnow\n",
         );
         let safe = super::safe_doc(&doc);
-        let fell_core::compose::BlockBody::Paragraph { inlines } = &safe.blocks[0].body else {
+        let fell_core::compose::BlockBody::Paragraph { inlines, .. } = &safe.blocks[0].body else {
             panic!("{safe:?}");
         };
         let text: String = inlines

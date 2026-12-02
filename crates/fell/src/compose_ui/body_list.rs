@@ -133,7 +133,7 @@ impl JoinedRows {
 }
 
 fn soft_paragraph(body: &BlockBody) -> bool {
-    matches!(body, BlockBody::Paragraph { inlines }
+    matches!(body, BlockBody::Paragraph { inlines, .. }
         if !inlines.iter().any(fell_core::compose::Inline::has_line_break))
 }
 
@@ -243,12 +243,13 @@ impl<'a> StyledSource<'a> {
         }
     }
 
-    pub(super) fn paragraph_lines(self) -> impl Iterator<Item = &'a StyledLine<'a>> {
-        self.lines.iter().enumerate().filter_map(|(index, line)| {
-            (index == 0
-                || fell_core::compose::hard_break_prefix(self.lines[index - 1].text).is_some())
-            .then_some(line)
-        })
+    pub(super) fn paragraph_lines(
+        self,
+        break_rows: &'a [usize],
+    ) -> impl Iterator<Item = &'a StyledLine<'a>> {
+        std::iter::once(0)
+            .chain(break_rows.iter().copied())
+            .filter_map(move |row| self.lines.get(row))
     }
 }
 
@@ -1138,14 +1139,14 @@ mod tests {
         let initial = "Hello **draft**.\n\nKeep this paragraph.\n\nLast.\n";
         let edited = "Hi **ready**.\n\nKeep this paragraph.\n\nLast.\n";
         let mut document = Document::new(initial.into());
-        let BlockBody::Paragraph { inlines } = &document.doc.blocks[1].body else {
+        let BlockBody::Paragraph { inlines, .. } = &document.doc.blocks[1].body else {
             panic!("expected paragraph");
         };
         let stable = inlines.as_ptr();
 
         document.update(edited.into(), 0, "Hi **ready**.");
 
-        let BlockBody::Paragraph { inlines } = &document.doc.blocks[1].body else {
+        let BlockBody::Paragraph { inlines, .. } = &document.doc.blocks[1].body else {
             panic!("expected paragraph");
         };
         assert_eq!(inlines.as_ptr(), stable);
@@ -1320,6 +1321,37 @@ mod tests {
             &[],
             &["compose-styled-source-0", "compose-styled-source-1"],
         );
+    }
+
+    #[test]
+    fn inactive_hard_breaks_skip_code_spans_when_mapping_to_source() {
+        assert_parsed_rendering_matches_main(
+            "> > `code\\\n> > continuation` **first\\\n> > second**\n",
+            0,
+            None,
+            &[],
+            &["compose-styled-source-0", "compose-styled-source-2"],
+        );
+    }
+
+    #[test]
+    fn editing_an_explicit_hard_break_keeps_the_next_block_steady() {
+        let (_root, folder, hub) = compose_review_fixture("First\\\nSecond\n\nAfter\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let mut compose = ComposeView::new(hub, "draft", folder, cx);
+            compose.editor.row = 3;
+            compose
+        });
+        let position = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |compose, _| bounds_for_row(compose, 3).top())
+        };
+        let inactive = position(cx);
+        cx.simulate_keystrokes("g g");
+        view.read_with(cx, |compose, _| assert_eq!(compose.editor.row, 0));
+        assert_eq!(position(cx), inactive);
+        cx.simulate_keystrokes("shift-g->G");
+        assert_eq!(position(cx), inactive);
     }
 
     #[test]

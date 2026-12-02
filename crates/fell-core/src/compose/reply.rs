@@ -176,7 +176,7 @@ fn count_excerpt_lines(blocks: &[Block]) -> usize {
         .map(|block| match &block.body {
             BlockBody::Quote { blocks } => count_excerpt_lines(blocks),
             BlockBody::Code { text } => lines(text),
-            BlockBody::Paragraph { inlines } => inlines
+            BlockBody::Paragraph { inlines, .. } => inlines
                 .iter()
                 .map(|inline| match inline {
                     Inline::Text(text) => lines(text),

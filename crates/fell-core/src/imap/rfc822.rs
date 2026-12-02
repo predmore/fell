@@ -1500,6 +1500,33 @@ mod tests {
     }
 
     #[test]
+    fn html_only_draft_breaks_survive_saving_again() {
+        let identity = crate::Identity {
+            address: "me@example.test".into(),
+            name: "Me".into(),
+            signature: None,
+        };
+        let raw = concat!(
+            "From: me@example.test\r\nContent-Type: text/html\r\n\r\n",
+            "<p>First<br><strong>second</strong><br>Third<br></p>",
+        );
+        let imported = parse_draft(
+            &AccountId("fixture".into()),
+            &[identity],
+            "imported",
+            raw.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(imported.body, "First\\\n**second**\\\nThird");
+        let (_, outgoing) = crate::compose::server_draft_payload(&imported, &[]);
+        assert!(
+            outgoing
+                .html
+                .contains("First<br><strong>second</strong><br>Third")
+        );
+    }
+
+    #[test]
     fn dates_allow_one_day_of_clock_skew() {
         let now = 1_707_519_600;
         let latest = now + 86_400;

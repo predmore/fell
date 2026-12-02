@@ -547,7 +547,7 @@ mod tests {
         let text = rich("<p>Wow!<a href=\"https://example.com/i.png\">the chart</a></p>");
         assert_eq!(text, "Wow\\![the chart](https://example.com/i.png)");
         let doc = markdown_to_doc(&text);
-        let BlockBody::Paragraph { inlines } = &doc.blocks[0].body else {
+        let BlockBody::Paragraph { inlines, .. } = &doc.blocks[0].body else {
             panic!("{doc:?}");
         };
         assert!(
