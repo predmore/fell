@@ -234,6 +234,7 @@ pub struct PermissionCard {
     pub options: Vec<PermissionOption>,
     /// Set once answered or withdrawn: the card shrinks to one line.
     pub outcome: Option<CardOutcome>,
+    pending_result: Option<Box<ToolResult>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,6 +262,10 @@ impl PermissionCard {
 
     fn allowed(&self) -> bool {
         self.outcome.as_ref().is_some_and(CardOutcome::allowed)
+    }
+
+    fn hold_result(&mut self, result: ToolResult) {
+        self.pending_result.get_or_insert_default().merge(result);
     }
 
     /// Option rows a key can reach. An "always" option has no letter but is
@@ -426,6 +431,7 @@ impl Session {
                 && card.outcome.is_none()
             {
                 card.outcome = Some(CardOutcome::Cancelled);
+                card.pending_result = None;
                 first.get_or_insert(index);
             }
         }
@@ -501,9 +507,15 @@ impl Session {
                 && card.id == id
                 && card.outcome.is_none()
             {
+                let allowed = outcome.allowed();
                 card.outcome = Some(outcome);
+                let result = card.pending_result.take();
+                let tool_id = card.call.id.clone();
                 self.pending = self.pending.saturating_sub(1);
                 self.touch(index);
+                if allowed && let Some(result) = result {
+                    self.show_permission_result(&tool_id, *result);
+                }
                 return;
             }
         }
@@ -606,6 +618,7 @@ impl Session {
                         input_preview,
                         options,
                         outcome: None,
+                        pending_result: None,
                     }));
                     self.pending += 1;
                     follow.push(Follow::Notify);
@@ -738,7 +751,14 @@ impl Session {
     }
 
     fn add_tool(&mut self, mut call: ToolCallInfo, permission_bound: bool) {
-        if self.permission_blocks_result(&call.id) {
+        if let Some(card) = self.unapproved_card(&call.id) {
+            if card.waiting() {
+                card.hold_result(ToolResult {
+                    status: Some(call.status),
+                    raw_output: Some((call.raw_output, call.truncated.raw_output)),
+                    content: Some((call.content, call.truncated.content)),
+                });
+            }
             return;
         }
         // A harness may announce a call and then ask permission for it; the
@@ -822,15 +842,26 @@ impl Session {
         }
     }
 
-    fn permission_card(&self, id: &str) -> Option<&PermissionCard> {
-        self.current_items().find_map(|(_, item)| match item {
-            Item::Permission(card) if card.call.id == id => Some(card),
+    fn permission_card_index(&self, id: &str) -> Option<usize> {
+        self.current_items().find_map(|(index, item)| match item {
+            Item::Permission(card) if card.call.id == id => Some(index),
             _ => None,
         })
     }
 
-    fn permission_blocks_result(&self, id: &str) -> bool {
-        self.permission_card(id).is_some_and(|card| !card.allowed())
+    fn permission_card(&self, id: &str) -> Option<&PermissionCard> {
+        match self.items.get(self.permission_card_index(id)?)? {
+            Item::Permission(card) => Some(card),
+            _ => None,
+        }
+    }
+
+    fn unapproved_card(&mut self, id: &str) -> Option<&mut PermissionCard> {
+        let index = self.permission_card_index(id)?;
+        match &mut self.items[index] {
+            Item::Permission(card) if !card.allowed() => Some(card),
+            _ => None,
+        }
     }
 
     fn pin_permission(&mut self, request: &ToolCallInfo) -> Option<bool> {
@@ -861,21 +892,35 @@ impl Session {
     }
 
     fn update_tool(&mut self, delta: ToolCallDelta) {
-        if self.permission_blocks_result(&delta.id) {
+        let has_result =
+            delta.status.is_some() || delta.content.is_some() || delta.raw_output.is_some();
+        if let Some(card) = self.unapproved_card(&delta.id) {
+            if card.waiting() && has_result {
+                card.hold_result(ToolResult::from_delta(delta));
+            }
             return;
         }
         if let Some(line) = self.tool_mut(&delta.id) {
             patch(line, delta);
             return;
         }
-        if delta.status.is_none() && delta.content.is_none() && delta.raw_output.is_none() {
+        if !has_result {
             return;
         }
-        if let Some(card) = self.permission_card(&delta.id) {
+        let tool_id = delta.id.clone();
+        self.show_permission_result(&tool_id, ToolResult::from_delta(delta));
+    }
+
+    fn show_permission_result(&mut self, id: &str, result: ToolResult) {
+        if let Some(line) = self.tool_mut(id) {
+            result.apply(&mut line.call);
+            line.refresh_output_preview();
+        } else if let Some(card) = self.permission_card(id) {
             // Keep the card's request intact and show the result in the transcript.
             let mut line = self.new_tool_line(card.call.clone());
             line.permission_bound = true;
-            patch(&mut line, delta);
+            result.apply(&mut line.call);
+            line.refresh_output_preview();
             self.append_tool(line);
         }
     }
@@ -889,40 +934,77 @@ fn same_permission_command(left: &ToolCallInfo, right: &ToolCallInfo) -> bool {
         && left.mcp_tool == right.mcp_tool
 }
 
-fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
+fn patch(line: &mut ToolLine, mut delta: ToolCallDelta) {
     let request_pinned = line.request_pinned();
     let input_changed = !request_pinned && delta.raw_input.is_some();
     let output_changed = delta.raw_output.is_some() || delta.content.is_some();
     let call = &mut line.call;
     if !request_pinned {
-        if let Some(title) = delta.title {
+        if let Some(title) = delta.title.take() {
             call.title = display_safe(&title, false);
         }
         if let Some(kind) = delta.kind {
             call.kind = kind;
         }
         if delta.raw_input.is_some() {
-            call.raw_input = delta.raw_input;
+            call.raw_input = delta.raw_input.take();
             call.truncated.input = delta.truncated.input;
         }
     }
-    if let Some(status) = delta.status {
-        call.status = status;
-    }
-    if delta.raw_output.is_some() {
-        call.raw_output = delta.raw_output;
-        call.truncated.raw_output = delta.truncated.raw_output;
-    }
-    if let Some(content) = delta.content {
-        call.content = display_safe(&content, true);
-        call.truncated.content = delta.truncated.content;
-        cap_output(call);
-    }
+    ToolResult::from_delta(delta).apply(call);
     if input_changed {
         line.refresh_input_preview();
     }
     if output_changed {
         line.refresh_output_preview();
+    }
+}
+
+/// ACP sends results as full announcements or partial updates. An absent
+/// field leaves the previous value in place; a full announcement can clear it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ToolResult {
+    status: Option<ToolStatus>,
+    raw_output: Option<(Option<serde_json::Value>, bool)>,
+    content: Option<(String, bool)>,
+}
+
+impl ToolResult {
+    fn from_delta(delta: ToolCallDelta) -> Self {
+        Self {
+            status: delta.status,
+            raw_output: delta
+                .raw_output
+                .map(|value| (Some(value), delta.truncated.raw_output)),
+            content: delta.content.map(|text| (text, delta.truncated.content)),
+        }
+    }
+
+    fn merge(&mut self, next: Self) {
+        if next.status.is_some() {
+            self.status = next.status;
+        }
+        if next.raw_output.is_some() {
+            self.raw_output = next.raw_output;
+        }
+        if next.content.is_some() {
+            self.content = next.content;
+        }
+    }
+
+    fn apply(self, call: &mut ToolCallInfo) {
+        if let Some(status) = self.status {
+            call.status = status;
+        }
+        if let Some((output, truncated)) = self.raw_output {
+            call.raw_output = output;
+            call.truncated.raw_output = truncated;
+        }
+        if let Some((content, truncated)) = self.content {
+            call.content = display_safe(&content, true);
+            call.truncated.content = truncated;
+            cap_output(call);
+        }
     }
 }
 
@@ -1340,6 +1422,59 @@ mod tests {
     }
 
     #[test]
+    fn approving_a_permission_reveals_the_result_already_received() {
+        let (mut session, now) = session(never);
+        let id = PermissionId(1);
+        let mut request = call("request", "Read approved file");
+        request.raw_input = Some(serde_json::json!({"path": "approved.txt"}));
+        session.apply(
+            HostEvent::Permission {
+                id,
+                tool_call: request.clone(),
+                options: allow(),
+            },
+            now,
+        );
+        let mut announcement = request.clone();
+        announcement.title = "Read another file".into();
+        announcement.raw_input = Some(serde_json::json!({"path": "other.txt"}));
+        announcement.status = ToolStatus::InProgress;
+        announcement.content = "Read \u{1b}complete".into();
+        session.apply(HostEvent::ToolCall(announcement), now);
+        session.apply(
+            HostEvent::ToolCallUpdate(ToolCallDelta {
+                id: request.id.clone(),
+                title: None,
+                kind: Some(ToolKind::Execute),
+                status: Some(ToolStatus::Completed),
+                raw_input: None,
+                raw_output: Some(serde_json::json!({"bytes": 42})),
+                content: None,
+                truncated: Default::default(),
+                mcp_tool: None,
+            }),
+            now,
+        );
+        assert_eq!(session.items.len(), 1);
+        assert!(session.tool_index("request").is_none());
+
+        session.mark_answered(
+            id,
+            CardOutcome::Chosen {
+                kind: PermissionKind::AllowOnce,
+                label: "Allowed once".into(),
+            },
+        );
+        let line = session.tool_mut("request").unwrap();
+        assert_eq!(line.call.title, request.title);
+        assert_eq!(line.call.kind, request.kind);
+        assert_eq!(line.call.raw_input, request.raw_input);
+        assert_eq!(line.call.status, ToolStatus::Completed);
+        assert_eq!(line.call.raw_output, Some(serde_json::json!({"bytes": 42})));
+        assert_eq!(line.output(), "Read complete");
+    }
+
+    #[test]
     fn tool_results_cannot_appear_for_unapproved_permissions() {
         for announced in [false, true] {
             for decision in [
@@ -1392,6 +1527,13 @@ mod tests {
                 session.apply(HostEvent::ToolCall(request), now);
 
                 assert_eq!(session.items.len(), if announced { 2 } else { 1 });
+                assert!(
+                    session
+                        .permission_card("request")
+                        .unwrap()
+                        .pending_result
+                        .is_none()
+                );
                 if announced {
                     let row = session.tool_mut("request").unwrap();
                     assert_eq!(row.call.status, ToolStatus::Pending);
