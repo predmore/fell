@@ -255,7 +255,16 @@ impl Queued {
         }
         self.text.push_str(text);
         for chip in chips {
-            if !self.chips.contains(&chip) {
+            let previous = self
+                .chips
+                .iter_mut()
+                .find(|previous| match (&**previous, &chip) {
+                    (Chip::Draft { id: before, .. }, Chip::Draft { id, .. }) => before == id,
+                    (before, next) => before == next,
+                });
+            if let Some(previous) = previous {
+                *previous = chip;
+            } else {
                 self.chips.push(chip);
             }
         }

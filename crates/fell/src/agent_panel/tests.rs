@@ -996,11 +996,16 @@ fn up_on_the_queue_drops_a_pending_send_now_and_shows_every_chip() {
         id: id.into(),
         subject: id.into(),
     };
-    let draft = Chip::Draft {
+    let draft = |subject: &str| Chip::Draft {
         id: "d1".into(),
-        subject: "Quarterly notes".into(),
+        subject: subject.into(),
     };
-    for next in [chip("t1"), draft.clone(), chip("t2")] {
+    for next in [
+        chip("t1"),
+        draft("Draft notes"),
+        chip("t2"),
+        draft("Quarterly notes"),
+    ] {
         let context = Context {
             chip: Some(next),
             ..Context::default()
@@ -1017,6 +1022,6 @@ fn up_on_the_queue_drops_a_pending_send_now_and_shows_every_chip() {
     );
     assert_eq!(
         panel.chips(&Context::default()),
-        [chip("t1"), draft, chip("t2")]
+        [chip("t1"), draft("Quarterly notes"), chip("t2")]
     );
 }

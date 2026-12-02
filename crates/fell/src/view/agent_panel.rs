@@ -394,7 +394,8 @@ impl Inbox {
     /// the open draft on this account, otherwise the open conversation.
     fn agent_context(&self, cx: &App) -> PanelContext {
         let session = &self.session;
-        let selection = if let Some(rows) = session.visual_rows() {
+        let visual = session.visual_rows();
+        let selection = if let Some(rows) = visual {
             Some(Chip::Threads {
                 ids: rows.iter().map(|row| row.id.clone()).collect(),
                 subjects: rows.iter().map(|row| row.subject.clone()).collect(),
@@ -412,13 +413,17 @@ impl Inbox {
         } else {
             None
         };
+        let selection_at = if visual.is_some() {
+            session.agent_visual_at
+        } else {
+            session.agent_marks_at
+        };
         let draft = cx
             .try_global::<crate::draft_host::AgentDrafts>()
             .and_then(|drafts| drafts.0.shown_context())
             .filter(|(_, account, _, shown_at)| {
                 *account == self.account_id
-                    && (selection.is_none()
-                        || session.agent_selection_at.is_none_or(|at| at <= *shown_at))
+                    && (selection.is_none() || selection_at.is_none_or(|at| at <= *shown_at))
             })
             .map(|(id, _, subject, _)| Chip::Draft { id, subject });
         let chip = if draft.is_some() || selection.is_some() {

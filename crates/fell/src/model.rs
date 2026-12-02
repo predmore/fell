@@ -542,8 +542,9 @@ pub struct Session {
     pub anchor_id: Option<String>,
     /// Marked row IDs and their subjects, including marks outside the loaded page.
     pub picked: HashMap<String, String>,
-    /// When the user last marked threads or changed a visual list range.
-    pub agent_selection_at: Option<Instant>,
+    /// Recency of the two list selections the agent panel can use.
+    pub agent_marks_at: Option<Instant>,
+    pub agent_visual_at: Option<Instant>,
     pub visual: bool,
     pub pane: Pane,
     pub full_width: bool,
@@ -685,7 +686,8 @@ impl Session {
             cursor_id: None,
             anchor_id: None,
             picked: HashMap::new(),
-            agent_selection_at: None,
+            agent_marks_at: None,
+            agent_visual_at: None,
             visual: false,
             pane: Pane::List,
             full_width: false,
@@ -2379,7 +2381,7 @@ impl Session {
         let was_visual = self.visual;
         let mut step = apply(self);
         if self.visual && (!was_visual || self.cursor_id != before.1) {
-            self.agent_selection_at = Some(Instant::now());
+            self.agent_visual_at = Some(Instant::now());
         }
         if before != (self.pane, self.cursor_id.clone(), self.folder.clone()) {
             self.cancel_read_delay();
@@ -3957,10 +3959,10 @@ impl Session {
                 self.count.clear();
                 if let Some(id) = self.cursor_id.clone() {
                     if self.picked.remove(&id).is_some() {
-                        self.agent_selection_at = Some(Instant::now());
+                        self.agent_marks_at = Some(Instant::now());
                     } else if let Some(row) = self.cursor_thread() {
                         self.picked.insert(id, row.subject.clone());
-                        self.agent_selection_at = Some(Instant::now());
+                        self.agent_marks_at = Some(Instant::now());
                     }
                 }
             }
