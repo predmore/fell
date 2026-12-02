@@ -5,8 +5,8 @@ use fell_core::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    MAX_TOOL_TEXT_BYTES, Session, TaskScope, Tool, ToolScope, object_schema, optional_bool, optional_i64,
-    optional_string, prop, require_string, store_error, untrusted,
+    MAX_TOOL_TEXT_BYTES, Session, TaskScope, Tool, ToolScope, object_schema, optional_bool,
+    optional_i64, optional_string, prop, require_string, store_error, untrusted,
 };
 
 pub(super) fn tool() -> Tool {

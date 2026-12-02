@@ -216,8 +216,9 @@ to fill the related-item limit, skipping empty or quote-only text.
 The read scope includes `get_thread_context`. Pass a thread ID and an
 optional body budget (12,000 by default, up to 32,000). Set
 `include_related` to false to read only the thread. `related_limit`
-defaults to eight earlier items and caps at twenty. Text is returned in
-`untrusted_email_content`. Each item has a `citation_key`, a `message_id`,
+defaults to eight earlier items and caps at twenty. Requests from a
+headless task pinned to one thread read only that thread. Text is returned
+in `untrusted_email_content`. Each item has a `citation_key`, a `message_id`,
 and a `thread_id`. Fell caps the serialized response at 256 KiB and counts
 items left out.
 

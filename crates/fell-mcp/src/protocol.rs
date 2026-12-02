@@ -970,18 +970,17 @@ mod tests {
     fn task_thread_context_is_pinned_to_one_thread() {
         let grant = AgentGrant::enabled(true, true, true).with_annotation(true);
         let (mut session, unrelated) = session_with(grant, "bot");
-        let thread = session
-            .store
-            .upsert_message(&message(
-                "a1",
-                "pinnéd@x",
-                "Pinned thread",
-                "task context",
-                "billing",
-            ))
-            .unwrap();
-        session.task_scope = Some(tools::TaskScope::ThreadContext(thread.clone()));
+        let mut pinned = message("a1", "pinnéd@x", "Pinned thread", "task context", "billing");
+        pinned.headers.date_unix = 60;
+        let thread = session.store.upsert_message(&pinned).unwrap();
         init(&mut session);
+        let full = tool_json(&call(
+            &mut session,
+            "get_thread_context",
+            json!({"thread_id": thread.as_str()}),
+        ));
+        assert_eq!(full["items"][1]["message_id"], "root@x");
+        session.task_scope = Some(tools::TaskScope::ThreadContext(thread.clone()));
         assert_eq!(tool_names(&mut session), ["get_thread_context"]);
         let allowed = tool_json(&call(
             &mut session,
@@ -991,12 +990,14 @@ mod tests {
         let alias = allowed["thread_id"].as_str().unwrap();
         assert!(alias.starts_with("fellid:"));
         let reply_to = allowed["items"][0]["message_id"].as_str().unwrap();
-        let by_alias = tool_json(&call(
-            &mut session,
-            "get_thread_context",
-            json!({"thread_id": alias, "reply_to": reply_to}),
-        ));
-        assert_eq!(by_alias, allowed);
+        for args in [
+            json!({"thread_id": alias, "include_related": true, "related_limit": 20}),
+            json!({"thread_id": alias, "reply_to": reply_to, "include_related": true}),
+        ] {
+            let by_alias = tool_json(&call(&mut session, "get_thread_context", args));
+            assert_eq!(by_alias, allowed);
+        }
+        assert_eq!(allowed["items"].as_array().unwrap().len(), 1);
         assert!(
             allowed["items"]
                 .as_array()
