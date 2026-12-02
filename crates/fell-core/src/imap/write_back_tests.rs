@@ -5618,8 +5618,9 @@ fn server_draft_debounce_close_and_sync_deduplicate() {
 }
 
 #[test]
-fn a_reply_draft_keeps_its_quote_when_imported_into_a_fresh_mailbox() {
+fn a_reply_draft_round_trips_with_theme_neutral_html() {
     use crate::compose::{DraftHub, DraftSession, ReplyKind, start_reply};
+    use mail_parser::MessageParser;
 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("mail.db");
@@ -5677,10 +5678,42 @@ fn a_reply_draft_keeps_its_quote_when_imported_into_a_fresh_mailbox() {
     hub.insert(session);
     assert!(hub.show("draft-test"));
     hub.note_shown("draft-test");
-    set_draft_body(&hub, "Ça marche.\n".into());
+    let body = "Ça marche. [Map](https://example.test/map) with `route`.\n\n\
+                > Take the west road.\n\n```\nroute --west\n```\n";
+    set_draft_body(&hub, body.into());
+    let outgoing = hub
+        .with_session("draft-test", |session| {
+            session.mark_seen();
+            session.prepare_send().unwrap()
+        })
+        .unwrap();
     hub.note_hidden("draft-test");
     wait_for_draft(&hub);
     assert_eq!(fx.replay().sent, 1);
+
+    let appended = {
+        let state = fx.server.state.lock().unwrap();
+        let drafts = state
+            .mailboxes
+            .iter()
+            .find(|m| m.name == SERVER_DRAFTS)
+            .unwrap();
+        let [draft] = drafts.messages.as_slice() else {
+            panic!("expected one appended draft");
+        };
+        draft.raw.clone()
+    };
+    let parser = MessageParser::new();
+    let message = parser.parse(&appended).unwrap();
+    let html = message.body_html(0).unwrap();
+    assert!(
+        !html.contains("color:#") && !html.contains("background:"),
+        "{html}"
+    );
+    assert!(html.contains(r#"style="color:inherit;text-decoration:underline">Map</a>"#));
+    assert!(html.contains(r#"border-left:3px solid currentColor">"#));
+    assert!(html.contains("<code>route --west"));
+    assert!(html.contains("<blockquote data-fell-structured-quote>"));
 
     let config = fx.account_config();
     let fresh = Store::open_in_memory().unwrap();
@@ -5694,8 +5727,27 @@ fn a_reply_draft_keeps_its_quote_when_imported_into_a_fresh_mailbox() {
         .import_server_draft(&fresh, &thread.thread_id, "imported-reply")
         .unwrap();
     let imported = fresh.load_compose(&id).unwrap().unwrap();
-    assert_eq!(imported.body, "Ça marche.\n");
+    assert_eq!(imported.body, body);
     assert_eq!(imported.reply, start.parts);
+
+    assert_eq!(
+        message.body_text(0).unwrap().replace("\r\n", "\n"),
+        outgoing.plain
+    );
+    let sent = parser.parse(&outgoing.mime).unwrap();
+    assert_eq!(
+        sent.body_text(0).unwrap().replace("\r\n", "\n"),
+        outgoing.plain.strip_suffix('\n').unwrap(),
+    );
+    let html = sent.body_html(0).unwrap();
+    for rule in [
+        "color:#222",
+        "color:#444",
+        "color:#1a56db",
+        "background:#f6f6f6",
+    ] {
+        assert!(html.contains(rule), "missing {rule} in {html}");
+    }
 }
 
 #[test]
