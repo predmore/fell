@@ -133,7 +133,9 @@ build target clears the account's search selection immediately.
 The legacy import checks up to 128 recent messages per transaction. It
 copies usable vectors into the matching local provider key and saves the
 position with those writes so a restart can continue at the next message.
-The worker can fill any messages the import skips.
+Imported rows retain a `legacy:` prefix in their input hash to identify
+vectors made from the old body text. The worker can fill any messages the
+import skips.
 
 ### Hybrid search
 

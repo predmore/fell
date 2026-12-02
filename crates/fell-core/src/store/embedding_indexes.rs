@@ -313,7 +313,7 @@ mod tests {
         for (message, version) in entries {
             store.conn.execute(
                 "INSERT INTO message_embeddings (account_id, message_id, model, model_version, dims, body_hash, vector)
-                 VALUES ('a', ?1, 'test', ?2, 2, 'legacy', ?3)",
+                 VALUES ('a', ?1, 'test', ?2, 2, 'body-hash', ?3)",
                 params![message.as_str(), version, encode_vector(&[1.0, 0.0])],
             ).unwrap();
         }
@@ -342,7 +342,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .input_hash,
-            "legacy"
+            "legacy:body-hash"
         );
         drop(store);
 

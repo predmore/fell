@@ -11,6 +11,8 @@ const MAX_LEGACY_BATCH: u32 = 128;
 pub struct LegacyEmbeddingImport {
     pub examined: u32,
     pub imported: u32,
+    /// True when this selection has no more legacy import work. Check again
+    /// whenever the selected key changes.
     pub finished: bool,
 }
 
@@ -117,7 +119,8 @@ impl Store {
         {
             let mut insert_message = tx.prepare_cached(
                 "INSERT INTO embedding_index_messages (index_id, account_id, message_id, input_hash)
-                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (index_id, message_id) DO NOTHING",
+                 VALUES (?1, ?2, ?3, 'legacy:' || ?4)
+                 ON CONFLICT (index_id, message_id) DO NOTHING",
             )?;
             let mut insert_passage = tx.prepare_cached(
                 "INSERT INTO embedding_index_passages (index_id, message_id, ordinal, dims, vector)
