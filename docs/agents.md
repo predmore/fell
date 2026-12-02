@@ -9,6 +9,10 @@ Fell does not build its own agent, model loop, or prompt harness. It plugs into 
 3. Harness choice, binary path and auth belong to the harness. Fell stores only which harness to launch and the per-agent mail scopes. Fell never sees or stores model API keys.
 4. The panel is in v1 and gates its release (Jon, 2026-11-30, #17). It is an ACP client plus fell-mcp, with no in-house agent loop. The `AgentHost` trait lives in the UI-free `fell-agent` crate so other front ends can reuse it. The design is under [The agent panel](#the-agent-panel).
 
+MCP search returns the mode it used and a cursor when another page is
+available. Pass both values for the next page. If the ranking mode changes
+while paging, repeat the search without a cursor.
+
 Licensing: ACP's Rust crate (`agent-client-protocol`) is Apache-2.0, so it's fine to depend on. Do not copy GPL code from Zed's agent UI.
 
 ## The agent panel

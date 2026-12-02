@@ -552,7 +552,17 @@ fn search_reads_only_the_promoted_key_and_follows_its_changes() {
     store
         .select_embedding_index(&account, Some(&remote), Some(&local))
         .unwrap();
+    let active_log_tail = || {
+        store.conn.query_row(
+            "SELECT MAX(seq) FROM embedding_index_changes
+             WHERE index_id = (SELECT active_id FROM embedding_index_selection WHERE account_id = ?1)",
+            [account.as_str()],
+            |row| row.get::<_, i64>(0),
+        ).unwrap()
+    };
+    let tail = active_log_tail();
     save(&remote_key, &[vec![1.0, 0.0]]);
+    assert_eq!(active_log_tail(), tail);
     assert_eq!(ids(&search()), ["bill"]);
     assert!(store.promote_embedding_index(&remote_key).unwrap());
     // Only the local query model is available here.

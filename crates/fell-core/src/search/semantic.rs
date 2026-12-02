@@ -9,10 +9,9 @@
 //! plus 4 for a MiniLM row, so about 39 MB at 100k messages). A query is a
 //! brute-force dot product over the rows of one account. The matrix is loaded
 //! once per store, in one read transaction, and then follows the index
-//! through `embedding_changes`: database triggers log legacy and keyed
-//! embedding writes in any process. Each search reads the entries past the
-//! last one it applied and refreshes only from the matrix's own source. A
-//! search that falls further behind reloads the matrix.
+//! through bounded SQLite change logs. Each matrix reads the entries past
+//! the last one it applied in its own log. A search that falls further behind
+//! reloads the matrix.
 //!
 //! Everything here reads. In WAL mode a read never waits for a writer, so
 //! search does not block on the indexer or sync.
@@ -117,10 +116,17 @@ impl Semantic {
     pub(crate) fn ready(&mut self, conn: &Connection, account: &AccountId) -> Option<Ready<'_>> {
         let selection = search_selection(conn, account).ok()?;
         if matches!(selection, SearchSelection::Off) {
-            match &mut self.state {
-                State::Loaded(loaded) => loaded.index = None,
-                State::Warming(_) => self.state = State::Unstarted,
-                _ => {}
+            // Preserve any warm-up for the next enabled search to join.
+            if let State::Loaded(loaded) = &mut self.state
+                && loaded
+                    .index
+                    .as_ref()
+                    .is_some_and(|index| match &index.source {
+                        VectorSource::Legacy(_) => index.account_slot(account.as_str()).is_some(),
+                        VectorSource::Keyed(_, owner) => owner == account,
+                    })
+            {
+                loaded.index = None;
             }
             return None;
         }
@@ -311,13 +317,58 @@ impl VectorSource {
             Self::Keyed(id, account) => [id, &account.0],
         }
     }
+
+    fn log_bounds(&self, conn: &Connection) -> Result<(Option<i64>, Option<i64>)> {
+        // Separate subqueries let SQLite seek to the ends of each log.
+        let bounds = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+        Ok(match self {
+            Self::Legacy(_) => conn
+                .prepare_cached(
+                    "SELECT (SELECT MIN(seq) FROM embedding_changes),
+                        (SELECT MAX(seq) FROM embedding_changes)",
+                )?
+                .query_row([], bounds)?,
+            Self::Keyed(id, _) => conn
+                .prepare_cached(
+                    "SELECT (SELECT MIN(seq) FROM embedding_index_changes WHERE index_id = ?1),
+                        (SELECT MAX(seq) FROM embedding_index_changes WHERE index_id = ?1)",
+                )?
+                .query_row([id], bounds)?,
+        })
+    }
+
+    fn changed_messages(
+        &self,
+        conn: &Connection,
+        seen: i64,
+        last: i64,
+    ) -> Result<Vec<(String, String)>> {
+        let message = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+        let changed = match self {
+            Self::Legacy(_) => conn
+                .prepare_cached(
+                    "SELECT DISTINCT account_id, message_id FROM embedding_changes
+                 WHERE seq > ?1 AND seq <= ?2",
+                )?
+                .query_map(params![seen, last], message)?
+                .collect::<rusqlite::Result<_>>()?,
+            Self::Keyed(id, account) => conn
+                .prepare_cached(
+                    "SELECT DISTINCT ?4, message_id FROM embedding_index_changes
+                 WHERE index_id = ?3 AND seq > ?1 AND seq <= ?2",
+                )?
+                .query_map(params![seen, last, id, account.as_str()], message)?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        Ok(changed)
+    }
 }
 
 /// Every stored vector of one index, as int8 rows.
 pub(crate) struct VectorIndex {
     source: VectorSource,
     dims: usize,
-    /// The last `embedding_changes` entry applied.
+    /// The last change-log entry applied from this source.
     seen: i64,
     /// `rows × dims` codes, row after row.
     codes: Vec<i8>,
@@ -357,11 +408,7 @@ impl VectorIndex {
             accounts: Vec::new(),
             rows: Vec::new(),
         };
-        index.seen = conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM embedding_changes",
-            [],
-            |row| row.get(0),
-        )?;
+        index.seen = index.source.log_bounds(conn)?.1.unwrap_or(0);
         let (count_sql, rows_sql) = match index.source {
             VectorSource::Legacy(_) => (
                 "SELECT COUNT(*) FROM message_embeddings
@@ -441,13 +488,7 @@ impl VectorIndex {
     /// exactly the vectors of the rows it then reads.
     pub(crate) fn refresh(&mut self, conn: &Connection) -> Result<()> {
         let tx = Snapshot::begin(conn)?;
-        let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
-            // Separate subqueries let SQLite seek to the ends of the log.
-            "SELECT (SELECT MIN(seq) FROM embedding_changes),
-                    (SELECT MAX(seq) FROM embedding_changes)",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (first, last) = self.source.log_bounds(conn)?;
         let last = last.unwrap_or(0);
         if last == self.seen {
             return Ok(());
@@ -458,16 +499,7 @@ impl VectorIndex {
             *self = Self::load_from(conn, self.source.clone(), self.dims)?;
             return Ok(());
         }
-        let mut keys = conn.prepare(
-            "SELECT DISTINCT account_id, message_id FROM embedding_changes
-             WHERE seq > ?1 AND seq <= ?2",
-        )?;
-        let changed = keys
-            .query_map(params![self.seen, last], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(keys);
+        let changed = self.source.changed_messages(conn, self.seen, last)?;
         let sql = match self.source {
             VectorSource::Legacy(_) => {
                 "SELECT vector FROM message_embeddings
@@ -694,6 +726,29 @@ fn dot(left: &[i8], right: &[i8]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_off_search_preserves_an_unjoined_warm_up() {
+        let store = crate::Store::open_in_memory().unwrap();
+        let account = AccountId("off".into());
+        store
+            .upsert_account(&crate::Account {
+                id: account.clone(),
+                display_name: "Off".into(),
+                email: "off@example.test".into(),
+                backend_kind: crate::BackendKind::Imap,
+            })
+            .unwrap();
+        store.select_embedding_index(&account, None, None).unwrap();
+        let mut semantic = Semantic::new(EmbedderSource::from_env());
+        semantic.state = State::Warming(std::thread::spawn(|| State::Off));
+
+        assert!(semantic.ready(&store.conn, &account).is_none());
+        let State::Warming(warm_up) = semantic.state else {
+            panic!("keyword search discarded the warm-up");
+        };
+        assert!(matches!(warm_up.join().unwrap(), State::Off));
+    }
 
     fn blob(values: &[f32]) -> Vec<u8> {
         values

@@ -21,20 +21,33 @@ CREATE TABLE IF NOT EXISTS embedding_index_managed (
 
 INSERT OR IGNORE INTO embedding_index_managed (account_id)
 SELECT account_id FROM embedding_index_selection;
+
+CREATE TABLE IF NOT EXISTS embedding_index_changes (
+    index_id INTEGER NOT NULL REFERENCES embedding_index_keys(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (index_id, seq)
+) WITHOUT ROWID;
 "#;
 
 pub(crate) fn ensure_search_log(conn: &Connection) -> Result<()> {
-    // A passage replacement and its parent change commit together. Also log
-    // inactive writes in case a key is reactivated between two searches.
+    // Parent changes and their passage writes commit together. Each key
+    // keeps its own log, even while inactive, for later reactivation.
     for (event, row) in [("INSERT", "new"), ("DELETE", "old")] {
         let keep = crate::embed::CHANGES_KEPT;
         conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS embedding_index_logged_{event}
+            "CREATE TRIGGER IF NOT EXISTS embedding_index_changes_{event}
              AFTER {event} ON embedding_index_messages
+             WHEN EXISTS (SELECT 1 FROM embedding_index_keys WHERE id = {row}.index_id)
              BEGIN
-                 INSERT INTO embedding_changes (account_id, message_id)
-                 VALUES ({row}.account_id, {row}.message_id);
-                 DELETE FROM embedding_changes WHERE seq <= last_insert_rowid() - {keep};
+                 INSERT INTO embedding_index_changes (index_id, seq, message_id)
+                 VALUES ({row}.index_id, 1 + COALESCE((SELECT MAX(seq) FROM embedding_index_changes
+                         WHERE index_id = {row}.index_id), 0), {row}.message_id);
+                 DELETE FROM embedding_index_changes
+                 WHERE index_id = {row}.index_id AND seq <= (
+                     SELECT MAX(seq) - {keep} FROM embedding_index_changes
+                     WHERE index_id = {row}.index_id
+                 );
              END;"
         ))?;
     }
