@@ -274,10 +274,14 @@ impl EmbeddingProvider for OnnxEmbedder {
     }
 
     fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError> {
-        if query.chars().nth(MAX_INPUT_CHARS).is_some() || query.trim().is_empty() {
+        if query.chars().nth(MAX_INPUT_CHARS).is_some() {
             return Err(EmbedError::Rejected { status: None });
         }
-        let values = self.embed(query).map_err(|_| EmbedError::Invalid)?;
+        let ids = self.tokenizer.encode(query, self.max_tokens);
+        if ids.len() <= 2 {
+            return Err(EmbedError::Rejected { status: None });
+        }
+        let values = self.embed_ids(&ids).map_err(|_| EmbedError::Invalid)?;
         let norm_sq: f32 = values.iter().map(|value| value * value).sum();
         if (norm_sq - 1.0).abs() <= 1e-4 {
             Ok(values)
@@ -537,6 +541,20 @@ mod tests {
         assert_eq!(
             provider.embed_query("pay the invoice"),
             Err(EmbedError::Invalid)
+        );
+    }
+
+    #[test]
+    fn local_provider_rejects_text_removed_by_tokenization() {
+        let provider = tiny(256);
+        assert_eq!(
+            provider.embed_query("\u{feff}"),
+            Err(EmbedError::Rejected { status: None })
+        );
+        let passages = [Passage { text: "invoice" }, Passage { text: "\u{200b}" }];
+        assert_eq!(
+            provider.embed_batch(&passages),
+            Err(EmbedError::Rejected { status: None })
         );
     }
 

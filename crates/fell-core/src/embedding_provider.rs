@@ -57,7 +57,7 @@ pub enum EmbedError {
     /// isolate it by splitting the batch and trying the other passages.
     #[error("embedding input was rejected")]
     Rejected { status: Option<u16> },
-    /// The provider cannot run, for example because local weights are absent.
+    /// The selected provider could not be loaded or configured.
     #[error("embedding provider is unavailable")]
     Unavailable,
     /// The result does not satisfy the vector or batch contract.
