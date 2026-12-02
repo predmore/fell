@@ -3179,7 +3179,7 @@ mod tests {
         let (mut app, inbox) = crate::view::tests::pending_inbox();
         let handle: gpui::AnyWindowHandle = inbox.into();
         let now = Instant::now();
-        inbox
+        let (thread, messages) = inbox
             .update(&mut app, |inbox, window, cx| {
                 let account = inbox.account_id.as_str().to_owned();
                 let mut session = Session::new(account.clone(), "qa".into(), "QA".into(), never_fell, now);
@@ -3201,6 +3201,7 @@ mod tests {
                 inbox.session.agent_full = true;
                 window.focus(&inbox.focus);
                 cx.notify();
+                (inbox.session.cursor_id.clone(), inbox.session.messages.clone())
             })
             .unwrap();
         let draw = |app: &mut gpui::TestAppContext| {
@@ -3247,7 +3248,9 @@ mod tests {
                 inbox.session.agent_focused = false;
                 inbox.session.agent_full = false;
                 inbox.session.pane = crate::present::Pane::Conversation;
-                inbox.open_thread = inbox.session.cursor_id.clone();
+                inbox.session.cursor_id.clone_from(&thread);
+                inbox.open_thread = thread;
+                inbox.session.set_messages(messages);
                 let message = inbox.session.messages.last_mut().unwrap();
                 message.expanded = true;
                 message.body_state = fell_core::BodyState::Stored;
