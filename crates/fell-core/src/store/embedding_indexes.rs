@@ -6,7 +6,9 @@ use super::{Store, immediate_transaction};
 use crate::embed::{decode_vector, encode_vector};
 use crate::{AccountId, Error, MessageId, ProviderId, ProviderKind, Result};
 
+mod legacy;
 mod selection;
+pub use legacy::LegacyEmbeddingImport;
 pub use selection::EmbeddingIndexStatus;
 pub(super) use selection::SCHEMA as SELECTION_SCHEMA;
 
@@ -37,6 +39,13 @@ CREATE TABLE IF NOT EXISTS embedding_index_messages (
 
 CREATE INDEX IF NOT EXISTS idx_embedding_index_message
     ON embedding_index_messages(account_id, message_id);
+
+CREATE TABLE IF NOT EXISTS embedding_legacy_import (
+    index_id INTEGER PRIMARY KEY REFERENCES embedding_index_keys(id) ON DELETE CASCADE,
+    before_date INTEGER,
+    before_rowid INTEGER,
+    CHECK ((before_date IS NULL) = (before_rowid IS NULL))
+);
 
 CREATE TABLE IF NOT EXISTS embedding_index_passages (
     index_id INTEGER NOT NULL,
@@ -248,6 +257,8 @@ fn register_index(conn: &Connection, key: &EmbeddingIndexKey) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use super::*;
     use crate::store::tests::msg;
     use crate::test_support::mailbox;
@@ -282,6 +293,136 @@ mod tests {
             body: "Due Friday",
             hash: "test-hash",
         }
+    }
+
+    #[test]
+    fn legacy_import_resumes_and_preserves_current_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let store = Store::open_mailbox(&path, false, true).unwrap();
+        let local = key("a", ProviderKind::Local, 2);
+        let oldest = seed(&store, &local.account);
+        let mut entries = vec![(oldest.clone(), "1")];
+        for (id, date, version) in [("stale@x", 2, "0"), ("newest@x", 3, "1")] {
+            let mut message = msg(id, None, None, "Invoice", &format!("Due on day {date}"));
+            message.account_id = local.account.clone();
+            message.headers.date_unix = date;
+            store.upsert_message(&message).unwrap();
+            entries.push((message.headers.message_id, version));
+        }
+        for (message, version) in entries {
+            store.conn.execute(
+                "INSERT INTO message_embeddings (account_id, message_id, model, model_version, dims, body_hash, vector)
+                 VALUES ('a', ?1, 'test', ?2, 2, 'legacy', ?3)",
+                params![message.as_str(), version, encode_vector(&[1.0, 0.0])],
+            ).unwrap();
+        }
+        store
+            .select_embedding_index(&local.account, Some(&local.provider), None)
+            .unwrap();
+        assert!(
+            store
+                .replace_indexed_passages(&local, &oldest, input(), &[vec![0.0, 1.0]])
+                .unwrap()
+        );
+
+        let one = NonZeroU32::MIN;
+        let newest = MessageId::new("newest@x");
+        assert_eq!(
+            store.import_legacy_embedding_batch(&local, one).unwrap(),
+            LegacyEmbeddingImport {
+                examined: 1,
+                imported: 1,
+                finished: false,
+            }
+        );
+        assert_eq!(
+            store
+                .indexed_passages(&local, &newest)
+                .unwrap()
+                .unwrap()
+                .input_hash,
+            "legacy"
+        );
+        drop(store);
+
+        let store = Store::open_existing_without_index(&path).unwrap();
+        assert_eq!(
+            store
+                .import_legacy_embedding_batch(&local, NonZeroU32::new(5).unwrap())
+                .unwrap(),
+            LegacyEmbeddingImport {
+                examined: 2,
+                imported: 0,
+                finished: true,
+            }
+        );
+        assert!(
+            store
+                .indexed_passages(&local, &MessageId::new("stale@x"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .indexed_passages(&local, &oldest)
+                .unwrap()
+                .unwrap()
+                .vectors,
+            [vec![0.0, 1.0]]
+        );
+        assert_eq!(
+            store
+                .import_legacy_embedding_batch(&local, one)
+                .unwrap()
+                .examined,
+            0
+        );
+
+        let remote = key("a", ProviderKind::Remote, 2);
+        store
+            .select_embedding_index(&remote.account, Some(&remote.provider), None)
+            .unwrap();
+        assert!(
+            store
+                .import_legacy_embedding_batch(&remote, one)
+                .unwrap()
+                .finished
+        );
+        assert!(store.indexed_passages(&remote, &newest).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_import_rolls_back_passages_and_the_cursor_together() {
+        let store = Store::open_in_memory().unwrap();
+        let local = key("a", ProviderKind::Local, 2);
+        let id = seed(&store, &local.account);
+        store
+            .select_embedding_index(&local.account, Some(&local.provider), None)
+            .unwrap();
+        store.conn.execute(
+            "INSERT INTO message_embeddings (account_id, message_id, model, model_version, dims, body_hash, vector)
+             VALUES ('a', ?1, 'test', '1', 2, 'legacy', ?2)",
+            params![id.as_str(), encode_vector(&[1.0, 0.0])],
+        ).unwrap();
+        store.conn.execute_batch(
+            "CREATE TEMP TRIGGER interrupt_legacy_import BEFORE INSERT ON embedding_index_passages
+             BEGIN SELECT RAISE(ABORT, 'test interruption'); END;"
+        ).unwrap();
+        let one = NonZeroU32::MIN;
+        assert!(store.import_legacy_embedding_batch(&local, one).is_err());
+        assert!(store.indexed_passages(&local, &id).unwrap().is_none());
+        store
+            .conn
+            .execute_batch("DROP TRIGGER interrupt_legacy_import;")
+            .unwrap();
+        assert_eq!(
+            store
+                .import_legacy_embedding_batch(&local, one)
+                .unwrap()
+                .imported,
+            1
+        );
     }
 
     #[test]

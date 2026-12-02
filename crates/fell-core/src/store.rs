@@ -53,7 +53,7 @@ mod write_lock;
 pub(crate) use bodies::html_excerpt_text;
 pub use bodies::{BodyRequest, PartKinds, PartStamp};
 pub use embedding_indexes::{
-    EmbeddingIndexKey, EmbeddingIndexStatus, EmbeddingInput, IndexedPassages,
+    EmbeddingIndexKey, EmbeddingIndexStatus, EmbeddingInput, IndexedPassages, LegacyEmbeddingImport,
 };
 pub use intents::PendingFlags;
 pub(crate) use summaries::folder_names as message_folder_names;
