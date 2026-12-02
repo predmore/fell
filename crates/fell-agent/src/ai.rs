@@ -203,10 +203,8 @@ impl AiRunner for ScriptedRunner {
             .ok_or(AiError::RunnerFailed)?;
         let delay = response.delay.min(task.timeout);
         if !delay.is_zero() {
-            let end = async_io::block_on(future::select(
-                std::pin::pin!(task.cancel.cancelled()),
-                Timer::after(delay),
-            ));
+            let cancelled = std::pin::pin!(task.cancel.cancelled());
+            let end = async_io::block_on(future::select(cancelled, Timer::after(delay)));
             if matches!(end, Either::Left(_)) {
                 return Err(AiError::Cancelled);
             }
