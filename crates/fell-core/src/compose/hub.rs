@@ -1447,7 +1447,7 @@ mod tests {
     }
 
     #[test]
-    fn live_replacement_waits_for_the_agent_to_read_user_typing() {
+    fn live_edits_require_a_read_and_replace_preserves_newer_typing() {
         let (_temp, hub) = hub_with_d1();
         grant_d1(&hub);
         let context = call_d1(&hub, json!({"op": "get_compose_context"}));
@@ -1457,12 +1457,17 @@ mod tests {
             session.set_body_from_user("Typing before the first read\n".into());
         });
 
+        let edit =
+            json!({"op": "edit_draft", "edits": [{"old": "Hi", "new": "Different subject"}]});
         let replace = json!({"op": "replace_draft_body", "body": "replacement"});
-        let denied = call_d1(&hub, replace.clone());
-        assert_eq!(denied["ok"], false);
-        assert!(denied["error"].as_str().unwrap().contains("call get_draft"));
+        for request in [edit, replace.clone()] {
+            let denied = call_d1(&hub, request);
+            assert_eq!(denied["ok"], false);
+            assert!(denied["error"].as_str().unwrap().contains("call get_draft"));
+        }
         let read = call_d1(&hub, json!({"op": "get_draft"}));
         assert_eq!(read["body"], "Typing before the first read\n");
+        assert_eq!(read["subject"], "Hi");
 
         hub.with_session("d1", |session| {
             session.set_body_from_user("Typing after the first read\n".into());
