@@ -125,7 +125,7 @@ pub(super) struct AgentView {
     /// Bumped for each launch; a stream's events count only for its own.
     generation: u64,
     citation_chips: citation_chips::CitationChips,
-    citation_landing: Option<(ThreadId, String)>,
+    pub(super) citation_landing: Option<(ThreadId, String)>,
     list: ListState,
     new_below: bool,
     latest_glide: Option<Glide>,
@@ -1177,6 +1177,7 @@ impl Inbox {
         };
         let follows = session.apply(event, now);
         let citations = tool_call.map_or_else(Vec::new, |id| session.offered_citations(&id));
+        // Each account's Inbox keeps its own store even while another view is active.
         if !citations.is_empty() && self.account_id.as_str() == account {
             let account = self.account_id.clone();
             let reply = self
@@ -3206,12 +3207,13 @@ mod tests {
     fn a_known_message_citation_is_keyboard_reachable_and_keeps_the_reply_text() {
         let (mut app, inbox) = crate::view::tests::pending_inbox_with_live_store();
         let handle: gpui::AnyWindowHandle = inbox.into();
-        let (store, account, message, seeded) = inbox
+        let message = "pier-lanterns@fell.test".to_owned();
+        let (store, account, seeded) = inbox
             .update(&mut app, |inbox, _, _| {
+                assert!(inbox.session.messages.iter().all(|row| row.id != message));
                 (
                     inbox.store.clone(),
                     crate::fixtures::fixture_account().id,
-                    inbox.session.messages.first().unwrap().id.clone(),
                     inbox.store.seed_citation_mail(),
                 )
             })

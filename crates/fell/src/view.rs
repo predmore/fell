@@ -413,6 +413,8 @@ struct ReadIntent {
     restored: Vec<ThreadId>,
     /// What the notification opens once its row lands.
     notification_pane: Option<Pane>,
+    /// Message to highlight once the cited thread's row lands.
+    citation_message: Option<String>,
     /// Rows the list asked for beyond the ones it holds.
     fetch: Fetch,
 }
@@ -427,9 +429,11 @@ impl ReadIntent {
         if later.select.is_some() {
             self.select = later.select;
             self.notification_pane = later.notification_pane;
+            self.citation_message = later.citation_message;
         } else if later.switch && self.notification_pane.is_some() {
             self.select = None;
             self.notification_pane = None;
+            self.citation_message = None;
         }
         self.fetch = self.fetch.merge(later.fetch);
         self
@@ -2650,7 +2654,11 @@ impl Inbox {
             && let Some(key) = intent.select
             && self.session.cursor_id.as_deref() == Some(key.thread_id.as_str())
         {
+            if let Some(message) = intent.citation_message {
+                self.agent.citation_landing = Some((key.thread_id, message));
+            }
             self.open_notification_selection(cx);
+            self.reveal_agent_citation();
         }
         cx.notify();
     }

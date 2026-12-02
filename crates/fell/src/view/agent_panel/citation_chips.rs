@@ -76,7 +76,7 @@ impl CitationChips {
             let label = format!("{kind} {}", index + 1);
             row = row.child(
                 div()
-                    .id(("agent-citation", index))
+                    .id(&focus)
                     .track_focus(&focus)
                     .relative()
                     .max_w_full()
@@ -177,7 +177,11 @@ impl Inbox {
                         && session.account == account.as_str()
                         && session.generation == generation
                 });
-                if !same_session || inbox.before_step() != before {
+                if !same_session
+                    || inbox.before_step() != before
+                    || crate::view::accounts::active_inbox(window, cx).as_ref()
+                        != Some(&cx.entity())
+                {
                     return;
                 }
                 if let Some((_, thread)) = resolved {
@@ -208,7 +212,7 @@ impl Inbox {
             self.apply_step(step, before, cx);
             self.reveal_agent_citation();
         } else if let Some((folder, key)) = location {
-            self.agent.citation_landing = message.map(|id| (thread, id));
+            self.agent.citation_landing = None;
             let switch = self.session.enter_citation_folder(&folder);
             window.focus(&self.focus);
             self.apply_step(crate::model::Step::default(), before, cx);
@@ -217,6 +221,7 @@ impl Inbox {
                     switch,
                     select: Some(key),
                     notification_pane: Some(Pane::Conversation),
+                    citation_message: message,
                     ..ReadIntent::default()
                 },
                 cx,
@@ -239,7 +244,7 @@ impl Inbox {
         self.reveal_agent_citation();
     }
 
-    fn reveal_agent_citation(&mut self) {
+    pub(in crate::view) fn reveal_agent_citation(&mut self) {
         let Some((thread, _)) = &self.agent.citation_landing else {
             return;
         };
