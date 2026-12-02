@@ -6,6 +6,7 @@ use crate::{MessageId, ThreadId};
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SummaryCitation {
+    pub citation_key: String,
     pub message_id: MessageId,
     pub thread_id: ThreadId,
 }

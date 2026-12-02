@@ -152,6 +152,7 @@ mod tests {
                 bullets: vec![CitedSummaryText {
                     text: "Ada suggested Tuesday.".into(),
                     citations: vec![SummaryCitation {
+                        citation_key: "m1".into(),
                         message_id: fell_api::MessageId::new("message"),
                         thread_id: fell_api::ThreadId::new("thread"),
                     }],
