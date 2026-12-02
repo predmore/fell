@@ -40,3 +40,7 @@ reads the external selection on its background executor.
 
 Also (#503): selectable reader headers recolor a shaped line without
 rebuilding its glyph layout (`src/text_system/line.rs`).
+
+Also (#649): Wayland window activation supplies the serial and source
+surface of the latest key or pointer press. This lets a keyboard shortcut
+in Compose raise the Inbox with an XDG activation token.
