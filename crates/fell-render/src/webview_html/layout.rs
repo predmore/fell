@@ -1099,22 +1099,34 @@ impl VisibilityRules {
                     WritingMode::Horizontal => 0,
                 });
             }
-            "display" => (name == "all" || value != "none", Self::DISPLAY | Self::BOX),
+            "display" => (
+                name == "all"
+                    || value.contains('(')
+                    || value.split_ascii_whitespace().nth(1).is_some()
+                    || keyword_may_reveal(property, value)?,
+                Self::DISPLAY | Self::BOX,
+            ),
             "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
-            | "max-block-size" => (name == "all" || css_size_may_reveal(value)?, Self::BOX),
+            | "max-block-size" => (
+                name == "all" || css_size_may_reveal(property, value)?,
+                Self::BOX,
+            ),
             "overflow-y" => (
                 name == "all" || overflow_may_reveal(value, name == "overflow")?,
                 Self::BOX,
             ),
             "font-size" => (
                 match name {
-                    "font-size" => css_size_may_reveal(value)?,
+                    "font-size" => css_size_may_reveal(property, value)?,
                     "font" => font_shorthand_may_reveal(value)?,
                     _ => true,
                 },
                 Self::FONT,
             ),
-            "visibility" => (name == "all" || value != "hidden", Self::VISIBILITY),
+            "visibility" => (
+                name == "all" || value.contains('(') || keyword_may_reveal(property, value)?,
+                Self::VISIBILITY,
+            ),
             _ => return None,
         };
         Some(if reveals { mask } else { 0 })
@@ -1122,6 +1134,66 @@ impl VisibilityRules {
 
     pub fn affects(self, property: u8) -> bool {
         self.0 & property != 0
+    }
+}
+
+fn keyword_may_reveal(property: &str, value: &str) -> Option<bool> {
+    if matches!(
+        value,
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+    ) || ["-webkit-", "-moz-", "-ms-", "-o-"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+    {
+        return Some(true);
+    }
+    match (property, value) {
+        ("display", "none") | ("visibility", "hidden") => Some(false),
+        (
+            "display",
+            "block"
+            | "inline"
+            | "run-in"
+            | "flow"
+            | "flow-root"
+            | "list-item"
+            | "contents"
+            | "flex"
+            | "grid"
+            | "table"
+            | "ruby"
+            | "math"
+            | "inline-block"
+            | "inline-flex"
+            | "inline-grid"
+            | "inline-table"
+            | "table-caption"
+            | "table-cell"
+            | "table-column"
+            | "table-column-group"
+            | "table-footer-group"
+            | "table-header-group"
+            | "table-row"
+            | "table-row-group"
+            | "ruby-base"
+            | "ruby-base-container"
+            | "ruby-text"
+            | "ruby-text-container",
+        )
+        | ("visibility", "visible" | "collapse" | "force-hidden")
+        | (
+            "font-size",
+            "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large"
+            | "xxx-large" | "larger" | "smaller" | "math",
+        )
+        | ("max-height" | "max-block-size", "none")
+        | ("height" | "min-height" | "block-size" | "min-block-size", "auto")
+        | (
+            "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
+            | "max-block-size",
+            "stretch" | "contain" | "min-content" | "max-content" | "fit-content",
+        ) => Some(true),
+        _ => None,
     }
 }
 
@@ -1152,7 +1224,7 @@ fn overflow_may_reveal(value: &str, shorthand: bool) -> Option<bool> {
 
 // A possible reset must be valid CSS. An invalid declaration leaves an earlier
 // declaration in effect even when its text resembles a zero length.
-fn css_size_may_reveal(value: &str) -> Option<bool> {
+fn css_size_may_reveal(property: &str, value: &str) -> Option<bool> {
     // Functions can resolve to values outside the grammar we model.
     if value.contains('(') {
         return Some(true);
@@ -1160,7 +1232,7 @@ fn css_size_may_reveal(value: &str) -> Option<bool> {
     let mut input = ParserInput::new(value);
     let mut parser = Parser::new(&mut input);
     let reveals = match parser.next().ok()? {
-        Token::Ident(_) => true,
+        Token::Ident(word) => keyword_may_reveal(property, word.as_ref())?,
         token => {
             let length = css_length(token)?;
             if length < 0. {

@@ -2374,7 +2374,7 @@ impl Declaration {
                 Some(WritingMode::PossiblyVertical)
             }
             _ if name == "all" => None,
-            "horizontal-tb" => Some(WritingMode::Horizontal),
+            "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb" => Some(WritingMode::Horizontal),
             "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr" | "tb" | "tb-rl" => {
                 Some(WritingMode::PossiblyVertical)
             }
@@ -3310,6 +3310,49 @@ mod tests {
     }
 
     #[test]
+    fn invalid_media_keywords_leave_hiding_declarations_in_effect() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".font {font-size:0;font-size:normal!important}",
+            ".width {font-size:0;font:100% 16px/1.4 sans-serif!important}",
+            ".height {height:0;height:none!important}",
+            ".display {display:none;display:blockk!important}",
+            ".visibility {visibility:hidden;visibility:shown!important}",
+            ".real-font {font:condensed 16px/1.4 sans-serif}",
+            ".real-height {max-height:none}",
+            ".real-display {display:-webkit-box}",
+            ".multi-display {display:inline flow-root}",
+            ".real-visibility {visibility:visible}",
+            "}</style>",
+            "<div class=font style='font-size:0'>Hide font</div>",
+            "<div class=width style='font-size:0'>Hide percentage width</div>",
+            "<div class='clip height'>Hide height</div>",
+            "<div class=display style='display:none'>Hide display</div>",
+            "<div class=visibility style='visibility:hidden'>Hide visibility</div>",
+            "<div class=real-font style='font-size:0'>Keep condensed font</div>",
+            "<div class=real-height style='max-height:0;overflow:hidden'>Keep maximum height reset</div>",
+            "<div class=real-display style='display:none'>Keep vendor display</div>",
+            "<div class=multi-display style='display:none'>Keep multi-keyword display</div>",
+            "<div class=real-visibility style='visibility:hidden'>Keep visibility</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "condensed font",
+                "maximum height reset",
+                "vendor display",
+                "multi-keyword display",
+                "visibility",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
     fn media_zero_lengths_accept_mixed_case_units() {
         let source = concat!(
             "<style>.clip {height:0;overflow:hidden}",
@@ -3354,7 +3397,9 @@ mod tests {
             "<div class=clip style='writing-mode:unset'>Hide unset</div>",
             "<div class=clip style='writing-mode:horizontal-tb;writing-mode:vertical!important'>Hide invalid mode</div>",
             "<div class='clip invalid'>Hide invalid media mode</div>",
-            "<div class=clip style='writing-mode:lr-tb'>Hide legacy horizontal</div>",
+            "<div class=clip style='writing-mode:vertical-rl;writing-mode:lr-tb'>Hide legacy horizontal</div>",
+            "<div style='writing-mode:vertical-rl'><div class=clip style='writing-mode:rl-tb'>",
+            "Hide legacy override</div></div>",
             "<div class='clip initial'>Hide responsive initial</div>",
             "<div class='clip inherit'>Hide responsive horizontal inherit</div>",
         );
