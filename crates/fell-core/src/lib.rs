@@ -57,7 +57,8 @@ pub use embed::{
     LocalHashV1, embed_body,
 };
 pub use embedding_provider::{
-    EmbedError, EmbeddingLimits, EmbeddingProvider, Passage, ProviderId, ProviderKind,
+    EmbedError, EmbeddingConfig, EmbeddingLimits, EmbeddingMode, EmbeddingProvider, Passage,
+    ProviderId, ProviderKind, RemoteConfig,
 };
 pub use folders::{FolderRole, FolderRoles, RoleFolder, RoleSource};
 pub use imap::{BodyStructure, CancelBodyFetch, ImapConfig, ImapSecurity, InboxWait};

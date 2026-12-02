@@ -1,6 +1,6 @@
 //! Interface between the embedding index and its local or remote backend.
 
-use std::time::Duration;
+use std::{fmt, sync::Arc, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderKind {
@@ -82,4 +82,179 @@ pub trait EmbeddingProvider: Send + Sync {
     /// Embed a nonblank query within the input limits in the same vector
     /// space and with the same vector guarantees as the indexed passages.
     fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError>;
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddingMode {
+    #[default]
+    Off,
+    Local,
+    Remote,
+}
+
+/// Embedding settings for one account. An explicit mode always takes
+/// precedence over the default for a new account.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EmbeddingConfig {
+    pub mode: EmbeddingMode,
+    pub remote: Option<RemoteConfig>,
+}
+
+impl EmbeddingConfig {
+    /// Use only when the account has no saved embedding settings.
+    pub fn for_local_install(installed: bool) -> Self {
+        Self {
+            mode: if installed {
+                EmbeddingMode::Local
+            } else {
+                EmbeddingMode::Off
+            },
+            remote: None,
+        }
+    }
+
+    /// Load only the selected provider. The application supplies the
+    /// remote loader after checking consent for this configuration.
+    pub fn load_provider(
+        &self,
+        local: impl FnOnce() -> Result<Option<Arc<dyn EmbeddingProvider>>, EmbedError>,
+        remote: impl FnOnce(&RemoteConfig) -> Result<Arc<dyn EmbeddingProvider>, EmbedError>,
+    ) -> Result<Option<Arc<dyn EmbeddingProvider>>, EmbedError> {
+        match self.mode {
+            EmbeddingMode::Off => Ok(None),
+            EmbeddingMode::Local => local(),
+            EmbeddingMode::Remote => {
+                remote(self.remote.as_ref().ok_or(EmbedError::Unavailable)?).map(Some)
+            }
+        }
+    }
+}
+
+/// Settings for one OpenAI-compatible endpoint. The transport validates
+/// the URL and enforces its limits when it opens the provider.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RemoteConfig {
+    pub base_url: String,
+    pub model: String,
+    pub dimensions: Option<u32>,
+    pub timeout: Duration,
+    pub max_batch: usize,
+    pub max_input_tokens: usize,
+}
+
+impl RemoteConfig {
+    pub fn new(base_url: String, model: String) -> Self {
+        Self {
+            base_url,
+            model,
+            dimensions: None,
+            timeout: Duration::from_secs(15),
+            max_batch: 32,
+            max_input_tokens: 512,
+        }
+    }
+}
+
+impl fmt::Debug for RemoteConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteConfig")
+            .field("dimensions", &self.dimensions)
+            .field("timeout", &self.timeout)
+            .field("max_batch", &self.max_batch)
+            .field("max_input_tokens", &self.max_input_tokens)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake(ProviderKind);
+
+    impl EmbeddingProvider for Fake {
+        fn identity(&self) -> ProviderId {
+            ProviderId {
+                kind: self.0,
+                model: "test".into(),
+                dims: 1,
+                revision: "1".into(),
+            }
+        }
+
+        fn limits(&self) -> EmbeddingLimits {
+            EmbeddingLimits {
+                max_input_tokens: 10,
+                max_batch: 2,
+                max_chars_per_input: 10,
+            }
+        }
+
+        fn embed_batch(&self, passages: &[Passage<'_>]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            Ok(vec![vec![1.0]; passages.len()])
+        }
+
+        fn embed_query(&self, _: &str) -> Result<Vec<f32>, EmbedError> {
+            Ok(vec![1.0])
+        }
+    }
+
+    #[test]
+    fn load_only_the_selected_provider() {
+        let mut config = EmbeddingConfig {
+            mode: EmbeddingMode::Off,
+            remote: Some(RemoteConfig::new(
+                "https://example.test/v1".into(),
+                "example".into(),
+            )),
+        };
+        let off = config.load_provider(|| panic!("local loader"), |_| panic!("remote loader"));
+        assert!(off.unwrap().is_none());
+        config.mode = EmbeddingMode::Local;
+        let local = config.load_provider(
+            || Ok(Some(Arc::new(Fake(ProviderKind::Local)))),
+            |_| panic!("remote loader"),
+        );
+        assert_eq!(local.unwrap().unwrap().identity().kind, ProviderKind::Local);
+        config.mode = EmbeddingMode::Remote;
+        let remote = config.load_provider(
+            || panic!("local loader"),
+            |config| {
+                assert_eq!(config.model, "example");
+                Ok(Arc::new(Fake(ProviderKind::Remote)))
+            },
+        );
+        assert_eq!(
+            remote.unwrap().unwrap().identity().kind,
+            ProviderKind::Remote
+        );
+    }
+
+    #[test]
+    fn defaults_use_only_the_local_install() {
+        assert_eq!(
+            EmbeddingConfig::for_local_install(false).mode,
+            EmbeddingMode::Off
+        );
+        assert_eq!(
+            EmbeddingConfig::for_local_install(true).mode,
+            EmbeddingMode::Local
+        );
+        let missing_remote = EmbeddingConfig {
+            mode: EmbeddingMode::Remote,
+            remote: None,
+        }
+        .load_provider(|| panic!("local loader"), |_| panic!("remote loader"));
+        assert!(matches!(missing_remote, Err(EmbedError::Unavailable)));
+    }
+
+    #[test]
+    fn config_debug_excludes_the_address_and_model_text() {
+        let config = RemoteConfig::new(
+            "https://example.test/v1?token=synthetic".into(),
+            "example-model".into(),
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("synthetic") && !debug.contains("example"));
+    }
 }

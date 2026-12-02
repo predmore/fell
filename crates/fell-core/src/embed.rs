@@ -249,6 +249,20 @@ pub fn load_local_embedder(model: &LocalModel, root: Option<&Path>) -> LocalEmbe
     }
 }
 
+/// Load the installed model for provider-backed search. A missing or invalid
+/// install leaves search in keyword mode. This uses the same checked files as
+/// the current local indexer.
+pub fn load_local_provider(
+    model: &LocalModel,
+    root: Option<&Path>,
+) -> std::result::Result<Option<Arc<dyn crate::EmbeddingProvider>>, crate::EmbedError> {
+    match load_local_embedder(model, root) {
+        LocalEmbedder::Model(embedder) => Ok(Some(Arc::new(embedder))),
+        LocalEmbedder::Placeholder(_) => Ok(None),
+        LocalEmbedder::Unavailable(_) => Err(crate::EmbedError::Unavailable),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_SOURCE: std::cell::RefCell<Option<EmbedderSource>> =

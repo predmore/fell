@@ -108,6 +108,12 @@ account. A provider accepts text without mailbox identifiers and returns
 vectors in input order. Its errors carry only a category, an optional retry
 delay, or a status code.
 
+`EmbeddingConfig` describes one account's choice of Off, Local, or Remote.
+An account without a saved choice defaults to Local if MiniLM is installed
+and Off otherwise. The local adapter uses the pinned MiniLM files. Off mode
+loads no provider. The account policy must check consent before supplying
+the remote loader for a configured endpoint.
+
 ### Hybrid search
 
 `Store::search` is hybrid when the model is installed and keyword search otherwise. It embeds the query only with the real model. The `local-hash-v1` placeholder is lexical, so with it, or with no model files at all, nothing is embedded or loaded and the results are exactly the keyword results. `Store::search_with(.., SearchOptions { semantic: false })` is keyword search with the model installed too.

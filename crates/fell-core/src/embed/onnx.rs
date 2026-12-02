@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use tract_onnx::prelude::*;
 
+use crate::{EmbedError, EmbeddingLimits, EmbeddingProvider, Passage, ProviderId, ProviderKind};
+
 use super::model_files::{LocalModel, ModelError, read_verified};
 use super::wordpiece::WordPiece;
 use super::{BodyEmbedder, EmbedderId};
@@ -23,6 +25,7 @@ use super::{BodyEmbedder, EmbedderId};
 mod avx2;
 
 type Plan = Arc<TypedRunnableModel>;
+const MAX_INPUT_CHARS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Input {
@@ -245,6 +248,45 @@ impl OnnxEmbedder {
     }
 }
 
+impl EmbeddingProvider for OnnxEmbedder {
+    fn identity(&self) -> ProviderId {
+        ProviderId {
+            kind: ProviderKind::Local,
+            model: self.id.model.into(),
+            dims: self.dims,
+            revision: self.id.version.into(),
+        }
+    }
+
+    fn limits(&self) -> EmbeddingLimits {
+        EmbeddingLimits {
+            max_input_tokens: self.max_tokens,
+            max_batch: 8,
+            max_chars_per_input: MAX_INPUT_CHARS,
+        }
+    }
+
+    fn embed_batch(&self, passages: &[Passage<'_>]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        passages
+            .iter()
+            .map(|passage| self.embed_query(passage.text))
+            .collect()
+    }
+
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError> {
+        if query.chars().nth(MAX_INPUT_CHARS).is_some() || query.trim().is_empty() {
+            return Err(EmbedError::Rejected { status: None });
+        }
+        let values = self.embed(query).map_err(|_| EmbedError::Invalid)?;
+        let norm_sq: f32 = values.iter().map(|value| value * value).sum();
+        if (norm_sq - 1.0).abs() <= 1e-4 {
+            Ok(values)
+        } else {
+            Err(EmbedError::Invalid)
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     //! A tiny ONNX graph with the same inputs and output as MiniLM. Each token
@@ -463,6 +505,47 @@ mod tests {
         assert_eq!(
             passages,
             vec![embedder.embed("Calendar\nTeam offsite.").unwrap()]
+        );
+    }
+
+    #[test]
+    fn local_provider_keeps_the_models_token_window_and_batch_order() {
+        let provider = tiny(4);
+        assert_eq!(provider.identity().kind, ProviderKind::Local);
+        assert_eq!(provider.identity().dims, TINY_DIMS);
+        assert_eq!(provider.identity().revision, ID.version);
+        assert_eq!(provider.limits().max_input_tokens, 4);
+        let passages = [
+            Passage {
+                text: "team offsite calendar",
+            },
+            Passage { text: "invoice" },
+        ];
+        let batch = provider.embed_batch(&passages).unwrap();
+        assert!(close(&batch[0], &expected(&[2, 9, 8, 3])));
+        assert_eq!(batch[1], provider.embed_query("invoice").unwrap());
+        assert!(provider.embed_batch(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_provider_maps_blank_input_and_graph_errors_to_typed_errors() {
+        let provider = OnnxEmbedder::from_bytes(ID, &tiny_onnx_clipped(), TINY_VOCAB, 256).unwrap();
+        assert_eq!(
+            provider.embed_query("\n"),
+            Err(EmbedError::Rejected { status: None })
+        );
+        assert_eq!(
+            provider.embed_query("pay the invoice"),
+            Err(EmbedError::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_missing_local_install_has_no_provider() {
+        assert!(
+            crate::embed::load_local_provider(&MINILM_L6_V2_INT8, None)
+                .unwrap()
+                .is_none()
         );
     }
 
