@@ -34,6 +34,7 @@ use crate::theme::Theme;
 use super::{FontOpt, Inbox, SPLITTER_PX};
 
 mod input;
+mod mode_picker;
 
 /// The panel's header lines up with the conversation's subject band.
 const HEADER_PX: f32 = 68.;
@@ -121,6 +122,7 @@ pub(super) struct AgentView {
     list: ListState,
     new_below: bool,
     latest_glide: Option<Glide>,
+    mode_picker: Option<mode_picker::Picker>,
     /// Account, item count and revision the list was measured for.
     synced: (String, usize, u64),
     /// The items the list draws: shared, and copied again only from the
@@ -167,6 +169,7 @@ impl AgentView {
             list: ListState::new(0, ListAlignment::Bottom, px(400.)),
             new_below: false,
             latest_glide: None,
+            mode_picker: None,
             synced: (String::new(), 0, 0),
             items: Rc::new(Vec::new()),
             docs: Docs::default(),
@@ -361,6 +364,12 @@ impl Inbox {
         {
             return false;
         }
+        if self.agent.mode_picker.is_some() {
+            if !event.is_held {
+                self.agent_mode_key(super::key_from(&event.keystroke), cx);
+            }
+            return true;
+        }
         let panel = &self.session.agent_panel;
         let insert = panel.cursor == Some(Cursor::Prompt) && panel.prompt.mode == Mode::Insert;
         let Some(key) = panel_key(event, insert) else {
@@ -534,37 +543,9 @@ impl Inbox {
                 }
                 Effect::FullWidth => self.session.agent_full = !self.session.agent_full,
                 Effect::Latest => self.latest_agent_reply(),
-                Effect::PickMode => self.next_agent_mode(),
+                Effect::PickMode => self.open_agent_mode_picker(cx),
                 Effect::FocusLink { .. } => {}
             }
-        }
-    }
-
-    /// `Space a m` or a click on the mode: the next mode the harness offers.
-    /// Modes that skip the harness's permission prompts are left out here;
-    /// they need the picker's confirm, which isn't built yet.
-    fn next_agent_mode(&mut self) {
-        let account = self.account_id.as_str().to_owned();
-        let Some(session) = self.session.agent_panel.session() else {
-            return;
-        };
-        let modes: Vec<&fell_agent::Mode> = session
-            .modes
-            .iter()
-            .filter(|mode| !skips_prompts(mode))
-            .collect();
-        if modes.len() < 2 {
-            self.session
-                .show_toast("This harness has no other mode", false);
-            return;
-        }
-        let at = modes
-            .iter()
-            .position(|mode| Some(&mode.id) == session.mode.as_ref())
-            .map_or(0, |at| (at + 1) % modes.len());
-        let next = modes[at].id.clone();
-        if let Some(host) = self.agent.hosts.get_mut(&account) {
-            host.set_mode(next);
         }
     }
 
@@ -1214,6 +1195,12 @@ impl Inbox {
             None => (1.0, false),
         };
         let leaving_pair = self.leaving_pair(now);
+        if !self.session.agent_focused
+            || !self.session.agent_panel.open
+            || self.mode_picker_session().is_none()
+        {
+            self.agent.mode_picker = None;
+        }
         if !arrangement.panel_visible() && !closing && !leaving_pair {
             self.agent.latest_glide = None;
             return None;
@@ -1326,6 +1313,7 @@ impl Inbox {
         let content = (width - 2. * PAD_PX - SPLITTER_PX).max(120.);
         let measure = crate::render::reading_measure(theme.ui_px).min(content);
         let header = self.panel_header(theme, width, window, cx);
+        let mode_picker = self.agent_mode_picker(theme, cx);
         let grant = self.agent_grant().unwrap_or(AgentGrant::DISABLED);
         let body: AnyElement = match panel.session() {
             None => harness_list(theme, &self.agent.choices, cursor, &entity).into_any_element(),
@@ -1519,6 +1507,7 @@ impl Inbox {
                         }),
                     )
                     .child(header)
+                    .children(mode_picker)
                     .when(panel.grants_open, |column| {
                         column.child(access_rows(
                             theme,
@@ -1630,7 +1619,11 @@ impl Inbox {
         let dot = if bypass.is_some() { 8. } else { 0. };
         let mode_name = current_mode
             .filter(|_| bypass.is_none())
-            .map(|mode| one_line(&mode.name));
+            .map(|mode| one_line(&mode.name))
+            .or_else(|| {
+                (current_mode.is_none() && panel.mode_session().is_some()).then(|| "Choose".into())
+            });
+        let can_pick_mode = panel.mode_session().is_some();
         let scope_text = |short: bool| {
             self.agent_grant().map(|grant| {
                 let on: Vec<&str> = Control::SCOPES
@@ -1708,19 +1701,41 @@ impl Inbox {
                 };
                 let dotted = scopes.is_some();
                 div()
+                    .id("agent-mode-warning")
                     .flex_none()
                     .whitespace_nowrap()
                     // The header's 10 px gap, trimmed to a space after the dot.
                     .when(dotted, |marker| marker.mr(px(-6.)))
                     .text_color(rgb(tone))
+                    .when(can_pick_mode, |marker| {
+                        marker.cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|inbox, _, window, cx| {
+                                window.focus(&inbox.focus);
+                                inbox.open_agent_mode_picker(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                    })
                     .child(text)
             }))
             .children(mode.map(|mode| {
                 div()
+                    .id("agent-mode")
                     .flex_none()
                     .whitespace_nowrap()
                     .mr(px(-6.))
                     .text_color(rgb(theme.dimmed))
+                    .when(can_pick_mode, |mode| {
+                        mode.cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|inbox, _, window, cx| {
+                                window.focus(&inbox.focus);
+                                inbox.open_agent_mode_picker(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                    })
                     .child(mode_label(&mode))
             }))
             .children(scopes.map(|scopes| {

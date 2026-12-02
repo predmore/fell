@@ -182,6 +182,11 @@ impl Panel {
             .find(|session| session.account == account)
     }
 
+    pub fn mode_session(&self) -> Option<&Session> {
+        self.session()
+            .filter(|session| session.state == HostState::Ready && !session.modes.is_empty())
+    }
+
     /// Whether any account's agent waits on the user.
     pub fn waiting(&self) -> bool {
         self.sessions.iter().any(Session::waiting)
