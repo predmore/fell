@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::Error;
 use crate::account::BackendKind;
-use crate::backend::{ImapBackend, MailBackend, MailboxDelta, SyncProgress};
+use crate::backend::{ImapBackend, MailBackend, MailboxDelta, SyncCursor, SyncProgress};
 use crate::store::Store;
 use crate::sync::{fetch_message_bodies, sync_once, sync_with_progress};
 
@@ -13,7 +13,7 @@ use super::sync_tests::{
     account, body_fetches, commands, config, empty_mailbox, sample_state, stored, unused_smtp,
 };
 use super::test_server::{BodyForm, FixtureMailbox, FixtureMessage, TestServer, TestState};
-use super::{Windows, decode_cursor, set_windows};
+use super::{MailboxCheckpoint, Windows, decode_cursor, set_windows};
 
 /// `count` messages, UIDs from 1, each a minute newer than the last, so the
 /// highest UID is the newest. Subjects are `{prefix} {uid}`.
@@ -309,6 +309,178 @@ fn a_restart_resumes_below_the_windows_already_read() {
     }
     assert_eq!(store.list_threads(&acct.id).unwrap().len(), 120);
     assert!(!stored(&store, &acct, "In1@x").unwrap().snippet.is_empty());
+}
+
+#[test]
+fn a_large_sparse_inbox_resumes_after_two_partial_window_fetches() {
+    let _sizes = set_windows(Windows {
+        first: 10,
+        window: 40,
+        inbox_head: 2_000,
+        ..SMALL
+    });
+    const COUNT: u32 = 1_024;
+    const UID_STEP: u32 = 100;
+    let mut inbox = folder("INBOX", "", 3, "In", COUNT);
+    for message in &mut inbox.messages {
+        message.uid *= UID_STEP;
+    }
+    inbox.uidnext = Some(COUNT * UID_STEP + 1);
+    let server = TestServer::spawn(state_with(vec![inbox]));
+    let backend = backend_for(&server);
+    let acct = account("a1", BackendKind::Imap);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mail.db");
+    let uids = || (1..=COUNT).map(|uid| uid * UID_STEP);
+    let known = |store: &Store| {
+        store
+            .stored_uids(&acct.id, "INBOX", 3, (1, COUNT * UID_STEP))
+            .unwrap()
+    };
+
+    let mut already_stored = Vec::new();
+    for committed in [10, 50] {
+        // Flush both complete literals before the fixture drops the socket.
+        let _batch = super::limit_fetch_batch(2);
+        let store = Store::open(&path).unwrap();
+        let floor = (COUNT - committed + 1) * UID_STEP;
+        let mut dropped = false;
+        let (_, result) = run_pass(&backend, &store, &mut |delta| {
+            if !dropped
+                && inbox_checkpoint(delta.cursor.as_ref()).and_then(|saved| saved.floor)
+                    == Some(floor)
+            {
+                server.state.lock().unwrap().close_after_body_fetches = Some(2);
+                dropped = true;
+            }
+            false
+        });
+        assert!(dropped);
+        assert!(result.is_err());
+        let cursor = store.sync_cursor(&acct.id).unwrap();
+        assert_eq!(
+            inbox_checkpoint(cursor.as_ref()).unwrap().floor,
+            Some(floor)
+        );
+        // The test server returns the bottom two bodies of the next window
+        // before disconnecting. It sent all of that window's headers first.
+        let expected: Vec<_> = uids()
+            .skip((COUNT - committed - 40) as usize)
+            .take(2)
+            .chain(uids().skip((COUNT - committed) as usize))
+            .collect();
+        assert_eq!(known(&store), expected);
+        assert_eq!(
+            store.list_threads(&acct.id).unwrap().len(),
+            (committed + 40) as usize
+        );
+        assert_body_fetches_exclude(&server, &already_stored);
+        already_stored = expected;
+        let mut state = server.state.lock().unwrap();
+        state.close_after_body_fetches = None;
+        state.commands.clear();
+    }
+
+    let store = Store::open(&path).unwrap();
+    let report = sync_once(&acct, &backend, &store).unwrap();
+    assert_eq!(report.new_messages, None);
+    assert_body_fetches_exclude(&server, &already_stored);
+    assert_eq!(known(&store), uids().collect::<Vec<_>>());
+    assert_eq!(store.list_threads(&acct.id).unwrap().len(), COUNT as usize);
+    let cursor = store.sync_cursor(&acct.id).unwrap();
+    assert_eq!(inbox_checkpoint(cursor.as_ref()).unwrap().floor, None);
+}
+
+fn inbox_checkpoint(cursor: Option<&SyncCursor>) -> Option<MailboxCheckpoint> {
+    decode_cursor(cursor)
+        .into_iter()
+        .find_map(|(name, checkpoint)| (name == "INBOX").then_some(checkpoint))
+}
+
+fn assert_body_fetches_exclude(server: &TestServer, stored_uids: &[u32]) {
+    for line in body_fetches(server) {
+        let (_, fetch) = line.split_once("UID FETCH ").unwrap();
+        let (set, _) = fetch.split_once(' ').unwrap();
+        for span in set.split(',') {
+            let (first, last) = span.split_once(':').unwrap_or((span, span));
+            let range = first.parse::<u32>().unwrap()..=last.parse().unwrap();
+            assert!(
+                !stored_uids.iter().any(|uid| range.contains(uid)),
+                "a body committed before the restart was requested again: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_uidvalidity_change_after_restart_discards_the_saved_floor() {
+    let _sizes = set_windows(Windows {
+        inbox_head: 1_000,
+        ..SMALL
+    });
+    let server = TestServer::spawn(state_with(vec![folder("INBOX", "", 3, "In", 120)]));
+    let backend = backend_for(&server);
+    let acct = account("a1", BackendKind::Imap);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mail.db");
+    {
+        let store = Store::open(&path).unwrap();
+        let (_, result) = run_pass(&backend, &store, &mut |delta| {
+            inbox_checkpoint(delta.cursor.as_ref()).and_then(|saved| saved.floor) == Some(61)
+        });
+        assert!(result.is_err());
+        assert!(stored(&store, &acct, "In60@x").is_none());
+        let survivor = stored(&store, &acct, "In119@x").unwrap();
+        store
+            .label_thread(
+                &acct.id,
+                &survivor.thread_id,
+                crate::LabelChange::Add("keep".into()),
+            )
+            .unwrap();
+    }
+    {
+        let mut state = server.state.lock().unwrap();
+        let inbox = &mut state.mailboxes[0];
+        inbox.uidvalidity = 7;
+        // Two surviving IDs trade UIDs. The old highest UID disappears and
+        // a different message is added at the end of the new generation.
+        inbox.messages.swap(117, 118);
+        inbox.messages[117].uid = 118;
+        inbox.messages[118].uid = 119;
+        let replacement = numbered("New", 1).pop().unwrap();
+        inbox.messages[119] = FixtureMessage {
+            uid: 121,
+            ..replacement
+        };
+        inbox.uidnext = Some(122);
+    }
+
+    let store = Store::open(&path).unwrap();
+    sync_once(&acct, &backend, &store).unwrap();
+    let cursor = store.sync_cursor(&acct.id).unwrap();
+    let checkpoint = inbox_checkpoint(cursor.as_ref()).unwrap();
+    assert_eq!(checkpoint.uidvalidity, 7);
+    assert_eq!(checkpoint.floor, None);
+    assert!(
+        store
+            .stored_uids(&acct.id, "INBOX", 3, (1, 120))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.stored_uids(&acct.id, "INBOX", 7, (1, 121)).unwrap(),
+        (1..=119).chain([121]).collect::<Vec<_>>()
+    );
+    assert_eq!(store.list_threads(&acct.id).unwrap().len(), 120);
+    assert!(stored(&store, &acct, "In120@x").is_none());
+    assert_eq!(
+        stored(&store, &acct, "New1@x").unwrap().snippet,
+        "body of New 1"
+    );
+    let survivor = stored(&store, &acct, "In119@x").unwrap();
+    assert_eq!(survivor.labels, ["keep"]);
+    assert_eq!(survivor.remote_id.0, "imap:7:118:INBOX");
 }
 
 #[test]

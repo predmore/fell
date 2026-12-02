@@ -1228,6 +1228,8 @@ pub(crate) fn snippet(text: &str) -> String {
 }
 
 #[cfg(test)]
+mod robustness_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::account::AccountId;
