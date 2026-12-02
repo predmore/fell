@@ -984,6 +984,16 @@ fn settle_one(
         return Ok(Outcome::Done);
     }
     let tokens = split_field(&stored.folders);
+    if tokens.iter().any(|token| token == folder)
+        && super::sent::preserve_during_draft_cleanup(
+            conn,
+            account_id,
+            &stored.canonical_id,
+            folder,
+        )?
+    {
+        return Ok(Outcome::Done);
+    }
     let kept: Vec<String> = tokens
         .iter()
         .filter(|token| token.as_str() != folder)

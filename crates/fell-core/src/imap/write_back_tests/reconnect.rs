@@ -894,6 +894,118 @@ fn imap_keyword_edits_drop_after_offline_uid_reuse() {
 }
 
 #[test]
+fn a_confirmed_bridge_send_keeps_its_local_copy_if_sent_vanishes_during_drafts_cleanup() {
+    for stale_draft in [false, true] {
+        let (dir, path) = write_back_db("bridge-send-drafts-cleanup");
+        let server = TestServer::spawn(state_with(vec![
+            mailbox("INBOX", "", 7, &[]),
+            mailbox(SERVER_DRAFTS, "\\Drafts", 64, &[]),
+            mailbox("Filed mail", "\\Sent", 65, &[]),
+        ]));
+        let mut fx = Fixture::with_server_for_backend(
+            Store::open(&path).unwrap(),
+            server,
+            BackendKind::Bridge,
+        );
+        let config = fx.account_config();
+        assert!(!config.append_sent());
+        let account = &fx.account.id;
+        let hub = draft_hub(&dir.path().join("drafts"), &fx);
+        queue_draft_body(&hub, "Original draft");
+        assert_eq!(fx.replay_as_window().sent, 1);
+        queue_draft_body(&hub, "Reviewed revision before Send");
+        assert_eq!(fx.replay_as_window().sent, 1);
+        assert_eq!(fx.on_server(SERVER_DRAFTS), [(2, "Weekly notes".into())]);
+
+        let outgoing = hub
+            .with_session("draft-test", |session| {
+                let outgoing = session.prepare_send().unwrap();
+                session.begin_send(&outgoing.message_id).unwrap();
+                outgoing
+            })
+            .unwrap();
+        crate::smtp::tests::confirm_fixture_delivery(&fx.backend.config, account, &outgoing.mime)
+            .unwrap();
+        fx.store
+            .record_sent_message(
+                account,
+                "draft-test",
+                &outgoing.message_id,
+                &[],
+                &outgoing.mime,
+                config.append_sent(),
+            )
+            .unwrap();
+        drop(hub);
+
+        // Bridge owns Sent filing. An ordinary edit before Send does not
+        // make Fell upload a second copy or delete anything in Sent.
+        fx.deliver("Filed mail", 1, outgoing.mime.clone());
+        fx.sync();
+        assert!(fx.copy_recorded("Filed mail", 1));
+        fx.server
+            .writes
+            .lock()
+            .unwrap()
+            .acknowledge_expunge_without_removing = stale_draft;
+        fx.clear_commands();
+        let report = fx.replay_as_window();
+        assert_eq!(report.sent, usize::from(!stale_draft), "{report:?}");
+        assert_eq!(report.waiting, usize::from(stale_draft), "{report:?}");
+        assert_eq!(
+            fx.mutations(),
+            ["UID STORE 2 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 2"]
+        );
+        if !stale_draft {
+            assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+            assert_eq!(fx.on_server("Filed mail"), [(1, "Weekly notes".into())]);
+            continue;
+        }
+
+        assert_eq!(fx.on_server(SERVER_DRAFTS), [(2, "Weekly notes".into())]);
+        fx.server
+            .writes
+            .lock()
+            .unwrap()
+            .acknowledge_expunge_without_removing = false;
+        fx.edit_from_another_client(|client| {
+            client.select("Filed mail").unwrap();
+            client.mark_deleted(1).unwrap();
+            client.expunge_uid(1).unwrap();
+        });
+        fx.sync();
+        assert!(fx.on_server("Filed mail").is_empty());
+        assert!(fx.mutations().is_empty());
+        assert_eq!(fx.subjects("Filed mail"), ["Weekly notes"]);
+        drop(fx.store);
+        fx.store = Store::open(&path).unwrap();
+        let status = fx
+            .store
+            .write_back_status(account, config.append_sent())
+            .unwrap();
+        assert_eq!(status.notices.len(), 1);
+        assert_eq!(status.notices[0].1.reason, DropReason::UnconfirmedAppend);
+        assert_eq!(status.notices[0].1.kind, OutboxKind::AppendSent);
+        assert_eq!(
+            fx.store
+                .claim_compose_send(account, "draft-test", Some(outgoing.message_id.as_str()))
+                .unwrap(),
+            Some(crate::compose::SendLock::Sent)
+        );
+
+        fx.make_due();
+        assert_eq!(fx.replay_as_window().sent, 1);
+        assert_eq!(fx.replay_as_window(), Default::default());
+        assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+        assert_eq!(fx.subjects("Filed mail"), ["Weekly notes"]);
+        assert_eq!(
+            fx.mutations(),
+            ["UID STORE 2 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 2"]
+        );
+    }
+}
+
+#[test]
 fn sent_append_with_a_lost_reply_is_not_recreated_after_another_client_expunge() {
     let (_dir, path) = write_back_db("sent-client-expunge");
     let fx = Fixture::with(

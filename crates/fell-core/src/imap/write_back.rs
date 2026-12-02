@@ -741,6 +741,20 @@ impl Pass<'_> {
             session.expunge_uid(uid).map_err(write_error)
         };
         match cleanup(session) {
+            Ok(()) if entry.kind == OutboxKind::DeleteDraft => {
+                // A tagged OK is not proof that this UID left Drafts.
+                if session
+                    .search_uid_range(uid, uid, 1)
+                    .map_err(write_error)?
+                    .is_empty()
+                {
+                    Ok(())
+                } else {
+                    Err(Stop::DraftCleanupRefused(
+                        "Drafts still lists the UID after expunge".into(),
+                    ))
+                }
+            }
             // A server may refuse STORE or EXPUNGE after someone already
             // removed the UID. Only an explicit empty listing settles it.
             Err(Stop::DraftCleanupRefused(_))

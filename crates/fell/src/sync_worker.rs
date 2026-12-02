@@ -438,7 +438,12 @@ fn run(
         if let Some(queue) = notifications {
             queue.pass_ended();
         }
-        if !alive || stopping() || !refresh_trash_confirmation() || !report_held() {
+        if !alive
+            || stopping()
+            || !refresh_trash_confirmation()
+            || !report_held()
+            || !report_write_back_status()
+        {
             return;
         }
         // Fold the log back into the file between passes so readers stay fast.

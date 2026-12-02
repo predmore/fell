@@ -49,6 +49,7 @@ pub(in crate::imap) struct WriteFixture {
     pub lose_before_store: bool,
     pub lose_before_expunge: bool,
     pub refuse_expunge: bool,
+    pub acknowledge_expunge_without_removing: bool,
     pub before_store: Option<Box<dyn FnOnce() + Send>>,
     pub refuse_store_uid: Option<u32>,
     pub read_only_mailbox: Option<String>,
@@ -221,6 +222,8 @@ pub(super) fn handle(
                     return true;
                 } else if writes.refuse_expunge {
                     format!("{tag} NO UID EXPUNGE refused\r\n")
+                } else if writes.acknowledge_expunge_without_removing {
+                    format!("{tag} OK UID EXPUNGE completed\r\n")
                 } else {
                     expunge_uid(tag, args, &mut state, selected)
                 }

@@ -174,6 +174,59 @@ pub(super) fn copy_arrived(
     Ok(())
 }
 
+/// Keep the locally confirmed delivery when Bridge loses its Sent copy
+/// while the same send's Drafts cleanup is unconfirmed.
+pub(super) fn preserve_during_draft_cleanup(
+    conn: &Connection,
+    account: &AccountId,
+    message_id: &str,
+    folder: &str,
+) -> Result<bool> {
+    const COPY_DISAPPEARED: &str =
+        "Server Sent copy disappeared before Drafts cleanup was confirmed";
+    let account = account.as_str();
+    let reason = crate::outbox::DropReason::DraftCleanup.code();
+    let saved = conn.prepare_cached(
+        "INSERT OR IGNORE INTO local_sent (account_id, message_id, folder)
+         SELECT ?1, ?2, ?3
+         WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1 AND backend_kind = 'bridge')
+           AND EXISTS (SELECT 1 FROM folder_roles WHERE account_id = ?1 AND role = 'sent' AND name = ?3)
+           AND EXISTS (
+             SELECT 1 FROM compose_send s JOIN server_outbox cleanup
+               ON cleanup.account_id = s.account_id AND cleanup.draft_id = s.draft_id
+             JOIN write_back_accounts wb
+               ON wb.account_id = s.account_id AND wb.generation = cleanup.generation AND wb.enabled
+             WHERE s.account_id = ?1 AND s.message_id = ?2 AND s.state = 'sent'
+               AND cleanup.kind = 'delete_draft' AND cleanup.action_id IS NULL
+               AND (cleanup.state = 'pending' OR cleanup.notice_reason = ?4)
+           )
+           AND NOT EXISTS (SELECT 1 FROM server_outbox
+                 WHERE account_id = ?1 AND message_id = ?2 AND kind = 'append_sent'
+                   AND error != ?5)",
+    )?.execute(params![account, message_id, folder, reason, COPY_DISAPPEARED])?;
+    if saved != 0 {
+        // This is an observed outcome, with no pending write or SMTP payload.
+        conn.execute(
+            "INSERT INTO server_outbox
+                (account_id, kind, state, message_id, source_folder, target_folder,
+                 error, notice_reason, created_unix, settled_unix, generation)
+             SELECT ?1, 'append_sent', 'dropped', ?2, '', ?3, ?4, ?5, ?6, ?6, generation
+             FROM write_back_accounts WHERE account_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM server_outbox WHERE account_id = ?1
+                   AND message_id = ?2 AND kind = 'append_sent' AND error = ?4)",
+            params![
+                account,
+                message_id,
+                folder,
+                COPY_DISAPPEARED,
+                crate::outbox::DropReason::UnconfirmedAppend.code(),
+                crate::outbox::now_unix()
+            ],
+        )?;
+    }
+    Ok(saved != 0)
+}
+
 /// The first LIST may discover a localized Sent folder after the send.
 pub(super) fn on_listing(
     conn: &Connection,
