@@ -104,7 +104,8 @@ impl Store {
         register_index(&self.conn, key)
     }
 
-    /// Remove one key and its passages, leaving other accounts and keys alone.
+    /// Remove one key and its passages. Purging the build target also clears
+    /// the search selection for the account.
     pub fn purge_embedding_index(&self, key: &EmbeddingIndexKey) -> Result<()> {
         self.conn.execute(
             "DELETE FROM embedding_index_keys WHERE account_id = ?1 AND provider_kind = ?2
@@ -338,6 +339,22 @@ mod tests {
                 .len(),
             3
         );
+
+        store
+            .select_embedding_index(&new.account, Some(&old.provider), Some(&new.provider))
+            .unwrap();
+        assert_eq!(
+            store.active_embedding_index(&new.account).unwrap().as_ref(),
+            Some(&new)
+        );
+        store.purge_embedding_index(&old).unwrap();
+        assert!(
+            store
+                .embedding_index_status(&new.account)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.indexed_passages(&new, &id).unwrap().is_some());
     }
 
     #[test]

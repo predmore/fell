@@ -127,8 +127,8 @@ The store records the index being built and the index selected for search.
 A previous index can stay active during a rebuild if its provider is still
 authorized. The new index takes over once it covers 20 percent of the
 mailbox and the newest 2,000 messages, or all messages in a smaller mailbox.
-The build continues after that point. Turning embeddings off clears the
-selection immediately.
+The build continues after that point. Turning embeddings off or purging the
+build target clears the account's search selection immediately.
 
 ### Hybrid search
 

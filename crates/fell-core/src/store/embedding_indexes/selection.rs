@@ -28,14 +28,15 @@ pub struct EmbeddingIndexStatus {
 }
 
 impl Store {
-    /// Select the provider to build. An existing search index can remain
-    /// active if it is the target or matches the explicitly authorized
-    /// previous provider. Selecting `None` clears the search selection.
+    /// Select the provider to build. To retain a different search key,
+    /// pass the provider from `active_embedding_index` as `authorized_active`
+    /// after checking its authorization. Pass it on each selection, including
+    /// startup. Selecting `None` clears the search selection.
     pub fn select_embedding_index(
         &self,
         account: &AccountId,
         target: Option<&ProviderId>,
-        authorized_previous: Option<&ProviderId>,
+        authorized_active: Option<&ProviderId>,
     ) -> Result<()> {
         let Some(target) = target else {
             self.conn.execute(
@@ -52,7 +53,7 @@ impl Store {
         register_index(&tx, &target)?;
         let target_id = key_id(&tx, &target)?
             .ok_or_else(|| Error::Invalid("embedding index key is missing".into()))?;
-        let allowed_id = match authorized_previous {
+        let allowed_id = match authorized_active {
             Some(provider) => key_id(
                 &tx,
                 &EmbeddingIndexKey {
@@ -205,7 +206,12 @@ fn coverage(conn: &Connection, account: &AccountId, index_id: i64) -> Result<(u6
         "SELECT (SELECT count(*) FROM embedding_index_messages WHERE index_id = ?1),
                 (SELECT count(*) FROM messages WHERE account_id = ?2)",
         params![index_id, account.as_str()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| {
+            // SQLite returns nonnegative counts as signed integers.
+            let indexed: i64 = row.get(0)?;
+            let total: i64 = row.get(1)?;
+            Ok((indexed as u64, total as u64))
+        },
     )
     .map_err(Into::into)
 }
