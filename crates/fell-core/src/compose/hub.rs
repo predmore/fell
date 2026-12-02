@@ -1880,6 +1880,11 @@ mod tests {
         assert_eq!(file_mode(&path), 0o600);
         assert_eq!(file_mode(&run.join("live.sock.lock")), 0o600);
         assert!(connect_draft_socket(&path).is_ok());
+
+        // Bind exposes the socket before setting its final mode. The parent
+        // must already protect it, and the same user can connect immediately.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(connect_draft_socket(&path).is_ok());
         fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             connect_draft_socket(&path).unwrap_err().kind(),
