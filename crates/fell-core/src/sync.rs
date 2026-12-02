@@ -131,6 +131,8 @@ fn sync_on(
         }
     };
     check()?;
+    // A previous pass may have ended while a reader still pinned its WAL.
+    store.reclaim_sync_wal();
     store.upsert_account(account)?;
     let cursor = store.sync_cursor_for_pass(&account.id)?;
     let mut observer = arrivals.and_then(|send| {

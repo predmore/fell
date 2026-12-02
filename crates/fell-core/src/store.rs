@@ -49,6 +49,11 @@ pub use triage::{MUTED, SNOOZED};
 pub(crate) mod views;
 mod write_lock;
 
+const WAL_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+// Leave half the budget for the next transaction. A fetched body also
+// writes its search index and can use several times its wire size.
+const SYNC_WAL_CHECKPOINT_BYTES: u64 = WAL_BUDGET_BYTES / 2;
+
 pub(crate) use bodies::html_excerpt_text;
 pub use bodies::{BodyRequest, PartKinds, PartStamp};
 pub use intents::PendingFlags;
@@ -631,6 +636,25 @@ impl Store {
         }
     }
 
+    /// Reclaim space before another sync batch appends to the WAL. SQLite
+    /// checkpoints after a commit, so if a reader has just left, the next
+    /// writer could otherwise append a whole batch before reclaiming space.
+    /// A still-active snapshot or a single large transaction can exceed the
+    /// budget. Keep SQLite's automatic checkpoints and never wait for a lock.
+    pub(crate) fn reclaim_sync_wal(&self) {
+        let Some(path) = &self.path else { return };
+        if std::fs::metadata(wal_path(path))
+            .is_ok_and(|meta| meta.len() >= SYNC_WAL_CHECKPOINT_BYTES)
+            && let Err(err) = self.checkpoint(true)
+        {
+            crate::diagnostic!(
+                WARN,
+                "Could not reclaim sync WAL space",
+                error = &err as &dyn std::error::Error
+            );
+        }
+    }
+
     /// Exercise unwinding while this store has an uncommitted write.
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
@@ -702,9 +726,8 @@ impl Store {
         // shapes, together use more than rusqlite's default of 16 cached
         // statements. Past that, each read prepares its SQL again.
         conn.set_prepared_statement_cache_capacity(64);
-        // A first sync can push gigabytes through the log. SQLite reuses the
-        // file after a checkpoint but never shrinks it; this trims it back.
-        conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
+        // Limit the space SQLite retains after resetting the WAL.
+        conn.pragma_update(None, "journal_size_limit", WAL_BUDGET_BYTES as i64)?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(correspondents::QUEUE)?;
         ensure_message_columns(&conn)?;
@@ -1355,8 +1378,10 @@ impl Store {
     /// Sync begins its batches back to back. A write already waiting for
     /// the lock goes first.
     fn begin_sync_write(&self) -> Result<WriteTx<'_>> {
-        self.lock_wait
-            .behind_waiting_writes(|| immediate_transaction(&self.conn))
+        self.lock_wait.behind_waiting_writes(|| {
+            self.reclaim_sync_wal();
+            immediate_transaction(&self.conn)
+        })
     }
 
     /// Tests: count down `fail_after_flags` and fail when it runs out.
@@ -3054,11 +3079,7 @@ fn open_requested_or_canonical(
 
 #[cfg(unix)]
 fn canonical_wal_has_frames(canonical: &Path) -> bool {
-    let mut wal = canonical.as_os_str().to_os_string();
-    wal.push("-wal");
-    std::fs::metadata(std::path::Path::new(&wal))
-        .map(|meta| meta.len() > 0)
-        .unwrap_or(false)
+    std::fs::metadata(wal_path(canonical)).is_ok_and(|meta| meta.len() > 0)
 }
 
 fn open_mailbox_db(path: &Path) -> Result<Connection> {
@@ -3221,13 +3242,17 @@ fn create_private_file(path: &Path) -> Result<()> {
 
 fn restrict_store_files(path: &Path) -> Result<()> {
     restrict_mode(path)?;
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    restrict_mode(Path::new(&wal))?;
+    restrict_mode(&wal_path(path))?;
     let mut shm = path.as_os_str().to_os_string();
     shm.push("-shm");
     restrict_mode(Path::new(&shm))?;
     Ok(())
+}
+
+fn wal_path(path: &Path) -> std::path::PathBuf {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    wal.into()
 }
 
 fn restrict_mode(path: &Path) -> Result<()> {
