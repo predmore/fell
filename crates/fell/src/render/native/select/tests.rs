@@ -1452,6 +1452,7 @@ fn stacked_receipt_hides_an_empty_field_label_without_losing_its_slot() {
             "<table><tr><th>NorthwesternServicePoint</th><th>Quantity</th><th>Price</th></tr>",
             "<tr><td rowspan='2'>Harbour</td><td>2</td><td>12.00</td></tr>",
             "<tr><td></td><td><a href='https://example.test/receipt'>23.00</a></td></tr>",
+            "<tr><td></td><td></td><td>35.00</td></tr>",
             "</table>",
         ),
         Some(ScrollHandle::new()),
@@ -1475,6 +1476,7 @@ fn stacked_receipt_hides_an_empty_field_label_without_losing_its_slot() {
         assert_eq!(row.cells.len(), 3);
         assert_eq!(row.cells[1].size.height == px(0.), stacked);
         if stacked {
+            assert_eq!(row.cells[2].top() - row.cells[0].bottom(), px(4.));
             assert!(
                 row.cells[0].size.height > px(0.),
                 "the carried value is visible"
@@ -1483,6 +1485,14 @@ fn stacked_receipt_hides_an_empty_field_label_without_losing_its_slot() {
                 row.cells[2].size.height > px(0.),
                 "the linked price is visible"
             );
+            let last = state
+                .table_rows
+                .iter()
+                .find(|bounds| bounds.id == (id, row.id.1 + 1))
+                .unwrap();
+            assert_eq!(last.cells.len(), 3);
+            assert_eq!(last.cells[0].top(), last.cells[2].top());
+            assert_eq!(last.cells[1].top(), last.cells[2].top());
         }
     }
 }

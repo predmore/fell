@@ -2197,10 +2197,10 @@ impl TableElement {
         let label_width = measure.label_width;
         let beside = label_width + TABLE_CELL_PAD_PX + value_basis <= room;
         let mut cells = row.into_iter();
+        let mut has_visible_field = false;
         let row = self
             .row()
             .flex_col()
-            .gap(px(4.))
             .px(px(TABLE_CELL_PAD_PX / 2.))
             .py_2()
             .children(measure.labels.iter().filter_map(|label| {
@@ -2208,9 +2208,14 @@ impl TableElement {
                 if cell.as_ref().is_some_and(|cell| cell.colspan == 0) {
                     return None;
                 }
-                let show_label = cell.as_ref().is_some_and(|cell| {
-                    cell.colspan == 1 && (cell.has_content || cell.stacked_continuation.is_some())
-                });
+                let has_value = cell
+                    .as_ref()
+                    .is_some_and(|cell| cell.has_content || cell.stacked_continuation.is_some());
+                let show_label = has_value && cell.as_ref().is_some_and(|cell| cell.colspan == 1);
+                // Keep the empty child for selection coordinates, but space
+                // only the fields that are visible.
+                let gap = has_value && has_visible_field;
+                has_visible_field |= has_value;
                 let label = div()
                     .font_weight(FontWeight::BOLD)
                     .text_color(paint(self.palette.dimmed))
@@ -2225,6 +2230,7 @@ impl TableElement {
                 Some(
                     div()
                         .flex()
+                        .when(gap, |field| field.mt(px(4.)))
                         .when_else(
                             beside,
                             |field| field.gap(px(TABLE_CELL_PAD_PX)),
