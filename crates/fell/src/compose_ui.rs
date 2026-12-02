@@ -3519,6 +3519,7 @@ impl Render for ComposeView {
         let painted = self.painted_frame.clone();
         let hub = self.hub.clone();
         let draft = self.draft_id.clone();
+        let compose = cx.weak_entity();
         div()
             .id("compose")
             .track_focus(&self.focus)
@@ -3548,11 +3549,20 @@ impl Render for ComposeView {
                 root.child(
                     gpui::canvas(
                         |_, _, _| (),
-                        move |_, _, _, _| {
-                            *painted.borrow_mut() = frame.filter(|frame| {
+                        move |_, _, window, cx| {
+                            let seen = frame.filter(|frame| {
                                 hub.with_session(&draft, |session| session.mark_frame_seen(frame))
                                     == Some(true)
                             });
+                            let mut painted = painted.borrow_mut();
+                            let refresh = seen.is_some() && *painted != seen;
+                            *painted = seen;
+                            if refresh {
+                                // The footer was built before this frame was accepted.
+                                window.defer(cx, move |_, cx| {
+                                    let _ = compose.update(cx, |_, cx| cx.notify());
+                                });
+                            }
                         },
                     )
                     .absolute()
@@ -11380,6 +11390,30 @@ mod tests {
             assert_eq!(prepared.outgoing.draft.to, ["second@example.test"]);
             hub.with_session("draft", |session| session.end_send(None));
         });
+    }
+
+    #[test]
+    fn painting_a_changed_draft_invalidates_the_send_status_once() {
+        let (_root, folder, hub) = compose_review_fixture("Before\n");
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub.clone(), "draft", folder, cx));
+        cx.run_until_parked();
+
+        let notifications = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = notifications.clone();
+        let _subscription =
+            cx.update(|_, cx| cx.observe(&view, move |_, _| observed.set(observed.get() + 1)));
+        view.update(cx, |_, cx| {
+            hub.with_session("draft", |session| {
+                session.set_body_from_user("After\n".into());
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // One notification requests the edited frame, then painting it
+        // requests the footer refresh. The second paint must settle.
+        assert_eq!(notifications.get(), 2);
     }
 
     #[test]
