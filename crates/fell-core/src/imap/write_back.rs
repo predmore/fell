@@ -703,18 +703,32 @@ impl Pass<'_> {
                 && let Some(placed) = placed.as_ref().filter(|placed| *placed != copy)
             {
                 self.select_draft_cleanup(session, copy)?;
-                if session
-                    .search_uid_range(copy.uid, copy.uid, 1)
-                    .map_err(draft_cleanup_error)?
-                    .is_empty()
-                {
-                    conflict = Self::has_draft_conflict(
+                let old_deleted = match session.keyword(copy.uid, "\\Deleted") {
+                    Ok(deleted) => deleted,
+                    Err(WriteError::Refused(_)) => None,
+                    Err(error) => return Err(draft_cleanup_error(error)),
+                };
+                // An empty or unusable FETCH is insufficient proof of absence.
+                let old_exists = old_deleted.is_some()
+                    || !session
+                        .search_uid_range(copy.uid, copy.uid, 1)
+                        .map_err(draft_cleanup_error)?
+                        .is_empty();
+                if !old_exists || old_deleted == Some(true) {
+                    conflict = match Self::has_draft_conflict(
                         session,
                         copy,
                         placed,
                         draft.current_message_id.as_deref(),
-                    )?;
-                } else {
+                    ) {
+                        Ok(found) => found,
+                        // The lookup only informs the marker. A refused
+                        // lookup does not hold up a confirmed upload.
+                        Err(WriteError::Refused(_)) => false,
+                        Err(error) => return Err(draft_cleanup_error(error)),
+                    };
+                }
+                if old_exists {
                     self.delete_draft_copy(session, entry, copy)?;
                 }
             }
@@ -743,14 +757,14 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// The previous UID is gone. Recognize another revision by the exact
-    /// earlier Message-ID on a newer, live UID in the same mailbox epoch.
+    /// The previous UID is gone or marked deleted. Recognize another revision
+    /// by the exact earlier Message-ID on a newer, live UID in the same epoch.
     fn has_draft_conflict(
         session: &mut WriteSession,
         old: &drafts::Copy,
         placed: &drafts::Copy,
         message_id: Option<&str>,
-    ) -> Result<bool, Stop> {
+    ) -> Result<bool, WriteError> {
         let Some(id) = message_id.filter(|id| !id.is_empty() && !is_synthetic_message_id(id))
         else {
             return Ok(false);
@@ -759,26 +773,15 @@ impl Pass<'_> {
         {
             return Ok(false);
         }
-        let mut candidates = session
-            .search_message_id(id, RECOVERY_UID_LIMIT, None)
-            .map_err(draft_cleanup_error)?;
+        let mut candidates = session.search_message_id(id, RECOVERY_UID_LIMIT, None)?;
         candidates.retain(|uid| *uid > old.uid && *uid != placed.uid);
         for batch in candidates.chunks(RECOVERY_HEADER_BATCH) {
-            for (uid, headers) in session
-                .uid_fetch_message_ids(batch)
-                .map_err(draft_cleanup_error)?
-            {
+            for (uid, headers) in session.uid_fetch_message_ids(batch)? {
                 if batch.binary_search(&uid).is_ok()
                     && draft_message_id(&headers).as_deref() == Some(id)
-                    && session
-                        .keyword(uid, "\\Deleted")
-                        .map_err(draft_cleanup_error)?
-                        == Some(false)
+                    && session.keyword(uid, "\\Deleted")? == Some(false)
                 {
-                    return Ok(session
-                        .keyword(placed.uid, "\\Deleted")
-                        .map_err(draft_cleanup_error)?
-                        == Some(false));
+                    return Ok(session.keyword(placed.uid, "\\Deleted")? == Some(false));
                 }
             }
         }

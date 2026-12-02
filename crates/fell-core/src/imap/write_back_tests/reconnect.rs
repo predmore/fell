@@ -1089,11 +1089,56 @@ fn a_draft_replaced_by_another_client_offline_keeps_both_edits() {
 }
 
 #[test]
+fn a_deleted_draft_uid_can_have_a_surviving_conflicting_revision() {
+    let (dir, path) = write_back_db("draft-conflict-old-uid-marked-deleted");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    queue_draft_body(&hub, "Starting revision");
+    assert_eq!(fx.replay_as_window().sent, 1);
+    queue_draft_body(&hub, "Fell revision");
+    let original = fx.server.state.lock().unwrap().mailboxes[1].messages[0]
+        .raw
+        .clone();
+    let other = String::from_utf8(original)
+        .unwrap()
+        .replace("Starting revision", "Other client revision");
+    fx.edit_from_another_client(|client| {
+        assert_eq!(client.select(SERVER_DRAFTS).unwrap(), 64);
+        assert_eq!(
+            client
+                .append(&format!("{SERVER_DRAFTS:?}"), other.as_bytes(), true)
+                .unwrap(),
+            Some((64, 2))
+        );
+        client.mark_deleted(1).unwrap();
+    });
+
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert_eq!(
+        fx.mutations(),
+        [
+            "APPEND Work in progress",
+            "UID STORE 1 +FLAGS.SILENT (\\Deleted)",
+            "UID EXPUNGE 1",
+        ]
+    );
+    assert_eq!(
+        fx.on_server(SERVER_DRAFTS),
+        [(2, "Weekly notes".into()), (3, "Weekly notes".into())]
+    );
+    assert!(fx.store.unsent_compose_drafts(&fx.account.id).unwrap()[0].conflicted_copy);
+    let status = fx.store.write_back_status(&fx.account.id, true).unwrap();
+    assert_eq!(status.notices.len(), 1);
+    assert_eq!(status.notices[0].1.reason, DropReason::DraftConflict);
+}
+
+#[test]
 fn a_missing_server_draft_needs_a_live_related_copy_to_be_a_conflict() {
-    for (deliver, same_origin, deleted) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, true),
+    for (deliver, same_origin, deleted, refuse_search) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
     ] {
         let (dir, path) = write_back_db("draft-without-conflict");
         let fx = draft_fixture(Store::open(&path).unwrap());
@@ -1124,6 +1169,7 @@ fn a_missing_server_draft_needs_a_live_related_copy_to_be_a_conflict() {
                 client.mark_deleted(2).unwrap();
             }
         });
+        fx.server.writes.lock().unwrap().refuse_search = refuse_search;
         assert_eq!(fx.replay_as_window().sent, 1);
         fx.sync();
         assert_eq!(fx.mutations(), ["APPEND Work in progress"]);
