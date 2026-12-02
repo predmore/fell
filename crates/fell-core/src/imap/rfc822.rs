@@ -428,22 +428,12 @@ fn parse_message(
 ) -> Message {
     let parsed = MessageParser::new().parse(raw);
     let message_id = message_id_or_uid(parsed.as_ref(), mailbox_raw, uidvalidity, uid, bridge);
-    let in_reply_to = parsed.as_ref().and_then(|message| {
-        message
-            .in_reply_to()
-            .and_then(|ids| ids.first())
-            .filter(|id| !id.is_empty())
-            .map(MessageId::new)
-    });
+    let in_reply_to = parsed
+        .as_ref()
+        .and_then(|message| thread_parent_ids(message.headers().get("In-Reply-To")).next());
     let mut references = parsed
         .as_ref()
-        .and_then(|message| message.references())
-        .map(|ids| {
-            ids.iter()
-                .filter(|id| !id.is_empty())
-                .map(MessageId::new)
-                .collect::<Vec<_>>()
-        })
+        .map(|message| thread_parent_ids(message.headers().get("References")).collect::<Vec<_>>())
         .unwrap_or_default();
     if let Some(parent) = &in_reply_to
         && !references.iter().any(|id| id == parent)
@@ -525,6 +515,39 @@ fn parse_message(
         attachment_names: attachment_names(&parts.mime_parts),
         parts: Some(parts),
     }
+}
+
+fn thread_parent_ids(
+    header: Option<mail_parser::Header<'_>>,
+) -> impl Iterator<Item = MessageId> + '_ {
+    let raw = header.as_ref().map(mail_parser::Header::raw_value);
+    let bracketed = OnceCell::new();
+    header
+        .and_then(|header| header.value().as_text_list())
+        .into_iter()
+        .flat_map(|ids| ids.iter())
+        .map(str::trim)
+        .filter(move |id| {
+            if id.is_empty() || id.contains(char::is_control) {
+                return false;
+            }
+            // Bare prose can masquerade as a parent and block subject
+            // fallback. Bracketed legacy IDs can match stored Message-IDs.
+            !id.contains(char::is_whitespace)
+                || (id.contains('@')
+                    && bracketed
+                        .get_or_init(|| {
+                            raw.and_then(|raw| std::str::from_utf8(raw).ok())
+                                .unwrap_or_default()
+                                .split('<')
+                                .skip(1)
+                                .filter_map(|span| span.split_once('>'))
+                                .map(|(id, _)| id.trim())
+                                .collect::<HashSet<_>>()
+                        })
+                        .contains(id))
+        })
+        .map(MessageId::new)
 }
 
 pub(super) fn valid_date(date: &DateTime) -> Option<i64> {
