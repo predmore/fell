@@ -2,41 +2,32 @@
 
 A fast, native Proton Mail client written in Rust. Threads are first-class. The UI is GPUI on Wayland. AI agents talk to the local store over MCP. They can search, read threads, list labels, triage, and save drafts for you to review. They cannot send mail. Sending stays a confirmation in the Fell window.
 
-## Why this shape
+## Get started on Omarchy or Arch Linux
 
-- **Local store, always.** The UI reads SQLite (with FTS). Sync fills the store in the background. The window never waits on IMAP or Proton's API.
-- **Bridge now, Proton API later.** Backend 1 is Proton Mail Bridge over local IMAP/SMTP. A later backend will use Proton's API directly, behind the same `MailBackend` trait.
-- **Threads first.** Proton conversation ids when we have them, `References` / `In-Reply-To` when we don't.
-- **Agents are guests.** MCP tools see the local index. Sending is a UI-only confirmation path.
+1. Install the signed Fell package on a Wayland desktop. The Arch guide shows how to verify the key and install from the signed repository or directly from a GitHub Release. The repository installs the current stable release and gets updates through `sudo pacman -Syu`. [Arch and Omarchy install guide](packaging/arch/README.md)
+2. Install Proton Mail Bridge using Proton's Linux instructions. Bridge requires a paid Proton Mail plan. Sign in inside Bridge and keep it running. [Proton Mail Bridge for Linux](https://proton.me/support/bridge-for-linux)
+3. Open **Fell** from your app launcher or run `fell` in a terminal. Choose **Proton Mail Bridge**. Enter your mail address and the username and password from **Mailbox details** in Bridge. Enter the Bridge password only in Fell's password field or its interactive terminal prompt. Keep both passwords out of chat, issue reports, screenshots and shell commands.
+4. Choose **Test connection**. If you changed Bridge's ports or connection security, use **Edit servers** and match its Mailbox details. After both checks pass, choose **Continue**, then **Save account**. Unlock your desktop keyring if prompted. If no keyring is available, set up a Secret Service provider such as GNOME Keyring or KeePassXC and retry. [Proton's guide to Linux keyrings](https://proton.me/support/bridge-linux-login-error)
+5. Fell opens the inbox and starts downloading mail in the background. Watch the bottom status bar for progress and **synced just now**. If it says Bridge is offline, open Bridge and make sure you're signed in, then press `Space s` in Fell to sync again. Sync downloads mail to the local store. Server write-back for actions such as archive and marking read is off by default.
 
-Bridge is GPL-3.0 and runs as a **separate process**. Fell does not link it and stays MIT. Details in [docs/licensing.md](docs/licensing.md). Architecture: [docs/architecture.md](docs/architecture.md).
+To try the sample inbox before connecting, run `fell --demo` with no configured account.
 
-## Workspace
+### First keys
 
-```text
-crates/fell-core      accounts, backend trait, sync, SQLite+FTS, threading, search, local actions
-crates/fell-render    styled document, HTML choice, markdown for later compose
-crates/fell-confirm   UI-only token required to mint a send confirmation
-crates/fell-version   build identity shared by the app and the MCP server
-crates/fell           GPUI app (Wayland window, one message body)
-crates/fell-mcp       MCP server (search / read / triage / review drafts; no send)
-```
+| Action | Keys |
+| --- | --- |
+| Move through the list and open a conversation | `j` / `k`, then `Enter` |
+| Return to the list | `Esc` |
+| Go to Inbox, Sent or Drafts | `gi` / `gs` / `gd` |
+| Search mail | `/` |
+| Compose or reply | `c` / `r` |
+| Open the command palette or key reference | `:` / `?` |
 
-## Install on Arch Linux and Omarchy
-
-Fell has a signed pacman repository for `x86_64` and `aarch64`. Import the key and add the repository as the [Arch install guide](packaging/arch/README.md) shows:
-
-```ini
-[fell]
-SigLevel = Required DatabaseRequired
-Server = https://predmore.github.io/fell/pacman/$arch
-```
-
-Then run `sudo pacman -Syu fell`. Later updates arrive with `pacman -Syu`. Each release also has a `fell-<version>-1-<arch>.pkg.tar.zst` with its signature, which you can install with `sudo pacman -U`. If you installed Fell by hand before, the guide shows how to retire those copies without touching your mail and settings.
+Pause after pressing `Space` to see available chords. Use Settings → Keymap → **Show effective bindings** to inspect the active bindings. [Default keybinding reference](docs/keybindings.md)
 
 ## Install from GitHub Releases
 
-The tarball and AppImage work on any distribution. Install WebKitGTK 4.1 from your distro first. Use `sudo pacman -S webkit2gtk-4.1` on Arch or `sudo apt install libwebkit2gtk-4.1-0` on Debian and Ubuntu. Download the tarball or AppImage from [GitHub Releases](https://github.com/predmore/fell/releases). Pick `x86_64` for amd64 or `aarch64` for arm64.
+For a manual install on Linux, download the tarball or AppImage for `x86_64` (amd64) or `aarch64` (arm64). Both use your distro's Wayland, Vulkan and GTK libraries. Install WebKitGTK 4.1 with `sudo pacman -S webkit2gtk-4.1` on Arch or `sudo apt install libwebkit2gtk-4.1-0` on Debian and Ubuntu. [Latest stable release](https://github.com/predmore/fell/releases/latest)
 
 To download and verify the latest stable tarball with the GitHub CLI, run the following in an empty directory on either architecture.
 
@@ -53,6 +44,15 @@ tar -xzf "$asset.tar.gz"
 ```
 
 For the AppImage, download `fell-${tag#v}-$arch.AppImage` and `SHA256SUMS` from the same release. Verify it the same way, then run `chmod +x` on the AppImage and launch it. Both formats include `fell-mcp`. See the Linux packaging guide for launcher installation and AppImage extraction on systems without FUSE. [Linux packaging guide](packaging/linux/README.md)
+
+## How Fell works
+
+- The UI reads a local SQLite store and full-text index. Sync fills both in the background.
+- Fell connects to Proton Mail Bridge over local IMAP and SMTP. The `MailBackend` trait leaves room for a future direct Proton API backend.
+- Conversations use Proton thread IDs when available and reply headers when needed.
+- MCP tools work against the local store. Sending requires confirmation in the Fell window.
+
+Bridge is GPL-3.0 and runs as a separate process. Fell stays MIT. [Licensing](docs/licensing.md) · [Architecture and workspace](docs/architecture.md)
 
 ## Build
 
@@ -80,6 +80,8 @@ Fell and Fell MCP write a rolling log to `${XDG_STATE_HOME:-$HOME/.local/state}/
 
 Use **Open diagnostic log** in the palette to see IMAP write-back attempts. Each entry records the command and limited details such as whether a flag was set or cleared. Entries omit mailbox and keyword names, account identifiers and message UIDs. An entry records a dispatch attempt, which can still fail before the server confirms it.
 
+The status bar shows how many server changes are retrying or need attention. Unconfirmed and failed changes remain visible across folder changes and restarts. Use **Dismiss write-back notices** in the palette to clear the notices you have seen.
+
 `Space ? l` opens the log, and `Space ? c` opens the crash report. Both actions are in the command palette and use `$EDITOR` when set or the system file opener otherwise. On systems with `xdg-terminal-exec`, Fell gives the configured editor a terminal. Help is available on `?` or `Space ? ?`.
 
 Crash reports are stored in `fell/crashes/` under the same state directory. They include the build version, thread, backtrace and up to 200 recent log lines. When a worker recovers from a panic, its report remains available from the crash report action.
@@ -94,20 +96,20 @@ Run `fell --trace` or `FELL_TRACE=1 fell` and open the inbox as usual. Fell prin
 
 Press `Space ? p`, choose **Toggle frame times** in the command palette, or right-click the status bar to show the last inbox frame and the p95 of up to 120 recent frames. The readout measures render through CPU paint. Click it to hide it.
 
-## Connect your mail
+## Account setup from the terminal
 
-Open Fell to choose Proton Mail Bridge or another IMAP account, enter your account details, and test both mail connections. For Proton, install and start [Proton Mail Bridge](https://proton.me/mail/bridge), sign in, and use the IMAP credentials shown under Mailbox details in Bridge. Fell starts syncing when you save the account.
-
-Terminal setup is also available:
+With Bridge running, use the installed binary to set up an account. Enter the Bridge password when prompted.
 
 ```sh
-cargo run -p fell -- account setup   # asks for email, username, Bridge password; checks the login
-cargo run -p fell                    # syncs in the background, then every 60 s
+fell account setup
+fell
 ```
 
-Setup writes `~/.config/fell/accounts/mail.toml` (mode 0600) and saves the entered password in the desktop keyring via Secret Service. Use `--password-command 'pass show bridge'` to read it from a command or `--password-inline` to save it in the file. If you change the login or server settings for a keyring-backed account, run setup again to save the password for those settings.
+Setup writes `~/.config/fell/accounts/mail.toml` (mode 0600) and saves the password in the desktop keyring via Secret Service. Use `--password-command 'pass show bridge'` to read it from a local password manager. If you change the login or server settings for a keyring-backed account, run setup again to save the credential for those settings.
 
-Use `--imap --host imap.example.com` for an IMAP account other than Bridge. Setup also shows where mail is sent (`--smtp-host`, `--smtp-port`, `--smtp-security`; an IMAP account is asked on a terminal) and logs in there without sending anything. `fell account check` tests both logins again. Sync is read-only (`EXAMINE` and `BODY.PEEK`), so nothing changes on the server. `space s` syncs now. When Bridge is down or rejects the login, the status line and the empty inbox say so. `--fixture` opens one stored message so the HTML renderer can be seen. IMAP sync and confirmed SMTP delivery live in `fell-core`. Both ordinary IMAP accounts and Bridge use their configured SMTP settings for sending. The protocol tests use loopback IMAP and SMTP servers. Message bodies are indexed locally with a lexical hash. `fell embeddings install` downloads a small local sentence model (all-MiniLM-L6-v2, 23 MB, Apache-2.0) after showing what it fetches and asking. `fell embeddings status` and `fell embeddings remove` report on it and delete it. With the model installed, search also finds mail close in meaning to the query (hybrid ranking); without it, search is keyword search. The window follows the active Omarchy theme when `~/.local/state/omarchy/current/theme/colors.toml` is present, and otherwise uses the built-in dark or light theme.
+Use `--imap --host imap.example.com` for an IMAP account other than Bridge. Setup also shows where mail is sent (`--smtp-host`, `--smtp-port`, `--smtp-security`; an IMAP account is asked on a terminal) and logs in there without sending anything. `fell account check` tests both logins again. Read sync uses `EXAMINE` and `BODY.PEEK`. To send mailbox actions back to the server, enable **Send changes to server** under Settings → Accounts. `Space s` syncs now. When Bridge is down or rejects the login, the status line and the empty inbox say so.
+
+Message bodies are indexed locally. `fell embeddings install` downloads a small local sentence model (all-MiniLM-L6-v2, 23 MB, Apache-2.0) after showing what it fetches and asking. `fell embeddings status` and `fell embeddings remove` report on it and delete it. With the model installed, search also finds mail close in meaning to the query. Keyword search is always available.
 
 ### Use multiple accounts
 
@@ -156,6 +158,7 @@ writes the changed key and preserves comments and unfamiliar keys.
 | `font_size` | `"system"` or 12–18 pixels |
 | `density` | `"compact"`, `"comfortable"`, `"spacious"` |
 | `pane_split` | 0.22–0.52, the list's share of the window |
+| `agent_panel_width` | `"auto"` or 340–560 pixels |
 | `reduce_motion` | `"system"`, `true`, `false` |
 | `read_dwell_ms` | 0–10000 milliseconds |
 | `web_view_for_bulk` | `true` (automatic), `false` (simple view) |
@@ -185,6 +188,8 @@ current mode. Choose the same modes in Settings or by editing `notifications`
 in `settings.toml`. Private mode keeps one notice with
 an unread count and an **Open Inbox** action. When you mark a conversation read or
 archive it from a notice, the confirmation offers **Undo** for five seconds.
+
+If an agent needs permission while Fell is in the background, a desktop notice says **The agent is waiting**. **Notifications: Off** suppresses that notice.
 
 ### Sender identities and signatures
 
@@ -319,11 +324,11 @@ fell mcp list
 fell mcp revoke codex
 ```
 
-## Nightly Linux artifacts
+## Linux builds from main
 
-A push to `main` builds a release x86_64 binary and uploads two GitHub Actions artifacts (not a GitHub Release): `fell-x86_64-linux.tar.gz` (`fell`, `fell-mcp`, `.desktop` files, and icon) and `fell-x86_64.AppImage`.
+A push to `main` builds and uploads `fell-x86_64-linux.tar.gz` (`fell`, `fell-mcp`, launcher files and icon) and `fell-x86_64.AppImage`. Open a successful **Linux artifacts** run to download them. [Linux artifacts workflow](https://github.com/predmore/fell/actions/workflows/linux-artifacts.yml?query=branch%3Amain)
 
-`fell` dynamically links the distro's WebKitGTK 4.1 in both nightlies and releases. See the packaging guide for install details and the release guide for tagging and dry runs. [Linux packaging guide](packaging/linux/README.md) · [Release guide](docs/releasing.md)
+These builds and tagged releases both use the distro's WebKitGTK 4.1. [Linux packaging guide](packaging/linux/README.md) · [Release guide](docs/releasing.md)
 
 Preview one fixture (this is the renderer, not the inbox):
 

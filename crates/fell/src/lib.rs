@@ -70,6 +70,7 @@ pub fn run_compose(request: compose_launch::ComposeLaunch) -> Result<(), String>
 pub use compose_ui::{ComposeView, SendFailure, ThemeKind, open_demo, send_from_editor};
 pub use embeddings::embeddings_command;
 pub use setup::account_command;
+pub use view::key_reference_markdown;
 
 #[cfg(feature = "bench-store")]
 #[doc(hidden)]

@@ -2,7 +2,9 @@
 
 This audit records the behavior on `main` before [#665](https://github.com/predmore/fell/issues/665). Write-back stays opt-in until the safety changes and loopback suite are green, the Settings switch and action log are available, and the [real Bridge smoke run](https://github.com/predmore/fell/issues/83) passes.
 
-## Current write paths
+See [Write-back in the architecture guide](architecture.md#write-back) for the current replay rules. The paths below are the audit snapshot.
+
+## Write paths at the time of the audit
 
 The local mutation and its outbox rows usually commit together in SQLite. Replay runs on a separate `SELECT` session before read sync or after a wake from the window. The read session uses `EXAMINE` and `BODY.PEEK`. A generation separates queued work across write-back setting and endpoint changes. A file lock prevents two replay passes for the same mailbox file.
 

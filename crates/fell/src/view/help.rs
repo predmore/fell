@@ -1,4 +1,5 @@
 //! The key reference scrolls to whole rows, even after wheel input.
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use gpui::prelude::*;
@@ -332,6 +333,36 @@ fn help_rows(
     })
 }
 
+/// Render the default bindings shown by the in-app key reference.
+pub fn key_reference_markdown() -> String {
+    let mut out = String::from(
+        "# Default keybindings\n\n\
+         <!-- Generated with `cargo run --quiet -p fell --example key_reference > docs/keybindings.md`. -->\n\n\
+         These are Fell's inbox and reader defaults. Press `?` in Fell for the keys available\n\
+         in the current view, or `:` for the command palette. The default leader is `space`.\n\
+         Uppercase letters use Shift. Spaces within a binding separate key presses.\n\n\
+         See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor controls.\n",
+    );
+    for row in help_rows(&Keymap::default(), |_| true) {
+        let (label, keys) = match &row {
+            HelpRow::Section(title) => {
+                let _ = write!(out, "\n## {title}\n\n| Action | Keys |\n| --- | --- |\n");
+                continue;
+            }
+            HelpRow::Action(action, keys) => (action.label(), keys.as_str()),
+            HelpRow::Keys(label, keys) => (*label, *keys),
+        };
+        let keys = keys.replace("  ", " · ").replace('|', "\\|");
+        let formatted = if keys.contains('`') {
+            format!("`` {keys} ``")
+        } else {
+            format!("`{keys}`")
+        };
+        let _ = writeln!(out, "| {label} | {formatted} |");
+    }
+    out
+}
+
 fn thumb_height(body: f32, page: usize, total: usize, ui_px: f32) -> f32 {
     let minimum = ui_px * (16. / 15.);
     (body * page as f32 / total as f32).max(minimum).min(body)
@@ -585,6 +616,15 @@ mod tests {
         scroll.advance(&layout, now);
         assert_eq!(scroll.target, half_page);
         assert_eq!(scroll.drawn, half_page as f32 * layout.row);
+    }
+
+    #[test]
+    fn generated_key_reference_matches_default_bindings() {
+        assert_eq!(
+            key_reference_markdown(),
+            include_str!("../../../../docs/keybindings.md"),
+            "regenerate with `cargo run --quiet -p fell --example key_reference > docs/keybindings.md`"
+        );
     }
 
     #[test]
