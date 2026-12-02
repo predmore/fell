@@ -3231,6 +3231,50 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(tab(&mut app, "tab"), first);
         assert_eq!(tab(&mut app, "shift-tab"), second);
+
+        app.simulate_keystrokes(handle, "j");
+        draw(&mut app);
+        app.simulate_keystrokes(handle, "v g v e y");
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some("later".into()),
+            "gv stayed in the new reply"
+        );
+
+        app.simulate_window_resize(handle, gpui::size(px(1800.), px(900.)));
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                inbox.session.agent_focused = false;
+                inbox.session.agent_full = false;
+                inbox.session.pane = crate::present::Pane::Conversation;
+                inbox.open_thread = inbox.session.cursor_id.clone();
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = crate::view::Rich::Plain;
+                message.body = crate::text_render::render_stored_body(
+                    Some("https://example.test/mail"),
+                    "",
+                    "",
+                );
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.agent.selection.has_group(&reply_group(0)));
+            })
+            .unwrap();
+        app.simulate_keystrokes(handle, "tab tab shift-tab y");
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some("https://example.test/mail".into()),
+            "reader Tab skipped the agent reply's links"
+        );
     }
 
     /// `Ctrl-c` with text selected copies it, even with the keyboard in the

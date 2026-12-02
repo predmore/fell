@@ -344,7 +344,8 @@ pub(crate) fn clicked(window: &mut Window, cx: &mut App, handle: &FocusHandle) {
             if let Some(item) = inbox.agent_link_item(handle) {
                 inbox.focus_agent_reply(item);
                 cx.notify();
-            } else if inbox.session.pane == Pane::List {
+            } else if inbox.session.agent_focused || inbox.session.pane == Pane::List {
+                inbox.session.agent_focused = false;
                 inbox.focus_message(inbox.session.message_cursor);
                 cx.notify();
             }
@@ -452,17 +453,29 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> bool {
         self.reader_links.clear_hover();
-        if backward {
-            window.focus_prev();
-        } else {
-            window.focus_next();
-        }
-        let focused_link = |window: &Window| {
-            let focus = window.focused(cx)?;
-            let place = self.reader_links.placement(&focus)?;
-            Some((focus, place))
+        let advance = |window: &mut Window, backward| {
+            let mut first_agent = None;
+            loop {
+                if backward {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                let focus = window.focused(cx)?;
+                if self.agent_link_item(&focus).is_none() {
+                    return self
+                        .reader_links
+                        .placement(&focus)
+                        .map(|place| (focus, place));
+                }
+                if first_agent.as_ref() == Some(&focus) {
+                    window.focus(&self.focus);
+                    return None;
+                }
+                first_agent.get_or_insert(focus);
+            }
         };
-        let Some((mut focus, mut place)) = focused_link(window) else {
+        let Some((mut focus, mut place)) = advance(window, backward) else {
             if preferred.is_some() {
                 window.focus(&self.focus);
             }
@@ -480,8 +493,7 @@ impl Inbox {
                     (focus, place) = next;
                     break;
                 }
-                window.focus_next();
-                let Some(candidate) = focused_link(window).filter(|(next, _)| *next != first)
+                let Some(candidate) = advance(window, false).filter(|(next, _)| *next != first)
                 else {
                     if preferred.is_some() {
                         window.focus(&self.focus);
@@ -520,7 +532,8 @@ impl Inbox {
     }
 
     fn link_view_current(&self) -> bool {
-        self.session.pane == Pane::Conversation
+        !self.session.agent_focused
+            && self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.open_thread.is_some()
             && self.open_thread == self.session.cursor_id

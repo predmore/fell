@@ -1279,6 +1279,9 @@ impl Inbox {
         let Some(group) = selection.group() else {
             return;
         };
+        if self.using_agent_visual() && selection.last_visual_group() != Some(group.clone()) {
+            return;
+        }
         let viewport = self.visual_viewport();
         if !selection.start_visual_as(group.as_ref(), viewport, VisualStart::Reselect) {
             let toast = self.visual_miss_toast(VisualStart::Reselect);

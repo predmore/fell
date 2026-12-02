@@ -119,7 +119,7 @@ pub(super) fn with_description(
                             placement: Rc::new(Placement {
                                 line: Cell::default(),
                                 visible: Cell::new(true),
-                                group: None,
+                                group: super::select::active_group(),
                                 target: None,
                                 preview: None,
                                 wide: Default::default(),
