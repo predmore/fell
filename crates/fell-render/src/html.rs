@@ -2546,6 +2546,8 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
                 } || uncertain.affects(VisibilityRules::WRITING_MODE)
                     || (vertical_ancestor
                         && uncertain.affects(VisibilityRules::INHERITED_WRITING_MODE));
+                let can_reveal_box = uncertain.affects(VisibilityRules::BOX)
+                    || may_write_vertically && uncertain.affects(VisibilityRules::VERTICAL_PADDING);
                 let hidden = !uncertain.affects(VisibilityRules::VISIBILITY)
                     && declared_value(&style, "all").is_none()
                     && match declared_value(&style, "visibility") {
@@ -2555,8 +2557,7 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
                     };
                 let removed = !uncertain.affects(VisibilityRules::DISPLAY)
                     && hidden_display(element, &style)
-                    || !uncertain.affects(VisibilityRules::BOX)
-                        && zero_clipped_box(element, &style, may_write_vertically)
+                    || !can_reveal_box && zero_clipped_box(element, &style, may_write_vertically)
                     || (zero || hidden) && element.name() == "br"
                     || hidden && matches!(element.name(), "img" | "hr" | "iframe");
                 let root = match (hidden, hidden_root) {
@@ -3146,7 +3147,10 @@ mod tests {
     fn physical_and_logical_padding_share_the_cascade() {
         let source = concat!(
             "<style>.clip {height:0;overflow:hidden}",
-            "@media (max-width:620px) {.vertical {writing-mode:vertical-rl}}</style>",
+            "@media (max-width:620px) {",
+            ".vertical {writing-mode:vertical-rl}",
+            ".media-pad {padding-left:10px;padding-inline:0}",
+            "}</style>",
             "<div class=clip style='padding-inline:10px;padding:0!important'>Hide shorthand</div>",
             "<div class=clip style='padding:0!important;padding-block:10px'>Hide important</div>",
             "<div class=clip style='padding-inline:10px;padding-inline:0'>Hide logical</div>",
@@ -3155,11 +3159,14 @@ mod tests {
             "<div class=clip style='padding-inline:0;padding-left:10px'>Keep later side</div>",
             "<div class=clip style='padding-inline:10px!important;padding:0'>Keep important side</div>",
             "<div class=clip style='padding-left:10px;padding-inline-start:0'>Keep possible RTL</div>",
+            "<div class='clip media-pad'>Hide responsive padding in horizontal writing</div>",
             "<div style='writing-mode:vertical-rl'>",
             "<div class=clip style='padding-left:10px;padding-inline:0'>Keep vertical side</div>",
+            "<div class='clip media-pad'>Keep responsive padding in inherited vertical writing</div>",
             "<div class=clip style='padding-block:10px;padding:0'>Hide vertical reset</div></div>",
             "<div class=vertical>",
             "<div class=clip style='padding-left:10px;padding-inline:0'>Keep responsive side</div>",
+            "<div class='clip media-pad'>Keep responsive padding in possible vertical writing</div>",
             "</div>",
         );
         let reader = html_to_document(source).plain_text();
@@ -3172,6 +3179,8 @@ mod tests {
                 "possible RTL",
                 "vertical side",
                 "responsive side",
+                "responsive padding in inherited vertical writing",
+                "responsive padding in possible vertical writing",
             ] {
                 assert!(output.contains(&format!("Keep {label}")), "{output}");
             }

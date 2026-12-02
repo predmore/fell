@@ -1033,13 +1033,15 @@ impl VisibilityRules {
     pub const VISIBILITY: u8 = 8;
     pub const WRITING_MODE: u8 = 16;
     pub const INHERITED_WRITING_MODE: u8 = 32;
+    pub const VERTICAL_PADDING: u8 = 64;
     const ALL: Self = Self(
         Self::DISPLAY
             | Self::BOX
             | Self::FONT
             | Self::VISIBILITY
             | Self::WRITING_MODE
-            | Self::INHERITED_WRITING_MODE,
+            | Self::INHERITED_WRITING_MODE
+            | Self::VERTICAL_PADDING,
     );
 
     fn from_declarations(rules: &[Declaration]) -> Self {
@@ -1079,9 +1081,12 @@ impl VisibilityRules {
             }
         }
         let mask = winners.into_values().fold(0, |mask, (_, bits)| mask | bits);
-        // A rule can match elements with different writing modes.
-        Self(if has_visible_padding(rules, true) {
+        // Decide which orientations can reveal the matched element later.
+        let (horizontal, vertical) = visible_padding_by_orientation(rules, true);
+        Self(if horizontal {
             mask | Self::BOX
+        } else if vertical {
+            mask | Self::VERTICAL_PADDING
         } else {
             mask
         })
@@ -2065,6 +2070,14 @@ fn padding_edge_values(axis: &str, value: &str) -> Option<[Option<bool>; 4]> {
 }
 
 pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: bool) -> bool {
+    let (horizontal, vertical) = visible_padding_by_orientation(style, may_write_vertically);
+    horizontal || vertical
+}
+
+fn visible_padding_by_orientation(
+    style: &[Declaration],
+    may_write_vertically: bool,
+) -> (bool, bool) {
     // edge_values returns logical sides in horizontal left-to-right order.
     // Prune only if the padding wins as zero in either text direction and,
     // when possible, in vertical writing too.
@@ -2105,11 +2118,14 @@ pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: b
             update_edges(edges, physical, declaration.important);
         }
     }
-    edges
-        .iter()
-        .flatten()
-        .flatten()
-        .any(|&(_, visible)| visible)
+    let visible = |edges: &[[Option<(bool, bool)>; 4]]| {
+        edges
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|&(_, visible)| visible)
+    };
+    (visible(&edges[..2]), visible(&edges[2..]))
 }
 
 fn shorthand_font(mut value: &str) -> Option<(Length, &str, &str)> {
