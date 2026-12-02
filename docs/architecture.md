@@ -123,6 +123,13 @@ key in a transaction and check that the subject and body still match.
 Changing either field invalidates the stored passages. Deleting a message or
 purging a key removes its passages in the same transaction.
 
+The store records the index being built and the index selected for search.
+A previous index can stay active during a rebuild if its provider is still
+authorized. The new index takes over once it covers 20 percent of the
+mailbox and the newest 2,000 messages, or all messages in a smaller mailbox.
+The build continues after that point. Turning embeddings off or purging the
+build target clears the account's search selection immediately.
+
 ### Hybrid search
 
 `Store::search` is hybrid when the model is installed and keyword search otherwise. It embeds the query only with the real model. The `local-hash-v1` placeholder is lexical, so with it, or with no model files at all, nothing is embedded or loaded and the results are exactly the keyword results. `Store::search_with(.., SearchOptions { semantic: false })` is keyword search with the model installed too.
