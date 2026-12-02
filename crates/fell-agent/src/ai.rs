@@ -1,6 +1,7 @@
 //! Shared contract for one-shot AI features and their network-free tests.
 
 mod acp_runner;
+mod queue;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 pub use acp_runner::{AcpRunner, AiLaunch};
+pub(crate) use queue::TaskSlot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AiFeature {
