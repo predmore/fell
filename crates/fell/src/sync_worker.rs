@@ -22,8 +22,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fell_core::{
     Account, AccountConfig, BackendKind, DroppedWrite, InboxWait, OutboxState, ReaderBodyFetcher,
-    ReplyToBackfill, ReplyToProgress, Store, SyncFailureKind, SyncReport, UnconfirmedServerMove, WriteBackStatus,
-    diagnostic, fetch_missing_bodies, sync_connection_until,
+    ReplyToBackfill, ReplyToProgress, Store, SyncFailureKind, SyncReport, UnconfirmedServerMove,
+    WriteBackStatus, diagnostic, fetch_missing_bodies, sync_connection_until,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 

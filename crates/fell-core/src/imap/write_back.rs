@@ -1540,6 +1540,16 @@ impl Pass<'_> {
                 }
             })
             .unwrap_or(bound.1);
+        if proven_next > bound.1 && !remaining.is_empty() {
+            outbox::record_partial_move_bound(
+                self.store,
+                self.account_id,
+                remaining.iter().map(|(row, _)| self.entries[*row].id),
+                target,
+                bound,
+                proven_next,
+            )?;
+        }
         for (row, uid) in remaining {
             self.recover_move(
                 session,

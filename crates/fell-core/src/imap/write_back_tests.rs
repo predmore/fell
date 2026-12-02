@@ -7483,6 +7483,76 @@ fn sent_filing_stops_showing_a_retry_when_server_filing_is_selected() {
 }
 
 #[test]
+fn a_partial_move_keeps_its_retry_bound_when_the_destination_check_cannot_run() {
+    for (disconnected, another_arrival) in [(false, false), (true, false), (true, true)] {
+        let (_temp, path) = write_back_db("partial-move-restart");
+        let mut fx = Fixture::with_store(Store::open(&path).unwrap());
+        let account = &fx.account.id;
+        let both = [fx.thread("INBOX", "Alpha"), fx.thread("INBOX", "Bravo")];
+        fx.store.archive_threads(account, &both, "INBOX").unwrap();
+        {
+            let mut writes = fx.server.writes.lock().unwrap();
+            writes.partial_move = Some(1);
+            writes.close_after_moves = disconnected.then_some(1);
+            writes.refuse_select_mailbox = (!disconnected).then_some("Archive".into());
+        }
+        fx.clear_commands();
+
+        let report = fx.replay_as_window();
+        assert_eq!(report.sent, 1, "{report:?}");
+        assert_eq!(report.interrupted.is_some(), disconnected);
+        let rows = fx.store.outbox(account).unwrap();
+        assert!(rows[0].move_placement_verified);
+        assert_eq!((rows[1].state, rows[1].sent), (OutboxState::Pending, true));
+        assert_eq!(rows[1].target_bound, Some((30, 2)));
+        assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+        assert_eq!(fx.on_server("INBOX"), [(2, "Bravo".into())]);
+
+        drop(fx.store);
+        fx.store = Store::open(&path).unwrap();
+        fx.server.writes.lock().unwrap().refuse_select_mailbox = None;
+        if another_arrival {
+            fx.deliver(
+                "Archive",
+                2,
+                raw_with_message_id("Message-ID: <another@x>\r\n", "Another arrival"),
+            );
+            fx.clear_commands();
+            let dropped = fx.replay_until_dropped();
+            assert_eq!(dropped[0].reason, DropReason::MoveRestored);
+            assert!(
+                !fx.commands()
+                    .iter()
+                    .any(|command| command.contains(" UID MOVE "))
+            );
+            assert_eq!(
+                fx.on_server("Archive"),
+                [(1, "Alpha".into()), (2, "Another arrival".into())]
+            );
+            assert_eq!(fx.on_server("INBOX"), [(2, "Bravo".into())]);
+            continue;
+        }
+        fx.make_due();
+        assert_eq!(fx.replay_as_window().waiting, 1);
+        assert!(!fx.store.outbox(account).unwrap()[1].sent);
+        fx.make_due();
+        assert_eq!(fx.replay_as_window().sent, 1);
+        let moves: Vec<_> = without_tags(&fx.commands())
+            .into_iter()
+            .filter(|line| line.starts_with("UID MOVE "))
+            .collect();
+        assert_eq!(
+            moves,
+            ["UID MOVE 1:2 \"Archive\"", "UID MOVE 2 \"Archive\""]
+        );
+        assert_eq!(
+            fx.on_server("Archive"),
+            [(1, "Alpha".into()), (2, "Bravo".into())]
+        );
+    }
+}
+
+#[test]
 fn a_move_no_without_copyuid_does_not_duplicate_a_partial_copy() {
     let fx = Fixture::new();
     let account = &fx.account.id;

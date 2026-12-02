@@ -1812,7 +1812,7 @@ pub(crate) fn due_through(
     Ok(due)
 }
 
-/// A target's `(UIDVALIDITY, UIDNEXT)` before a move into it.
+/// A target's `(UIDVALIDITY, UIDNEXT)` bound for replay.
 pub(crate) type Bound = (u32, u32);
 
 /// Claim unsent moves and record the exact source copies and destination
@@ -1877,6 +1877,41 @@ pub(crate) fn mark_moves_sent(
     }
     tx.commit()?;
     Ok(marked)
+}
+
+/// Keep the contiguous allocations proven by a partial MOVE's COPYUID.
+/// Replay still needs to check the live destination and the source UID.
+pub(crate) fn record_partial_move_bound(
+    store: &Store,
+    account_id: &AccountId,
+    remaining: impl IntoIterator<Item = i64>,
+    target: &str,
+    (validity, before): Bound,
+    after: u32,
+) -> Result<()> {
+    let tx = crate::store::immediate_transaction(store.connection())?;
+    {
+        let mut update = tx.prepare_cached(
+            "UPDATE server_outbox SET target_uidnext = ?6
+             WHERE id = ?1 AND account_id = ?2 AND kind = 'move' AND state = 'pending' AND sent
+               AND target_mailbox = ?3 AND target_uidvalidity = ?4 AND target_uidnext = ?5
+               AND generation IN (SELECT generation FROM write_back_accounts
+                                  WHERE account_id = ?2 AND enabled)
+               AND error != ?7",
+        )?;
+        for id in remaining {
+            update.execute(params![
+                id,
+                account_id.as_str(),
+                target,
+                validity,
+                before,
+                after,
+                UNIDENTIFIED_SPLIT_MOVE,
+            ])?;
+        }
+    }
+    tx.commit()
 }
 
 /// Record that a label write for these rows is about to go out. `target` is the

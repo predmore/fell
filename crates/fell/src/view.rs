@@ -7826,20 +7826,21 @@ impl Render for Inbox {
             || !status_labels.visual_prefix.is_empty();
         // A saved undo outcome gives up the status slot during active feedback.
         let active = session_notice.or(image_notice.as_ref().map(|notice| &notice.toast));
-        let show_write_back =
-            active.is_none()
-                && !typing
-                && link_preview.visible.is_none()
-                && self.session.worker_outage().is_none()
-                && visible_overlay == Overlay::None
-                && self
-                    .motion
-                    .closing_overlay(now)
-                    .is_none_or(|(_, fade)| fade.surface <= 0.)
-        ;
+        let show_write_back = active.is_none()
+            && !typing
+            && link_preview.visible.is_none()
+            && self.session.worker_outage().is_none()
+            && visible_overlay == Overlay::None
+            && self
+                .motion
+                .closing_overlay(now)
+                .is_none_or(|(_, fade)| fade.surface <= 0.);
         let server_move = self.server_move_notices.first().filter(|_| show_write_back);
         let notice = active.or(server_move.map(|(_, toast)| toast)).or_else(|| {
-            self.session.write_back_notice.as_ref().filter(|_| show_write_back)
+            self.session
+                .write_back_notice
+                .as_ref()
+                .filter(|_| show_write_back)
         });
         self.motion.observe_notice(notice, chord_active, now);
         self.visible_server_move = server_move.and_then(|(id, _)| {
