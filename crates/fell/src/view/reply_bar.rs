@@ -129,12 +129,12 @@ fn first_key(session: &Session, action: Action) -> Option<String> {
     })
 }
 
-/// "Reply to Ada", or "Reply to your message" on one of your own.
+/// "Reply to Ada…", with a generic label on one of your own messages.
 fn label(target: &ReplyTarget) -> String {
     if target.sender == "me" {
-        "Reply to your message".into()
+        "Reply…".into()
     } else {
-        format!("Reply to {}", target.sender)
+        format!("Reply to {}…", crate::present::display_safe(&target.sender))
     }
 }
 
@@ -367,8 +367,8 @@ mod tests {
     }
 
     #[test]
-    fn your_own_message_is_not_called_me() {
-        assert_eq!(label(&target("a", "Ada")), "Reply to Ada");
-        assert_eq!(label(&target("a", "me")), "Reply to your message");
+    fn the_label_names_the_sender_for_incoming_mail() {
+        assert_eq!(label(&target("a", "Ada")), "Reply to Ada…");
+        assert_eq!(label(&target("a", "me")), "Reply…");
     }
 }
