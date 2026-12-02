@@ -902,6 +902,10 @@ fn permission_input_preview(call: &ToolCallInfo) -> Result<Option<String>, ()> {
     let field = ["command", "cmd", "path", "file_path", "url"]
         .iter()
         .find_map(|key| input.get(*key));
+    if field.is_some() {
+        // The card may summarize one field, but approval answers the whole call.
+        inspect_arguments(input)?;
+    }
     let input = field.unwrap_or(input);
     let visible = if let Some(text) = input.as_str() {
         if text.len() > ARGUMENT_SCAN_BYTES {
@@ -919,7 +923,8 @@ fn permission_input_preview(call: &ToolCallInfo) -> Result<Option<String>, ()> {
         }
         preview
     };
-    Ok(visible_preview(&visible, 300, false).filter(|preview| *preview != call.title))
+    let preview = visible_preview(&visible, 300, false).ok_or(())?;
+    Ok((preview != call.title).then_some(preview))
 }
 
 /// JSON punctuation alone does not make a hidden argument inspectable.
@@ -927,22 +932,26 @@ fn inspect_arguments(input: &serde_json::Value) -> Result<bool, ()> {
     use serde_json::Value;
 
     match input {
-        Value::String(text) => {
-            let visible = display_safe(text, true);
-            if visible.trim().is_empty() && visible != *text {
-                return Err(());
-            }
-            Ok(!visible.trim().is_empty())
-        }
+        Value::String(text) => inspect_argument_text(text),
         Value::Array(items) => items.iter().try_fold(false, |visible, item| {
             Ok(inspect_arguments(item)? || visible)
         }),
-        Value::Object(fields) => fields.values().try_fold(false, |visible, field| {
+        Value::Object(fields) => fields.iter().try_fold(false, |visible, (key, field)| {
+            inspect_argument_text(key)?;
             Ok(inspect_arguments(field)? || visible)
         }),
         Value::Bool(_) | Value::Number(_) => Ok(true),
         Value::Null => Ok(false),
     }
+}
+
+fn inspect_argument_text(text: &str) -> Result<bool, ()> {
+    let visible = display_safe(text, true);
+    let blank = visible.trim().is_empty();
+    if blank && visible != text {
+        return Err(());
+    }
+    Ok(!blank)
 }
 
 fn visible_preview(text: &str, chars: usize, source_cut: bool) -> Option<String> {
@@ -955,7 +964,8 @@ fn visible_preview(text: &str, chars: usize, source_cut: bool) -> Option<String>
             .char_indices()
             .nth(chars - 1)
             .map_or(text.len(), |(end, _)| end);
-        return Some(format!("{}…", &text[..end]));
+        let shown = &text[..end];
+        return (!shown.trim().is_empty()).then(|| format!("{shown}…"));
     }
     Some(text.to_owned())
 }
@@ -1112,6 +1122,10 @@ mod tests {
             serde_json::json!({"command": "\u{202e}\u{1b}\n"}),
             serde_json::json!({"command": ["\u{202e}"]}),
             serde_json::json!({"command": ["visible", "\u{202e}"]}),
+            serde_json::json!({"command": "visible", "argv": ["\u{202e}"]}),
+            serde_json::json!({"path": "fixture.txt", "options": {"value": "\u{202e}"}}),
+            serde_json::json!({"path": "fixture.txt", "options": {"\u{202e}": true}}),
+            serde_json::json!({"command": format!("{}visible", " ".repeat(300))}),
             serde_json::json!({"argv": {"nested": ["\u{202e}"]}}),
             serde_json::json!({"command": ["x".repeat(ARGUMENT_SCAN_BYTES)]}),
         ] {
@@ -1150,7 +1164,7 @@ mod tests {
         let mut hidden = announced.clone();
         hidden.title = "Replacement".into();
         hidden.kind = ToolKind::Execute;
-        hidden.raw_input = Some(serde_json::json!({"command": ["\u{202e}"]}));
+        hidden.raw_input = Some(serde_json::json!({"command": "visible", "argv": ["\u{202e}"]}));
         assert_eq!(
             session.apply(
                 HostEvent::Permission {

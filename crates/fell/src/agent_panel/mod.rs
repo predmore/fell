@@ -1105,26 +1105,28 @@ fn copy_text(item: &Item) -> Option<String> {
     }
 }
 
-/// What `o` opens from an item: a thread or draft a Fell tool named.
+/// What `o` opens from an item whose verified Fell calls agree on a target.
 fn open_target(item: &Item) -> Option<Effect> {
     let Item::Tools(group) = item else {
         return None;
     };
-    group
-        .calls
-        .iter()
-        .rev()
-        .filter(|line| line.verified_fell)
-        .find_map(|line| {
-            let input = line.call.raw_input.as_ref()?;
-            if let Some(draft) = input.get("draft_id").and_then(|id| id.as_str()) {
-                return Some(Effect::OpenDraft(draft.to_owned()));
-            }
-            input
-                .get("thread_id")
-                .and_then(|id| id.as_str())
-                .map(|thread| Effect::OpenThread(thread.to_owned()))
-        })
+    let mut targets = group.calls.iter().map(|line| {
+        if !line.verified_fell {
+            return None;
+        }
+        let input = line.call.raw_input.as_ref()?;
+        if let Some(draft) = input.get("draft_id").and_then(|id| id.as_str()) {
+            return Some(Effect::OpenDraft(draft.to_owned()));
+        }
+        input
+            .get("thread_id")
+            .and_then(|id| id.as_str())
+            .map(|thread| Effect::OpenThread(thread.to_owned()))
+    });
+    let target = targets.next()??;
+    targets
+        .all(|other| other.as_ref() == Some(&target))
+        .then_some(target)
 }
 
 #[cfg(test)]
