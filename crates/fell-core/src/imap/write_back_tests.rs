@@ -2383,7 +2383,7 @@ fn purge_rechecks_write_back_before_both_mutating_commands() {
             DropReason::ServerCopyKept
         );
         let status = fx.store.write_back_status(account, true).unwrap();
-        assert_eq!(status.notice_ids.len(), usize::from(disable_on == 2));
+        assert_eq!(status.notices.len(), usize::from(disable_on == 2));
         assert_eq!(fx.replay_as_window(), Default::default());
     }
 }
@@ -7532,9 +7532,16 @@ fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
         .unwrap();
     assert_eq!(fx.replay_as_window(), Default::default());
     assert_eq!(
-        fx.store.write_back_status(account, true).unwrap(),
-        Default::default()
+        fx.store.write_back_status(account, true).unwrap().retrying,
+        1
     );
+    let bravo = fx.thread("INBOX", "Bravo");
+    fx.store.archive_thread(account, &bravo, "INBOX").unwrap();
+    assert_eq!(
+        fx.store.write_back_status(account, true).unwrap().retrying,
+        1
+    );
+    fx.store.undo(account).unwrap();
     drop(replay_lock);
     fx.server.state.lock().unwrap().mailboxes[0].uidvalidity += 1;
     assert_eq!(
@@ -7542,11 +7549,8 @@ fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
         DropReason::FolderReset
     );
     let status = fx.store.write_back_status(account, true).unwrap();
-    assert_eq!((status.retrying, status.notice_ids.len()), (0, 1));
-    assert_eq!(
-        status.latest_drop.as_ref().unwrap().reason,
-        DropReason::FolderReset
-    );
+    assert_eq!((status.retrying, status.notices.len()), (0, 1));
+    assert_eq!(status.notices[0].1.reason, DropReason::FolderReset);
     assert_eq!(fx.on_server("INBOX").len(), 2);
 
     drop(fx.store);
@@ -7560,13 +7564,13 @@ fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
         DropReason::FolderReset
     );
     fx.store
-        .acknowledge_write_back(account, &status.notice_ids)
+        .acknowledge_write_back(account, &[status.notices[0].0])
         .unwrap();
     let new = fx.store.write_back_status(account, true).unwrap();
-    assert_eq!(new.notice_ids.len(), 1);
-    assert_ne!(new.notice_ids, status.notice_ids);
+    assert_eq!(new.notices.len(), 1);
+    assert_ne!(new.notices[0].0, status.notices[0].0);
     fx.store
-        .acknowledge_write_back(account, &new.notice_ids)
+        .acknowledge_write_back(account, &[new.notices[0].0])
         .unwrap();
     assert_eq!(
         fx.store.write_back_status(account, true).unwrap(),

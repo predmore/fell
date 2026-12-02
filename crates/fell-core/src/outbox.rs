@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS write_back_accounts (
     draft_uid_expunge_missing INTEGER NOT NULL DEFAULT 0,
     -- NULL until a sync or write session has observed the capability.
     uidplus INTEGER,
-    replay_interrupted INTEGER NOT NULL DEFAULT 0
+    interrupted_through INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS server_outbox (
@@ -175,7 +175,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("server_outbox", "notice_reason", "TEXT"),
     (
         "write_back_accounts",
-        "replay_interrupted",
+        "interrupted_through",
         "INTEGER NOT NULL DEFAULT 0",
     ),
     (
@@ -513,9 +513,8 @@ impl DropReason {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteBackStatus {
     pub retrying: usize,
-    pub notice_ids: Vec<i64>,
-    /// The latest retained outcome, even after a process restart.
-    pub latest_drop: Option<DroppedWrite>,
+    /// Retained outcomes with their outbox IDs, newest first.
+    pub notices: Vec<(i64, DroppedWrite)>,
 }
 
 const ENTRY_COLS: &str = "id, kind, state, action_id, message_id, source_folder, source_mailbox,
@@ -580,7 +579,7 @@ impl Store {
              WHERE pending.account_id = ?1 AND pending.state = 'pending'
                AND (?2 OR pending.kind != 'append_sent')
                AND (kind = 'unflag_trash' OR (wb.enabled AND pending.generation = wb.generation))
-               AND (pending.error != '' OR wb.replay_interrupted)",
+               AND (pending.error != '' OR pending.id <= wb.interrupted_through)",
             params![account.as_str(), append_sent],
             |row| row.get::<_, i64>(0).map(|count| count as usize),
         )?;
@@ -590,46 +589,29 @@ impl Store {
              ORDER BY settled_unix DESC, id DESC",
         )?;
         let mut rows = notices.query([account.as_str()])?;
-        let mut notice_ids = Vec::new();
-        let latest = if let Some(row) = rows.next()? {
-            notice_ids.push(row.get(0)?);
-            Some((
-                row.get::<_, String>(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        } else {
-            None
-        };
+        let mut notices = Vec::new();
         while let Some(row) = rows.next()? {
-            notice_ids.push(row.get(0)?);
-        }
-        let latest_drop = latest
-            .map(|(kind, source_folder, target_folder, code)| {
-                let reason = DropReason::from_code(&code);
-                let mut kind = OutboxKind::parse(&kind)?;
-                if kind == OutboxKind::UnflagTrash
-                    || matches!(
-                        reason,
-                        DropReason::TrashCopyUnconfirmed | DropReason::ServerCopyKept
-                    )
-                {
-                    kind = OutboxKind::Expunge;
-                }
-                Ok::<_, Error>(DroppedWrite {
-                    kind,
-                    source_folder,
-                    target_folder,
+            let reason = DropReason::from_code(&row.get::<_, String>(4)?);
+            let mut kind = OutboxKind::parse(&row.get::<_, String>(1)?)?;
+            if kind == OutboxKind::UnflagTrash
+                || matches!(
                     reason,
-                })
-            })
-            .transpose()?;
-        Ok(WriteBackStatus {
-            retrying,
-            notice_ids,
-            latest_drop,
-        })
+                    DropReason::TrashCopyUnconfirmed | DropReason::ServerCopyKept
+                )
+            {
+                kind = OutboxKind::Expunge;
+            }
+            notices.push((
+                row.get(0)?,
+                DroppedWrite {
+                    kind,
+                    source_folder: row.get(2)?,
+                    target_folder: row.get(3)?,
+                    reason,
+                },
+            ));
+        }
+        Ok(WriteBackStatus { retrying, notices })
     }
 
     pub fn acknowledge_write_back(&self, account: &AccountId, ids: &[i64]) -> Result<()> {
@@ -663,12 +645,12 @@ pub(crate) fn record_replay_interruption(
     store: &Store,
     account: &AccountId,
     saved_generation: i64,
-    interrupted: bool,
+    through: i64,
 ) -> Result<()> {
     store.connection().execute(
-        "UPDATE write_back_accounts SET replay_interrupted = ?3
-         WHERE account_id = ?1 AND generation = ?2 AND replay_interrupted != ?3",
-        params![account.as_str(), saved_generation, interrupted],
+        "UPDATE write_back_accounts SET interrupted_through = ?3
+         WHERE account_id = ?1 AND generation = ?2 AND interrupted_through != ?3",
+        params![account.as_str(), saved_generation, through],
     )?;
     Ok(())
 }
@@ -689,7 +671,7 @@ pub(crate) fn set_write_back_on(
     if !enabled {
         if was_on {
             conn.execute(
-                "UPDATE write_back_accounts SET generation = generation + 1, replay_interrupted = 0
+                "UPDATE write_back_accounts SET generation = generation + 1, interrupted_through = 0
                  WHERE account_id = ?1",
                 params![account_id.as_str()],
             )?;
@@ -734,7 +716,7 @@ pub(crate) fn hold_for_endpoint_change(
         params![account_id.as_str(), endpoint, server],
     )?;
     conn.execute(
-        "UPDATE write_back_accounts SET generation = generation + 1, uidplus = NULL, replay_interrupted = 0,
+        "UPDATE write_back_accounts SET generation = generation + 1, uidplus = NULL, interrupted_through = 0,
              move_missing = 0, uidplus_missing = 0, draft_uid_expunge_missing = 0
          WHERE account_id = ?1",
         [account_id.as_str()],
@@ -1690,31 +1672,31 @@ pub(crate) fn unfinished(
     Ok(entries)
 }
 
-/// Whether any row is due now, without resolving the password or opening a
-/// connection when none is.
-pub(crate) fn any_due(
+/// The newest row due now. An interrupted pass can only affect rows that
+/// were already queued when it started.
+pub(crate) fn due_through(
     store: &Store,
     account_id: &AccountId,
     write_back: bool,
     append_sent: bool,
-) -> Result<bool> {
+) -> Result<Option<i64>> {
     let tx = crate::store::immediate_transaction(store.connection())?;
     ensure_schema(&tx)?;
     let due: Option<i64> = tx
         .query_row(
-            "SELECT 1 FROM server_outbox
+            "SELECT id FROM server_outbox
              WHERE account_id = ?1 AND state = 'pending' AND retry_unix <= ?2
                AND (?3 OR kind != 'append_sent')
                AND (kind = 'unflag_trash' OR (?4 AND generation IN (
                    SELECT generation FROM write_back_accounts WHERE account_id = ?1 AND enabled
                )))
-             LIMIT 1",
+             ORDER BY id DESC LIMIT 1",
             params![account_id.as_str(), now_unix(), append_sent, write_back],
             |row| row.get(0),
         )
         .optional()?;
     tx.commit()?;
-    Ok(due.is_some())
+    Ok(due)
 }
 
 /// The newest copy of the message in `mailbox` (raw name) under

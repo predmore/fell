@@ -716,8 +716,8 @@ fn persistent_write_back_notice(
         1 => parts.push("1 server change retrying".into()),
         count => parts.push(format!("{count} server changes retrying")),
     }
-    if let Some(write) = &status.latest_drop {
-        let count = status.notice_ids.len();
+    if let Some((_, write)) = status.notices.first() {
+        let count = status.notices.len();
         if count > 1 {
             parts.push(format!("{count} server changes need attention"));
         }
@@ -739,6 +739,21 @@ fn persistent_write_back_notice(
         });
     }
     (!parts.is_empty()).then(|| crate::model::Toast::plain(parts.join(" · "), true))
+}
+
+fn omit_dismissed_write_back_notices(status: &mut WriteBackStatus, dismissed: &mut HashSet<i64>) {
+    if dismissed.is_empty() {
+        return;
+    }
+    let previous = std::mem::take(dismissed);
+    status.notices.retain(|(id, _)| {
+        if previous.contains(id) {
+            dismissed.insert(*id);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> String {
@@ -1700,18 +1715,15 @@ impl Inbox {
                     .update(cx, |inbox, cx| {
                         let kind = match event {
                             SyncEvent::Status(kind) => kind,
-                            SyncEvent::WriteBackStatus(status) => {
+                            SyncEvent::WriteBackStatus(mut status) => {
                                 // The sync thread may have read this before
                                 // the store acknowledged the notices.
-                                if status
-                                    .notice_ids
-                                    .iter()
-                                    .all(|id| !inbox.dismissed_write_back_notices.contains(id))
-                                {
-                                    inbox.dismissed_write_back_notices.clear();
-                                    inbox.set_write_back_status(status);
-                                    cx.notify();
-                                }
+                                omit_dismissed_write_back_notices(
+                                    &mut status,
+                                    &mut inbox.dismissed_write_back_notices,
+                                );
+                                inbox.set_write_back_status(status);
+                                cx.notify();
                                 return;
                             }
                             SyncEvent::HeldChanges(count) => {
@@ -4131,12 +4143,17 @@ impl Inbox {
         let Some(sync) = &self.sync else {
             return;
         };
-        if self.write_back_status.notice_ids.is_empty() {
+        if self.write_back_status.notices.is_empty() {
             return;
         }
         let append_sent = sync.append_sent();
         let account = self.account_id.clone();
-        let ids = self.write_back_status.notice_ids.clone();
+        let ids: Vec<_> = self
+            .write_back_status
+            .notices
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
         let reply = self.store.call(move |store| {
             store.acknowledge_write_back(&account, &ids)?;
             Ok((ids, store.write_back_status(&account, append_sent)?))
@@ -4148,9 +4165,9 @@ impl Inbox {
                         inbox.dismissed_write_back_notices.extend(ids);
                         if inbox
                             .write_back_status
-                            .notice_ids
+                            .notices
                             .iter()
-                            .any(|id| inbox.dismissed_write_back_notices.contains(id))
+                            .any(|(id, _)| inbox.dismissed_write_back_notices.contains(id))
                         {
                             inbox.set_write_back_status(status);
                             cx.notify();
@@ -25150,6 +25167,32 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_write_back_snapshot_keeps_new_failures_and_retries() {
+        use fell_core::{DropReason, DroppedWrite, OutboxKind, WriteBackStatus};
+        use std::collections::HashSet;
+
+        let newest = DroppedWrite {
+            kind: OutboxKind::Move,
+            source_folder: "INBOX".into(),
+            target_folder: "Archive".into(),
+            reason: DropReason::Refused,
+        };
+        let mut status = WriteBackStatus {
+            retrying: 2,
+            // The newly recorded outcome can have a lower ID.
+            notices: vec![(2, newest.clone()), (1, newest.clone())],
+        };
+        let mut dismissed = HashSet::from([2]);
+        super::omit_dismissed_write_back_notices(&mut status, &mut dismissed);
+        assert_eq!(status.notices, [(1, newest)]);
+        assert_eq!(status.retrying, 2);
+        assert_eq!(dismissed, HashSet::from([2]));
+
+        super::omit_dismissed_write_back_notices(&mut status, &mut dismissed);
+        assert!(dismissed.is_empty());
+    }
+
+    #[test]
     fn retained_trash_outcomes_use_the_trash_notice() {
         use crate::keymap::Keymap;
         use crate::model::{Session, SyncKind};
@@ -25175,13 +25218,15 @@ mod tests {
             ),
         ] {
             let status = WriteBackStatus {
-                notice_ids: vec![1],
-                latest_drop: Some(DroppedWrite {
-                    kind: OutboxKind::Expunge,
-                    source_folder: "Trash".into(),
-                    target_folder: String::new(),
-                    reason,
-                }),
+                notices: vec![(
+                    1,
+                    DroppedWrite {
+                        kind: OutboxKind::Expunge,
+                        source_folder: "Trash".into(),
+                        target_folder: String::new(),
+                        reason,
+                    },
+                )],
                 ..Default::default()
             };
             assert_eq!(

@@ -707,15 +707,21 @@ impl AccountConfig {
             return Ok(crate::ReplayReport::default());
         }
         let append_sent = self.append_sent();
-        let report = if crate::outbox::any_due(store, &account_id, self.write_back, append_sent)?
-            || crate::outbox::endpoint::can_resume(store, self)?
-        {
+        let due_through =
+            crate::outbox::due_through(store, &account_id, self.write_back, append_sent)?;
+        let report = if due_through.is_some() || crate::outbox::endpoint::can_resume(store, self)? {
             let generation = crate::outbox::generation(store.connection(), &account_id)?;
             let result = crate::imap::replay_account_outbox(self, &account_id, store);
-            let interrupted = result
-                .as_ref()
-                .map_or(true, |report| report.interrupted.is_some());
-            crate::outbox::record_replay_interruption(store, &account_id, generation, interrupted)?;
+            let interrupted_through = match &result {
+                Err(_) => due_through,
+                Ok(report) if report.interrupted.is_some() => due_through,
+                Ok(report) if *report != crate::ReplayReport::default() => Some(0),
+                // An empty report can mean a different process holds the replay lock.
+                Ok(_) => None,
+            };
+            if let Some(through) = interrupted_through {
+                crate::outbox::record_replay_interruption(store, &account_id, generation, through)?;
+            }
             result?
         } else {
             crate::ReplayReport::default()
