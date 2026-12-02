@@ -72,6 +72,7 @@ opaque_id!(
 
 /// A service-issued position in an ordered list. Compare anchors from the
 /// same list scope in byte order. A lower anchor is earlier in that list.
+/// Account contributions to the merged inbox share one list scope.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(
     feature = "serde",

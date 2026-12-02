@@ -21,6 +21,10 @@ use crate::{
 /// }
 /// ```
 pub trait Mailbox {
+    /// Read a list window and its unread count. A warm read can use this
+    /// without loading sidebar or draft preview data.
+    fn folder_page(&self, request: FolderPageRequest) -> Result<AtState<FolderPage>, ApiError>;
+
     /// Read the selected list, its total unread count and sidebar metadata.
     /// The service reads the page and the data that describes it together.
     fn folder_view(&self, request: FolderViewRequest) -> Result<AtState<FolderView>, ApiError>;
@@ -44,6 +48,23 @@ pub enum ListScope {
     Muted,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FolderPageRequest {
+    pub account: AccountId,
+    pub scope: ListScope,
+    pub window: PageWindow,
+}
+
+/// Rows and unread count for a folder or label window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FolderPage {
+    pub threads: Page<ThreadSummary>,
+    /// Unread threads in the entire scope.
+    pub unread_threads: u32,
+}
+
 /// What part of one account's list to load.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -51,7 +72,7 @@ pub struct FolderViewRequest {
     pub account: AccountId,
     pub scope: ListScope,
     pub window: PageWindow,
-    /// Locate this thread if it is still in the list but outside the window.
+    /// Locate a selected thread that is still in this list.
     pub follow: Option<ThreadId>,
     pub include_labels: bool,
 }
@@ -60,9 +81,9 @@ pub struct FolderViewRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FolderView {
-    pub page: Page<ThreadSummary>,
-    /// Unread threads in the entire scope.
-    pub unread_threads: u32,
+    pub page: FolderPage,
+    /// The requested position when available. A thread already in the
+    /// page can also be located using its row anchor.
     pub followed: Option<RowPosition>,
     pub sidebar: Sidebar,
 }
@@ -87,14 +108,23 @@ pub struct InboxSliceRequest {
 ///
 /// Top and bottom requests put their rows in `within`. A client that needs
 /// to detect another page asks for an extra row in each relevant portion.
+/// All rows and `followed` use merged-inbox anchors, a separate scope from
+/// an individual account's Inbox. They compare across accounts of the
+/// same service by activity time descending, then thread ID and account
+/// ID ascending.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InboxSlice {
+    /// The nearest rows strictly before the first anchor, in list order.
     pub before: Vec<ThreadSummary>,
+    /// The earliest rows between the anchors, including both endpoints.
     pub within: Vec<ThreadSummary>,
+    /// The nearest rows strictly after the last anchor, in list order.
     pub after: Vec<ThreadSummary>,
     pub unread_threads: u32,
     pub followed: Option<RowPosition>,
+    /// Absent when unrequested. A requested label read that fails makes
+    /// the account's entire contribution unavailable.
     pub labels: Option<Vec<LabelSummary>>,
 }
 
@@ -150,9 +180,12 @@ pub struct Person {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Sidebar {
-    /// Known folders in the service's display order.
-    pub folders: Vec<FolderSummary>,
-    /// Effective folder targets for standard mailbox roles.
+    /// Known folders in the service's display order. If absent or empty,
+    /// the client can keep the folder names it already has.
+    pub folders: Option<Vec<FolderSummary>>,
+    /// One binding per role, with default targets for unassigned roles.
+    /// Archive commands use the assigned Archive target, then the assigned
+    /// All Mail target, then the default Archive target.
     pub role_folders: Vec<FolderRoleBinding>,
     /// Absent when unrequested or temporarily unavailable.
     pub labels: Option<Vec<LabelSummary>>,
@@ -162,7 +195,10 @@ pub struct Sidebar {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FolderSummary {
+    /// The folder's logical identity. Case variants share this ID.
     pub id: FolderId,
+    /// A shared list identity for spellings that read the same folder list.
+    pub list_id: FolderId,
     /// The full logical folder name, used when display names collide.
     pub name: String,
     pub display_name: String,
@@ -176,6 +212,8 @@ pub struct FolderSummary {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FolderRoleBinding {
     pub role: FolderRole,
+    /// This role's direct target, with the same ID as the corresponding
+    /// known folder when present.
     pub folder: FolderSummary,
     /// The account has a folder assigned to the role.
     pub assigned: bool,
