@@ -214,20 +214,26 @@ impl Block {
                 text: leaf.text.clone(),
                 lines: leaf.lines.clone(),
             });
-            let height = f32::from(leaf.line_height);
-            let centre = leaf.bounds.top() + leaf.line_height / 2.;
-            let start = (f32::from(top - centre) / height).ceil() as usize;
-            let end = ((f32::from(bottom - centre) / height).floor() + 1.) as usize;
+            let (start, end) = if leaf.is_object() {
+                // An image is atomic. Even a rectangle over its visible edge
+                // selects it when the rest extends beyond the viewport.
+                let overlaps = leaf.bounds.bottom() > top
+                    && leaf.bounds.top() < bottom
+                    && leaf.bounds.right() > left
+                    && right.is_none_or(|right| leaf.bounds.left() < right);
+                (0, usize::from(overlaps))
+            } else {
+                let height = f32::from(leaf.line_height);
+                let centre = leaf.bounds.top() + leaf.line_height / 2.;
+                let start = (f32::from(top - centre) / height).ceil() as usize;
+                let end = ((f32::from(bottom - centre) / height).floor() + 1.) as usize;
+                (start, end)
+            };
             let mut highlights = Vec::new();
             for row in start..end.min(leaf.line_count()) {
                 let range = leaf.line_range(row);
                 let (piece_left, selected) = if leaf.is_object() {
-                    let intersects = leaf.bounds.right() > left
-                        && right.is_none_or(|right| leaf.bounds.left() < right);
-                    (
-                        leaf.bounds.left(),
-                        if intersects { vec![range] } else { Vec::new() },
-                    )
+                    (leaf.bounds.left(), vec![range])
                 } else if range.is_empty() {
                     (leaf.bounds.left(), Vec::new())
                 } else {

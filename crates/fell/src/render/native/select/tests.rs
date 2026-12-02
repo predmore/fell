@@ -4471,11 +4471,69 @@ fn an_adjacent_table_cells_text_is_not_part_of_the_starting_gap() {
 }
 
 #[test]
+fn visual_block_selects_the_overlapping_edge_of_a_tall_image() {
+    use base64::Engine as _;
+
+    let data = base64::engine::general_purpose::STANDARD.encode(png_bytes(60, 900));
+    let html = format!(
+        "<table><tr><td>Left</td><td><img src='data:image/png;base64,{data}' alt='Chart'>         </td><td>Right</td></tr></table>"
+    );
+    let (_app, mut window, state) = reader(&html);
+    let leaves = leaf_bounds(&state);
+    let (image, bounds) = state
+        .0
+        .borrow()
+        .leaves
+        .iter()
+        .enumerate()
+        .find_map(|(at, leaf)| leaf.is_object().then_some((at, leaf.bounds)))
+        .unwrap();
+    assert!(leaves.iter().all(|leaf| leaf.bottom() < bounds.center().y));
+    assert!(leaves.iter().any(|leaf| leaf.bottom() > bounds.top()));
+    let start = point(x_of(&mut window, &state, 0, 1), leaves[0].center().y);
+    let end = point(x_of(&mut window, &state, 1, 2), leaves[1].center().y);
+    assert!(start.x < bounds.left() && end.x > bounds.right());
+
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    window.simulate_mouse_down(start, MouseButton::Left, alt);
+    window.simulate_mouse_move(end, Some(MouseButton::Left), alt);
+    window.simulate_mouse_up(end, MouseButton::Left, alt);
+
+    assert_eq!(state.visual(), Some(VisualKind::Block));
+    assert_eq!(state.text().unwrap().matches("Chart").count(), 1);
+    let state = state.0.borrow();
+    assert!(
+        state
+            .current_block
+            .as_ref()
+            .unwrap()
+            .ranges
+            .contains_key(&image)
+    );
+}
+
+#[test]
 fn a_blocked_image_is_one_visual_stop_and_copies_only_its_alt_text() {
-    for (alt, expected) in [("alt='Trail map'", Some("Trail map")), ("", None)] {
-        let html =
-            format!("<p>Before</p><img src='https://example.test/map.png' {alt}><p>After</p>");
+    for (image, expected) in [
+        (
+            "<img src='https://example.test/map.png' alt='Trail map'>",
+            Some("Trail map"),
+        ),
+        ("<img src='https://example.test/map.png'>", None),
+        (
+            concat!(
+                "<p><img src='https://example.test/map.png' alt='Trail map'>",
+                "<img src='https://example.test/route.png' alt='Route'></p>",
+            ),
+            Some("Trail map, Route"),
+        ),
+    ] {
+        let html = format!("<p>Before</p>{image}<p>After</p>");
         let (_app, mut window, state) = reader(&html);
+        assert_eq!(state.leaf_texts(), ["Before", "After"]);
         assert!(state.start_visual("message", whole()));
         moved(&mut window, &state, Move::Down, 1);
         assert!(state.head_is_object());
