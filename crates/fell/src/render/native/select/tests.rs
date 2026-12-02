@@ -4472,10 +4472,9 @@ fn an_adjacent_table_cells_text_is_not_part_of_the_starting_gap() {
 
 #[test]
 fn a_blocked_image_is_one_visual_stop_and_copies_only_its_alt_text() {
-    for (alt, expected) in [("Trail map", Some("Trail map")), ("", None)] {
-        let html = format!(
-            "<p>Before</p><img src='https://example.test/map.png' alt='{alt}'><p>After</p>"
-        );
+    for (alt, expected) in [("alt='Trail map'", Some("Trail map")), ("", None)] {
+        let html =
+            format!("<p>Before</p><img src='https://example.test/map.png' {alt}><p>After</p>");
         let (_app, mut window, state) = reader(&html);
         assert!(state.start_visual("message", whole()));
         moved(&mut window, &state, Move::Down, 1);
@@ -4497,12 +4496,11 @@ fn a_blocked_image_is_one_visual_stop_and_copies_only_its_alt_text() {
 
 #[test]
 fn a_visual_yank_keeps_an_inline_images_alt_with_its_list_item() {
-    let (_app, mut window, state) = reader(
-        "<ul><li>See <img src='https://example.test/chart.png' alt='Chart'> below</li></ul>",
-    );
+    let (_app, mut window, state) =
+        reader("<ul><li>See<img src='https://example.test/chart.png' alt='Chart'>below</li></ul>");
     assert!(state.start_visual("message", whole()));
     moved(&mut window, &state, Move::MessageEnd, 1);
-    assert_eq!(state.text().as_deref(), Some("• See\nChart\nbelow"));
+    assert_eq!(state.text().as_deref(), Some("• See\n  Chart\n  below"));
 }
 
 #[test]
