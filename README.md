@@ -86,6 +86,16 @@ Crash reports are stored in `fell/crashes/` under the same state directory. They
 
 Run `fell --report` to write a local bundle under `fell/reports/` containing the build version, recent log and latest crash report. The command prints the path. Review the file before attaching it to an issue. Fell keeps the log, crash reports and bundles owner-only (mode `0600`).
 
+### Trace reader mouse selection
+
+Quit Fell, then start a build that includes the reader selection trace from a terminal:
+
+```sh
+FELL_TRACE_SELECTION=1 fell 2>fell-selection.log
+```
+
+Open the affected message, try a drag from visible body text, and press `Ctrl-c`. After quitting Fell, share the output of `grep '^fell-selection ' fell-selection.log` and `fell --version`. The trace records pointer positions, focus, whether WebKit produced selectable text geometry, and whether the reader had text to copy. It omits message text, links, and clipboard contents.
+
 ### Trace inbox performance
 
 The [inbox replay CI gate](bench/README.md#inbox-replay-in-ci) compares key-to-presentation latency against the base commit on the same hosted Ubuntu runner. It checks overall and per-action medians, plus absolute startup and tail latency limits.

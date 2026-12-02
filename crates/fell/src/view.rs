@@ -8768,6 +8768,13 @@ fn shell(
         .on_key_down(cx.listener(|inbox, event: &KeyDownEvent, window, cx| {
             inbox.on_key_down(event, window, cx);
         }))
+        .when(crate::render::selection_trace_enabled(), |root| {
+            root.child(reader_selection::trace_pointer(
+                session.pane == Pane::Conversation,
+                show_conv,
+                active_overlay.is_some(),
+            ))
+        })
         .child(observe_wheel(conv_scroll.clone(), show_conv, cx))
         .on_mouse_move(cx.listener(|inbox, event: &MouseMoveEvent, window, cx| {
             if inbox
