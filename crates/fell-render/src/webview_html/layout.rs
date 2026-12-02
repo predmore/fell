@@ -1061,7 +1061,7 @@ impl VisibilityRules {
         for rule in rules {
             let name = rule.name.as_str();
             let properties = match name {
-                "all" => PROPERTIES,
+                "all" if rule.writing_mode().is_some() => PROPERTIES,
                 "font" => &["font-size"],
                 "overflow" => &["overflow-y"],
                 "-webkit-writing-mode" => &["writing-mode"],
@@ -1191,10 +1191,38 @@ fn css_length(token: &Token<'_>) -> Option<f32> {
 }
 
 fn font_shorthand_may_reveal(value: &str) -> Option<bool> {
-    // A shorthand that starts with a size can be checked through its family.
+    // Check the size and family when the shorthand has at most one font qualifier.
     let mut input = ParserInput::new(value);
     let mut parser = Parser::new(&mut input);
-    let Some(size) = parser.next().ok().and_then(css_length) else {
+    let first = parser.next().ok()?;
+    let qualifier = match first {
+        Token::Ident(name) => matches!(
+            name.as_ref(),
+            "normal"
+                | "italic"
+                | "oblique"
+                | "small-caps"
+                | "bold"
+                | "bolder"
+                | "lighter"
+                | "ultra-condensed"
+                | "extra-condensed"
+                | "condensed"
+                | "semi-condensed"
+                | "semi-expanded"
+                | "expanded"
+                | "extra-expanded"
+                | "ultra-expanded"
+        ),
+        Token::Number { value, .. } => (1. ..=1000.).contains(value),
+        _ => false,
+    };
+    let size = if qualifier {
+        parser.next().ok().and_then(css_length)
+    } else {
+        css_length(first)
+    };
+    let Some(size) = size else {
         return Some(true);
     };
     if size < 0. {
@@ -1981,6 +2009,9 @@ pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: b
     let edges = &mut edges[..orientations];
     for declaration in style {
         let (logical, values) = if declaration.name == "all" {
+            if declaration.writing_mode().is_none() {
+                continue;
+            }
             // Padding is non-inherited, so both keywords reset it to zero.
             let visible = !matches!(declaration.value.as_str(), "initial" | "unset");
             (false, [Some(visible); 4])

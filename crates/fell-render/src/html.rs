@@ -2358,23 +2358,26 @@ pub(crate) struct Declaration {
 
 impl Declaration {
     pub(crate) fn writing_mode(&self) -> Option<WritingMode> {
-        match self.name.as_str() {
-            "writing-mode" | "-webkit-writing-mode" | "all" => Some(match self.value.as_str() {
-                "horizontal-tb" | "initial" => WritingMode::Horizontal,
-                "inherit" | "unset" => WritingMode::Inherited,
-                "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr" | "revert"
-                | "revert-layer" | "lr" | "lr-tb" | "rl" | "rl-tb" | "tb" | "tb-rl" => {
-                    WritingMode::PossiblyVertical
-                }
-                value
-                    if ["var(", "env(", "attr("]
-                        .iter()
-                        .any(|prefix| value.starts_with(prefix)) =>
-                {
-                    WritingMode::PossiblyVertical
-                }
-                _ => return None,
-            }),
+        let name = self.name.as_str();
+        if !matches!(name, "all" | "writing-mode" | "-webkit-writing-mode") {
+            return None;
+        }
+        let value = self.value.as_str();
+        match value {
+            "initial" => Some(WritingMode::Horizontal),
+            "inherit" | "unset" => Some(WritingMode::Inherited),
+            "revert" | "revert-layer" => Some(WritingMode::PossiblyVertical),
+            _ if ["var(", "env(", "attr("]
+                .iter()
+                .any(|prefix| value.starts_with(prefix)) =>
+            {
+                Some(WritingMode::PossiblyVertical)
+            }
+            _ if name == "all" => None,
+            "horizontal-tb" => Some(WritingMode::Horizontal),
+            "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr" | "tb" | "tb-rl" => {
+                Some(WritingMode::PossiblyVertical)
+            }
             _ => None,
         }
     }
@@ -2685,7 +2688,10 @@ pub(crate) fn has_zero_font_size(
 pub(crate) fn declared_value<'a>(style: &'a [Declaration], property: &str) -> Option<&'a str> {
     style
         .iter()
-        .filter(|declaration| declaration.name == property)
+        .filter(|declaration| {
+            declaration.name == property
+                && (property != "all" || declaration.writing_mode().is_some())
+        })
         .max_by_key(|declaration| declaration.important)
         .map(|declaration| declaration.value.as_str())
 }
@@ -3255,6 +3261,10 @@ mod tests {
             ".pad {padding:0 0 0 0 0}",
             ".font {font-size:16px;font:0px sans-serif!important}",
             ".line {font:0px/0 a}",
+            ".normal {font:normal 0px/0 sans-serif!important}",
+            ".italic {font:italic 0px sans-serif}",
+            ".bold {font:bold 0px sans-serif}",
+            ".weight {font:700 0px sans-serif}",
             ".invalid-font {font-size:16px;font:0px 123!important}",
             ".invalid-font-reset {font-size:0;font:0px 123!important}",
             ".invalid-height {height:0;height:0px extra!important}",
@@ -3268,6 +3278,10 @@ mod tests {
             "<div class='clip pad'>Hide invalid media padding</div>",
             "<div class=font style='font-size:0'>Hide zero font</div>",
             "<div class=line style='font-size:0'>Hide zero line</div>",
+            "<div class=normal style='font-size:0'>Hide normal font</div>",
+            "<div class=italic style='font-size:0'>Hide italic font</div>",
+            "<div class=bold style='font-size:0'>Hide bold font</div>",
+            "<div class=weight style='font-size:0'>Hide weighted font</div>",
             "<div class=invalid-font-reset style='font-size:0'>Hide invalid font</div>",
             "<div class='clip invalid-height'>Hide invalid height</div>",
             "<div class='clip invalid-overflow'>Hide invalid overflow</div>",
@@ -3329,6 +3343,7 @@ mod tests {
             "<div class=clip style='writing-mode:initial'>Hide initial</div>",
             "<div class=clip style='writing-mode:unset'>Keep inherited vertical</div>",
             "<div class=clip style='writing-mode:revert-layer'>Keep rolled-back mode</div>",
+            "<div style='all:horizontal-tb'><div class=clip>Keep invalid all</div></div>",
             "<div class='clip inherit' style='writing-mode:horizontal-tb'>Keep responsive inherit</div>",
             "<div style='all:initial'><div class=clip>Hide after all reset</div></div>",
             "</div>",
@@ -3339,6 +3354,7 @@ mod tests {
             "<div class=clip style='writing-mode:unset'>Hide unset</div>",
             "<div class=clip style='writing-mode:horizontal-tb;writing-mode:vertical!important'>Hide invalid mode</div>",
             "<div class='clip invalid'>Hide invalid media mode</div>",
+            "<div class=clip style='writing-mode:lr-tb'>Hide legacy horizontal</div>",
             "<div class='clip initial'>Hide responsive initial</div>",
             "<div class='clip inherit'>Hide responsive horizontal inherit</div>",
         );
@@ -3349,6 +3365,7 @@ mod tests {
             for label in [
                 "inherited vertical",
                 "rolled-back mode",
+                "invalid all",
                 "responsive inherit",
                 "important vertical",
             ] {
