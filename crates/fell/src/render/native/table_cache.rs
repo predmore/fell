@@ -2,6 +2,7 @@
 //! height and rebuild only the rows that can paint.
 
 use super::*;
+use crate::scroll_anchor::{NativeTableGeometry, NativeTablePath, NativeTableProbes};
 use gpui::size;
 
 const MIN_ROWS: usize = 128;
@@ -136,7 +137,9 @@ struct LayoutKey {
     select: TextCtx,
     allow_remote: bool,
     has_image_frame: bool,
+    loading_images: bool,
     pictures: Option<PictureLayout>,
+    probe_path: Option<NativeTablePath>,
 }
 
 struct CachedLayout {
@@ -145,6 +148,7 @@ struct CachedLayout {
     measure: TableMeasure,
     rows: Vec<CachedRow>,
     height: Pixels,
+    probes: Option<Rc<NativeTableGeometry>>,
 }
 
 struct CachedRow {
@@ -163,7 +167,9 @@ pub(super) struct LargeTable {
     layout: BlockColumn<'static>,
     allow_remote: bool,
     has_image_frame: bool,
+    loading_images: bool,
     pictures: Option<RemotePictures>,
+    probes: Option<NativeTableProbes>,
     palette: Palette,
     marker_style: gpui::TextStyle,
     mono: Option<SharedString>,
@@ -172,9 +178,16 @@ pub(super) struct LargeTable {
 }
 
 impl LargeTable {
-    pub(super) fn new(source: Arc<Source>, layout: BlockColumn<'_>, context: BlockPaint) -> Self {
+    pub(super) fn new(
+        source: Arc<Source>,
+        layout: BlockColumn<'_>,
+        context: BlockPaint,
+        probes: Option<NativeTableProbes>,
+    ) -> Self {
         let has_image_frame = source.has_remote && layout.remote_images.is_some();
         let allow_remote = source.has_remote && context.allow_remote;
+        let loading_images =
+            has_image_frame && layout.remote_images.is_some_and(|frame| frame.loading);
         let pictures = layout
             .remote_images
             .filter(|_| allow_remote)
@@ -185,7 +198,9 @@ impl LargeTable {
             layout: layout.without_images(),
             allow_remote,
             has_image_frame,
+            loading_images,
             pictures,
+            probes,
             palette: *context.palette,
             marker_style: context.markers.style.clone(),
             mono: context.markers.mono_family.clone(),
@@ -201,7 +216,7 @@ impl LargeTable {
                 prior: None,
                 progress: 1.,
                 caption_opacity: u8::MAX,
-                loading: false,
+                loading: self.loading_images,
                 handoff: None,
             }),
             ..self.layout
@@ -247,10 +262,12 @@ impl LargeTable {
             select: self.layout.select,
             allow_remote: self.allow_remote,
             has_image_frame: self.has_image_frame,
+            loading_images: self.loading_images,
             pictures: self
                 .pictures
                 .as_ref()
                 .map(|pictures| PictureLayout(Arc::downgrade(&pictures.decoded))),
+            probe_path: self.probes.as_ref().map(|probes| probes.path.clone()),
         }
     }
 }
@@ -329,12 +346,13 @@ impl Element for LargeTable {
                 gallery: &self.source.gallery,
                 markers: &markers,
             };
+            let probes = self.probes.as_ref().map(NativeTableProbes::section);
             let mut table = make_table(
                 self.source.cells(),
                 &self.source.align,
                 context,
                 self.columns(),
-                None,
+                probes.as_ref(),
             );
             // A held preview can reuse the live geometry. Keep it until
             // links return, including when a passive frame has a different
@@ -421,6 +439,10 @@ impl Element for LargeTable {
                 measure,
                 rows,
                 height,
+                probes: self
+                    .probes
+                    .as_ref()
+                    .map(|probes| probes.capture(origin.y, window)),
             }));
         } else {
             frame.table.prepaint(window, cx);
@@ -475,7 +497,13 @@ impl Element for VisibleRows {
     ) -> (LayoutId, ()) {
         let mut style = gpui::Style::default();
         style.size.height = self.cached.height.into();
-        (window.request_layout(style, [], cx), ())
+        let layout = window.request_layout(style, [], cx);
+        if let Some((probes, geometry)) =
+            self.table.probes.as_ref().zip(self.cached.probes.as_ref())
+        {
+            probes.project(layout, geometry.clone());
+        }
+        (layout, ())
     }
 
     fn prepaint(

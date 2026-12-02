@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use fell_render::{Align, Block, Fold, ImageSource, Inline, ListItem};
+use fell_render::{Align, Block, Fold, ImageSource, Inline, ListItem, StyledDocument};
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, Pixels, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, TestAppContext, TextStyle, Window, div, point, px,
@@ -9,11 +9,12 @@ use gpui::{
 
 use super::history_section;
 use crate::render::{
-    BlockColumn, BlockColumns, ImageGallery, ListMarkerFont, RemoteImageFrame, RemotePictures,
-    blocks_column_with_headings,
+    BlockColumn, BlockColumns, ImageGallery, ListMarkerFont, ReaderSelection, RemoteImageFrame,
+    RemotePictures, SelectionScope, blocks_column_with_headings, selection_group,
 };
 use crate::scroll_anchor::{
     BodyScrollHold, ColumnSettle, LandingHold, LayoutProbe, LayoutSlot, NativeBodyPosition,
+    NativeBodyProbes,
 };
 
 const MAP: &str = "https://images.example.test/grouped-map.png";
@@ -42,7 +43,11 @@ fn paragraphs() -> impl Iterator<Item = Block> {
 struct Reader {
     scroll: ScrollHandle,
     position: NativeBodyPosition,
-    group: Block,
+    document: StyledDocument,
+    gallery: ImageGallery,
+    selection: ReaderSelection,
+    large_table: bool,
+    previous_probes: Option<NativeBodyProbes>,
     pictures: Arc<RemotePictures>,
     progress: f32,
     fold: Option<Fold>,
@@ -52,33 +57,42 @@ struct Reader {
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let pictures = (self.progress > 0.).then_some(&self.pictures);
+        let allow_remote = !self.large_table || pictures.is_some();
         let progress = pictures.map_or(1., |_| self.progress);
         let probes = self
             .position
             .frame((pictures.map(Arc::downgrade), progress), true)
             .unwrap();
-        let layout = BlockColumns::from(BlockColumn::full(300.)).with_remote_images(Some(
-            RemoteImageFrame {
-                pictures: pictures.map(Arc::as_ref),
-                prior: None,
-                progress,
-                caption_opacity: u8::MAX,
-                loading: pictures.is_none(),
-                handoff: None,
-            },
-        ));
         let theme = crate::theme::load();
+        let column = if self.large_table {
+            BlockColumn::reading(
+                (300., 0.),
+                (300., 0., 300.),
+                (300., 0.),
+                (300., 300.),
+                theme.background,
+            )
+        } else {
+            BlockColumn::full(300.)
+        };
+        let layout = BlockColumns::from(column).with_remote_images(Some(RemoteImageFrame {
+            pictures: pictures.map(Arc::as_ref),
+            prior: None,
+            progress,
+            caption_opacity: u8::MAX,
+            loading: allow_remote && pictures.is_none(),
+            handoff: None,
+        }));
         let markers =
             ListMarkerFont::new(window, TextStyle::default(), theme.mono_family.as_deref());
-        let gallery = ImageGallery::default();
         let section = probes.section(0);
-        let blocks = std::slice::from_ref(&self.group);
+        let blocks = &self.document.blocks;
         let content = if let Some(fold) = self.fold {
             history_section(
                 blocks,
                 Some(fold),
                 &crate::mail_body::history_palette(&theme),
-                &gallery,
+                &self.gallery,
                 (&theme, false, layout, &markers, true),
                 Some(&section),
             )
@@ -86,8 +100,8 @@ impl Render for Reader {
             blocks_column_with_headings(
                 blocks,
                 &crate::mail_body::palette(&theme),
-                true,
-                &gallery,
+                allow_remote,
+                &self.gallery,
                 layout,
                 (8., None, Some(&section)),
                 &markers,
@@ -102,6 +116,19 @@ impl Render for Reader {
             inner: native.into_any_element(),
             slot: probes.body.clone(),
         };
+        let body = body.into_any_element();
+        let body = if self.large_table {
+            SelectionScope::new(
+                self.selection.clone(),
+                selection_group("image-test", body).into_any_element(),
+                (std::time::Instant::now(), crate::motion::Motion::new(false)),
+                0x99bbff,
+                Some(self.scroll.clone()),
+            )
+            .into_any_element()
+        } else {
+            body
+        };
         let content = div()
             .id("grouped-native-reader")
             .w(px(300.))
@@ -113,6 +140,7 @@ impl Render for Reader {
             .into_any_element();
         let mut hold =
             LandingHold::reveal(content, self.scroll.clone(), LayoutSlot::default(), None);
+        self.previous_probes = Some(probes.clone());
         hold.bodies = Some(BodyScrollHold {
             native: vec![probes],
             web: Vec::new(),
@@ -141,16 +169,35 @@ fn check_scroll_during_image_growth(
     let mut app = TestAppContext::single();
     let scroll = ScrollHandle::new();
     let position = NativeBodyPosition::default();
+    let large_table = matches!(&group, Block::Table { rows, .. } if rows.len() >= 128);
+    let document = StyledDocument {
+        blocks: vec![group],
+    };
+    let gallery = ImageGallery::from_document(&document);
     let (reader, cx) = app.add_window_view(|_, _| Reader {
         scroll: scroll.clone(),
         position: position.clone(),
-        group,
+        document,
+        gallery,
+        selection: ReaderSelection::default(),
+        large_table,
+        previous_probes: None,
         pictures: Arc::new(pictures),
         progress: 0.,
         fold,
         column_settle: ColumnSettle::default(),
     });
     cx.run_until_parked();
+    if large_table {
+        let first_body_row = [0, 2, 0, 0];
+        let cold = position.element_bounds(&first_body_row);
+        reader.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        reader.read_with(cx, |reader, _| {
+            assert!(reader.previous_probes.as_ref().unwrap().projected_table());
+        });
+        assert_eq!(position.element_bounds(&first_body_row), cold);
+    }
     let initial_height = scroll.bounds_for_item(0).unwrap().size.height;
     let tops = reading_tops(&position);
     let top = tops.last().unwrap().0;
@@ -179,6 +226,24 @@ fn check_scroll_during_image_growth(
         assert!(
             shift.abs() <= px(1.),
             "visible text moved by {shift:?} at {progress}"
+        );
+    }
+    if large_table {
+        let loaded = position.element_bounds(&[0, 2, 0, 0]);
+        reader.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        reader.read_with(cx, |reader, _| {
+            assert!(reader.previous_probes.as_ref().unwrap().projected_table());
+        });
+        assert_eq!(position.element_bounds(&[0, 2, 0, 0]), loaded);
+        reader.update(cx, |reader, cx| {
+            reader.progress = 0.;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            scroll.bounds_for_item(0).unwrap().size.height,
+            initial_height
         );
     }
     growth
@@ -241,12 +306,14 @@ fn holds_text_beside_a_growing_image_in_a_table_row() {
     let growth = check_scroll_during_image_growth(
         Block::Table {
             header: Vec::new(),
-            rows: vec![vec![
+            rows: std::iter::once(vec![
                 vec![map()],
                 vec![Block::Paragraph {
                     inlines: vec![Inline::Text(text)],
                 }],
-            ]],
+            ])
+            .chain((0..150).map(|_| vec![vec![paragraphs().next().unwrap()], vec![]]))
+            .collect(),
             align: vec![Align::Start; 2],
             quote: None,
         },

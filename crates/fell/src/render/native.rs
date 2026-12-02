@@ -1425,16 +1425,16 @@ fn render_table(
     if let Some(source) = source
         && let BlockColumns::Fixed(layout) = columns
         && layout.reader.is_some()
-        && probes.is_none()
         && (!source.has_remote
             || layout.remote_images.is_none_or(|frame| {
-                !frame.loading
-                    && frame.progress == 1.
-                    && frame.caption_opacity == u8::MAX
-                    && frame.handoff.is_none()
+                frame.progress == 1. && frame.caption_opacity == u8::MAX && frame.handoff.is_none()
             }))
     {
-        return table_cache::LargeTable::new(source.clone(), layout, context).into_any_element();
+        let table_probes = probes.and_then(NativeElementProbes::cached_table);
+        if probes.is_none() || table_probes.is_some() {
+            return table_cache::LargeTable::new(source.clone(), layout, context, table_probes)
+                .into_any_element();
+        }
     }
     // Reflow and the cached layout borrow the same blocks so text leaf
     // IDs survive switching between grid and stacked rows.
