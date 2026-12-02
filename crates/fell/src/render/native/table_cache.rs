@@ -81,11 +81,7 @@ impl Sources {
                     align,
                     quote,
                 } => {
-                    if rows.len() < MIN_ROWS
-                        || quote
-                            .as_ref()
-                            .is_some_and(|quote| quote.preview || quote.reader.is_some())
-                    {
+                    if rows.len() < MIN_ROWS || quote.as_ref().is_some_and(|quote| quote.preview) {
                         continue;
                     }
                     self.0.insert(
@@ -223,21 +219,12 @@ impl LargeTable {
     }
 
     fn shell(&self) -> TableElement {
-        TableElement {
-            id: self.source.cells().id(),
-            header: Vec::new(),
-            rows: Vec::new(),
-            align: self.source.align.clone(),
-            span_rules: false,
-            title_before_header: false,
-            palette: self.palette,
-            layout: self.layout,
-            alternate: None,
-            ink_alpha: 1.0,
-            inner: None,
-            measure: None,
-            capture: None,
-        }
+        table_shell(
+            self.source.cells(),
+            &self.source.align,
+            self.palette,
+            self.layout,
+        )
     }
 
     fn key(&self, window: &Window) -> LayoutKey {
@@ -399,6 +386,7 @@ impl Element for LargeTable {
                 .expect("new table layout");
             let measure = table.measure.take().expect("measured table");
             let has_header = measure.layout.grid && !self.source.header.is_empty();
+            let has_title = !measure.layout.grid && table.title_before_header;
             let rows = bounds
                 .into_iter()
                 .zip(selection)
@@ -412,8 +400,15 @@ impl Element for LargeTable {
                         row_links.push(link);
                     }
                     bounds.origin -= origin;
+                    // A stacked title occupies row 0. Its header row
+                    // becomes field labels, so the next painted row is 2.
+                    let index = if has_header || has_title && index == 0 {
+                        index
+                    } else {
+                        index + 1
+                    };
                     CachedRow {
-                        index: index + usize::from(!has_header),
+                        index,
                         bounds,
                         selection,
                         links: row_links.into(),
@@ -541,6 +536,8 @@ impl Element for VisibleRows {
                 );
                 if measure.layout.grid {
                     shell.grid_row(row.index, cells, &measure.widths, bases.as_deref())
+                } else if row.index == 0 {
+                    shell.stacked_title(cells)
                 } else {
                     shell.stacked_row(row.index, cells, measure)
                 }
