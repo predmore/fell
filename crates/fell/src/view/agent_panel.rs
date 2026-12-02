@@ -12,6 +12,7 @@ use fell_agent::{
     Prompt, ToolCallInfo, ToolKind, ToolStatus,
 };
 use fell_core::AgentGrant;
+use fell_core::notes::display_safe;
 use futures::StreamExt;
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
@@ -776,7 +777,7 @@ impl Inbox {
                 .agent
                 .hosts
                 .get(&session.account)
-                .map(AcpHost::stderr_tail),
+                .map(|host| display_safe(&host.stderr_tail(), true)),
             _ => None,
         }
     }
@@ -1165,6 +1166,11 @@ impl Inbox {
                 Follow::AllowFell(id, option) => {
                     if let Some(host) = self.agent.hosts.get_mut(account) {
                         host.answer_permission(id, Some(option));
+                    }
+                }
+                Follow::CancelPermission(id) => {
+                    if let Some(host) = self.agent.hosts.get_mut(account) {
+                        host.answer_permission(id, None);
                     }
                 }
                 Follow::SendQueue => {
@@ -2281,7 +2287,7 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
     let detail = if group.failed() > 0 && group.calls.len() > 1 {
         Some(format!("· {} failed", group.failed()))
     } else {
-        detail(&first.call).map(|detail| format!("· {detail}"))
+        first.detail().map(|detail| format!("· {detail}"))
     };
     div()
         .flex()
@@ -2315,26 +2321,24 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
         )
         .when(group.expanded, |line| {
             line.children(group.calls.iter().map(|line| {
-                let call = &line.call;
-                let input = call
-                    .raw_input
-                    .as_ref()
-                    .map(|input| serde_json::to_string_pretty(input).unwrap_or_default())
-                    .unwrap_or_default();
+                let input = line.input_preview();
+                let output = line.output();
                 div()
                     .pl(px(18.))
                     .pt(px(4.))
                     .text_size(px(theme.mono_px))
                     .font_family_opt(theme.mono_family.clone())
                     .text_color(rgb(theme.dimmed))
-                    .child(input)
-                    .when(!call.content.is_empty(), |out| {
-                        out.child(div().pt(px(4.)).child(call.content.clone()))
+                    .child(input.to_owned())
+                    .when(line.input_truncated(), |out| {
+                        out.child(div().pt(px(2.)).child("Arguments cut short"))
                     })
-                    .when(
-                        call.content.len() >= agent_panel::session::OUTPUT_PREVIEW_BYTES,
-                        |out| out.child(div().pt(px(2.)).child("Cut short")),
-                    )
+                    .when(!output.is_empty(), |out| {
+                        out.child(div().pt(px(4.)).child(output.to_owned()))
+                    })
+                    .when(line.output_truncated(), |out| {
+                        out.child(div().pt(px(2.)).child("Result cut short"))
+                    })
             }))
         })
 }
@@ -2371,14 +2375,6 @@ fn describe(line: &ToolLine, count: usize) -> String {
     }
 }
 
-fn detail(call: &ToolCallInfo) -> Option<String> {
-    let input = call.raw_input.as_ref()?;
-    ["query", "subject", "label", "folder"]
-        .iter()
-        .find_map(|key| input.get(*key).and_then(|value| value.as_str()))
-        .map(|value| value.chars().take(120).collect())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn permission_card(
     theme: &Theme,
@@ -2396,12 +2392,10 @@ fn permission_card(
         // The decision first; the command is what shortens.
         let (mark, color, word) = match outcome {
             // A decision, not a result: a quiet mark, not a tool's green ✓.
-            CardOutcome::Chosen(name)
-                if name.starts_with("Allowed") || name == "Always allowed" =>
-            {
-                ("✓", theme.dimmed, name.clone())
+            CardOutcome::Chosen { label, .. } if outcome.allowed() => {
+                ("✓", theme.dimmed, label.clone())
             }
-            CardOutcome::Chosen(name) => ("✗", theme.dimmed, name.clone()),
+            CardOutcome::Chosen { label, .. } => ("✗", theme.dimmed, label.clone()),
             CardOutcome::Cancelled => ("✗", theme.dimmed, "Cancelled".to_owned()),
         };
         return div()
@@ -2479,12 +2473,12 @@ fn permission_card(
         )
         // The harness's words and input, as plain text.
         .child(div().child(card.call.title.clone()))
-        .children(input_line(&card.call).map(|input| {
+        .children(card.input_preview.as_ref().map(|input| {
             div()
                 .text_size(px(theme.mono_px))
                 .font_family_opt(theme.mono_family.clone())
                 .text_color(rgb(theme.dimmed))
-                .child(input)
+                .child(input.clone())
         }))
         .child(
             div()
@@ -2587,22 +2581,6 @@ fn fit(theme: &Theme, text: &str, room: f32) -> String {
     }
 }
 
-/// A permission request's input in one bounded line: the command or path
-/// when the harness gives one, else its JSON.
-fn input_line(call: &ToolCallInfo) -> Option<String> {
-    let input = call.raw_input.as_ref()?;
-    let text = ["command", "cmd", "path", "file_path", "url"]
-        .iter()
-        .find_map(|key| input.get(*key))
-        .map(|value| match value {
-            serde_json::Value::String(text) => text.clone(),
-            other => other.to_string(),
-        })
-        .unwrap_or_else(|| input.to_string());
-    let text: String = text.chars().take(300).collect();
-    (!text.is_empty() && text != call.title).then_some(text)
-}
-
 fn kind_word(kind: ToolKind) -> &'static str {
     match kind {
         ToolKind::Read => "reads files",
@@ -2641,7 +2619,9 @@ fn notice_line(theme: &Theme, notice: &Notice, label: &str) -> gpui::Div {
             .child(text)
             .child(div().h(px(1.)).flex_1().bg(rgb(theme.border)));
     }
-    div().text_color(rgb(theme.dimmed)).child(text)
+    div()
+        .text_color(rgb(theme.dimmed))
+        .child(display_safe(&text, true))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2801,7 +2781,7 @@ fn state_card(
         HostState::NotStarted => (
             format!("{label} hasn't started"),
             Some("Enter shows its output · r restarts".into()),
-            host.map(AcpHost::stderr_tail),
+            host.map(|host| display_safe(&host.stderr_tail(), true)),
         ),
         HostState::NeedsAuth(_) => (
             format!("Sign in to {label} first"),
@@ -2818,7 +2798,10 @@ fn state_card(
         ),
         HostState::Failed(reason) => (
             format!("{label} can't start"),
-            Some(format!("{reason} · Enter chooses another")),
+            Some(format!(
+                "{} · Enter chooses another",
+                display_safe(reason, false)
+            )),
             None,
         ),
         HostState::Stopped { stderr, .. } => (
@@ -3636,7 +3619,7 @@ mod tests {
                 tool: tool.into(),
                 source: McpSource::Name,
             }),
-            truncated: false,
+            truncated: Default::default(),
         }
     }
 
@@ -3690,25 +3673,13 @@ mod tests {
     #[test]
     fn tool_lines_read_as_mail_actions() {
         let server = "fell_0123456789abcdef";
-        let line = |tool| ToolLine {
-            call: call(server, tool),
-            fell: true,
-        };
+        let line = |tool| ToolLine::new(call(server, tool), true, true);
         assert_eq!(describe(&line("archive"), 3), "Archived ×3");
         assert_eq!(describe(&line("read_thread"), 2), "Read 2 threads");
         let mut shell = call("x", "y");
         shell.mcp_tool = None;
         shell.title = "Run ls".into();
-        assert_eq!(
-            describe(
-                &ToolLine {
-                    call: shell,
-                    fell: false
-                },
-                1
-            ),
-            "Run ls"
-        );
+        assert_eq!(describe(&ToolLine::new(shell, false, false), 1), "Run ls");
     }
 
     #[test]
@@ -3724,8 +3695,7 @@ mod tests {
         };
         let original_server = "fell_0123456789abcdef";
         let mut original = make_session(original_server);
-        let mut archived = call(original_server, "archive");
-        let mcp_tool = archived.mcp_tool.take();
+        let archived = call(original_server, "archive");
         let id = archived.id.clone();
         original.apply(HostEvent::ToolCall(archived), now);
         original.apply(
@@ -3737,8 +3707,8 @@ mod tests {
                 raw_input: None,
                 raw_output: None,
                 content: None,
-                truncated: false,
-                mcp_tool,
+                truncated: Default::default(),
+                mcp_tool: None,
             }),
             now,
         );

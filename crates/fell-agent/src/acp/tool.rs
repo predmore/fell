@@ -4,21 +4,23 @@ use agent_client_protocol::v1::schema as wire;
 use serde_json::Value;
 
 use super::{LABEL_LIMIT, TEXT_LIMIT, capped, valid_id};
-use crate::{McpSource, McpTool, ToolCallDelta, ToolCallInfo, ToolKind, ToolStatus};
+use crate::{
+    McpSource, McpTool, ToolCallDelta, ToolCallInfo, ToolKind, ToolStatus, ToolTruncation,
+};
 
 const JSON_LIMIT: usize = 64 * 1024;
 
 pub(super) fn tool_call(call: wire::ToolCall) -> ToolCallInfo {
     let mcp_tool = mcp_tool(call.meta.as_ref(), call.name.as_deref());
-    let mut truncated = false;
+    let mut truncated = ToolTruncation::default();
     ToolCallInfo {
         id: call.tool_call_id.0.to_string(),
         title: capped(call.title, LABEL_LIMIT),
         kind: tool_kind(call.kind),
         status: tool_status(call.status),
-        raw_input: bounded_json(call.raw_input, &mut truncated),
-        raw_output: bounded_json(call.raw_output, &mut truncated),
-        content: tool_content(call.content, &mut truncated),
+        raw_input: bounded_json(call.raw_input, &mut truncated.input),
+        raw_output: bounded_json(call.raw_output, &mut truncated.raw_output),
+        content: tool_content(call.content, &mut truncated.content),
         truncated,
         mcp_tool,
     }
@@ -27,17 +29,17 @@ pub(super) fn tool_call(call: wire::ToolCall) -> ToolCallInfo {
 pub(super) fn tool_update(update: wire::ToolCallUpdate) -> ToolCallDelta {
     let fields = update.fields;
     let mcp_tool = mcp_tool(update.meta.as_ref(), fields.name.as_deref());
-    let mut truncated = false;
+    let mut truncated = ToolTruncation::default();
     ToolCallDelta {
         id: update.tool_call_id.0.to_string(),
         title: fields.title.map(|title| capped(title, LABEL_LIMIT)),
         kind: fields.kind.map(tool_kind),
         status: fields.status.map(tool_status),
-        raw_input: bounded_json(fields.raw_input, &mut truncated),
-        raw_output: bounded_json(fields.raw_output, &mut truncated),
+        raw_input: bounded_json(fields.raw_input, &mut truncated.input),
+        raw_output: bounded_json(fields.raw_output, &mut truncated.raw_output),
         content: fields
             .content
-            .map(|content| tool_content(content, &mut truncated)),
+            .map(|content| tool_content(content, &mut truncated.content)),
         truncated,
         mcp_tool,
     }

@@ -8,6 +8,7 @@ pub mod session;
 use std::time::{Duration, Instant};
 
 use fell_agent::{OptionId, PermissionId, PermissionKind};
+use fell_core::notes::display_safe;
 
 use crate::model::agents::Control;
 pub use prompt::{Edit, Mode, Prompt};
@@ -899,7 +900,7 @@ impl Panel {
     fn answer(&mut self, id: PermissionId, option: Option<OptionId>, now: Instant) -> Vec<Effect> {
         // The waiting card with that ID (as `mark_answered` finds it), so an
         // old answered card with the same ID never names the decision.
-        let name = self.session().and_then(|session| {
+        let decision = self.session().and_then(|session| {
             session.items.iter().rev().find_map(|item| match item {
                 Item::Permission(card) if card.id == id && card.waiting() => card
                     .options
@@ -907,18 +908,21 @@ impl Panel {
                     .find(|choice| Some(&choice.id) == option.as_ref())
                     // What was decided, in the past tense: the harness's
                     // option label reads like a button once answered.
-                    .map(|choice| match choice.kind {
-                        PermissionKind::AllowOnce => "Allowed once".to_owned(),
-                        PermissionKind::AllowAlways => "Always allowed".to_owned(),
-                        PermissionKind::RejectOnce => "Denied".to_owned(),
-                        PermissionKind::RejectAlways => "Always denied".to_owned(),
-                        PermissionKind::Other => choice.name.clone(),
+                    .map(|choice| CardOutcome::Chosen {
+                        kind: choice.kind,
+                        label: match choice.kind {
+                            PermissionKind::AllowOnce => "Allowed once".to_owned(),
+                            PermissionKind::AllowAlways => "Always allowed".to_owned(),
+                            PermissionKind::RejectOnce => "Denied".to_owned(),
+                            PermissionKind::RejectAlways => "Always denied".to_owned(),
+                            PermissionKind::Other => choice.name.clone(),
+                        },
                     }),
                 _ => None,
             })
         });
         if let Some(session) = self.session_mut() {
-            session.mark_answered(id, CardOutcome::Chosen(name.unwrap_or_default()));
+            session.mark_answered(id, decision.unwrap_or(CardOutcome::Cancelled));
         }
         // On to the next waiting card, else the prompt.
         match self.waiting_card() {
@@ -1083,10 +1087,11 @@ fn copy_text(item: &Item) -> Option<String> {
                 .calls
                 .iter()
                 .map(|line| {
-                    if line.call.content.is_empty() {
+                    let output = line.output();
+                    if output.is_empty() {
                         line.call.title.clone()
                     } else {
-                        format!("{}\n{}", line.call.title, line.call.content)
+                        format!("{}\n{output}", line.call.title)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -1104,21 +1109,31 @@ fn copy_text(item: &Item) -> Option<String> {
     }
 }
 
-/// What `o` opens from an item: a thread or draft a Fell tool named.
+/// What `o` opens from an item whose verified Fell calls agree on a target.
 fn open_target(item: &Item) -> Option<Effect> {
     let Item::Tools(group) = item else {
         return None;
     };
-    group.calls.iter().rev().find_map(|line| {
+    // Navigation uses the original ID, which must agree with its display text.
+    let visible_id = |id: &str| display_safe(id, false) == id;
+    let mut targets = group.calls.iter().map(|line| {
+        if !line.verified_fell {
+            return None;
+        }
         let input = line.call.raw_input.as_ref()?;
         if let Some(draft) = input.get("draft_id").and_then(|id| id.as_str()) {
-            return Some(Effect::OpenDraft(draft.to_owned()));
+            return visible_id(draft).then(|| Effect::OpenDraft(draft.to_owned()));
         }
         input
             .get("thread_id")
             .and_then(|id| id.as_str())
+            .filter(|id| visible_id(id))
             .map(|thread| Effect::OpenThread(thread.to_owned()))
-    })
+    });
+    let target = targets.next()??;
+    targets
+        .all(|other| other.as_ref() == Some(&target))
+        .then_some(target)
 }
 
 #[cfg(test)]

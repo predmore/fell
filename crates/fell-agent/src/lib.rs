@@ -108,6 +108,13 @@ pub struct McpTool {
     pub source: McpSource,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ToolTruncation {
+    pub input: bool,
+    pub raw_output: bool,
+    pub content: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallInfo {
     pub id: String,
@@ -118,7 +125,7 @@ pub struct ToolCallInfo {
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
     pub content: String,
-    pub truncated: bool,
+    pub truncated: ToolTruncation,
     /// Harness-reported MCP identity and the field it came from.
     pub mcp_tool: Option<McpTool>,
 }
@@ -133,8 +140,8 @@ pub struct ToolCallDelta {
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
     pub content: Option<String>,
-    /// Whether any details supplied in this update were cut short.
-    pub truncated: bool,
+    /// Which fields supplied in this update were cut short.
+    pub truncated: ToolTruncation,
     pub mcp_tool: Option<McpTool>,
 }
 

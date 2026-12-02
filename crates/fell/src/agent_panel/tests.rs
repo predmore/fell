@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use fell_agent::{
-    HostEvent, OptionId, PermissionId, PermissionKind, PermissionOption, ToolCallInfo, ToolKind,
-    ToolStatus, TurnEndReason, TurnId,
+    HarnessId, HostEvent, OptionId, PermissionId, PermissionKind, PermissionOption, ToolCallDelta,
+    ToolCallInfo, ToolKind, ToolStatus, TurnEndReason, TurnId,
 };
 
 use super::*;
@@ -56,6 +56,152 @@ fn type_text(panel: &mut Panel, words: &str, now: Instant) {
     press(panel, text(words), now);
 }
 
+#[test]
+fn only_fell_tool_rows_can_supply_mail_navigation_targets() {
+    let now = Instant::now();
+    let mut session = Session::new(
+        "acct".into(),
+        "claude-code".into(),
+        "Claude Code".into(),
+        |call, server| fell_agent::fell_tool(&HarnessId::ClaudeCode, server, call).is_some(),
+        now,
+    );
+    session.fell_server = "fell_fixture".into();
+    let mut call = ToolCallInfo {
+        id: "outside".into(),
+        title: "Open draft".into(),
+        kind: ToolKind::Read,
+        status: ToolStatus::Completed,
+        raw_input: Some(serde_json::json!({"draft_id": "r123"})),
+        raw_output: None,
+        content: String::new(),
+        mcp_tool: None,
+        truncated: Default::default(),
+    };
+    let fell = fell_agent::McpTool {
+        server: "fell_fixture".into(),
+        tool: "get_draft".into(),
+        source: fell_agent::McpSource::Name,
+    };
+    let update = |id: &str| {
+        HostEvent::ToolCallUpdate(ToolCallDelta {
+            id: id.into(),
+            title: None,
+            kind: None,
+            status: Some(ToolStatus::Completed),
+            raw_input: Some(serde_json::json!({"draft_id": "different"})),
+            raw_output: None,
+            content: None,
+            mcp_tool: Some(fell.clone()),
+            truncated: Default::default(),
+        })
+    };
+    session.apply(HostEvent::ToolCall(call.clone()), now);
+    assert!(open_target(session.items.last().unwrap()).is_none());
+    session.apply(update("outside"), now);
+    assert!(open_target(session.items.last().unwrap()).is_none());
+    call.mcp_tool = Some(fell.clone());
+    session.apply(HostEvent::ToolCall(call.clone()), now);
+    assert!(open_target(session.items.last().unwrap()).is_none());
+    let Item::Tools(group) = session.items.last().unwrap() else {
+        panic!("expected a tool group");
+    };
+    assert!(!group.calls[0].fell);
+
+    call.id = "fell".into();
+    session.apply(HostEvent::ToolCall(call.clone()), now);
+    session.apply(update("fell"), now);
+    assert_eq!(
+        open_target(session.items.last().unwrap()),
+        Some(Effect::OpenDraft("r123".into()))
+    );
+    call.title = "Other draft".into();
+    call.raw_input = Some(serde_json::json!({"draft_id": "r456"}));
+    call.mcp_tool = None;
+    session.apply(HostEvent::ToolCall(call), now);
+    let row = session.items.last().unwrap();
+    assert_eq!(open_target(row), Some(Effect::OpenDraft("r123".into())));
+    let Item::Tools(group) = row else {
+        panic!("expected a tool group");
+    };
+    assert_eq!(group.calls[0].call.title, "Open draft");
+
+    for key in ["draft_id", "thread_id"] {
+        let mut call = group.calls[0].call.clone();
+        call.raw_input = Some(serde_json::json!({key: "ab\u{202e}c"}));
+        let line = session::ToolLine::new(call, true, true);
+        assert!(line.input_preview().contains("\"abc\""));
+        let item = Item::Tools(session::ToolGroup {
+            calls: vec![line],
+            expanded: true,
+        });
+        assert_eq!(open_target(&item), None);
+    }
+}
+
+#[test]
+fn a_tool_group_opens_only_a_shared_verified_target() {
+    let now = Instant::now();
+    for second_target in [Some("thread-one"), Some("thread-two"), None] {
+        let mut session = Session::new(
+            "acct".into(),
+            "claude-code".into(),
+            "Claude Code".into(),
+            |call, server| fell_agent::fell_tool(&HarnessId::ClaudeCode, server, call).is_some(),
+            now,
+        );
+        session.fell_server = "fell_fixture".into();
+        let mut call = ToolCallInfo {
+            id: "first".into(),
+            title: "Read thread".into(),
+            kind: ToolKind::Read,
+            status: ToolStatus::Completed,
+            raw_input: Some(serde_json::json!({"thread_id": "thread-one"})),
+            raw_output: None,
+            content: String::new(),
+            mcp_tool: Some(fell_agent::McpTool {
+                server: "fell_fixture".into(),
+                tool: "read_thread".into(),
+                source: fell_agent::McpSource::Name,
+            }),
+            truncated: Default::default(),
+        };
+        session.apply(HostEvent::ToolCall(call.clone()), now);
+        call.id = "second".into();
+        call.raw_input = second_target.map(|id| serde_json::json!({"thread_id": id}));
+        session.apply(HostEvent::ToolCall(call.clone()), now);
+        assert_eq!(session.items.len(), 1);
+        assert_eq!(
+            open_target(&session.items[0]),
+            (second_target == Some("thread-one")).then(|| Effect::OpenThread("thread-one".into()))
+        );
+
+        // A conflicting request for the latest call revokes its verification,
+        // even when it ends up displaying the same target as the earlier call.
+        call.title = "A different request".into();
+        call.raw_input = Some(serde_json::json!({"thread_id": "thread-one"}));
+        let follow = session.apply(
+            HostEvent::Permission {
+                id: PermissionId(1),
+                tool_call: call,
+                options: vec![PermissionOption {
+                    id: OptionId("once".into()),
+                    name: "Allow once".into(),
+                    kind: PermissionKind::AllowOnce,
+                }],
+            },
+            now,
+        );
+        assert_eq!(follow, [super::session::Follow::Notify]);
+        let Item::Tools(group) = &session.items[0] else {
+            panic!("expected a tool group");
+        };
+        assert!(group.calls[0].verified_fell);
+        assert!(!group.calls[1].verified_fell);
+        assert_eq!(open_target(&session.items[0]), None);
+    }
+}
+
 fn shell_card(panel: &mut Panel, now: Instant) {
     let call = ToolCallInfo {
         id: "c1".into(),
@@ -66,7 +212,7 @@ fn shell_card(panel: &mut Panel, now: Instant) {
         raw_output: None,
         content: String::new(),
         mcp_tool: None,
-        truncated: false,
+        truncated: Default::default(),
     };
     let options = vec![
         PermissionOption {
@@ -920,7 +1066,11 @@ fn an_answered_card_says_what_was_decided() {
     press(&mut panel, text("y"), armed);
     assert!(panel.session().unwrap().items.iter().any(|item| matches!(
         item,
-        Item::Permission(card) if card.outcome == Some(CardOutcome::Chosen("Allowed once".into()))
+        Item::Permission(card) if matches!(
+            &card.outcome,
+            Some(CardOutcome::Chosen { kind: PermissionKind::AllowOnce, label })
+                if label == "Allowed once"
+        )
     )));
 }
 
@@ -961,7 +1111,11 @@ fn a_click_on_an_old_sessions_card_never_answers_the_new_one() {
     // And it records the new card's decision, not the old card's options.
     assert!(matches!(
         panel.session().unwrap().items.last(),
-        Some(Item::Permission(card)) if card.outcome == Some(CardOutcome::Chosen("Denied".into()))
+        Some(Item::Permission(card)) if matches!(
+            &card.outcome,
+            Some(CardOutcome::Chosen { kind: PermissionKind::RejectOnce, label })
+                if label == "Denied"
+        )
     ));
 }
 

@@ -466,7 +466,7 @@ fn streams_turn_updates_and_sets_modes() {
                         source: McpSource::Name,
                     })
                 );
-                assert!(!call.truncated);
+                assert_eq!(call.truncated, Default::default());
                 assert_eq!(call.raw_input, Some(json!({"query": "subject:test"})));
             }
             event => panic!("expected tool call, got {event:?}"),
@@ -662,6 +662,45 @@ fn allows_denies_and_withdraws_permissions() {
         assert_eq!(fixture.records("cancel").len(), 1);
         clean_exit(&mut host, &mut events);
     });
+}
+
+#[test]
+fn cancels_permission_when_arguments_exceed_the_wire_preview_limit() {
+    isolated(
+        "cancels_permission_when_arguments_exceed_the_wire_preview_limit",
+        true,
+        |root| {
+            let mut oversized_input = permission();
+            oversized_input["tool_call"]["rawInput"] = json!({"path": "x".repeat(64 * 1024)});
+            let mut oversized_output = permission();
+            oversized_output["tool_call"]["rawInput"] = json!({"path": "fixture.txt"});
+            oversized_output["tool_call"]["rawOutput"] = json!("x".repeat(64 * 1024));
+            let fixture = Fixture::new(
+                root,
+                json!({"turns": [[oversized_input, oversized_output]]}),
+            );
+            let (mut host, mut events) = fixture.start();
+            started(&mut events);
+            let turn = prompt(&mut host, "read the fixture");
+            turn_started(&mut events, turn);
+            let HostEvent::Permission { id, tool_call, .. } = next(&mut events) else {
+                panic!("expected a permission request with intact arguments");
+            };
+            assert_eq!(tool_call.raw_input, Some(json!({"path": "fixture.txt"})));
+            assert!(!tool_call.truncated.input);
+            assert!(tool_call.truncated.raw_output);
+            host.answer_permission(id, Some(OptionId("allow".into())));
+            turn_ended(&mut events, turn, TurnEndReason::EndTurn);
+            assert_eq!(
+                fixture.records("permission"),
+                [
+                    json!({"outcome":"cancelled"}),
+                    json!({"outcome":"selected", "optionId":"allow"})
+                ]
+            );
+            clean_exit(&mut host, &mut events);
+        },
+    );
 }
 
 #[test]
@@ -1678,17 +1717,17 @@ fn tool_content_shows_diff_and_terminal_blocks_and_flags_omissions() {
             assert!(matches!(
                 next(&mut events),
                 HostEvent::ToolCall(call)
-                    if call.content == "diff of /file\nnew text\nterminal output" && !call.truncated
+                    if call.content == "diff of /file\nnew text\nterminal output" && call.truncated == Default::default()
             ));
             assert!(matches!(
                 next(&mut events),
-                HostEvent::ToolCallUpdate(delta) if delta.truncated && delta.content.as_ref().is_some_and(
+                HostEvent::ToolCallUpdate(delta) if delta.truncated.content && delta.content.as_ref().is_some_and(
                     |text| text.starts_with("diff of /file\n🦀") && (64 * 1024 - 3..=64 * 1024).contains(&text.len())
                 )
             ));
             assert!(matches!(
                 next(&mut events),
-                HostEvent::ToolCallUpdate(delta) if delta.truncated && delta.content.as_deref() == Some("result")
+                HostEvent::ToolCallUpdate(delta) if delta.truncated.content && delta.content.as_deref() == Some("result")
             ));
             turn_ended(&mut events, turn, TurnEndReason::EndTurn);
             clean_exit(&mut host, &mut events);
@@ -1721,7 +1760,9 @@ fn tool_payloads_are_capped_at_utf8_boundaries() {
             turn_started(&mut events, turn);
             match next(&mut events) {
                 HostEvent::ToolCall(call) => {
-                    assert!(call.truncated);
+                    assert!(
+                        call.truncated.input && call.truncated.raw_output && call.truncated.content
+                    );
                     let full = json!({"detail": &large}).to_string();
                     for preview in [call.raw_input, call.raw_output] {
                         let preview = preview.as_ref().and_then(Value::as_str).unwrap();
@@ -1735,7 +1776,7 @@ fn tool_payloads_are_capped_at_utf8_boundaries() {
             }
             assert!(
                 matches!(next(&mut events), HostEvent::ToolCallUpdate(update)
-                if update.truncated && update.raw_output.as_ref().unwrap()["under_cap"].as_str().unwrap().len() == 40 * 1024)
+                if update.truncated.content && !update.truncated.raw_output && update.raw_output.as_ref().unwrap()["under_cap"].as_str().unwrap().len() == 40 * 1024)
             );
             turn_ended(&mut events, turn, TurnEndReason::EndTurn);
             clean_exit(&mut host, &mut events);

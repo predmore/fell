@@ -255,11 +255,16 @@ impl ConnectionState {
             ));
         }
 
+        let delta = tool_update(request.tool_call);
+        if delta.truncated.input {
+            return responder.respond(wire::RequestPermissionResponse::new(
+                wire::RequestPermissionOutcome::Cancelled,
+            ));
+        }
         state.next_permission += 1;
         let id = PermissionId(state.next_permission);
         let options: Vec<_> = request.options.into_iter().map(permission_option).collect();
         let offered = options.iter().map(|option| option.id.clone()).collect();
-        let delta = tool_update(request.tool_call);
         let tool_call = ToolCallInfo {
             id: delta.id,
             title: delta.title.unwrap_or_else(|| "Tool call".into()),
