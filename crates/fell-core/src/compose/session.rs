@@ -311,7 +311,7 @@ pub struct DraftSession {
     /// second press or reopened view sends it again. The mailbox holds the
     /// record a restart reads; see [`Self::begin_send`].
     send_lock: Option<SendLock>,
-    send_guard: Option<std::sync::Arc<std::fs::File>>,
+    send_guard: Option<std::sync::Arc<(std::fs::File, std::fs::File)>>,
 }
 
 impl DraftSession {
@@ -1627,16 +1627,22 @@ impl DraftSession {
         let guard = store
             .try_lock_draft_operation(&self.id)
             .map_err(|error| record_error(error.to_string()))?;
-        if guard.is_none() && store.db_path().is_some() {
+        let Some(guard) = guard else {
             return Err("Draft is busy. Try again.".into());
-        }
+        };
+        let upload = store
+            .try_lock_draft_upload(&self.id)
+            .map_err(|error| record_error(error.to_string()))?;
+        let Some(upload) = upload else {
+            return Err("Draft is busy. Try again.".into());
+        };
         let lock = store
             .claim_compose_send(&self.account_id, &self.id, Some(message_id.as_str()))
             .map_err(|error| record_error(error.to_string()))?;
         match lock {
             None => {
                 self.send_lock = Some(SendLock::InFlight);
-                self.send_guard = guard.map(std::sync::Arc::new);
+                self.send_guard = Some(std::sync::Arc::new((guard, upload)));
                 Ok(())
             }
             // The mailbox knows of a send this session did not see.

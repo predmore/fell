@@ -453,8 +453,10 @@ pub(crate) fn pending(store: &Store, entry: &OutboxEntry) -> Result<Option<Pendi
          LEFT JOIN server_draft_copies c ON c.account_id = o.account_id AND c.draft_id = o.draft_id
          WHERE o.id = ?1 AND a.enabled AND o.generation = a.generation AND o.state = 'pending'
            AND (o.kind != 'append_draft' OR NOT EXISTS (
-               SELECT 1 FROM compose_send s WHERE s.account_id = o.account_id
-                 AND s.draft_id = o.draft_id AND s.state = 'maybe-sent'
+               SELECT 1 FROM compose_send s JOIN compose_drafts d
+                 ON d.account_id = s.account_id AND d.id = s.draft_id
+               WHERE s.account_id = o.account_id AND s.draft_id = o.draft_id
+                 AND s.state = 'maybe-sent' AND d.discarded_action_id IS NULL
            ))
            AND NOT EXISTS (SELECT 1 FROM server_outbox t WHERE t.account_id = o.account_id
                AND t.draft_id = o.draft_id AND t.generation = o.generation AND t.id < o.id

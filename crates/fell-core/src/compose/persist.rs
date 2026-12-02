@@ -563,6 +563,12 @@ impl Store {
         self.try_lock_mailbox_operation(id)
     }
 
+    /// Serialize an upload with SMTP while allowing ordinary draft discard.
+    pub(crate) fn try_lock_draft_upload(&self, id: &str) -> Result<Option<File>> {
+        workspace::validate_id(id).map_err(crate::Error::Invalid)?;
+        self.try_lock_mailbox_operation(&format!("{id}.upload"))
+    }
+
     /// Cross-process lock. In-memory stores have no second connection.
     pub(crate) fn try_lock_mailbox_operation(&self, name: &str) -> Result<Option<File>> {
         let Some(db) = self.db_path() else {

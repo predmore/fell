@@ -601,9 +601,7 @@ impl Pass<'_> {
             && entry.kind == OutboxKind::AppendDraft
             && pending_draft.can_append
         {
-            let guard = self
-                .store
-                .try_lock_draft_operation(&pending_draft.draft_id)?;
+            let guard = self.store.try_lock_draft_upload(&pending_draft.draft_id)?;
             if guard.is_none() && self.store.db_path().is_some() {
                 return Ok(());
             }

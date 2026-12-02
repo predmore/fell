@@ -927,7 +927,7 @@ fn draft_upload_and_send_cannot_overlap() {
         &|| {
             hub.with_session("draft-test", |session| {
                 let busy = session.begin_send(&id).unwrap_err();
-                assert!(busy.contains("Draft is busy"), "{busy}");
+                assert_eq!(busy, "Draft is busy. Try again.");
             })
             .unwrap();
         },
@@ -940,6 +940,66 @@ fn draft_upload_and_send_cannot_overlap() {
         session.end_send(None);
     })
     .unwrap();
+}
+
+#[test]
+fn discard_can_cancel_an_upload_before_dispatch() {
+    let (dir, path) = write_back_db("discard-during-upload");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    queue_draft_body(&hub, "Waiting for upload");
+
+    crate::imap::write_back::replay_with(
+        &fx.backend.config,
+        &fx.account.id,
+        &fx.store,
+        true,
+        true,
+        &|| {
+            hub.discard(&fx.store, &fx.account.id, &["draft-test".into()])
+                .unwrap();
+        },
+    )
+    .unwrap();
+    assert_eq!(draft_appends(&fx), 0);
+    assert!(
+        fx.store
+            .unsent_compose_drafts(&fx.account.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fx.replay(), Default::default());
+}
+
+#[test]
+fn discard_recovers_an_uncertain_upload_even_when_send_is_uncertain() {
+    let (dir, path) = write_back_db("discard-after-uncertain-send");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    queue_draft_body(&hub, "Waiting for upload");
+    fx.server.writes.lock().unwrap().lose_reply_to = Some("APPEND");
+    assert!(fx.replay().interrupted.is_some());
+    assert_eq!(fx.on_server(SERVER_DRAFTS), [(1, "Weekly notes".into())]);
+
+    hub.with_session("draft-test", |session| {
+        session
+            .begin_send(&crate::MessageId::new("uncertain-send@x"))
+            .unwrap();
+        session.end_send(Some(crate::compose::SendLock::MaybeSent));
+    })
+    .unwrap();
+    hub.discard(&fx.store, &fx.account.id, &["draft-test".into()])
+        .unwrap();
+    fx.make_due();
+    fx.clear_commands();
+
+    let report = fx.replay();
+    assert_eq!((report.sent, report.waiting), (2, 0), "{report:?}");
+    assert_eq!(
+        fx.mutations(),
+        ["UID STORE 1 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 1"]
+    );
+    assert!(fx.on_server(SERVER_DRAFTS).is_empty());
 }
 
 #[test]
