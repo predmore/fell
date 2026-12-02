@@ -118,6 +118,10 @@ rm -rf "$stage" "$appdir" "$work"
 rm -f "$appimage"
 mkdir -p "$stage" "$work" "$tools"
 install -Dm 0644 "$root/LICENSE" "$appdir/usr/share/doc/fell/LICENSE"
+# linuxdeploy uses the main entry as the launcher. The hidden compose entry
+# still belongs in the AppDir for desktop integration of the compose app ID.
+install -Dm 0644 "$here/dev.predmore.fell.compose.desktop" \
+  "$appdir/usr/share/applications/dev.predmore.fell.compose.desktop"
 
 install -m 0755 "$bin" "$stage/fell"
 install -m 0755 "$mcp_bin" "$stage/fell-mcp"
@@ -232,6 +236,18 @@ for program in fell fell-mcp; do
     exit 1
   fi
 done
+
+for entry in dev.predmore.fell.desktop dev.predmore.fell.compose.desktop; do
+  if ! grep -Fxq "squashfs-root/usr/share/applications/$entry" "$work/appimage-files.txt"; then
+    echo "AppImage is missing usr/share/applications/$entry" >&2
+    exit 1
+  fi
+done
+icon=usr/share/icons/hicolor/256x256/apps/dev.predmore.fell.png
+if ! grep -Fxq "squashfs-root/$icon" "$work/appimage-files.txt"; then
+  echo "AppImage is missing $icon" >&2
+  exit 1
+fi
 
 runtime_headers=$(readelf -l "$appimage")
 if grep -q 'Requesting program interpreter' <<<"$runtime_headers"; then

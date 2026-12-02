@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Open the agent panel from Compose with `Space a p` to give the agent the current draft. Fell remembers the panel width and notifies you when an agent needs approval in the background. ([#694](https://github.com/predmore/fell/pull/694), [#686](https://github.com/predmore/fell/pull/686), [#681](https://github.com/predmore/fell/pull/681))
+- Fell asks before switching an agent harness to a mode that skips its permission prompts. ([#698](https://github.com/predmore/fell/pull/698))
+- Hidden newsletter preheaders stay out of the reader and reply quotes. Drag selection follows the cell under the pointer, and swapping the ends of a visual block preserves its width. ([#676](https://github.com/predmore/fell/pull/676), [#699](https://github.com/predmore/fell/pull/699), [#695](https://github.com/predmore/fell/pull/695))
+- Compose preserves Markdown hard line breaks and handles inline image references split across lines. `Ctrl-w` deletes to a Vim word boundary in text fields, and Help and which-key show shifted letters in Vim's uppercase form. ([#689](https://github.com/predmore/fell/pull/689), [#677](https://github.com/predmore/fell/pull/677), [#692](https://github.com/predmore/fell/pull/692), [#693](https://github.com/predmore/fell/pull/693))
+- Settings → Accounts includes **Send changes to server**. Fell remembers when you explicitly turn it off, including after reconnecting the account. Failed or unconfirmed server changes stay visible in the status bar after restart. ([#683](https://github.com/predmore/fell/pull/683), [#685](https://github.com/predmore/fell/pull/685))
+- Server moves, undo, Trash purge and Bridge label changes use verified message copies. If a Sent or Drafts write cannot be verified, Fell preserves the local copy and avoids changing an unrelated or unverified server copy. ([#671](https://github.com/predmore/fell/pull/671), [#684](https://github.com/predmore/fell/pull/684), [#682](https://github.com/predmore/fell/pull/682))
+
 ## 0.1.0
 
 - Native Wayland inbox with threaded mail, vim navigation, and Proton Mail Bridge or generic IMAP sync.
