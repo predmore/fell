@@ -81,6 +81,14 @@ Fell finds a preset's command on `PATH` and in the usual user bin folders (`~/.l
 
 `Space a p` agent panel, `Space a c` stop the agent, `Space a +` new session, `Space a g` the agent's mail access, `Space a m` mode or model. The which-key group `Space a` is renamed "Agents and attachments".
 
+An answer can cite a Fell tool result as `[m:<message_id>]` or
+`[t:<thread_id>]`. Numbered chips appear below the answer in citation
+order. They belong to the current account and session. Click a chip, or
+reach it with `Tab` or `Shift-Tab` and press `Enter` or `o`. A message
+citation selects that message in the reader. Unknown IDs and session-only
+aliases stay as text. Fell needs a complete tool result to offer its
+citations. Selecting or copying the answer preserves its original text.
+
 ### States and errors
 
 Each is one calm line in the transcript, with a second dimmed line where there's a fix. Their keys work only with the cursor on the card, in normal mode, so they never land in the prompt. The fix keys (`y` copy, `r` retry, `Enter`) show on the card because they are the answer to the problem on screen.

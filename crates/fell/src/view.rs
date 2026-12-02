@@ -413,6 +413,8 @@ struct ReadIntent {
     restored: Vec<ThreadId>,
     /// What the notification opens once its row lands.
     notification_pane: Option<Pane>,
+    /// Message to highlight once the cited thread's row lands.
+    citation_message: Option<String>,
     /// Rows the list asked for beyond the ones it holds.
     fetch: Fetch,
 }
@@ -427,9 +429,11 @@ impl ReadIntent {
         if later.select.is_some() {
             self.select = later.select;
             self.notification_pane = later.notification_pane;
+            self.citation_message = later.citation_message;
         } else if later.switch && self.notification_pane.is_some() {
             self.select = None;
             self.notification_pane = None;
+            self.citation_message = None;
         }
         self.fetch = self.fetch.merge(later.fetch);
         self
@@ -2650,7 +2654,11 @@ impl Inbox {
             && let Some(key) = intent.select
             && self.session.cursor_id.as_deref() == Some(key.thread_id.as_str())
         {
+            if let Some(message) = intent.citation_message {
+                self.agent.citation_landing = Some((key.thread_id, message));
+            }
             self.open_notification_selection(cx);
+            self.reveal_or_refresh_agent_citation(cx);
         }
         cx.notify();
     }
@@ -3450,6 +3458,9 @@ impl Inbox {
     /// Read the selected thread on the store thread. A read that is stale
     /// by the time the store thread reaches it is skipped there.
     fn read_selected_messages(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.agent
+            .citation_landing
+            .take_if(|(thread, _)| self.session.cursor_id.as_deref() != Some(thread.as_str()));
         let Some(id) = self.session.cursor_id.clone() else {
             self.conv_gen.fetch_add(1, Ordering::SeqCst);
             self.clear_open_message();
@@ -3680,6 +3691,9 @@ impl Inbox {
             return;
         }
         let inbox = self;
+        if let Ok(Some(read)) = &result {
+            inbox.check_agent_citation_read(&id, &read.view);
+        }
         let log = inbox.frames.clone();
         FrameLog::event(log.as_ref(), "messages", || match result {
             Ok(None) => inbox.finish_body_refresh(generation, true),
@@ -3828,6 +3842,7 @@ impl Inbox {
                     inbox.land_on_reader();
                 }
                 inbox.mark_open(id, latest_note);
+                inbox.reveal_agent_citation();
                 if empty_open {
                     // This read has finished. Keep its subject while the
                     // folder confirms whether the row still belongs here.
@@ -10640,6 +10655,7 @@ fn still_frame(row: &ThreadRow, window: &Window) -> RowFrame {
 }
 
 /// The cursors, folder and search state before a key ([`Inbox::before_step`]).
+#[derive(PartialEq, Eq)]
 struct StepBefore {
     message: usize,
     thread: Option<String>,
@@ -20390,6 +20406,19 @@ mod tests {
         pending_inbox_with_store(None)
     }
 
+    pub(super) fn pending_inbox_with_live_store()
+    -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
+        pending_inbox_with_store(Some(in_memory_test_store()))
+    }
+
+    fn in_memory_test_store() -> super::StoreClient {
+        let (store, _) = super::StoreClient::spawn(
+            || (fell_core::Store::open_in_memory().unwrap(), ()),
+            futures::channel::mpsc::unbounded().0,
+        );
+        store
+    }
+
     fn pending_inbox_with_store(
         shared_store: Option<super::StoreClient>,
     ) -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
@@ -20515,10 +20544,7 @@ mod tests {
     ) {
         // The conversation below is the fixture. An async mailbox-open
         // reply would replace it while the test advances the executor clock.
-        let (store, _) = super::StoreClient::spawn(
-            || (fell_core::Store::open_in_memory().unwrap(), ()),
-            futures::channel::mpsc::unbounded().0,
-        );
+        let store = in_memory_test_store();
         store.stop().unwrap().join().unwrap();
         let (mut app, reader) = pending_inbox_with_store(Some(store));
         app.run_until_parked();
@@ -20881,10 +20907,7 @@ mod tests {
         gpui::WindowHandle<super::Inbox>,
         String,
     ) {
-        let (store, _) = super::StoreClient::spawn(
-            || (fell_core::Store::open_in_memory().unwrap(), ()),
-            futures::channel::mpsc::unbounded().0,
-        );
+        let store = in_memory_test_store();
         // Keep mailbox updates from replacing the reader fixture.
         store.stop().unwrap().join().unwrap();
         let (mut app, inbox) = pending_inbox_with_store(Some(store));

@@ -3258,6 +3258,13 @@ impl Session {
         Some(step)
     }
 
+    pub(crate) fn enter_citation_folder(&mut self, folder: &str) -> bool {
+        self.previous_focus = self.pane_focus();
+        self.agent_focused = false;
+        self.agent_full = false;
+        self.go_folder(folder)
+    }
+
     /// The pane keys with the panel open: list, conversation, panel.
     fn agent_pane_move(&mut self, action: Action, step: &mut Step) {
         use crate::agent_layout::{Focus, pane_cycle, pane_move};

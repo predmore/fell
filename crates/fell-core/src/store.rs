@@ -1609,6 +1609,14 @@ impl Store {
         thread_id_for_message_id(&self.conn, account, id)
     }
 
+    /// Whether a conversation is present in this account's local store.
+    pub fn has_thread(&self, account: &AccountId, thread: &ThreadId) -> Result<bool> {
+        self.conn
+            .prepare_cached("SELECT 1 FROM messages WHERE account_id = ?1 AND thread_id = ?2")?
+            .exists(params![account.as_str(), thread.as_str()])
+            .map_err(Into::into)
+    }
+
     /// The list snippet for a canonical message ID from a search hit.
     pub fn message_snippet(
         &self,

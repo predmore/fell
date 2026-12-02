@@ -44,6 +44,10 @@ and its serialized reply uses the same 256 KiB limit. A `reply_to` lookup
 requires the target to belong to that account and thread. This form returns
 only same-thread mail and fails if the response cannot include the target.
 
+The agent panel offers mail citations only from successful, verified Fell tool
+results. It checks each ID in the session's account and checks it again on
+activation. A citation opens local mail through the reader.
+
 ## Audit follow-ups
 
 - Envelope mailbox metadata and action text while preserving identifiers

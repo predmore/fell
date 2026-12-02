@@ -1,12 +1,16 @@
 //! One harness session for one account: its state and transcript, built
 //! from the host's events. No GPUI.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use fell_agent::{
-    AuthMethod, ExitInfo, HostError, HostEvent, McpTool, Mode, ModeId, PermissionId,
-    PermissionKind, PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo, ToolStatus,
-    TurnEndReason, TurnId,
+    AuthMethod, ExitInfo, HarnessId, HostError, HostEvent, MailCitation, McpTool, Mode, ModeId,
+    PermissionId, PermissionKind, PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo,
+    ToolStatus, TurnEndReason, TurnId, offered_mail_citations,
 };
 use fell_core::notes::display_safe;
 
@@ -362,6 +366,8 @@ pub struct Session {
     /// This session's own fell-mcp server name, random per launch; empty
     /// until the harness is launched, and then nothing is Fell's.
     pub fell_server: String,
+    /// IDs returned by this session's own tools and verified in its mailbox.
+    pub(crate) citations: Arc<HashSet<MailCitation>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -420,6 +426,7 @@ impl Session {
             revision: 0,
             matcher,
             fell_server: String::new(),
+            citations: Arc::default(),
         }
     }
 
@@ -831,6 +838,37 @@ impl Session {
             matches!(item, Item::Tools(group) if group.calls.iter().any(|line| line.call.id == id))
                 .then_some(index)
         })
+    }
+
+    pub(crate) fn offered_citations(&self, id: &str) -> Vec<MailCitation> {
+        let Some(Item::Tools(group)) = self.tool_index(id).and_then(|index| self.items.get(index))
+        else {
+            return Vec::new();
+        };
+        let Some(line) = group
+            .calls
+            .iter()
+            .find(|line| line.call.id == id && line.verified_fell)
+        else {
+            return Vec::new();
+        };
+        let Some(preset) = HarnessId::BUILT_INS
+            .into_iter()
+            .find(|preset| preset.id() == self.agent_id)
+        else {
+            return Vec::new();
+        };
+        offered_mail_citations(&preset, &self.fell_server, &line.call)
+            .into_iter()
+            .filter(|id| !self.citations.contains(id))
+            .collect()
+    }
+
+    pub(crate) fn add_citations(&mut self, ids: HashSet<MailCitation>) {
+        if ids.iter().any(|id| !self.citations.contains(id)) {
+            Arc::make_mut(&mut self.citations).extend(ids);
+            self.touch(0);
+        }
     }
 
     fn tool_mut(&mut self, id: &str) -> Option<&mut ToolLine> {

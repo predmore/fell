@@ -186,3 +186,9 @@ Press the leader in normal mode to see these chords.
 | keep | `space a k` |
 | reject | `space a x` |
 | diagnostic log | `space ? l` |
+
+## Agent panel citations
+
+In a reply, `Tab` and `Shift-Tab` move through links and mail citation
+chips. Press `Enter` or `o` on a citation to open its conversation and
+select the cited message.
