@@ -15,6 +15,7 @@ pub const MAX_CONTEXT_TOKENS: usize = 32_000;
 pub const MAX_RELATED_CONTEXT_ITEMS: usize = 20;
 const MAX_CONTEXT_ITEMS: usize = 64;
 const MAX_PLAIN_INPUT_BYTES: usize = 64 * 1024;
+const MAX_PARTICIPANT_CANDIDATES: usize = 2_000;
 const CONTEXT_COLUMNS: &str = "m.message_id, m.from_email, m.date_unix, m.subject,
     coalesce(substr(m.body_text, 1, ?3), ''),
     coalesce(length(CAST(m.body_text AS BLOB)) > ?3, 0),
@@ -256,11 +257,15 @@ impl<'a> ContextBuilder<'a> {
             && reader.has_room()
             && let Some(before) = earliest
         {
-            reader.append_earlier(
-                thread,
-                before,
-                options.related_limit.min(MAX_RELATED_CONTEXT_ITEMS),
-            )?;
+            let people = reader.thread_people(thread, self.store.delivery_addresses(account)?)?;
+            if !people.is_empty() {
+                reader.append_earlier(
+                    thread,
+                    before,
+                    options.related_limit.min(MAX_RELATED_CONTEXT_ITEMS),
+                    &people,
+                )?;
+            }
         }
         Ok(reader.context)
     }
@@ -334,16 +339,21 @@ impl ContextRead<'_> {
         Ok(())
     }
 
-    fn thread_people(&self, thread: &ThreadId) -> Result<HashSet<String>> {
+    fn thread_people(
+        &self,
+        thread: &ThreadId,
+        delivery_addresses: Vec<String>,
+    ) -> Result<HashSet<String>> {
         let address: String = self.conn.query_row(
             "SELECT email FROM accounts WHERE id = ?1",
             [self.account.as_str()],
             |row| row.get(0),
         )?;
-        let mut own = HashSet::from([address.to_ascii_lowercase()]);
+        let mut own: HashSet<_> = delivery_addresses.into_iter().collect();
+        own.insert(address.trim().to_ascii_lowercase());
         let mut people = HashSet::new();
         let mut statement = self.conn.prepare_cached(
-            "SELECT from_email, to_line, cc_line, arrived_via FROM messages
+            "SELECT from_email, to_line, cc_line, arrived_via, folders FROM messages
              WHERE account_id = ?1 AND thread_id = ?2
              ORDER BY date_unix DESC, rowid DESC LIMIT ?3",
         )?;
@@ -358,23 +368,37 @@ impl ContextRead<'_> {
                     .into_iter()
                     .map(|address| address.trim().to_ascii_lowercase()),
             );
+            let folders = row.get::<_, String>(4)?;
+            if folders
+                .split('\u{1e}')
+                .any(|folder| self.roles.is(FolderRole::Sent, folder))
+            {
+                own.insert(row.get::<_, String>(0)?.trim().to_ascii_lowercase());
+            }
             people.extend(participants(row, 0)?);
         }
         people.retain(|address| !own.contains(address));
         Ok(people)
     }
 
-    fn earlier_ids(&self, thread: &ThreadId, before: i64, limit: usize) -> Result<Vec<MessageId>> {
-        let people = self.thread_people(thread)?;
-        if people.is_empty() {
-            return Ok(Vec::new());
-        }
+    fn earlier_ids(
+        &self,
+        thread: &ThreadId,
+        before: i64,
+        limit: usize,
+        people: &HashSet<String>,
+    ) -> Result<Vec<MessageId>> {
         let mut statement = self.conn.prepare_cached(
             "SELECT message_id, from_email, to_line, cc_line, folders FROM messages
              WHERE account_id = ?1 AND thread_id <> ?2 AND date_unix <> 0 AND date_unix < ?3
-             ORDER BY date_unix DESC, rowid DESC",
+             ORDER BY date_unix DESC, rowid DESC LIMIT ?4",
         )?;
-        let mut rows = statement.query(params![self.account.as_str(), thread.as_str(), before])?;
+        let mut rows = statement.query(params![
+            self.account.as_str(),
+            thread.as_str(),
+            before,
+            MAX_PARTICIPANT_CANDIDATES as i64
+        ])?;
         let mut ids = Vec::new();
         while ids.len() < limit
             && let Some(row) = rows.next()?
@@ -393,8 +417,14 @@ impl ContextRead<'_> {
         Ok(ids)
     }
 
-    fn append_earlier(&mut self, thread: &ThreadId, before: i64, limit: usize) -> Result<()> {
-        let candidates = self.earlier_ids(thread, before, limit)?;
+    fn append_earlier(
+        &mut self,
+        thread: &ThreadId,
+        before: i64,
+        limit: usize,
+        people: &HashSet<String>,
+    ) -> Result<()> {
+        let candidates = self.earlier_ids(thread, before, limit, people)?;
         let previous = self.context.items.len();
         let conn = self.conn;
         let mut statement = conn.prepare_cached(&format!(
@@ -734,5 +764,88 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn an_own_alias_does_not_make_unrelated_mail_a_participant_match() {
+        let fixture = Fixture::new();
+        fixture.insert("sent@example.test", 11, "Sent from my alias");
+        fixture.insert("reply@example.test", 12, "Thanks");
+        fixture.insert("shared@example.test", 3, "Earlier conversation with Bob");
+        fixture.insert(
+            "send-alias@example.test",
+            4,
+            "Only the sender alias matches",
+        );
+        fixture.insert(
+            "delivery-alias@example.test",
+            5,
+            "Only the delivery alias matches",
+        );
+        fixture.insert(
+            "evidence@example.test",
+            6,
+            "Shows the other delivery address",
+        );
+        fixture.store.conn.execute_batch(
+            "UPDATE messages SET thread_id = 'other-thread', from_email = 'unrelated@example.test'
+             WHERE date_unix < 10;
+             UPDATE messages SET from_email = 'bob@example.test'
+             WHERE message_id IN ('reply@example.test', 'shared@example.test');
+             UPDATE messages SET from_email = 'ME@sent-alias.test', folders = 'Sent',
+                    to_line = 'bob@example.test' WHERE message_id = 'sent@example.test';
+             UPDATE messages SET to_line = 'me@sent-alias.test'
+             WHERE message_id = 'send-alias@example.test';
+             UPDATE messages SET to_line = 'me@delivery-alias.test'
+             WHERE message_id IN ('reply@example.test', 'delivery-alias@example.test');
+             UPDATE messages SET arrived_via = 'me@delivery-alias.test'
+             WHERE message_id = 'evidence@example.test';",
+        ).unwrap();
+
+        let context = fixture.build(500);
+        assert_eq!(
+            context
+                .items
+                .iter()
+                .map(|item| item.message_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "reply@example.test",
+                "sent@example.test",
+                "shared@example.test"
+            ],
+        );
+    }
+
+    #[test]
+    fn the_participant_scan_stops_before_unbounded_history() {
+        let fixture = Fixture::new();
+        fixture.insert(
+            "anchor@example.test",
+            MAX_PARTICIPANT_CANDIDATES as i64 + 10,
+            "Here",
+        );
+        fixture.insert("outside-window@example.test", 1, "Very old mail");
+        fixture.store.conn.execute(
+            "UPDATE messages SET thread_id = 'old-thread' WHERE message_id = 'outside-window@example.test'",
+            [],
+        ).unwrap();
+        fixture
+            .store
+            .conn
+            .execute(
+                "WITH RECURSIVE dates(day) AS (
+                 SELECT 2 UNION ALL SELECT day + 1 FROM dates WHERE day <= ?2
+             )
+             INSERT INTO messages (account_id, message_id, remote_id, thread_id, references_header,
+                   from_email, subject, date_unix, snippet, body_text)
+             SELECT ?1, 'filler-' || day, 'filler-' || day, 'filler-thread', '',
+                    'other@example.test', '', day, '', NULL FROM dates",
+                params![fixture.account.as_str(), MAX_PARTICIPANT_CANDIDATES as i64],
+            )
+            .unwrap();
+        let context = fixture.build(500);
+        assert_eq!(context.items.len(), 1);
+        assert_eq!(context.items[0].message_id.as_str(), "anchor@example.test");
     }
 }
