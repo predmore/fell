@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blobs;
+pub mod drafts;
 mod error;
 pub mod mailbox;
 pub mod reader;
@@ -79,6 +80,14 @@ opaque_id!(
 opaque_id!(
     /// Stored content that can be read in bounded chunks.
     BlobId
+);
+opaque_id!(
+    /// A compose draft known to the service.
+    DraftId
+);
+opaque_id!(
+    /// A handle for the synced draft version shown in a list preview.
+    SyncedDraftRef
 );
 
 /// A service-issued position in an ordered list. Compare anchors from the

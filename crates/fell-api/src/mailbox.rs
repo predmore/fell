@@ -1,5 +1,6 @@
 //! Account-scoped mailbox lists and sidebar data.
 
+use crate::drafts::DraftListing;
 use crate::reader::{BodiesRequest, BodyRead, ThreadReadRequest, ThreadView};
 use crate::{
     AccountId, ApiError, AtState, FolderId, LabelId, Page, PageAnchor, PageWindow, ThreadId,
@@ -93,6 +94,8 @@ pub struct FolderView {
     /// page can also be located using its row anchor.
     pub followed: Option<RowPosition>,
     pub sidebar: Sidebar,
+    /// Drafts data is present when viewing the Drafts folder.
+    pub drafts: Option<DraftListing>,
 }
 
 /// A bounded slice of one account for a client merging several inboxes.

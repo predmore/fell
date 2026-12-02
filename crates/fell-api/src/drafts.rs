@@ -1,0 +1,101 @@
+//! Preview data for the Drafts list. Opening an editor uses a draft handle.
+
+use std::collections::BTreeMap;
+
+use crate::mailbox::Person;
+use crate::{BlobId, DraftId, MessageId, SyncedDraftRef, ThreadId};
+
+/// Drafts listed above the window and preview data for pages of synced drafts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DraftListing {
+    pub compose: Vec<ComposeDraftPreview>,
+    pub synced: Vec<SyncedDraftPreview>,
+}
+
+/// The reader and list preview of a saved, unsent compose draft.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ComposeDraftPreview {
+    pub draft: DraftId,
+    /// Address lines as written in the draft.
+    pub from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    /// The mailbox owner's Bcc recipients.
+    pub bcc: Vec<String>,
+    pub subject: String,
+    /// Preview Markdown. Managed inline attachments use `attachment:<id>`
+    /// with a service-issued blob ID.
+    pub markdown: String,
+    /// The name of the agent that owns an agent draft.
+    pub agent: Option<String>,
+    pub updated_unix: i64,
+    /// A send that may have gone out.
+    pub maybe_sent: bool,
+    /// A save warning for a draft that has yet to reach the upstream mailbox.
+    pub not_on_server: bool,
+    pub save_failure: Option<DraftSaveFailure>,
+    pub unavailable_attachments: Vec<UnavailableDraftAttachment>,
+    pub context: Option<DraftContext>,
+    /// Known display names keyed by lowercase recipient email.
+    pub known_names: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct UnavailableDraftAttachment {
+    pub id: BlobId,
+    pub display_name: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DraftSaveFailure {
+    /// The local writer rejected this save before it reached the outbox.
+    pub local: bool,
+    /// Digest of the saved revision whose write failed.
+    pub saved_text_digest: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum DraftContext {
+    Reply {
+        message: MessageId,
+        /// Absent when the original message has left the mailbox.
+        original: Option<DraftReplyPreview>,
+    },
+    Forward {
+        sender: String,
+        subject: String,
+        /// The date as written in the forwarded header, expressed as wall
+        /// time in Unix seconds before adjusting for the local offset.
+        date_wall: Option<i64>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DraftReplyPreview {
+    pub sender: Person,
+    pub subject: String,
+    pub date_unix: i64,
+}
+
+/// A synced draft's data for a thread row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SyncedDraftPreview {
+    pub thread: ThreadId,
+    /// An opaque handle bound to the version used for this preview.
+    pub draft: Option<SyncedDraftRef>,
+    pub recipients: Vec<Person>,
+    pub subject: String,
+    pub markdown: String,
+    pub html_snippet: Option<String>,
+}
