@@ -1,4 +1,5 @@
 //! The key reference scrolls to whole rows, even after wheel input.
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use gpui::prelude::*;
@@ -332,6 +333,54 @@ fn help_rows(
     })
 }
 
+/// Render the default inbox and reader Help rows plus compose leader chords.
+pub fn key_reference_markdown() -> String {
+    let mut out = String::from(
+        "# Default keybindings\n\n\
+         <!-- Generated with `cargo run --quiet -p fell --example key_reference > docs/keybindings.md`. -->\n\n\
+         Press `?` in the inbox for the keys available in the current view, or `:` for the\n\
+         command palette. The default leader is `space`. Uppercase letters use Shift.\n\n\
+         Vim chords such as `gi` and `gE` are written together. Press their keys in order.\n\
+         A middle dot or a slash between bindings separates alternatives. Text such as\n\
+         “in the reader” tells you where a binding works.\n\n\
+         See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor controls.\n",
+    );
+    let keymap = Keymap::default();
+    for row in help_rows(&keymap, |_| true) {
+        let (label, keys) = match &row {
+            HelpRow::Section(title) => {
+                let _ = write!(out, "\n## {title}\n\n| Action | Keys |\n| --- | --- |\n");
+                continue;
+            }
+            HelpRow::Action(action, keys) => (action.label(), keys.as_str()),
+            HelpRow::Keys(label, keys) => (*label, *keys),
+        };
+        write_key_reference_row(&mut out, label, keys);
+    }
+    out.push_str(
+        "\n## Compose editor leader chords\n\n\
+         Press the leader in normal mode to see these chords.\n\n\
+         | Action | Keys |\n| --- | --- |\n",
+    );
+    for (action, keys) in crate::compose_ui::leader_bindings(&keymap) {
+        write_key_reference_row(&mut out, action, &keys);
+    }
+    out
+}
+
+fn write_key_reference_row(out: &mut String, label: &str, keys: &str) {
+    let keys = keys
+        .replace("Space ", "space ")
+        .replace("  ", " · ")
+        .replace('|', "\\|");
+    let formatted = if keys.contains('`') {
+        format!("`` {keys} ``")
+    } else {
+        format!("`{keys}`")
+    };
+    let _ = writeln!(out, "| {label} | {formatted} |");
+}
+
 fn thumb_height(body: f32, page: usize, total: usize, ui_px: f32) -> f32 {
     let minimum = ui_px * (16. / 15.);
     (body * page as f32 / total as f32).max(minimum).min(body)
@@ -585,6 +634,15 @@ mod tests {
         scroll.advance(&layout, now);
         assert_eq!(scroll.target, half_page);
         assert_eq!(scroll.drawn, half_page as f32 * layout.row);
+    }
+
+    #[test]
+    fn generated_key_reference_matches_default_bindings() {
+        assert_eq!(
+            key_reference_markdown(),
+            include_str!("../../../../docs/keybindings.md"),
+            "regenerate with `cargo run --quiet -p fell --example key_reference > docs/keybindings.md`"
+        );
     }
 
     #[test]

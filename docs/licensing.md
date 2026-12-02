@@ -63,4 +63,4 @@ The MCP server is MIT like the rest of the workspace. It speaks stdio only. Agen
 
 The newsletter view links WebKitGTK dynamically via `wry`. `readelf -d` on `fell` has a `NEEDED` entry for `libwebkit2gtk-4.1.so.0`. The dynamic loader resolves that before `main`, so the distro package is required to launch: `libwebkit2gtk-4.1-0` on Debian/Ubuntu, `webkit2gtk-4.1` on Arch. The crate graph stays MIT/Apache; cargo-deny still rejects LGPL. The tarball and the AppImage do not bundle the library.
 
-Building that link needs the dev package (`libwebkit2gtk-4.1-dev`), including on the nightly artifact job. That install is tracked in [issue #8](https://github.com/predmore/fell/issues/8). See [packaging/linux/README.md](../packaging/linux/README.md).
+Building that link needs the dev package (`libwebkit2gtk-4.1-dev`), including in the Linux artifacts job on `main`. That install is tracked in [issue #8](https://github.com/predmore/fell/issues/8). See [packaging/linux/README.md](../packaging/linux/README.md).
