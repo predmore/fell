@@ -63,8 +63,10 @@ impl DraftAssistTask<'_> {
                 input_ids.push(AiInputId::Thread(thread_id.to_string()));
                 input_ids.push(AiInputId::Message(reply_to.to_string()));
                 instructions.push_str(
-                    "\n\nRead the named thread with get_thread_context. Draft the body of a reply \
-                     to the named message using that thread and the user's instruction.",
+                    "\n\nCall get_thread_context with the named thread as thread_id and the named \
+                     message as reply_to. Draft the body of a reply to the first item in that result \
+                     using the rest of the thread and the user's instruction. If the tool cannot \
+                     return the reply target, stop without drafting.",
                 );
                 if let Some(instruction) = instruction {
                     append_instruction(&mut instructions, instruction)?;
@@ -246,6 +248,7 @@ mod tests {
                 ]
         );
         assert!(task.instructions.contains("get_thread_context"));
+        assert!(task.instructions.contains("as reply_to"));
         assert!(task.instructions.contains("Ask about Thursday"));
         assert!(!task.instructions.contains("received-thread"));
     }

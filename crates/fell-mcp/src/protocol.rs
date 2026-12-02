@@ -811,6 +811,16 @@ mod tests {
         );
         assert_eq!(other["result"]["isError"], true);
         assert_eq!(tool_text(&other), "unknown thread");
+        let foreign_target = call(
+            &mut session,
+            "get_thread_context",
+            json!({ "thread_id": thread.as_str(), "reply_to": "secret@x" }),
+        );
+        assert_eq!(foreign_target["result"]["isError"], true);
+        assert_eq!(
+            tool_text(&foreign_target),
+            "reply target is unavailable in this thread"
+        );
 
         session
             .store
@@ -824,7 +834,7 @@ mod tests {
         let denied = call(
             &mut session,
             "get_thread_context",
-            json!({ "thread_id": thread.as_str() }),
+            json!({ "thread_id": thread.as_str(), "reply_to": "root@x" }),
         );
         assert_eq!(denied["result"]["isError"], true);
         assert!(tool_text(&denied).contains("lacks the read scope"));
@@ -882,6 +892,18 @@ mod tests {
         assert!(body["omitted"]["thread"].as_u64().unwrap() > 0);
         assert_eq!(body["items"][0]["message_id"], newest);
         assert_eq!(body["items"][0]["citation_key"], "m1");
+
+        let anchored = call(
+            &mut session,
+            "get_thread_context",
+            json!({ "thread_id": thread.as_str(), "reply_to": root.as_str(), "budget_tokens": 32_000 }),
+        );
+        assert_eq!(anchored["result"]["isError"], false);
+        assert!(tool_text(&anchored).len() <= 256 * 1024);
+        let body = tool_json(&anchored);
+        assert!(body["omitted"]["thread"].as_u64().unwrap() > 0);
+        assert_eq!(body["items"][0]["message_id"], root.as_str());
+        assert_eq!(body["items"][0]["untrusted_email_content"]["text"], "Root");
     }
 
     #[test]
@@ -968,10 +990,11 @@ mod tests {
         ));
         let alias = allowed["thread_id"].as_str().unwrap();
         assert!(alias.starts_with("fellid:"));
+        let reply_to = allowed["items"][0]["message_id"].as_str().unwrap();
         let by_alias = tool_json(&call(
             &mut session,
             "get_thread_context",
-            json!({"thread_id": alias}),
+            json!({"thread_id": alias, "reply_to": reply_to}),
         ));
         assert_eq!(by_alias, allowed);
         assert!(
@@ -984,10 +1007,20 @@ mod tests {
         let rejected = call(
             &mut session,
             "get_thread_context",
-            json!({"thread_id": unrelated.as_str()}),
+            json!({"thread_id": unrelated.as_str(), "reply_to": "root@x"}),
         );
         assert_eq!(rejected["result"]["isError"], true);
         assert_eq!(tool_text(&rejected), "thread is outside this task's scope");
+        let rejected_target = call(
+            &mut session,
+            "get_thread_context",
+            json!({"thread_id": alias, "reply_to": "root@x"}),
+        );
+        assert_eq!(rejected_target["result"]["isError"], true);
+        assert_eq!(
+            tool_text(&rejected_target),
+            "reply target is unavailable in this thread"
+        );
         assert_eq!(
             call(&mut session, "search", json!({"query": "invoice"}))["error"]["code"],
             -32602

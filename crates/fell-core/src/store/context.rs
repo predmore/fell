@@ -9,6 +9,13 @@ pub const DEFAULT_CONTEXT_TOKENS: usize = 12_000;
 pub const MAX_CONTEXT_TOKENS: usize = 32_000;
 const MAX_CONTEXT_ITEMS: usize = 64;
 const MAX_PLAIN_INPUT_BYTES: usize = 64 * 1024;
+const CONTEXT_COLUMNS: &str = "m.message_id, m.from_email, m.date_unix, m.subject,
+    coalesce(substr(m.body_text, 1, ?3), ''),
+    coalesce(length(CAST(m.body_text AS BLOB)) > ?3, 0),
+    EXISTS(SELECT 1 FROM message_bodies b
+        WHERE b.account_id = m.account_id AND b.message_id = m.message_id
+        AND b.html IS NOT NULL AND b.plain IS NULL),
+    m.folders";
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContextOptions {
@@ -153,6 +160,33 @@ impl<'a> ContextBuilder<'a> {
         thread: &ThreadId,
         options: ContextOptions,
     ) -> Result<AiContext> {
+        self.build_context(account, thread, options, None)
+    }
+
+    /// Read the reply target first, then other messages from the same thread.
+    /// The target takes the first item and gets first use of the body budget.
+    pub fn build_for_reply(
+        &self,
+        account: &AccountId,
+        thread: &ThreadId,
+        reply_to: &MessageId,
+        budget_tokens: usize,
+    ) -> Result<AiContext> {
+        let options = ContextOptions {
+            budget_tokens,
+            include_related: false,
+            ..ContextOptions::default()
+        };
+        self.build_context(account, thread, options, Some(reply_to))
+    }
+
+    fn build_context(
+        &self,
+        account: &AccountId,
+        thread: &ThreadId,
+        options: ContextOptions,
+        reply_to: Option<&MessageId>,
+    ) -> Result<AiContext> {
         let snapshot = self.store.conn.unchecked_transaction()?;
         let thread_size = snapshot.query_row(
             "SELECT count(*) FROM messages WHERE account_id = ?1 AND thread_id = ?2",
@@ -163,29 +197,48 @@ impl<'a> ContextBuilder<'a> {
             return Err(Error::UnknownThread);
         }
         let roles = self.store.folder_roles(account)?;
-        let mut statement = snapshot.prepare(
-            "SELECT m.message_id, m.from_email, m.date_unix, m.subject,
-                    coalesce(substr(m.body_text, 1, ?3), ''),
-                    coalesce(length(CAST(m.body_text AS BLOB)) > ?3, 0),
-                    EXISTS(SELECT 1 FROM message_bodies b
-                        WHERE b.account_id = m.account_id AND b.message_id = m.message_id
-                        AND b.html IS NOT NULL AND b.plain IS NULL),
-                    m.folders
-             FROM messages m
-             WHERE m.account_id = ?1 AND m.thread_id = ?2
+        let target_id = reply_to
+            .map(|id| {
+                super::canonical_id_on(&snapshot, account, id)?.ok_or(Error::ReplyTargetUnavailable)
+            })
+            .transpose()?;
+        let mut target = snapshot.prepare_cached(&format!(
+            "SELECT {CONTEXT_COLUMNS} FROM messages m
+             WHERE m.account_id = ?1 AND m.thread_id = ?2 AND m.message_id = ?4",
+        ))?;
+        let mut target_rows = target.query(params![
+            account.as_str(),
+            thread.as_str(),
+            MAX_PLAIN_INPUT_BYTES as i64,
+            target_id,
+        ])?;
+        let mut target_row = target_rows.next()?;
+        if target_id.is_some() && target_row.is_none() {
+            return Err(Error::ReplyTargetUnavailable);
+        }
+        let mut statement = snapshot.prepare(&format!(
+            "SELECT {CONTEXT_COLUMNS} FROM messages m
+             WHERE m.account_id = ?1 AND m.thread_id = ?2 AND m.message_id IS NOT ?5
              ORDER BY m.date_unix DESC, m.rowid DESC LIMIT ?4",
-        )?;
+        ))?;
         let mut rows = statement.query(params![
             account.as_str(),
             thread.as_str(),
             MAX_PLAIN_INPUT_BYTES as i64,
-            MAX_CONTEXT_ITEMS as i64
+            (MAX_CONTEXT_ITEMS - usize::from(target_id.is_some())) as i64,
+            target_id,
         ])?;
         let mut context = AiContext::default();
         let mut remaining = options.budget_tokens.min(MAX_CONTEXT_TOKENS);
-        while remaining > 0
-            && let Some(row) = rows.next()?
-        {
+        loop {
+            let row = match target_row.take() {
+                Some(row) => row,
+                None if remaining > 0 => match rows.next()? {
+                    Some(row) => row,
+                    None => break,
+                },
+                None => break,
+            };
             let message_id = MessageId(row.get(0)?);
             let subject: String = row.get(3)?;
             let html_only: bool = row.get(6)?;
@@ -336,6 +389,68 @@ mod tests {
         assert_eq!(short.omitted.thread, 1);
         assert_eq!(fixture.build(13).items[0].text, "你好朋友");
         assert_eq!(fixture.build(0).omitted.thread, 2);
+    }
+
+    #[test]
+    fn reply_target_wins_over_newer_messages_and_can_be_a_stored_alias() {
+        let fixture = Fixture::new();
+        fixture.insert("target@example.test", 0, "你好朋友");
+        for index in 1..=MAX_CONTEXT_ITEMS {
+            fixture.insert(
+                &format!("newer-{index}@example.test"),
+                index as i64,
+                "Newer",
+            );
+        }
+        fixture
+            .store
+            .conn
+            .execute(
+                "INSERT INTO message_aliases (account_id, message_id, canonical_message_id)
+             VALUES (?1, 'alias@example.test', 'target@example.test')",
+                [fixture.account.as_str()],
+            )
+            .unwrap();
+        let builder = ContextBuilder::new(&fixture.store);
+        let target = MessageId::new("alias@example.test");
+        let build = |budget| {
+            builder
+                .build_for_reply(&fixture.account, &fixture.thread, &target, budget)
+                .unwrap()
+        };
+        let full = build(2_000);
+        assert_eq!(full.items.len(), MAX_CONTEXT_ITEMS);
+        assert_eq!(full.omitted.thread, 1);
+        assert_eq!(full.items[0].message_id.as_str(), "target@example.test");
+        assert_eq!(full.items[0].citation_key, "m1");
+        assert_eq!(full.items[1].date_unix, MAX_CONTEXT_ITEMS as i64);
+        let short = build(7);
+        assert_eq!(short.items.len(), 1);
+        assert_eq!(short.items[0].text, "你好");
+        assert!(short.items[0].truncated);
+    }
+
+    #[test]
+    fn reply_target_must_be_in_the_selected_thread() {
+        let fixture = Fixture::new();
+        fixture.insert("root@example.test", 0, "Root");
+        fixture.insert("other@example.test", 1, "Other");
+        fixture.store.conn.execute(
+            "UPDATE messages SET thread_id = 'other-thread' WHERE message_id = 'other@example.test'",
+            [],
+        ).unwrap();
+        let builder = ContextBuilder::new(&fixture.store);
+        for id in ["other@example.test", "missing@example.test"] {
+            assert!(matches!(
+                builder.build_for_reply(
+                    &fixture.account,
+                    &fixture.thread,
+                    &MessageId::new(id),
+                    200
+                ),
+                Err(Error::ReplyTargetUnavailable)
+            ));
+        }
     }
 
     #[test]

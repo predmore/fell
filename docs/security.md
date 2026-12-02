@@ -39,7 +39,9 @@ on Linux or prefix that command with `fell-dev` on macOS.
 
 `get_thread_context` checks the current read grant and uses the session's
 account. Its text uses the same untrusted-content envelope as thread reads,
-and its serialized reply uses the same 256 KiB limit.
+and its serialized reply uses the same 256 KiB limit. A `reply_to` lookup
+requires the target to belong to that account and thread. This form returns
+only same-thread mail and fails if the response cannot include the target.
 
 ## Audit follow-ups
 

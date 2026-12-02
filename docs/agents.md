@@ -205,8 +205,11 @@ context hash for summary caching. Context marks unsent drafts and message
 bodies that are pending or too large to download.
 
 The read scope includes `get_thread_context`. Pass a thread ID and an
-optional body budget (12,000 by default, up to 32,000). Text is returned in
-`untrusted_email_content`. Each item has a `citation_key`, a `message_id`,
+optional body budget (12,000 by default, up to 32,000). Pass a message ID as
+`reply_to` to read that target first and use any remaining space for newer
+and older messages from the same thread, newest first. The read fails if
+the target is outside that thread or cannot fit in the response. Text is
+returned in `untrusted_email_content`. Each item has a `citation_key`, a `message_id`,
 and a `thread_id`. Fell caps the serialized response at 256 KiB and counts
 items left out.
 

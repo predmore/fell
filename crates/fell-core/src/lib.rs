@@ -149,6 +149,8 @@ pub enum Error {
     UnknownAccount(String),
     #[error("unknown thread")]
     UnknownThread,
+    #[error("reply target is unavailable in this thread")]
+    ReplyTargetUnavailable,
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("{0}")]
