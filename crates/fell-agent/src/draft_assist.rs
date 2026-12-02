@@ -190,6 +190,9 @@ impl DraftAssistOutput {
             | '\u{fff0}'..='\u{fff8}'
             | '\u{e0000}'..='\u{e00ff}'
             | '\u{e01f0}'..='\u{e0fff}' => false,
+            // Noncharacters occupy this range and the last two values of each plane.
+            '\u{fdd0}'..='\u{fdef}' => false,
+            _ if (ch as u32 & 0xffff) >= 0xfffe => false,
             // Explicit direction controls are stripped for Compose review.
             _ if matches!(
                 ch.general_category(),
@@ -381,6 +384,25 @@ mod tests {
         let runner = ScriptedRunner::new([
             ScriptedResponse::json(json!({"body": controls})),
             ScriptedResponse::json(json!({"body": format!("Hello{controls} again")})),
+        ]);
+        let task = spec(DraftAssistTask::Continue { text: "Hi" });
+        assert_eq!(
+            runner
+                .run(task.clone())
+                .and_then(DraftAssistOutput::parse)
+                .err(),
+            Some(AiError::InvalidOutput)
+        );
+        let body = DraftAssistOutput::parse(runner.run(task).unwrap()).unwrap();
+        assert_eq!(body.into_body(), "Hello again");
+    }
+
+    #[test]
+    fn scripted_answers_strip_unicode_noncharacters() {
+        let noncharacters = "\u{fdd0}\u{fdef}\u{fffe}\u{ffff}\u{1fffe}\u{10ffff}";
+        let runner = ScriptedRunner::new([
+            ScriptedResponse::json(json!({"body": noncharacters})),
+            ScriptedResponse::json(json!({"body": format!("Hello{noncharacters} again")})),
         ]);
         let task = spec(DraftAssistTask::Continue { text: "Hi" });
         assert_eq!(
