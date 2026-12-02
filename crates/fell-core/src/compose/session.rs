@@ -1162,14 +1162,21 @@ impl DraftSession {
         Ok(())
     }
 
-    pub fn take_user_changes(&mut self, agent: &str) -> Option<String> {
+    /// The first complete draft or a later bounded diff establishes what the
+    /// agent has seen. A partial reply cannot establish the initial baseline.
+    pub fn take_user_changes(&mut self, agent: &str, includes_full_draft: bool) -> Option<String> {
         let current = self.user_serialized();
-        let previous = self
-            .agent_seen
-            .get(agent)
-            .cloned()
-            .unwrap_or_else(|| current.clone());
-        let diff = merge::unified_diff(&previous, &current);
+        let diff = if let Some(previous) = self.agent_seen.get(agent) {
+            merge::unified_diff(previous, &current)
+        } else {
+            if !draft_recovery_fits(&self.serialize()) {
+                return None;
+            }
+            if !includes_full_draft {
+                return Some(String::new());
+            }
+            String::new()
+        };
         if !draft_recovery_fits(&diff) {
             return None;
         }
@@ -2668,10 +2675,10 @@ mod tests {
     #[test]
     fn user_changes_are_coalesced_for_the_agent() {
         let (_temp, mut session) = temp_session("alpha\n");
-        assert_eq!(session.take_user_changes("bot").as_deref(), Some(""));
+        assert_eq!(session.take_user_changes("bot", true).as_deref(), Some(""));
         session.set_body_from_user("alpha!\n".into());
         session.set_body_from_user("alpha!!\n".into());
-        let diff = session.take_user_changes("bot").unwrap();
+        let diff = session.take_user_changes("bot", true).unwrap();
         assert!(diff.contains("alpha!!"), "{diff}");
         assert!(!diff.contains("alpha!\n-") && diff.matches("alpha!").count() >= 1);
     }
@@ -2679,12 +2686,12 @@ mod tests {
     #[test]
     fn an_oversized_user_diff_stays_pending() {
         let (_temp, mut session) = temp_session("alpha\n");
-        assert_eq!(session.take_user_changes("bot").as_deref(), Some(""));
+        assert_eq!(session.take_user_changes("bot", true).as_deref(), Some(""));
         session.set_body_from_user(format!("{}\n", "\\".repeat(DRAFT_RECOVERY_BYTES / 2)));
-        assert_eq!(session.take_user_changes("bot"), None);
-        assert_eq!(session.take_user_changes("bot"), None);
+        assert_eq!(session.take_user_changes("bot", true), None);
+        assert_eq!(session.take_user_changes("bot", true), None);
         session.set_body_from_user("alpha revised\n".into());
-        let diff = session.take_user_changes("bot").unwrap();
+        let diff = session.take_user_changes("bot", true).unwrap();
         assert!(diff.contains("-alpha\n"));
         assert!(diff.contains("+alpha revised\n"));
     }
