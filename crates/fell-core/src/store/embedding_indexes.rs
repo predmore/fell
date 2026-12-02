@@ -185,7 +185,7 @@ impl Store {
                 "INSERT INTO embedding_index_passages (index_id, message_id, ordinal, dims, vector)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            for (ordinal, blob) in blobs.iter().enumerate() {
+            for (ordinal, blob) in (0_i64..).zip(&blobs) {
                 insert.execute(params![index_id, message.as_str(), ordinal, dims, blob])?;
             }
         }
