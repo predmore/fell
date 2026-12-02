@@ -964,7 +964,7 @@ fn a_draft_replaced_by_another_client_offline_keeps_both_edits() {
         assert_eq!(fx.replay_as_window().sent, 1);
         queue_draft_body(&hub, "Fell revision");
     }
-    let fx = fx.offline_then_restart(&path);
+    let mut fx = fx.offline_then_restart(&path);
     let original = {
         let server = fx.server.state.lock().unwrap();
         String::from_utf8(server.mailboxes[1].messages[0].raw.clone()).unwrap()
@@ -983,26 +983,188 @@ fn a_draft_replaced_by_another_client_offline_keeps_both_edits() {
         client.expunge_uid(1).unwrap();
     });
 
-    assert_eq!(fx.replay_as_window().sent, 1);
-    let commands = fx.mutations();
-    assert_eq!(fx.replay_as_window().sent, 0);
-    assert_eq!(fx.mutations(), commands);
-    assert_eq!(
-        commands
-            .iter()
-            .filter(|cmd| cmd.starts_with("APPEND "))
-            .count(),
-        1
+    fx.server.writes.lock().unwrap().lose_reply_to = Some("APPEND");
+    assert!(fx.replay_as_window().interrupted.is_some());
+    assert_eq!(fx.mutations(), ["APPEND Work in progress"]);
+    fx.sync();
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    let account = &fx.account.id;
+    assert!(
+        fx.store
+            .write_back_status(account, true)
+            .unwrap()
+            .notices
+            .is_empty()
     );
+    assert!(!fx.store.unsent_compose_drafts(account).unwrap()[0].conflicted_copy);
+
+    fx.make_due();
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert_eq!(fx.replay_as_window().sent, 0);
+    fx.sync();
+    assert_eq!(fx.mutations(), ["APPEND Work in progress"]);
+    let thread = fx.thread(SERVER_DRAFTS, "Weekly notes");
+    let mut previews = fx
+        .store
+        .synced_draft_previews(account, SERVER_DRAFTS, std::slice::from_ref(&thread))
+        .unwrap();
+    let preview = previews.remove(&thread).unwrap();
+    assert!(
+        preview.body.contains("Other client revision"),
+        "{}",
+        preview.body
+    );
+    assert_eq!(
+        preview.source,
+        Some(crate::RemoteId("imap:64:2:Work in progress".into()))
+    );
+    assert!(!fx.copy_recorded(SERVER_DRAFTS, 3));
+    let drafts = fx.store.unsent_compose_drafts(account).unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].body.trim(), "Fell revision");
+    assert!(drafts[0].conflicted_copy);
+    assert!(!drafts[0].not_on_server);
+    let status = fx.store.write_back_status(account, true).unwrap();
+    assert_eq!(status.retrying, 0);
+    assert_eq!(status.notices.len(), 1);
+    assert_eq!(status.notices[0].1.reason, DropReason::DraftConflict);
+    assert_eq!(status.notices[0].1.kind, OutboxKind::AppendDraft);
     assert_eq!(
         fx.on_server(SERVER_DRAFTS),
         [(2, "Weekly notes".into()), (3, "Weekly notes".into())]
     );
+    {
+        let server = fx.server.state.lock().unwrap();
+        assert!(
+            String::from_utf8_lossy(&server.mailboxes[1].messages[1].raw).contains("Fell revision")
+        );
+    }
+
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert_eq!(fx.store.unsent_compose_drafts(account).unwrap(), drafts);
+    assert_eq!(fx.store.write_back_status(account, true).unwrap(), status);
+    fx.store
+        .acknowledge_write_back(account, &[status.notices[0].0])
+        .unwrap();
+
+    let folder = dir.path().join("drafts/draft-test");
+    fx.store
+        .restore_compose_folder("draft-test", &folder)
+        .unwrap()
+        .unwrap();
+    let mut session =
+        crate::compose::DraftSession::open_with_store(&folder, account.clone(), &fx.store).unwrap();
+    session.bind_store(&path);
+    let hub = crate::compose::DraftHub::new();
+    hub.on_server_draft_queued(account.clone(), || {});
+    hub.insert(session);
+    queue_draft_body(&hub, "Another Fell revision");
+    fx.clear_commands();
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert_eq!(
+        fx.mutations(),
+        [
+            "APPEND Work in progress",
+            "UID STORE 3 +FLAGS.SILENT (\\Deleted)",
+            "UID EXPUNGE 3",
+        ]
+    );
+    drop(hub);
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert!(fx.store.unsent_compose_drafts(account).unwrap()[0].conflicted_copy);
+    assert_eq!(
+        fx.store.write_back_status(account, true).unwrap(),
+        Default::default()
+    );
     let server = fx.server.state.lock().unwrap();
     let drafts = &server.mailboxes[1].messages;
+    assert_eq!(drafts.len(), 2);
+    assert_eq!((drafts[0].uid, drafts[1].uid), (2, 4));
     assert_eq!(drafts[0].raw, other.as_bytes());
     assert!(!drafts[0].flags.iter().any(|flag| flag == "\\Deleted"));
-    assert!(String::from_utf8_lossy(&drafts[1].raw).contains("Fell revision"));
+    assert!(String::from_utf8_lossy(&drafts[1].raw).contains("Another Fell revision"));
+}
+
+#[test]
+fn a_missing_server_draft_needs_a_live_related_copy_to_be_a_conflict() {
+    for (deliver, same_origin, deleted) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let (dir, path) = write_back_db("draft-without-conflict");
+        let fx = draft_fixture(Store::open(&path).unwrap());
+        let hub = draft_hub(&dir.path().join("drafts"), &fx);
+        queue_draft_body(&hub, "Starting revision");
+        assert_eq!(fx.replay_as_window().sent, 1);
+        queue_draft_body(&hub, "Fell revision");
+        let other = if same_origin {
+            fx.server.state.lock().unwrap().mailboxes[1].messages[0]
+                .raw
+                .clone()
+        } else {
+            message("unrelated@x", "Weekly notes")
+        };
+        fx.edit_from_another_client(|client| {
+            assert_eq!(client.select(SERVER_DRAFTS).unwrap(), 64);
+            if deliver {
+                assert_eq!(
+                    client
+                        .append(&format!("{SERVER_DRAFTS:?}"), &other, true)
+                        .unwrap(),
+                    Some((64, 2))
+                );
+            }
+            client.mark_deleted(1).unwrap();
+            client.expunge_uid(1).unwrap();
+            if deleted {
+                client.mark_deleted(2).unwrap();
+            }
+        });
+        assert_eq!(fx.replay_as_window().sent, 1);
+        fx.sync();
+        assert_eq!(fx.mutations(), ["APPEND Work in progress"]);
+        assert!(!fx.store.unsent_compose_drafts(&fx.account.id).unwrap()[0].conflicted_copy);
+        assert_eq!(
+            fx.store.write_back_status(&fx.account.id, true).unwrap(),
+            Default::default()
+        );
+    }
+}
+
+#[test]
+fn a_draft_mailbox_reset_does_not_establish_a_conflict() {
+    let (dir, path) = write_back_db("draft-mailbox-reset");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    queue_draft_body(&hub, "Starting revision");
+    assert_eq!(fx.replay_as_window().sent, 1);
+    queue_draft_body(&hub, "Fell revision");
+    let original = {
+        let mut server = fx.server.state.lock().unwrap();
+        let drafts = &mut server.mailboxes[1];
+        drafts.uidvalidity += 1;
+        drafts.messages.pop().unwrap().raw
+    };
+    fx.deliver(SERVER_DRAFTS, 1, message("unrelated@x", "Reused UID"));
+    fx.deliver(SERVER_DRAFTS, 9, original);
+    fx.clear_commands();
+
+    let report = fx.replay_as_window();
+    assert_eq!(report.dropped[0].reason, DropReason::DraftCleanup);
+    assert_eq!(fx.mutations(), ["APPEND Work in progress"]);
+    assert_eq!(
+        fx.on_server(SERVER_DRAFTS),
+        [
+            (1, "Reused UID".into()),
+            (9, "Weekly notes".into()),
+            (10, "Weekly notes".into())
+        ]
+    );
+    assert!(!fx.store.unsent_compose_drafts(&fx.account.id).unwrap()[0].conflicted_copy);
 }
 
 #[test]

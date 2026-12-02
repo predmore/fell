@@ -256,6 +256,7 @@ CREATE TABLE IF NOT EXISTS compose_drafts (
     managed_signature TEXT,
     discarded_action_id INTEGER,
     quote_excerpt INTEGER NOT NULL DEFAULT 0,
+    conflicted_copy INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(account_id) REFERENCES accounts(id)
 );
 
@@ -5385,6 +5386,10 @@ fn ensure_compose_columns(conn: &Connection) -> Result<()> {
         (
             "discarded_action_id",
             "ALTER TABLE compose_drafts ADD COLUMN discarded_action_id INTEGER",
+        ),
+        (
+            "conflicted_copy",
+            "ALTER TABLE compose_drafts ADD COLUMN conflicted_copy INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         if have.iter().any(|column| column == name) {
