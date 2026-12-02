@@ -2327,6 +2327,16 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                         )
                     })
                     .unwrap_or_default();
+                let mut output = call.content.clone();
+                if output.is_empty()
+                    && let Some(raw) = &call.raw_output
+                {
+                    output =
+                        display_safe(&serde_json::to_string_pretty(raw).unwrap_or_default(), true);
+                }
+                let limit = agent_panel::session::OUTPUT_PREVIEW_BYTES;
+                let cut = call.truncated || output.len() >= limit;
+                output.truncate(output.floor_char_boundary(limit.min(output.len())));
                 div()
                     .pl(px(18.))
                     .pt(px(4.))
@@ -2334,13 +2344,10 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                     .font_family_opt(theme.mono_family.clone())
                     .text_color(rgb(theme.dimmed))
                     .child(input)
-                    .when(!call.content.is_empty(), |out| {
-                        out.child(div().pt(px(4.)).child(call.content.clone()))
+                    .when(!output.is_empty(), |out| {
+                        out.child(div().pt(px(4.)).child(output))
                     })
-                    .when(
-                        call.content.len() >= agent_panel::session::OUTPUT_PREVIEW_BYTES,
-                        |out| out.child(div().pt(px(2.)).child("Cut short")),
-                    )
+                    .when(cut, |out| out.child(div().pt(px(2.)).child("Cut short")))
             }))
         })
 }
@@ -3707,6 +3714,7 @@ mod tests {
         let line = |tool| ToolLine {
             call: call(server, tool),
             fell: true,
+            verified_fell: true,
         };
         assert_eq!(describe(&line("archive"), 3), "Archived ×3");
         assert_eq!(describe(&line("read_thread"), 2), "Read 2 threads");
@@ -3717,7 +3725,8 @@ mod tests {
             describe(
                 &ToolLine {
                     call: shell,
-                    fell: false
+                    fell: false,
+                    verified_fell: false,
                 },
                 1
             ),
@@ -3738,8 +3747,7 @@ mod tests {
         };
         let original_server = "fell_0123456789abcdef";
         let mut original = make_session(original_server);
-        let mut archived = call(original_server, "archive");
-        let mcp_tool = archived.mcp_tool.take();
+        let archived = call(original_server, "archive");
         let id = archived.id.clone();
         original.apply(HostEvent::ToolCall(archived), now);
         original.apply(
@@ -3752,7 +3760,7 @@ mod tests {
                 raw_output: None,
                 content: None,
                 truncated: false,
-                mcp_tool,
+                mcp_tool: None,
             }),
             now,
         );

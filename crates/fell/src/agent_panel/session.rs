@@ -81,6 +81,8 @@ pub struct ToolLine {
     pub call: ToolCallInfo,
     /// Whether this call named Fell's server when its session was active.
     pub fell: bool,
+    /// The initial call also matched the adapter's verified Fell identity.
+    pub verified_fell: bool,
 }
 
 /// Consecutive calls of one tool, drawn as one line.
@@ -455,8 +457,7 @@ impl Session {
                 mut tool_call,
                 mut options,
             } => {
-                if !self.fell_server.is_empty()
-                    && (self.matcher)(&tool_call, &self.fell_server)
+                if self.is_verified_fell(&tool_call)
                     && let Some(allow) = options
                         .iter()
                         .find(|option| option.kind == PermissionKind::AllowOnce)
@@ -608,28 +609,50 @@ impl Session {
     }
 
     fn add_tool(&mut self, mut call: ToolCallInfo) {
-        sanitize_tool_text(&mut call);
-        let fell = call
-            .mcp_tool
-            .as_ref()
-            .is_some_and(|tool| self.names_fell_server(tool));
         // A harness may announce a call and then ask permission for it; the
-        // second sighting updates the first.
+        // second sighting updates the transcript without changing its identity.
         if let Some(line) = self.tool_mut(&call.id) {
+            sanitize_tool_text(&mut call);
+            call.mcp_tool = line.call.mcp_tool.take();
+            if line.verified_fell {
+                call.title = std::mem::take(&mut line.call.title);
+                call.kind = line.call.kind;
+                call.raw_input = line.call.raw_input.take();
+            }
             line.call = call;
-            line.fell = fell;
             return;
         }
+        let line = self.new_tool_line(call);
+        self.append_tool(line);
+    }
+
+    fn new_tool_line(&self, mut call: ToolCallInfo) -> ToolLine {
+        sanitize_tool_text(&mut call);
+        ToolLine {
+            fell: call
+                .mcp_tool
+                .as_ref()
+                .is_some_and(|tool| self.names_fell_server(tool)),
+            verified_fell: self.is_verified_fell(&call),
+            call,
+        }
+    }
+
+    fn append_tool(&mut self, line: ToolLine) {
         if let Some(Item::Tools(group)) = self.items.last_mut()
-            && group.key() == Some(group_key(&call))
+            && group.key() == Some(group_key(&line.call))
         {
-            group.calls.push(ToolLine { call, fell });
+            group.calls.push(line);
             return;
         }
         self.items.push(Item::Tools(ToolGroup {
-            calls: vec![ToolLine { call, fell }],
+            calls: vec![line],
             expanded: false,
         }));
+    }
+
+    fn is_verified_fell(&self, call: &ToolCallInfo) -> bool {
+        !self.fell_server.is_empty() && (self.matcher)(call, &self.fell_server)
     }
 
     fn names_fell_server(&self, tool: &McpTool) -> bool {
@@ -663,33 +686,41 @@ impl Session {
     }
 
     fn update_tool(&mut self, delta: ToolCallDelta) {
-        let fell = delta
-            .mcp_tool
-            .as_ref()
-            .map(|tool| self.names_fell_server(tool));
-        let Some(line) = self.tool_mut(&delta.id) else {
-            // A permission card describes the exact request Fell is answering.
+        if let Some(line) = self.tool_mut(&delta.id) {
+            patch(line, delta);
             return;
-        };
-        patch(&mut line.call, delta);
-        if let Some(fell) = fell {
-            line.fell = fell;
+        }
+        if delta.status.is_none() && delta.content.is_none() && delta.raw_output.is_none() {
+            return;
+        }
+        let call = self.current_items().find_map(|(_, item)| match item {
+            Item::Permission(card) if card.call.id == delta.id => Some(card.call.clone()),
+            _ => None,
+        });
+        if let Some(call) = call {
+            // Keep the card's request intact and show the result in the transcript.
+            let mut line = self.new_tool_line(call);
+            patch(&mut line, delta);
+            self.append_tool(line);
         }
     }
 }
 
-fn patch(call: &mut ToolCallInfo, delta: ToolCallDelta) {
-    if let Some(title) = delta.title {
-        call.title = display_safe(&title, false);
-    }
-    if let Some(kind) = delta.kind {
-        call.kind = kind;
+fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
+    let call = &mut line.call;
+    if !line.verified_fell {
+        if let Some(title) = delta.title {
+            call.title = display_safe(&title, false);
+        }
+        if let Some(kind) = delta.kind {
+            call.kind = kind;
+        }
+        if delta.raw_input.is_some() {
+            call.raw_input = delta.raw_input;
+        }
     }
     if let Some(status) = delta.status {
         call.status = status;
-    }
-    if delta.raw_input.is_some() {
-        call.raw_input = delta.raw_input;
     }
     if delta.raw_output.is_some() {
         call.raw_output = delta.raw_output;
@@ -697,10 +728,8 @@ fn patch(call: &mut ToolCallInfo, delta: ToolCallDelta) {
     if let Some(content) = delta.content {
         call.content = display_safe(&content, true);
     }
+    call.truncated |= delta.truncated;
     cap_output(call);
-    if delta.mcp_tool.is_some() {
-        call.mcp_tool = delta.mcp_tool;
-    }
 }
 
 fn sanitize_tool_text(call: &mut ToolCallInfo) {
@@ -844,6 +873,31 @@ mod tests {
         };
         assert_eq!(card.call.title, "Read record");
         assert_eq!(card.call.raw_input.as_ref().unwrap()["path"], "example.txt");
+
+        session.mark_answered(PermissionId(1), CardOutcome::Chosen("Allowed once".into()));
+        let output = serde_json::json!({"bytes": 12});
+        let effects = session.apply(
+            HostEvent::ToolCallUpdate(ToolCallDelta {
+                id: "request".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolStatus::Completed),
+                raw_input: None,
+                raw_output: Some(output.clone()),
+                content: Some("Read \u{1b}12 bytes".into()),
+                truncated: false,
+                mcp_tool: None,
+            }),
+            now,
+        );
+        assert!(effects.is_empty());
+        let Item::Tools(group) = &session.items[2] else {
+            panic!("the permission's result should have its own tool row");
+        };
+        let call = &group.calls[0].call;
+        assert_eq!(call.status, ToolStatus::Completed);
+        assert_eq!(call.content, "Read 12 bytes");
+        assert_eq!(call.raw_output.as_ref(), Some(&output));
     }
 
     #[test]

@@ -1113,7 +1113,7 @@ fn open_target(item: &Item) -> Option<Effect> {
         .calls
         .iter()
         .rev()
-        .filter(|line| line.fell)
+        .filter(|line| line.verified_fell)
         .find_map(|line| {
             let input = line.call.raw_input.as_ref()?;
             if let Some(draft) = input.get("draft_id").and_then(|id| id.as_str()) {

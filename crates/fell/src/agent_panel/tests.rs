@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use fell_agent::{
-    HostEvent, OptionId, PermissionId, PermissionKind, PermissionOption, ToolCallInfo, ToolKind,
-    ToolStatus, TurnEndReason, TurnId,
+    HarnessId, HostEvent, OptionId, PermissionId, PermissionKind, PermissionOption, ToolCallDelta,
+    ToolCallInfo, ToolKind, ToolStatus, TurnEndReason, TurnId,
 };
 
 use super::*;
@@ -59,8 +59,13 @@ fn type_text(panel: &mut Panel, words: &str, now: Instant) {
 #[test]
 fn only_fell_tool_rows_can_supply_mail_navigation_targets() {
     let now = Instant::now();
-    let mut panel = ready_panel(now);
-    let session = panel.session_mut().unwrap();
+    let mut session = Session::new(
+        "acct".into(),
+        "claude-code".into(),
+        "Claude Code".into(),
+        |call, server| fell_agent::fell_tool(&HarnessId::ClaudeCode, server, call).is_some(),
+        now,
+    );
     session.fell_server = "fell_fixture".into();
     let mut call = ToolCallInfo {
         id: "outside".into(),
@@ -73,16 +78,37 @@ fn only_fell_tool_rows_can_supply_mail_navigation_targets() {
         mcp_tool: None,
         truncated: false,
     };
-    session.apply(HostEvent::ToolCall(call.clone()), now);
-    assert!(open_target(session.items.last().unwrap()).is_none());
-
-    call.id = "fell".into();
-    call.mcp_tool = Some(fell_agent::McpTool {
+    let fell = fell_agent::McpTool {
         server: "fell_fixture".into(),
         tool: "get_draft".into(),
         source: fell_agent::McpSource::Name,
-    });
+    };
+    let update = |id: &str| {
+        HostEvent::ToolCallUpdate(ToolCallDelta {
+            id: id.into(),
+            title: None,
+            kind: None,
+            status: Some(ToolStatus::Completed),
+            raw_input: Some(serde_json::json!({"draft_id": "different"})),
+            raw_output: None,
+            content: None,
+            mcp_tool: Some(fell.clone()),
+            truncated: false,
+        })
+    };
+    session.apply(HostEvent::ToolCall(call.clone()), now);
+    assert!(open_target(session.items.last().unwrap()).is_none());
+    session.apply(update("outside"), now);
+    assert!(open_target(session.items.last().unwrap()).is_none());
+    let Item::Tools(group) = session.items.last().unwrap() else {
+        panic!("expected a tool group");
+    };
+    assert!(!group.calls[0].fell);
+
+    call.id = "fell".into();
+    call.mcp_tool = Some(fell.clone());
     session.apply(HostEvent::ToolCall(call), now);
+    session.apply(update("fell"), now);
     assert_eq!(
         open_target(session.items.last().unwrap()),
         Some(Effect::OpenDraft("r123".into()))
