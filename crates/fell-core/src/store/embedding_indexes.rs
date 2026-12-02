@@ -258,7 +258,9 @@ mod tests {
     fn seed(store: &Store, account_id: &AccountId) -> MessageId {
         let mut account = mailbox::account();
         account.id = account_id.clone();
-        store.configure_account(&account, false).unwrap();
+        // Real mailbox files have one owner. Seed synthetic account rows
+        // to exercise isolation even if data for two accounts is present.
+        crate::store::upsert_account_on(&store.conn, &account).unwrap();
         let mut message = msg("m@x", None, None, "Invoice", "Due Friday");
         message.account_id = account_id.clone();
         store.upsert_message(&message).unwrap();
