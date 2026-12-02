@@ -123,6 +123,99 @@ fn opening_from_closed_types_into_the_prompt() {
 }
 
 #[test]
+fn the_prompt_sends_ime_text_only_after_it_is_committed() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    type_text(&mut panel, "📬 ", now);
+    panel.prompt.mark_input(None, "に", Some(0..1));
+    assert_eq!(panel.prompt.text(), "📬 に");
+    assert_eq!(press(&mut panel, enter(), now), Outcome::done());
+    assert!(panel.session().unwrap().items.is_empty());
+
+    panel.prompt.mark_input(None, "にほん", None);
+    panel.prompt.replace_input(None, "日本");
+    assert_eq!(panel.prompt.text(), "📬 日本");
+    assert_eq!(
+        press(&mut panel, enter(), now),
+        Outcome::one(Effect::Send {
+            text: "📬 日本".into(),
+            chips: vec![],
+        })
+    );
+}
+
+#[test]
+fn a_key_commit_replaces_preedit_and_escape_cancels_it() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.prompt.mark_input(None, "input", None);
+    type_text(&mut panel, "a", now);
+    assert_eq!(panel.prompt.text(), "a");
+    panel.prompt.mark_input(None, "preedit", None);
+    press(&mut panel, Key::Escape, now);
+    assert_eq!(panel.prompt.text(), "a");
+    assert_eq!(panel.prompt.mode, Mode::Insert);
+}
+
+#[test]
+fn a_delete_shortcut_cancels_preedit_before_editing_committed_text() {
+    let now = Instant::now();
+    for (key, after_delete) in [(Key::Ctrl('w'), "Keep "), (Key::Ctrl('u'), "")] {
+        let mut panel = ready_panel(now);
+        type_text(&mut panel, "Keep this ", now);
+        panel.prompt.mark_input(None, "にほん", None);
+        assert_eq!(press(&mut panel, key.clone(), now), Outcome::done());
+        assert_eq!(panel.prompt.text(), "Keep this ");
+        assert_eq!(panel.prompt.marked(), None);
+        assert_eq!(press(&mut panel, key, now), Outcome::done());
+        assert_eq!(panel.prompt.text(), after_delete);
+    }
+}
+
+#[test]
+fn canceling_preedit_preserves_the_committed_draft_and_its_undo_history() {
+    let now = Instant::now();
+    for platform_cancel in [false, true] {
+        let mut panel = ready_panel(now);
+        type_text(&mut panel, "Keep ", now);
+        type_text(&mut panel, "this", now);
+        if platform_cancel {
+            panel.prompt.mark_input(Some(5..9), "仮", None);
+            panel.prompt.replace_input(Some(5..6), "");
+        } else {
+            panel.prompt.mark_input(None, "仮", None);
+            assert_eq!(press(&mut panel, Key::Escape, now), Outcome::done());
+        }
+        assert_eq!(panel.prompt.text(), "Keep this");
+        assert_eq!(panel.prompt.marked(), None);
+        panel.prompt.normal_mode();
+        press(&mut panel, text("u"), now);
+        assert_eq!(panel.prompt.text(), "Keep ");
+    }
+}
+
+#[test]
+fn undo_removes_a_committed_composition_in_one_step() {
+    let now = Instant::now();
+    for unmark in [false, true] {
+        let mut panel = ready_panel(now);
+        type_text(&mut panel, "Keep ", now);
+        panel.prompt.mark_input(None, "に", None);
+        panel.prompt.mark_input(None, "にほん", None);
+        if unmark {
+            panel.prompt.unmark();
+            assert_eq!(panel.prompt.text(), "Keep にほん");
+        } else {
+            panel.prompt.replace_input(None, "日本");
+            assert_eq!(panel.prompt.text(), "Keep 日本");
+        }
+        panel.prompt.normal_mode();
+        press(&mut panel, text("u"), now);
+        assert_eq!(panel.prompt.text(), "Keep ");
+    }
+}
+
+#[test]
 fn shift_enter_adds_a_line_and_the_chip_rides_along() {
     let now = Instant::now();
     let mut panel = ready_panel(now);

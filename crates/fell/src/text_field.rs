@@ -1,5 +1,6 @@
-//! Editing keys shared by Fell's one-line text fields: search, the `:`
-//! palette, the pickers and compose's command line.
+//! Editing helpers shared by Fell's text fields.
+
+use std::ops::Range;
 
 /// `Ctrl-w`, as readline and Vim's insert mode have it: delete the word
 /// before `caret`, with the blanks between it and the caret. A blank is
@@ -14,6 +15,25 @@ pub(crate) fn delete_word_before(text: &mut String, caret: usize) -> usize {
         .map_or(0, |(at, ch)| at + ch.len_utf8());
     text.replace_range(start..caret, "");
     start
+}
+
+pub(crate) fn from_utf16(text: &str, range: Range<usize>) -> Range<usize> {
+    let offset = |target: usize| {
+        let mut units = 0;
+        for (index, ch) in text.char_indices() {
+            if units >= target {
+                return index;
+            }
+            units += ch.len_utf16();
+        }
+        text.len()
+    };
+    let start = offset(range.start);
+    start..offset(range.end).max(start)
+}
+
+pub(crate) fn to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
+    text[..range.start].encode_utf16().count()..text[..range.end].encode_utf16().count()
 }
 
 #[cfg(test)]

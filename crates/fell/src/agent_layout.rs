@@ -8,10 +8,11 @@
 
 use crate::present::NARROW_WIDTH;
 
+pub const PANEL_WIDTH_PX: std::ops::RangeInclusive<u16> = 340..=560;
 /// The panel is never narrower than this beside another pane.
-pub const PANEL_MIN_PX: f32 = 340.0;
+pub const PANEL_MIN_PX: f32 = *PANEL_WIDTH_PX.start() as f32;
 /// Nor wider, when its width is the remembered one.
-pub const PANEL_MAX_PX: f32 = 560.0;
+pub const PANEL_MAX_PX: f32 = *PANEL_WIDTH_PX.end() as f32;
 /// Share of the window a panel takes before it has been dragged.
 pub const PANEL_DEFAULT_SHARE: f32 = 0.30;
 /// The divider between the conversation and the panel.
@@ -187,15 +188,16 @@ pub fn arrange(input: &Input) -> Arrangement {
     }
 }
 
-/// The widest the panel can be dragged in three-pane width, so a drag never
-/// changes how many panes show.
-pub fn panel_drag_max(input: &Input) -> f32 {
-    (input.width
-        - input.list_width
-        - input.list_splitter
-        - conversation_min(input.measure)
-        - PANEL_SPLITTER_PX)
-        .clamp(PANEL_MIN_PX, PANEL_MAX_PX)
+/// A drag can change the panel's width only when all three panes show.
+pub fn panel_drag_max(input: &Input) -> Option<f32> {
+    matches!(arrange(input), Arrangement::Three { .. }).then(|| {
+        (input.width
+            - input.list_width
+            - input.list_splitter
+            - conversation_min(input.measure)
+            - PANEL_SPLITTER_PX)
+            .clamp(PANEL_MIN_PX, PANEL_MAX_PX)
+    })
 }
 
 /// Where focus goes for a pane key, given which panes are open. `None`
@@ -349,8 +351,17 @@ mod tests {
     fn dragging_the_panel_never_drops_a_pane() {
         let wide = input(1400.0);
         let mut dragged = wide;
-        dragged.panel_width = Some(panel_drag_max(&wide));
+        dragged.panel_width = panel_drag_max(&wide);
+        assert!(dragged.panel_width.is_some());
         assert!(matches!(arrange(&dragged), Arrangement::Three { .. }));
+    }
+
+    #[test]
+    fn the_agent_divider_cannot_resize_a_fixed_layout() {
+        assert_eq!(panel_drag_max(&input(960.0)), None);
+        let mut full = input(1600.0);
+        full.full = Some(Full::Agent);
+        assert_eq!(panel_drag_max(&full), None);
     }
 
     #[test]

@@ -72,6 +72,7 @@ impl Section {
                 Value(FontSize),
                 Value(Density),
                 Value(PaneSplit),
+                Value(AgentPanelWidth),
                 Value(ReduceMotion),
             ],
             Self::Reading => &[Value(ReadDwell), Value(WebViewDefault), Value(RemoteImages)],
@@ -428,10 +429,11 @@ mod tests {
     }
 
     #[test]
-    fn density_and_pane_split_open_from_the_palette_and_space_t_d_cycles_density() {
+    fn appearance_settings_open_from_the_palette_and_space_t_d_cycles_density() {
         for (query, preference) in [
             ("settings density", Preference::Density),
             ("settings pane split", Preference::PaneSplit),
+            ("settings agent panel width", Preference::AgentPanelWidth),
         ] {
             let mut session = Session::new("", "", SyncKind::LocalOffline, Keymap::default());
             session.on_key(KeyId::Char(':'), 10);

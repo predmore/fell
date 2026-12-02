@@ -787,8 +787,15 @@ impl Inbox {
                 if this
                     .update(cx, |inbox, cx| {
                         if let Some((snapshot, theme, motion)) = settings {
-                            if matches!(preference, Some(Edit::PaneSplit(_))) {
-                                inbox.split_saves = inbox.split_saves.saturating_sub(1);
+                            match preference {
+                                Some(Edit::PaneSplit(_)) => {
+                                    inbox.split_saves = inbox.split_saves.saturating_sub(1);
+                                }
+                                Some(Edit::AgentPanelWidth(_)) => {
+                                    inbox.agent.width_saves =
+                                        inbox.agent.width_saves.saturating_sub(1);
+                                }
+                                _ => {}
                             }
                             inbox.apply_settings(snapshot, theme, motion, cx);
                             inbox.refresh_settings_identities(cx);
@@ -956,6 +963,11 @@ impl Inbox {
                 self.split = split;
             }
         }
+        let agent_width = values.agent_panel_width.map(f32::from);
+        if self.agent.width_saves == 0 && !self.agent.dragging && self.agent.width != agent_width {
+            self.agent.width = agent_width;
+            changed = true;
+        }
         changed
     }
 
@@ -968,6 +980,26 @@ impl Inbox {
                 .is_ok()
         {
             self.split_saves += 1;
+            return;
+        }
+        self.settings_notice("Could not save settings", true, cx);
+    }
+
+    pub(super) fn save_dragged_agent_width(&mut self, cx: &mut Context<Self>) {
+        let Some(width) = self.agent.width.map(|width| width as u16) else {
+            return;
+        };
+        if self.agent.width_saves == 0
+            && self.settings_view.snapshot.values.agent_panel_width == Some(width)
+        {
+            return;
+        }
+        if let Some(edits) = &self.settings_view.edits
+            && edits
+                .unbounded_send(ConfigRequest::Preference(Edit::AgentPanelWidth(width)))
+                .is_ok()
+        {
+            self.agent.width_saves += 1;
             return;
         }
         self.settings_notice("Could not save settings", true, cx);
@@ -3009,6 +3041,7 @@ fn value_column_width(
         FontSize => &["System", "18 px"],
         Density => &["Compact", "Comfortable", "Spacious"],
         PaneSplit => &["52%"],
+        AgentPanelWidth => &["Automatic", "560 px"],
         ReduceMotion => &["Follow desktop", "On", "Off"],
         ReadDwell => &["Immediately", "10000 ms"],
         WebViewDefault => &["Automatic", "Simple view"],

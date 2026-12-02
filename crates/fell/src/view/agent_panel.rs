@@ -33,6 +33,8 @@ use crate::theme::Theme;
 
 use super::{FontOpt, Inbox, SPLITTER_PX};
 
+mod input;
+
 /// The panel's header lines up with the conversation's subject band.
 const HEADER_PX: f32 = 68.;
 const PAD_PX: f32 = 14.;
@@ -128,6 +130,7 @@ pub(super) struct AgentView {
     pub pair: Pair,
     /// The panel's dragged width.
     pub width: Option<f32>,
+    pub width_saves: usize,
     pub dragging: bool,
     /// The panel arriving (true) or leaving.
     fade: Option<(Transition, bool)>,
@@ -154,8 +157,8 @@ pub(super) struct AgentView {
     last_width: f32,
 }
 
-impl Default for AgentView {
-    fn default() -> Self {
+impl AgentView {
+    pub(super) fn new(width: Option<u16>) -> Self {
         Self {
             hosts: HashMap::new(),
             generation: 0,
@@ -164,7 +167,8 @@ impl Default for AgentView {
             items: Rc::new(Vec::new()),
             docs: Docs::default(),
             pair: Pair::default(),
-            width: None,
+            width: width.map(f32::from),
+            width_saves: 0,
             dragging: false,
             fade: None,
             revealed: None,
@@ -1168,9 +1172,11 @@ impl Inbox {
             self.agent.revealed = None;
         }
         let theme = self.theme.clone();
-        // Alone in the window, the panel lies over the pane it replaces.
-        let alone = width >= window_width - 0.5;
-        Some((width, self.panel(&theme, width, fade, alone, window, cx)))
+        let resizable = matches!(arrangement, Arrangement::Three { .. });
+        Some((
+            width,
+            self.panel(&theme, width, fade, resizable, window, cx),
+        ))
     }
 
     fn sync_list(&mut self) {
@@ -1214,7 +1220,7 @@ impl Inbox {
         theme: &Theme,
         width: f32,
         fade: f32,
-        alone: bool,
+        resizable: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1293,11 +1299,19 @@ impl Inbox {
             .filter(|_| panel.has_prompt())
             .map(|session| {
                 prompt_area(
-                    theme, panel, session, chip, cursor, focused, &entity, content,
+                    theme,
+                    panel,
+                    session,
+                    chip,
+                    cursor,
+                    focused,
+                    &entity,
+                    &self.focus,
+                    content,
                 )
             });
         let enter = motion::lerp(motion::PANE_SLIDE_PX, 0., fade);
-        let _ = window;
+        let alone = width >= f32::from(window.viewport_size().width) - 0.5;
         // Over the pane it replaces, the two never paint text over each
         // other: a plain backdrop covers the old pane over the first half,
         // and the panel arrives on it over the second (reversed on close).
@@ -1325,15 +1339,16 @@ impl Inbox {
                     .flex()
                     .justify_start()
                     .bg(rgb(theme.background))
-                    .cursor_col_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|inbox, _, _, cx| {
-                            inbox.agent.dragging = true;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
+                    .when(resizable, |divider| {
+                        divider.cursor_col_resize().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|inbox, _, _, cx| {
+                                inbox.agent.dragging = true;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .child(div().w(px(1.)).h_full().bg(rgb(theme.border))),
             )
             .child(
@@ -1647,10 +1662,9 @@ impl Inbox {
 
     /// A drag of the panel's divider, `x` from the window's left.
     pub(super) fn drag_agent_divider(&mut self, x: f32, width: f32, list_width: f32) {
-        let mut input = self.agent_input(width, list_width);
-        input.panel_width = None;
-        let max = agent_layout::panel_drag_max(&input);
-        self.agent.width = Some((width - x).clamp(agent_layout::PANEL_MIN_PX, max).round());
+        if let Some(max) = agent_layout::panel_drag_max(&self.agent_input(width, list_width)) {
+            self.agent.width = Some((width - x).clamp(agent_layout::PANEL_MIN_PX, max).round());
+        }
     }
 }
 
@@ -2539,6 +2553,7 @@ fn prompt_area(
     cursor: Option<Cursor>,
     focused: bool,
     entity: &Entity<Inbox>,
+    focus: &gpui::FocusHandle,
     content: f32,
 ) -> AnyElement {
     let on = focused && cursor == Some(Cursor::Prompt);
@@ -2573,7 +2588,10 @@ fn prompt_area(
                             .w(px(if insert { 2. } else { theme.ui_px * 0.55 }))
                             .h(px(line_px))
                             .bg(rgb(theme.accent))
-                            .when(!insert, |block| block.opacity(0.45)),
+                            .when(!insert, |block| block.opacity(0.45))
+                            .when(insert, |caret| {
+                                caret.child(input::caret_input(focus.clone(), entity.clone()))
+                            }),
                     )
                     .child(after.to_owned());
             } else {
