@@ -26,6 +26,10 @@ The weights are not in the repository or in any package. They are downloaded onl
 
 Before pinning a different model, re-read its card at the exact commit. Weights under CC-BY-NC, OpenRAIL non-commercial, or any other non-commercial grant are not allowed, even when the surrounding code is MIT.
 
+MiniLM is the local embedding provider. The provider interface also supports a
+user-chosen remote endpoint. The local adapter uses the same files and consent
+flow as the existing installer. Fell packages no embedding weights.
+
 ## Proton Mail Bridge (GPL-3.0)
 
 Backend 1 talks to [Proton Mail Bridge](https://github.com/ProtonMail/proton-bridge) over local IMAP/SMTP. Bridge is GPL-3.0. It is a **separate process**, not linked into Fell, so it does not affect Fell's MIT license. Fell never vendors, statically links, or distributes Bridge.
