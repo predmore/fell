@@ -1229,12 +1229,24 @@ fn summary_scope_requires_a_thread_and_lowercase_context_hash() {
     let Some(TaskScope::SummaryContext {
         thread,
         context_hash,
+        panel_harness: None,
     }) = opts.task_scope().unwrap()
     else {
         panic!("expected a summary context scope");
     };
     assert_eq!(thread.as_str(), "summary-thread");
     assert_eq!(context_hash, "b".repeat(64));
+    opts.agent = Some("bot".into());
+    opts.task_panel_harness = Some("other-bot".into());
+    assert!(opts.task_scope().is_err());
+    opts.task_panel_harness = Some("bot".into());
+    assert!(
+        matches!(opts.task_scope().unwrap(), Some(TaskScope::SummaryContext {
+        panel_harness: Some(id), ..
+    }) if id == "bot")
+    );
     opts.task_scope = Some("thread-context".into());
+    assert!(opts.task_scope().is_err());
+    opts.task_context_hash = None;
     assert!(opts.task_scope().is_err());
 }

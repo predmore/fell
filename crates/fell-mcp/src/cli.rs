@@ -22,7 +22,8 @@ Usage:
   fell-mcp list [--account ID]
   fell-mcp revoke AGENT [--account ID]
   fell-mcp grant  AGENT [--read] [--triage] [--draft] [--annotate] [--account ID]
-  fell-mcp serve  --account ID --agent ID [--store PATH] [--task-scope SCOPE] [--task-thread ID] [--task-context-hash HASH]
+  fell-mcp serve  --account ID --agent ID [--store PATH] [--task-scope SCOPE] [--task-thread ID]
+                  [--task-context-hash HASH] [--task-panel-harness ID]
   fell-mcp --version
 
 Harnesses: claude-code, codex, gemini, opencode, goose.
@@ -42,6 +43,7 @@ Scopes:
 Task sessions can narrow serve with --task-scope read, read-annotate or
 thread-context, or summary-context. Both context scopes require --task-thread ID.
 The summary-context scope also requires --task-context-hash HASH (64 lowercase hex digits).
+If Fell selected the panel default for a summary, it passes that ID as --task-panel-harness.
 
 Every command uses Fell's mailbox ($FELL_STORE, else
 $XDG_DATA_HOME/fell/mail.db) unless --store is given, and the only account
@@ -201,6 +203,7 @@ struct Opts {
     task_scope: Option<String>,
     task_thread: Option<String>,
     task_context_hash: Option<String>,
+    task_panel_harness: Option<String>,
     read: bool,
     triage: bool,
     draft: bool,
@@ -228,14 +231,27 @@ impl Opts {
                     "summary-context needs a valid --task-context-hash",
                 ));
             };
+            if let Some(id) = self.task_panel_harness.as_deref()
+                && (Some(id) != self.agent.as_deref() || id.is_empty())
+            {
+                return Err(CliError::new(
+                    "--task-panel-harness must be the harness named by --agent",
+                ));
+            }
             return Ok(Some(TaskScope::SummaryContext {
                 thread: ThreadId(thread.to_owned()),
                 context_hash: context_hash.to_owned(),
+                panel_harness: self.task_panel_harness.clone(),
             }));
         }
         if self.task_context_hash.is_some() {
             return Err(CliError::new(
                 "--task-context-hash requires summary-context scope",
+            ));
+        }
+        if self.task_panel_harness.is_some() {
+            return Err(CliError::new(
+                "--task-panel-harness requires summary-context scope",
             ));
         }
         let scope = match (self.task_scope.as_deref(), self.task_thread.as_deref()) {
@@ -325,7 +341,10 @@ fn parse(args: &[OsString]) -> Result<(Command, Opts), CliError> {
             "--task-context-hash" if opts.task_context_hash.is_none() => {
                 opts.task_context_hash = Some(arg_str(&value(flag)?)?.to_string());
             }
-            "--task-scope" | "--task-thread" | "--task-context-hash" => {
+            "--task-panel-harness" if opts.task_panel_harness.is_none() => {
+                opts.task_panel_harness = Some(arg_str(&value(flag)?)?.to_string());
+            }
+            "--task-scope" | "--task-thread" | "--task-context-hash" | "--task-panel-harness" => {
                 return Err(CliError::new(format!("{flag} can only be passed once")));
             }
             other if other.starts_with('-') => {
@@ -346,7 +365,8 @@ fn parse(args: &[OsString]) -> Result<(Command, Opts), CliError> {
     if command != Command::Serve
         && (opts.task_scope.is_some()
             || opts.task_thread.is_some()
-            || opts.task_context_hash.is_some())
+            || opts.task_context_hash.is_some()
+            || opts.task_panel_harness.is_some())
     {
         return Err(CliError::new("task scope flags are for serve"));
     }

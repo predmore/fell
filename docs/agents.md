@@ -189,9 +189,11 @@ The `summary-context` profile serves `get_thread_context` for the thread
 and context hash Fell assigned. It uses the default context budget and
 includes earlier related mail selected by the context builder. Fell neutralizes
 instruction markers and applies the body budget before hashing the text. The
-tool checks summary consent and the current harness override. If the hash has
-changed, a new task must be started. The result includes the hash and its
-original citation keys.
+tool checks summary consent and the current harness override. Without an
+override, it requires the panel harness Fell selected for this task at launch.
+If the hash has changed, a new task must be started. The result includes the
+hash and its original citation keys. A result over the MCP response limit
+returns an error so the task sees the whole assigned context or receives no mail.
 
 The runner accepts a single JSON value in the harness's answer. It checks the
 byte limit and validates against the schema before and after removing control

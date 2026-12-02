@@ -1166,14 +1166,18 @@ mod tests {
         assert!(context.items[1].truncated);
         assert_eq!(context.estimated_tokens(), DEFAULT_CONTEXT_TOKENS);
         let hash = format_context_hash(context.content_hash());
-        session.task_scope = Some(tools::TaskScope::SummaryContext {
-            thread: thread.clone(),
-            context_hash: hash.clone(),
-        });
+        let scope = |panel_harness: Option<&str>| {
+            Some(tools::TaskScope::SummaryContext {
+                thread: thread.clone(),
+                context_hash: hash.clone(),
+                panel_harness: panel_harness.map(str::to_owned),
+            })
+        };
+        session.task_scope = scope(None);
         init(&mut session);
         let read = |session: &mut Session, args: Value| call(session, "get_thread_context", args);
         let args = json!({"thread_id": thread.as_str()});
-        let enable = |session: &Session, override_id: &str| {
+        let enable = |session: &Session, override_id: Option<&str>| {
             session
                 .store
                 .set_ai_feature_settings(
@@ -1181,23 +1185,32 @@ mod tests {
                     AiFeature::Summary,
                     &AiFeatureSettings {
                         enabled: true,
-                        harness_override: Some(override_id.into()),
+                        harness_override: override_id.map(str::to_owned),
                     },
                 )
                 .unwrap();
         };
-        for override_id in [None, Some("other-harness")] {
-            if let Some(override_id) = override_id {
-                enable(&session, override_id);
-            }
-            let denied = read(&mut session, args.clone());
+        let assert_denied = |session: &mut Session| {
+            let denied = read(session, args.clone());
             assert_eq!(denied["result"]["isError"], true);
             assert_eq!(
                 tool_text(&denied),
                 "AI summaries are disabled for this harness"
             );
-        }
-        enable(&session, "bot");
+        };
+        assert_denied(&mut session);
+        enable(&session, None);
+        assert_denied(&mut session);
+        let denied = read(
+            &mut session,
+            json!({"thread_id": thread.as_str(), "panel_harness": "bot"}),
+        );
+        assert_eq!(denied["result"]["isError"], true);
+
+        session.task_scope = scope(Some("bot"));
+        enable(&session, Some("other-harness"));
+        assert_denied(&mut session);
+        enable(&session, None);
         assert_eq!(tool_names(&mut session), ["get_thread_context"]);
         let result = tool_json(&read(&mut session, args.clone()));
         assert_eq!(result["context_hash"], hash);
@@ -1224,12 +1237,13 @@ mod tests {
                 &AiFeatureSettings::default(),
             )
             .unwrap();
-        let denied = read(&mut session, args.clone());
-        assert_eq!(
-            tool_text(&denied),
-            "AI summaries are disabled for this harness"
-        );
-        enable(&session, "bot");
+        assert_denied(&mut session);
+        session.task_scope = scope(None);
+        enable(&session, Some("bot"));
+        assert_eq!(tool_json(&read(&mut session, args.clone())), result);
+        enable(&session, None);
+        assert_denied(&mut session);
+        enable(&session, Some("bot"));
         let denied = read(&mut session, json!({"thread_id": earlier.as_str()}));
         assert_eq!(tool_text(&denied), "thread is outside this task's scope");
         let denied = read(

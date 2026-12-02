@@ -38,6 +38,7 @@ pub(crate) enum TaskScope {
     SummaryContext {
         thread: ThreadId,
         context_hash: String,
+        panel_harness: Option<String>,
     },
 }
 

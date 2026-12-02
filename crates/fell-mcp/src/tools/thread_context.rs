@@ -60,12 +60,13 @@ pub(super) fn tool() -> Tool {
 pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     let requested = require_string(args, "thread_id")?;
     let mut options = ContextOptions::default();
-    let (pinned_thread, summary_hash) = match &session.task_scope {
+    let (pinned_thread, summary) = match &session.task_scope {
         Some(TaskScope::ThreadContext(thread)) => (Some(thread), None),
         Some(TaskScope::SummaryContext {
             thread,
             context_hash,
-        }) => (Some(thread), Some(context_hash)),
+            panel_harness,
+        }) => (Some(thread), Some((context_hash, panel_harness.as_deref()))),
         _ => (None, None),
     };
     let thread = if let Some(thread) = pinned_thread {
@@ -76,7 +77,7 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     } else {
         ThreadId(session.resolve_id(&requested))
     };
-    if summary_hash.is_some() {
+    if let Some((_, panel_harness)) = summary {
         if [
             "reply_to",
             "budget_tokens",
@@ -93,10 +94,8 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
             .ai_feature_settings(&session.account_id, AiFeature::Summary)
             .map_err(store_error)?;
         if !settings.enabled
-            || settings
-                .harness_override
-                .as_deref()
-                .is_some_and(|id| id != session.agent_id)
+            || settings.harness_override.as_deref().or(panel_harness)
+                != Some(session.agent_id.as_str())
         {
             return Err("AI summaries are disabled for this harness".into());
         }
@@ -125,6 +124,7 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
         options.include_related = false;
     }
 
+    let summary_hash = summary.map(|(hash, _)| hash);
     let builder = ContextBuilder::new(&session.store);
     let mut context = match (&reply_to, summary_hash) {
         (_, Some(_)) => builder.build_for_summary(&session.account_id, &thread),
