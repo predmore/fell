@@ -9850,6 +9850,36 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_preview_cannot_be_reused_after_the_file_is_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        let path = folder.join("chart.png");
+        let chart = crate::png::chart_png();
+        std::fs::write(&path, &chart).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let old_stamp = super::FileStamp::of(&metadata);
+        let original = super::preview_file(folder, "chart.png", Some(old_stamp)).unwrap();
+
+        let replacement = folder.join("replacement.png");
+        std::fs::write(&replacement, &chart).unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(metadata.modified().unwrap())
+            .unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let new_stamp = super::FileStamp::of(&std::fs::metadata(&path).unwrap());
+        assert_ne!(new_stamp.ino, old_stamp.ino);
+        assert_eq!(
+            (new_stamp.len, new_stamp.mtime),
+            (old_stamp.len, old_stamp.mtime)
+        );
+        assert!(super::preview_file(folder, "chart.png", Some(old_stamp)).is_none());
+        let current = super::preview_file(folder, "chart.png", Some(new_stamp)).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&current.image, &original.image));
+        super::release_previews(folder);
+    }
+
+    #[test]
     fn a_substring_of_send_is_not_a_send_command() {
         assert_eq!(super::palette_action("d"), Some("discard"));
         assert_eq!(super::palette_action("draft"), Some("discard"));
