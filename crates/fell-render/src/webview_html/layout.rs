@@ -1146,8 +1146,10 @@ fn display_may_reveal(value: &str) -> Option<bool> {
         parser.look_for_var_or_env_functions();
         while let Ok(token) = parser.next() {
             if let Token::Function(name) = token
-                && (matches!(name.as_ref(), "attr" | "if" | "inherit" | "random-item")
-                    || name.starts_with("--"))
+                && (name.starts_with("--")
+                    || ["attr", "if", "inherit", "random-item"]
+                        .iter()
+                        .any(|function| name.eq_ignore_ascii_case(function)))
             {
                 return Some(true);
             }
