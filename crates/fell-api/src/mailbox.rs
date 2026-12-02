@@ -1,5 +1,6 @@
 //! Account-scoped mailbox lists and sidebar data.
 
+use crate::reader::{BodiesRequest, BodyRead, ThreadReadRequest, ThreadView};
 use crate::{
     AccountId, ApiError, AtState, FolderId, LabelId, Page, PageAnchor, PageWindow, ThreadId,
 };
@@ -32,6 +33,12 @@ pub trait Mailbox {
     /// Read one account's contribution to a merged inbox window. The
     /// client combines the available accounts' slices in list order.
     fn inbox_slice(&self, request: InboxSliceRequest) -> Result<AtState<InboxSlice>, ApiError>;
+
+    /// Read a conversation and any eligible prefetched text from the same snapshot.
+    fn read_thread(&self, request: ThreadReadRequest) -> Result<AtState<ThreadView>, ApiError>;
+
+    /// Read the stored text parts at the requested revisions, in request order.
+    fn read_bodies(&self, request: BodiesRequest) -> Result<AtState<Vec<BodyRead>>, ApiError>;
 }
 
 /// The list a client is browsing.

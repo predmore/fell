@@ -7,9 +7,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blobs;
 mod error;
 pub mod mailbox;
+pub mod reader;
 
+pub use blobs::Blobs;
 pub use error::{ApiError, ErrorCode};
 pub use mailbox::Mailbox;
 
@@ -64,6 +67,14 @@ opaque_id!(
 opaque_id!(
     /// A message part, scoped to the message that owns it.
     PartId
+);
+opaque_id!(
+    /// Validator for opening a previously selected part.
+    PartMetadataVersion
+);
+opaque_id!(
+    /// Validator for the decoded bytes of a part.
+    PartRevision
 );
 opaque_id!(
     /// Stored content that can be read in bounded chunks.
