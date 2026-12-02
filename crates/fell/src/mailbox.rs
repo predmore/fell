@@ -988,7 +988,10 @@ fn load_split() -> f32 {
     ui_settings()
         .as_deref()
         .and_then(|text| ui_value(text, "split")?.parse::<f32>().ok())
-        .map_or(0.38, |split| split.clamp(0.22, 0.52))
+        .map_or(
+            f32::from(crate::settings::DEFAULT_SPLIT_THOUSANDTHS) / 1000.0,
+            |split| split.clamp(0.22, 0.52),
+        )
 }
 
 /// At most ten seconds, so a typo cannot leave mail unread for good.
