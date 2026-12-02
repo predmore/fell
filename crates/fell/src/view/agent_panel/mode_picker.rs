@@ -45,6 +45,9 @@ impl Inbox {
             return;
         }
         let Some(session) = self.session.agent_panel.mode_session() else {
+            self.session.show_toast("No agent modes available", false);
+            self.expire_action_notice(cx);
+            cx.notify();
             return;
         };
         let picker = Picker::new(session);
@@ -196,14 +199,20 @@ impl Inbox {
                                     .px(px(6.))
                                     .text_color(rgb(warning))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |inbox, _, _, cx| {
-                                        if inbox.agent.mode_picker.as_ref().is_some_and(|picker| {
-                                            picker.confirm.as_ref() == Some(&id)
-                                        }) {
-                                            inbox.commit_agent_mode(id.clone(), true);
-                                            cx.notify();
-                                        }
-                                    }))
+                                    .on_click(cx.listener(
+                                        move |inbox, event: &gpui::ClickEvent, _, cx| {
+                                            // A double-click on the choice can land its second
+                                            // click on the newly revealed confirmation.
+                                            if event.click_count() == 1
+                                                && inbox.agent.mode_picker.as_ref().is_some_and(
+                                                    |picker| picker.confirm.as_ref() == Some(&id),
+                                                )
+                                            {
+                                                inbox.commit_agent_mode(id.clone(), true);
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
                                     .child("Switch mode · y"),
                             ),
                     )
