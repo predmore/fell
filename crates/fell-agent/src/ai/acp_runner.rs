@@ -80,11 +80,11 @@ where
             check_active(&task, deadline)?;
             Ok(output)
         });
-        let stopped = host.shutdown_and_wait(SHUTDOWN_WAIT);
-        let answer = answer?;
-        if !stopped {
+        // The worker still owns signal escalation and reaping if this wait expires.
+        if !host.shutdown_and_wait(SHUTDOWN_WAIT) {
             return Err(AiError::RunnerFailed);
         }
+        let answer = answer?;
         if task.cancel.is_cancelled() {
             return Err(AiError::Cancelled);
         }

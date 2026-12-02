@@ -154,9 +154,11 @@ policy decision before launch. It starts a fresh session in a private folder
 and sends one prompt. The prompt starts with the untrusted-mail rules and
 includes the output schema. A permission request during the turn cancels the
 request and ends the task with an error. The ACP worker checks the latest mode
-reported for the session before sending the prompt. It refuses a mode it
-recognizes as skipping permission requests. The runner closes the session
-when the task finishes, times out or is cancelled.
+reported for the session before sending the prompt. It refuses a recognized
+permission-skipping mode in either the session response or the latest startup
+update. The runner closes the session when the task finishes, times out or is
+cancelled. If the cleanup wait expires, the task returns an error and the
+worker continues cleanup.
 
 The runner accepts a single JSON value in the harness's answer. It checks the
 byte limit and validates against the schema before and after removing control

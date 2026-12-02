@@ -33,7 +33,7 @@ struct Script {
     list_auth_method: bool,
     new_error: bool,
     bypass_permissions: bool,
-    bypass_during_new: bool,
+    startup_mode: Option<StartupMode>,
     standard_prompt: bool,
     wait_for_initialize: bool,
     wait_for_new: bool,
@@ -44,6 +44,13 @@ struct Script {
     term_notice: Option<PathBuf>,
     detached_pid: Option<PathBuf>,
     turns: Vec<Vec<Action>>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StartupMode {
+    Read,
+    Permissive,
 }
 
 #[derive(Deserialize)]
@@ -457,15 +464,17 @@ async fn serve(script: Script, report: Arc<Report>, script_path: &Path) -> sdk::
                     wire::SessionMode::new("read", "Read"),
                     wire::SessionMode::new("plan", "Plan"),
                 ];
-                if script.bypass_permissions || script.bypass_during_new {
+                if script.bypass_permissions || script.startup_mode.is_some() {
                     modes.push(wire::SessionMode::new("permissive", "Bypass permissions"));
                 }
-                if script.bypass_during_new {
+                if let Some(startup_mode) = script.startup_mode {
+                    let id = match startup_mode {
+                        StartupMode::Read => "read",
+                        StartupMode::Permissive => "permissive",
+                    };
                     cx.send_notification(wire::SessionNotification::new(
                         SESSION_ID,
-                        wire::SessionUpdate::CurrentModeUpdate(wire::CurrentModeUpdate::new(
-                            "permissive",
-                        )),
+                        wire::SessionUpdate::CurrentModeUpdate(wire::CurrentModeUpdate::new(id)),
                     ))?;
                 }
                 let current_mode = if script.bypass_permissions {

@@ -372,14 +372,21 @@ fn headless_task_refuses_permission_bypass_before_prompting() {
         "headless_task_refuses_permission_bypass_before_prompting",
         true,
         |root| {
-            for flag in ["bypass_permissions", "bypass_during_new"] {
-                let case_dir = root.join(flag);
+            for (name, new_session) in [
+                ("bypass-response", json!({"bypass_permissions": true})),
+                ("bypass-update", json!({"startup_mode": "permissive"})),
+                (
+                    "conflicting-update",
+                    json!({"startup_mode": "read", "bypass_permissions": true}),
+                ),
+            ] {
+                let case_dir = root.join(name);
                 fs::create_dir(&case_dir).unwrap();
-                let fixture = Fixture::new(&case_dir, json!({(flag): true}));
+                let fixture = Fixture::new(&case_dir, new_session);
                 assert_eq!(
                     ai_runner(&fixture).run(ai_task()),
                     Err(AiError::UnsafeHarnessMode),
-                    "{flag}"
+                    "{name}"
                 );
                 assert_eq!(fixture.records("new").len(), 1);
                 assert!(fixture.records("prompt").is_empty());

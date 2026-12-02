@@ -556,12 +556,21 @@ pub(crate) async fn connect(
                             .filter(|mode| mode.skips_prompts())
                             .map(|mode| mode.id.clone())
                             .collect();
-                        if let Some((_, mode)) = std::mem::take(&mut shared.starting_modes)
+                        let startup_mode = std::mem::take(&mut shared.starting_modes)
                             .into_iter()
                             .find(|(id, _)| id == &session.session_id)
+                            .map(|(_, mode)| mode);
+                        if current_mode
+                            .iter()
+                            .chain(startup_mode.iter())
+                            .any(|mode| mode.skips_prompts(&shared.bypass_modes))
                         {
-                            current_mode = Some(mode);
+                            state
+                                .events
+                                .send_terminal(HostEvent::Error(HostError::TaskPermissionMode));
+                            return Ok(ConnectionOutcome::Closed);
                         }
+                        current_mode = startup_mode.or(current_mode);
                     }
                     shared.session_id = Some(session.session_id.clone());
                     shared.current_mode = current_mode.clone();
