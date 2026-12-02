@@ -169,6 +169,7 @@ impl LinkPreview {
 pub(crate) struct Placement {
     pub line: Cell<(f32, f32)>,
     pub visible: Cell<bool>,
+    pub group: Option<gpui::SharedString>,
     pub target: Option<Arc<str>>,
     pub preview: Option<LinkPreview>,
     pub wide: RefCell<Option<WidePlacement>>,
@@ -337,10 +338,13 @@ pub(crate) fn hover(window: &mut Window, cx: &mut App, handle: &FocusHandle, hov
     }
 }
 
-pub(crate) fn clicked(window: &mut Window, cx: &mut App) {
+pub(crate) fn clicked(window: &mut Window, cx: &mut App, handle: &FocusHandle) {
     if let Some(inbox) = super::accounts::active_inbox(window, cx) {
         inbox.update(cx, |inbox, cx| {
-            if inbox.session.pane == Pane::List {
+            if let Some(item) = inbox.agent_link_item(handle) {
+                inbox.focus_agent_reply(item);
+                cx.notify();
+            } else if inbox.session.pane == Pane::List {
                 inbox.focus_message(inbox.session.message_cursor);
                 cx.notify();
             }
@@ -359,6 +363,52 @@ pub(crate) fn notice(window: &mut Window, cx: &mut App, text: &'static str, aler
 }
 
 impl Inbox {
+    pub(super) fn agent_link_item(&self, handle: &FocusHandle) -> Option<usize> {
+        let place = self.reader_links.placement(handle)?;
+        super::agent_panel::reply_group_item(place.group.as_deref()?)
+    }
+
+    pub(super) fn focus_agent_link(
+        &mut self,
+        item: usize,
+        backward: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> bool {
+        self.reader_links.clear_hover();
+        let original = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let mut first = None;
+        loop {
+            if backward {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            let Some(handle) = window.focused(cx) else {
+                break;
+            };
+            if first.as_ref() == Some(&handle) {
+                break;
+            }
+            if self.agent_link_item(&handle) == Some(item)
+                && let Some(place) = self.reader_links.placement(&handle)
+            {
+                let (top, bottom) = place.line.get();
+                self.reveal_agent_line(
+                    gpui::Bounds {
+                        origin: gpui::point(self.agent_viewport().left(), gpui::px(top)),
+                        size: gpui::size(gpui::px(0.), gpui::px(bottom - top)),
+                    },
+                    gpui::px(0.),
+                );
+                return true;
+            }
+            first.get_or_insert(handle);
+        }
+        window.focus(&original);
+        false
+    }
+
     pub(super) fn remember_focused_link(&mut self, window: &Window, cx: &App) {
         // The first key of a chord or palette command gives focus back to
         // the inbox. Keep the destination from before that handoff.

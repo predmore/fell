@@ -82,8 +82,16 @@ impl Inbox {
 
     /// Put the selected text on the clipboard and the primary selection.
     pub(super) fn copy_reader_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        self.reader_selection.close_menu();
-        let Some(text) = self.reader_selection.text() else {
+        self.copy_selection(&self.reader_selection.clone(), cx)
+    }
+
+    fn copy_selection(
+        &mut self,
+        selection: &crate::render::ReaderSelection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        selection.close_menu();
+        let Some(text) = selection.text() else {
             return false;
         };
         self.copy_reader_text(text, cx);
@@ -817,12 +825,13 @@ impl Inbox {
     /// to copy, and `Esc` or `Ctrl-[` to leave. Reply keys, the leader, the
     /// palette and paging keep working; anything else is held so a stray
     /// key cannot act on the conversation.
-    fn reader_visual_key(
+    pub(super) fn reader_visual_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let selection = self.visual_key_selection().clone();
         // A prefix waits for one more key; any key completes or drops it.
         let pending = std::mem::take(&mut self.visual_pending);
         let stroke = &event.keystroke;
@@ -886,7 +895,7 @@ impl Inbox {
                 keymap::match_seq(&self.session.keymap, &[KeyId::Ctrl('w'), key])
             {
                 // The mouse has the selection until it lets go.
-                if self.reader_selection.pressed() {
+                if selection.pressed() {
                     cx.notify();
                     return true;
                 }
@@ -913,7 +922,7 @@ impl Inbox {
                 .filter(|_| key != self.session.keymap.leader);
             if let Some(object) = object {
                 let count = std::mem::take(&mut self.visual_count).max(1);
-                if let Some(line) = self.reader_selection.visual_object(object, around, count) {
+                if let Some(line) = selection.visual_object(object, around, count) {
                     self.reveal_reader_line(line);
                 }
                 cx.notify();
@@ -958,7 +967,7 @@ impl Inbox {
                     None
                 }
                 KeyId::Escape => {
-                    self.reader_selection.end_visual();
+                    selection.end_visual();
                     None
                 }
                 // Another `g` sequence does nothing, as in Vim.
@@ -992,7 +1001,7 @@ impl Inbox {
         // The mouse has the selection until it lets go: no prefix waits,
         // and `Ctrl-w` starts no chord the next key would finish.
         if let Some(prefix) = prefix {
-            if !self.reader_selection.pressed() {
+            if !selection.pressed() {
                 // A count before `Ctrl-w` picks no pane here: it goes.
                 if prefix == VisualPending::Window {
                     self.visual_count = 0;
@@ -1013,9 +1022,8 @@ impl Inbox {
                 'M' => SelectionOnScreen::Middle,
                 _ => SelectionOnScreen::Bottom,
             };
-            let viewport = self.conv_scroll.bounds();
-            self.reader_selection
-                .visual_on_screen(place, count, viewport);
+            let viewport = self.visual_viewport();
+            selection.visual_on_screen(place, count, viewport);
             cx.notify();
             return true;
         }
@@ -1024,9 +1032,9 @@ impl Inbox {
         if let KeyId::Ctrl(half @ ('d' | 'u')) = key {
             self.visual_count = 0;
             let pages = count.min(MAX_VISUAL_PAGES) as f32;
-            let half_page = self.conv_scroll.bounds().size.height / 2. * pages;
+            let half_page = self.visual_viewport().size.height / 2. * pages;
             let distance = if half == 'd' { half_page } else { -half_page };
-            if let Some((before, after)) = self.reader_selection.visual_page(distance, window) {
+            if let Some((before, after)) = selection.visual_page(distance, window) {
                 self.scroll_reader_with_head(after.top() - before.top(), after);
             }
             cx.notify();
@@ -1038,7 +1046,24 @@ impl Inbox {
         // default `startofline` puts it.
         if let KeyId::Ctrl(page @ ('f' | 'b')) = key {
             self.visual_count = 0;
-            self.page_visual(page == 'f', count.min(MAX_VISUAL_PAGES));
+            let pages = count.min(MAX_VISUAL_PAGES);
+            if self.using_agent_visual() {
+                let Some(head) = selection.head_line() else {
+                    return true;
+                };
+                let height = self.agent_viewport().size.height;
+                let page_height = (height - 2. * head.size.height).max(height / 2.);
+                let distance = if page == 'f' {
+                    page_height
+                } else {
+                    -page_height
+                } * pages as f32;
+                if let Some((_, line)) = selection.visual_page(distance, window) {
+                    self.reveal_agent_line(line, distance);
+                }
+            } else {
+                self.page_visual(page == 'f', pages);
+            }
             cx.notify();
             return true;
         }
@@ -1091,39 +1116,38 @@ impl Inbox {
         }
         match key {
             // The mouse has the selection until it lets go.
-            KeyId::Char('y' | 'Y') if self.reader_selection.pressed() => {}
+            KeyId::Char('y' | 'Y') if selection.pressed() => {}
             // In a block, `Y` copies the block too, as Vim 9.1's does.
             KeyId::Char('y') | KeyId::Char('Y')
-                if key == KeyId::Char('y')
-                    || self.reader_selection.visual() == Some(VisualKind::Block) =>
+                if key == KeyId::Char('y') || selection.visual() == Some(VisualKind::Block) =>
             {
-                self.reader_selection.refresh_block(window);
-                self.copy_reader_selection(cx);
-                self.reader_selection.end_visual_yanked();
+                selection.refresh_block(window);
+                self.copy_selection(&selection, cx);
+                selection.end_visual_yanked();
             }
             // `Y` copies the selection's whole lines, as Vim's does.
             KeyId::Char('Y') => {
-                let before = self.reader_selection.visual_snapshot();
-                self.reader_selection.set_visual_kind(VisualKind::Line);
-                self.copy_reader_selection(cx);
-                self.reader_selection.end_visual_yanked();
+                let before = selection.visual_snapshot();
+                selection.set_visual_kind(VisualKind::Line);
+                self.copy_selection(&selection, cx);
+                selection.end_visual_yanked();
                 // `gv` brings back the selection as it was, as in Vim.
                 if let Some(before) = before {
-                    self.reader_selection.set_last_visual(before);
+                    selection.set_last_visual(before);
                 }
             }
-            KeyId::Escape => self.reader_selection.end_visual(),
-            KeyId::Char('v') => match self.reader_selection.visual() {
-                Some(VisualKind::Char) => self.reader_selection.end_visual(),
-                _ => self.reader_selection.set_visual_kind(VisualKind::Char),
+            KeyId::Escape => selection.end_visual(),
+            KeyId::Char('v') => match selection.visual() {
+                Some(VisualKind::Char) => selection.end_visual(),
+                _ => selection.set_visual_kind(VisualKind::Char),
             },
-            KeyId::Char('V') => match self.reader_selection.visual() {
-                Some(VisualKind::Line) => self.reader_selection.end_visual(),
-                _ => self.reader_selection.set_visual_kind(VisualKind::Line),
+            KeyId::Char('V') => match selection.visual() {
+                Some(VisualKind::Line) => selection.end_visual(),
+                _ => selection.set_visual_kind(VisualKind::Line),
             },
-            KeyId::Ctrl('v') => match self.reader_selection.visual() {
-                Some(VisualKind::Block) => self.reader_selection.end_visual(),
-                _ => self.reader_selection.set_visual_kind(VisualKind::Block),
+            KeyId::Ctrl('v') => match selection.visual() {
+                Some(VisualKind::Block) => selection.end_visual(),
+                _ => selection.set_visual_kind(VisualKind::Block),
             },
             // Replies, the palette, the leader and paging act as usual.
             KeyId::Char('r' | 'R' | ':')
@@ -1215,7 +1239,10 @@ impl Inbox {
 
     /// Move the visual head and glide its line into view.
     fn visual_motion(&mut self, motion: Move, count: usize, window: &mut Window) {
-        if let Some(line) = self.reader_selection.visual_move(motion, count, window) {
+        if let Some(line) = self
+            .visual_key_selection()
+            .visual_move(motion, count, window)
+        {
             self.reveal_reader_line(line);
         }
     }
@@ -1224,7 +1251,7 @@ impl Inbox {
     /// too when both fit.
     fn visual_to_message_start(&mut self, window: &mut Window) {
         let Some(line) = self
-            .reader_selection
+            .visual_key_selection()
             .visual_move(Move::MessageStart, 1, window)
         else {
             return;
@@ -1245,30 +1272,52 @@ impl Inbox {
     /// `gv` in visual mode: swap with the selection visual mode last left.
     fn reselect_in_visual(&mut self, cx: &mut Context<Self>) {
         // The mouse has the selection until it lets go.
-        if self.reader_selection.pressed() {
+        let selection = self.visual_key_selection().clone();
+        if selection.pressed() {
             return;
         }
-        let Some(group) = self.reader_selection.group() else {
+        let Some(group) = selection.group() else {
             return;
         };
-        let viewport = self.conv_scroll.bounds();
-        if !self
-            .reader_selection
-            .start_visual_as(group.as_ref(), viewport, VisualStart::Reselect)
-        {
+        let viewport = self.visual_viewport();
+        if !selection.start_visual_as(group.as_ref(), viewport, VisualStart::Reselect) {
             let toast = self.visual_miss_toast(VisualStart::Reselect);
             self.session.set_toast(toast);
             self.expire_action_notice(cx);
             return;
         }
-        if let Some(line) = self.reader_selection.head_line() {
+        if let Some(line) = selection.head_line() {
             self.reveal_reader_line(line);
+        }
+    }
+
+    fn using_agent_visual(&self) -> bool {
+        self.session.agent_focused && self.agent.selection.visual().is_some()
+    }
+
+    fn visual_key_selection(&self) -> &crate::render::ReaderSelection {
+        if self.using_agent_visual() {
+            &self.agent.selection
+        } else {
+            &self.reader_selection
+        }
+    }
+
+    fn visual_viewport(&self) -> gpui::Bounds<gpui::Pixels> {
+        if self.using_agent_visual() {
+            self.agent_viewport()
+        } else {
+            self.conv_scroll.bounds()
         }
     }
 
     /// Scroll the conversation by `moved`, as far as the head moved, then
     /// enough more to keep its line, `line` before the scroll, in view.
     fn scroll_reader_with_head(&mut self, moved: gpui::Pixels, line: gpui::Bounds<gpui::Pixels>) {
+        if self.using_agent_visual() {
+            self.reveal_agent_line(line, moved);
+            return;
+        }
         // The keys move the reader now: a held message landing lets go, as
         // it does when the reader pages.
         if self.reader_selection.head_is_pinned() {
@@ -1310,6 +1359,10 @@ impl Inbox {
         line: gpui::Bounds<gpui::Pixels>,
         card_top: Option<gpui::Pixels>,
     ) {
+        if self.using_agent_visual() {
+            self.reveal_agent_line(line, px(0.));
+            return;
+        }
         let pinned = self.reader_selection.head_is_pinned();
         if pinned && card_top.is_none() {
             return;

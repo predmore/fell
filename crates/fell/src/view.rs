@@ -7167,6 +7167,7 @@ impl Render for Inbox {
         let previous_reading = self.motion.reading_target();
         self.frame_now = now;
         self.reader_selection.frame_started();
+        self.agent.selection.frame_started();
         let window_width = f32::from(window.viewport_size().width);
         // The agent panel takes its slot first; the mail panes lay out in
         // what's left, as in a narrower window.
@@ -7829,8 +7830,12 @@ impl Render for Inbox {
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
         // A start waiting for its text says so at once, as Vim shows
         // `-- VISUAL --` on `v`: the keys typed meanwhile are held for it.
-        status_labels.reader_visual = self
-            .reader_selection
+        let selection = if self.session.agent_focused {
+            &self.agent.selection
+        } else {
+            &self.reader_selection
+        };
+        status_labels.reader_visual = selection
             .visual()
             .map(crate::render::VisualKind::label)
             .or_else(|| {
@@ -7863,7 +7868,8 @@ impl Render for Inbox {
         self.update_link_focus(refreshing_body && self.body_refresh.is_empty(), window, cx);
         let (link_preview, link_fading) = self.reader_links.frame(
             &self.focus,
-            panes.1 && preview_current && self.session.overlay == Overlay::None,
+            ((panes.1 && preview_current) || self.session.agent_focused)
+                && self.session.overlay == Overlay::None,
             self.motion.motion,
             now,
             window,
@@ -8231,6 +8237,9 @@ impl Render for Inbox {
         // A press in the reader can end on a frame that draws no reader.
         .child(crate::render::selection_release(
             self.reader_selection.clone(),
+        ))
+        .child(crate::render::selection_release(
+            self.agent.selection.clone(),
         ))
         .when(frames.is_some() || frame_sample.is_some(), |root| {
             if let Some(frames) = &frames {
