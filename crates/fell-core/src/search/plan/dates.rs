@@ -1,4 +1,4 @@
-use jiff::civil::Date;
+use jiff::civil::{Date, Time};
 use jiff::fmt::temporal::DateTimePrinter;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{ToSpan, Zoned};
@@ -62,10 +62,17 @@ fn date_error(_: jiff::Error) -> Error {
 
 fn boundary(date: Date, zone: &TimeZone) -> std::result::Result<String, jiff::Error> {
     let time = date.to_zoned(zone.clone())?;
-    if time.offset() == Offset::UTC && time.date() == date && time.hour() == 0 {
+    let offset = time.offset();
+    if offset == Offset::UTC && time.date() == date && time.time() == Time::midnight() {
         return Ok(date.to_string());
     }
-    Ok(DateTimePrinter::new().timestamp_with_offset_to_string(&time.timestamp(), time.offset()))
+    // Jiff's ISO timestamp formatter rounds non-minute offsets. Use UTC
+    // when the local offset can't be printed without changing the instant.
+    let timestamp = time.timestamp();
+    if offset.seconds() % 60 != 0 {
+        return Ok(timestamp.to_string());
+    }
+    Ok(DateTimePrinter::new().timestamp_with_offset_to_string(&timestamp, offset))
 }
 
 // All ranges are inclusive at the start and exclusive at the end, matching
@@ -223,6 +230,21 @@ mod tests {
             assert_eq!(plan.to_string(), expected);
             assert_eq!(plan.interpret_dates(&now).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn a_historical_offset_keeps_the_exact_instant() {
+        let offset = Offset::from_seconds(5 * 3600 + 41 * 60 + 16).unwrap();
+        let date = Date::new(1900, 1, 1).unwrap();
+        let rendered = boundary(date, &offset.to_time_zone()).unwrap();
+        assert_eq!(rendered, "1899-12-31T18:18:44Z");
+        assert_eq!(
+            crate::search::parse_date_bound(&rendered).unwrap(),
+            date.to_zoned(offset.to_time_zone())
+                .unwrap()
+                .timestamp()
+                .as_second()
+        );
     }
 
     #[test]
