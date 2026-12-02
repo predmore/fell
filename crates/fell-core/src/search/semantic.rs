@@ -255,7 +255,14 @@ impl Loaded {
                     .index
                     .as_ref()
                     .is_some_and(|index| match &index.source {
-                        VectorSource::Legacy(_) => index.account_slot(account.as_str()).is_some(),
+                        VectorSource::Legacy(_) => {
+                            // Legacy shares one matrix across accounts. Keep
+                            // it warm while another account still has rows.
+                            index.account_slot(account.as_str()).is_some_and(|slot| {
+                                let owned = index.rows[slot].len();
+                                owned > 0 && owned == index.len()
+                            })
+                        }
                         VectorSource::Keyed(_, owner) => owner == account,
                     })
                 {
@@ -778,6 +785,7 @@ mod tests {
             VectorSource::Legacy(crate::BodyEmbedder::id(&model)),
             VectorSource::Keyed(1, account.clone()),
         ] {
+            let legacy = matches!(source, VectorSource::Legacy(_));
             let mut matrix = index(2);
             matrix.source = source;
             matrix.upsert(account.as_str(), "m@test", &blob(&[1.0, 0.0]));
@@ -788,6 +796,25 @@ mod tests {
 
             assert!(loaded.index_for(&conn, &other, remote()).unwrap().is_none());
             assert_eq!(loaded.index.as_ref().unwrap().len(), 1);
+            if legacy {
+                loaded.index.as_mut().unwrap().upsert(
+                    other.as_str(),
+                    "other@test",
+                    &blob(&[1.0, 0.0]),
+                );
+                assert!(
+                    loaded
+                        .index_for(&conn, &other, SearchSelection::Off)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(loaded.index.as_ref().unwrap().len(), 2);
+                loaded
+                    .index
+                    .as_mut()
+                    .unwrap()
+                    .remove(other.as_str(), "other@test");
+            }
             assert!(
                 loaded
                     .index_for(&conn, &account, remote())
