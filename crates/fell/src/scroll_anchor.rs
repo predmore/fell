@@ -402,10 +402,124 @@ pub(super) struct NativeBodyPosition {
 type ImageLayout = (Option<Weak<crate::render::RemotePictures>>, f32);
 type NativeElementPath = smallvec::SmallVec<[usize; 4]>;
 type ParagraphSlots = Rc<RefCell<Vec<(u64, LayoutSlot)>>>;
+type NativeSlots = Rc<RefCell<NativeProbeSlots>>;
+type ElementSlot = (NativeElementPath, LayoutSlot);
+
+#[derive(Default)]
+struct NativeProbeSlots {
+    elements: Vec<ElementSlot>,
+    table_cells: Vec<ElementSlot>,
+    tables: Vec<(usize, NativeTableProbes)>,
+}
+
+#[derive(Default)]
+pub(super) struct NativeTableGeometry {
+    elements: Vec<NativeElementBounds>,
+    table_cells: Vec<NativeElementBounds>,
+}
+
+/// A table contributes either fresh layout slots or its saved geometry
+/// relative to the first painted row.
+#[derive(Clone)]
+pub(super) struct NativeTableProbes {
+    slots: NativeSlots,
+    projected: Rc<RefCell<Option<ProjectedTable>>>,
+    pub path: NativeTablePath,
+}
+
+struct ProjectedTable {
+    origin: LayoutId,
+    geometry: Rc<NativeTableGeometry>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct NativeTablePath {
+    parent: NativeElementPath,
+    first: usize,
+}
+
+impl NativeTableProbes {
+    pub fn section(&self) -> NativeElementProbes<'_> {
+        NativeElementProbes {
+            slots: &self.slots,
+            revoke_paragraphs: None,
+            parent: self.path.parent.clone(),
+            first: self.path.first,
+        }
+    }
+
+    pub fn capture(&self, top: Pixels, window: &mut Window) -> Rc<NativeTableGeometry> {
+        let mut geometry = NativeTableGeometry::default();
+        self.slots.borrow().collect(-top, window, &mut geometry);
+        Rc::new(geometry)
+    }
+
+    pub fn project(&self, origin: LayoutId, geometry: Rc<NativeTableGeometry>) {
+        *self.projected.borrow_mut() = Some(ProjectedTable { origin, geometry });
+    }
+
+    fn collect(&self, offset: Pixels, window: &mut Window, out: &mut NativeTableGeometry) {
+        if let Some(ProjectedTable { origin, geometry }) = self.projected.borrow().as_ref() {
+            let top = offset + window.layout_bounds(*origin).top();
+            let shifted =
+                |(path, start, end): &NativeElementBounds| (path.clone(), top + *start, top + *end);
+            out.elements.extend(geometry.elements.iter().map(shifted));
+            out.table_cells
+                .extend(geometry.table_cells.iter().map(shifted));
+        } else {
+            self.slots.borrow().collect(offset, window, out);
+        }
+    }
+
+    fn has_cells(&self) -> bool {
+        self.projected.borrow().as_ref().map_or_else(
+            || self.slots.borrow().has_cells(),
+            |table| !table.geometry.table_cells.is_empty(),
+        )
+    }
+}
+
+impl NativeProbeSlots {
+    fn collect(&self, offset: Pixels, window: &mut Window, out: &mut NativeTableGeometry) {
+        fn measure(
+            entries: &[ElementSlot],
+            offset: Pixels,
+            window: &mut Window,
+            out: &mut Vec<NativeElementBounds>,
+        ) {
+            out.extend(entries.iter().filter_map(|(path, slot)| {
+                let bounds = window.layout_bounds(slot.get()?);
+                Some((
+                    path.clone(),
+                    offset + bounds.top(),
+                    offset + bounds.bottom(),
+                ))
+            }));
+        }
+
+        let mut next = 0;
+        for (at, table) in &self.tables {
+            // Descendants must precede their parent when learning a column.
+            measure(&self.elements[next..*at], offset, window, &mut out.elements);
+            table.collect(offset, window, out);
+            next = *at;
+        }
+        measure(&self.elements[next..], offset, window, &mut out.elements);
+        measure(&self.table_cells, offset, window, &mut out.table_cells);
+    }
+
+    fn has_cells(&self) -> bool {
+        self.table_cells
+            .iter()
+            .any(|(_, slot)| slot.get().is_some())
+            || self.tables.iter().any(|(_, table)| table.has_cells())
+    }
+}
 
 /// A path to the native elements in this part of the document.
 pub(super) struct NativeElementProbes<'a> {
-    body: &'a NativeBodyProbes,
+    slots: &'a NativeSlots,
+    revoke_paragraphs: Option<&'a ParagraphSlots>,
     parent: NativeElementPath,
     first: usize,
 }
@@ -419,7 +533,8 @@ impl NativeElementProbes<'_> {
 
     pub fn offset(&self, count: usize) -> Self {
         Self {
-            body: self.body,
+            slots: self.slots,
+            revoke_paragraphs: self.revoke_paragraphs,
             parent: self.parent.clone(),
             first: self.first + count,
         }
@@ -427,7 +542,8 @@ impl NativeElementProbes<'_> {
 
     pub fn child(&self, index: usize) -> Self {
         Self {
-            body: self.body,
+            slots: self.slots,
+            revoke_paragraphs: self.revoke_paragraphs,
             parent: self.key(index),
             first: 0,
         }
@@ -440,7 +556,7 @@ impl NativeElementProbes<'_> {
         inner: AnyElement,
     ) -> AnyElement {
         let slot = LayoutSlot::default();
-        if let Some(text) = &self.body.revoke_paragraphs
+        if let Some(text) = self.revoke_paragraphs
             && let Some(
                 block @ (fell_render::Block::Paragraph { .. } | fell_render::Block::Heading { .. }),
             ) = block
@@ -450,20 +566,39 @@ impl NativeElementProbes<'_> {
         {
             text.borrow_mut().push((key, slot.clone()));
         }
-        self.body
-            .elements
+        self.slots
             .borrow_mut()
+            .elements
             .push((self.key(index), slot.clone()));
         LayoutProbe { inner, slot }.into_any_element()
     }
 
     pub fn table_cell_slot(&self) -> LayoutSlot {
         let slot = LayoutSlot::default();
-        self.body
-            .table_cells
+        self.slots
             .borrow_mut()
+            .table_cells
             .push((self.parent.clone(), slot.clone()));
         slot
+    }
+
+    pub fn cached_table(&self) -> Option<NativeTableProbes> {
+        // Paragraph matching needs the freshly laid out revoke snapshot.
+        if self.revoke_paragraphs.is_some() {
+            return None;
+        }
+        let table = NativeTableProbes {
+            slots: Rc::default(),
+            projected: Rc::default(),
+            path: NativeTablePath {
+                parent: self.parent.clone(),
+                first: self.first,
+            },
+        };
+        let mut slots = self.slots.borrow_mut();
+        let at = slots.elements.len();
+        slots.tables.push((at, table.clone()));
+        Some(table)
     }
 }
 
@@ -566,8 +701,7 @@ pub(super) struct NativeBodyProbes {
     previous: NativeBodyPosition,
     pub body: LayoutSlot,
     pub root: LayoutSlot,
-    elements: Rc<RefCell<Vec<(NativeElementPath, LayoutSlot)>>>,
-    table_cells: Rc<RefCell<Vec<(NativeElementPath, LayoutSlot)>>>,
+    slots: NativeSlots,
     images: ImageLayout,
     keep: bool,
     revoked: Option<RevokeScroll>,
@@ -600,8 +734,7 @@ impl NativeBodyPosition {
             previous: self.clone(),
             body: LayoutSlot::default(),
             root: LayoutSlot::default(),
-            elements: Rc::default(),
-            table_cells: Rc::default(),
+            slots: Rc::default(),
             images,
             keep,
             revoked: None,
@@ -615,6 +748,15 @@ impl NativeBodyPosition {
 }
 
 impl NativeBodyProbes {
+    #[cfg(test)]
+    pub(super) fn projected_table(&self) -> bool {
+        self.slots
+            .borrow()
+            .tables
+            .iter()
+            .any(|(_, table)| table.projected.borrow().is_some())
+    }
+
     pub fn with_revocation(mut self, revoked: Option<RevokeScroll>) -> Self {
         self.revoke_paragraphs = revoked.as_ref().map(|_| Rc::default());
         self.revoked = revoked;
@@ -623,7 +765,8 @@ impl NativeBodyProbes {
 
     pub fn section(&self, first: usize) -> NativeElementProbes<'_> {
         NativeElementProbes {
-            body: self,
+            slots: &self.slots,
+            revoke_paragraphs: self.revoke_paragraphs.as_ref(),
             parent: NativeElementPath::new(),
             first,
         }
@@ -645,22 +788,14 @@ impl NativeBodyProbes {
         // An arriving native renderer is laid out as a separate root. Its
         // blocks are mounted at the body slot's origin when it paints.
         let origin = body_top - root.top();
-        let mut measure = |probes: &RefCell<Vec<(NativeElementPath, LayoutSlot)>>| {
-            probes
-                .borrow()
-                .iter()
-                .filter_map(|(index, slot)| {
-                    let block = window.layout_bounds(slot.get()?);
-                    Some((index.clone(), block.top() + origin, block.bottom() + origin))
-                })
-                .collect()
-        };
+        let mut geometry = NativeTableGeometry::default();
+        self.slots.borrow().collect(origin, window, &mut geometry);
         let layout = NativeBodyLayout {
             images: self.images.clone(),
             width: view.size.width,
             body: (body_top, body.bottom() - view.top()),
-            elements: measure(&self.elements),
-            table_cells: measure(&self.table_cells),
+            elements: geometry.elements,
+            table_cells: geometry.table_cells,
         };
         let revoked = self
             .revoked
@@ -1467,12 +1602,10 @@ impl gpui::Element for LandingHold {
         let mut settle_columns = None;
         if let Some(bodies) = &self.bodies {
             let keep = bodies.keep_position && self.continuation.is_none();
-            let has_grid_cells = bodies.native.iter().any(|body| {
-                body.table_cells
-                    .borrow()
-                    .iter()
-                    .any(|(_, slot)| slot.get().is_some())
-            });
+            let has_grid_cells = bodies
+                .native
+                .iter()
+                .any(|body| body.slots.borrow().has_cells());
             if has_grid_cells {
                 settle_columns = Some(&bodies.column_settle);
             } else {
