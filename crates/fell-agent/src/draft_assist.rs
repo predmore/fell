@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::ai::{AiCancel, AiError, AiFeature, AiInputId, AiTaskOutput, AiTaskSpec};
 
@@ -179,30 +180,24 @@ impl DraftAssistOutput {
             | '\u{200d}'
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{e0100}'..='\u{e01ef}' => true,
-            // Compose derives direction from the text and its layout.
-            '\u{061c}'
-            | '\u{200e}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => false,
-            // Unicode Default_Ignorable_Code_Point, including tag characters
-            // that can carry text invisible in the editor.
-            '\u{00ad}'
-            | '\u{034f}'
+            // Default-ignorable characters outside the Format category.
+            '\u{034f}'
             | '\u{115f}'..='\u{1160}'
             | '\u{17b4}'..='\u{17b5}'
-            | '\u{180e}'
-            | '\u{200b}'
-            | '\u{2060}'..='\u{2065}'
-            | '\u{206a}'..='\u{206f}'
+            | '\u{2065}'
             | '\u{3164}'
-            | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff0}'..='\u{fff8}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e00ff}'
             | '\u{e01f0}'..='\u{e0fff}' => false,
-            _ if ch.is_control() => false,
+            // Explicit direction controls are stripped for Compose review.
+            _ if matches!(
+                ch.general_category(),
+                GeneralCategory::Control | GeneralCategory::Format
+            ) =>
+            {
+                false
+            }
             _ => {
                 // The Braille blank has no dots and isn't Unicode whitespace.
                 has_visible_text |= !ch.is_whitespace() && ch != '\u{2800}';
@@ -378,5 +373,24 @@ mod tests {
             runner.run(task).and_then(DraftAssistOutput::parse).err(),
             Some(AiError::InvalidOutput)
         );
+    }
+
+    #[test]
+    fn scripted_answers_strip_non_shaping_format_controls() {
+        let controls = "\u{fff9}\u{fffa}\u{fffb}\u{13430}";
+        let runner = ScriptedRunner::new([
+            ScriptedResponse::json(json!({"body": controls})),
+            ScriptedResponse::json(json!({"body": format!("Hello{controls} again")})),
+        ]);
+        let task = spec(DraftAssistTask::Continue { text: "Hi" });
+        assert_eq!(
+            runner
+                .run(task.clone())
+                .and_then(DraftAssistOutput::parse)
+                .err(),
+            Some(AiError::InvalidOutput)
+        );
+        let body = DraftAssistOutput::parse(runner.run(task).unwrap()).unwrap();
+        assert_eq!(body.into_body(), "Hello again");
     }
 }

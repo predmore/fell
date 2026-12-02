@@ -66,7 +66,9 @@ The MCP server is MIT like the rest of the workspace. It speaks stdio only. Agen
 AI task replies use the MIT-licensed `jsonschema` crate. Default features are off, including HTTP and file reference retrieval. Fell resolves schemas offline.
 
 Compose assistance uses the same ACP client. Its prompts and scripted test
-fixtures are part of Fell under MIT. The installed harness provides the model.
+fixtures are part of Fell under MIT. Its output filter uses the same
+`unicode-properties` crate as local embeddings. The installed harness provides
+the model.
 
 ## WebKitGTK stays on the system
 
