@@ -27,7 +27,7 @@ pub trait Mailbox {
     /// without loading sidebar or draft preview data.
     fn folder_page(&self, request: FolderPageRequest) -> Result<AtState<FolderPage>, ApiError>;
 
-    /// Read the selected list, its total unread count and sidebar metadata.
+    /// Read the selected list, its total unread count and requested sidebar metadata.
     /// The service reads the page and the data that describes it together.
     fn folder_view(&self, request: FolderViewRequest) -> Result<AtState<FolderView>, ApiError>;
 
@@ -82,7 +82,20 @@ pub struct FolderViewRequest {
     pub window: PageWindow,
     /// Locate a selected thread that is still in this list.
     pub follow: Option<ThreadId>,
-    pub include_labels: bool,
+    pub sidebar: SidebarRequest,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum SidebarRequest {
+    /// Refresh the list without querying sidebar metadata.
+    Omit,
+    Folders,
+    FoldersAndLabels,
 }
 
 /// A list window with the state the client needs to present it.
@@ -93,7 +106,7 @@ pub struct FolderView {
     /// The requested position when available. A thread already in the
     /// page can also be located using its row anchor.
     pub followed: Option<RowPosition>,
-    pub sidebar: Sidebar,
+    pub sidebar: Option<Sidebar>,
     /// Drafts data is present when viewing the Drafts folder.
     pub drafts: Option<DraftListing>,
 }
