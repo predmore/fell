@@ -22167,7 +22167,9 @@ mod tests {
         type_reader_keys(&mut app, inbox, "gv");
         assert_eq!(kind(&mut app), Some(VisualKind::Block));
         type_reader_keys(&mut app, inbox, "iw");
-        assert_eq!(kind(&mut app), Some(VisualKind::Char));
+        assert_eq!(kind(&mut app), Some(VisualKind::Block));
+        type_reader_keys(&mut app, inbox, "y");
+        assert_eq!(clipboard_text(&app).as_deref(), Some("aaaaa\naaaaa\naaaaa"));
     }
 
     #[test]
