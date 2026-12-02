@@ -68,9 +68,9 @@ opaque_id!(
     BlobId
 );
 
-/// A service-issued position in an ordered list. Use it with the list
-/// scope that issued it.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// A service-issued position in an ordered list. Compare anchors from the
+/// same list scope in byte order. A lower anchor is earlier in that list.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -139,7 +139,8 @@ pub enum PageWindow {
     },
 }
 
-/// A page of rows in the service's list order.
+/// A page of rows in the service's list order. Each row carries its own
+/// [`PageAnchor`] so clients can select a window starting at any row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Page<T> {
@@ -168,6 +169,13 @@ mod tests {
         let id = MessageId::new("<résumé+15@example.test>");
         assert_eq!(id.as_str(), "<résumé+15@example.test>");
         assert_eq!(id.into_string(), "<résumé+15@example.test>");
+    }
+
+    #[test]
+    fn page_anchors_compare_in_byte_order() {
+        let earlier = PageAnchor::from_bytes(vec![0, 255]);
+        let later = PageAnchor::from_bytes(vec![1, 0]);
+        assert!(earlier < later);
     }
 
     #[cfg(feature = "serde")]

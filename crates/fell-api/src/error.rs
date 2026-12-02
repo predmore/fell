@@ -5,6 +5,10 @@ use std::fmt;
 /// Classify structured host errors at the adapter. Discard dependency
 /// messages and debug output, including mail text, server replies, paths
 /// and credentials. Unknown failures map to `Internal`.
+///
+/// Define operation-specific outcomes the client must distinguish as typed
+/// method results. Examples include invalid search syntax and undo that
+/// requires confirmation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 #[non_exhaustive]
