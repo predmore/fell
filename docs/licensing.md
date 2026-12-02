@@ -65,6 +65,9 @@ The MCP server is MIT like the rest of the workspace. It speaks stdio only. Agen
 
 AI task replies use the MIT-licensed `jsonschema` crate. Default features are off, including HTTP and file reference retrieval. Fell resolves schemas offline.
 
+Compose assistance uses the same ACP client. Its prompts and scripted test
+fixtures are part of Fell under MIT. The installed harness provides the model.
+
 ## WebKitGTK stays on the system
 
 The newsletter view links WebKitGTK dynamically via `wry`. `readelf -d` on `fell` has a `NEEDED` entry for `libwebkit2gtk-4.1.so.0`. The dynamic loader resolves that before `main`, so the distro package is required to launch: `libwebkit2gtk-4.1-0` on Debian/Ubuntu, `webkit2gtk-4.1` on Arch. The crate graph stays MIT/Apache; cargo-deny still rejects LGPL. The tarball and the AppImage do not bundle the library.
