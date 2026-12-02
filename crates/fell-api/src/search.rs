@@ -86,6 +86,7 @@ pub enum QueryRejection {
     UnterminatedQuote,
     MissingValue { operator: TextSpan },
     InvalidDate { value: TextSpan },
+    InvalidTimestamp,
 }
 
 /// A half-open range on UTF-8 byte boundaries in the associated text.
