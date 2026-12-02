@@ -223,6 +223,8 @@ impl ScriptedResponse {
         }
     }
 
+    /// Wait on the real clock. Run delayed scripts on an OS thread in tests
+    /// whose UI or async executor uses a simulated clock.
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
         self
@@ -269,6 +271,10 @@ impl AiRunner for ScriptedRunner {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
     use serde_json::json;
 
     use super::*;
@@ -317,6 +323,31 @@ mod tests {
         cancelled.cancel.clone().cancel();
         assert_eq!(runner.run(cancelled), Err(AiError::Cancelled));
         assert_eq!(runner.run(task()).unwrap().into_json(), json!({}));
+    }
+
+    #[test]
+    fn cancelling_after_a_scripted_reply_is_taken_interrupts_the_delay() {
+        let runner = ScriptedRunner::new([
+            ScriptedResponse::json(json!({})).with_delay(Duration::from_secs(10))
+        ]);
+        let mut task = task();
+        task.timeout = Duration::from_secs(15);
+        let cancel = task.cancel.clone();
+        let (finished, result) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| finished.send(runner.run(task)).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !runner.0.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "runner did not take the reply");
+                thread::sleep(Duration::from_millis(1));
+            }
+            cancel.cancel();
+            assert_eq!(
+                result.recv_timeout(Duration::from_secs(3)).unwrap(),
+                Err(AiError::Cancelled),
+            );
+        });
     }
 
     #[test]
