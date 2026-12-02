@@ -5941,6 +5941,10 @@ fn server_draft_write_back_off_and_cleanup_without_uidplus() {
         fx.replay_as_window().dropped[0].reason,
         DropReason::DraftAppendUnavailable
     );
+    assert_eq!(
+        fx.store.write_back_status(&fx.account.id, false).unwrap(),
+        Default::default()
+    );
     assert_eq!(draft_appends(&fx), 0);
     assert_eq!(status(), Some(DraftSaveStatus::Local));
     // A read session may see a different CAPABILITY response.

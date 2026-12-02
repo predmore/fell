@@ -475,6 +475,7 @@ impl DropReason {
         (Self::MoveSourceGone, "move-source-gone"),
         (Self::UnconfirmedReverse, "reverse-unconfirmed"),
         (Self::DraftCleanup, "draft-copy-kept"),
+        (Self::DraftAppendUnavailable, "draft-append-unavailable"),
         (Self::NotFound, "copy-not-found"),
         (Self::NoMove, "move-unavailable"),
         (Self::NoUidPlus, "expunge-unavailable"),
@@ -494,7 +495,11 @@ impl DropReason {
 
     fn notice_code(self) -> Option<&'static str> {
         // report_for_status already reports these capability limits once.
-        (!matches!(self, Self::NoMove | Self::NoUidPlus)).then(|| self.code())
+        (!matches!(
+            self,
+            Self::NoMove | Self::NoUidPlus | Self::DraftAppendUnavailable
+        ))
+        .then(|| self.code())
     }
 
     fn from_code(code: &str) -> Self {
