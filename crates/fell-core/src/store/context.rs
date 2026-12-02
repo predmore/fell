@@ -407,7 +407,7 @@ mod tests {
         fixture.store_html(
             "html@example.test",
             format!(
-                "<html><head><style>/* {} */</style></head><body>+                 <p>Thanks!</p><blockquote>{}</blockquote></body></html>",
+                "<html><head><style>/* {} */</style></head><body><p>Thanks!</p><blockquote>{}</blockquote></body></html>",
                 "x".repeat(MAX_PLAIN_INPUT_BYTES),
                 "Old reply ".repeat(MAX_PLAIN_INPUT_BYTES / 10),
             ),
