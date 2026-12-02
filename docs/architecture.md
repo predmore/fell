@@ -130,6 +130,13 @@ mailbox and the newest 2,000 messages, or all messages in a smaller mailbox.
 The build continues after that point. Turning embeddings off or purging the
 build target clears the account's search selection immediately.
 
+The legacy import checks up to 128 recent messages per transaction. It
+copies usable vectors into the matching local provider key and saves the
+position with those writes so a restart can continue at the next message.
+Imported rows retain a `legacy:` prefix in their input hash to identify
+vectors made from the old body text. The worker can fill any messages the
+import skips.
+
 ### Hybrid search
 
 `Store::search` is hybrid when the model is installed and keyword search otherwise. It embeds the query only with the real model. The `local-hash-v1` placeholder is lexical, so with it, or with no model files at all, nothing is embedded or loaded and the results are exactly the keyword results. `Store::search_with(.., SearchOptions { semantic: false })` is keyword search with the model installed too.

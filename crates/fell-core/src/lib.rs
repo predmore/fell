@@ -87,9 +87,9 @@ pub use store::context::{
 };
 pub use store::{
     CidRepairBatch, CidRepairProgress, EmbeddingIndexKey, EmbeddingIndexStatus, EmbeddingInput,
-    FolderPage, FolderSpan, FolderThread, IndexedPassages, ListFilter, ListKey, ListSource,
-    PartKinds, PartStamp, Participant, ReaderParts, SearchPage, Store, SyncedDraftPreview,
-    ThreadList, ThreadSummary, folder_aliases,
+    FolderPage, FolderSpan, FolderThread, IndexedPassages, LegacyEmbeddingImport, ListFilter,
+    ListKey, ListSource, PartKinds, PartStamp, Participant, ReaderParts, SearchPage, Store,
+    SyncedDraftPreview, ThreadList, ThreadSummary, folder_aliases,
 };
 pub use sync::{
     InboxArrival, ReaderBodyFetcher, ReplyToBackfill, ReplyToProgress, SyncReport,
