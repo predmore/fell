@@ -378,10 +378,12 @@ fn agent_draft_from_hostile_mail_marks_new_recipients() {
 
     // Then adds one more Bcc by editing the draft's own header block.
     let draft = tool_json(&call(&mut session, "get_draft", json!({ "draft_id": id })));
+    assert!(draft.get("draft_md").is_none());
+    assert_eq!(draft["untrusted_email_content"]["body"], body);
     let original = hub.with_session(&id, |draft| draft.snapshot()).unwrap();
     assert!(original.agent_authored);
     assert_eq!(original.unreviewed, 0);
-    let bcc_line = draft["draft_md"]
+    let bcc_line = draft["untrusted_email_content"]["draft_md"]
         .as_str()
         .unwrap()
         .lines()
@@ -408,6 +410,8 @@ fn agent_draft_from_hostile_mail_marks_new_recipients() {
         "request_send",
         json!({ "draft_id": id, "send": true, "confirm": true }),
     ));
+    assert!(requested.get("body").is_none());
+    assert_eq!(requested["untrusted_email_content"]["body"], body);
     assert_eq!(requested["ok"], true, "{requested}");
     assert_eq!(requested["transmitted"], false);
     assert!(

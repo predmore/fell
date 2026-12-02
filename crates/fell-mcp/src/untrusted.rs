@@ -79,6 +79,35 @@ pub(crate) fn envelope_body(text: &str, budget: &mut usize) -> Value {
     })
 }
 
+/// Keep editable draft text exact. Put every new socket or fallback field in
+/// the envelope unless it is explicitly known to be local protocol metadata.
+pub(crate) fn compose_response(body: Value) -> Value {
+    let Value::Object(fields) = body else {
+        return json!({ "untrusted_email_content": body });
+    };
+    let (mut metadata, content): (serde_json::Map<_, _>, serde_json::Map<_, _>) =
+        fields.into_iter().partition(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "id" | "ok"
+                    | "transmitted"
+                    | "opened"
+                    | "focused"
+                    | "draft_id"
+                    | "cwd"
+                    | "revision"
+                    | "unreviewed"
+                    | "saved"
+                    | "context"
+                    | "note"
+            )
+        });
+    if !content.is_empty() {
+        metadata.insert("untrusted_email_content".into(), Value::Object(content));
+    }
+    Value::Object(metadata)
+}
+
 /// The raw header when it is already a single-line safe token.
 ///
 /// Folding, stripping, or rewriting is not applied. A value that would change

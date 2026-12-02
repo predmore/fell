@@ -23,6 +23,7 @@ impl Server {
             .args(["serve", "--account", "demo", "--agent", "codex"])
             .env_clear()
             .env("HOME", root)
+            .env("FELL_LOG", "debug")
             .env("FELL_DRAFT_SOCK", root.join("draft.sock"))
             .env("FELL_DRAFT_ROOT", root.join("drafts"))
             .env("FELL_COMPOSE_INDEX", root.join("data/compose-stores"))
@@ -171,4 +172,54 @@ fn an_idle_server_announces_grants_revocation_and_undo() {
     server.tools_changed();
     assert_eq!(server.request(6, "tools/list", json!({})), tools);
     assert_eq!(server.request(7, "tools/call", call)["isError"], false);
+}
+
+#[test]
+fn debug_log_excludes_draft_text_and_tool_inputs() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let db = sandbox.path().join("data/fell/mail.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = Store::open(db).unwrap();
+    let account = AccountId("demo".into());
+    store
+        .upsert_account(&Account {
+            id: account.clone(),
+            display_name: "Demo".into(),
+            email: "demo@example.com".into(),
+            backend_kind: BackendKind::Bridge,
+        })
+        .unwrap();
+    store
+        .set_agent_grant(&account, "codex", AgentGrant::enabled(true, false, true))
+        .unwrap();
+
+    let mut server = Server::start(sandbox.path());
+    server.request(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
+    let body = "synthetic private draft text";
+    let token = "synthetic-token-in-tool-input";
+    let created = server.request(
+        2,
+        "tools/call",
+        json!({"name": "create_draft", "arguments": {"to": ["reader@example.test"], "body": body}}),
+    );
+    assert_eq!(created["isError"], false, "{created}");
+    let response: Value =
+        serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
+    let edited = server.request(
+        3,
+        "tools/call",
+        json!({"name": "edit_draft", "arguments": {
+            "draft_id": response["compose_id"], "base_revision": 1,
+            "edits": [{"old": "no matching line", "new": token}]
+        }}),
+    );
+    assert_eq!(edited["isError"], true, "{edited}");
+
+    let path = sandbox.path().join("state/fell/logs/fell.log");
+    let log = std::fs::read_to_string(&path).unwrap();
+    assert!(log.contains("MCP tool completed"));
+    assert!(log.contains("MCP tool failed"));
+    assert!(!log.contains(body));
+    assert!(!log.contains(token));
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
 }
