@@ -1556,6 +1556,7 @@ impl TableCells<'_> {
                 });
                 let stacked_continuation = continued
                     .and_then(|at| self.row(at.row() + row_offset).get(at.column()))
+                    .filter(|blocks| !blocks.is_empty())
                     .map(|blocks| {
                         let palette = Palette {
                             foreground: context.palette.dimmed,
@@ -1573,6 +1574,7 @@ impl TableCells<'_> {
                     });
                 TableCell {
                     content,
+                    has_content: !blocks.is_empty(),
                     stacked_continuation,
                     colspan: placement
                         .filter(|_| received.is_some())
@@ -1609,19 +1611,21 @@ impl TableCells<'_> {
                 let mut slot = TableCell::empty(span, continues);
                 if first && *origin + row_offset != 0 {
                     let blocks = &self.row(*origin + row_offset)[*cell];
-                    let palette = Palette {
-                        foreground: context.palette.dimmed,
-                        ..*context.palette
-                    };
-                    slot.stacked_continuation = Some(table_cell_content(
-                        blocks,
-                        BlockPaint {
-                            palette: &palette,
-                            ..context
-                        },
-                        BlockColumn::full(layout.width).with_links(false),
-                        None,
-                    ));
+                    if !blocks.is_empty() {
+                        let palette = Palette {
+                            foreground: context.palette.dimmed,
+                            ..*context.palette
+                        };
+                        slot.stacked_continuation = Some(table_cell_content(
+                            blocks,
+                            BlockPaint {
+                                palette: &palette,
+                                ..context
+                            },
+                            BlockColumn::full(layout.width).with_links(false),
+                            None,
+                        ));
+                    }
                 }
                 slot
             })
@@ -1687,6 +1691,7 @@ fn table_cell_content(
 
 struct TableCell {
     content: AnyElement,
+    has_content: bool,
     stacked_continuation: Option<AnyElement>,
     colspan: usize,
     continues_below: bool,
@@ -1699,6 +1704,7 @@ impl TableCell {
     fn empty(colspan: usize, continues_below: bool) -> Self {
         Self {
             content: div().into_any_element(),
+            has_content: false,
             stacked_continuation: None,
             colspan,
             continues_below,
@@ -2202,7 +2208,9 @@ impl TableElement {
                 if cell.as_ref().is_some_and(|cell| cell.colspan == 0) {
                     return None;
                 }
-                let show_label = cell.as_ref().is_none_or(|cell| cell.colspan <= 1);
+                let show_label = cell.as_ref().is_some_and(|cell| {
+                    cell.colspan == 1 && (cell.has_content || cell.stacked_continuation.is_some())
+                });
                 let label = div()
                     .font_weight(FontWeight::BOLD)
                     .text_color(paint(self.palette.dimmed))
