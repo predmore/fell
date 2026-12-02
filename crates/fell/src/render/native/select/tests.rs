@@ -1363,6 +1363,89 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
 }
 
 #[test]
+fn cached_received_spans_keep_titles_and_interactive_rows_at_both_widths() {
+    use base64::Engine as _;
+
+    const TITLE: &str = "https://example.test/receipt";
+    const LAST: &str = "https://example.test/total";
+    let data = base64::engine::general_purpose::STANDARD.encode(png_bytes(64, 40));
+    let mut html = format!(
+        "<table><tr><th colspan='3'><a href='{TITLE}'>Receipt title</a></th></tr>
+         <tr><th>NorthwesternServicePoint</th><th>Quantity</th><th>Price</th></tr>
+         <tr><td rowspan='2'>Harbour</td><td>1</td>
+             <td align='right'><img src='data:image/png;base64,{data}' alt='Map'>12.00</td></tr>
+         <tr><td>2</td><td align='right'>23.00</td></tr>"
+    );
+    html.push_str(&"<tr><td>Other depot</td><td>4</td><td>8.00</td></tr>".repeat(136));
+    html.push_str(&format!(
+        "<tr><td colspan='2'>Total</td><td><a href='{LAST}'>35.00</a></td></tr></table>"
+    ));
+    let (app, mut window, selection) = reader_with_scroll(&html, Some(ScrollHandle::new()));
+    for (width, grid) in [(980., true), (275., false)] {
+        window.simulate_resize(gpui::size(px(width), px(600.)));
+        window.update(|window, cx| window.draw(cx).clear());
+        let geometry = || {
+            let state = selection.0.borrow();
+            let title = state.leaves.first().expect("title");
+            assert_eq!(title.text.as_ref(), "Receipt title");
+            assert_eq!(
+                state
+                    .leaves
+                    .iter()
+                    .any(|leaf| leaf.text.as_ref() == "NorthwesternServicePoint"),
+                grid,
+                "grid layout at width {width}",
+            );
+            let total = state.leaves.last().expect("total price");
+            assert_eq!(total.text.as_ref(), "35.00");
+            assert_eq!(total.ctx.cell.expect("total cell").2, 2);
+            assert!(
+                state
+                    .link_hitboxes
+                    .iter()
+                    .any(|(_, link)| link.as_ref() == TITLE)
+            );
+            let leaves = state
+                .leaves
+                .iter()
+                .map(|leaf| (leaf.text.clone(), leaf.ctx, leaf.bounds))
+                .collect::<Vec<_>>();
+            let rows = state
+                .table_rows
+                .iter()
+                .map(|row| (row.id, row.bounds.origin + row.offset, row.bounds.size))
+                .collect::<Vec<_>>();
+            (leaves, rows)
+        };
+        let cold = geometry();
+        window.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(geometry(), cold);
+        assert!(
+            selection
+                .0
+                .borrow()
+                .leaves
+                .iter()
+                .filter(|leaf| leaf.hitbox.is_some())
+                .count()
+                < 100,
+            "only visible rows have hitboxes at width {width}",
+        );
+        window.update(|window, cx| {
+            window.focus_prev();
+            assert!(window.dispatch_keystroke(gpui::Keystroke::parse("y").unwrap(), cx));
+            window.blur();
+        });
+        assert_eq!(
+            app.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(LAST),
+        );
+    }
+}
+
+#[test]
 fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     use std::fmt::Write as _;
 

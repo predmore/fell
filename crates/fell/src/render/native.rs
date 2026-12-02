@@ -1638,9 +1638,22 @@ fn make_table(
 ) -> TableElement {
     let row = |index| cells.render_row(index, context, layout, probes, true);
     TableElement {
-        id: cells.id(),
         header: row(0),
         rows: (1..=cells.rows.len()).map(row).collect(),
+        ..table_shell(cells, align, *context.palette, layout)
+    }
+}
+
+fn table_shell(
+    cells: TableCells<'_>,
+    align: &[Align],
+    palette: Palette,
+    layout: BlockColumn,
+) -> TableElement {
+    TableElement {
+        id: cells.id(),
+        header: Vec::new(),
+        rows: Vec::new(),
         align: cells
             .received()
             .map_or_else(|| align.to_vec(), |grid| grid.align.clone()),
@@ -1648,7 +1661,7 @@ fn make_table(
         title_before_header: cells
             .received()
             .is_some_and(|grid| grid.title_before_header),
-        palette: *context.palette,
+        palette,
         layout: layout.without_images(),
         alternate: None,
         ink_alpha: 1.0,
@@ -2143,18 +2156,7 @@ impl TableElement {
         }
         table
             .when(self.title_before_header, |table| {
-                table.child(
-                    self.row()
-                        .px(px(TABLE_CELL_PAD_PX / 2.))
-                        .py_2()
-                        .font_weight(FontWeight::BOLD)
-                        .children(
-                            header
-                                .into_iter()
-                                .filter(|cell| cell.colspan != 0)
-                                .map(|cell| cell.content),
-                        ),
-                )
+                table.child(self.stacked_title(header))
             })
             // Each record keeps its row's index, as the grid numbers it.
             .children(
@@ -2162,6 +2164,19 @@ impl TableElement {
                     .enumerate()
                     .skip(usize::from(self.title_before_header))
                     .map(|(index, row)| self.stacked_row(index + 1, row, measure)),
+            )
+    }
+
+    fn stacked_title(&self, cells: Vec<TableCell>) -> gpui::Div {
+        self.row()
+            .px(px(TABLE_CELL_PAD_PX / 2.))
+            .py_2()
+            .font_weight(FontWeight::BOLD)
+            .children(
+                cells
+                    .into_iter()
+                    .filter(|cell| cell.colspan != 0)
+                    .map(|cell| cell.content),
             )
     }
 
