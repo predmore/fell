@@ -104,6 +104,7 @@ pub enum Effect {
     /// Fell's one undo.
     Undo,
     FullWidth,
+    Latest,
     /// The session's mode picker (`Space a m` or a click).
     PickMode,
 }
@@ -832,7 +833,7 @@ impl Panel {
                 }
             }
             "k" => self.place(Cursor::Item(item.saturating_sub(1)), now),
-            "G" => self.place(Cursor::Item(last), now),
+            "G" => return Outcome::one(Effect::Latest),
             "ctrl-d" => self.place(Cursor::Item((item + 5).min(last)), now),
             "ctrl-u" => self.place(Cursor::Item(item.saturating_sub(5)), now),
             "g" => return Outcome::Pass,
@@ -873,6 +874,12 @@ impl Panel {
             .is_some_and(|session| !session.items.is_empty())
         {
             self.place(Cursor::Item(0), now);
+        }
+    }
+
+    pub fn latest(&mut self, now: Instant) {
+        if let Some(last) = self.session().and_then(|s| s.items.len().checked_sub(1)) {
+            self.place(Cursor::Item(last), now);
         }
     }
 

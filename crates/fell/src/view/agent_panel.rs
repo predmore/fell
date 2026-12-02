@@ -15,8 +15,8 @@ use fell_core::AgentGrant;
 use futures::StreamExt;
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ListAlignment, ListState, MouseButton, ParentElement, Styled, Window, div, list,
-    prelude::FluentBuilder, px, rgb,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement, StatefulInteractiveElement,
+    Styled, Window, div, list, prelude::FluentBuilder, px, rgb,
 };
 
 use crate::agent_config::{self, Choice, Problem};
@@ -28,7 +28,7 @@ use crate::agent_panel::{
 };
 use crate::keymap::KeyId;
 use crate::model::agents::Control;
-use crate::motion::{self, Transition};
+use crate::motion::{self, Glide, Transition};
 use crate::theme::Theme;
 
 use super::{FontOpt, Inbox, SPLITTER_PX};
@@ -119,6 +119,8 @@ pub(super) struct AgentView {
     /// Bumped for each launch; a stream's events count only for its own.
     generation: u64,
     list: ListState,
+    new_below: bool,
+    latest_glide: Option<Glide>,
     /// Account, item count and revision the list was measured for.
     synced: (String, usize, u64),
     /// The items the list draws: shared, and copied again only from the
@@ -163,6 +165,8 @@ impl AgentView {
             hosts: HashMap::new(),
             generation: 0,
             list: ListState::new(0, ListAlignment::Bottom, px(400.)),
+            new_below: false,
+            latest_glide: None,
             synced: (String::new(), 0, 0),
             items: Rc::new(Vec::new()),
             docs: Docs::default(),
@@ -382,9 +386,7 @@ impl Inbox {
             Outcome::Dropped => true,
             Outcome::Handled(effects) => {
                 self.apply_agent_effects(effects, cx);
-                self.reveal_agent_cursor();
                 cx.notify();
-                let _ = window;
                 true
             }
         }
@@ -507,6 +509,7 @@ impl Inbox {
                     self.apply_step(step, before, cx);
                 }
                 Effect::FullWidth => self.session.agent_full = !self.session.agent_full,
+                Effect::Latest => self.latest_agent_reply(),
                 Effect::PickMode => self.next_agent_mode(),
                 Effect::FocusLink { .. } => {}
             }
@@ -547,6 +550,48 @@ impl Inbox {
             self.session.agent_panel.cursor
         {
             self.agent.list.scroll_to_reveal_item(item);
+        }
+    }
+
+    fn latest_agent_reply(&mut self) {
+        self.session.agent_panel.latest(Instant::now());
+        self.agent.revealed = self.session.agent_panel.cursor;
+        let list = &self.agent.list;
+        if at_bottom(list) {
+            self.agent.new_below = false;
+            self.agent.latest_glide = None;
+            return;
+        }
+        let remaining =
+            list.max_offset_for_scrollbar().height + list.scroll_px_offset_for_scrollbar().y;
+        let reach = f32::from(list.viewport_bounds().size.height) * motion::GLIDE_MAX_VIEWPORTS;
+        self.agent.latest_glide = Glide::start(
+            &self.motion.motion,
+            f32::from(remaining),
+            0.,
+            reach,
+            motion::SLIDE,
+            self.motion.clock.now(),
+        );
+        if self.agent.latest_glide.is_none() {
+            pin_bottom(list);
+            self.agent.new_below = false;
+        }
+    }
+
+    fn advance_agent_glide(&mut self, now: Instant) {
+        let Some(glide) = self.agent.latest_glide else {
+            return;
+        };
+        let list = &self.agent.list;
+        if glide.running(now) && !at_bottom(list) {
+            let remaining =
+                list.max_offset_for_scrollbar().height + list.scroll_px_offset_for_scrollbar().y;
+            list.scroll_by(remaining - px(glide.value(now)));
+        } else {
+            pin_bottom(list);
+            self.agent.latest_glide = None;
+            self.agent.new_below = false;
         }
     }
 
@@ -1125,6 +1170,7 @@ impl Inbox {
                 .arming_since()
                 .is_some_and(|since| since.elapsed() < agent_panel::ARMING + motion::QUICK)
             || arming_pending(&self.agent.rest)
+            || self.agent.latest_glide.is_some()
     }
 
     /// The panel and the width of its slot, for this frame.
@@ -1145,6 +1191,7 @@ impl Inbox {
         };
         let leaving_pair = self.leaving_pair(now);
         if !arrangement.panel_visible() && !closing && !leaving_pair {
+            self.agent.latest_glide = None;
             return None;
         }
         if let Some(pair) = arrangement.pair() {
@@ -1170,6 +1217,7 @@ impl Inbox {
         // key) reveals the cursor even if it didn't move.
         if !self.session.agent_focused {
             self.agent.revealed = None;
+            self.agent.latest_glide = None;
         }
         let theme = self.theme.clone();
         let resizable = matches!(arrangement, Arrangement::Three { .. });
@@ -1181,6 +1229,8 @@ impl Inbox {
 
     fn sync_list(&mut self) {
         let Some(session) = self.session.agent_panel.session_mut() else {
+            self.agent.new_below = false;
+            self.agent.latest_glide = None;
             return;
         };
         let changed = session.take_changed();
@@ -1201,7 +1251,11 @@ impl Inbox {
             let from = changed.unwrap_or(*old_len).min(*old_len).min(len);
             let mut items: Vec<Rc<Item>> = self.agent.items[..from].to_vec();
             items.extend(session.items[from..].iter().cloned().map(Rc::new));
-            self.agent.list.splice(from..*old_len, len - from);
+            self.agent.new_below |= !at_bottom(&self.agent.list)
+                && (len > *old_len
+                    || streamed_len(session.items.last())
+                        > streamed_len(self.agent.items.last().map(Rc::as_ref)));
+            splice_transcript(&self.agent.list, from..*old_len, len - from);
             self.agent
                 .docs
                 .borrow_mut()
@@ -1209,6 +1263,8 @@ impl Inbox {
             self.agent.items = Rc::new(items);
         } else {
             self.agent.list.reset(len);
+            self.agent.new_below = false;
+            self.agent.latest_glide = None;
             self.agent.docs.borrow_mut().clear();
             self.agent.items = Rc::new(session.items.iter().cloned().map(Rc::new).collect());
         }
@@ -1224,12 +1280,17 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let cursor_now = self.session.agent_panel.cursor;
+        let reveal = self.session.agent_focused && cursor_now != self.agent.revealed;
+        if reveal {
+            self.agent.latest_glide = None;
+        }
+        self.advance_agent_glide(self.frame_now);
         self.sync_list();
         // Wherever the cursor was placed from (opening on a waiting card
         // included), it's on screen before anything can arm: revealed
         // against the list just synced.
-        let cursor_now = self.session.agent_panel.cursor;
-        if self.session.agent_focused && cursor_now != self.agent.revealed {
+        if reveal {
             self.reveal_agent_cursor();
             self.agent.revealed = cursor_now;
         }
@@ -1252,7 +1313,16 @@ impl Inbox {
                 let server = session.fell_server.clone();
                 let rest = self.agent.rest.clone();
                 let docs = self.agent.docs.clone();
-                list(self.agent.list.clone(), move |ix, window, cx| {
+                let inbox = entity.downgrade();
+                self.agent.list.set_scroll_handler(move |event, _, cx| {
+                    let _ = inbox.update(cx, |inbox, _| {
+                        inbox.agent.latest_glide = None;
+                        if !event.is_scrolled {
+                            inbox.agent.new_below = false;
+                        }
+                    });
+                });
+                let transcript = list(self.agent.list.clone(), move |ix, window, cx| {
                     render_item(
                         &theme,
                         &items,
@@ -1270,8 +1340,62 @@ impl Inbox {
                     )
                 })
                 .flex_1()
-                .min_h_0()
-                .into_any_element()
+                .min_h_0();
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(transcript)
+                    .when(
+                        self.agent.new_below
+                            && self.agent.latest_glide.is_none()
+                            && !at_bottom(&self.agent.list),
+                        |body| {
+                            // Reflow can reach the bottom after the badge was
+                            // rendered. Clear it once the list has laid out.
+                            let inbox = cx.entity().downgrade();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = inbox.update(cx, |inbox, cx| {
+                                    if inbox.agent.new_below && at_bottom(&inbox.agent.list) {
+                                        inbox.agent.new_below = false;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                            let foreground = rgb(self.theme.foreground);
+                            body.child(
+                                div()
+                                    .id("agent-new-below")
+                                    .absolute()
+                                    .bottom(px(6.))
+                                    .right(px(PAD_PX))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(self.theme.border))
+                                    .bg(rgb(self.theme.background))
+                                    .text_color(foreground)
+                                    .text_size(px(self.theme.ui_px - 1.))
+                                    .block_mouse_except_scroll()
+                                    .cursor_pointer()
+                                    .hover(move |style| style.border_color(foreground))
+                                    .on_click(cx.listener(|inbox, _, window, cx| {
+                                        if !inbox.session.agent_focused {
+                                            inbox.session.agent_focused = true;
+                                            inbox.session.agent_panel.enter(Instant::now());
+                                        }
+                                        window.focus(&inbox.focus);
+                                        inbox.latest_agent_reply();
+                                        cx.notify();
+                                    }))
+                                    .child("New below ↓"),
+                            )
+                        },
+                    )
+                    .into_any_element()
             }
         };
         let has_prompt = panel.has_prompt();
@@ -2770,10 +2894,56 @@ fn prompt_area(
         .into_any_element()
 }
 
+fn at_bottom(list: &ListState) -> bool {
+    list.logical_scroll_top().item_ix == list.item_count()
+}
+
+fn pin_bottom(list: &ListState) {
+    list.scroll_to(ListOffset {
+        item_ix: list.item_count(),
+        offset_in_item: px(0.),
+    });
+}
+
+fn splice_transcript(list: &ListState, old: std::ops::Range<usize>, count: usize) {
+    let top = list.logical_scroll_top();
+    let restore = old.contains(&top.item_ix);
+    list.splice(old, count);
+    // A streaming reply keeps its row index. GPUI drops the in-row scroll
+    // offset on replacement, so restore it after invalidating the height.
+    if restore {
+        list.scroll_to(top);
+    }
+}
+
+fn streamed_len(item: Option<&Item>) -> usize {
+    match item {
+        Some(Item::Agent { text, .. } | Item::Thought { text, .. }) => text.len(),
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fell_agent::{McpSource, McpTool};
+
+    #[test]
+    fn streaming_preserves_an_offset_inside_a_reply_or_the_bottom_pin() {
+        let list = ListState::new(4, ListAlignment::Bottom, px(400.));
+        list.scroll_to(ListOffset {
+            item_ix: 3,
+            offset_in_item: px(142.),
+        });
+        splice_transcript(&list, 2..4, 3);
+        let top = list.logical_scroll_top();
+        assert_eq!(top.item_ix, 3);
+        assert_eq!(top.offset_in_item, px(142.));
+
+        pin_bottom(&list);
+        splice_transcript(&list, 3..5, 3);
+        assert!(at_bottom(&list));
+    }
 
     /// `Ctrl-c` with text selected copies it, even with the keyboard in the
     /// panel mid-turn, and stops nothing. The selection is a real one,
