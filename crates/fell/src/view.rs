@@ -7322,10 +7322,6 @@ impl Render for Inbox {
         if !picker_holds_reader {
             self.painted_reader = panes.1.then_some(reader);
         }
-        let reply_bar = self.reply_bar_frame(self.search_preview_current());
-        if !picker_holds_reader {
-            self.painted_reply_bar = reply_bar.clone().filter(|_| panes.1);
-        }
         self.web_mail.viewport_width =
             Some(reader.columns.header.width.round().clamp(1., 1600.) as i32);
         let reveal_attachment = if reflow.is_some() && reveal_attachment {
@@ -7535,6 +7531,14 @@ impl Render for Inbox {
             }
         }
         let preview_current = self.search_preview_current();
+        let reply_bar = if panes.1 && !picker_holds_reader {
+            self.reply_bar_frame(preview_current && !self.session.search_editing())
+        } else {
+            None
+        };
+        if !picker_holds_reader {
+            self.painted_reply_bar = reply_bar.clone();
+        }
         let feedback = self.reader_bodies.feedback(
             &self.session,
             reader_current && panes.1 && preview_current,

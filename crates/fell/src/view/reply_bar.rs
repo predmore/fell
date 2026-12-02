@@ -13,12 +13,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
-use crate::keymap::{self, Action, KeyId};
+use crate::keymap::{self, Action, Binding};
 use crate::model::Session;
 
 use super::{
     CONVERSATION_PAD_PX, Inbox, Live, MESSAGE_PAD_PX, ReaderColumns, Theme,
-    conversation_line_style, expanded_card_fill, line_px_with_style, motion,
+    conversation_line_style, line_px_with_style, motion,
 };
 
 const FIELD_PAD_PX: f32 = 12.;
@@ -31,13 +31,14 @@ pub(super) struct ReplyBar {
     /// The message a click or `r` answers. `None` while the reader is
     /// still catching up with the selection or shows a stale search
     /// preview: the field stays, empty, so nothing shifts.
-    pub(super) target: Option<ReplyTarget>,
+    target: Option<ReplyTarget>,
+    reply_key_claimed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ReplyTarget {
-    pub(super) id: String,
-    pub(super) sender: String,
+struct ReplyTarget {
+    id: String,
+    sender: String,
 }
 
 impl Inbox {
@@ -57,13 +58,23 @@ impl Inbox {
                 id: message.id.clone(),
                 sender: message.sender.clone(),
             });
-        Some(ReplyBar { target })
+        let reply_key_claimed = target.is_some()
+            && first_binding(&self.session, Action::Reply).is_some_and(|binding| {
+                matches!(binding.keys.as_slice(), [key] if self.session.note_takes_key(*key, self.note_in_view()))
+            });
+        Some(ReplyBar {
+            target,
+            reply_key_claimed,
+        })
     }
 
     /// The message `r` would answer: after the reader scrolls by itself,
     /// the one on screen rather than the last one focused.
     fn reply_bar_cursor(&self) -> usize {
-        self.message_cursor_for_key(KeyId::Char('r'))
+        match first_binding(&self.session, Action::Reply).map(|binding| binding.keys.as_slice()) {
+            Some([key]) => self.message_cursor_for_key(*key),
+            _ => self.session.message_cursor,
+        }
     }
 
     /// A click on the bar: answer the message it named, as its key would.
@@ -76,16 +87,20 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let still_named = self
-            .reply_bar_frame(self.search_preview_current())
-            .and_then(|bar| bar.target)
-            .is_some_and(|target| target.id == id);
+        let cursor = self.reply_bar_cursor();
+        let still_named = self.search_conversation_live()
+            && self.open_thread.is_some()
+            && self.open_thread == self.session.cursor_id
+            && self
+                .session
+                .reply_target_at(cursor)
+                .is_some_and(|message| message.id == id);
         if !still_named || self.session.overlay != crate::model::Overlay::None {
             cx.notify();
             return;
         }
         self.cancel_pending_keys(cx);
-        self.session.message_cursor = self.reply_bar_cursor();
+        self.session.message_cursor = cursor;
         let before = self.before_step();
         let step = self.session.perform(action, self.page_rows());
         if action != Action::Forward {
@@ -96,10 +111,18 @@ impl Inbox {
     }
 }
 
+fn first_binding(session: &Session, action: Action) -> Option<&Binding> {
+    session
+        .keymap
+        .bindings
+        .iter()
+        .find(|binding| binding.action == action)
+}
+
 /// The first key bound to `action`, as which-key writes it.
 fn first_key(session: &Session, action: Action) -> Option<String> {
     let keymap = &session.keymap;
-    keymap.bindings_for(action).first().map(|binding| {
+    first_binding(session, action).map(|binding| {
         keymap::sequence_text(&binding.keys, |key| {
             keymap::key_label(key, &keymap.leader_name)
         })
@@ -135,15 +158,17 @@ pub(super) fn render(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
-    let fill = expanded_card_fill(theme, 0.);
-    let dim = crate::theme::ensure_all(theme.dimmed, &[fill], crate::theme::TEXT_CONTRAST);
+    let fill = theme.surface;
+    let dim = theme.dimmed;
     let text_px = theme.ui_px - 1.;
     let style = conversation_line_style(window, theme, px(text_px));
     let measure = |text: &str, weight| line_px_with_style(window, &style, text, weight).ceil();
     let width = columns.card.width + 2. * MESSAGE_PAD_PX;
     let room = width - 2. * FIELD_PAD_PX;
 
-    let reply_key = first_key(session, Action::Reply);
+    let reply_key = (!bar.reply_key_claimed)
+        .then(|| first_key(session, Action::Reply))
+        .flatten();
     let others: Vec<(Action, &'static str, String)> = [
         (Action::ReplyAll, "Reply all"),
         (Action::Forward, "Forward"),
@@ -314,7 +339,10 @@ mod tests {
                 inbox.session.pane = Pane::List;
                 assert_eq!(
                     inbox.reply_bar_frame(true),
-                    Some(ReplyBar { target: Some(last) })
+                    Some(ReplyBar {
+                        target: Some(last),
+                        ..ReplyBar::default()
+                    })
                 );
                 // In the conversation, the message under the cursor.
                 inbox.session.pane = Pane::Conversation;

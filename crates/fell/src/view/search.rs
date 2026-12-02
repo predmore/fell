@@ -114,6 +114,7 @@ impl CachedPreview {
             preview_current: true,
             match_line: inbox.search_view.match_frame.clone(),
             web: inbox.search_view.preview_html.clone(),
+            reply_bar: inbox.reply_bar_frame(false),
             ..ConvFrame::default()
         }
     }
