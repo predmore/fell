@@ -14,6 +14,8 @@ Two extra permissive licenses appear only as gpui 0.2.2 transitives, so they are
 
 Both are OSI/FSF-free, not copyleft. Drop the exceptions if a newer `gpui` removes those crates.
 
+The local search date parser uses Jiff under MIT for calendar arithmetic and the system time zone.
+
 ## Local embedding model
 
 The runtime is `tract-onnx` 0.23 and its `tract-*` crates (MIT OR Apache-2.0). They are pure Rust, link no ONNX Runtime library, and download nothing at build time; `tract-linalg` assembles its bundled kernels with `cc`. The tokenizer is ours, on `unicode-normalization` and `unicode-properties` (MIT OR Apache-2.0). `fell embeddings install` uses `ureq` (MIT OR Apache-2.0) over the existing rustls/ring stack and the system trust store. It does not use `webpki-roots`, whose CDLA-Permissive-2.0 license is not on the allow list.

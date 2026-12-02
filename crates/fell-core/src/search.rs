@@ -1612,14 +1612,14 @@ fn apply_operator(
             });
         }
         "before" => {
-            let bound = parse_ymd(value)?;
+            let bound = parse_date_bound(value)?;
             parsed.before = Some(match parsed.before {
                 Some(existing) => existing.min(bound),
                 None => bound,
             });
         }
         "after" => {
-            let bound = parse_ymd(value)?;
+            let bound = parse_date_bound(value)?;
             parsed.after = Some(match parsed.after {
                 Some(existing) => existing.max(bound),
                 None => bound,
@@ -1658,6 +1658,20 @@ fn read_quoted(input: &str, start: usize) -> Result<(usize, String)> {
         i += ch.len_utf8();
     }
     Err(Error::Search("unterminated quote".into()))
+}
+
+// Typed date filters keep their legacy UTC interpretation. A generated
+// local range uses two explicit offsets, which can differ across DST.
+fn parse_date_bound(value: &str) -> Result<i64> {
+    if value.as_bytes().get(10) == Some(&b'T') {
+        let date = value
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .filter(|date| date.subsec_nanosecond() == 0)
+            .ok_or_else(|| Error::Search("invalid search timestamp".into()))?;
+        return Ok(date.as_second());
+    }
+    parse_ymd(value)
 }
 
 pub(crate) fn parse_ymd(value: &str) -> Result<i64> {

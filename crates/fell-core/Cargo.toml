@@ -28,6 +28,7 @@ fs4 = { version = "0.13", default-features = false, features = ["sync"] }
 # Stored body parts (src/store/bodies.rs). Pure Rust DEFLATE, MIT OR Zlib OR
 # Apache-2.0, already in the tree through `png`.
 miniz_oxide = "0.8.9"
+jiff = "0.2"
 mail-parser = { version = "1.0.1", default-features = false, features = ["full_encoding"] }
 rusqlite.workspace = true
 serde = { version = "1", features = ["derive"] }

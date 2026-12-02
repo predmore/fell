@@ -2,8 +2,10 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use super::{parse_ymd, scan_query};
+use super::{parse_date_bound, scan_query};
 use crate::{Error, Result};
+
+mod dates;
 
 pub(super) const OPERATORS: &[&str] = &[
     "from", "to", "subject", "in", "label", "has", "is", "before", "after",
@@ -89,7 +91,7 @@ impl Operator {
             Self::Is(_) if !value.eq_ignore_ascii_case("unread") => {
                 Err(Error::Search("unknown is: filter".into()))
             }
-            Self::Before(_) | Self::After(_) => parse_ymd(value)
+            Self::Before(_) | Self::After(_) => parse_date_bound(value)
                 .map(|_| ())
                 .map_err(|_| Error::Search("invalid search filter date".into())),
             _ => Ok(()),
