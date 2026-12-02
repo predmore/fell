@@ -15534,6 +15534,7 @@ fn fold_section(
         width,
         folds.open,
         reveal,
+        0.0,
         || {
             summary
                 .place(folded_line(theme, &label, folds, cx))
@@ -15910,7 +15911,14 @@ fn recipient_lines(
                         .id("recipient-disclosure")
                         .w(px(recipient_width))
                         .when(live.0, |body| body.cursor_pointer().on_click(toggle))
-                        .child(disclosure(recipient_width, open, reveal, summary, details)),
+                        .child(disclosure(
+                            recipient_width,
+                            open,
+                            reveal,
+                            0.75,
+                            summary,
+                            details,
+                        )),
                 )
                 .children((folder.is_some() || status.is_some()).then(|| {
                     div()
