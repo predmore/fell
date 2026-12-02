@@ -1191,6 +1191,14 @@ fn serve_task_thread_scope_requires_a_thread_and_narrows_the_grant() {
         "thread-context needs --task-thread ID"
     );
     args.extend(["--task-thread", "thread-id"]);
+    for (flag, value) in [
+        ("--task-scope", "read-annotate"),
+        ("--task-thread", "other-thread"),
+    ] {
+        let repeated = [args.as_slice(), &[flag, value]].concat();
+        let error = ctx.run(&repeated, "", false).result.unwrap_err();
+        assert_eq!(error.to_string(), format!("{flag} can only be passed once"));
+    }
     let request = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
         "\n",

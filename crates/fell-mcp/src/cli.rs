@@ -289,9 +289,14 @@ fn parse(args: &[OsString]) -> Result<(Command, Opts), CliError> {
             "--store" => opts.store = Some(PathBuf::from(value("--store")?)),
             "--account" => opts.account = Some(arg_str(&value("--account")?)?.to_string()),
             "--agent" => opts.agent = Some(arg_str(&value("--agent")?)?.to_string()),
-            "--task-scope" => opts.task_scope = Some(arg_str(&value("--task-scope")?)?.to_string()),
-            "--task-thread" => {
-                opts.task_thread = Some(arg_str(&value("--task-thread")?)?.to_string())
+            "--task-scope" if opts.task_scope.is_none() => {
+                opts.task_scope = Some(arg_str(&value(flag)?)?.to_string());
+            }
+            "--task-thread" if opts.task_thread.is_none() => {
+                opts.task_thread = Some(arg_str(&value(flag)?)?.to_string());
+            }
+            "--task-scope" | "--task-thread" => {
+                return Err(CliError::new(format!("{flag} can only be passed once")));
             }
             other if other.starts_with('-') => {
                 return Err(CliError::new(format!("unknown flag {other}")));
