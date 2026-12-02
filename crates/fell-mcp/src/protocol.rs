@@ -780,6 +780,84 @@ mod tests {
     }
 
     #[test]
+    fn thread_context_checks_the_live_read_grant_and_account() {
+        let (mut session, thread) = session_with(AgentGrant::enabled(true, true, false), "bot");
+        init(&mut session);
+        let other = call(
+            &mut session,
+            "get_thread_context",
+            json!({ "thread_id": "secret@x" }),
+        );
+        assert_eq!(other["result"]["isError"], true);
+        assert_eq!(tool_text(&other), "unknown thread");
+
+        session
+            .store
+            .set_agent_grant(
+                &session.account_id,
+                "bot",
+                AgentGrant::enabled(false, true, false),
+            )
+            .unwrap();
+        assert!(!tool_names(&mut session).contains(&"get_thread_context".into()));
+        let denied = call(
+            &mut session,
+            "get_thread_context",
+            json!({ "thread_id": thread.as_str() }),
+        );
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(tool_text(&denied).contains("lacks the read scope"));
+    }
+
+    #[test]
+    fn thread_context_budget_counts_escaped_output_and_keeps_newest() {
+        let (mut session, _) = session_with(AgentGrant::enabled(true, false, false), "bot");
+        init(&mut session);
+        let long_id = "\\".repeat(480);
+        let root = MessageId::new(format!("{long_id}root@x"));
+        let newest = format!("{long_id}newest@x");
+        let mut messages = vec![message("a1", root.as_str(), "Project", "Root", "")];
+        for index in 1..64 {
+            let id = if index == 63 {
+                newest.clone()
+            } else {
+                format!("{long_id}{index}@x")
+            };
+            let text = if index == 63 {
+                "\u{0001}".repeat(30_000)
+            } else {
+                "Earlier".into()
+            };
+            let mut reply = message("a1", &id, "Re: Project", &text, "");
+            reply.headers.date_unix += index;
+            reply.headers.from.email = format!("{long_id}sender@x");
+            reply.headers.in_reply_to = Some(root.clone());
+            messages.push(reply);
+        }
+        session
+            .store
+            .apply_delta(
+                &session.account_id,
+                &fell_core::MailboxDelta {
+                    messages,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let response = call(
+            &mut session,
+            "get_thread_context",
+            json!({ "thread_id": root.as_str(), "budget_tokens": 32_000 }),
+        );
+        assert_eq!(response["result"]["isError"], false);
+        assert!(tool_text(&response).len() <= 256 * 1024);
+        let body = tool_json(&response);
+        assert!(body["omitted"]["thread"].as_u64().unwrap() > 0);
+        assert_eq!(body["items"][0]["message_id"], newest);
+        assert_eq!(body["items"][0]["citation_key"], "m1");
+    }
+
+    #[test]
     fn scopes_are_separate_and_send_is_unknown() {
         let (mut session, thread) = session_with(AgentGrant::enabled(true, false, false), "bot");
         init(&mut session);
@@ -788,6 +866,7 @@ mod tests {
             [
                 "search",
                 "read_thread",
+                "get_thread_context",
                 "list_folders",
                 "list_threads",
                 "list_labels"

@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 use crate::protocol::Session;
 use crate::untrusted::{self, DEFAULT_THREAD_CHARS, MAX_THREAD_CHARS, SNIPPET_CHARS};
 
+mod thread_context;
+
 /// Rows in a `list_threads` page when the caller does not say.
 const DEFAULT_LIST_ROWS: usize = 20;
 /// Most rows one `list_threads` page returns.
@@ -109,6 +111,7 @@ fn dispatch(session: &Session, name: &str, args: &Value) -> Result<Value, String
     match name {
         "search" => search(session, args),
         "read_thread" => read_thread(session, args),
+        "get_thread_context" => thread_context::get(session, args),
         "list_folders" => list_folders(session),
         "list_threads" => list_threads(session, args),
         "list_labels" => list_labels(session),
@@ -1304,6 +1307,7 @@ fn all_tools() -> Vec<Tool> {
                 &["thread_id"],
             ),
         },
+        thread_context::tool(),
         Tool {
             name: "list_folders",
             description: "List this account's folders, Inbox first: name, role (inbox, sent, drafts, trash, junk, archive, all_mail, flagged, or null for an ordinary folder; from the server's own folder marks when it has them), and the number of unread threads. Pass a name to list_threads or move.",
@@ -1712,6 +1716,7 @@ mod tests {
             [
                 "search",
                 "read_thread",
+                "get_thread_context",
                 "list_folders",
                 "list_threads",
                 "list_labels",
@@ -1751,6 +1756,7 @@ mod tests {
             [
                 "search",
                 "read_thread",
+                "get_thread_context",
                 "list_folders",
                 "list_threads",
                 "list_labels"

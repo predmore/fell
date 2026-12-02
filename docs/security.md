@@ -34,6 +34,10 @@ The send tests use in-process backends or synthetic loopback SMTP. The ACP
 tests use a scripted harness. Run them with `cargo test --workspace --all-features`
 on Linux or prefix that command with `fell-dev` on macOS.
 
+`get_thread_context` checks the current read grant and uses the session's
+account. Its text uses the same untrusted-content envelope as thread reads,
+and its serialized reply uses the same 256 KiB limit.
+
 ## Audit follow-ups
 
 - Envelope mailbox metadata and action text while preserving identifiers
