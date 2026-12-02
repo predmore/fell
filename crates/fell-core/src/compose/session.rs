@@ -119,10 +119,19 @@ pub struct AttachmentView {
     pub missing: bool,
 }
 
+/// The session revision and file versions used to build a Compose frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftFrame {
+    instance: u64,
+    revision: u64,
+    files: Vec<(String, FileStamp)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub id: String,
     pub revision: u64,
+    pub frame: DraftFrame,
     pub from: String,
     pub to: Vec<AddressView>,
     pub cc: Vec<AddressView>,
@@ -228,6 +237,7 @@ impl SendLock {
 
 pub struct DraftSession {
     id: String,
+    instance: u64,
     folder: PathBuf,
     account_id: AccountId,
     fields: DraftFields,
@@ -428,9 +438,13 @@ impl DraftSession {
         fields: DraftFields,
         body: String,
     ) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
         let locked_reply = fields.in_reply_to.clone();
         let mut session = Self {
             id,
+            instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             folder,
             account_id,
             fields,
@@ -758,26 +772,36 @@ impl DraftSession {
         &self.reply
     }
 
-    /// The window painted this revision. Records which version of each
-    /// referenced file was on screen. Stats files; never reads them.
-    pub fn mark_seen(&mut self) {
-        if self.seen_revision == self.revision && !self.accept_files {
-            return;
+    pub fn frame_is_current(&self, frame: &DraftFrame) -> bool {
+        self.instance == frame.instance && self.revision == frame.revision
+    }
+
+    /// Record the files this frame listed, even if one changed during paint.
+    pub fn mark_frame_seen(&mut self, frame: &DraftFrame) -> bool {
+        if !self.frame_is_current(frame) {
+            return false;
         }
-        let (listed, _) = workspace::list_closure(&self.folder, &self.fields, &self.body);
-        let current: Vec<(String, FileStamp)> = listed
-            .iter()
-            .map(|file| (file.path.clone(), file.stamp))
-            .collect();
+        if self.seen_revision != self.revision || self.accept_files {
+            self.mark_files_seen(&frame.files);
+        }
+        true
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn mark_seen(&mut self) {
+        self.mark_frame_seen(&self.snapshot().frame);
+    }
+
+    fn mark_files_seen(&mut self, current: &[(String, FileStamp)]) {
         let accept = self.painted_files.is_none() || self.accept_files;
         self.accept_files = false;
         let mut fresh = Vec::new();
         if accept {
             fresh = current.iter().map(|(path, _)| path.clone()).collect();
-            self.painted_files = Some(current.clone());
+            self.painted_files = Some(current.to_vec());
         } else if let Some(painted) = &mut self.painted_files {
             painted.retain(|(path, _)| current.iter().any(|(name, _)| name == path));
-            for (path, stamp) in &current {
+            for (path, stamp) in current {
                 if painted.iter().all(|(name, _)| name != path) {
                     painted.push((path.clone(), *stamp));
                     fresh.push(path.clone());
@@ -795,7 +819,7 @@ impl DraftSession {
             }
         }
         let mut keep = painted;
-        keep.extend(current);
+        keep.extend_from_slice(current);
         self.digests.retain(&keep);
         self.seen_revision = self.revision;
     }
@@ -1464,6 +1488,14 @@ impl DraftSession {
         Snapshot {
             id: self.id.clone(),
             revision: self.revision,
+            frame: DraftFrame {
+                instance: self.instance,
+                revision: self.revision,
+                files: listed
+                    .into_iter()
+                    .map(|file| (file.path, file.stamp))
+                    .collect(),
+            },
             from: self.fields.from.clone(),
             to: self.address_views(&self.fields.to),
             cc: self.address_views(&self.fields.cc),
@@ -2904,6 +2936,16 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_cannot_authorize_another_session_with_the_same_revision() {
+        let (_first_root, first) = temp_session("first body\n");
+        let (_second_root, mut second) = temp_session("second body\n");
+        assert_eq!(first.id(), second.id());
+        assert_eq!(first.revision(), second.revision());
+        assert!(!second.mark_frame_seen(&first.snapshot().frame));
+        assert!(second.prepare_send().unwrap_err().contains("on screen"));
+    }
+
+    #[test]
     fn undo_removes_an_agent_edit() {
         let (_temp, mut session) = temp_session("alpha\n");
         session.edit(session.revision(), "alpha", "beta").unwrap();
@@ -2923,6 +2965,18 @@ mod tests {
         fs::write(session.folder().join("chart.png"), b"replaced").unwrap();
         session.mark_seen();
         session.digests.wait_idle();
+        let err = session.prepare_send().unwrap_err();
+        assert!(err.contains("attachment"), "{err}");
+    }
+
+    #[test]
+    fn a_frame_pins_the_attachment_version_it_listed() {
+        let (_temp, mut session) = temp_session("![chart](chart.png)\n");
+        let path = session.folder().join("chart.png");
+        fs::write(&path, b"initial contents").unwrap();
+        let frame = session.snapshot().frame;
+        fs::write(&path, b"replaced after layout").unwrap();
+        assert!(session.mark_frame_seen(&frame));
         let err = session.prepare_send().unwrap_err();
         assert!(err.contains("attachment"), "{err}");
     }

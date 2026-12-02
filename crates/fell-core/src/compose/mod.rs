@@ -59,8 +59,8 @@ pub use server::{
 };
 pub(crate) use session::signature_range;
 pub use session::{
-    AddressView, AttachmentView, DraftSession, HunkView, ReplyContext, SendLock, SentCopy,
-    Snapshot, append_signature, signature_block,
+    AddressView, AttachmentView, DraftFrame, DraftSession, HunkView, ReplyContext, SendLock,
+    SentCopy, Snapshot, append_signature, signature_block,
 };
 pub use workspace::{
     MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_FILES, attachment_basename, control_dir,
