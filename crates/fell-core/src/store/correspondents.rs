@@ -301,6 +301,76 @@ pub(super) fn suggest(
     Ok(result)
 }
 
+pub(crate) struct PhraseMatch {
+    pub filter_value: String,
+    pub name: Option<String>,
+    pub is_exact: bool,
+}
+
+impl Store {
+    /// Resolve a search phrase against the existing account-local index. Rank
+    /// what the user typed ahead of contact frequency or recency.
+    pub(crate) fn correspondent_phrase_matches(
+        &self,
+        account: &AccountId,
+        phrase: &str,
+        sender: bool,
+    ) -> Result<Vec<PhraseMatch>> {
+        let phrase = fold(phrase);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT address, name FROM correspondents
+             WHERE account_id = ?1
+               AND ((?2 AND received_from > 0) OR (NOT ?2 AND sent_to > 0))
+             ORDER BY address",
+        )?;
+        let mut rows = stmt.query(params![account.as_str(), sender])?;
+        let mut best = 0;
+        let mut matches = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let address: String = row.get(0)?;
+            let name: Option<String> = row.get(1)?;
+            let Some((_, domain)) = address.rsplit_once('@') else {
+                continue;
+            };
+            let name_key = name.as_deref().map(fold);
+            let (rank, value, name) = if address == phrase {
+                (4, address.as_str(), name)
+            } else if domain == phrase {
+                (4, domain, None)
+            } else if domain
+                .split_once('.')
+                .is_some_and(|(stem, _)| stem == phrase)
+            {
+                (3, domain, None)
+            } else if name_key.as_deref() == Some(&phrase) {
+                (3, address.as_str(), name)
+            } else if name_key.is_some_and(|name| name.starts_with(&phrase)) {
+                (1, address.as_str(), name)
+            } else {
+                continue;
+            };
+            if rank < best {
+                continue;
+            }
+            if rank > best {
+                matches.clear();
+                best = rank;
+            }
+            if matches.len() < LIMIT {
+                matches.entry(value.to_owned()).or_insert(name);
+            }
+        }
+        Ok(matches
+            .into_iter()
+            .map(|(filter_value, name)| PhraseMatch {
+                filter_value,
+                name,
+                is_exact: best >= 3,
+            })
+            .collect())
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Sighting {
     person: Address,

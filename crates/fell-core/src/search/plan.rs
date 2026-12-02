@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use super::{parse_date_bound, scan_query};
 use crate::{Error, Result};
 
+mod correspondents;
 mod dates;
+
+pub use correspondents::{PlanCandidate, PlanOutcome, plan};
 
 pub(super) const OPERATORS: &[&str] = &[
     "from", "to", "subject", "in", "label", "has", "is", "before", "after",

@@ -54,7 +54,15 @@ impl QueryPlan {
                     continue;
                 }
                 let phrase = self.text[span.clone()].to_owned();
-                self.text.replace_range(span, "");
+                let start = if first > 0
+                    && first + count == tokens.len()
+                    && self.text[tokens[first - 1].clone()].eq_ignore_ascii_case("from")
+                {
+                    tokens[first - 1].start
+                } else {
+                    span.start
+                };
+                self.text.replace_range(start..span.end, "");
                 self.text = self.text.trim().to_owned();
                 self.filters.push(Operator::After(after));
                 self.filters.extend(before.map(Operator::Before));
