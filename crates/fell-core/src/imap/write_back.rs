@@ -1570,36 +1570,56 @@ impl Pass<'_> {
         target: Option<(&str, outbox::Bound)>,
         refusal: Option<&str>,
     ) -> Result<(), Stop> {
-        let entry = &self.entries[row];
-        let last = entry.attempts + 1 >= MAX_ATTEMPTS;
-        let unchanged = if let Some((target, (validity, next))) = target {
-            self.selected = None;
-            match session.select_with_next(target) {
-                Ok((selected_validity, selected_next)) => {
-                    self.selected = Some((target.to_string(), selected_validity));
-                    selected_validity == validity && next != 0 && selected_next == Some(next)
-                }
-                Err(WriteError::Refused(_)) => false,
-                Err(WriteError::Connection(error)) => return Err(Stop::Connection(error)),
-            }
-        } else {
-            false
-        };
-
-        if last || unchanged {
-            let observed = self.move_source(session, source)?;
-            let proved_absent = unchanged && observed == MoveSource::Present;
+        let last = self.entries[row].attempts + 1 >= MAX_ATTEMPTS;
+        let mut observed = MoveSource::Unknown;
+        let check = (|| {
+            // On the last check, keep a source observation even if reading
+            // the destination later exhausts the line limit.
             if last {
-                return self.give_up_move(row, observed, source, proved_absent);
+                self.selected = None;
+                observed = self.move_source(session, source)?;
             }
-            if proved_absent {
-                return self.retry_as(
-                    row,
-                    DropReason::Refused,
-                    refusal.unwrap_or("MOVE did not reach the target"),
-                    true,
-                );
+            let unchanged = if let Some((target, (validity, next))) = target {
+                self.selected = None;
+                match session.select_with_next(target) {
+                    Ok((selected_validity, selected_next)) => {
+                        self.selected = Some((target.to_string(), selected_validity));
+                        selected_validity == validity && next != 0 && selected_next == Some(next)
+                    }
+                    Err(WriteError::Refused(_)) => false,
+                    Err(WriteError::Connection(error)) => return Err(Stop::Connection(error)),
+                }
+            } else {
+                false
+            };
+            if !last && unchanged {
+                observed = self.move_source(session, source)?;
             }
+            Ok(unchanged)
+        })();
+        let unchanged = match check {
+            Ok(unchanged) => unchanged,
+            Err(stop @ Stop::Connection(Error::ImapLineLimit { .. })) => {
+                if last {
+                    self.give_up_move(row, observed, source, false)?;
+                } else {
+                    self.retry(row, DropReason::UnconfirmedMove, UNCONFIRMED_MOVE)?;
+                }
+                return Err(stop);
+            }
+            Err(stop) => return Err(stop),
+        };
+        let proved_absent = unchanged && observed == MoveSource::Present;
+        if last {
+            return self.give_up_move(row, observed, source, proved_absent);
+        }
+        if proved_absent {
+            return self.retry_as(
+                row,
+                DropReason::Refused,
+                refusal.unwrap_or("MOVE did not reach the target"),
+                true,
+            );
         }
         self.retry(row, DropReason::UnconfirmedMove, UNCONFIRMED_MOVE)
     }

@@ -27,6 +27,7 @@ pub(in crate::imap) struct WriteFixture {
     /// Run the hook when the next `SELECT` arrives, then answer it with NO.
     pub before_refusing_select: Option<Box<dyn FnOnce() + Send>>,
     pub refuse_select_mailbox: Option<String>,
+    pub oversized_select_mailbox: Option<String>,
     /// Answer `UID SEARCH HEADER Message-ID` with NO.
     pub refuse_search: bool,
     /// Return this many tagged-OK empty HEADER searches before finding the copy.
@@ -85,13 +86,14 @@ pub(super) fn handle(
         "SELECT" => {
             *selection = None;
             let mailbox = mailbox_name(rest);
-            let (hook, nomodseq, read_only, refused) = {
+            let (hook, nomodseq, read_only, refused, oversized) = {
                 let mut writes = writes.lock().expect("writes");
                 (
                     writes.before_refusing_select.take(),
                     writes.nomodseq,
                     writes.read_only_mailbox.as_deref() == Some(mailbox.as_str()),
                     writes.refuse_select_mailbox.as_deref() == Some(mailbox.as_str()),
+                    writes.oversized_select_mailbox.as_deref() == Some(mailbox.as_str()),
                 )
             };
             let refused = refused || hook.is_some();
@@ -100,6 +102,8 @@ pub(super) fn handle(
             }
             if refused {
                 format!("{tag} NO SELECT refused\r\n")
+            } else if oversized {
+                format!("* OK {}\r\n{tag} OK SELECT\r\n", "x".repeat(1024 * 1024))
             } else {
                 let state = state.lock().expect("state");
                 if let Some(folder) = state.mailboxes.iter().find(|item| item.name == mailbox) {

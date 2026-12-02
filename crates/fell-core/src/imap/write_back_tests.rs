@@ -7504,6 +7504,7 @@ fn a_partial_move_keeps_its_retry_bound_when_the_destination_check_cannot_run() 
         let rows = fx.store.outbox(account).unwrap();
         assert!(rows[0].move_placement_verified);
         assert_eq!((rows[1].state, rows[1].sent), (OutboxState::Pending, true));
+        assert_eq!(rows[1].attempts, u32::from(!disconnected));
         assert_eq!(rows[1].target_bound, Some((30, 2)));
         assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
         assert_eq!(fx.on_server("INBOX"), [(2, "Bravo".into())]);
@@ -7553,6 +7554,82 @@ fn a_partial_move_keeps_its_retry_bound_when_the_destination_check_cannot_run() 
 }
 
 #[test]
+fn oversized_move_recovery_replies_use_the_retry_budget() {
+    for oversized_target in [true, false] {
+        let fx = Fixture::new();
+        let account = &fx.account.id;
+        let alpha = fx.thread("INBOX", "Alpha");
+        fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+        fx.server.writes.lock().unwrap().lose_before_move = true;
+        assert!(fx.replay_as_window().interrupted.is_some());
+        let row = &fx.store.outbox(account).unwrap()[0];
+        assert!(row.sent);
+        assert_eq!(row.attempts, 0);
+
+        if oversized_target {
+            fx.server.writes.lock().unwrap().oversized_select_mailbox = Some("Archive".into());
+        } else {
+            fx.server.state.lock().unwrap().mailboxes[0].messages[0]
+                .flags
+                .push("x".repeat(1024 * 1024));
+        }
+        fx.clear_commands();
+        let max_attempts = super::write_back::MAX_ATTEMPTS;
+        for attempt in 1..=max_attempts {
+            fx.make_due();
+            let report = fx.replay_as_window();
+            assert!(
+                report
+                    .interrupted
+                    .as_deref()
+                    .is_some_and(|error| error.contains("exceeds the")),
+                "{report:?}"
+            );
+            let row = &fx.store.outbox(account).unwrap()[0];
+            if attempt < max_attempts {
+                assert_eq!((row.state, row.attempts), (OutboxState::Pending, attempt));
+                assert!(row.sent);
+                assert!(row.retry_unix > crate::outbox::now_unix());
+                assert_eq!(report.waiting, 1);
+            } else {
+                assert_eq!(row.state, OutboxState::Dropped);
+                assert_eq!(report.waiting, 0);
+                let reason = if oversized_target {
+                    DropReason::MoveRestored
+                } else {
+                    DropReason::UnconfirmedMove
+                };
+                assert_eq!(report.dropped[0].reason, reason);
+                assert_eq!(
+                    fx.store.write_back_status(account, true).unwrap().notices[0]
+                        .1
+                        .reason,
+                    reason
+                );
+            }
+        }
+        if oversized_target {
+            assert_eq!(fx.subjects("INBOX"), ["Alpha", "Bravo"]);
+            assert!(fx.subjects("Archive").is_empty());
+        } else {
+            assert_eq!(fx.subjects("INBOX"), ["Bravo"]);
+            assert_eq!(fx.subjects("Archive"), ["Alpha"]);
+        }
+        assert!(
+            without_tags(&fx.commands())
+                .iter()
+                .all(|command| { command != "LOGOUT" && !command.starts_with("UID MOVE ") })
+        );
+        assert_eq!(
+            fx.on_server("INBOX"),
+            [(1, "Alpha".into()), (2, "Bravo".into())]
+        );
+        assert!(fx.on_server("Archive").is_empty());
+        assert_eq!(fx.replay_as_window(), Default::default());
+    }
+}
+
+#[test]
 fn a_move_no_without_copyuid_does_not_duplicate_a_partial_copy() {
     let fx = Fixture::new();
     let account = &fx.account.id;
@@ -7568,11 +7645,17 @@ fn a_move_no_without_copyuid_does_not_duplicate_a_partial_copy() {
 
     assert_eq!(fx.replay_as_window().waiting, 1);
     assert!(fx.store.outbox(account).unwrap()[0].sent);
-    for _ in 1..super::write_back::MAX_ATTEMPTS {
-        fx.make_due();
-        fx.replay_as_window();
-    }
+    let dropped = fx.replay_until_dropped();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].reason, DropReason::MoveRestored);
+    assert_eq!(fx.subjects("INBOX"), ["Alpha", "Bravo"]);
     assert_eq!(fx.replay_as_window(), Default::default());
+
+    fx.store.undo(account).unwrap();
+    fx.replay_as_window();
+    let notices = fx.store.unconfirmed_server_moves(account).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].reason, DropReason::UnconfirmedReverse);
     let moves: Vec<_> = without_tags(&fx.commands())
         .into_iter()
         .filter(|line| line.starts_with("UID MOVE "))
