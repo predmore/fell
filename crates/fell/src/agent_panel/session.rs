@@ -238,13 +238,29 @@ pub struct PermissionCard {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CardOutcome {
-    Chosen(String),
+    Chosen { kind: PermissionKind, label: String },
     Cancelled,
+}
+
+impl CardOutcome {
+    pub fn allowed(&self) -> bool {
+        matches!(
+            self,
+            Self::Chosen {
+                kind: PermissionKind::AllowOnce | PermissionKind::AllowAlways,
+                ..
+            }
+        )
+    }
 }
 
 impl PermissionCard {
     pub fn waiting(&self) -> bool {
         self.outcome.is_none()
+    }
+
+    fn allowed(&self) -> bool {
+        self.outcome.as_ref().is_some_and(CardOutcome::allowed)
     }
 
     /// Option rows a key can reach. An "always" option has no letter but is
@@ -722,6 +738,9 @@ impl Session {
     }
 
     fn add_tool(&mut self, mut call: ToolCallInfo, permission_bound: bool) {
+        if self.permission_blocks_result(&call.id) {
+            return;
+        }
         // A harness may announce a call and then ask permission for it; the
         // second sighting updates the transcript without changing its identity.
         if let Some(line) = self.tool_mut(&call.id) {
@@ -740,7 +759,8 @@ impl Session {
         }
         let mut line = self.new_tool_line(call);
         line.permission_bound = permission_bound;
-        if !permission_bound && let Some(request) = self.permission_call(&line.call.id) {
+        if !permission_bound && let Some(card) = self.permission_card(&line.call.id) {
+            let request = &card.call;
             line.bind_permission(request, self.is_verified_fell(request));
         }
         self.append_tool(line);
@@ -802,11 +822,15 @@ impl Session {
         }
     }
 
-    fn permission_call(&self, id: &str) -> Option<&ToolCallInfo> {
+    fn permission_card(&self, id: &str) -> Option<&PermissionCard> {
         self.current_items().find_map(|(_, item)| match item {
-            Item::Permission(card) if card.call.id == id => Some(&card.call),
+            Item::Permission(card) if card.call.id == id => Some(card),
             _ => None,
         })
+    }
+
+    fn permission_blocks_result(&self, id: &str) -> bool {
+        self.permission_card(id).is_some_and(|card| !card.allowed())
     }
 
     fn pin_permission(&mut self, request: &ToolCallInfo) -> Option<bool> {
@@ -828,13 +852,16 @@ impl Session {
             }
             return Some(verified);
         }
-        if let Some(previous) = self.permission_call(&request.id) {
-            return same_permission_command(previous, request).then_some(false);
+        if let Some(previous) = self.permission_card(&request.id) {
+            return same_permission_command(&previous.call, request).then_some(false);
         }
         Some(verified)
     }
 
     fn update_tool(&mut self, delta: ToolCallDelta) {
+        if self.permission_blocks_result(&delta.id) {
+            return;
+        }
         if let Some(line) = self.tool_mut(&delta.id) {
             patch(line, delta);
             return;
@@ -842,9 +869,9 @@ impl Session {
         if delta.status.is_none() && delta.content.is_none() && delta.raw_output.is_none() {
             return;
         }
-        if let Some(call) = self.permission_call(&delta.id) {
+        if let Some(card) = self.permission_card(&delta.id) {
             // Keep the card's request intact and show the result in the transcript.
-            let mut line = self.new_tool_line(call.clone());
+            let mut line = self.new_tool_line(card.call.clone());
             line.permission_bound = true;
             patch(&mut line, delta);
             self.append_tool(line);
@@ -924,7 +951,7 @@ fn permission_input_preview(call: &ToolCallInfo) -> Result<Option<String>, ()> {
         if text.trim().is_empty() {
             return Err(());
         }
-        text.replace('\n', "\\n")
+        text.trim_start().replace('\n', "\\n")
     } else {
         let (preview, cut) = json_preview(input, ARGUMENT_SCAN_BYTES, false);
         if cut || (!inspect_arguments(input)? && field.is_some()) {
@@ -964,7 +991,8 @@ fn inspect_argument_text(text: &str) -> Result<bool, ()> {
 }
 
 fn visible_preview(text: &str, chars: usize, source_cut: bool) -> Option<String> {
-    if text.trim().is_empty() {
+    let text = text.trim_start();
+    if text.is_empty() {
         return None;
     }
     let cut_at = text.char_indices().nth(chars).map(|(end, _)| end);
@@ -973,8 +1001,7 @@ fn visible_preview(text: &str, chars: usize, source_cut: bool) -> Option<String>
             .char_indices()
             .nth(chars - 1)
             .map_or(text.len(), |(end, _)| end);
-        let shown = &text[..end];
-        return (!shown.trim().is_empty()).then(|| format!("{shown}…"));
+        return Some(format!("{}…", &text[..end]));
     }
     Some(text.to_owned())
 }
@@ -1116,6 +1143,19 @@ mod tests {
             Some("[\"visible command\"]")
         );
 
+        for padding in [" ".repeat(298), " ".repeat(300), "\u{2003}\n ".repeat(400)] {
+            let padded = format!("{padding}visible command");
+            request.raw_input = Some(serde_json::json!({"query": padded, "command": padded}));
+            assert_eq!(
+                permission_input_preview(&request).unwrap().as_deref(),
+                Some("visible command")
+            );
+            assert_eq!(
+                ToolLine::new(request.clone(), false, false).detail(),
+                Some("visible command")
+            );
+        }
+
         request.raw_input = Some(serde_json::json!({"command": ["é".repeat(1600)]}));
         let preview = permission_input_preview(&request).unwrap().unwrap();
         assert_eq!(preview.chars().count(), 300);
@@ -1134,7 +1174,6 @@ mod tests {
             serde_json::json!({"command": "visible", "argv": ["\u{202e}"]}),
             serde_json::json!({"path": "fixture.txt", "options": {"value": "\u{202e}"}}),
             serde_json::json!({"path": "fixture.txt", "options": {"\u{202e}": true}}),
-            serde_json::json!({"command": format!("{}visible", " ".repeat(300))}),
             serde_json::json!({"argv": {"nested": ["\u{202e}"]}}),
             serde_json::json!({"command": ["x".repeat(ARGUMENT_SCAN_BYTES)]}),
         ] {
@@ -1263,7 +1302,13 @@ mod tests {
         assert_eq!(card.input_preview.as_deref(), Some("example.txt"));
         assert_eq!(card.call.raw_input.as_ref().unwrap()["path"], "example.txt");
 
-        session.mark_answered(PermissionId(1), CardOutcome::Chosen("Allowed once".into()));
+        session.mark_answered(
+            PermissionId(1),
+            CardOutcome::Chosen {
+                kind: PermissionKind::AllowOnce,
+                label: "Allowed once".into(),
+            },
+        );
         let output = serde_json::json!({"bytes": 12});
         let effects = session.apply(
             HostEvent::ToolCallUpdate(ToolCallDelta {
@@ -1293,6 +1338,68 @@ mod tests {
     }
 
     #[test]
+    fn tool_results_cannot_appear_for_unapproved_permissions() {
+        for announced in [false, true] {
+            for decision in [
+                None,
+                Some(PermissionKind::RejectOnce),
+                Some(PermissionKind::Other),
+            ] {
+                let (mut session, now) = session(never);
+                let id = PermissionId(1);
+                let mut request = call("request", "Read file");
+                if announced {
+                    session.apply(HostEvent::ToolCall(request.clone()), now);
+                }
+                session.apply(
+                    HostEvent::Permission {
+                        id,
+                        tool_call: request.clone(),
+                        options: allow(),
+                    },
+                    now,
+                );
+                let delta = ToolCallDelta {
+                    id: request.id.clone(),
+                    title: None,
+                    kind: None,
+                    status: Some(ToolStatus::Completed),
+                    raw_input: None,
+                    raw_output: Some(serde_json::json!("unapproved result")),
+                    content: None,
+                    truncated: Default::default(),
+                    mcp_tool: None,
+                };
+                request.status = ToolStatus::Completed;
+                request.content = "unapproved result".into();
+                session.apply(HostEvent::ToolCallUpdate(delta.clone()), now);
+                session.apply(HostEvent::ToolCall(request.clone()), now);
+                match decision {
+                    Some(kind) => session.mark_answered(
+                        id,
+                        CardOutcome::Chosen {
+                            kind,
+                            label: "Allowed once".into(),
+                        },
+                    ),
+                    None => {
+                        session.apply(HostEvent::PermissionWithdrawn { id }, now);
+                    }
+                };
+                session.apply(HostEvent::ToolCallUpdate(delta), now);
+                session.apply(HostEvent::ToolCall(request), now);
+
+                assert_eq!(session.items.len(), if announced { 2 } else { 1 });
+                if announced {
+                    let row = session.tool_mut("request").unwrap();
+                    assert_eq!(row.call.status, ToolStatus::Pending);
+                    assert!(row.output().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_permission_pins_the_command_on_a_previously_announced_row() {
         let (mut session, now) = session(never);
         let mut announced = call("request", "Read preliminary file");
@@ -1318,6 +1425,13 @@ mod tests {
         assert!(row.call.raw_output.is_none());
         assert!(!row.output_truncated());
 
+        session.mark_answered(
+            PermissionId(1),
+            CardOutcome::Chosen {
+                kind: PermissionKind::AllowOnce,
+                label: "Allowed once".into(),
+            },
+        );
         announced.raw_output = Some(serde_json::json!({"result": "approved file"}));
         announced.truncated.raw_output = false;
         session.apply(HostEvent::ToolCall(announced), now);

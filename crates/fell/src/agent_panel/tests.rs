@@ -1054,7 +1054,11 @@ fn an_answered_card_says_what_was_decided() {
     press(&mut panel, text("y"), armed);
     assert!(panel.session().unwrap().items.iter().any(|item| matches!(
         item,
-        Item::Permission(card) if card.outcome == Some(CardOutcome::Chosen("Allowed once".into()))
+        Item::Permission(card) if matches!(
+            &card.outcome,
+            Some(CardOutcome::Chosen { kind: PermissionKind::AllowOnce, label })
+                if label == "Allowed once"
+        )
     )));
 }
 
@@ -1095,7 +1099,11 @@ fn a_click_on_an_old_sessions_card_never_answers_the_new_one() {
     // And it records the new card's decision, not the old card's options.
     assert!(matches!(
         panel.session().unwrap().items.last(),
-        Some(Item::Permission(card)) if card.outcome == Some(CardOutcome::Chosen("Denied".into()))
+        Some(Item::Permission(card)) if matches!(
+            &card.outcome,
+            Some(CardOutcome::Chosen { kind: PermissionKind::RejectOnce, label })
+                if label == "Denied"
+        )
     ));
 }
 

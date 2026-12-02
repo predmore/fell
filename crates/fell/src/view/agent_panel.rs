@@ -2392,12 +2392,10 @@ fn permission_card(
         // The decision first; the command is what shortens.
         let (mark, color, word) = match outcome {
             // A decision, not a result: a quiet mark, not a tool's green ✓.
-            CardOutcome::Chosen(name)
-                if name.starts_with("Allowed") || name == "Always allowed" =>
-            {
-                ("✓", theme.dimmed, name.clone())
+            CardOutcome::Chosen { label, .. } if outcome.allowed() => {
+                ("✓", theme.dimmed, label.clone())
             }
-            CardOutcome::Chosen(name) => ("✗", theme.dimmed, name.clone()),
+            CardOutcome::Chosen { label, .. } => ("✗", theme.dimmed, label.clone()),
             CardOutcome::Cancelled => ("✗", theme.dimmed, "Cancelled".to_owned()),
         };
         return div()

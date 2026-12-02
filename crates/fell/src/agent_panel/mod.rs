@@ -899,7 +899,7 @@ impl Panel {
     fn answer(&mut self, id: PermissionId, option: Option<OptionId>, now: Instant) -> Vec<Effect> {
         // The waiting card with that ID (as `mark_answered` finds it), so an
         // old answered card with the same ID never names the decision.
-        let name = self.session().and_then(|session| {
+        let decision = self.session().and_then(|session| {
             session.items.iter().rev().find_map(|item| match item {
                 Item::Permission(card) if card.id == id && card.waiting() => card
                     .options
@@ -907,18 +907,21 @@ impl Panel {
                     .find(|choice| Some(&choice.id) == option.as_ref())
                     // What was decided, in the past tense: the harness's
                     // option label reads like a button once answered.
-                    .map(|choice| match choice.kind {
-                        PermissionKind::AllowOnce => "Allowed once".to_owned(),
-                        PermissionKind::AllowAlways => "Always allowed".to_owned(),
-                        PermissionKind::RejectOnce => "Denied".to_owned(),
-                        PermissionKind::RejectAlways => "Always denied".to_owned(),
-                        PermissionKind::Other => choice.name.clone(),
+                    .map(|choice| CardOutcome::Chosen {
+                        kind: choice.kind,
+                        label: match choice.kind {
+                            PermissionKind::AllowOnce => "Allowed once".to_owned(),
+                            PermissionKind::AllowAlways => "Always allowed".to_owned(),
+                            PermissionKind::RejectOnce => "Denied".to_owned(),
+                            PermissionKind::RejectAlways => "Always denied".to_owned(),
+                            PermissionKind::Other => choice.name.clone(),
+                        },
                     }),
                 _ => None,
             })
         });
         if let Some(session) = self.session_mut() {
-            session.mark_answered(id, CardOutcome::Chosen(name.unwrap_or_default()));
+            session.mark_answered(id, decision.unwrap_or(CardOutcome::Cancelled));
         }
         // On to the next waiting card, else the prompt.
         match self.waiting_card() {
