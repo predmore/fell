@@ -849,6 +849,11 @@ fn open_confined(folder: &Path, relative: &str) -> Result<(fs::File, u64), ReadL
         }
     }
     let file = open_child(&current, file_name, false)?;
+    if !file.metadata().map_err(ReadLimit::Io)?.is_file() {
+        return Err(ReadLimit::Refused(format!(
+            "attachment `{relative}` must be a regular file"
+        )));
+    }
     if !descriptor_inside(&file, &root) {
         return Err(ReadLimit::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -871,7 +876,7 @@ fn open_child(dir: &fs::File, name: &str, directory: bool) -> Result<fs::File, R
     let flags = if directory {
         O_NOFOLLOW | O_DIRECTORY
     } else {
-        O_NOFOLLOW
+        O_NOFOLLOW | libc::O_NONBLOCK
     };
     OpenOptions::new()
         .read(true)
@@ -897,6 +902,14 @@ pub fn image_file(folder: &Path, src: &str) -> Option<PathBuf> {
     }
     let path = resolve_inside(folder, src).ok()?;
     path.is_file().then_some(path)
+}
+
+/// Read a local preview through the same bounded, confined path as Send.
+pub fn read_image_preview(folder: &Path, src: &str, limit: u64) -> Option<(Vec<u8>, FileStamp)> {
+    if !is_local_image(src) {
+        return None;
+    }
+    read_attachment(folder, src, limit).ok()
 }
 
 pub fn resolve_inside(folder: &Path, raw: &str) -> Result<PathBuf, String> {

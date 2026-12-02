@@ -13,13 +13,16 @@ use std::net::Ipv6Addr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use fell_core::compose::{
     BlockBody, DraftFrame, DraftHub, DraftSaveStatus, HunkKind, SaveReceipt, SendLock, Snapshot,
     StyleKind, StyleSpan, StyledDoc, html_to_doc, line_styles, markdown_to_doc,
 };
-use fell_core::{AccountId, MailBackend};
+use fell_core::{
+    AccountId, MailBackend,
+    compose::{AttachmentView, FileStamp},
+};
 use gpui::{
     Context, FocusHandle, FontWeight, KeyDownEvent, Pixels, RenderImage, SharedString,
     StatefulInteractiveElement, Window, deferred, div, img, prelude::*, px, rems, rgb, rgba,
@@ -7142,6 +7145,7 @@ pub(crate) fn render_draft_doc(
         preserve_quote_tabs: false,
         list_gap: fell_render::READER_LIST_GAP,
         list_line_height: None,
+        attachments: None,
     };
     render_doc(
         &safe_doc(doc),
@@ -7370,6 +7374,7 @@ struct Paint<'a> {
     list_gap: f32,
     /// The reader inherits its line height from the message card.
     list_line_height: Option<gpui::Pixels>,
+    attachments: Option<&'a [AttachmentView]>,
 }
 
 impl Paint<'_> {
@@ -7381,6 +7386,7 @@ impl Paint<'_> {
             preserve_quote_tabs: false,
             list_gap: 0.,
             list_line_height: Some(body_line_height(text_px)),
+            attachments: None,
         }
     }
 }
@@ -7510,7 +7516,9 @@ fn render_block_with_source(
                     })
                 })
         }
-        BlockBody::Image { alt, src } => clickable(image_block(alt, src, folder, colors)),
+        BlockBody::Image { alt, src } => {
+            clickable(image_block(alt, src, folder, paint.attachments, colors))
+        }
     }
 }
 
@@ -7748,12 +7756,21 @@ fn push_inline_piece(
     }
 }
 
-fn image_block(alt: &str, src: &str, folder: &Path, colors: Palette) -> gpui::Div {
+fn image_block(
+    alt: &str,
+    src: &str,
+    folder: &Path,
+    attachments: Option<&[AttachmentView]>,
+    colors: Palette,
+) -> gpui::Div {
     let block = div().flex().flex_col().items_start().gap_1();
-    let Some(path) = fell_core::compose::image_file(folder, src) else {
+    let expected = attachments
+        .and_then(|files| files.iter().find(|file| file.path == src))
+        .and_then(|file| file.file_stamp);
+    if attachments.is_some() && expected.is_none() {
         return missing_image(block, alt, colors);
-    };
-    let Some(preview) = preview_file(&path) else {
+    }
+    let Some(preview) = preview_file(folder, src, expected) else {
         return missing_image(block, alt, colors);
     };
     block.child(
@@ -7785,8 +7802,7 @@ const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 enum Slot {
     Ready {
-        stamp: SystemTime,
-        len: u64,
+        stamp: FileStamp,
         used: u64,
         bytes: usize,
         image: Arc<RenderImage>,
@@ -7794,8 +7810,7 @@ enum Slot {
         height: f32,
     },
     Rejected {
-        stamp: SystemTime,
-        len: u64,
+        stamp: FileStamp,
         used: u64,
     },
 }
@@ -7838,28 +7853,29 @@ fn release_previews(folder: &Path) {
     cache.entries.retain(|path, _| !path.starts_with(folder));
 }
 
-fn preview_file(path: &Path) -> Option<Preview> {
+fn preview_file(folder: &Path, src: &str, expected: Option<FileStamp>) -> Option<Preview> {
+    let path = fell_core::compose::image_file(folder, src)?;
     let mut cache = preview_cache().lock().ok()?;
     cache.entries.retain(|cached, _| cached.is_file());
-    let meta = std::fs::metadata(path).ok()?;
-    let stamp = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    let len = meta.len();
-    if !meta.is_file() || len > MAX_FILE_BYTES {
-        remember(&mut cache, path, stamp, len, None);
+    let meta = std::fs::metadata(&path).ok()?;
+    let stamp = FileStamp::of(&meta);
+    if expected.is_some_and(|expected| expected != stamp) {
         return None;
     }
-    if let Some(hit) = cache.entries.get(path) {
+    if !meta.is_file() || stamp.len > MAX_FILE_BYTES {
+        remember(&mut cache, &path, stamp, None);
+        return None;
+    }
+    if let Some(hit) = cache.entries.get(&path) {
         let same = match hit {
             Slot::Ready {
                 stamp: cached_stamp,
-                len: cached_len,
                 ..
             }
             | Slot::Rejected {
                 stamp: cached_stamp,
-                len: cached_len,
                 ..
-            } => *cached_stamp == stamp && *cached_len == len,
+            } => *cached_stamp == stamp,
         };
         if same {
             return match hit {
@@ -7878,27 +7894,20 @@ fn preview_file(path: &Path) -> Option<Preview> {
         }
     }
     drop(cache);
-    let bytes = std::fs::read(path).ok()?;
+    let (bytes, read_stamp) = fell_core::compose::read_image_preview(folder, src, MAX_FILE_BYTES)?;
+    if read_stamp != stamp {
+        return None;
+    }
     let preview = preview_bytes(&bytes);
     let mut cache = preview_cache().lock().ok()?;
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file()
-        || meta.len() != len
-        || meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) != stamp
-    {
-        return preview;
+    if FileStamp::of(&std::fs::metadata(&path).ok()?) != stamp {
+        return None;
     }
-    remember(&mut cache, path, stamp, len, preview.as_ref());
+    remember(&mut cache, &path, stamp, preview.as_ref());
     preview
 }
 
-fn remember(
-    cache: &mut PreviewCache,
-    path: &Path,
-    stamp: SystemTime,
-    len: u64,
-    preview: Option<&Preview>,
-) {
+fn remember(cache: &mut PreviewCache, path: &Path, stamp: FileStamp, preview: Option<&Preview>) {
     cache.clock = cache.clock.wrapping_add(1);
     let used = cache.clock;
     let slot = if let Some(preview) = preview {
@@ -7909,7 +7918,6 @@ fn remember(
         }
         Slot::Ready {
             stamp,
-            len,
             used,
             bytes,
             image: Arc::clone(&preview.image),
@@ -7917,7 +7925,7 @@ fn remember(
             height: preview.height,
         }
     } else {
-        Slot::Rejected { stamp, len, used }
+        Slot::Rejected { stamp, used }
     };
     cache.entries.insert(path.to_path_buf(), slot);
     while cache.entries.len() > MAX_CACHE_ENTRIES
@@ -9779,48 +9787,52 @@ mod tests {
     fn preview_cache_rejects_without_rereading_and_drops() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
-        assert!(super::preview_file(&root).is_none());
+        assert!(super::preview_file(&root, ".", None).is_none());
 
         let huge = root.join("huge.bin");
         let file = std::fs::File::create(&huge).unwrap();
         file.set_len(super::MAX_FILE_BYTES + 1).unwrap();
         drop(file);
-        assert!(super::preview_file(&huge).is_none());
-        assert!(super::preview_file(&huge).is_none());
+        assert!(super::preview_file(&root, "huge.bin", None).is_none());
+        assert!(super::preview_file(&root, "huge.bin", None).is_none());
 
         let bad = root.join("bad.png");
         let chart = crate::png::chart_png();
         std::fs::write(&bad, vec![0u8; chart.len()]).unwrap();
-        let stamp = std::fs::metadata(&bad).unwrap().modified().unwrap();
-        assert!(super::preview_file(&bad).is_none());
-        std::fs::write(&bad, &chart).unwrap();
-        std::fs::File::open(&bad)
+        let metadata = std::fs::metadata(&bad).unwrap();
+        let old_stamp = super::FileStamp::of(&metadata);
+        assert!(super::preview_file(&root, "bad.png", Some(old_stamp)).is_none());
+        let replacement = root.join("replacement.png");
+        std::fs::write(&replacement, &chart).unwrap();
+        std::fs::File::open(&replacement)
             .unwrap()
-            .set_modified(stamp)
+            .set_modified(metadata.modified().unwrap())
             .unwrap();
+        std::fs::rename(replacement, &bad).unwrap();
         assert!(
-            super::preview_file(&bad).is_none(),
-            "a rejection sticks until size or mtime changes"
+            super::preview_file(&root, "bad.png", Some(old_stamp)).is_none(),
+            "a frame cannot show bytes from a replacement file"
         );
-        let later = stamp + std::time::Duration::from_secs(2);
-        std::fs::File::open(&bad)
-            .unwrap()
-            .set_modified(later)
-            .unwrap();
-        assert!(super::preview_file(&bad).is_some());
+        let new_stamp = super::FileStamp::of(&std::fs::metadata(&bad).unwrap());
+        assert_eq!(
+            (new_stamp.len, new_stamp.mtime),
+            (old_stamp.len, old_stamp.mtime)
+        );
+        assert!(super::preview_file(&root, "bad.png", Some(new_stamp)).is_some());
 
         std::fs::remove_file(&bad).unwrap();
         let other = root.join("other.png");
         std::fs::write(&other, &chart).unwrap();
-        assert!(super::preview_file(&other).is_some());
+        assert!(super::preview_file(&root, "other.png", None).is_some());
         let cache = super::preview_cache().lock().unwrap();
         assert!(!cache.entries.contains_key(&bad));
         drop(cache);
 
         for index in 0..super::MAX_CACHE_ENTRIES + 3 {
-            let path = root.join(format!("n{index}.png"));
+            let name = format!("n{index}.png");
+            let path = root.join(&name);
             std::fs::write(&path, &chart).unwrap();
-            assert!(super::preview_file(&path).is_some());
+            assert!(super::preview_file(&root, &name, None).is_some());
         }
         let cache = super::preview_cache().lock().unwrap();
         let kept = cache

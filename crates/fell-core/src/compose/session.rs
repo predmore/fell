@@ -117,6 +117,7 @@ pub struct AttachmentView {
     pub bytes: u64,
     pub inline: bool,
     pub missing: bool,
+    pub file_stamp: Option<FileStamp>,
 }
 
 /// The session revision and file versions used to build a Compose frame.
@@ -1460,6 +1461,7 @@ impl DraftSession {
                 bytes: file.len,
                 inline: file.inline,
                 missing: false,
+                file_stamp: Some(file.stamp),
             })
             .collect();
         let mut inline_paths = None;
@@ -1477,6 +1479,7 @@ impl DraftSession {
                         .iter()
                         .any(|inline| inline == path),
                     missing: true,
+                    file_stamp: None,
                 });
             }
         }
