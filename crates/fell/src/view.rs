@@ -20392,6 +20392,19 @@ mod tests {
         pending_inbox_with_store(None)
     }
 
+    pub(super) fn pending_inbox_with_live_store()
+    -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
+        pending_inbox_with_store(Some(in_memory_test_store()))
+    }
+
+    fn in_memory_test_store() -> super::StoreClient {
+        let (store, _) = super::StoreClient::spawn(
+            || (fell_core::Store::open_in_memory().unwrap(), ()),
+            futures::channel::mpsc::unbounded().0,
+        );
+        store
+    }
+
     fn pending_inbox_with_store(
         shared_store: Option<super::StoreClient>,
     ) -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
@@ -20517,10 +20530,7 @@ mod tests {
     ) {
         // The conversation below is the fixture. An async mailbox-open
         // reply would replace it while the test advances the executor clock.
-        let (store, _) = super::StoreClient::spawn(
-            || (fell_core::Store::open_in_memory().unwrap(), ()),
-            futures::channel::mpsc::unbounded().0,
-        );
+        let store = in_memory_test_store();
         store.stop().unwrap().join().unwrap();
         let (mut app, reader) = pending_inbox_with_store(Some(store));
         app.run_until_parked();
@@ -20883,10 +20893,7 @@ mod tests {
         gpui::WindowHandle<super::Inbox>,
         String,
     ) {
-        let (store, _) = super::StoreClient::spawn(
-            || (fell_core::Store::open_in_memory().unwrap(), ()),
-            futures::channel::mpsc::unbounded().0,
-        );
+        let store = in_memory_test_store();
         // Keep mailbox updates from replacing the reader fixture.
         store.stop().unwrap().join().unwrap();
         let (mut app, inbox) = pending_inbox_with_store(Some(store));

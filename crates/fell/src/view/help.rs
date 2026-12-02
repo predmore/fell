@@ -365,6 +365,12 @@ pub fn key_reference_markdown() -> String {
     for (action, keys) in crate::compose_ui::leader_bindings(&keymap) {
         write_key_reference_row(&mut out, action, &keys);
     }
+    out.push_str(
+        "\n## Agent panel citations\n\n\
+         In a reply, `Tab` and `Shift-Tab` move through links and mail citation\n\
+         chips. Press `Enter` or `o` on a citation to open its conversation and\n\
+         select the cited message.\n",
+    );
     out
 }
 

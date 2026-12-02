@@ -3204,7 +3204,7 @@ mod tests {
 
     #[test]
     fn a_known_message_citation_is_keyboard_reachable_and_keeps_the_reply_text() {
-        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        let (mut app, inbox) = crate::view::tests::pending_inbox_with_live_store();
         let handle: gpui::AnyWindowHandle = inbox.into();
         let (store, account, message, seeded) = inbox
             .update(&mut app, |inbox, _, _| {

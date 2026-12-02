@@ -258,7 +258,7 @@ impl StoreClient {
                 crate::fixtures::seed_if_empty(store, &account)?;
                 let mut other = account.clone();
                 other.id = AccountId("other".into());
-                store.upsert_account(&other)?;
+                store.testing_seed_legacy_account(&other)?;
                 let threads = store.list_threads(&account.id)?;
                 let mut message = store
                     .thread_messages(&account.id, &threads[0].thread_id)?
