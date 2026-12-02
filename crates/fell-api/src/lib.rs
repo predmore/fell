@@ -69,6 +69,14 @@ opaque_id!(
     PartId
 );
 opaque_id!(
+    /// Validator for opening a previously selected part.
+    PartMetadataVersion
+);
+opaque_id!(
+    /// Validator for the decoded bytes of a part.
+    PartRevision
+);
+opaque_id!(
     /// Stored content that can be read in bounded chunks.
     BlobId
 );

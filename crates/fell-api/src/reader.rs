@@ -74,6 +74,9 @@ pub struct ThreadMessage {
     pub reader_parts: ReaderParts,
     /// Metadata for an existing stored body revision.
     pub stored_body: Option<StoredBody>,
+    /// The web preview exceeded the remaining budget at this message's
+    /// position, even if the message was collapsed. Set during prefetch.
+    pub web_preview_over_budget: bool,
     /// MIME part metadata in message order.
     pub parts: Vec<MessagePart>,
 }
@@ -111,12 +114,10 @@ pub struct StoredBody {
     pub revision: BodyRevision,
     pub html: bool,
     pub plain: bool,
-    /// Size estimate used to decide whether to prefetch.
-    pub preview_bytes: u64,
-    pub has_delivery_headers: bool,
 }
 
-/// Opaque validator for a stored body's current revision.
+/// Opaque, fixed-width validator for a stored body's revision. Providers
+/// can derive it from their native revision and callers can store it inline.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
     feature = "serde",
