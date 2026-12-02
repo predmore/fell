@@ -12,6 +12,7 @@ mod diagnostics;
 pub(crate) mod disclosure;
 mod frame_readout;
 mod help;
+pub use help::key_reference_markdown;
 #[cfg(test)]
 mod native_growth_tests;
 mod notification_actions;
