@@ -1,5 +1,7 @@
 //! Shared contract for one-shot AI features and their network-free tests.
 
+mod acp_runner;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,6 +10,8 @@ use async_io::Timer;
 use futures::channel::oneshot;
 use futures::future::{self, Either, FutureExt, Shared};
 use serde_json::Value;
+
+pub use acp_runner::{AcpRunner, AiLaunch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AiFeature {
@@ -104,15 +108,62 @@ impl AiTaskOutput {
         self.0
     }
 
-    /// Decode a harness reply within the task's byte limit.
+    /// Decode, validate and sanitize a reply within the task's byte limit.
     pub fn parse(raw: &str, task: &AiTaskSpec) -> Result<Self, AiError> {
-        if raw.len() > task.max_output_bytes {
+        Self::validate(
+            raw,
+            task.max_output_bytes,
+            &compile_schema(&task.output_schema)?,
+        )
+    }
+
+    fn validate(
+        raw: &str,
+        max_output_bytes: usize,
+        schema: &jsonschema::Validator,
+    ) -> Result<Self, AiError> {
+        if raw.len() > max_output_bytes {
             return Err(AiError::InvalidOutput);
         }
-        serde_json::from_str(raw)
-            .map(Self)
-            .map_err(|_| AiError::InvalidOutput)
+        let mut value = serde_json::from_str(raw).map_err(|_| AiError::InvalidOutput)?;
+        if !schema.is_valid(&value) {
+            return Err(AiError::InvalidOutput);
+        }
+        sanitize(&mut value)?;
+        if !schema.is_valid(&value) {
+            return Err(AiError::InvalidOutput);
+        }
+        Ok(Self(value))
     }
+}
+
+fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, AiError> {
+    jsonschema::validator_for(schema).map_err(|_| AiError::InvalidOutput)
+}
+
+fn sanitize(value: &mut Value) -> Result<(), AiError> {
+    match value {
+        Value::String(text) => text.retain(safe_character),
+        Value::Array(items) => items.iter_mut().try_for_each(sanitize)?,
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                // Rewriting a key could change its meaning or overwrite another field.
+                if !key.chars().all(|ch| !ch.is_control() && safe_character(ch)) {
+                    return Err(AiError::InvalidOutput);
+                }
+                sanitize(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn safe_character(ch: char) -> bool {
+    matches!(ch, '\n' | '\t')
+        || !ch.is_control()
+            && !matches!(ch, '\u{061C}' | '\u{200B}' | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
 impl std::fmt::Debug for AiTaskOutput {
@@ -266,5 +317,41 @@ mod tests {
         cancelled.cancel.clone().cancel();
         assert_eq!(runner.run(cancelled), Err(AiError::Cancelled));
         assert_eq!(runner.run(task()).unwrap().into_json(), json!({}));
+    }
+
+    #[test]
+    fn scripted_replies_check_schema_before_and_after_sanitizing() {
+        let mut task = task();
+        task.output_schema = json!({"type": "string", "enum": ["archive"]});
+        assert_eq!(
+            AiTaskOutput::parse(r#""arch\u0000ive""#, &task),
+            Err(AiError::InvalidOutput)
+        );
+        task.output_schema = json!({"type": "string", "minLength": 1});
+        assert_eq!(
+            AiTaskOutput::parse(r#""\u0000""#, &task),
+            Err(AiError::InvalidOutput)
+        );
+        task.output_schema = json!({"type": "object"});
+        assert_eq!(
+            AiTaskOutput::parse(r#"{"\u0000":null}"#, &task),
+            Err(AiError::InvalidOutput)
+        );
+    }
+
+    #[test]
+    fn schema_references_stay_within_the_document() {
+        let mut task = task();
+        task.output_schema =
+            json!({"$defs": {"answer": {"type": "object"}}, "$ref": "#/$defs/answer"});
+        assert!(AiTaskOutput::parse("{}", &task).is_ok());
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("schema.json");
+        std::fs::write(&file, "true").unwrap();
+        task.output_schema = json!({"$ref": format!("file://{}", file.display())});
+        assert_eq!(
+            AiTaskOutput::parse("{}", &task),
+            Err(AiError::InvalidOutput)
+        );
     }
 }

@@ -24,8 +24,8 @@ use self::transport::transport;
 use crate::events::EventSender;
 use crate::{
     AuthMethod, Command, ContextRef, HostError, HostEvent, Mode, ModeId, OptionId, PermissionId,
-    PermissionKind, PermissionOption, PlanEntry, PlanPriority, PlanStatus, Prompt, SessionSpec,
-    ToolCallInfo, TurnEndReason, TurnId,
+    PermissionKind, PermissionOption, PlanEntry, PlanPriority, PlanStatus, Prompt, SessionMode,
+    SessionSetup, ToolCallInfo, TurnEndReason, TurnId,
 };
 
 const MAX_ITEMS: usize = 32;
@@ -42,6 +42,7 @@ type PendingCall<T> = Fuse<BoxFuture<'static, sdk::Result<T>>>;
 pub(crate) struct ConnectionState {
     events: EventSender,
     session: Arc<Mutex<State>>,
+    mode: SessionMode,
 }
 
 pub(crate) struct Commands {
@@ -139,10 +140,11 @@ struct PendingPermission {
 }
 
 impl ConnectionState {
-    pub(crate) fn new(events: EventSender) -> Self {
+    pub(crate) fn new(events: EventSender, mode: SessionMode) -> Self {
         Self {
             events,
             session: Arc::new(Mutex::new(State::default())),
+            mode,
         }
     }
 
@@ -238,6 +240,14 @@ impl ConnectionState {
         cx: AgentConnection,
     ) -> sdk::Result<()> {
         let mut state = self.session.lock().unwrap();
+        if matches!(self.mode, SessionMode::Headless { .. }) {
+            if state.session_id.as_ref() == Some(&request.session_id) && state.turn.is_some() {
+                self.emit(&mut state, HostEvent::Error(HostError::TaskPermission));
+            }
+            return responder.respond(wire::RequestPermissionResponse::new(
+                wire::RequestPermissionOutcome::Cancelled,
+            ));
+        }
         let mut option_ids = HashSet::new();
         if state.session_id.as_ref() != Some(&request.session_id)
             || state.turn.is_none()
@@ -326,9 +336,20 @@ impl ConnectionState {
             return;
         };
         let event = match update {
-            wire::SessionUpdate::AgentMessageChunk(chunk) => HostEvent::MessageChunk {
-                turn,
-                text: chunk_text(chunk),
+            wire::SessionUpdate::AgentMessageChunk(chunk) => match self.mode {
+                SessionMode::Panel => HostEvent::MessageChunk {
+                    turn,
+                    text: chunk_text(chunk),
+                },
+                SessionMode::Headless { max_output_bytes } => match chunk.content {
+                    wire::ContentBlock::Text(text) if text.text.len() <= max_output_bytes => {
+                        HostEvent::MessageChunk {
+                            turn,
+                            text: text.text,
+                        }
+                    }
+                    _ => HostEvent::Error(HostError::TaskOutput),
+                },
             },
             wire::SessionUpdate::AgentThoughtChunk(chunk) => HostEvent::ThoughtChunk {
                 turn,
@@ -366,7 +387,8 @@ pub(crate) enum ConnectionOutcome {
 }
 
 pub(crate) struct SessionConfig {
-    pub(crate) spec: SessionSpec,
+    pub(crate) setup: SessionSetup,
+    pub(crate) mode: SessionMode,
     pub(crate) mcp_runtime_dir: Option<OsString>,
     pub(crate) fell_server: String,
     pub(crate) startup_resolved: Arc<AtomicBool>,
@@ -447,7 +469,7 @@ pub(crate) async fn connect(
                         auth_methods: auth_methods.clone(),
                     },
                 );
-                let rules = config.spec.rules.clone();
+                let rules = config.setup.rules.clone();
                 let request = session_request(
                     cwd,
                     config,
@@ -511,19 +533,30 @@ fn session_request(
     standard_prompt: bool,
 ) -> sdk::Result<wire::NewSessionRequest> {
     let SessionConfig {
-        spec,
+        setup,
         mcp_runtime_dir,
         fell_server,
         ..
     } = config;
+    let meta = wire::Meta::from_iter([(
+        "systemPrompt".into(),
+        serde_json::json!({"append": &setup.rules}),
+    )]);
+    let mut request = wire::NewSessionRequest::new(cwd).meta(meta);
+    if standard_prompt {
+        request = request.system_prompt(wire::SystemPrompt::new(vec![setup.rules.into()]));
+    }
+    let Some(mcp) = setup.mcp else {
+        return Ok(request);
+    };
     let mut args = vec![
         "serve".into(),
         "--account".into(),
-        spec.account,
+        mcp.account,
         "--agent".into(),
-        spec.agent_id,
+        mcp.agent_id,
     ];
-    if let Some(store) = spec.store {
+    if let Some(store) = mcp.store {
         args.push("--store".into());
         let store = std::path::absolute(store).map_err(sdk::Error::into_internal_error)?;
         args.push(
@@ -533,24 +566,14 @@ fn session_request(
                 .map_err(|_| protocol_error("fell-mcp store path is not UTF-8"))?,
         );
     }
-    let meta = wire::Meta::from_iter([(
-        "systemPrompt".into(),
-        serde_json::json!({"append": &spec.rules}),
-    )]);
-    let mut mcp = wire::McpServerStdio::new(fell_server, spec.fell_mcp).args(args);
+    let mut mcp = wire::McpServerStdio::new(fell_server, mcp.command).args(args);
     if let Some(runtime_dir) = mcp_runtime_dir {
         let value = runtime_dir
             .into_string()
             .map_err(|_| protocol_error("fell-mcp runtime directory is not UTF-8"))?;
         mcp = mcp.env(vec![wire::EnvVariable::new("XDG_RUNTIME_DIR", value)]);
     }
-    let mut request = wire::NewSessionRequest::new(cwd)
-        .mcp_servers(vec![wire::McpServer::Stdio(mcp)])
-        .meta(meta);
-    if standard_prompt {
-        request = request.system_prompt(wire::SystemPrompt::new(vec![spec.rules.into()]));
-    }
-    Ok(request)
+    Ok(request.mcp_servers(vec![wire::McpServer::Stdio(mcp)]))
 }
 
 async fn run_turns(
@@ -608,6 +631,11 @@ async fn run_turns(
                     Err(error) if sdk::is_incoming_transport_closed(&error) => return Ok(()),
                     Err(error) if sdk::is_connection_terminated(&error) => return Err(error),
                     Err(error) if error.code == sdk::ErrorCode::REQUEST_CANCELLED => TurnEndReason::Cancelled,
+                    Err(error) if error.code == sdk::ErrorCode::AUTH_REQUIRED
+                        && matches!(state.mode, SessionMode::Headless { .. }) => {
+                        state.events.send_terminal(HostEvent::NeedsAuth { methods: Vec::new() });
+                        return Ok(());
+                    }
                     Err(error) => TurnEndReason::Error(error_text(error)),
                 };
                 if !matches!(reason, TurnEndReason::Cancelled | TurnEndReason::Error(_)) {
