@@ -504,7 +504,17 @@ impl Inbox {
         ) {
             return false;
         }
-        if selection.start_visual_as(&reply_group(item), self.agent_viewport(), start) {
+        let group = reply_group(item);
+        if selection
+            .group()
+            .is_some_and(|current| current.as_str() != group)
+        {
+            selection.clear();
+        }
+        if !selection.has_group(&group) {
+            self.reveal_agent_cursor();
+        }
+        if selection.start_visual_as(&group, self.agent_viewport(), start) {
             window.focus(&self.focus);
             self.reader_selection.clear();
             self.visual_count = 0;
@@ -512,8 +522,6 @@ impl Inbox {
             if let Some(line) = selection.head_line() {
                 self.reveal_agent_line(line, px(0.));
             }
-        } else {
-            self.reveal_agent_cursor();
         }
         cx.notify();
         true
@@ -1339,6 +1347,12 @@ impl Inbox {
         {
             self.agent.mode_picker = None;
         }
+        if !arrangement.panel_visible() || !self.session.agent_focused {
+            self.agent.selection.cancel_visual_request();
+            if self.agent.selection.visual().is_some() {
+                self.agent.selection.leave_visual();
+        }
+        }
         if !arrangement.panel_visible() && !closing && !leaving_pair {
             self.agent.latest_glide = None;
             return None;
@@ -1367,9 +1381,6 @@ impl Inbox {
         if !self.session.agent_focused {
             self.agent.revealed = None;
             self.agent.latest_glide = None;
-            if self.agent.selection.visual().is_some() {
-                self.agent.selection.leave_visual();
-            }
         }
         let theme = self.theme.clone();
         let resizable = matches!(arrangement, Arrangement::Three { .. });
@@ -1440,6 +1451,11 @@ impl Inbox {
         }
         self.advance_agent_glide(self.frame_now);
         self.sync_list();
+        if self.agent.selection.take_visual_reveal()
+            && let Some(line) = self.agent.selection.head_line()
+        {
+            self.reveal_agent_line(line, px(0.));
+        }
         // Wherever the cursor was placed from (opening on a waiting card
         // included), it's on screen before anything can arm: revealed
         // against the list just synced.
