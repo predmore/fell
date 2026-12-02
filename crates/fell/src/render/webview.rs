@@ -852,12 +852,19 @@ fn map_selection(
             if token.is_cancelled() {
                 return;
             }
-            document.text = result
-                .ok()
-                .and_then(|result| result.js_value())
-                .and_then(|value| value.to_json(0))
-                .and_then(|json| serde_json::from_str(&json).ok())
-                .unwrap_or_default();
+            let mapped = result
+                .map_err(|_| "javascript-error")
+                .and_then(|result| result.js_value().ok_or("no-value"))
+                .and_then(|value| value.to_json(0).ok_or("no-json"))
+                .and_then(|json| serde_json::from_str::<Vec<_>>(&json).map_err(|_| "invalid-json"));
+            if super::selection_trace_enabled() {
+                let (status, blocks) = match &mapped {
+                    Ok(blocks) => ("ok", blocks.len()),
+                    Err(status) => (*status, 0),
+                };
+                eprintln!("fell-selection web probe status={status} blocks={blocks}");
+            }
+            document.text = mapped.unwrap_or_default();
             capture(&view, active, token, document, region, true);
         },
     );
@@ -906,6 +913,15 @@ fn capture(
         let image = result
             .ok()
             .and_then(|surface| surface_image(surface, background, clipped, wide, &mut document));
+        if super::selection_trace_enabled() {
+            eprintln!(
+                "fell-selection web snapshot wide={wide} clipped={clipped} painted={} has_text={}",
+                image.is_some(),
+                image
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.text.is_some()),
+            );
+        }
         match image {
             Some(image) => {
                 if let Some(load) = active.borrow_mut().take() {
