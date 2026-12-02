@@ -35,10 +35,23 @@ pub fn plan(query: &str, now: &Zoned, store: &Store, account: &AccountId) -> Res
         return Ok(outcome);
     }
     outcome.explanation = interpret_date_phrase(&mut outcome.plan, now)?;
-    let Some((sender, start, phrase)) = correspondent_phrase(&outcome.plan.text)? else {
+    let Some((sender, mut start, phrase)) = correspondent_phrase(&outcome.plan.text)? else {
         return Ok(outcome);
     };
 
+    if outcome.explanation.is_none() {
+        let clause = outcome.plan.text.split_off(start);
+        outcome
+            .plan
+            .text
+            .truncate(outcome.plan.text.trim_end().len());
+        outcome.explanation = interpret_date_phrase(&mut outcome.plan, now)?;
+        if !outcome.plan.text.is_empty() {
+            outcome.plan.text.push(' ');
+        }
+        start = outcome.plan.text.len();
+        outcome.plan.text.push_str(&clause);
+    }
     let range = start..outcome.plan.text.len();
     let matches = store.correspondent_phrase_matches(account, &phrase, sender)?;
     let exact_match = matches!(matches.as_slice(), [matched] if matched.is_exact);
@@ -73,9 +86,6 @@ pub fn plan(query: &str, now: &Zoned, store: &Store, account: &AccountId) -> Res
             .plan
             .text
             .truncate(outcome.plan.text.trim_end().len());
-        if outcome.explanation.is_none() {
-            outcome.explanation = interpret_date_phrase(&mut outcome.plan, now)?;
-        }
         let explanation = outcome.explanation.get_or_insert_with(String::new);
         if !explanation.is_empty() {
             explanation.push(' ');
@@ -135,7 +145,7 @@ mod tests {
             )
             .unwrap();
         for (account, address, name, sent, received) in [
-            ("a", "billing@acme.test", "Billing", 0, 1),
+            ("a", "Billing@Acme.test", "Billing", 0, 1),
             ("a", "sales@acme.test", "Sales", 0, 1),
             ("a", "ada@example.test", "Ada Lovelace", 0, 1),
             ("a", "ada@other.test", "Ada Lovelace", 0, 1),
@@ -146,8 +156,15 @@ mod tests {
             store
                 .connection()
                 .execute(
-                    "INSERT INTO correspondents VALUES (?1, ?2, ?2, ?3, 0, ?4, ?5, 1)",
-                    params![account, address, name, sent, received],
+                    "INSERT INTO correspondents VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 1)",
+                    params![
+                        account,
+                        address.to_lowercase(),
+                        address,
+                        name,
+                        sent,
+                        received
+                    ],
                 )
                 .unwrap();
         }
@@ -173,6 +190,10 @@ mod tests {
                 "invoices after:2026-04-01 before:2026-07-01",
             ),
             ("welcome to GitHub", "welcome to GitHub"),
+            (
+                "letters from Billing@Acme.test",
+                "letters from:billing@acme.test",
+            ),
             ("letters from GitHub", "letters from:github.com"),
             (
                 r#"letters to "Grace Hopper""#,
@@ -200,14 +221,21 @@ mod tests {
         let store = mailbox();
         let account = AccountId("a".into());
         let now = "2026-07-02T12:00:00+00:00[UTC]".parse().unwrap();
-        let result = plan("letters to Gra", &now, &store, &account).unwrap();
-
-        assert_eq!(result.plan.to_string(), "letters to Gra");
-        let [candidate] = result.candidates.as_slice() else {
-            panic!("expected one candidate");
-        };
-        assert_eq!(candidate.filter.to_string(), "to:grace@example.test");
-        assert_eq!(&result.plan.text[candidate.replace_text.clone()], "to Gra");
+        for (input, expected) in [
+            ("letters to Gra", "letters to Gra"),
+            (
+                "letters last quarter to Gra",
+                "letters to Gra after:2026-04-01 before:2026-07-01",
+            ),
+        ] {
+            let result = plan(input, &now, &store, &account).unwrap();
+            assert_eq!(result.plan.to_string(), expected);
+            let [candidate] = result.candidates.as_slice() else {
+                panic!("expected one candidate");
+            };
+            assert_eq!(candidate.filter.to_string(), "to:grace@example.test");
+            assert_eq!(&result.plan.text[candidate.replace_text.clone()], "to Gra");
+        }
     }
 
     #[test]
