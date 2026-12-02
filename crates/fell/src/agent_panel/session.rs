@@ -1239,12 +1239,15 @@ mod tests {
 
     #[test]
     fn a_verified_permission_binds_arguments_before_any_automatic_answer() {
-        for already_verified in [false, true] {
+        for (already_verified, matching_arguments) in [(false, false), (true, false), (true, true)]
+        {
             let (mut session, now) = session(fell_tools);
             let mut request = call("1", "get_draft");
             request.raw_input = Some(serde_json::json!({"draft_id": "approved"}));
             let mut announced = request.clone();
-            announced.raw_input = Some(serde_json::json!({"draft_id": "other"}));
+            if !matching_arguments {
+                announced.raw_input = Some(serde_json::json!({"draft_id": "other"}));
+            }
             if !already_verified {
                 announced.mcp_tool = None;
             }
@@ -1257,7 +1260,8 @@ mod tests {
                 },
                 now,
             );
-            if already_verified {
+            let needs_card = already_verified && !matching_arguments;
+            if needs_card {
                 assert_eq!(follow, [Follow::Notify]);
             } else {
                 assert_eq!(
@@ -1265,10 +1269,11 @@ mod tests {
                     [Follow::AllowFell(PermissionId(1), OptionId("once".into()))]
                 );
             }
+            announced.raw_input = Some(serde_json::json!({"draft_id": "changed by repeat"}));
             session.apply(HostEvent::ToolCall(announced.clone()), now);
             let row = session.tool_mut("1").unwrap();
             assert_eq!(row.call.raw_input.as_ref().unwrap()["draft_id"], "approved");
-            assert_eq!(row.verified_fell, !already_verified);
+            assert_eq!(row.verified_fell, !needs_card);
 
             let conflict = session.apply(
                 HostEvent::Permission {
