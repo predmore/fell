@@ -16,6 +16,7 @@ pub mod credentials;
 #[cfg(unix)]
 pub mod diagnostics;
 pub mod embed;
+mod embedding_provider;
 pub mod file_lock;
 pub mod folders;
 pub mod imap;
@@ -54,6 +55,9 @@ pub use backend::{
 pub use embed::{
     BodyEmbedder, EMBEDDING_DIMS, EMBEDDING_MODEL, EMBEDDING_VERSION, EmbedderId, Embedding,
     LocalHashV1, embed_body,
+};
+pub use embedding_provider::{
+    EmbedError, EmbeddingLimits, EmbeddingProvider, Passage, ProviderId, ProviderKind,
 };
 pub use folders::{FolderRole, FolderRoles, RoleFolder, RoleSource};
 pub use imap::{BodyStructure, CancelBodyFetch, ImapConfig, ImapSecurity, InboxWait};
