@@ -196,7 +196,10 @@ pub(super) fn replay_bound(
             Stop::AppendRetry(message)
             | Stop::AppendRefused(message)
             | Stop::DraftCleanupRefused(message)
-            | Stop::AppendCheck(message),
+            | Stop::DraftAppendUnavailable(message)
+            | Stop::DraftCleanupBlocked(message)
+            | Stop::AppendCheck(message)
+            | Stop::AppendFolderReset(message),
         ) => {
             return Err(Error::Backend(message));
         }
@@ -400,10 +403,13 @@ enum Stop {
     AppendRetry(String),
     AppendRefused(String),
     DraftCleanupRefused(String),
+    DraftAppendUnavailable(String),
+    DraftCleanupBlocked(String),
     DraftCleanupDisconnected(Error),
     /// Retry unrelated rows on a fresh session.
     TrashDisconnected(Error),
     AppendCheck(String),
+    AppendFolderReset(String),
     AppendCheckDisconnected(Error),
     /// The row is no longer in this write-back generation: send nothing more.
     Stale,
@@ -477,6 +483,7 @@ impl Pass<'_> {
             self.store.connection(),
             self.account_id,
             session.has_uidplus(),
+            session.has_uid_expunge(),
         )?;
         if has_move {
             outbox::note_capability_missing(self.store, self.account_id, Capability::Move, false)?;
@@ -613,8 +620,15 @@ impl Pass<'_> {
             Err(Stop::DraftCleanupRefused(message)) => {
                 self.retry_append(index, &message, AppendRetry::CleanupRefused)
             }
+            Err(Stop::DraftAppendUnavailable(message)) => {
+                self.drop_row(index, DropReason::DraftAppendUnavailable, &message)
+            }
+            Err(Stop::DraftCleanupBlocked(message)) => self.drop_draft_cleanup(index, &message),
             Err(Stop::AppendCheck(message)) => {
                 self.retry_append(index, &message, AppendRetry::Inconclusive { checks })
+            }
+            Err(Stop::AppendFolderReset(message)) => {
+                self.drop_row(index, DropReason::FolderReset, &message)
             }
             Err(Stop::AppendCheckDisconnected(err)) => {
                 self.retry_append(
@@ -641,7 +655,7 @@ impl Pass<'_> {
         };
         if entry.kind == OutboxKind::DeleteDraft {
             if let Some(copy) = &draft.current {
-                self.delete_draft_copy(session, entry, copy, draft.current_message_id.as_deref())?;
+                self.delete_draft_copy(session, entry, copy)?;
             }
         } else {
             let placed = if let Some(placed) = &draft.placed {
@@ -664,7 +678,7 @@ impl Pass<'_> {
             if let Some(copy) = &draft.current
                 && placed.as_ref().is_some_and(|new| new != copy)
             {
-                self.delete_draft_copy(session, entry, copy, draft.current_message_id.as_deref())?;
+                self.delete_draft_copy(session, entry, copy)?;
             }
         }
         let changed = drafts::finish(self.store, entry)?;
@@ -679,7 +693,6 @@ impl Pass<'_> {
         session: &mut WriteSession,
         entry: &OutboxEntry,
         copy: &drafts::Copy,
-        message_id: Option<&str>,
     ) -> Result<(), Stop> {
         let write_error = |error| match error {
             WriteError::Refused(message) => Stop::DraftCleanupRefused(message),
@@ -688,45 +701,17 @@ impl Pass<'_> {
         self.selected = None;
         let validity = session.select(&copy.mailbox).map_err(write_error)?;
         self.selected = Some((copy.mailbox.clone(), validity));
-        let uid = if validity == copy.validity {
-            copy.uid
-        } else {
-            let unconfirmed = || {
-                Stop::DraftCleanupRefused(
-                    "Drafts mailbox changed and the old copy could not be verified".into(),
-                )
-            };
-            let message_id = message_id.ok_or_else(unconfirmed)?;
-            let candidates = session
-                .search_message_id(message_id, RECOVERY_UID_LIMIT, None)
-                .map_err(|error| match error {
-                    WriteError::Refused(_) => unconfirmed(),
-                    WriteError::Connection(error) => Stop::DraftCleanupDisconnected(error),
-                })?;
-            if candidates.is_empty() {
-                if entry.kind == OutboxKind::DeleteDraft
-                    && !drafts::begin_delete(self.store, entry)?
-                {
-                    return Err(Stop::Stale);
-                }
-                return Ok(());
-            }
-            let (found, complete) = Self::check_append_headers(
-                session,
-                message_id,
-                &copy.mailbox,
-                validity,
-                &candidates,
-            )
-            .map_err(|stop| match stop {
-                Stop::AppendCheck(_) => unconfirmed(),
-                Stop::AppendCheckDisconnected(error) | Stop::Connection(error) => {
-                    Stop::DraftCleanupDisconnected(error)
-                }
-                stop => stop,
-            })?;
-            found.filter(|_| complete).ok_or_else(unconfirmed)?
-        };
+        if validity != copy.validity {
+            return Err(Stop::DraftCleanupBlocked(
+                "Drafts mailbox reset before cleanup".into(),
+            ));
+        }
+        if !session.has_uid_expunge() {
+            return Err(Stop::DraftCleanupBlocked(
+                drafts::DRAFT_DELETE_UNAVAILABLE.into(),
+            ));
+        }
+        let uid = copy.uid;
         let cleanup = |session: &mut WriteSession| {
             if drafts::pending(self.store, entry)?.is_none() {
                 return Err(Stop::Stale);
@@ -735,13 +720,10 @@ impl Pass<'_> {
                 return Err(Stop::Stale);
             }
             session.mark_deleted(uid).map_err(write_error)?;
-            if session.has_uid_expunge() {
-                if drafts::pending(self.store, entry)?.is_none() {
-                    return Err(Stop::Stale);
-                }
-                session.expunge_uid(uid).map_err(write_error)?;
+            if drafts::pending(self.store, entry)?.is_none() {
+                return Err(Stop::Stale);
             }
-            Ok(())
+            session.expunge_uid(uid).map_err(write_error)
         };
         match cleanup(session) {
             // A server may refuse STORE or EXPUNGE after someone already
@@ -824,6 +806,11 @@ impl Pass<'_> {
         let Some(mime) = mime else {
             return Ok(None);
         };
+        if draft && !session.has_uid_expunge() {
+            return Err(Stop::DraftAppendUnavailable(
+                drafts::DRAFT_APPEND_UNAVAILABLE.into(),
+            ));
+        }
         // Never send without a bound that recovery can use if the reply is lost.
         if bound.1 == 0 {
             return Err(Stop::AppendRetry(
@@ -885,24 +872,34 @@ impl Pass<'_> {
         validity: u32,
         next: u32,
     ) -> Result<Option<u32>, Stop> {
+        let sent = entry.kind == OutboxKind::AppendSent;
+        let sent_reset = sent && (pending.validity == 0 || validity != pending.validity);
         let candidates = session
             .search_message_id(&entry.message_id, RECOVERY_UID_LIMIT, None)
             .map_err(append_check_error)?;
         if !candidates.is_empty() {
-            let (found, _) = Self::check_append_headers(
+            let (found, complete) = Self::check_append_headers(
                 session,
                 entry.message_id.as_str(),
                 mailbox,
                 validity,
                 &candidates,
             )?;
-            return if found.is_some() {
-                Ok(found)
-            } else {
-                Err(Stop::AppendCheck(
+            if found.is_some() && (!sent_reset || complete) {
+                return Ok(found);
+            }
+            if !sent_reset {
+                return Err(Stop::AppendCheck(
                     "APPEND Message-ID check found no exact match".into(),
-                ))
-            };
+                ));
+            }
+        }
+        // An exact header can confirm the existing copy in the new epoch.
+        // The old allocation bound cannot authorize a new APPEND there.
+        if sent_reset {
+            return Err(Stop::AppendFolderReset(
+                "Sent mailbox reset while filing was unconfirmed".into(),
+            ));
         }
         if pending.validity != 0 && validity != pending.validity {
             return Ok(None);
@@ -934,13 +931,17 @@ impl Pass<'_> {
             validity,
             &uids,
         )?;
-        if found.is_some() || complete {
-            Ok(found)
-        } else {
-            Err(Stop::AppendCheck(
-                "APPEND UID range had missing headers".into(),
-            ))
+        if found.is_some() || (complete && !sent) {
+            return Ok(found);
         }
+        let message = if complete {
+            // UIDNEXT remembers every allocation, even one that was later
+            // expunged. An empty range cannot prove the write never happened.
+            "Sent copy could not be confirmed after UIDNEXT advanced"
+        } else {
+            "APPEND UID range had missing headers"
+        };
+        Err(Stop::AppendCheck(message.into()))
     }
 
     fn check_append_headers(
@@ -1008,25 +1009,7 @@ impl Pass<'_> {
                 return self.drop_row(index, DropReason::Refused, message);
             }
             AppendRetry::CleanupRefused if attempts + 1 >= MAX_ATTEMPTS => {
-                let settled = outbox::settle(
-                    self.store,
-                    self.account_id,
-                    entry,
-                    None,
-                    None,
-                    Outcome::Dropped {
-                        error: message,
-                        draft_cleanup: true,
-                        draft_lookup: None,
-                    },
-                )?;
-                match settled {
-                    Settled::Stale => return Err(Stop::Stale),
-                    Settled::Recorded => self.note_drop(index, DropReason::DraftCleanup),
-                    _ => {}
-                }
-                self.settled[index] = true;
-                return Ok(());
+                return self.drop_draft_cleanup(index, message);
             }
             AppendRetry::Inconclusive { checks }
                 if attempts + 1 >= MAX_APPEND_CHECKS && entry.kind == OutboxKind::AppendDraft =>
@@ -1087,6 +1070,29 @@ impl Pass<'_> {
             Settled::Stale => return Err(Stop::Stale),
             Settled::Retired | Settled::Recovering => {}
         }
+        Ok(())
+    }
+
+    fn drop_draft_cleanup(&mut self, index: usize, message: &str) -> Result<(), Stop> {
+        let entry = &self.entries[index];
+        let result = outbox::settle(
+            self.store,
+            self.account_id,
+            entry,
+            None,
+            None,
+            Outcome::Dropped {
+                error: message,
+                draft_cleanup: true,
+                draft_lookup: None,
+            },
+        )?;
+        match result {
+            Settled::Stale => return Err(Stop::Stale),
+            Settled::Recorded => self.note_drop(index, DropReason::DraftCleanup),
+            _ => {}
+        }
+        self.settled[index] = true;
         Ok(())
     }
 
