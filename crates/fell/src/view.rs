@@ -3828,7 +3828,7 @@ impl Inbox {
                     inbox.land_on_reader();
                 }
                 inbox.mark_open(id, latest_note);
-                inbox.reveal_agent_citation();
+                inbox.finish_agent_citation_landing();
                 if empty_open {
                     // This read has finished. Keep its subject while the
                     // folder confirms whether the row still belongs here.
@@ -10641,6 +10641,7 @@ fn still_frame(row: &ThreadRow, window: &Window) -> RowFrame {
 }
 
 /// The cursors, folder and search state before a key ([`Inbox::before_step`]).
+#[derive(PartialEq, Eq)]
 struct StepBefore {
     message: usize,
     thread: Option<String>,

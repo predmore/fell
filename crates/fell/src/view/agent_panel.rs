@@ -3296,8 +3296,9 @@ mod tests {
         loop {
             app.run_until_parked();
             let selected = inbox
-                .update(&mut app, |inbox, _, _| {
+                .update(&mut app, |inbox, window, cx| {
                     !inbox.session.agent_focused
+                        && window.focused(cx).as_ref() == Some(&inbox.focus)
                         && inbox.session.pane == crate::present::Pane::Conversation
                         && inbox
                             .session

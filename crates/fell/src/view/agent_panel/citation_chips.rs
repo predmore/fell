@@ -94,18 +94,18 @@ impl CitationChips {
                     .px(px(6.))
                     .py(px(2.))
                     .cursor(CursorStyle::PointingHand)
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         for_click.update(cx, |inbox, cx| {
-                            inbox.open_agent_citation(citation.clone(), cx)
+                            inbox.open_agent_citation(citation.clone(), window, cx)
                         });
                     })
-                    .on_key_down(move |event, _, cx| {
+                    .on_key_down(move |event, window, cx| {
                         if !event.is_held
                             && event.keystroke.modifiers == gpui::Modifiers::default()
                             && matches!(event.keystroke.key.as_str(), "enter" | "return" | "o")
                         {
                             for_key.update(cx, |inbox, cx| {
-                                inbox.open_agent_citation(key_citation.clone(), cx)
+                                inbox.open_agent_citation(key_citation.clone(), window, cx)
                             });
                             cx.stop_propagation();
                         }
@@ -134,7 +134,12 @@ impl CitationChips {
 }
 
 impl Inbox {
-    fn open_agent_citation(&mut self, citation: MailCitation, cx: &mut Context<Self>) {
+    fn open_agent_citation(
+        &mut self,
+        citation: MailCitation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.agent_panel.session() else {
             return;
         };
@@ -149,7 +154,8 @@ impl Inbox {
             MailCitation::Thread(_) => None,
         };
         let store = self.store.clone();
-        cx.spawn(async move |this, cx| {
+        let before = self.before_step();
+        cx.spawn_in(window, async move |this, cx| {
             let resolved = store
                 .resolve_mail_citations(account.clone(), vec![citation])
                 .await
@@ -165,17 +171,17 @@ impl Inbox {
                     .flatten(),
                 None => None,
             };
-            let _ = this.update(cx, |inbox, cx| {
+            let _ = this.update_in(cx, |inbox, window, cx| {
                 let same_session = inbox.session.agent_panel.session().is_some_and(|session| {
                     inbox.account_id == account
                         && session.account == account.as_str()
                         && session.generation == generation
                 });
-                if !same_session {
+                if !same_session || inbox.before_step() != before {
                     return;
                 }
                 if let Some((_, thread)) = resolved {
-                    inbox.open_citation_thread(thread, message, location, cx);
+                    inbox.open_citation_thread(thread, message, location, window, cx);
                 } else {
                     inbox
                         .session
@@ -192,16 +198,19 @@ impl Inbox {
         thread: ThreadId,
         message: Option<String>,
         location: Option<(String, ListKey)>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let before = self.before_step();
         if let Some(step) = self.session.open_thread_from_agent(thread.as_str()) {
             self.agent.citation_landing = message.map(|id| (thread, id));
+            window.focus(&self.focus);
             self.apply_step(step, before, cx);
             self.reveal_agent_citation();
         } else if let Some((folder, key)) = location {
             self.agent.citation_landing = message.map(|id| (thread, id));
             let switch = self.session.enter_citation_folder(&folder);
+            window.focus(&self.focus);
             self.apply_step(crate::model::Step::default(), before, cx);
             self.request_threads(
                 ReadIntent {
@@ -218,7 +227,19 @@ impl Inbox {
         }
     }
 
-    pub(in crate::view) fn reveal_agent_citation(&mut self) {
+    pub(in crate::view) fn finish_agent_citation_landing(&mut self) {
+        if self
+            .agent
+            .citation_landing
+            .as_ref()
+            .is_some_and(|(thread, _)| self.open_thread.as_deref() != Some(thread.as_str()))
+        {
+            self.agent.citation_landing = None;
+        }
+        self.reveal_agent_citation();
+    }
+
+    fn reveal_agent_citation(&mut self) {
         let Some((thread, _)) = &self.agent.citation_landing else {
             return;
         };
