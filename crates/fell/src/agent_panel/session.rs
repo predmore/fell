@@ -14,6 +14,8 @@ use fell_core::notes::display_safe;
 pub const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// A tool call keeps this much of its output for the expanded view.
 pub const OUTPUT_PREVIEW_BYTES: usize = 64 * 1024;
+/// The ACP adapter bounds raw JSON to the same size.
+const ARGUMENT_SCAN_BYTES: usize = 64 * 1024;
 
 /// What the panel knows about the harness process.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +87,7 @@ pub struct ToolLine {
     pub verified_fell: bool,
     permission_bound: bool,
     input_preview: Option<(String, bool)>,
+    detail: Option<String>,
     raw_output_preview: Option<(String, bool)>,
 }
 
@@ -97,6 +100,7 @@ impl ToolLine {
             verified_fell,
             permission_bound: false,
             input_preview: None,
+            detail: None,
             raw_output_preview: None,
         };
         line.refresh_input_preview();
@@ -114,6 +118,10 @@ impl ToolLine {
         self.input_preview
             .as_ref()
             .map_or("", |(preview, _)| preview)
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
     }
 
     pub fn details_truncated(&self) -> bool {
@@ -146,6 +154,16 @@ impl ToolLine {
             .raw_input
             .as_ref()
             .map(|raw| json_preview(raw, OUTPUT_PREVIEW_BYTES, true));
+        self.detail = self.call.raw_input.as_ref().and_then(|input| {
+            ["query", "subject", "label", "folder"]
+                .iter()
+                .find_map(|key| input.get(*key).and_then(serde_json::Value::as_str))
+                .and_then(|value| {
+                    let end = value.floor_char_boundary(ARGUMENT_SCAN_BYTES);
+                    let visible = display_safe(&value[..end], false);
+                    visible_preview(&visible, 120, end < value.len())
+                })
+        });
     }
 
     fn refresh_output_preview(&mut self) {
@@ -208,6 +226,7 @@ fn group_key(call: &ToolCallInfo) -> (Option<&str>, &str) {
 pub struct PermissionCard {
     pub id: PermissionId,
     pub call: ToolCallInfo,
+    pub input_preview: Option<String>,
     pub options: Vec<PermissionOption>,
     /// Set once answered or withdrawn: the card shrinks to one line.
     pub outcome: Option<CardOutcome>,
@@ -549,6 +568,13 @@ impl Session {
                     self.add_tool(tool_call, true);
                     follow.push(Follow::AllowFell(id, allow.id.clone()));
                 } else {
+                    let Ok(input_preview) = permission_input_preview(&tool_call) else {
+                        self.push_notice(Notice::Error(
+                            "Cancelled a permission request whose input could not be displayed"
+                                .into(),
+                        ));
+                        return vec![Follow::CancelPermission(id)];
+                    };
                     for option in &mut options {
                         option.name = display_safe(&option.name, false);
                     }
@@ -556,6 +582,7 @@ impl Session {
                     self.items.push(Item::Permission(PermissionCard {
                         id,
                         call: tool_call,
+                        input_preview,
                         options,
                         outcome: None,
                     }));
@@ -859,7 +886,53 @@ fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
     }
 }
 
-pub(crate) fn json_preview(raw: &serde_json::Value, limit: usize, pretty: bool) -> (String, bool) {
+fn permission_input_preview(call: &ToolCallInfo) -> Result<Option<String>, ()> {
+    let Some(input) = call.raw_input.as_ref() else {
+        return if call.title.trim().is_empty() {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    };
+    let input = ["command", "cmd", "path", "file_path", "url"]
+        .iter()
+        .find_map(|key| input.get(*key))
+        .unwrap_or(input);
+    let visible = if let Some(text) = input.as_str() {
+        if text.len() > ARGUMENT_SCAN_BYTES {
+            return Err(());
+        }
+        let text = display_safe(text, true);
+        if text.trim().is_empty() {
+            return Err(());
+        }
+        text.replace('\n', "\\n")
+    } else {
+        let (preview, cut) = json_preview(input, ARGUMENT_SCAN_BYTES, false);
+        if cut {
+            return Err(());
+        }
+        preview
+    };
+    Ok(visible_preview(&visible, 300, false).filter(|preview| *preview != call.title))
+}
+
+fn visible_preview(text: &str, chars: usize, source_cut: bool) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let cut_at = text.char_indices().nth(chars).map(|(end, _)| end);
+    if source_cut || cut_at.is_some() {
+        let end = text
+            .char_indices()
+            .nth(chars - 1)
+            .map_or(text.len(), |(end, _)| end);
+        return Some(format!("{}…", &text[..end]));
+    }
+    Some(text.to_owned())
+}
+
+fn json_preview(raw: &serde_json::Value, limit: usize, pretty: bool) -> (String, bool) {
     use std::io::{self, Write};
 
     struct Preview {
@@ -976,6 +1049,65 @@ mod tests {
     }
 
     #[test]
+    fn tool_argument_previews_crop_visible_text_after_filtering_controls() {
+        let mut request = call("request", "Execute");
+        let padded = format!("{}visible command", "\u{202e}".repeat(1600));
+        request.raw_input = Some(serde_json::json!({
+            "query": padded,
+            "command": format!("{padded}\nsecond line"),
+        }));
+        let line = ToolLine::new(request.clone(), false, false);
+        assert_eq!(line.detail(), Some("visible command"));
+        assert_eq!(
+            permission_input_preview(&request).unwrap().as_deref(),
+            Some("visible command\\nsecond line")
+        );
+
+        request.raw_input = Some(serde_json::json!({"command": [padded]}));
+        assert_eq!(
+            permission_input_preview(&request).unwrap().as_deref(),
+            Some("[\"visible command\"]")
+        );
+
+        request.raw_input = Some(serde_json::json!({"command": ["é".repeat(1600)]}));
+        let preview = permission_input_preview(&request).unwrap().unwrap();
+        assert_eq!(preview.chars().count(), 300);
+        assert!(preview.starts_with("[\"é"));
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn undisplayable_input_has_no_permission_card_or_approval_options() {
+        let (mut session, now) = session(never);
+        let mut request = call("request", "Execute");
+        for input in [
+            serde_json::json!({"command": "\u{202e}\u{1b}\n"}),
+            serde_json::json!({"command": ["x".repeat(ARGUMENT_SCAN_BYTES)]}),
+        ] {
+            request.raw_input = Some(input);
+            let id = PermissionId(1);
+            assert_eq!(
+                session.apply(
+                    HostEvent::Permission {
+                        id,
+                        tool_call: request.clone(),
+                        options: allow(),
+                    },
+                    now,
+                ),
+                [Follow::CancelPermission(id)]
+            );
+        }
+        assert_eq!(session.pending, 0);
+        assert!(
+            !session
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Permission(_)))
+        );
+    }
+
+    #[test]
     fn agent_text_cannot_create_or_rewrite_a_permission_card() {
         let (mut session, now) = session(never);
         let safe_mode = ModeId("prompt".into());
@@ -1036,6 +1168,7 @@ mod tests {
             panic!("expected a permission card");
         };
         assert_eq!(card.call.title, "Read record");
+        assert_eq!(card.input_preview.as_deref(), Some("example.txt"));
         assert_eq!(card.call.raw_input.as_ref().unwrap()["path"], "example.txt");
 
         session.mark_answered(PermissionId(1), CardOutcome::Chosen("Allowed once".into()));

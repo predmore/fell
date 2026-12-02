@@ -665,6 +665,44 @@ fn allows_denies_and_withdraws_permissions() {
 }
 
 #[test]
+fn cancels_permission_when_arguments_exceed_the_wire_preview_limit() {
+    isolated(
+        "cancels_permission_when_arguments_exceed_the_wire_preview_limit",
+        true,
+        |root| {
+            let mut oversized_input = permission();
+            oversized_input["tool_call"]["rawInput"] = json!({"path": "x".repeat(64 * 1024)});
+            let mut oversized_output = permission();
+            oversized_output["tool_call"]["rawInput"] = json!({"path": "fixture.txt"});
+            oversized_output["tool_call"]["rawOutput"] = json!("x".repeat(64 * 1024));
+            let fixture = Fixture::new(
+                root,
+                json!({"turns": [[oversized_input, oversized_output]]}),
+            );
+            let (mut host, mut events) = fixture.start();
+            started(&mut events);
+            let turn = prompt(&mut host, "read the fixture");
+            turn_started(&mut events, turn);
+            let HostEvent::Permission { id, tool_call, .. } = next(&mut events) else {
+                panic!("expected a permission request with intact arguments");
+            };
+            assert_eq!(tool_call.raw_input, Some(json!({"path": "fixture.txt"})));
+            assert!(tool_call.truncated);
+            host.answer_permission(id, Some(OptionId("allow".into())));
+            turn_ended(&mut events, turn, TurnEndReason::EndTurn);
+            assert_eq!(
+                fixture.records("permission"),
+                [
+                    json!({"outcome":"cancelled"}),
+                    json!({"outcome":"selected", "optionId":"allow"})
+                ]
+            );
+            clean_exit(&mut host, &mut events);
+        },
+    );
+}
+
+#[test]
 fn bounds_pending_permissions_and_handles_peer_withdrawal() {
     isolated(
         "bounds_pending_permissions_and_handles_peer_withdrawal",

@@ -24,23 +24,26 @@ pub(super) fn tool_call(call: wire::ToolCall) -> ToolCallInfo {
     }
 }
 
-pub(super) fn tool_update(update: wire::ToolCallUpdate) -> ToolCallDelta {
+pub(super) fn tool_update(update: wire::ToolCallUpdate) -> (ToolCallDelta, bool) {
     let fields = update.fields;
     let mcp_tool = mcp_tool(update.meta.as_ref(), fields.name.as_deref());
     let mut truncated = false;
-    ToolCallDelta {
+    let raw_input = bounded_json(fields.raw_input, &mut truncated);
+    let input_truncated = truncated;
+    let delta = ToolCallDelta {
         id: update.tool_call_id.0.to_string(),
         title: fields.title.map(|title| capped(title, LABEL_LIMIT)),
         kind: fields.kind.map(tool_kind),
         status: fields.status.map(tool_status),
-        raw_input: bounded_json(fields.raw_input, &mut truncated),
+        raw_input,
         raw_output: bounded_json(fields.raw_output, &mut truncated),
         content: fields
             .content
             .map(|content| tool_content(content, &mut truncated)),
         truncated,
         mcp_tool,
-    }
+    };
+    (delta, input_truncated)
 }
 
 fn tool_kind(kind: wire::ToolKind) -> ToolKind {
