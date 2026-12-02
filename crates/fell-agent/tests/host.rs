@@ -263,10 +263,10 @@ fn headless_task_collects_one_validated_answer() {
             let fixture = Fixture::new(
                 root,
                 json!({"turns": [[
-                    update(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "private thought"}})),
-                    message("{\"summary\": "),
-                    message("\"hello\\u001b\\u202e\\nworld\"}"),
-                ]]}),
+                        update(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "private thought"}})),
+                        message("{\"summary\": "),
+                message("\"hello\\u001b\\u202e\\u2028\u{e0049}\\u00ad\\nworld\"}"),
+                    ]]}),
             );
             let result = ai_runner(&fixture).run(ai_task()).unwrap();
             assert_eq!(result.json(), &json!({"summary": "hello\nworld"}));
@@ -320,6 +320,16 @@ fn headless_task_errors_are_fixed_and_fail_closed() {
                     AiError::PermissionDenied,
                 ),
                 (
+                    "mode-change",
+                    json!({"turns": [[update(json!({"sessionUpdate": "current_mode_update", "currentModeId": "bypassPermissions"}))]]}),
+                    AiError::UnsafeHarnessMode,
+                ),
+                (
+                    "turn-error",
+                    json!({"turns": [[{"action": "error"}]]}),
+                    AiError::RunnerFailed,
+                ),
+                (
                     "crash",
                     json!({"turns": [[{"action":"crash", "code":42, "stderr_bytes":64}]]}),
                     AiError::HarnessStopped,
@@ -345,7 +355,30 @@ fn headless_task_errors_are_fixed_and_fail_closed() {
             assert_eq!(missing.run(ai_task()), Err(AiError::HarnessMissing));
             let denied = AcpRunner::new(|_: &AiTaskSpec| Err(AiError::PolicyDenied));
             assert_eq!(denied.run(ai_task()), Err(AiError::PolicyDenied));
+            let mut bad_schema = ai_task();
+            bad_schema.output_schema = json!({"type": false});
+            assert_eq!(
+                ai_runner(&fixture).run(bad_schema),
+                Err(AiError::RunnerFailed)
+            );
             assert!(!fixture.report.exists());
+        },
+    );
+}
+
+#[test]
+fn headless_task_refuses_permission_bypass_before_prompting() {
+    isolated(
+        "headless_task_refuses_permission_bypass_before_prompting",
+        true,
+        |root| {
+            let fixture = Fixture::new(root, json!({"bypass_permissions": true}));
+            assert_eq!(
+                ai_runner(&fixture).run(ai_task()),
+                Err(AiError::UnsafeHarnessMode)
+            );
+            assert_eq!(fixture.records("new").len(), 1);
+            assert!(fixture.records("prompt").is_empty());
         },
     );
 }

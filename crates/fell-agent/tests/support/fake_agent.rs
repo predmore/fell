@@ -32,6 +32,7 @@ struct Script {
     auth_required: bool,
     list_auth_method: bool,
     new_error: bool,
+    bypass_permissions: bool,
     standard_prompt: bool,
     wait_for_initialize: bool,
     wait_for_new: bool,
@@ -451,15 +452,20 @@ async fn serve(script: Script, report: Arc<Report>, script_path: &Path) -> sdk::
                         "fixture session error",
                     ));
                 }
-                responder.respond(wire::NewSessionResponse::new(SESSION_ID).modes(
-                    wire::SessionModeState::new(
-                        "read",
-                        vec![
-                            wire::SessionMode::new("read", "Read"),
-                            wire::SessionMode::new("plan", "Plan"),
-                        ],
-                    ),
-                ))
+                let mut modes = vec![
+                    wire::SessionMode::new("read", "Read"),
+                    wire::SessionMode::new("plan", "Plan"),
+                ];
+                let current_mode = if script.bypass_permissions {
+                    modes.push(wire::SessionMode::new("permissive", "Bypass permissions"));
+                    "permissive"
+                } else {
+                    "read"
+                };
+                responder.respond(
+                    wire::NewSessionResponse::new(SESSION_ID)
+                        .modes(wire::SessionModeState::new(current_mode, modes)),
+                )
             },
             sdk::on_receive_request!(),
         )

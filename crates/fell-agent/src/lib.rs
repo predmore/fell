@@ -67,6 +67,36 @@ pub struct Mode {
     pub description: Option<String>,
 }
 
+impl Mode {
+    /// Recognize harness modes that advertise skipping their permission prompts.
+    pub fn skips_prompts(&self) -> bool {
+        permission_bypass(&format!("{} {}", self.id.0, self.name))
+    }
+}
+
+impl ModeId {
+    fn skips_prompts(&self, advertised: &[Mode]) -> bool {
+        permission_bypass(&self.0)
+            || advertised
+                .iter()
+                .any(|mode| &mode.id == self && mode.skips_prompts())
+    }
+}
+
+fn permission_bypass(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "bypass",
+        "yolo",
+        "dangerous",
+        "full access",
+        "full-access",
+        "auto-approve",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthMethod {
     pub id: String,
@@ -248,6 +278,8 @@ pub enum HostError {
     Protocol(String),
     #[error("AI task requested permission")]
     TaskPermission,
+    #[error("AI harness skips permission prompts")]
+    TaskPermissionMode,
     #[error("AI returned an invalid answer")]
     TaskOutput,
 }

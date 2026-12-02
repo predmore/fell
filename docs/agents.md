@@ -153,13 +153,15 @@ limit and a reply size limit. The ACP runner takes an account and feature
 policy decision before launch. It starts a fresh session in a private folder
 and sends one prompt. The prompt starts with the untrusted-mail rules and
 includes the output schema. A permission request during the turn cancels the
-request and ends the task with an error. The runner closes the session when
-the task finishes, times out or is cancelled.
+request and ends the task with an error. Fell refuses to prompt in a mode
+that it recognizes as skipping permission requests. The runner closes the
+session when the task finishes, times out or is cancelled.
 
 The runner accepts a single JSON value in the harness's answer. It checks the
 byte limit and validates against the schema before and after removing control
-characters from text. Newlines and tabs stay in text fields. Schema references
-resolve offline. Replies stay untrusted, and errors omit harness text.
+characters and invisible formatting. Newlines and tabs stay in text fields.
+Schema references resolve offline. Replies stay untrusted, and errors omit
+harness text.
 Feature tests use `ScriptedRunner` for canned replies and failures. The
 headless ACP tests use the same fake harness as the agent panel.
 

@@ -133,6 +133,7 @@ async fn collect(
     deadline: Instant,
 ) -> Result<String, AiError> {
     let mut output = String::new();
+    let mut modes = Vec::new();
     let cancelled = pin!(task.cancel.cancelled());
     let mut stop = pin!(select(cancelled, Timer::at(deadline)));
     loop {
@@ -143,6 +144,12 @@ async fn collect(
             Either::Right((None, _)) => return Err(AiError::HarnessStopped),
         };
         match event {
+            HostEvent::Started {
+                modes: advertised, ..
+            } => modes = advertised,
+            HostEvent::ModeChanged { mode } if mode.skips_prompts(&modes) => {
+                return Err(AiError::UnsafeHarnessMode);
+            }
             HostEvent::MessageChunk { turn: id, text } if id == turn => {
                 if text.len() > task.max_output_bytes.saturating_sub(output.len()) {
                     return Err(AiError::InvalidOutput);
@@ -154,6 +161,7 @@ async fn collect(
                     TurnEndReason::EndTurn => Ok(output),
                     TurnEndReason::Cancelled => Err(AiError::Cancelled),
                     TurnEndReason::Crashed => Err(AiError::HarnessStopped),
+                    TurnEndReason::Error(_) => Err(AiError::RunnerFailed),
                     _ => Err(AiError::InvalidOutput),
                 };
             }
@@ -169,6 +177,7 @@ fn host_error(error: HostError) -> AiError {
     match error {
         HostError::NotFound(_) | HostError::NotExecutable(_) => AiError::HarnessMissing,
         HostError::TaskPermission => AiError::PermissionDenied,
+        HostError::TaskPermissionMode => AiError::UnsafeHarnessMode,
         HostError::TaskOutput => AiError::InvalidOutput,
         _ => AiError::RunnerFailed,
     }

@@ -499,6 +499,16 @@ pub(crate) async fn connect(
                     return Err(protocol_error("invalid ACP session ID"));
                 }
                 let (modes, current_mode) = initial_modes(session.modes);
+                if matches!(state.mode, SessionMode::Headless { .. })
+                    && current_mode
+                        .as_ref()
+                        .is_some_and(|id| id.skips_prompts(&modes))
+                {
+                    state
+                        .events
+                        .send_terminal(HostEvent::Error(HostError::TaskPermissionMode));
+                    return Ok(ConnectionOutcome::Closed);
+                }
                 {
                     let mut shared = state.session.lock().unwrap();
                     shared.session_id = Some(session.session_id.clone());

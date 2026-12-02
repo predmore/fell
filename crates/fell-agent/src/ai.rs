@@ -10,6 +10,7 @@ use async_io::Timer;
 use futures::channel::oneshot;
 use futures::future::{self, Either, FutureExt, Shared};
 use serde_json::Value;
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 pub use acp_runner::{AcpRunner, AiLaunch};
 
@@ -138,7 +139,7 @@ impl AiTaskOutput {
 }
 
 fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, AiError> {
-    jsonschema::validator_for(schema).map_err(|_| AiError::InvalidOutput)
+    jsonschema::validator_for(schema).map_err(|_| AiError::RunnerFailed)
 }
 
 fn sanitize(value: &mut Value) -> Result<(), AiError> {
@@ -160,10 +161,24 @@ fn sanitize(value: &mut Value) -> Result<(), AiError> {
 }
 
 fn safe_character(ch: char) -> bool {
+    // Keep the invisible character policy in step with fell-core's thread notes.
     matches!(ch, '\n' | '\t')
         || !ch.is_control()
-            && !matches!(ch, '\u{061C}' | '\u{200B}' | '\u{200E}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            && ch.general_category() != GeneralCategory::Format
+            && !matches!(
+                ch,
+                '\u{034f}'
+                    | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}'
+                    | '\u{180b}'..='\u{180f}'
+                    | '\u{2028}'..='\u{2029}'
+                    | '\u{2065}'
+                    | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{ffa0}'
+                    | '\u{fff0}'..='\u{fff8}'
+                    | '\u{e0000}'..='\u{e0fff}'
+            )
 }
 
 impl std::fmt::Debug for AiTaskOutput {
@@ -186,6 +201,8 @@ pub enum AiError {
     InvalidOutput,
     #[error("AI task requested permission")]
     PermissionDenied,
+    #[error("Turn on permission prompts in the AI harness")]
+    UnsafeHarnessMode,
     #[error("AI task was cancelled")]
     Cancelled,
     #[error("AI harness stopped before answering")]
