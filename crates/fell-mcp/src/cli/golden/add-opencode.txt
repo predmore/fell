@@ -19,7 +19,7 @@
   }
 }
 --- stderr
-Granted opencode read, draft on demo (demo@example.com). It cannot send mail.
+Granted opencode read on demo (demo@example.com). It cannot send mail.
 
 For ~/.config/opencode/opencode.json:
 

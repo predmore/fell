@@ -259,14 +259,14 @@ fell mcp add opencode
 fell mcp add goose
 ```
 
-Read and draft are selected by default. Add any of `--read`, `--triage`, or `--draft` to choose exactly those scopes. Use `--account ID` to choose a mailbox and `--agent NAME` for a different agent ID. Use `--print` to grant access and print the entry without editing the harness config. Passing `--write` explicitly authorizes the edit. Fell prints a pasteable entry if it cannot safely edit an existing file.
+Read is the default for new grants. Choose which scopes to grant with `--read`, `--triage`, `--draft`, or `--annotate`. A noninteractive `add` without scope flags keeps any existing enabled grant. Use `--account ID` to choose a mailbox and `--agent NAME` for a different agent ID. Use `--print` to grant access and print the entry without editing the harness config. Passing `--write` explicitly authorizes the edit. Fell prints a pasteable entry if it cannot safely edit an existing file.
 
 In Fell, press `Space a a` or search for **Agents** in the command palette. You can change individual scopes, see the last recorded triage or draft action, and revoke access with `x`, then `y` to confirm. Press `u` in Agents to restore the grant. A running session loses access on its next request.
 
 <details>
 <summary>Manual MCP entries</summary>
 
-If you're setting up by hand, first run `fell mcp grant HARNESS --account ACCOUNT --read --draft`. Use the harness name below as `HARNESS`. In the examples, replace `demo` with your account ID, and use the absolute path for your `~/.local/share/fell/mail.db` in config files. If `fell-mcp` is outside your harness's `PATH`, use its absolute path. For an AppImage, use its absolute path as the command and add `mcp` before `serve`.
+If you're setting up by hand, first run `fell mcp grant HARNESS --account ACCOUNT --read`. Include `--draft` if you want the agent to save drafts for review. Use the harness name below as `HARNESS`. In the examples, replace `demo` with your account ID, and use the absolute path for your `~/.local/share/fell/mail.db` in config files. If `fell-mcp` is outside your harness's `PATH`, use its absolute path. For an AppImage, use its absolute path as the command and add `mcp` before `serve`.
 
 **Claude Code**
 

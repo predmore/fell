@@ -142,7 +142,7 @@ fn add_prints_the_exact_entry_for_each_harness() {
         );
         assert_eq!(
             ctx.grant(harness.id()),
-            AgentGrant::enabled(true, false, true)
+            AgentGrant::enabled(true, false, false)
         );
         // Printing writes nothing outside the store.
         assert_eq!(std::fs::read_dir(ctx.home()).unwrap().count(), 0);
@@ -173,6 +173,10 @@ fn add_at_a_terminal_asks_for_scopes_and_writes_after_a_yes() {
     assert!(
         ran.err
             .contains("Let codex search and read your mail? [Y/n]")
+    );
+    assert!(
+        ran.err
+            .contains("Let codex save drafts for you to review? [y/N]")
     );
     assert!(
         ran.err
@@ -215,7 +219,7 @@ fn add_at_a_terminal_writes_nothing_on_the_default_answer() {
     let ctx = Ctx::new();
     let ran = ctx.run(&["fell-mcp", "add", "gemini"], "\n\n\n\n", true);
     ran.result.unwrap();
-    assert_eq!(ctx.grant("gemini"), AgentGrant::enabled(true, false, true));
+    assert_eq!(ctx.grant("gemini"), AgentGrant::enabled(true, false, false));
     assert!(!ctx.home().join(".gemini").exists());
     let ran = ctx.run(&["fell-mcp", "add", "gemini"], "n\nn\nn\n", true);
     assert!(
@@ -225,17 +229,17 @@ fn add_at_a_terminal_writes_nothing_on_the_default_answer() {
             .contains("nothing granted")
     );
     // The earlier grant stands.
-    assert_eq!(ctx.grant("gemini"), AgentGrant::enabled(true, false, true));
+    assert_eq!(ctx.grant("gemini"), AgentGrant::enabled(true, false, false));
 }
 
 #[test]
-fn add_without_a_terminal_grants_read_and_draft_and_does_not_write() {
+fn add_without_a_terminal_grants_only_read_and_leaves_config_alone() {
     let ctx = Ctx::new();
     let ran = ctx.run(&["fell-mcp", "add", "opencode"], "", false);
     ran.result.unwrap();
     assert_eq!(
         ctx.grant("opencode"),
-        AgentGrant::enabled(true, false, true)
+        AgentGrant::enabled(true, false, false)
     );
     assert!(
         ran.err
@@ -277,6 +281,22 @@ fn add_without_a_terminal_grants_read_and_draft_and_does_not_write() {
     );
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn noninteractive_add_preserves_explicit_draft_access() {
+    let ctx = Ctx::new();
+    ctx.run(
+        &["fell-mcp", "add", "codex", "--draft", "--print"],
+        "",
+        false,
+    )
+    .result
+    .unwrap();
+    let repeated = ctx.run(&["fell-mcp", "add", "codex", "--print"], "", false);
+    repeated.result.unwrap();
+    assert_eq!(ctx.grant("codex"), AgentGrant::enabled(false, false, true));
+    assert!(repeated.err.contains("Keeping codex draft on demo"));
 }
 
 #[test]
@@ -327,7 +347,7 @@ fn write_refuses_symlinks_and_files_it_cannot_parse() {
         ran.result.unwrap_err().to_string(),
         "did not write ~/.gemini/settings.json"
     );
-    assert_eq!(ctx.grant("gemini"), AgentGrant::enabled(true, false, true));
+    assert_eq!(ctx.grant("gemini"), AgentGrant::enabled(true, false, false));
     assert!(
         ran.err
             .contains("Did not write: ~/.gemini/settings.json is a symlink"),
@@ -593,9 +613,13 @@ fn grant_list_revoke_round_trip_empties_a_running_session() {
         "No agents yet. Connect one with `fell-mcp add HARNESS`.\n"
     );
 
-    ctx.run(&["fell-mcp", "add", "codex", "--print"], "", false)
-        .result
-        .unwrap();
+    ctx.run(
+        &["fell-mcp", "add", "codex", "--read", "--draft", "--print"],
+        "",
+        false,
+    )
+    .result
+    .unwrap();
     ctx.run(
         &["fell-mcp", "grant", "goose", "--read", "--triage"],
         "",
