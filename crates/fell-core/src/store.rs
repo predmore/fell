@@ -8243,6 +8243,61 @@ mod tests {
     }
 
     #[test]
+    fn unicode_spaces_separate_search_terms_and_operators() {
+        let store = seed_search();
+        let account = AccountId("a1".into());
+        let invoice_thread = ThreadId::from_message_id(&MessageId::new("ada@msg"));
+        for separator in ['\u{a0}', '\u{202f}', '\u{3000}'] {
+            for query in [
+                format!("march{separator}pay"),
+                format!("FROM:ada{separator}invoice{separator}in:INBOX"),
+            ] {
+                let results = store.search(&account, &query).unwrap();
+                assert_eq!(results.hits.len(), 1, "query {query:?}");
+                assert_eq!(results.hits[0].thread_id, invoice_thread);
+                assert!(results.did_you_mean.is_none());
+            }
+            let corrected = store
+                .search(&account, &format!("from:ada{separator}invioce"))
+                .unwrap();
+            assert_eq!(
+                corrected.did_you_mean,
+                Some(format!("from:ada{separator}invoice"))
+            );
+            assert_eq!(corrected.hits[0].message_id.as_str(), "ada@msg");
+        }
+    }
+
+    #[test]
+    fn unicode_search_with_doubled_quotes_ranks_the_matching_subject_first() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account();
+        store.upsert_account(&account).unwrap();
+        for message in [
+            msg("subject@x", None, None, "Café \"Bleu\"", "Meet at noon"),
+            msg("body@x", None, None, "Plans", "Café \"Bleu\""),
+            msg("reverse@x", None, None, "Bleu Café", "Friday"),
+        ] {
+            store.upsert_message(&message).unwrap();
+        }
+        let ids = |query| {
+            let results = store.search(&account.id, query).unwrap();
+            assert!(results.did_you_mean.is_none());
+            results
+                .hits
+                .into_iter()
+                .map(|hit| hit.message_id)
+                .collect::<Vec<_>>()
+        };
+        let subject = MessageId::new("subject@x");
+        assert_eq!(
+            ids(r#""CAFE ""bleu""""#),
+            [subject.clone(), MessageId::new("body@x")]
+        );
+        assert_eq!(ids(r#"subject:"CAFE ""bleu""""#), [subject]);
+    }
+
+    #[test]
     fn search_stays_inside_the_account() {
         let store = seed_search();
         let local = store.search(&AccountId("a1".into()), "invoice").unwrap();
