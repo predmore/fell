@@ -30,8 +30,8 @@ pub use document::{
 };
 pub use fixtures::{Fixture, fixture, fixtures};
 pub use history::{
-    Fold, FoldedDocument, Section, authored_paragraphs, fold_history, is_forward_subject,
-    is_forward_line, is_phone_signature, is_quoted_from_line,
+    Fold, FoldedDocument, Section, authored_html_paragraphs, authored_paragraphs, fold_history,
+    is_forward_line, is_forward_subject, is_phone_signature, is_quoted_from_line,
 };
 pub use html::html_to_quote_document;
 pub use html::{

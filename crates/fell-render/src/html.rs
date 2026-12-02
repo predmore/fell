@@ -1116,6 +1116,8 @@ pub(crate) fn is_image_row(inlines: &[Inline]) -> bool {
 /// unless an `… wrote:` line introduces it.
 /// `nested`: inside a quote this pass made, where one `>` line is a
 /// quote too.
+/// `mark_single_line`: context extraction removes single quoted lines
+/// and has no use for nested quote levels.
 fn quote_lines(blocks: Vec<Block>, nested: bool, mark_single_line: bool) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::with_capacity(blocks.len());
     // The last block out is a quote this pass made, which the next

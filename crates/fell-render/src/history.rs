@@ -196,11 +196,19 @@ pub fn fold_history(document: StyledDocument, subject: &str) -> FoldedDocument {
 /// Sender-authored paragraphs for search and context. Interleaved reply
 /// quotations and short signatures are omitted just like trailing history.
 pub fn authored_paragraphs(body: &str, subject: &str) -> Vec<String> {
-    let document = if crate::looks_like_html(body) {
-        crate::html::html_document(body, true)
-    } else {
-        crate::html::plain_context_document(body)
-    };
+    if crate::looks_like_html(body) {
+        return authored_html_paragraphs(body, subject);
+    }
+    authored_document_paragraphs(crate::html::plain_context_document(body), subject)
+}
+
+/// Sender-authored paragraphs from a known HTML MIME part, which can
+/// start with an XML preamble or ordinary text.
+pub fn authored_html_paragraphs(html: &str, subject: &str) -> Vec<String> {
+    authored_document_paragraphs(crate::html::html_document(html, true), subject)
+}
+
+fn authored_document_paragraphs(document: StyledDocument, subject: &str) -> Vec<String> {
     let folded = classify_history(document, subject, false);
     folded
         .sections

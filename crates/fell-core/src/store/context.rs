@@ -3,7 +3,7 @@
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
-use crate::{AccountId, Error, MessageId, Result, Store, ThreadId};
+use crate::{AccountId, BodyState, Error, FolderRole, MessageId, Result, Store, ThreadId};
 
 pub const DEFAULT_CONTEXT_TOKENS: usize = 12_000;
 pub const MAX_CONTEXT_TOKENS: usize = 32_000;
@@ -73,6 +73,8 @@ pub struct ContextItem {
     pub date_unix: i64,
     pub role: ContextRole,
     pub reasons: Vec<ContextReason>,
+    pub draft: bool,
+    pub body_state: BodyState,
     pub text: String,
     pub truncated: bool,
 }
@@ -113,6 +115,9 @@ impl AiContext {
                         .iter()
                         .map(|reason| reason.as_str())
                         .collect::<Vec<_>>(),
+                    item.draft,
+                    item.body_state == BodyState::Pending,
+                    item.body_state == BodyState::TooLarge,
                     item.text,
                     item.truncated,
                 ])
@@ -157,13 +162,15 @@ impl<'a> ContextBuilder<'a> {
         if thread_size == 0 {
             return Err(Error::UnknownThread);
         }
+        let roles = self.store.folder_roles(account)?;
         let mut statement = snapshot.prepare(
             "SELECT m.message_id, m.from_email, m.date_unix, m.subject,
                     coalesce(substr(m.body_text, 1, ?3), ''),
                     coalesce(length(CAST(m.body_text AS BLOB)) > ?3, 0),
                     EXISTS(SELECT 1 FROM message_bodies b
                         WHERE b.account_id = m.account_id AND b.message_id = m.message_id
-                        AND b.html IS NOT NULL AND b.plain IS NULL)
+                        AND b.html IS NOT NULL AND b.plain IS NULL),
+                    m.folders
              FROM messages m
              WHERE m.account_id = ?1 AND m.thread_id = ?2
              ORDER BY m.date_unix DESC, m.rowid DESC LIMIT ?4",
@@ -188,15 +195,24 @@ impl<'a> ContextBuilder<'a> {
             } else {
                 None
             };
-            let (body, mut truncated) = match html {
+            let (body, is_html, mut truncated) = match html {
                 Some(html) => {
                     let truncated = html.len() > MAX_INPUT_BYTES;
-                    (html, truncated)
+                    (html, true, truncated)
                 }
-                None => (row.get::<_, String>(4)?, row.get::<_, bool>(5)?),
+                None => (row.get::<_, String>(4)?, false, row.get::<_, bool>(5)?),
+            };
+            let body_state = if body.is_empty() {
+                super::bodies::reader_states(&snapshot, account, message_id.as_str())?.0
+            } else {
+                BodyState::Stored
             };
             let body = &body[..body.floor_char_boundary(MAX_INPUT_BYTES)];
-            let paragraphs = fell_render::authored_paragraphs(body, &subject);
+            let paragraphs = if is_html {
+                fell_render::authored_html_paragraphs(body, &subject)
+            } else {
+                fell_render::authored_paragraphs(body, &subject)
+            };
             let newest = context.items.is_empty();
             let (text, clipped) = fit_paragraphs(&paragraphs, remaining, newest);
             truncated |= clipped;
@@ -205,6 +221,8 @@ impl<'a> ContextBuilder<'a> {
             }
             remaining -= text.len();
             context.omitted.truncated += usize::from(truncated);
+            let folders = row.get::<_, String>(7)?;
+            let has_role = |role| folders.split('\u{1e}').any(|folder| roles.is(role, folder));
             context.items.push(ContextItem {
                 citation_key: format!("m{}", context.items.len() + 1),
                 message_id,
@@ -213,6 +231,8 @@ impl<'a> ContextBuilder<'a> {
                 date_unix: row.get(2)?,
                 role: ContextRole::Thread,
                 reasons: vec![ContextReason::SameThread],
+                draft: has_role(FolderRole::Drafts) && !has_role(FolderRole::Sent),
+                body_state,
                 text,
                 truncated,
             });
@@ -329,5 +349,47 @@ mod tests {
             ),
             Err(Error::UnknownThread)
         ));
+    }
+
+    #[test]
+    fn stored_html_and_mail_state_are_preserved_in_context() {
+        use crate::store::bodies::{StoredParts, Write, mark_withheld, write};
+
+        let fixture = Fixture::new();
+        let conn = &fixture.store.conn;
+        fixture.insert(
+            "html@example.test",
+            1,
+            "Thanks! On Monday, Ada wrote: Lunch?",
+        );
+        let parts = crate::MessageParts {
+            html: Some(
+                "Thanks!<br><div class=\"gmail_quote\">On Monday, Ada wrote:\
+                 <blockquote>Lunch?</blockquote></div>"
+                    .into(),
+            ),
+            ..crate::MessageParts::default()
+        };
+        write(
+            conn,
+            &fixture.account,
+            "html@example.test",
+            &StoredParts::new(&parts),
+            Write::Replace,
+        )
+        .unwrap();
+        fixture.insert("missing@example.test", 2, "");
+        conn.execute(
+            "UPDATE messages SET body_text = NULL, folders = 'Drafts'
+             WHERE message_id = 'missing@example.test'",
+            [],
+        )
+        .unwrap();
+        mark_withheld(conn, &fixture.account, "missing@example.test").unwrap();
+
+        let context = fixture.build(200);
+        assert_eq!(context.items[0].body_state, BodyState::TooLarge);
+        assert!(context.items[0].draft);
+        assert_eq!(context.items[1].text, "Thanks!");
     }
 }

@@ -161,7 +161,8 @@ keeps whole paragraphs where the budget allows. If the newest message
 starts with a paragraph that is too long, Fell keeps a UTF-8 prefix. The
 body text budget uses one estimated token per byte and reports when
 messages or text were left out. The same selection produces the same
-context hash for summary caching.
+context hash for summary caching. Context marks unsent drafts and message
+bodies that are pending or too large to download.
 
 ## Thread notes
 
