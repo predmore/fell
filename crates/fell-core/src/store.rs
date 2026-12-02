@@ -740,6 +740,7 @@ impl Store {
         ensure_alias_columns(&conn)?;
         ensure_agent_action_columns(&conn)?;
         crate::notes::ensure_schema(&conn)?;
+        conn.execute_batch(crate::triage_suggestions::SCHEMA)?;
         copies::ensure_copies(&conn)?;
         conn.execute_batch(views::SCHEMA)?;
         conn.execute_batch(crate::actions::FOLDER_TOMBSTONE_SCHEMA)?;

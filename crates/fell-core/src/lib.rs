@@ -33,6 +33,7 @@ pub mod sync;
 #[doc(hidden)]
 pub mod test_support;
 pub mod threading;
+pub mod triage_suggestions;
 
 /// The largest message source sync downloads. A larger message keeps its
 /// headers and is marked [`BodyState::TooLarge`].
