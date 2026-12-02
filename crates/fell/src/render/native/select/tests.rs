@@ -1902,22 +1902,21 @@ fn j_and_k_keep_the_screen_row_and_column_within_wrapped_source_lines() {
 }
 
 #[test]
-fn j_takes_its_column_again_after_the_reader_rewraps() {
-    // A column kept by `j` belongs to the wrapping it was taken in. After
-    // a resize rewraps the text, the next `j` keeps the head's column and
-    // screen row as they are now (#577).
+fn j_and_k_keep_the_original_column_after_the_reader_rewraps() {
+    // Resize while the head is clamped to a short source line. The next
+    // source motion can still reach the original character in the new wrap.
     let long = "word ".repeat(60);
     let long = long.trim_end();
-    let (_app, mut window, state) = reader(&format!("<pre>{long}\n{long}\n{long}</pre>"));
+    let (_app, mut window, state) = reader(&format!("<pre>{long}\nshort\n{long}</pre>"));
     window.simulate_resize(gpui::size(px(320.), px(900.)));
     redraw(&mut window);
     assert!(state.start_visual("message", whole()));
     redraw(&mut window);
     moved(&mut window, &state, Move::ScreenDown, 2);
-    moved(&mut window, &state, Move::Right, 2);
+    moved(&mut window, &state, Move::ScreenLineEnd, 1);
+    let (_, goal) = head_of(&state);
     moved(&mut window, &state, Move::Down, 1);
-    let second = long.len() + 1;
-    let within = head_of(&state).1 - second;
+    assert_eq!(head_of(&state).1, long.len() + "\nshor".len());
     let rows = |state: &ReaderSelection| state.0.borrow().leaves[0].line_count();
     let narrow = rows(&state);
     window.simulate_resize(gpui::size(px(900.), px(900.)));
@@ -1927,8 +1926,36 @@ fn j_takes_its_column_again_after_the_reader_rewraps() {
         "the wider reader wraps into fewer rows"
     );
     moved(&mut window, &state, Move::Down, 1);
-    let third = 2 * (long.len() + 1);
-    assert_eq!(head_of(&state).1 - third, within);
+    let third = long.len() + "\nshort\n".len();
+    assert_eq!(head_of(&state).1 - third, goal);
+    moved(&mut window, &state, Move::Up, 2);
+    assert_eq!(head_of(&state).1, goal);
+}
+
+#[test]
+fn a_clamped_screen_motion_is_not_the_origin_of_a_source_goal() {
+    let long = "word ".repeat(60);
+    let long = long.trim_end();
+    let (_app, mut window, state) = reader(&format!("<pre>{long}\nshort\n{long}</pre>"));
+    window.simulate_resize(gpui::size(px(320.), px(900.)));
+    redraw(&mut window);
+    assert!(state.start_visual("message", whole()));
+    moved(&mut window, &state, Move::ScreenDown, 2);
+    moved(&mut window, &state, Move::ScreenLineEnd, 1);
+    let short = long.len() + 1;
+    let short_row = state.0.borrow().leaves[0].line_of(short).0;
+    let steps = short_row - head_row(&state);
+    moved(&mut window, &state, Move::ScreenDown, steps);
+    assert_eq!(head_of(&state).1, short + 4);
+
+    moved(&mut window, &state, Move::Down, 1);
+    let third = short + "short\n".len();
+    let column = head_of(&state).1 - third;
+    assert!(column > 4);
+    window.simulate_resize(gpui::size(px(900.), px(900.)));
+    redraw(&mut window);
+    moved(&mut window, &state, Move::Up, 2);
+    assert_eq!(head_of(&state).1, column);
 }
 
 #[test]
