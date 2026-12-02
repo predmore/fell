@@ -15,7 +15,7 @@ Fell owns the live draft. The running app holds the only editable copy, and ever
 
 ### Merging
 
-Fell merges each edit against the current text. If the user has changed the text an edit targets, the edit is rejected with the current text and the agent retries. The user always wins.
+Read the live draft with `get_draft` before editing. Fell merges each targeted edit against the current text. If the user has changed the text it targets, the edit is rejected with the current text. A full replacement is also rejected with the current draft and diff when the user has typed since the last read.
 
 ### The user's edits are pulled, not pushed
 

@@ -1609,7 +1609,7 @@ fn all_tools() -> Vec<Tool> {
         },
         Tool {
             name: "replace_draft_body",
-            description: "Replace the whole markdown body in one reviewable hunk. With the editor closed, use targeted edits if the previous body is too large to return as a backup. Does not change recipients and does not send mail.",
+            description: "Replace the whole markdown body in one reviewable hunk. Read the live draft with get_draft first. If the user edited it since the last read, review the returned changes before trying again. With the editor closed, use targeted edits if the previous body is too large to return as a backup. Does not change recipients and does not send mail.",
             scope: ToolScope::Draft,
             schema: object_schema(
                 Map::from_iter([
