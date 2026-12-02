@@ -210,7 +210,8 @@ IDs and are marked as shared-participant matches. Fell ignores the
 mailbox's own delivery addresses and excludes Trash, Junk, and drafts
 from this lookup. Fell skips sending addresses found in any Sent or Drafts
 copy in the thread. It checks up to 2,000 eligible messages in a scan of
-at most 4,000 earlier messages.
+at most 4,000 earlier messages. Fell reads up to forty matching bodies
+to fill the related-item limit, skipping empty or quote-only text.
 
 The read scope includes `get_thread_context`. Pass a thread ID and an
 optional body budget (12,000 by default, up to 32,000). Set

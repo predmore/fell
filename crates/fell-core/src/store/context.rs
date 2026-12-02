@@ -17,6 +17,7 @@ const MAX_CONTEXT_ITEMS: usize = 64;
 const MAX_PLAIN_INPUT_BYTES: usize = 64 * 1024;
 const MAX_PARTICIPANT_CANDIDATES: usize = 2_000;
 const MAX_PARTICIPANT_SCAN_ROWS: usize = 4_000;
+const MAX_RELATED_BODY_CANDIDATES: usize = 2 * MAX_RELATED_CONTEXT_ITEMS;
 const CONTEXT_COLUMNS: &str = "m.message_id, m.from_email, m.date_unix, m.subject,
     coalesce(substr(m.body_text, 1, ?3), ''),
     coalesce(length(CAST(m.body_text AS BLOB)) > ?3, 0),
@@ -390,7 +391,6 @@ impl ContextRead<'_> {
         &self,
         thread: &ThreadId,
         before: i64,
-        limit: usize,
         people: &HashSet<String>,
     ) -> Result<Vec<MessageId>> {
         let mut statement = self.conn.prepare_cached(
@@ -406,7 +406,7 @@ impl ContextRead<'_> {
         ])?;
         let mut ids = Vec::new();
         let mut eligible = 0;
-        while ids.len() < limit
+        while ids.len() < MAX_RELATED_BODY_CANDIDATES
             && eligible < MAX_PARTICIPANT_CANDIDATES
             && let Some(row) = rows.next()?
         {
@@ -435,17 +435,19 @@ impl ContextRead<'_> {
         limit: usize,
         people: &HashSet<String>,
     ) -> Result<()> {
-        let candidates = self.earlier_ids(thread, before, limit, people)?;
+        let candidates = self.earlier_ids(thread, before, people)?;
         let previous = self.context.items.len();
         let conn = self.conn;
         let mut statement = conn.prepare_cached(&format!(
             "SELECT {CONTEXT_COLUMNS} FROM messages m
              WHERE m.account_id = ?1 AND m.message_id = ?2",
         ))?;
+        let mut tried = 0;
         for id in &candidates {
-            if !self.has_room() {
+            if !self.has_room() || self.context.items.len() - previous >= limit {
                 break;
             }
+            tried += 1;
             let mut rows = statement.query(params![
                 self.account.as_str(),
                 id.as_str(),
@@ -455,7 +457,10 @@ impl ContextRead<'_> {
                 self.append(row, ContextRole::Related, ContextReason::SharedParticipant)?;
             }
         }
-        self.context.omitted.related = candidates.len() - (self.context.items.len() - previous);
+        let included = self.context.items.len() - previous;
+        let remaining_slots = limit - included;
+        self.context.omitted.related =
+            tried - included + remaining_slots.min(candidates.len() - tried);
         Ok(())
     }
 }
@@ -775,6 +780,36 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn related_limit_counts_messages_with_usable_text() {
+        let fixture = Fixture::new();
+        fixture.insert("current@example.test", 10, "Here");
+        fixture.insert("missing@example.test", 7, "");
+        fixture.insert("quoted@example.test", 6, "> Just quoted history");
+        fixture.insert("earlier@example.test", 5, "Earlier authored message");
+        fixture
+            .store
+            .conn
+            .execute_batch(
+                "UPDATE messages SET thread_id = 'earlier-thread' WHERE date_unix < 10;
+                 UPDATE messages SET body_text = NULL WHERE message_id = 'missing@example.test';",
+            )
+            .unwrap();
+        let context = ContextBuilder::new(&fixture.store)
+            .build(
+                &fixture.account,
+                &fixture.thread,
+                ContextOptions {
+                    related_limit: 1,
+                    ..ContextOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(context.items.len(), 2);
+        assert_eq!(context.items[1].message_id.as_str(), "earlier@example.test");
+        assert_eq!(context.omitted.related, 2);
     }
 
     #[test]
