@@ -31,7 +31,8 @@ Choose write scopes explicitly. It asks before adding the entry to the
 harness's config file. Use --write to add it or --print to show it.
 
 Scopes:
-  --read     search, read_thread, list_folders, list_threads, list_labels
+  --read     search, read_thread, get_thread_context, list_folders, list_threads,
+             list_labels
   --triage   label, move, archive, star, mark_read, mark_unread, snooze,
              unsnooze, and undo of those
   --draft    create_draft, list_drafts, and undo of those

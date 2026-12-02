@@ -9,6 +9,7 @@ pub const FELL_MCP_TOOLS: &[&str] = &[
     "edit_draft",
     "get_compose_context",
     "get_draft",
+    "get_thread_context",
     "label",
     "list_drafts",
     "list_folders",
