@@ -13,10 +13,28 @@ pub mod drafts;
 mod error;
 pub mod mailbox;
 pub mod reader;
+pub mod search;
 
 pub use blobs::Blobs;
 pub use error::{ApiError, ErrorCode};
 pub use mailbox::Mailbox;
+pub use search::Search;
+
+/// The blocking read contract implemented by the mailbox host.
+///
+/// Run calls on the worker that owns the service. Results are owned, so a
+/// worker can return them to the window when the call completes.
+///
+/// ```
+/// use fell_api::{ApiError, MailService, ServerInfo};
+///
+/// fn connect(service: &dyn MailService) -> Result<ServerInfo, ApiError> {
+///     service.server_info()
+/// }
+/// ```
+pub trait MailService: Mailbox + Search + Blobs {
+    fn server_info(&self) -> Result<ServerInfo, ApiError>;
+}
 
 macro_rules! opaque_id {
     ($(#[$doc:meta])* $name:ident) => {
