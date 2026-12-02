@@ -2658,7 +2658,7 @@ impl Inbox {
                 self.agent.citation_landing = Some((key.thread_id, message));
             }
             self.open_notification_selection(cx);
-            self.reveal_agent_citation();
+            self.reveal_or_refresh_agent_citation(cx);
         }
         cx.notify();
     }
@@ -3458,6 +3458,9 @@ impl Inbox {
     /// Read the selected thread on the store thread. A read that is stale
     /// by the time the store thread reaches it is skipped there.
     fn read_selected_messages(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.agent
+            .citation_landing
+            .take_if(|(thread, _)| self.session.cursor_id.as_deref() != Some(thread.as_str()));
         let Some(id) = self.session.cursor_id.clone() else {
             self.conv_gen.fetch_add(1, Ordering::SeqCst);
             self.clear_open_message();
@@ -3688,6 +3691,9 @@ impl Inbox {
             return;
         }
         let inbox = self;
+        if let Ok(Some(read)) = &result {
+            inbox.check_agent_citation_read(&id, &read.view);
+        }
         let log = inbox.frames.clone();
         FrameLog::event(log.as_ref(), "messages", || match result {
             Ok(None) => inbox.finish_body_refresh(generation, true),
@@ -3836,7 +3842,7 @@ impl Inbox {
                     inbox.land_on_reader();
                 }
                 inbox.mark_open(id, latest_note);
-                inbox.finish_agent_citation_landing();
+                inbox.reveal_agent_citation();
                 if empty_open {
                     // This read has finished. Keep its subject while the
                     // folder confirms whether the row still belongs here.

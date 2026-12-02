@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::{
-    present::Pane,
+    present::{ConvMessage, Pane},
     theme::Theme,
     view::{
         Inbox, ListKey, ReadIntent, ThreadId,
@@ -210,7 +210,7 @@ impl Inbox {
             self.agent.citation_landing = message.map(|id| (thread, id));
             window.focus(&self.focus);
             self.apply_step(step, before, cx);
-            self.reveal_agent_citation();
+            self.reveal_or_refresh_agent_citation(cx);
         } else if let Some((folder, key)) = location {
             self.agent.citation_landing = None;
             let switch = self.session.enter_citation_folder(&folder);
@@ -232,20 +232,39 @@ impl Inbox {
         }
     }
 
-    pub(in crate::view) fn finish_agent_citation_landing(&mut self) {
+    pub(in crate::view) fn reveal_or_refresh_agent_citation(&mut self, cx: &mut Context<Self>) {
+        self.reveal_agent_citation();
+        if self.open_thread == self.session.cursor_id
+            && self
+                .agent
+                .citation_landing
+                .as_ref()
+                .is_some_and(|(thread, _)| self.open_thread.as_deref() == Some(thread.as_str()))
+        {
+            self.request_messages(true, cx);
+        }
+    }
+
+    pub(in crate::view) fn check_agent_citation_read(
+        &mut self,
+        thread: &str,
+        messages: &[ConvMessage],
+    ) {
         if self
             .agent
             .citation_landing
-            .as_ref()
-            .is_some_and(|(thread, _)| self.open_thread.as_deref() != Some(thread.as_str()))
+            .take_if(|(pending, id)| {
+                pending.as_str() == thread && !messages.iter().any(|message| message.id == *id)
+            })
+            .is_some()
         {
-            self.agent.citation_landing = None;
+            self.session
+                .show_toast("That citation is no longer available", false);
         }
-        self.reveal_agent_citation();
     }
 
     pub(in crate::view) fn reveal_agent_citation(&mut self) {
-        let Some((thread, _)) = &self.agent.citation_landing else {
+        let Some((thread, id)) = &self.agent.citation_landing else {
             return;
         };
         if self.open_thread.as_deref() != Some(thread.as_str())
@@ -253,15 +272,47 @@ impl Inbox {
         {
             return;
         }
-        let (_, id) = self.agent.citation_landing.take().unwrap();
         if let Some(index) = self
             .session
             .messages
             .iter()
-            .position(|message| message.id == id)
+            .position(|message| message.id == *id)
         {
+            self.agent.citation_landing = None;
             self.focus_message(index);
             self.scroll_conversation();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_cited_message_stays_pending_until_its_thread_is_read() {
+        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let thread = inbox.open_thread.clone().unwrap();
+                inbox.agent.citation_landing =
+                    Some((ThreadId(thread.clone()), "missing@example.test".into()));
+                inbox.reveal_agent_citation();
+                assert!(inbox.agent.citation_landing.is_some());
+
+                inbox.check_agent_citation_read("unrelated-thread", &[]);
+                assert!(inbox.agent.citation_landing.is_some());
+                inbox.check_agent_citation_read(&thread, &[]);
+                assert!(inbox.agent.citation_landing.is_none());
+                assert_eq!(
+                    inbox
+                        .session
+                        .toast
+                        .as_ref()
+                        .map(|toast| toast.text.as_str()),
+                    Some("That citation is no longer available")
+                );
+            })
+            .unwrap();
     }
 }
