@@ -1,0 +1,21 @@
+name: Service boundary
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  service-boundary:
+    name: GUI service boundary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Check the PR against its base
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/check-service-boundary.py --base "${GITHUB_SHA}^1"
+      - name: Check the integration branch
+        if: github.event_name == 'push'
+        run: python3 scripts/check-service-boundary.py
