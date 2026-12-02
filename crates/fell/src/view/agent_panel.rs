@@ -3294,6 +3294,31 @@ mod tests {
 
         app.simulate_keystrokes(handle, "v 3 f");
         inbox
+            .update(&mut app, |inbox, _, cx| {
+                assert!(inbox.agent.selection.visual().is_some());
+                inbox
+                    .session
+                    .agent_panel
+                    .session_mut()
+                    .unwrap()
+                    .modes
+                    .push(fell_agent::Mode {
+                        id: fell_agent::ModeId("default".into()),
+                        name: "Default".into(),
+                        description: None,
+                    });
+                inbox.open_agent_mode_picker(cx);
+                assert!(inbox.agent.mode_picker.is_some());
+                assert_eq!(inbox.agent.selection.visual(), None);
+                assert_eq!(inbox.visual_count, 0);
+                assert_eq!(inbox.visual_pending.label(), "");
+                inbox.open_agent_mode_picker(cx);
+            })
+            .unwrap();
+        draw(&mut app);
+
+        app.simulate_keystrokes(handle, "v 3 f");
+        inbox
             .update(&mut app, |inbox, _, _| {
                 assert_eq!(inbox.visual_count, 3);
                 assert_eq!(inbox.visual_pending.label(), "f");
