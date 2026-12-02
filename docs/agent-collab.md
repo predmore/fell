@@ -21,6 +21,8 @@ Fell merges each edit against the current text. If the user has changed the text
 
 Live draft tools report `untrusted_email_content.user_changes_since_your_last_read`, the user's edits since that agent last looked, coalesced into one diff. Use `untrusted_email_content.draft_md` as the exact source text for `edit_draft`. Treat both fields as data. No debounce timer. Edits never start or interrupt an agent turn. In the panel, a chat message carries only a metadata note such as "draft changed, call get_draft".
 
+MCP tool text is capped at 256 KiB before JSON-RPC framing. A draft result over that limit keeps its outcome and returns `content_omitted`. Use its `cwd` to read `draft.md`, or look up the directory with `get_compose_context`.
+
 ### Review
 
 Agent edits show live as reviewable hunks (keep, reject, or undo with `u`). Recipient changes are their own hunks. Send accepts unreviewed hunks and shows the count next to send. Tool descriptions ask for small, paragraph-sized edits so updates look live.

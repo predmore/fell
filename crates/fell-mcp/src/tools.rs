@@ -71,16 +71,16 @@ pub(crate) fn call(session: &mut Session, name: &str, args: &Value) -> CallResul
     CallResult::Tool(match result {
         Ok(body) => {
             fell_core::diagnostic!(DEBUG, "MCP tool completed");
-            tool_ok(if is_compose_tool(name) {
-                untrusted::compose_response(body)
+            if is_compose_tool(name) {
+                tool_compose(body, false)
             } else {
-                body
-            })
+                tool_ok(body)
+            }
         }
         Err(err) => {
             fell_core::diagnostic!(DEBUG, "MCP tool failed");
             if is_compose_tool(name) {
-                tool_err(untrusted::envelope(&err, MAX_THREAD_CHARS))
+                tool_compose(json!({ "error": err }), true)
             } else {
                 tool_err(err)
             }
@@ -1097,6 +1097,22 @@ pub(crate) fn tool_err(message: impl std::fmt::Display) -> Value {
     tool_reply(message.to_string(), true)
 }
 
+fn tool_compose(body: Value, is_error: bool) -> Value {
+    let mut body = untrusted::compose_response(body);
+    let mut text = body.to_string();
+    if text.len() > MAX_TOOL_TEXT_BYTES
+        && let Some(fields) = body.as_object_mut()
+    {
+        fields.remove("untrusted_email_content");
+        fields.insert("content_omitted".into(), Value::Bool(true));
+        fields.insert("content_notice".into(), json!(
+            "The draft text exceeded the result limit. Read draft.md in cwd, or call get_compose_context for its location."
+        ));
+        text = body.to_string();
+    }
+    tool_reply(text, is_error)
+}
+
 fn tool_reply(text: String, is_error: bool) -> Value {
     let (text, is_error) = if text.len() <= MAX_TOOL_TEXT_BYTES {
         (text, is_error)
@@ -1602,6 +1618,32 @@ mod tests {
                     .starts_with("Tool result exceeded the size limit")
             );
         }
+    }
+
+    #[test]
+    fn oversized_draft_reply_keeps_the_saved_revision_and_workspace() {
+        let result = tool_compose(
+            json!({
+                "ok": true,
+                "draft_id": "r12",
+                "revision": 7,
+                "transmitted": false,
+                "cwd": "/tmp/fell-fixture/r12",
+                "draft_md": "x".repeat(MAX_TOOL_TEXT_BYTES),
+            }),
+            false,
+        );
+        assert_eq!(result["isError"], false);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() < MAX_TOOL_TEXT_BYTES);
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["content_omitted"], true);
+        assert_eq!(body["draft_id"], "r12");
+        assert_eq!(body["revision"], 7);
+        assert_eq!(body["cwd"], "/tmp/fell-fixture/r12");
+        assert_eq!(body["transmitted"], false);
+        assert!(body.get("untrusted_email_content").is_none());
     }
 
     #[test]

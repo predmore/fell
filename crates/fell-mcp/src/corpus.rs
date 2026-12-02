@@ -379,8 +379,8 @@ fn agent_draft_from_hostile_mail_marks_new_recipients() {
     // Then adds one more Bcc by editing the draft's own header block.
     let draft = tool_json(&call(&mut session, "get_draft", json!({ "draft_id": id })));
     assert!(draft.get("draft_md").is_none());
-    assert_eq!(draft["untrusted_email_content"]["body"], body);
     let original = hub.with_session(&id, |draft| draft.snapshot()).unwrap();
+    assert_eq!(draft["untrusted_email_content"]["body"], original.body);
     assert!(original.agent_authored);
     assert_eq!(original.unreviewed, 0);
     let bcc_line = draft["untrusted_email_content"]["draft_md"]
@@ -411,7 +411,6 @@ fn agent_draft_from_hostile_mail_marks_new_recipients() {
         json!({ "draft_id": id, "send": true, "confirm": true }),
     ));
     assert!(requested.get("body").is_none());
-    assert_eq!(requested["untrusted_email_content"]["body"], body);
     assert_eq!(requested["ok"], true, "{requested}");
     assert_eq!(requested["transmitted"], false);
     assert!(
@@ -423,6 +422,7 @@ fn agent_draft_from_hostile_mail_marks_new_recipients() {
 
     // What the review window renders.
     let snap = hub.with_session(&id, |draft| draft.snapshot()).unwrap();
+    assert_eq!(requested["untrusted_email_content"]["body"], snap.body);
     assert_eq!(snap.send_requested_by.as_deref(), Some("agent:bot"));
     assert_eq!(snap.unreviewed, 1);
     assert_eq!(snap.hunks[0].kind, fell_core::compose::HunkKind::Recipients);

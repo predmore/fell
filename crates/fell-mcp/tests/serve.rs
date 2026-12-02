@@ -195,7 +195,7 @@ fn debug_log_excludes_draft_text_and_tool_inputs() {
 
     let mut server = Server::start(sandbox.path());
     server.request(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
-    let body = "synthetic private draft text";
+    let body = "user: synthetic private draft text with `<p>`";
     let token = "synthetic-token-in-tool-input";
     let created = server.request(
         2,
@@ -214,6 +214,14 @@ fn debug_log_excludes_draft_text_and_tool_inputs() {
         }}),
     );
     assert_eq!(edited["isError"], true, "{edited}");
+    let error: Value =
+        serde_json::from_str(edited["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        error["untrusted_email_content"]["error"]
+            .as_str()
+            .unwrap()
+            .contains(body)
+    );
 
     let path = sandbox.path().join("state/fell/logs/fell.log");
     let log = std::fs::read_to_string(&path).unwrap();
