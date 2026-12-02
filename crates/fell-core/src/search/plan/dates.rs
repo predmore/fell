@@ -1,10 +1,11 @@
 use jiff::civil::{Date, Time};
 use jiff::fmt::temporal::DateTimePrinter;
 use jiff::tz::{Offset, TimeZone};
-use jiff::{ToSpan, Zoned};
+use jiff::{Span, ToSpan, Zoned};
 
 use super::{Operator, QueryPlan, scan_query};
-use crate::{Error, Result};
+use crate::Result;
+use crate::search::parse_date_bound;
 
 impl QueryPlan {
     /// Interpret a leading or trailing English date phrase. Return the matched
@@ -34,16 +35,24 @@ impl QueryPlan {
                     .map(|range| self.text[range.clone()].to_ascii_lowercase())
                     .collect();
                 let words: Vec<_> = words.iter().map(String::as_str).collect();
-                let Some((start, end)) = range(&words, now.date()).map_err(date_error)? else {
+                let Ok(Some((start, end))) = range(&words, now.date()) else {
                     continue;
                 };
 
                 let zone = now.time_zone();
-                let after = boundary(start, zone).map_err(date_error)?;
-                let before = end
-                    .map(|end| boundary(end, zone))
-                    .transpose()
-                    .map_err(date_error)?;
+                let Ok(after) = boundary(start, zone) else {
+                    continue;
+                };
+                let Ok(before) = end.map(|end| boundary(end, zone)).transpose() else {
+                    continue;
+                };
+                if parse_date_bound(&after).is_err()
+                    || before
+                        .as_deref()
+                        .is_some_and(|value| parse_date_bound(value).is_err())
+                {
+                    continue;
+                }
                 let phrase = self.text[span.clone()].to_owned();
                 self.text.replace_range(span, "");
                 self.text = self.text.trim().to_owned();
@@ -54,10 +63,6 @@ impl QueryPlan {
         }
         Ok(None)
     }
-}
-
-fn date_error(_: jiff::Error) -> Error {
-    Error::Search("date phrase outside the supported range".into())
 }
 
 fn boundary(date: Date, zone: &TimeZone) -> std::result::Result<String, jiff::Error> {
@@ -122,9 +127,10 @@ fn range(
             if count < 1 {
                 return Ok(None);
             }
-            (today.checked_sub((count - 1).days())?, today.tomorrow()?)
+            let days = Span::new().try_days(count - 1)?;
+            (today.checked_sub(days)?, today.tomorrow()?)
         }
-        [quarter, year] if year.len() == 4 => {
+        [quarter, year] if year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()) => {
             let quarter = match *quarter {
                 "q1" => 0,
                 "q2" => 1,
@@ -229,6 +235,24 @@ mod tests {
             plan.validate().unwrap();
             assert_eq!(plan.to_string(), expected);
             assert_eq!(plan.interpret_dates(&now).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn unsupported_date_ranges_keep_the_search_text() {
+        let now = "2026-01-04T23:00:00-08:00[America/Los_Angeles]"
+            .parse()
+            .unwrap();
+        for input in [
+            "invoice past 9999999 days",
+            "invoice past 5000000 days",
+            "report q4 9999",
+            "report q1 -999",
+        ] {
+            let mut plan: QueryPlan = input.parse().unwrap();
+            assert_eq!(plan.interpret_dates(&now).unwrap(), None, "{input}");
+            assert_eq!(plan.to_string(), input);
+            plan.validate().unwrap();
         }
     }
 
