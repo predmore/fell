@@ -354,32 +354,6 @@ impl Store {
                 let suggestion = pending_suggestion(&tx, account, thread, note, position)?;
                 let mut related = None;
                 let action = match suggestion {
-                    Suggestion::Archive => Some(self.archive_threads_in(
-                        &tx,
-                        account,
-                        std::slice::from_ref(thread),
-                        folder,
-                    )?),
-                    Suggestion::Label(label) => {
-                        Some(self.label_thread_in(&tx, account, thread, LabelChange::Add(label))?)
-                    }
-                    Suggestion::MarkRead | Suggestion::Star => {
-                        let change = if suggestion == Suggestion::MarkRead {
-                            FlagChange::Read
-                        } else {
-                            FlagChange::Star
-                        };
-                        {
-                            let roles = scoped.then(|| self.folder_roles(account)).transpose()?;
-                            apply_flags_in(
-                                &tx,
-                                account,
-                                [(thread, folder)],
-                                change,
-                                roles.as_ref(),
-                            )?
-                        }
-                    }
                     Suggestion::Snooze(until) => {
                         if until <= crate::agent::now_unix() {
                             return Err(Error::Action("The suggested snooze has expired".into()));
@@ -391,6 +365,9 @@ impl Store {
                     Suggestion::Reply => {
                         return Err(Error::Action("Reply requires a compose draft".into()));
                     }
+                    suggestion => self.apply_mail_suggestion_in(
+                        &tx, account, thread, folder, suggestion, scoped,
+                    )?,
                 };
                 let action = match action {
                     Some(action) => action,
@@ -407,6 +384,36 @@ impl Store {
         link_action(&tx, action.id, note, operation, related)?;
         tx.commit()?;
         Ok(action)
+    }
+    pub(crate) fn apply_mail_suggestion_in(
+        &self,
+        conn: &Connection,
+        account: &AccountId,
+        thread: &ThreadId,
+        folder: &str,
+        suggestion: Suggestion,
+        scoped: bool,
+    ) -> Result<Option<LocalAction>> {
+        match suggestion {
+            Suggestion::Archive => self
+                .archive_threads_in(conn, account, std::slice::from_ref(thread), folder)
+                .map(Some),
+            Suggestion::Label(label) => self
+                .label_thread_in(conn, account, thread, LabelChange::Add(label))
+                .map(Some),
+            Suggestion::MarkRead | Suggestion::Star => {
+                let change = if suggestion == Suggestion::MarkRead {
+                    FlagChange::Read
+                } else {
+                    FlagChange::Star
+                };
+                let roles = scoped.then(|| self.folder_roles(account)).transpose()?;
+                apply_flags_in(conn, account, [(thread, folder)], change, roles.as_ref())
+            }
+            Suggestion::Reply | Suggestion::Snooze(_) => {
+                Err(Error::Action("Suggestion needs a separate action".into()))
+            }
+        }
     }
 }
 

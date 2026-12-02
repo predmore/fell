@@ -1,6 +1,7 @@
 //! Locally stored classifications from an explicitly enabled triage feature.
 
 mod reply;
+mod resolution;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 pub use fell_api::ai::{TriageCategory, TriagePriority};
 pub use reply::TriageReply;
+pub(crate) use resolution::{undo_resolution, undo_snooze_resolution};
 
 use crate::notes::{Suggestion, display_safe};
 use crate::store::{WriteTx, immediate_transaction, label_names};
@@ -45,6 +47,13 @@ CREATE VIEW IF NOT EXISTS current_triage_suggestions AS
           AND latest.status <> 'stale'
         ORDER BY latest.id DESC LIMIT 1
     );
+
+CREATE TABLE IF NOT EXISTS triage_suggestion_resolutions (
+    action_id INTEGER PRIMARY KEY,
+    suggestion_id INTEGER NOT NULL REFERENCES triage_suggestions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS triage_suggestion_resolutions_suggestion
+    ON triage_suggestion_resolutions(suggestion_id);
 
 CREATE TRIGGER IF NOT EXISTS triage_suggestions_message_insert AFTER INSERT ON messages BEGIN
     UPDATE triage_suggestions SET status = 'stale'
@@ -520,6 +529,186 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn accepting_one_proposal_uses_the_mail_action_and_undo() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "INSERT INTO accounts VALUES ('a', 'One', 'a@example.test', 'bridge'),
+                                         ('b', 'Two', 'b@example.test', 'bridge');",
+            )
+            .unwrap();
+        message(&store, "a", "first", "t");
+        message(&store, "b", "first", "t");
+        let account = AccountId("a".into());
+        let other = AccountId("b".into());
+        let thread = ThreadId("t".into());
+        store
+            .connection()
+            .execute(
+                "UPDATE messages SET labels = 'Known' WHERE account_id = 'a'",
+                [],
+            )
+            .unwrap();
+        let input = store.triage_task_input(&account, &thread).unwrap().unwrap();
+        assert_eq!(input.labels(), ["Known"]);
+        let value = serde_json::json!({
+            "category": "work",
+            "priority": "normal",
+            "needs_reply": false,
+            "actions": ["archive", "reply", "snooze:1", "label:Known"],
+            "explanation": "The meeting has ended.",
+            "citations": ["m1"]
+        });
+        let id = store
+            .record_triage_reply(&input, value.clone(), "fixture", 100)
+            .unwrap()
+            .unwrap()
+            .id;
+        store
+            .connection()
+            .execute("UPDATE messages SET labels = '' WHERE account_id = 'a'", [])
+            .unwrap();
+        for (account, position) in [
+            (&account, 99),
+            (&other, 0),
+            (&account, 1),
+            (&account, 2),
+            (&account, 3),
+        ] {
+            assert!(
+                store
+                    .accept_triage_suggestion(account, &thread, "INBOX", id, position)
+                    .is_err()
+            );
+        }
+        assert!(store.undo(&account).is_err());
+        assert_eq!(store.threads_in_folder(&account, "INBOX").unwrap().len(), 1);
+
+        let action = store
+            .accept_triage_suggestion(&account, &thread, "INBOX", id, 0)
+            .unwrap();
+        assert_eq!(action.kind, crate::ActionKind::Archive);
+        assert!(
+            store
+                .threads_in_folder(&account, "INBOX")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.outbox(&account).unwrap().is_empty());
+        assert!(
+            store
+                .pending_triage_suggestion(&account, &thread)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .accept_triage_suggestion(&account, &thread, "INBOX", id, 0)
+                .is_err()
+        );
+        let (undone, notice, _) = store.undo_with_note(&account).unwrap();
+        assert_eq!(undone.id, action.id);
+        assert_eq!(notice.as_deref(), Some("Triage suggestion restored"));
+        assert_eq!(
+            store
+                .pending_triage_suggestion(&account, &thread)
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+        assert_eq!(store.threads_in_folder(&account, "INBOX").unwrap().len(), 1);
+
+        let next = store
+            .record_triage_reply(&input, value, "fixture", 101)
+            .unwrap()
+            .unwrap()
+            .id;
+        assert!(
+            store
+                .accept_triage_suggestion(&account, &thread, "INBOX", id, 0)
+                .is_err()
+        );
+        store
+            .dismiss_triage_suggestion(&account, &thread, next)
+            .unwrap();
+        assert!(
+            store
+                .pending_triage_suggestion(&account, &thread)
+                .unwrap()
+                .is_none()
+        );
+        message(&store, "a", "second", "t");
+        store.undo(&account).unwrap();
+        assert!(
+            store
+                .pending_triage_suggestion(&account, &thread)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn accepting_snooze_allows_undo_from_either_action_log() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO accounts VALUES ('a', 'One', 'a@example.test', 'bridge')",
+                [],
+            )
+            .unwrap();
+        message(&store, "a", "first", "t");
+        let account = AccountId("a".into());
+        let thread = ThreadId("t".into());
+        let input = store.triage_task_input(&account, &thread).unwrap().unwrap();
+        let until = crate::agent::now_unix() + 3600;
+        let reply = serde_json::json!({
+            "category": "work",
+            "priority": "normal",
+            "needs_reply": false,
+            "actions": [format!("snooze:{until}")],
+            "explanation": "Wait for the meeting.",
+            "citations": ["m1"]
+        });
+        let id = store
+            .record_triage_reply(&input, reply, "fixture", 100)
+            .unwrap()
+            .unwrap()
+            .id;
+        let snoozed_until = || {
+            store.connection().query_row(
+            "SELECT snooze_until FROM messages WHERE account_id = 'a' AND message_id = 'first'",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        ).unwrap()
+        };
+        for undo_through_agent_log in [false, true] {
+            let action = store
+                .accept_triage_suggestion(&account, &thread, "INBOX", id, 0)
+                .unwrap();
+            assert_eq!(action.kind, crate::ActionKind::Snooze);
+            assert_eq!(snoozed_until(), Some(until));
+            if undo_through_agent_log {
+                store.agent_undo(&account).unwrap();
+            } else {
+                assert_eq!(store.undo(&account).unwrap().id, action.id);
+            }
+            assert_eq!(snoozed_until(), None);
+            assert_eq!(
+                store
+                    .pending_triage_suggestion(&account, &thread)
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                id
+            );
+            assert!(store.undo(&account).is_err());
+        }
     }
 
     #[test]
