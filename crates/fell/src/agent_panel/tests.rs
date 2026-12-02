@@ -100,19 +100,31 @@ fn only_fell_tool_rows_can_supply_mail_navigation_targets() {
     assert!(open_target(session.items.last().unwrap()).is_none());
     session.apply(update("outside"), now);
     assert!(open_target(session.items.last().unwrap()).is_none());
+    call.mcp_tool = Some(fell.clone());
+    session.apply(HostEvent::ToolCall(call.clone()), now);
+    assert!(open_target(session.items.last().unwrap()).is_none());
     let Item::Tools(group) = session.items.last().unwrap() else {
         panic!("expected a tool group");
     };
     assert!(!group.calls[0].fell);
 
     call.id = "fell".into();
-    call.mcp_tool = Some(fell.clone());
-    session.apply(HostEvent::ToolCall(call), now);
+    session.apply(HostEvent::ToolCall(call.clone()), now);
     session.apply(update("fell"), now);
     assert_eq!(
         open_target(session.items.last().unwrap()),
         Some(Effect::OpenDraft("r123".into()))
     );
+    call.title = "Other draft".into();
+    call.raw_input = Some(serde_json::json!({"draft_id": "r456"}));
+    call.mcp_tool = None;
+    session.apply(HostEvent::ToolCall(call), now);
+    let row = session.items.last().unwrap();
+    assert_eq!(open_target(row), Some(Effect::OpenDraft("r123".into())));
+    let Item::Tools(group) = row else {
+        panic!("expected a tool group");
+    };
+    assert_eq!(group.calls[0].call.title, "Open draft");
 }
 
 fn shell_card(panel: &mut Panel, now: Instant) {
