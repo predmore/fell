@@ -1007,6 +1007,26 @@ struct Selection {
 /// Leaf indices and offsets of a selection's ends this frame.
 type Span = ((usize, usize), (usize, usize));
 
+#[derive(Clone, Copy)]
+enum TableCellTarget {
+    Slot((u32, u32), Bounds<Pixels>),
+    Source((u32, u32, u32)),
+}
+
+impl TableCellTarget {
+    fn matches(self, leaf: &Leaf) -> bool {
+        match self {
+            Self::Slot(id, bounds) => {
+                leaf.ctx
+                    .cell
+                    .is_some_and(|(table, row, _)| (table, row) == id)
+                    && bounds.intersects(&leaf.bounds)
+            }
+            Self::Source(cell) => leaf.ctx.cell == Some(cell),
+        }
+    }
+}
+
 struct Press {
     origin: Point<Pixels>,
     dragging: bool,
@@ -1610,6 +1630,7 @@ impl State {
         position: Point<Pixels>,
         group: Option<&SharedString>,
         keyed: bool,
+        cell: Option<TableCellTarget>,
     ) -> Option<usize> {
         // How far `at` is outside `near..far`.
         let distance = |at: Pixels, near: Pixels, far: Pixels| {
@@ -1635,14 +1656,16 @@ impl State {
                 let key = |leaf: &Leaf| {
                     let bounds = &leaf.bounds;
                     (
+                        cell.is_some_and(|cell| !cell.matches(leaf)),
                         distance(position.y, bounds.top(), bounds.bottom()),
                         distance(position.x, bounds.left(), bounds.right()),
                     )
                 };
-                let (ay, ax) = key(a);
-                let (by, bx) = key(b);
-                f32::from(ay)
-                    .total_cmp(&f32::from(by))
+                let (a_other, ay, ax) = key(a);
+                let (b_other, by, bx) = key(b);
+                a_other
+                    .cmp(&b_other)
+                    .then(f32::from(ay).total_cmp(&f32::from(by)))
                     .then(f32::from(ax).total_cmp(&f32::from(bx)))
             })
             .map(|(at, _)| at)
@@ -1663,6 +1686,17 @@ impl State {
         keyed: bool,
         window: &Window,
     ) -> Option<(usize, LineHit)> {
+        self.hit_preferring_cell(position, group, keyed, None, window)
+    }
+
+    fn hit_preferring_cell(
+        &self,
+        position: Point<Pixels>,
+        group: Option<&SharedString>,
+        keyed: bool,
+        cell: Option<TableCellTarget>,
+        window: &Window,
+    ) -> Option<(usize, LineHit)> {
         // A pinned subject can sit over the geometry of a scrolled-out
         // line. Its visible hitbox takes precedence over that geometry.
         let title_hit = self.leaves.first().is_some_and(|leaf| {
@@ -1673,7 +1707,7 @@ impl State {
         let at = if title_hit {
             0
         } else {
-            self.nearest(position, group, keyed)?
+            self.nearest(position, group, keyed, cell)?
         };
         Some((at, self.leaves[at].hit(position, window)))
     }
@@ -2074,10 +2108,11 @@ impl State {
                 && position.x >= upper.left().max(lower.left())
                 && position.x <= upper.right().min(lower.right())
         });
+        let cell = self.table_cell_at(position, press.group.as_ref());
         let (head, gap_anchor) = if in_gap {
             (selection.anchor.0.clone(), None)
         } else if let Some((at, hit)) =
-            self.hit(position, press.group.as_ref(), press.block, window)
+            self.hit_preferring_cell(position, press.group.as_ref(), press.block, cell, window)
         {
             let anchor = gap
                 .filter(|(gap, ..)| !gap.anchored)
@@ -2107,6 +2142,34 @@ impl State {
             current.block_edges[0] = None;
         }
         changed
+    }
+
+    fn table_cell_at(
+        &self,
+        position: Point<Pixels>,
+        group: Option<&SharedString>,
+    ) -> Option<TableCellTarget> {
+        self.table_rows.iter().find_map(|row| {
+            let local = position - row.offset;
+            if row.group.as_ref() != group || !row.bounds.contains(&local) {
+                return None;
+            }
+            let slot = row.cells.iter().position(|cell| cell.contains(&local))?;
+            if let Some(origin) = row
+                .continuations
+                .as_deref()
+                .and_then(|origins| origins.iter().find(|origin| origin.slot == slot))
+            {
+                return Some(TableCellTarget::Source((
+                    row.id.0,
+                    origin.row,
+                    origin.column,
+                )));
+            }
+            let mut cell = row.cells[slot];
+            cell.origin += row.offset;
+            Some(TableCellTarget::Slot(row.id, cell))
+        })
     }
 
     /// The press ended: returns the selection to put on the primary
@@ -2400,11 +2463,23 @@ struct TableRowBounds {
     quote: u8,
     bounds: Bounds<Pixels>,
     cells: Rc<[Bounds<Pixels>]>,
+    continuations: Option<Rc<[RowspanContinuation]>>,
     offset: Point<Pixels>,
 }
 
+pub(super) struct RowspanContinuation {
+    pub slot: usize,
+    pub row: u32,
+    pub column: u32,
+}
+
 /// Record the entire row, including cells which have no selectable text.
-pub(super) fn register_table_row(id: (u32, u32), quote: u8, cells: Vec<Bounds<Pixels>>) {
+pub(super) fn register_table_row(
+    id: (u32, u32),
+    quote: u8,
+    cells: Vec<Bounds<Pixels>>,
+    continuations: Option<Rc<[RowspanContinuation]>>,
+) {
     ACTIVE.with_borrow(|active| {
         let Some((selection, group)) = active else {
             return;
@@ -2418,6 +2493,7 @@ pub(super) fn register_table_row(id: (u32, u32), quote: u8, cells: Vec<Bounds<Pi
             quote,
             bounds,
             cells: cells.into(),
+            continuations,
             offset: Point::default(),
         });
     });
