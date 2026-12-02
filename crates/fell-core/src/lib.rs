@@ -80,6 +80,10 @@ pub use send::{
 };
 pub use smtp::{SmtpConfig, SmtpSenders};
 pub use store::PendingFlags;
+pub use store::context::{
+    AiContext, ContextBuilder, ContextItem, ContextOptions, ContextReason, ContextRole,
+    OmittedSummary,
+};
 pub use store::{
     CidRepairBatch, CidRepairProgress, FolderPage, FolderSpan, FolderThread, ListFilter, ListKey,
     ListSource, PartKinds, PartStamp, Participant, ReaderParts, SearchPage, Store,

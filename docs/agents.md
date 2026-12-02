@@ -153,6 +153,16 @@ deadline and a reply size limit. The caller can cancel it while it runs.
 Feature tests can use `ScriptedRunner` to supply canned replies and failures
 without starting a harness or connecting to the network.
 
+## Context for AI tasks
+
+Fell reads one account's thread newest first and gives each included message
+a citation key such as `m1`. It removes quoted replies and signatures and
+keeps whole paragraphs where the budget allows. If the newest message
+starts with a paragraph that is too long, Fell keeps a UTF-8 prefix. The
+body text budget uses one estimated token per byte and reports when
+messages or text were left out. The same selection produces the same
+context hash for summary caching.
+
 ## Thread notes
 
 Turn on Annotate for an agent in Fell's Agents section, or run `fell-mcp grant AGENT --annotate` with any other scope flags the agent should retain. The scope starts off. `annotate_thread` takes a thread ID, a reason for the action log, and a plain-text summary of up to 1,024 UTF-8 bytes, suggested actions, or both. An agent's newest note replaces its previous note on the thread.
