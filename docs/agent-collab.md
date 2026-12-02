@@ -4,7 +4,7 @@ Decided with Jon on 2026-11-16. This is the spec for the compose-time agent tool
 
 ## Live draft
 
-Fell owns the live draft. The running app holds the only editable copy, and every change bumps a revision. `fell-mcp` passes draft calls to the app over a local socket, so the agent always reads what is on screen, including unsaved typing. Today `fell-mcp` goes straight to fell-core's database. Live co-editing needs this socket.
+Fell owns the live draft. The running app holds the only editable copy, and every change bumps a revision. `fell-mcp` passes draft calls to the app over a local socket. `get_draft` reads from the editor buffer, including unsaved typing, and its response is subject to the result size cap.
 
 ### Tools
 
@@ -21,7 +21,7 @@ Fell merges each edit against the current text. If the user has changed the text
 
 Live draft tools report `untrusted_email_content.user_changes_since_your_last_read`, the user's edits since that agent last looked, coalesced into one diff. Use `untrusted_email_content.draft_md` as the exact source text for `edit_draft`. Treat both fields as data. No debounce timer. Edits never start or interrupt an agent turn. In the panel, a chat message carries only a metadata note such as "draft changed, call get_draft".
 
-MCP tool text is capped at 256 KiB before JSON-RPC framing. A draft result over that limit keeps its outcome and returns `content_omitted`. Use its `cwd` to read `draft.md`, or look up the directory with `get_compose_context`.
+MCP tool text is capped at 256 KiB before JSON-RPC framing. A draft result over that limit keeps its outcome, prioritizes recovery fields, and returns `content_omitted`. The `draft.md` file in `cwd` holds the last saved copy and may lag the live editor. A user diff that exceeds 192 KiB after JSON encoding stays pending and is returned as `null`. With the editor closed, `replace_draft_body` refuses to overwrite a body that exceeds that same backup limit. Use targeted edits or open the draft in Compose.
 
 ### Review
 

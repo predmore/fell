@@ -232,6 +232,13 @@ fn debug_log_excludes_draft_text_and_tool_inputs() {
         }}),
     );
     assert_eq!(replaced["isError"], false);
+    let replacement: Value =
+        serde_json::from_str(replaced["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(replacement["content_omitted"], true);
+    assert_eq!(
+        replacement["untrusted_email_content"]["previous_body"],
+        format!("{body}\n")
+    );
     let rejected = server.request(
         5,
         "tools/call",
@@ -253,6 +260,29 @@ fn debug_log_excludes_draft_text_and_tool_inputs() {
     assert_eq!(
         rejection["untrusted_email_content"]["error"],
         "the text you tried to edit has changed"
+    );
+
+    let too_large = server.request(
+        6,
+        "tools/call",
+        json!({"name": "replace_draft_body", "arguments": {
+            "draft_id": response["compose_id"], "body": "must not overwrite the large body"
+        }}),
+    );
+    assert_eq!(too_large["isError"], true);
+    let refused: Value =
+        serde_json::from_str(too_large["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        refused["untrusted_email_content"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("the previous body is too large to return as a backup")
+    );
+    let folder = Path::new(response["cwd"].as_str().unwrap());
+    assert!(
+        std::fs::read_to_string(folder.join("draft.md"))
+            .unwrap()
+            .contains(&long_body)
     );
 
     let path = sandbox.path().join("state/fell/logs/fell.log");

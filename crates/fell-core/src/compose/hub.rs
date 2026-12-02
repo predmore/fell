@@ -1221,7 +1221,12 @@ fn ok_draft(id: Value, session: &mut DraftSession, agent: &str) -> Value {
     ok_draft_with(id, session, agent, changes)
 }
 
-fn ok_draft_with(id: Value, session: &DraftSession, _agent: &str, changes: String) -> Value {
+fn ok_draft_with(
+    id: Value,
+    session: &DraftSession,
+    _agent: &str,
+    changes: Option<String>,
+) -> Value {
     let snap = session.snapshot();
     json!({
         "id": id,
@@ -1353,6 +1358,9 @@ pub fn file_fallback_replace_body(
     let access = store
         .lock_agent_draft_access(session.account_id(), agent)
         .map_err(|err| err.to_string())?;
+    if !super::session::draft_recovery_fits(session.body()) {
+        return Err("the previous body is too large to return as a backup; use targeted edits or open the draft in Compose".into());
+    }
     let previous = session.body().to_string();
     session.replace_body(body)?;
     drop(access);

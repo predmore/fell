@@ -25,6 +25,14 @@ use super::writer::{
 
 const DEBOUNCE_MS: u64 = 150;
 
+/// Leave room in the 256 KiB MCP result for metadata and error text.
+const DRAFT_RECOVERY_BYTES: usize = 192 * 1024;
+
+pub(super) fn draft_recovery_fits(text: &str) -> bool {
+    text.len() <= DRAFT_RECOVERY_BYTES
+        && serde_json::to_string(text).is_ok_and(|json| json.len() <= DRAFT_RECOVERY_BYTES)
+}
+
 const CHANGED_ATTACHMENT: &str = "an attachment changed after it was shown";
 const CHECKING_ATTACHMENT: &str =
     "still checking an attachment that was just shown; try sending again in a moment";
@@ -1154,7 +1162,7 @@ impl DraftSession {
         Ok(())
     }
 
-    pub fn take_user_changes(&mut self, agent: &str) -> String {
+    pub fn take_user_changes(&mut self, agent: &str) -> Option<String> {
         let current = self.user_serialized();
         let previous = self
             .agent_seen
@@ -1162,8 +1170,11 @@ impl DraftSession {
             .cloned()
             .unwrap_or_else(|| current.clone());
         let diff = merge::unified_diff(&previous, &current);
+        if !draft_recovery_fits(&diff) {
+            return None;
+        }
         self.agent_seen.insert(agent.to_string(), current);
-        diff
+        Some(diff)
     }
 
     pub fn draft_disk(&self) -> Option<DraftDisk> {
@@ -2657,12 +2668,25 @@ mod tests {
     #[test]
     fn user_changes_are_coalesced_for_the_agent() {
         let (_temp, mut session) = temp_session("alpha\n");
-        assert!(session.take_user_changes("bot").is_empty());
+        assert_eq!(session.take_user_changes("bot").as_deref(), Some(""));
         session.set_body_from_user("alpha!\n".into());
         session.set_body_from_user("alpha!!\n".into());
-        let diff = session.take_user_changes("bot");
+        let diff = session.take_user_changes("bot").unwrap();
         assert!(diff.contains("alpha!!"), "{diff}");
         assert!(!diff.contains("alpha!\n-") && diff.matches("alpha!").count() >= 1);
+    }
+
+    #[test]
+    fn an_oversized_user_diff_stays_pending() {
+        let (_temp, mut session) = temp_session("alpha\n");
+        assert_eq!(session.take_user_changes("bot").as_deref(), Some(""));
+        session.set_body_from_user(format!("{}\n", "\\".repeat(DRAFT_RECOVERY_BYTES / 2)));
+        assert_eq!(session.take_user_changes("bot"), None);
+        assert_eq!(session.take_user_changes("bot"), None);
+        session.set_body_from_user("alpha revised\n".into());
+        let diff = session.take_user_changes("bot").unwrap();
+        assert!(diff.contains("-alpha\n"));
+        assert!(diff.contains("+alpha revised\n"));
     }
 
     #[test]

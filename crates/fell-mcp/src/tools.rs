@@ -1110,24 +1110,54 @@ fn tool_compose(body: Value, is_error: bool) -> Value {
     if text.len() > MAX_TOOL_TEXT_BYTES
         && let Some(fields) = body.as_object_mut()
     {
-        if let Some(content) = fields.remove("untrusted_email_content")
-            && let Some(reason) = content["error"].as_str().and_then(|err| err.lines().next())
-        {
-            let reason: String = reason.chars().take(256).collect();
-            fields.insert("untrusted_email_content".into(), json!({ "error": reason }));
-        }
+        let content = fields.remove("untrusted_email_content");
         fields.insert("content_omitted".into(), Value::Bool(true));
         let notice = if fields.contains_key("cwd") {
-            "The draft text exceeded the result limit. Read draft.md in cwd."
-        } else if fields.contains_key("draft_id") {
-            "The draft text exceeded the result limit. Call get_compose_context for its location."
+            "Some draft data exceeded the result limit. If draft.md exists in cwd, it holds the saved copy and can lag the editor."
         } else {
-            "The draft text exceeded the result limit."
+            "Some draft data exceeded the result limit."
         };
         fields.insert("content_notice".into(), json!(notice));
+        if let Some(Value::Object(content)) = content {
+            let metadata_bytes = serde_json::to_string(fields).unwrap().len();
+            let kept = fit_draft_content(content, metadata_bytes);
+            if !kept.is_empty() {
+                fields.insert("untrusted_email_content".into(), Value::Object(kept));
+            }
+        }
         text = body.to_string();
     }
     tool_reply(text, is_error)
+}
+
+fn fit_draft_content(content: Map<String, Value>, metadata_bytes: usize) -> Map<String, Value> {
+    let envelope_bytes = r#",\"untrusted_email_content\":{}"#.len();
+    let mut available = MAX_TOOL_TEXT_BYTES.saturating_sub(metadata_bytes + envelope_bytes);
+    let mut entries: Vec<_> = content.into_iter().collect();
+    entries.sort_by_key(|(key, _)| match key.as_str() {
+        "error" | "save_error" => 0,
+        "previous_body" | "user_changes_since_your_last_read" => 1,
+        "draft_md" => 2,
+        _ => 3,
+    });
+    let mut kept = Map::new();
+    for (key, mut value) in entries {
+        if matches!(key.as_str(), "error" | "save_error")
+            && let Some(reason) = value.as_str().and_then(|error| error.lines().next())
+        {
+            value = Value::String(reason.chars().take(256).collect());
+        }
+        if value.as_str().is_some_and(|text| text.len() > available) {
+            continue;
+        }
+        // Include the serialized key, colon, and separator.
+        let bytes = json!(key).to_string().len() + value.to_string().len() + 2;
+        if bytes <= available {
+            available -= bytes;
+            kept.insert(key, value);
+        }
+    }
+    kept
 }
 
 fn tool_reply(text: String, is_error: bool) -> Value {
@@ -1525,7 +1555,7 @@ fn all_tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_draft",
-            description: "Read the live compose draft, including unsaved typing when the editor is open. The exact draft_md is in untrusted_email_content. Prefer paragraph-sized follow-up edits. Does not send mail.",
+            description: "Read the live compose draft, including unsaved typing when the editor is open. The exact draft_md is in untrusted_email_content when it fits the response limit. If content_omitted is true, draft.md in cwd may lag the editor. Prefer paragraph-sized follow-up edits. Does not send mail.",
             scope: ToolScope::Draft,
             schema: object_schema(
                 Map::from_iter([(
@@ -1579,7 +1609,7 @@ fn all_tools() -> Vec<Tool> {
         },
         Tool {
             name: "replace_draft_body",
-            description: "Replace the whole markdown body in one reviewable hunk. Does not change recipients and does not send mail.",
+            description: "Replace the whole markdown body in one reviewable hunk. With the editor closed, use targeted edits if the previous body is too large to return as a backup. Does not change recipients and does not send mail.",
             scope: ToolScope::Draft,
             schema: object_schema(
                 Map::from_iter([
@@ -1647,6 +1677,8 @@ mod tests {
                 "transmitted": false,
                 "cwd": "/tmp/fell-fixture/r12",
                 "draft_md": "x".repeat(MAX_TOOL_TEXT_BYTES),
+                "previous_body": "old body\n",
+                "user_changes_since_your_last_read": "-short\n+exact `update`\n",
             }),
             false,
         );
@@ -1660,7 +1692,19 @@ mod tests {
         assert_eq!(body["revision"], 7);
         assert_eq!(body["cwd"], "/tmp/fell-fixture/r12");
         assert_eq!(body["transmitted"], false);
-        assert!(body.get("untrusted_email_content").is_none());
+        let content = &body["untrusted_email_content"];
+        assert!(content.get("draft_md").is_none());
+        assert_eq!(content["previous_body"], "old body\n");
+        assert_eq!(
+            content["user_changes_since_your_last_read"],
+            "-short\n+exact `update`\n"
+        );
+        assert!(
+            body["content_notice"]
+                .as_str()
+                .unwrap()
+                .contains("can lag the editor")
+        );
     }
 
     #[test]
