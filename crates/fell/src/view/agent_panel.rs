@@ -1347,6 +1347,17 @@ impl Inbox {
                             && self.agent.latest_glide.is_none()
                             && !at_bottom(&self.agent.list),
                         |body| {
+                            // Reflow can reach the bottom after the badge was
+                            // rendered. Clear it once the list has laid out.
+                            let inbox = cx.entity().downgrade();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = inbox.update(cx, |inbox, cx| {
+                                    if inbox.agent.new_below && at_bottom(&inbox.agent.list) {
+                                        inbox.agent.new_below = false;
+                                        cx.notify();
+                                    }
+                                });
+                            });
                             let foreground = rgb(self.theme.foreground);
                             body.child(
                                 div()
