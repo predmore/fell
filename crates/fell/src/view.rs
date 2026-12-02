@@ -279,6 +279,49 @@ fn compose_open(cx: &App) -> bool {
         .any(|handle| handle.downcast::<ComposeView>().is_some())
 }
 
+pub(crate) fn compose_agent_panel(account: &fell_core::AccountId, cx: &mut App) -> bool {
+    let Some(inbox_window) = cx.try_global::<InboxWindow>().copied() else {
+        return false;
+    };
+    inbox_window
+        .0
+        .update(cx, |_, window, cx| {
+            accounts::switch(account.as_str(), false, window, cx);
+            let Some(inbox) = accounts::active_inbox(window, cx) else {
+                return false;
+            };
+            if inbox.read(cx).account_id != *account {
+                return false;
+            }
+            inbox.update(cx, |inbox, cx| {
+                let before = inbox.before_step();
+                while inbox.session.overlay != Overlay::None {
+                    inbox.session.dismiss_overlay();
+                }
+                if inbox.session.agent_focused {
+                    inbox.session.agent_panel.enter(Instant::now());
+                } else {
+                    inbox.session.toggle_agent_panel();
+                }
+                window.focus(&inbox.focus);
+                inbox.apply_step(Step::default(), before, cx);
+            });
+            window.activate_window();
+            true
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn agent_draft_context_changed(cx: &mut App) {
+    if let Some(inbox) = cx.try_global::<InboxWindow>().copied() {
+        inbox.update(cx, |inbox, cx| {
+            if inbox.session.agent_panel.open {
+                cx.notify();
+            }
+        });
+    }
+}
+
 pub(crate) fn compose_draft_shown(id: &str, cx: &mut App) {
     if let Some(inbox) = cx.try_global::<InboxWindow>().copied() {
         inbox.update(cx, |inbox, cx| {

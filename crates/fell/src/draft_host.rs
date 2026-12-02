@@ -661,6 +661,7 @@ pub(crate) fn host_agent_drafts(cx: &mut App, hub: Arc<DraftHub>) {
     let host = hub.clone();
     cx.spawn(async move |cx| {
         let mut seen = 0;
+        let mut shown_context = None;
         loop {
             let reveals = host.reveal_count();
             if reveals > seen {
@@ -668,6 +669,11 @@ pub(crate) fn host_agent_drafts(cx: &mut App, hub: Arc<DraftHub>) {
                 if let Some(id) = host.focused_id() {
                     reveal(cx, &host, &id, &windows);
                 }
+            }
+            let context = host.shown_context();
+            if context != shown_context {
+                shown_context = context;
+                let _ = cx.update(crate::view::agent_draft_context_changed);
             }
             if futures::StreamExt::next(&mut events).await.is_none() {
                 break;

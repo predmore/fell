@@ -545,7 +545,7 @@ impl LeaderGroup {
     const GROUPS: &'static [(&'static str, &'static str, Self)] = &[
         ("m", "mail", Self::Mail),
         ("c", "compose", Self::Compose),
-        ("a", "agent edit", Self::Agent),
+        ("a", "agent", Self::Agent),
         ("?", "help", Self::Help),
     ];
 
@@ -561,7 +561,7 @@ impl LeaderGroup {
                 ("t", "theme"),
             ],
             Self::Compose => &[("f", "from"), ("p", "paste"), ("P", "paste plain")],
-            Self::Agent => &[("k", "keep"), ("x", "reject")],
+            Self::Agent => &[("p", "agent panel"), ("k", "keep"), ("x", "reject")],
             Self::Help => &[("l", "diagnostic log")],
         }
     }
@@ -2473,6 +2473,14 @@ impl ComposeView {
             }
             "keep" => self.keep_or_reject(true),
             "reject" => self.keep_or_reject(false),
+            "agent panel" => {
+                let account = self
+                    .hub
+                    .with_session(self.draft_id.as_ref(), |draft| draft.account_id().clone());
+                if !account.is_some_and(|account| crate::view::compose_agent_panel(&account, cx)) {
+                    self.status = "Open this account’s inbox to use the agent panel".into();
+                }
+            }
             "undo" => self.undo(),
             "close" => {
                 // The draft is already saved; closing only hides it.

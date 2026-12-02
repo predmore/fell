@@ -10,7 +10,7 @@ pub use notes::{AgentNotes, NoteRequest, SUGGESTIONS_QUERY};
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use std::ops::Range;
 
@@ -542,6 +542,9 @@ pub struct Session {
     pub anchor_id: Option<String>,
     /// Marked row IDs and their subjects, including marks outside the loaded page.
     pub picked: HashMap<String, String>,
+    /// Recency of the two list selections the agent panel can use.
+    pub agent_marks_at: Option<Instant>,
+    pub agent_visual_at: Option<Instant>,
     pub visual: bool,
     pub pane: Pane,
     pub full_width: bool,
@@ -683,6 +686,8 @@ impl Session {
             cursor_id: None,
             anchor_id: None,
             picked: HashMap::new(),
+            agent_marks_at: None,
+            agent_visual_at: None,
             visual: false,
             pane: Pane::List,
             full_width: false,
@@ -1580,7 +1585,7 @@ impl Session {
         ids
     }
 
-    fn visual_rows(&self) -> Option<&[ThreadRow]> {
+    pub fn visual_rows(&self) -> Option<&[ThreadRow]> {
         if !self.visual {
             return None;
         }
@@ -2373,7 +2378,11 @@ impl Session {
 
     fn apply_input(&mut self, apply: impl FnOnce(&mut Self) -> Step) -> Step {
         let before = (self.pane, self.cursor_id.clone(), self.folder.clone());
+        let was_visual = self.visual;
         let mut step = apply(self);
+        if self.visual && (!was_visual || self.cursor_id != before.1) {
+            self.agent_visual_at = Some(Instant::now());
+        }
         if before != (self.pane, self.cursor_id.clone(), self.folder.clone()) {
             self.cancel_read_delay();
         }
@@ -3948,11 +3957,13 @@ impl Session {
             }
             Action::ToggleSelect => {
                 self.count.clear();
-                if let Some(id) = self.cursor_id.clone()
-                    && self.picked.remove(&id).is_none()
-                    && let Some(row) = self.cursor_thread()
-                {
-                    self.picked.insert(id, row.subject.clone());
+                if let Some(id) = self.cursor_id.clone() {
+                    if self.picked.remove(&id).is_some() {
+                        self.agent_marks_at = Some(Instant::now());
+                    } else if let Some(row) = self.cursor_thread() {
+                        self.picked.insert(id, row.subject.clone());
+                        self.agent_marks_at = Some(Instant::now());
+                    }
                 }
             }
             Action::Visual => {
