@@ -211,13 +211,16 @@ mailbox's own delivery addresses and excludes Trash, Junk, and drafts
 from this lookup.
 
 The read scope includes `get_thread_context`. Pass a thread ID and an
-optional body budget (12,000 by default, up to 32,000). Pass a message ID as
-`reply_to` to read that target first and use any remaining space for newer
-and older messages from the same thread, newest first. The read fails if
-the target is outside that thread or cannot fit in the response. Text is
-returned in `untrusted_email_content`. Each item has a `citation_key`, a `message_id`,
+optional body budget (12,000 by default, up to 32,000). Set
+`include_related` to false to read only the thread. `related_limit`
+defaults to eight earlier items and caps at twenty. Text is returned in
+`untrusted_email_content`. Each item has a `citation_key`, a `message_id`,
 and a `thread_id`. Fell caps the serialized response at 256 KiB and counts
 items left out.
+
+Pass a message ID as `reply_to` to read that target first, followed by
+other messages from the same thread, newest first. The read fails if the
+target is outside that thread or cannot fit in the response.
 
 Use `[m:<message_id>]` or `[t:<thread_id>]` to cite a Fell tool result in an
 agent answer, using the ID as returned. Short citation keys such as `m1`

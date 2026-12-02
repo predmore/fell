@@ -1028,6 +1028,37 @@ mod tests {
     }
 
     #[test]
+    fn thread_context_can_disable_or_limit_earlier_mail() {
+        let (mut session, thread) = session_with(AgentGrant::enabled(true, false, false), "bot");
+        init(&mut session);
+        for (id, date) in [("recent@x", 20), ("old@x", 10)] {
+            let mut mail = message("a1", id, "Earlier invoice", "Earlier details", "");
+            mail.headers.date_unix = date;
+            session.store.upsert_message(&mail).unwrap();
+        }
+        let context = |session: &mut Session, mut args: Value| {
+            args["thread_id"] = json!(thread.as_str());
+            tool_json(&call(session, "get_thread_context", args))
+        };
+        let result = context(&mut session, json!({}));
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1]["message_id"], "recent@x");
+        assert_eq!(items[1]["reasons"], json!(["shared_participant"]));
+        assert_eq!(items[1]["role"], "related");
+        assert_eq!(items[1]["citation_key"], "m2");
+        assert_eq!(items[2]["message_id"], "old@x");
+        for (options, count) in [
+            (json!({ "include_related": false }), 1),
+            (json!({ "related_limit": 0 }), 1),
+            (json!({ "related_limit": 1 }), 2),
+        ] {
+            let limited = context(&mut session, options);
+            assert_eq!(limited["items"].as_array().unwrap().len(), count);
+        }
+    }
+
+    #[test]
     fn scopes_are_separate_and_send_is_unknown() {
         let (mut session, thread) = session_with(AgentGrant::enabled(true, false, false), "bot");
         init(&mut session);
