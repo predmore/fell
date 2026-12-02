@@ -704,6 +704,7 @@ impl BodyList {
 
         let text_px = compose.ui_px;
         let links = draft_links(snapshot);
+        let attachments = snapshot.attachments.clone();
         let raw_view = compose.raw;
         let font = gpui::font(if raw_view { "monospace" } else { family }.to_owned());
         let focused = compose.focused_hunk;
@@ -780,7 +781,10 @@ impl BodyList {
                     let block = &document.doc.blocks[index];
                     let (start, end) = block.source.unwrap_or_default();
                     let paragraph = matches!(block.body, BlockBody::Paragraph { .. });
-                    let markup = Paint::compose(links, text_px);
+                    let markup = Paint {
+                        attachments: Some(&attachments),
+                        ..Paint::compose(links, text_px)
+                    };
                     let source_line = &editor.lines[first];
                     let painted = if count == 1
                         && paragraph
