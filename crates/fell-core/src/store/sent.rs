@@ -185,12 +185,13 @@ pub(super) fn preserve_during_draft_cleanup(
     const COPY_DISAPPEARED: &str =
         "Server Sent copy disappeared before Drafts cleanup was confirmed";
     let account = account.as_str();
-    let reason = crate::outbox::DropReason::DraftCleanup.code();
-    let saved = conn.prepare_cached(
-        "INSERT OR IGNORE INTO local_sent (account_id, message_id, folder)
+    let saved = conn
+        .prepare_cached(
+            "INSERT OR IGNORE INTO local_sent (account_id, message_id, folder)
          SELECT ?1, ?2, ?3
          WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1 AND backend_kind = 'bridge')
-           AND EXISTS (SELECT 1 FROM folder_roles WHERE account_id = ?1 AND role = 'sent' AND name = ?3)
+           AND EXISTS (SELECT 1 FROM folder_roles
+                       WHERE account_id = ?1 AND role = 'sent' AND folder = ?3 COLLATE NOCASE)
            AND EXISTS (
              SELECT 1 FROM compose_send s JOIN server_outbox cleanup
                ON cleanup.account_id = s.account_id AND cleanup.draft_id = s.draft_id
@@ -198,12 +199,13 @@ pub(super) fn preserve_during_draft_cleanup(
                ON wb.account_id = s.account_id AND wb.generation = cleanup.generation AND wb.enabled
              WHERE s.account_id = ?1 AND s.message_id = ?2 AND s.state = 'sent'
                AND cleanup.kind = 'delete_draft' AND cleanup.action_id IS NULL
-               AND (cleanup.state = 'pending' OR cleanup.notice_reason = ?4)
+               AND cleanup.state = 'pending'
            )
            AND NOT EXISTS (SELECT 1 FROM server_outbox
                  WHERE account_id = ?1 AND message_id = ?2 AND kind = 'append_sent'
-                   AND error != ?5)",
-    )?.execute(params![account, message_id, folder, reason, COPY_DISAPPEARED])?;
+                   AND error != ?4)",
+        )?
+        .execute(params![account, message_id, folder, COPY_DISAPPEARED])?;
     if saved != 0 {
         // This is an observed outcome, with no pending write or SMTP payload.
         conn.execute(

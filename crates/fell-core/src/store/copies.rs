@@ -984,24 +984,24 @@ fn settle_one(
         return Ok(Outcome::Done);
     }
     let tokens = split_field(&stored.folders);
-    if tokens.iter().any(|token| token == folder)
-        && super::sent::preserve_during_draft_cleanup(
-            conn,
-            account_id,
-            &stored.canonical_id,
-            folder,
-        )?
-    {
-        return Ok(Outcome::Done);
-    }
     let kept: Vec<String> = tokens
         .iter()
         .filter(|token| token.as_str() != folder)
         .cloned()
         .collect();
     // Asked again at the next settle, once the move has placed its copy.
-    if kept.len() != tokens.len() && moving_into(conn, account_id, &stored.canonical_id, folder)? {
-        return Ok(Outcome::Wait);
+    if kept.len() != tokens.len() {
+        if moving_into(conn, account_id, &stored.canonical_id, folder)? {
+            return Ok(Outcome::Wait);
+        }
+        if super::sent::preserve_during_draft_cleanup(
+            conn,
+            account_id,
+            &stored.canonical_id,
+            folder,
+        )? {
+            return Ok(Outcome::Done);
+        }
     }
     if kept.is_empty() {
         let (any_copy, ordinary): (bool, bool) = conn

@@ -959,6 +959,19 @@ fn a_confirmed_bridge_send_keeps_its_local_copy_if_sent_vanishes_during_drafts_c
         if !stale_draft {
             assert!(fx.on_server(SERVER_DRAFTS).is_empty());
             assert_eq!(fx.on_server("Filed mail"), [(1, "Weekly notes".into())]);
+            fx.edit_from_another_client(|client| {
+                client.select("Filed mail").unwrap();
+                client.mark_deleted(1).unwrap();
+                client.expunge_uid(1).unwrap();
+            });
+            fx.sync();
+            assert!(fx.subjects("Filed mail").is_empty());
+            assert_eq!(
+                fx.store
+                    .write_back_status(account, config.append_sent())
+                    .unwrap(),
+                Default::default()
+            );
             continue;
         }
 
@@ -997,6 +1010,7 @@ fn a_confirmed_bridge_send_keeps_its_local_copy_if_sent_vanishes_during_drafts_c
         assert_eq!(fx.replay_as_window().sent, 1);
         assert_eq!(fx.replay_as_window(), Default::default());
         assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+        fx.sync();
         assert_eq!(fx.subjects("Filed mail"), ["Weekly notes"]);
         assert_eq!(
             fx.mutations(),
