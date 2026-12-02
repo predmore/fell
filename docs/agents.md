@@ -249,7 +249,8 @@ belong to the context result that assigned them.
 The local thread-summary cache stores the generated text, the message
 targets of its citations, the context hash, the harness ID and generation
 time. A changed context makes the saved summary stale. It remains readable
-with its original citation targets until it is replaced or purged.
+with its original citation targets until it is replaced, purged, or the
+conversation leaves the local mailbox.
 
 ## Thread notes
 

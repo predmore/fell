@@ -14,7 +14,22 @@ CREATE TABLE IF NOT EXISTS ai_thread_summaries (
     generated_unix INTEGER NOT NULL,
     summary_json TEXT NOT NULL,
     PRIMARY KEY (account_id, thread_id)
-);";
+);
+CREATE TRIGGER IF NOT EXISTS ai_thread_summaries_message_delete AFTER DELETE ON messages BEGIN
+    DELETE FROM ai_thread_summaries
+    WHERE account_id = old.account_id AND thread_id = old.thread_id AND NOT EXISTS (
+        SELECT 1 FROM messages WHERE account_id = old.account_id AND thread_id = old.thread_id
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS ai_thread_summaries_message_move
+AFTER UPDATE OF account_id, thread_id ON messages
+WHEN old.account_id <> new.account_id OR old.thread_id <> new.thread_id BEGIN
+    DELETE FROM ai_thread_summaries
+    WHERE account_id = old.account_id AND thread_id = old.thread_id AND NOT EXISTS (
+        SELECT 1 FROM messages WHERE account_id = old.account_id AND thread_id = old.thread_id
+    );
+END;
+";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedThreadSummary {
@@ -57,8 +72,10 @@ impl Store {
         let Some((context_hash, harness_id, generated_unix, json)) = row else {
             return Ok(None);
         };
-        let summary = serde_json::from_str(&json)
-            .map_err(|_| Error::Invalid("Saved thread summary is invalid".into()))?;
+        // A cache written in an incompatible format can be regenerated.
+        let Ok(summary) = serde_json::from_str(&json) else {
+            return Ok(None);
+        };
         Ok(Some(CachedThreadSummary {
             context_hash,
             harness_id,
@@ -241,6 +258,68 @@ mod tests {
         assert_eq!(
             store.cached_thread_summary(&personal.id, &thread).unwrap(),
             Some(replacement)
+        );
+    }
+
+    #[test]
+    fn cache_is_removed_when_the_last_message_moves_or_leaves() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account("work");
+        let original = ThreadId("thread".into());
+        let moved = ThreadId("merged".into());
+        store.upsert_account(&account).unwrap();
+        seed_thread(&store, &account.id, &original);
+        store
+            .set_thread_summary(&account.id, &original, &example())
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET thread_id = ?1 WHERE account_id = ?2 AND thread_id = ?3",
+                params![moved.as_str(), account.id.as_str(), original.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            store.cached_thread_summary(&account.id, &original).unwrap(),
+            None
+        );
+        store
+            .set_thread_summary(&account.id, &moved, &example())
+            .unwrap();
+        store
+            .delete_message(&account.id, &crate::MessageId("message".into()))
+            .unwrap();
+        assert_eq!(
+            store.cached_thread_summary(&account.id, &moved).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_incompatible_cache_can_be_replaced() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account("work");
+        let thread = ThreadId("thread".into());
+        store.upsert_account(&account).unwrap();
+        seed_thread(&store, &account.id, &thread);
+        let saved = example();
+        store
+            .set_thread_summary(&account.id, &thread, &saved)
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE ai_thread_summaries SET summary_json = '{}'", [])
+            .unwrap();
+        assert_eq!(
+            store.cached_thread_summary(&account.id, &thread).unwrap(),
+            None
+        );
+        store
+            .set_thread_summary(&account.id, &thread, &saved)
+            .unwrap();
+        assert_eq!(
+            store.cached_thread_summary(&account.id, &thread).unwrap(),
+            Some(saved)
         );
     }
 }
