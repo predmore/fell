@@ -153,6 +153,8 @@ At 100k messages (384 dimensions) the matrix is 38.8 MB, plus 8.3 MB of ids and 
 
 Triage classifications live in the mailbox store with the account, thread, and the message set they describe. A change to the message set or a stored body fingerprint makes suggestions stale. The store checks the snapshot again when it saves a task result. Removing the last message removes the thread’s classification history.
 
+The store captures the context, existing label names, and message-set hash in one read transaction. It saves a validated reply’s actions, plain-text explanation, and resolved message IDs alongside the classification. Review reads the newest current proposal while it is pending. Earlier classification-only rows still support search.
+
 The filters `is:needs-reply`, `priority:urgent|normal|low`, and `category:people|work|finance|travel|orders|newsletters|notifications|other` use the newest current classification for each thread. They apply to keyword, hybrid, and MCP search. A thread with no current classification does not match these filters.
 
 ## Local actions

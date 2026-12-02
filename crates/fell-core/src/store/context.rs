@@ -197,6 +197,17 @@ impl<'a> ContextBuilder<'a> {
         reply_to: Option<&MessageId>,
     ) -> Result<AiContext> {
         let snapshot = self.store.conn.unchecked_transaction()?;
+        self.build_in(&snapshot, account, thread, options, reply_to)
+    }
+
+    pub(crate) fn build_in(
+        &self,
+        snapshot: &Connection,
+        account: &AccountId,
+        thread: &ThreadId,
+        options: ContextOptions,
+        reply_to: Option<&MessageId>,
+    ) -> Result<AiContext> {
         let (thread_size, earliest): (i64, Option<i64>) = snapshot.query_row(
             "SELECT count(*), min(nullif(date_unix, 0))
              FROM messages WHERE account_id = ?1 AND thread_id = ?2",
@@ -209,7 +220,7 @@ impl<'a> ContextBuilder<'a> {
         let roles = self.store.folder_roles(account)?;
         let target_id = reply_to
             .map(|id| {
-                super::canonical_id_on(&snapshot, account, id)?.ok_or(Error::ReplyTargetUnavailable)
+                super::canonical_id_on(snapshot, account, id)?.ok_or(Error::ReplyTargetUnavailable)
             })
             .transpose()?;
         let mut target = snapshot.prepare_cached(&format!(
@@ -239,7 +250,7 @@ impl<'a> ContextBuilder<'a> {
             target_id,
         ])?;
         let mut reader = ContextRead {
-            conn: &snapshot,
+            conn: snapshot,
             account,
             roles: &roles,
             remaining: options.budget_tokens.min(MAX_CONTEXT_TOKENS),
