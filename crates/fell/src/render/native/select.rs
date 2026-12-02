@@ -1438,6 +1438,15 @@ impl ReaderSelection {
         state.leaves[first].group.clone()
     }
 
+    pub(crate) fn has_group(&self, group: &str) -> bool {
+        let state = self.0.borrow();
+        state.scoped
+            && state
+                .leaves
+                .iter()
+                .any(|leaf| leaf.group.as_ref().map(SharedString::as_str) == Some(group))
+    }
+
     /// Close the context menu; it fades out.
     pub(crate) fn close_menu(&self) {
         self.0.borrow_mut().close_menu();
@@ -2952,6 +2961,10 @@ pub(crate) fn without_selection_scope<R>(f: impl FnOnce() -> R) -> R {
     let result = f();
     ACTIVE.set(previous);
     result
+}
+
+pub(super) fn active_group() -> Option<SharedString> {
+    ACTIVE.with_borrow(|active| active.as_ref()?.1.clone())
 }
 
 /// Share the drawn link fragments with the reader's context menu.
