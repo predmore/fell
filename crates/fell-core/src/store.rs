@@ -1378,10 +1378,9 @@ impl Store {
     /// Sync begins its batches back to back. A write already waiting for
     /// the lock goes first.
     fn begin_sync_write(&self) -> Result<WriteTx<'_>> {
-        self.lock_wait.behind_waiting_writes(|| {
-            self.reclaim_sync_wal();
-            immediate_transaction(&self.conn)
-        })
+        self.reclaim_sync_wal();
+        self.lock_wait
+            .behind_waiting_writes(|| immediate_transaction(&self.conn))
     }
 
     /// Tests: count down `fail_after_flags` and fail when it runs out.
