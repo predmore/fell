@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS triage_suggestions (
         status IN ('pending', 'accepted', 'dismissed', 'stale')
     )
 );
+CREATE INDEX IF NOT EXISTS triage_suggestions_thread
+    ON triage_suggestions(account_id, thread_id);
 CREATE INDEX IF NOT EXISTS triage_suggestions_current
     ON triage_suggestions(account_id, thread_id, id DESC) WHERE status <> 'stale';
 CREATE VIEW IF NOT EXISTS current_triage_suggestions AS
@@ -49,6 +51,13 @@ WHEN old.account_id <> new.account_id OR old.thread_id <> new.thread_id
 BEGIN
     UPDATE triage_suggestions SET status = 'stale'
     WHERE account_id = old.account_id AND thread_id = old.thread_id AND status <> 'stale';
+    UPDATE triage_suggestions SET status = 'stale'
+    WHERE account_id = new.account_id AND thread_id = new.thread_id AND status <> 'stale';
+END;
+CREATE TRIGGER IF NOT EXISTS triage_suggestions_body_update
+AFTER UPDATE OF body_fingerprint ON messages
+WHEN old.body_fingerprint <> new.body_fingerprint
+BEGIN
     UPDATE triage_suggestions SET status = 'stale'
     WHERE account_id = new.account_id AND thread_id = new.thread_id AND status <> 'stale';
 END;
@@ -118,7 +127,7 @@ pub struct TriageClassification {
     pub needs_reply: bool,
 }
 
-/// The account, thread and message set for which a triage task was requested.
+/// The account, thread, message IDs and body fingerprints for a triage task.
 pub struct TriageSnapshot {
     account: AccountId,
     thread: ThreadId,
@@ -126,6 +135,8 @@ pub struct TriageSnapshot {
 }
 
 impl Store {
+    /// Capture this snapshot before reading the task's context. Context and
+    /// snapshot should come from the same read transaction when available.
     pub fn triage_snapshot(
         &self,
         account: &AccountId,
@@ -142,8 +153,8 @@ impl Store {
         )
     }
 
-    /// Record classification metadata only. If membership changed during the
-    /// task, return `None` and discard its result.
+    /// Record classification metadata. If the message set or body fingerprints
+    /// changed during the task, return `None` and discard its result.
     pub fn record_triage_classification(
         &self,
         snapshot: &TriageSnapshot,
@@ -181,25 +192,35 @@ impl Store {
     }
 }
 
+pub(crate) fn drop_thread(conn: &Connection, account: &str, thread: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM triage_suggestions WHERE account_id = ?1 AND thread_id = ?2",
+        params![account, thread],
+    )?;
+    Ok(())
+}
+
 fn message_set_hash(
     conn: &Connection,
     account: &AccountId,
     thread: &ThreadId,
 ) -> Result<Option<[u8; 32]>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT message_id FROM messages WHERE account_id = ?1 AND thread_id = ?2
-         ORDER BY message_id",
+        "SELECT message_id, body_fingerprint FROM messages
+         WHERE account_id = ?1 AND thread_id = ?2 ORDER BY message_id",
     )?;
     let mut rows = stmt.query(params![account.as_str(), thread.as_str()])?;
     let mut hash = Sha256::new();
     let mut any = false;
     while let Some(row) = rows.next()? {
-        let id = row
-            .get_ref(0)?
-            .as_bytes()
-            .map_err(|_| Error::Invalid("invalid stored triage message identifier".into()))?;
-        hash.update((id.len() as u64).to_le_bytes());
-        hash.update(id);
+        for field in [0, 1] {
+            let bytes = row
+                .get_ref(field)?
+                .as_bytes()
+                .map_err(|_| Error::Invalid("invalid stored triage message metadata".into()))?;
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
         any = true;
     }
     Ok(any.then(|| hash.finalize().into()))
@@ -279,10 +300,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(current().as_deref(), Some("normal"));
+
+        let before_body = snapshot().unwrap();
+        store.connection().execute(
+            "UPDATE messages SET body_fingerprint = 'body' WHERE account_id = 'a' AND message_id = 'second'",
+            [],
+        ).unwrap();
+        assert!(current().is_none());
+        assert!(record(&before_body, TriagePriority::Normal, 103).is_none());
+        assert!(record(&snapshot().unwrap(), TriagePriority::Normal, 104).is_some());
+
         store.connection().execute(
             "UPDATE messages SET thread_id = 'other' WHERE account_id = 'a' AND message_id = 'second'",
             [],
         ).unwrap();
         assert!(current().is_none());
+        assert!(
+            store
+                .delete_message(&account, &crate::MessageId::new("first"))
+                .unwrap()
+        );
+        let retained: i64 = store.connection().query_row(
+            "SELECT count(*) FROM triage_suggestions WHERE account_id = 'a' AND thread_id = 't'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(retained, 0);
     }
 }

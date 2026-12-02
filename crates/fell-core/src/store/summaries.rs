@@ -409,6 +409,7 @@ pub(super) fn refresh_dirty(conn: &Connection) -> Result<()> {
             }
         } else {
             crate::notes::drop_thread(conn, account, thread)?;
+            crate::triage_suggestions::drop_thread(conn, account, thread)?;
         }
         unqueue.execute(params![account, thread])?;
     }

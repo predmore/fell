@@ -149,7 +149,7 @@ At 100k messages (384 dimensions) the matrix is 38.8 MB, plus 8.3 MB of ids and 
 
 `fell-mcp`'s `search` takes `mode`: `keyword` or `hybrid`. The default is hybrid when the model loads and keyword otherwise, and the response says which ran. Keyword mode is the same message-level paging as before. Hybrid hits are the fused thread list, 20 per page, each with `related`, and the response carries `did_you_mean` when the query was corrected. Snippets stay in the `untrusted_email_content` envelope.
 
-Triage classifications live in the mailbox store with the account, thread, and the message set they describe. A change to the set makes the stored suggestions stale. The store also checks the set when it saves a task result, since a thread can change while a task is running. Searches over triage fields use the newest current classification.
+Triage classifications live in the mailbox store with the account, thread, and the message set they describe. A change to the message set or a stored body fingerprint makes suggestions stale. The store checks the snapshot again when it saves a task result. Removing the last message removes the thread’s classification history. Searches over triage fields use the newest current classification.
 
 ## Local actions
 
