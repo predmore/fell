@@ -36,7 +36,7 @@ use crate::{Error, Result};
 mod plan;
 pub(crate) mod semantic;
 
-pub use plan::{Operator, QueryPlan};
+pub use plan::{Operator, PlanCandidate, PlanOutcome, QueryPlan, plan};
 
 #[cfg(test)]
 mod hybrid_tests;
