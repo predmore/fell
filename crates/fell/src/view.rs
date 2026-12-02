@@ -732,9 +732,6 @@ fn persistent_write_back_notice(
                 "Draft changes failed to sync".into()
             }
             (_, DropReason::FlagConflict) => "Another client changed the same flag".into(),
-            (OutboxKind::BridgeLabel | OutboxKind::Keyword, _) => {
-                "Label changes failed to sync".into()
-            }
             _ => write_back_notice(session, std::slice::from_ref(write), false),
         });
     }
@@ -25168,14 +25165,16 @@ mod tests {
 
     #[test]
     fn a_mixed_write_back_snapshot_keeps_new_failures_and_retries() {
+        use crate::keymap::Keymap;
+        use crate::model::{Session, SyncKind};
         use fell_core::{DropReason, DroppedWrite, OutboxKind, WriteBackStatus};
         use std::collections::HashSet;
 
         let newest = DroppedWrite {
-            kind: OutboxKind::Move,
-            source_folder: "INBOX".into(),
-            target_folder: "Archive".into(),
-            reason: DropReason::Refused,
+            kind: OutboxKind::BridgeLabel,
+            source_folder: String::new(),
+            target_folder: "Labels/Field notes".into(),
+            reason: DropReason::NotFound,
         };
         let mut status = WriteBackStatus {
             retrying: 2,
@@ -25187,6 +25186,13 @@ mod tests {
         assert_eq!(status.notices, [(1, newest)]);
         assert_eq!(status.retrying, 2);
         assert_eq!(dismissed, HashSet::from([2]));
+        let session = Session::new("Caleb", "me@x", SyncKind::FixtureOffline, Keymap::default());
+        assert_eq!(
+            super::persistent_write_back_notice(&session, &status)
+                .unwrap()
+                .text,
+            "2 server changes retrying · Couldn’t confirm the server label change for “Field notes”"
+        );
 
         super::omit_dismissed_write_back_notices(&mut status, &mut dismissed);
         assert!(dismissed.is_empty());
