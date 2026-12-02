@@ -575,7 +575,9 @@ impl Session {
                 {
                     // Fell's own tool: fell-mcp enforces the scopes and can't
                     // send. The call shows as a tool line, not a card.
-                    self.add_tool(tool_call, true);
+                    if self.tool_index(&tool_call.id).is_none() {
+                        self.add_tool(tool_call, true);
+                    }
                     follow.push(Follow::AllowFell(id, allow.id.clone()));
                 } else {
                     for option in &mut options {
@@ -817,7 +819,13 @@ impl Session {
             // An existing verified row must not switch Open to a new target.
             // Show the actual request as a card if it conflicts with that row.
             let verified = verified && (!line.verified_fell || matches);
-            line.bind_permission(request, verified);
+            if matches {
+                line.bind_permission(request, verified);
+            } else {
+                // The result already on this row belongs to its old command.
+                *line = ToolLine::new(request.clone(), verified, verified);
+                line.permission_bound = true;
+            }
             return Some(verified);
         }
         if let Some(previous) = self.permission_call(&request.id) {
@@ -848,6 +856,7 @@ fn same_permission_command(left: &ToolCallInfo, right: &ToolCallInfo) -> bool {
     left.title == right.title
         && left.kind == right.kind
         && left.raw_input == right.raw_input
+        && left.truncated.input == right.truncated.input
         && left.mcp_tool == right.mcp_tool
 }
 
@@ -1288,6 +1297,9 @@ mod tests {
         let (mut session, now) = session(never);
         let mut announced = call("request", "Read preliminary file");
         announced.raw_input = Some(serde_json::json!({"path": "preliminary.txt"}));
+        announced.status = ToolStatus::Completed;
+        announced.raw_output = Some(serde_json::json!({"result": "previous file"}));
+        announced.truncated.raw_output = true;
         session.apply(HostEvent::ToolCall(announced.clone()), now);
         let mut request = call("request", "Read approved file");
         request.kind = ToolKind::Read;
@@ -1300,13 +1312,21 @@ mod tests {
             },
             now,
         );
-        announced.status = ToolStatus::Completed;
+        let row = session.tool_mut("request").unwrap();
+        assert_eq!(row.call.status, ToolStatus::Pending);
+        assert_eq!(row.output(), "");
+        assert!(row.call.raw_output.is_none());
+        assert!(!row.output_truncated());
+
+        announced.raw_output = Some(serde_json::json!({"result": "approved file"}));
+        announced.truncated.raw_output = false;
         session.apply(HostEvent::ToolCall(announced), now);
         let row = session.tool_mut("request").unwrap();
         assert_eq!(row.call.title, "Read approved file");
         assert_eq!(row.call.kind, ToolKind::Read);
         assert_eq!(row.call.raw_input.as_ref().unwrap()["path"], "approved.txt");
         assert_eq!(row.call.status, ToolStatus::Completed);
+        assert!(row.output().contains("approved file"));
     }
 
     #[test]
@@ -1467,6 +1487,8 @@ mod tests {
             if !already_verified {
                 announced.mcp_tool = None;
             }
+            announced.status = ToolStatus::Completed;
+            announced.content = "Previous result".into();
             session.apply(HostEvent::ToolCall(announced.clone()), now);
             let follow = session.apply(
                 HostEvent::Permission {
@@ -1484,6 +1506,14 @@ mod tests {
                     follow,
                     [Follow::AllowFell(PermissionId(1), OptionId("once".into()))]
                 );
+            }
+            let row = session.tool_mut("1").unwrap();
+            if matching_arguments {
+                assert_eq!(row.call.status, ToolStatus::Completed);
+                assert_eq!(row.output(), "Previous result");
+            } else {
+                assert_eq!(row.call.status, ToolStatus::Pending);
+                assert_eq!(row.output(), "");
             }
             announced.raw_input = Some(serde_json::json!({"draft_id": "changed by repeat"}));
             session.apply(HostEvent::ToolCall(announced.clone()), now);
