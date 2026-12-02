@@ -190,6 +190,37 @@ pub(crate) fn signature_container(mut blocks: Vec<Block>) -> Vec<Block> {
 /// Folds nothing when that would leave nothing unfolded, so a bare forward
 /// or a message that is all quote still shows.
 pub fn fold_history(document: StyledDocument, subject: &str) -> FoldedDocument {
+    classify_history(document, subject, true)
+}
+
+/// Sender-authored paragraphs for search and context. Interleaved reply
+/// quotations and short signatures are omitted just like trailing history.
+pub fn authored_paragraphs(body: &str, subject: &str) -> Vec<String> {
+    if crate::looks_like_html(body) {
+        return authored_html_paragraphs(body, subject);
+    }
+    authored_document_paragraphs(crate::html::plain_context_document(body), subject)
+}
+
+/// Sender-authored paragraphs from a known HTML MIME part, which can
+/// start with an XML preamble or ordinary text.
+pub fn authored_html_paragraphs(html: &str, subject: &str) -> Vec<String> {
+    authored_document_paragraphs(crate::html::html_document(html, true), subject)
+}
+
+fn authored_document_paragraphs(document: StyledDocument, subject: &str) -> Vec<String> {
+    let folded = classify_history(document, subject, false);
+    folded
+        .sections
+        .iter()
+        .filter(|section| section.fold.is_none())
+        .flat_map(|section| &folded.document.blocks[section.blocks.clone()])
+        .map(|block| StyledDocument::blocks_text(std::slice::from_ref(block)))
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> FoldedDocument {
     let (blocks, header_ends) =
         flatten_reply_headers(split_history_lines(split_signature_rules(document.blocks)));
     let mut kinds: Vec<Option<Fold>> = Vec::with_capacity(blocks.len());
@@ -278,15 +309,17 @@ pub fn fold_history(document: StyledDocument, subject: &str) -> FoldedDocument {
             // A disclaimer a server adds under the quote is not an answer.
             && !matches!(blocks[at], Block::Small { .. })
     };
-    let Some(last_own) = (0..blocks.len()).rev().find(|&at| own(at)) else {
-        return FoldedDocument::unfolded(StyledDocument { blocks });
-    };
     // Quotes the sender answers under them stay open.
     let mut quoted = vec![false; blocks.len()];
-    for at in 0..last_own {
-        if kinds[at] == Some(Fold::Quote) {
-            kinds[at] = None;
-            quoted[at] = true;
+    if reader {
+        let Some(last_own) = (0..blocks.len()).rev().find(|&at| own(at)) else {
+            return FoldedDocument::unfolded(StyledDocument { blocks });
+        };
+        for at in 0..last_own {
+            if kinds[at] == Some(Fold::Quote) {
+                kinds[at] = None;
+                quoted[at] = true;
+            }
         }
     }
     let mut kept = Vec::with_capacity(blocks.len());
@@ -328,7 +361,11 @@ pub fn fold_history(document: StyledDocument, subject: &str) -> FoldedDocument {
             }),
         }
     }
-    let sections = join_adjacent_folds(show_short_signatures(sections, &kept));
+    let sections = if reader {
+        join_adjacent_folds(show_short_signatures(sections, &kept))
+    } else {
+        sections
+    };
     FoldedDocument {
         document: StyledDocument { blocks: kept },
         sections,
@@ -556,9 +593,7 @@ fn is_rule(line: &[Inline]) -> bool {
 }
 
 fn is_rule_text(line: &str) -> bool {
-    line.trim_start()
-        .strip_prefix("-- ")
-        .is_some_and(|rest| rest.trim().is_empty())
+    crate::plain_history::is_signature_rule(line.trim_start())
 }
 
 fn first_line_is_rule(inlines: &[Inline]) -> bool {
@@ -773,6 +808,15 @@ mod tests {
                 (section.fold, text)
             })
             .collect()
+    }
+
+    #[test]
+    fn authored_text_drops_interleaved_quotes_and_short_signatures() {
+        let html = "<p>On Monday, Ada wrote:</p><blockquote>Lunch?</blockquote>\
+                    <p>Yes.</p><div class=\"gmail_signature\">Ada</div>";
+        assert_eq!(authored_paragraphs(html, "Re: Plans"), ["Yes."]);
+        assert!(authored_paragraphs("> Lunch?", "Re: Plans").is_empty());
+        assert!(authored_paragraphs("Sent from my iPhone", "Re: Plans").is_empty());
     }
 
     #[test]

@@ -213,8 +213,12 @@ fn uneditable_draft_markup(node: &Node) -> bool {
 }
 
 pub fn html_to_document(html: &str) -> StyledDocument {
+    html_document(html, false)
+}
+
+pub(crate) fn html_document(html: &str, mark_single_line: bool) -> StyledDocument {
     let blocks = split_blank_lines(native_blocks(parse_html(html), 0));
-    let mut blocks = quote_marked_lines(blocks);
+    let mut blocks = quote_lines(blocks, false, mark_single_line);
     remove_nested_reply_boundaries(&mut blocks);
     blocks.retain(|block| !block_is_empty(block));
     // A message set entirely in a small face is the sender's normal text,
@@ -306,6 +310,29 @@ fn plain_paragraphs(body: &str, blocks: &mut Vec<Block>) {
             inlines.extend(crate::plain_links::plain_link_inlines(line));
         }
         blocks.push(Block::Paragraph { inlines });
+    }
+}
+
+/// Keep the space in the signature delimiter, including when it ends a
+/// paragraph. Plain mail uses `>` even for a single quoted line.
+pub(crate) fn plain_context_document(body: &str) -> StyledDocument {
+    let body = body.replace("\r\n", "\n");
+    let blocks = body
+        .split("\n\n")
+        .filter(|paragraph| !paragraph.trim().is_empty())
+        .map(|paragraph| {
+            let mut inlines = Vec::new();
+            for (index, line) in paragraph.lines().enumerate() {
+                if index > 0 {
+                    inlines.push(Inline::LineBreak);
+                }
+                inlines.push(Inline::Text(line.to_owned()));
+            }
+            Block::Paragraph { inlines }
+        })
+        .collect();
+    StyledDocument {
+        blocks: quote_lines(blocks, false, true),
     }
 }
 
@@ -1087,13 +1114,11 @@ pub(crate) fn is_image_row(inlines: &[Inline]) -> bool {
 /// text clients and some webmail reply: a run of them is a quote, and
 /// `>>` a quote inside it. One `>` line on its own is the sender's text
 /// unless an `… wrote:` line introduces it.
-fn quote_marked_lines(blocks: Vec<Block>) -> Vec<Block> {
-    quote_lines(blocks, false)
-}
-
 /// `nested`: inside a quote this pass made, where one `>` line is a
 /// quote too.
-fn quote_lines(blocks: Vec<Block>, nested: bool) -> Vec<Block> {
+/// `mark_single_line`: context extraction removes single quoted lines
+/// and has no use for nested quote levels.
+fn quote_lines(blocks: Vec<Block>, nested: bool, mark_single_line: bool) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::with_capacity(blocks.len());
     // The last block out is a quote this pass made, which the next
     // paragraph's quoted lines continue.
@@ -1124,6 +1149,7 @@ fn quote_lines(blocks: Vec<Block>, nested: bool) -> Vec<Block> {
         };
         if count == 0
             || (count == 1
+                && !mark_single_line
                 && !marked
                     .iter()
                     .enumerate()
@@ -1145,10 +1171,13 @@ fn quote_lines(blocks: Vec<Block>, nested: bool) -> Vec<Block> {
             }
             let run = &lines[start..at];
             if quoted {
-                let inner = quote_lines(
-                    lines_to_paragraphs(run.iter().map(|line| strip_quote_mark(line)).collect()),
-                    true,
-                );
+                let inner =
+                    lines_to_paragraphs(run.iter().map(|line| strip_quote_mark(line)).collect());
+                let inner = if mark_single_line {
+                    inner
+                } else {
+                    quote_lines(inner, true, false)
+                };
                 match out.last_mut() {
                     Some(Block::Quote { blocks }) if open_quote => blocks.extend(inner),
                     _ => out.push(Block::Quote { blocks: inner }),
@@ -1174,7 +1203,7 @@ fn quote_lines(blocks: Vec<Block>, nested: bool) -> Vec<Block> {
 /// Where a line's `>` mark is: the first inline is text that starts with it.
 fn quote_mark(line: &[Inline]) -> Option<()> {
     match line.first() {
-        Some(Inline::Text(text)) if text.trim_start().starts_with('>') => Some(()),
+        Some(Inline::Text(text)) if crate::plain_history::is_quote_line(text) => Some(()),
         _ => None,
     }
 }

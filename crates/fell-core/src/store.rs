@@ -24,6 +24,7 @@ use crate::search::{
 use crate::threading::ThreadId;
 
 pub(crate) mod bodies;
+pub mod context;
 pub(crate) mod copies;
 pub(crate) mod correspondents;
 mod dates;
