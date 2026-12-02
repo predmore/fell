@@ -767,24 +767,47 @@ mod tests {
 
     #[test]
     fn html_keyword_foreground_fill_indexes_the_same_mime_body_as_sync() {
-        for (first_part, indexed, absent) in [
+        let alternative = format!(
+            concat!(
+                "--alternative\r\nContent-Type: text/plain\r\n\r\n  \t\r\n",
+                "--alternative\r\nContent-Type: text/html\r\n\r\n",
+                "<span>{}Deepchronicle</span>\r\n--alternative--\r\n",
+            ),
+            "Ordinary field notes. ".repeat(12),
+        );
+        for (first_type, first_part, indexed, absent, body_contains) in [
             (
+                "text/html",
                 "<h1>Quasar</h1><p>Junction report</p>\r\n<p>Local schedule</p>",
                 "junction",
                 "tailchronicle",
+                Some("QuasarJunction"),
             ),
-            ("<div><br></div>", "tailchronicle", "junction"),
+            (
+                "text/html",
+                "<div><br></div>",
+                "tailchronicle",
+                "junction",
+                None,
+            ),
+            (
+                "multipart/alternative; boundary=alternative",
+                alternative.as_str(),
+                "deepchronicle",
+                "tailchronicle",
+                Some("Deepchronicle"),
+            ),
         ] {
             let raw = format!(
                 concat!(
                     "From: survey@example.test\r\nSubject: Field notes\r\nMessage-ID: <multipart@x>\r\n",
                     "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
-                    "--parts\r\nContent-Type: text/html\r\n\r\n",
+                    "--parts\r\nContent-Type: {}\r\n\r\n",
                     "{}\r\n",
                     "--parts\r\nContent-Type: text/html\r\n\r\n",
                     "<p>Tailchronicle</p>\r\n--parts--\r\n",
                 ),
-                first_part
+                first_type, first_part,
             );
             let account = Account {
                 id: AccountId("a1".into()),
@@ -794,12 +817,10 @@ mod tests {
             };
             let full =
                 crate::imap::to_message(&account.id, "INBOX", "INBOX", 7, 1, &[], raw.as_bytes());
-            assert_eq!(
-                full.body_text
-                    .as_deref()
-                    .map(|body| body.contains("QuasarJunction")),
-                (indexed == "junction").then_some(true),
-            );
+            match body_contains {
+                Some(expected) => assert!(full.body_text.as_deref().unwrap().contains(expected)),
+                None => assert!(full.body_text.is_none()),
+            }
             let mut header = full.clone();
             header.parts = None;
             header.body_text = None;
