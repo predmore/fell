@@ -10,9 +10,7 @@ use fell_core::{MessageId, SearchPreview, Store};
 use gpui::HighlightStyle;
 
 use super::*;
-use crate::model::search::{
-    CompletionField, MatchLanding, REFRESH_FEEDBACK_DELAY, Search, SearchReply, Suggestion,
-};
+use crate::model::search::{CompletionField, MatchLanding, Search, SearchReply, Suggestion};
 use crate::recipient_menu::{self, Menu};
 
 const PREVIEW_BATCH: usize = 32;
@@ -205,7 +203,7 @@ impl Inbox {
                     .session
                     .search
                     .as_ref()
-                    .is_some_and(|search| search.refresh_started.is_some()));
+                    .is_some_and(|search| search.quiet_refresh));
         let line = message
             .filter(|_| preview_current)
             .and_then(|message| MatchLine::for_message(&self.session, message));
@@ -495,7 +493,7 @@ impl Inbox {
     }
 
     pub(super) fn refresh_search(&mut self, cx: &mut Context<Self>) {
-        if self.begin_search_refresh(cx) {
+        if self.begin_search_refresh() {
             self.request_search(cx);
         }
     }
@@ -559,29 +557,11 @@ impl Inbox {
         .detach();
     }
 
-    pub(super) fn begin_search_refresh(&mut self, cx: &mut Context<Self>) -> bool {
-        let now = Instant::now();
-        if !self.session.refresh_search(now) {
+    pub(super) fn begin_search_refresh(&mut self) -> bool {
+        if !self.session.refresh_search() {
             return false;
         }
         self.cancel_search_work();
-        if self.session.search.as_ref().unwrap().refresh_started == Some(now) {
-            let timer = cx.background_executor().timer(REFRESH_FEEDBACK_DELAY);
-            cx.spawn(async move |this, cx| {
-                timer.await;
-                let _ = this.update(cx, |inbox, cx| {
-                    if inbox
-                        .session
-                        .search
-                        .as_ref()
-                        .is_some_and(|search| search.refresh_started == Some(now))
-                    {
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
         true
     }
 
@@ -900,7 +880,7 @@ impl Inbox {
                 .session
                 .search
                 .as_ref()
-                .is_some_and(|search| search.refresh_started.is_some());
+                .is_some_and(|search| search.quiet_refresh);
             let old_index = self.session.selected_index();
             let regroup_previous = self
                 .regroup_to
@@ -1578,7 +1558,7 @@ pub(super) fn feedback(
                 Some(Suggestion::Correspondent(_))
             )
     });
-    let show_pending = search.show_pending_feedback(Instant::now());
+    let show_pending = search.show_pending_feedback();
     let line = if let Some(correction) = correction {
         Some((format!("Did you mean {correction}?"), true))
     } else if let Some(value) = suggestion {

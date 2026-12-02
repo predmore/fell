@@ -3452,6 +3452,7 @@ impl Session {
             )
         {
             self.count.clear();
+            self.notice_blocked_search_action(&mut step);
             return step;
         }
         if self.pane == Pane::Conversation
@@ -3483,6 +3484,7 @@ impl Session {
             )
         {
             self.count.clear();
+            self.notice_blocked_search_action(&mut step);
             return step;
         }
         if (self.label_scope.is_some()
