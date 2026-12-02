@@ -2327,16 +2327,7 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                         )
                     })
                     .unwrap_or_default();
-                let mut output = call.content.clone();
-                if output.is_empty()
-                    && let Some(raw) = &call.raw_output
-                {
-                    output =
-                        display_safe(&serde_json::to_string_pretty(raw).unwrap_or_default(), true);
-                }
-                let limit = agent_panel::session::OUTPUT_PREVIEW_BYTES;
-                let cut = call.truncated || output.len() >= limit;
-                output.truncate(output.floor_char_boundary(limit.min(output.len())));
+                let output = line.output();
                 div()
                     .pl(px(18.))
                     .pt(px(4.))
@@ -2345,9 +2336,11 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                     .text_color(rgb(theme.dimmed))
                     .child(input)
                     .when(!output.is_empty(), |out| {
-                        out.child(div().pt(px(4.)).child(output))
+                        out.child(div().pt(px(4.)).child(output.to_owned()))
                     })
-                    .when(cut, |out| out.child(div().pt(px(2.)).child("Cut short")))
+                    .when(line.output_truncated(), |out| {
+                        out.child(div().pt(px(2.)).child("Cut short"))
+                    })
             }))
         })
 }
@@ -3711,27 +3704,13 @@ mod tests {
     #[test]
     fn tool_lines_read_as_mail_actions() {
         let server = "fell_0123456789abcdef";
-        let line = |tool| ToolLine {
-            call: call(server, tool),
-            fell: true,
-            verified_fell: true,
-        };
+        let line = |tool| ToolLine::new(call(server, tool), true, true);
         assert_eq!(describe(&line("archive"), 3), "Archived ×3");
         assert_eq!(describe(&line("read_thread"), 2), "Read 2 threads");
         let mut shell = call("x", "y");
         shell.mcp_tool = None;
         shell.title = "Run ls".into();
-        assert_eq!(
-            describe(
-                &ToolLine {
-                    call: shell,
-                    fell: false,
-                    verified_fell: false,
-                },
-                1
-            ),
-            "Run ls"
-        );
+        assert_eq!(describe(&ToolLine::new(shell, false, false), 1), "Run ls");
     }
 
     #[test]

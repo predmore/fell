@@ -1083,10 +1083,11 @@ fn copy_text(item: &Item) -> Option<String> {
                 .calls
                 .iter()
                 .map(|line| {
-                    if line.call.content.is_empty() {
+                    let output = line.output();
+                    if output.is_empty() {
                         line.call.title.clone()
                     } else {
-                        format!("{}\n{}", line.call.title, line.call.content)
+                        format!("{}\n{output}", line.call.title)
                     }
                 })
                 .collect::<Vec<_>>()

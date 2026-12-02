@@ -83,6 +83,63 @@ pub struct ToolLine {
     pub fell: bool,
     /// The initial call also matched the adapter's verified Fell identity.
     pub verified_fell: bool,
+    permission_bound: bool,
+    raw_output_preview: Option<(String, bool)>,
+}
+
+impl ToolLine {
+    pub(crate) fn new(mut call: ToolCallInfo, fell: bool, verified_fell: bool) -> Self {
+        sanitize_tool_text(&mut call);
+        let mut line = Self {
+            call,
+            fell,
+            verified_fell,
+            permission_bound: false,
+            raw_output_preview: None,
+        };
+        line.refresh_output_preview();
+        line
+    }
+
+    pub fn output(&self) -> &str {
+        self.raw_output_preview
+            .as_ref()
+            .map_or(&self.call.content, |(preview, _)| preview)
+    }
+
+    pub fn output_truncated(&self) -> bool {
+        self.call.truncated
+            || self
+                .raw_output_preview
+                .as_ref()
+                .is_some_and(|(_, cut)| *cut)
+    }
+
+    fn request_pinned(&self) -> bool {
+        self.verified_fell || self.permission_bound
+    }
+
+    fn bind_permission(&mut self, request: &ToolCallInfo) {
+        if self.permission_bound {
+            return;
+        }
+        self.permission_bound = true;
+        let same_tool = self.call.mcp_tool == request.mcp_tool;
+        self.fell &= same_tool;
+        self.verified_fell &= same_tool && self.call.raw_input == request.raw_input;
+        self.call.title.clone_from(&request.title);
+        self.call.kind = request.kind;
+        self.call.raw_input.clone_from(&request.raw_input);
+    }
+
+    fn refresh_output_preview(&mut self) {
+        self.raw_output_preview = self
+            .call
+            .raw_output
+            .as_ref()
+            .filter(|_| self.call.content.is_empty())
+            .map(json_output_preview);
+    }
 }
 
 /// Consecutive calls of one tool, drawn as one line.
@@ -468,6 +525,9 @@ impl Session {
                     self.add_tool(tool_call);
                 } else {
                     sanitize_tool_text(&mut tool_call);
+                    if let Some(line) = self.tool_mut(&tool_call.id) {
+                        line.bind_permission(&tool_call);
+                    }
                     for option in &mut options {
                         option.name = display_safe(&option.name, false);
                     }
@@ -614,28 +674,29 @@ impl Session {
         if let Some(line) = self.tool_mut(&call.id) {
             sanitize_tool_text(&mut call);
             call.mcp_tool = line.call.mcp_tool.take();
-            if line.verified_fell {
+            if line.request_pinned() {
                 call.title = std::mem::take(&mut line.call.title);
                 call.kind = line.call.kind;
                 call.raw_input = line.call.raw_input.take();
             }
             line.call = call;
+            line.refresh_output_preview();
             return;
         }
-        let line = self.new_tool_line(call);
+        let mut line = self.new_tool_line(call);
+        if let Some(request) = self.permission_call(&line.call.id) {
+            line.bind_permission(request);
+        }
         self.append_tool(line);
     }
 
-    fn new_tool_line(&self, mut call: ToolCallInfo) -> ToolLine {
-        sanitize_tool_text(&mut call);
-        ToolLine {
-            fell: call
-                .mcp_tool
-                .as_ref()
-                .is_some_and(|tool| self.names_fell_server(tool)),
-            verified_fell: self.is_verified_fell(&call),
-            call,
-        }
+    fn new_tool_line(&self, call: ToolCallInfo) -> ToolLine {
+        let fell = call
+            .mcp_tool
+            .as_ref()
+            .is_some_and(|tool| self.names_fell_server(tool));
+        let verified = self.is_verified_fell(&call);
+        ToolLine::new(call, fell, verified)
     }
 
     fn append_tool(&mut self, line: ToolLine) {
@@ -685,6 +746,13 @@ impl Session {
         }
     }
 
+    fn permission_call(&self, id: &str) -> Option<&ToolCallInfo> {
+        self.current_items().find_map(|(_, item)| match item {
+            Item::Permission(card) if card.call.id == id => Some(&card.call),
+            _ => None,
+        })
+    }
+
     fn update_tool(&mut self, delta: ToolCallDelta) {
         if let Some(line) = self.tool_mut(&delta.id) {
             patch(line, delta);
@@ -693,13 +761,10 @@ impl Session {
         if delta.status.is_none() && delta.content.is_none() && delta.raw_output.is_none() {
             return;
         }
-        let call = self.current_items().find_map(|(_, item)| match item {
-            Item::Permission(card) if card.call.id == delta.id => Some(card.call.clone()),
-            _ => None,
-        });
-        if let Some(call) = call {
+        if let Some(call) = self.permission_call(&delta.id) {
             // Keep the card's request intact and show the result in the transcript.
-            let mut line = self.new_tool_line(call);
+            let mut line = self.new_tool_line(call.clone());
+            line.bind_permission(call);
             patch(&mut line, delta);
             self.append_tool(line);
         }
@@ -707,8 +772,10 @@ impl Session {
 }
 
 fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
+    let request_pinned = line.request_pinned();
+    let output_changed = delta.raw_output.is_some() || delta.content.is_some();
     let call = &mut line.call;
-    if !line.verified_fell {
+    if !request_pinned {
         if let Some(title) = delta.title {
             call.title = display_safe(&title, false);
         }
@@ -730,6 +797,35 @@ fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
     }
     call.truncated |= delta.truncated;
     cap_output(call);
+    if output_changed {
+        line.refresh_output_preview();
+    }
+}
+
+fn json_output_preview(raw: &serde_json::Value) -> (String, bool) {
+    use std::io::{self, Write};
+
+    struct Preview(Vec<u8>);
+    impl Write for Preview {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let len = bytes.len().min(OUTPUT_PREVIEW_BYTES - self.0.len());
+            if len == 0 && !bytes.is_empty() {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            self.0.extend_from_slice(&bytes[..len]);
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut preview = Preview(Vec::new());
+    let truncated = serde_json::to_writer_pretty(&mut preview, raw).is_err();
+    let text = std::str::from_utf8(&preview.0).unwrap_or_else(|err| {
+        std::str::from_utf8(&preview.0[..err.valid_up_to()]).expect("valid UTF-8 prefix")
+    });
+    (display_safe(text, true), truncated)
 }
 
 fn sanitize_tool_text(call: &mut ToolCallInfo) {
@@ -842,6 +938,7 @@ mod tests {
         );
 
         let mut request = call("request", "Read record\u{1b}");
+        request.kind = ToolKind::Read;
         request.raw_input = Some(serde_json::json!({"path": "example.txt"}));
         let effects = session.apply(
             HostEvent::Permission {
@@ -879,10 +976,10 @@ mod tests {
         let effects = session.apply(
             HostEvent::ToolCallUpdate(ToolCallDelta {
                 id: "request".into(),
-                title: None,
-                kind: None,
+                title: Some("Run another command".into()),
+                kind: Some(ToolKind::Execute),
                 status: Some(ToolStatus::Completed),
-                raw_input: None,
+                raw_input: Some(serde_json::json!({"path": "other.txt"})),
                 raw_output: Some(output.clone()),
                 content: Some("Read \u{1b}12 bytes".into()),
                 truncated: false,
@@ -895,9 +992,68 @@ mod tests {
             panic!("the permission's result should have its own tool row");
         };
         let call = &group.calls[0].call;
+        assert_eq!(call.title, "Read record");
+        assert_eq!(call.kind, ToolKind::Read);
+        assert_eq!(call.raw_input.as_ref().unwrap()["path"], "example.txt");
         assert_eq!(call.status, ToolStatus::Completed);
         assert_eq!(call.content, "Read 12 bytes");
         assert_eq!(call.raw_output.as_ref(), Some(&output));
+    }
+
+    #[test]
+    fn a_permission_pins_the_command_on_a_previously_announced_row() {
+        let (mut session, now) = session(never);
+        let mut announced = call("request", "Read preliminary file");
+        announced.raw_input = Some(serde_json::json!({"path": "preliminary.txt"}));
+        session.apply(HostEvent::ToolCall(announced.clone()), now);
+        let mut request = call("request", "Read approved file");
+        request.kind = ToolKind::Read;
+        request.raw_input = Some(serde_json::json!({"path": "approved.txt"}));
+        session.apply(
+            HostEvent::Permission {
+                id: PermissionId(1),
+                tool_call: request,
+                options: allow(),
+            },
+            now,
+        );
+        announced.status = ToolStatus::Completed;
+        session.apply(HostEvent::ToolCall(announced), now);
+        let row = session.tool_mut("request").unwrap();
+        assert_eq!(row.call.title, "Read approved file");
+        assert_eq!(row.call.kind, ToolKind::Read);
+        assert_eq!(row.call.raw_input.as_ref().unwrap()["path"], "approved.txt");
+        assert_eq!(row.call.status, ToolStatus::Completed);
+    }
+
+    #[test]
+    fn raw_tool_output_is_prepared_and_capped_when_it_arrives() {
+        let (mut session, now) = session(never);
+        session.apply(HostEvent::ToolCall(call("tool", "Read file")), now);
+        let update = |raw_output| {
+            HostEvent::ToolCallUpdate(ToolCallDelta {
+                id: "tool".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolStatus::Completed),
+                raw_input: None,
+                raw_output: Some(raw_output),
+                content: None,
+                truncated: false,
+                mcp_tool: None,
+            })
+        };
+        let large = format!("\u{202e}{}", "é".repeat(OUTPUT_PREVIEW_BYTES));
+        session.apply(update(serde_json::json!({"result": large})), now);
+        let line = session.tool_mut("tool").unwrap();
+        assert!(line.output().contains("\"result\": \"é"));
+        assert!(line.output().len() <= OUTPUT_PREVIEW_BYTES);
+        assert!(line.output_truncated());
+
+        session.apply(update(serde_json::json!({"result": "done"})), now);
+        let line = session.tool_mut("tool").unwrap();
+        assert!(line.output().contains("done"));
+        assert!(!line.output_truncated());
     }
 
     #[test]
