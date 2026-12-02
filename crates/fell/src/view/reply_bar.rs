@@ -1,0 +1,346 @@
+//! The quick reply bar under the open conversation (#875).
+//!
+//! It names the message `r` answers right now and shows the reply, reply
+//! all and forward keys. A click runs the same action as its key, through
+//! the same launch path, so quoting, drafts and the send confirmation are
+//! the composer's own. Typing never goes into the bar: printable keys,
+//! counts and chord prefixes stay Vim's in the reader, so the reply key is
+//! the keyboard's way in and the bar is its hint and pointer target.
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+};
+
+use crate::keymap::{self, Action, KeyId};
+use crate::model::Session;
+
+use super::{
+    CONVERSATION_PAD_PX, Inbox, Live, MESSAGE_PAD_PX, ReaderColumns, Theme,
+    conversation_line_style, expanded_card_fill, line_px_with_style, motion,
+};
+
+const FIELD_PAD_PX: f32 = 12.;
+const HINT_GAP_PX: f32 = 14.;
+const KEY_GAP_PX: f32 = 5.;
+
+/// What the bar shows this frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ReplyBar {
+    /// The message a click or `r` answers. `None` while the reader is
+    /// still catching up with the selection or shows a stale search
+    /// preview: the field stays, empty, so nothing shifts.
+    pub(super) target: Option<ReplyTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ReplyTarget {
+    pub(super) id: String,
+    pub(super) sender: String,
+}
+
+impl Inbox {
+    /// The bar under the conversation: none with no thread selected or on
+    /// a draft, which has nothing to answer.
+    pub(super) fn reply_bar_frame(&self, preview_current: bool) -> Option<ReplyBar> {
+        self.session
+            .cursor_thread()
+            .filter(|row| row.draft.is_none())?;
+        let current = preview_current
+            && self.open_thread.is_some()
+            && self.open_thread == self.session.cursor_id;
+        let target = current
+            .then(|| self.session.reply_target_at(self.reply_bar_cursor()))
+            .flatten()
+            .map(|message| ReplyTarget {
+                id: message.id.clone(),
+                sender: message.sender.clone(),
+            });
+        Some(ReplyBar { target })
+    }
+
+    /// The message `r` would answer: after the reader scrolls by itself,
+    /// the one on screen rather than the last one focused.
+    fn reply_bar_cursor(&self) -> usize {
+        self.message_cursor_for_key(KeyId::Char('r'))
+    }
+
+    /// A click on the bar: answer the message it named, as its key would.
+    /// The reader can have moved on between the paint and the click, so a
+    /// message other than the named one is left alone.
+    fn reply_from_bar(
+        &mut self,
+        action: Action,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let still_named = self
+            .reply_bar_frame(self.search_preview_current())
+            .and_then(|bar| bar.target)
+            .is_some_and(|target| target.id == id);
+        if !still_named || self.session.overlay != crate::model::Overlay::None {
+            cx.notify();
+            return;
+        }
+        self.cancel_pending_keys(cx);
+        self.session.message_cursor = self.reply_bar_cursor();
+        let before = self.before_step();
+        let step = self.session.perform(action, self.page_rows());
+        if action != Action::Forward {
+            self.reader_selection.refresh_block(window);
+        }
+        self.apply_step(step, before, cx);
+        cx.notify();
+    }
+}
+
+/// The first key bound to `action`, as which-key writes it.
+fn first_key(session: &Session, action: Action) -> Option<String> {
+    let keymap = &session.keymap;
+    keymap.bindings_for(action).first().map(|binding| {
+        keymap::sequence_text(&binding.keys, |key| {
+            keymap::key_label(key, &keymap.leader_name)
+        })
+    })
+}
+
+/// "Reply to Ada", or "Reply to your message" on one of your own.
+fn label(target: &ReplyTarget) -> String {
+    if target.sender == "me" {
+        "Reply to your message".into()
+    } else {
+        format!("Reply to {}", target.sender)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hints {
+    /// "R Reply all  f Forward".
+    Words,
+    /// "R  f": a narrow field keeps the keys.
+    Keys,
+    None,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render(
+    theme: &Theme,
+    session: &Session,
+    columns: ReaderColumns,
+    bar: &ReplyBar,
+    alpha: f32,
+    live: Live,
+    window: &Window,
+    cx: &mut Context<Inbox>,
+) -> gpui::AnyElement {
+    let fill = expanded_card_fill(theme, 0.);
+    let dim = crate::theme::ensure_all(theme.dimmed, &[fill], crate::theme::TEXT_CONTRAST);
+    let text_px = theme.ui_px - 1.;
+    let style = conversation_line_style(window, theme, px(text_px));
+    let measure = |text: &str, weight| line_px_with_style(window, &style, text, weight).ceil();
+    let width = columns.card.width + 2. * MESSAGE_PAD_PX;
+    let room = width - 2. * FIELD_PAD_PX;
+
+    let reply_key = first_key(session, Action::Reply);
+    let others: Vec<(Action, &'static str, String)> = [
+        (Action::ReplyAll, "Reply all"),
+        (Action::Forward, "Forward"),
+    ]
+    .into_iter()
+    .filter_map(|(action, word)| Some((action, word, first_key(session, action)?)))
+    .collect();
+    let hint_width = |words: bool| {
+        others
+            .iter()
+            .map(|(_, word, key)| {
+                let key = measure(key, FontWeight::SEMIBOLD);
+                if words {
+                    key + KEY_GAP_PX + measure(word, FontWeight::NORMAL)
+                } else {
+                    key
+                }
+            })
+            .map(|width| width + HINT_GAP_PX)
+            .sum::<f32>()
+    };
+    // Keep room for the reply key and "Reply to" before the other keys.
+    let main_min = reply_key
+        .as_deref()
+        .map_or(0., |key| measure(key, FontWeight::SEMIBOLD) + KEY_GAP_PX)
+        + measure("Reply to …", FontWeight::NORMAL);
+    let hints = if others.is_empty() {
+        Hints::None
+    } else if room - hint_width(true) >= main_min {
+        Hints::Words
+    } else if room - hint_width(false) >= main_min {
+        Hints::Keys
+    } else {
+        Hints::None
+    };
+
+    let target = bar.target.as_ref();
+    let clickable = live.0 && target.is_some();
+    let segment = |name: &'static str,
+                   action: Action,
+                   key: Option<String>,
+                   word: Option<SharedString>,
+                   cx: &mut Context<Inbox>| {
+        div()
+            .id(name)
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(KEY_GAP_PX))
+            .text_color(rgb(dim))
+            .children(key.map(|key| {
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme.foreground))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(key)
+            }))
+            .children(word.map(|word| {
+                div()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .child(word)
+            }))
+            .when_some(target.filter(|_| clickable), |segment, target| {
+                let id = target.id.clone();
+                segment
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(theme.foreground)))
+                    .on_click(cx.listener(move |inbox, _, window, cx| {
+                        cx.stop_propagation();
+                        inbox.reply_from_bar(action, &id, window, cx);
+                    }))
+            })
+    };
+
+    let content = target.map(|target| {
+        let main = segment(
+            "reply-bar-reply",
+            Action::Reply,
+            reply_key.clone(),
+            Some(label(target).into()),
+            cx,
+        )
+        .flex_1()
+        .min_w(px(0.));
+        let rest = (hints != Hints::None).then(|| {
+            others
+                .iter()
+                .map(|(action, word, key)| {
+                    let name = if *action == Action::Forward {
+                        "reply-bar-forward"
+                    } else {
+                        "reply-bar-reply-all"
+                    };
+                    let word = (hints == Hints::Words).then(|| SharedString::from(*word));
+                    segment(name, *action, Some(key.clone()), word, cx)
+                        .flex_none()
+                        .ml(px(HINT_GAP_PX))
+                })
+                .collect::<Vec<_>>()
+        });
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .when(alpha < 1., |row| row.opacity(alpha))
+            .child(main)
+            .children(rest.into_iter().flatten())
+    });
+
+    div()
+        .id("reply-bar")
+        .flex_none()
+        .pt(px(6.))
+        .pb(px(12.))
+        .pl(px(CONVERSATION_PAD_PX + columns.card.inset))
+        .child(
+            div()
+                .w(px(width))
+                .h(px(theme.ui_px + 18.))
+                .px(px(FIELD_PAD_PX))
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(rgb(fill))
+                .text_size(px(text_px))
+                .overflow_hidden()
+                .when(clickable, |field| {
+                    field.hover(|style| {
+                        style.border_color(rgb(motion::mix(theme.border, theme.accent, 0.6)))
+                    })
+                })
+                .children(content),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::pending_inbox;
+    use super::{ReplyBar, ReplyTarget, label};
+    use crate::present::Pane;
+
+    fn target(id: &str, sender: &str) -> ReplyTarget {
+        ReplyTarget {
+            id: id.into(),
+            sender: sender.into(),
+        }
+    }
+
+    #[test]
+    fn the_bar_names_the_message_the_reply_key_answers() {
+        let (mut app, inbox) = pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let mut reply = inbox.session.messages[0].clone();
+                reply.id = "<reply@example.test>".into();
+                reply.sender = "Grace".into();
+                inbox.session.messages.truncate(1);
+                inbox.session.messages.push(reply);
+                let first = &inbox.session.messages[0];
+                let first = target(&first.id, &first.sender);
+                let last = target("<reply@example.test>", "Grace");
+
+                // From the list, `r` answers the latest message.
+                inbox.session.pane = Pane::List;
+                assert_eq!(
+                    inbox.reply_bar_frame(true),
+                    Some(ReplyBar { target: Some(last) })
+                );
+                // In the conversation, the message under the cursor.
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = 0;
+                assert_eq!(
+                    inbox.reply_bar_frame(true).and_then(|bar| bar.target),
+                    Some(first)
+                );
+
+                // A stale search preview keeps the field and names nobody.
+                assert_eq!(inbox.reply_bar_frame(false), Some(ReplyBar::default()));
+                // So does a reader still showing another thread.
+                let open = inbox.open_thread.take();
+                assert_eq!(inbox.reply_bar_frame(true), Some(ReplyBar::default()));
+                inbox.open_thread = open;
+
+                // A draft row has nothing to answer, and no bar.
+                inbox.session.threads[0].draft = Some("draft".into());
+                assert_eq!(inbox.reply_bar_frame(true), None);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn your_own_message_is_not_called_me() {
+        assert_eq!(label(&target("a", "Ada")), "Reply to Ada");
+        assert_eq!(label(&target("a", "me")), "Reply to your message");
+    }
+}
