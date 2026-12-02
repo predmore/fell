@@ -140,7 +140,9 @@ mod tests {
         .unwrap();
     }
 
-    fn real_session(name: &str) -> (tempfile::TempDir, fell_core::compose::DraftSession) {
+    pub(super) fn real_session(
+        name: &str,
+    ) -> (tempfile::TempDir, fell_core::compose::DraftSession) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let fields = fell_core::compose::DraftFields {

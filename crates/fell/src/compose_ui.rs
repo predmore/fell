@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use fell_core::compose::{
-    BlockBody, DraftHub, DraftSaveStatus, HunkKind, SaveReceipt, SendLock, Snapshot, StyleKind,
-    StyleSpan, StyledDoc, html_to_doc, line_styles, markdown_to_doc,
+    BlockBody, DraftFrame, DraftHub, DraftSaveStatus, HunkKind, SaveReceipt, SendLock, Snapshot,
+    StyleKind, StyleSpan, StyledDoc, html_to_doc, line_styles, markdown_to_doc,
 };
 use fell_core::{AccountId, MailBackend};
 use gpui::{
@@ -588,6 +588,7 @@ pub struct ComposeView {
     folder: PathBuf,
     editor: Editor,
     applied_revision: u64,
+    painted_frame: std::rc::Rc<std::cell::RefCell<Option<DraftFrame>>>,
     field: Field,
     to_line: String,
     cc_line: String,
@@ -711,6 +712,7 @@ impl ComposeView {
             folder,
             editor,
             applied_revision: snap.revision,
+            painted_frame: Default::default(),
             field: Field::Body,
             to_line: join_addrs(&snap.to),
             cc_line: join_addrs(&snap.cc),
@@ -1624,9 +1626,7 @@ impl ComposeView {
             self.closing = true;
             return;
         };
-        if !self.apply_snapshot(&snapshot) {
-            self.mark_painted();
-        }
+        self.apply_snapshot(&snapshot);
         self.focus_new_edits(&snapshot);
         self.hub.note_shown(self.draft_id.as_ref());
     }
@@ -1661,6 +1661,7 @@ impl ComposeView {
         }
         self.folder = folder;
         self.draft_id = id.into();
+        self.painted_frame = Default::default();
         self.draft_save = None;
         self.draft_save_exit = None;
         self.discarding = false;
@@ -1778,13 +1779,32 @@ impl ComposeView {
         changed
     }
 
-    fn mark_painted(&mut self) {
-        let id = self.draft_id.to_string();
-        let _ = self.hub.with_session(&id, |session| {
-            if self.editor.matches_body(session.body()) {
-                session.mark_seen();
+    fn matches_send_snapshot(&self, snap: &Snapshot) -> bool {
+        let matches = |line: &str, saved: &[fell_core::compose::AddressView]| {
+            line == join_addrs(saved) || recipient_rows::matches_saved(line, saved)
+        };
+        self.applied_revision == snap.revision
+            && self.editor.matches_body(&snap.body)
+            && self.subject_line == snap.subject
+            && matches(&self.to_line, &snap.to)
+            && matches(&self.cc_line, &snap.cc)
+            && matches(&self.bcc_line, &snap.bcc)
+    }
+
+    fn prepare_painted_send(&self) -> Option<Result<PreparedSend, SendFailure>> {
+        self.hub.with_session(&self.draft_id, |session| {
+            if !self
+                .painted_frame
+                .borrow()
+                .as_ref()
+                .is_some_and(|frame| session.frame_is_current(frame))
+            {
+                return Err(SendFailure::NotSent(
+                    "the draft changed; it is on screen before send".into(),
+                ));
             }
-        });
+            prepare_from_editor(session)
+        })
     }
 
     fn push_body(&mut self) {
@@ -1910,7 +1930,6 @@ impl ComposeView {
                     self.status = "the draft changed; it is on screen before send".into();
                     return false;
                 }
-                self.mark_painted();
                 self.status = "".into();
                 true
             }
@@ -1971,8 +1990,7 @@ impl ComposeView {
             return;
         }
         self.flush_now();
-        let prepared = self.hub.with_session(&id, prepare_from_editor);
-        let prepared = match prepared {
+        let prepared = match self.prepare_painted_send() {
             Some(Ok(prepared)) => prepared,
             Some(Err(SendFailure::Locked(_))) => {
                 self.status = "".into();
@@ -3480,6 +3498,12 @@ impl Render for ComposeView {
             send_feedback_view(feedback, self.send_panel, &self.send_detail_scroll, colors)
         });
         let body = self.body_view(&snap, colors, &ui_family, cx);
+        let frame = self
+            .matches_send_snapshot(&snap)
+            .then(|| snap.frame.clone());
+        let painted = self.painted_frame.clone();
+        let hub = self.hub.clone();
+        let draft = self.draft_id.clone();
         div()
             .id("compose")
             .track_focus(&self.focus)
@@ -3504,6 +3528,22 @@ impl Render for ComposeView {
             .text_size(px(self.ui_px))
             .font_weight(FontWeight(400.))
             .font_family(ui_family.clone())
+            .when(!self.preview, |root| {
+                // The body-only HTML preview can cover the recipient fields.
+                root.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |_, _, _, _| {
+                            *painted.borrow_mut() = frame.filter(|frame| {
+                                hub.with_session(&draft, |session| session.mark_frame_seen(frame))
+                                    == Some(true)
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            })
             .when_some(self.frames.clone(), |root, frames| {
                 let paint = frames.clone();
                 root.child(
@@ -8837,6 +8877,7 @@ fn empty_snapshot(id: &str) -> Snapshot {
     Snapshot {
         id: id.to_string(),
         revision: 0,
+        frame: DraftFrame::default(),
         from: String::new(),
         to: Vec::new(),
         cc: Vec::new(),
@@ -11239,6 +11280,51 @@ mod tests {
         let hub = std::sync::Arc::new(DraftHub::new());
         hub.insert(session);
         (root, folder, hub)
+    }
+
+    #[test]
+    fn send_waits_for_a_frame_after_a_recipient_edit() {
+        let (_root, session) = crate::tests::real_session("draft");
+        let folder = session.folder().to_path_buf();
+        let hub = std::sync::Arc::new(fell_core::compose::DraftHub::new());
+        hub.insert(session);
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub.clone(), "draft", folder, cx));
+        // The first frame authorized only the original recipient revision.
+        view.update(cx, |view, cx| {
+            view.preview = true;
+            let painted = view.painted_frame.borrow().clone().unwrap();
+            hub.with_session("draft", |session| {
+                assert!(session.frame_is_current(&painted));
+                session
+                    .edit(session.revision(), "ada@example.com", "second@example.test")
+                    .unwrap();
+            });
+            view.sync_from_hub();
+            view.sync_from_hub();
+            assert!(view.to_line.contains("second@example.test"));
+            view.send(cx);
+            assert!(view.sending.is_none());
+            assert!(view.status.contains("on screen before send"));
+            assert_eq!(*view.painted_frame.borrow(), Some(painted));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let painted = view.painted_frame.borrow();
+            hub.with_session("draft", |session| {
+                assert!(!session.frame_is_current(painted.as_ref().unwrap()));
+            });
+            view.preview = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            let prepared = view.prepare_painted_send().unwrap().unwrap();
+            assert_eq!(prepared.outgoing.draft.to, ["second@example.test"]);
+            hub.with_session("draft", |session| session.end_send(None));
+        });
     }
 
     #[test]
