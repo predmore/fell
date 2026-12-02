@@ -148,10 +148,25 @@ CI can't install the real harnesses, so it uses a scripted fake ACP agent (`carg
 ## AI tasks
 
 One-shot AI features share `fell-agent`'s `AiRunner` contract. A task carries
-its account and feature, instructions, mailbox IDs, an output schema, a
-deadline and a reply size limit. The caller can cancel it while it runs.
-Feature tests can use `ScriptedRunner` to supply canned replies and failures
-without starting a harness or connecting to the network.
+its account and feature, instructions, mailbox IDs, an output schema, a time
+limit and a reply size limit. The ACP runner takes an account and feature
+policy decision before launch. It starts a fresh session in a private folder
+and sends one prompt. The prompt starts with the untrusted-mail rules and
+includes the output schema. A permission request during the turn cancels the
+request and ends the task with an error. The ACP worker checks the latest mode
+reported for the session before sending the prompt. It refuses a recognized
+permission-skipping mode in either the session response or the latest startup
+update. The runner closes the session when the task finishes, times out or is
+cancelled. If the cleanup wait expires, the task returns an error and the
+worker continues cleanup.
+
+The runner accepts a single JSON value in the harness's answer. It checks the
+byte limit and validates against the schema before and after removing control
+characters and invisible formatting. Newlines and tabs stay in text fields.
+Schema references resolve offline. Replies stay untrusted, and errors omit
+harness text.
+Feature tests use `ScriptedRunner` for canned replies and failures. The
+headless ACP tests use the same fake harness as the agent panel.
 
 ## Context for AI tasks
 
