@@ -876,7 +876,33 @@ fn swapping_block_corners_keeps_the_same_columns_in_proportional_text() {
     );
     moved(&mut window, &state, Move::Right, 1);
     redraw(&mut window);
-    assert_ne!(state.text().unwrap().lines().last(), Some(last_line));
+    assert_eq!(state.text().unwrap().lines().last(), Some(&last_line[1..]));
+}
+
+#[test]
+fn a_proportional_corner_restores_its_edges_after_crossing_a_short_row() {
+    let receipt = "<p>mmmm</p><p>iiiiiiiiiiiiiiii</p><p>i</p><p>iiiiiiiiiiiiiiii</p>";
+    let copy_after = |steps: &[usize]| {
+        let (_app, mut window, state) = reader(receipt);
+        start_block_at(&mut window, &state, 0);
+        moved(&mut window, &state, Move::Down, 1);
+        moved(&mut window, &state, Move::Right, 5);
+        moved(&mut window, &state, Move::SwapCorners, 1);
+        let head_width = || {
+            let state = state.0.borrow();
+            let edges = state.current.as_ref().unwrap().block_edges[1]?;
+            Some(edges.right - edges.left)
+        };
+        let original = head_width();
+        assert!(original.is_some());
+        for &steps in steps {
+            moved(&mut window, &state, Move::Down, steps);
+        }
+        redraw(&mut window);
+        assert_eq!(head_width(), original);
+        state.text().unwrap()
+    };
+    assert_eq!(copy_after(&[1, 1]), copy_after(&[2]));
 }
 
 #[test]
