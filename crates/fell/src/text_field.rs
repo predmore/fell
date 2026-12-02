@@ -2,17 +2,24 @@
 
 use std::ops::Range;
 
-/// `Ctrl-w`, as readline and Vim's insert mode have it: delete the word
-/// before `caret`, with the blanks between it and the caret. A blank is
-/// any Unicode white space, so a no-break space or an ideographic space
-/// ends a word as an ASCII one does. Returns the new caret.
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Delete the preceding Vim word and the Unicode blanks before the caret.
+/// A word is a run of keyword characters or a run of punctuation and symbols.
 pub(crate) fn delete_word_before(text: &mut String, caret: usize) -> usize {
+    let keyword = |ch: char| ch.is_alphanumeric() || ch == '_';
     let before = text[..caret].trim_end();
-    let start = before
-        .char_indices()
-        .rev()
-        .find(|(_, ch)| ch.is_whitespace())
-        .map_or(0, |(at, ch)| at + ch.len_utf8());
+    let mut graphemes = before.grapheme_indices(true).rev();
+    let start = graphemes.next().map_or(0, |(last, grapheme)| {
+        let class = keyword(grapheme.chars().next().unwrap());
+        graphemes
+            .take_while(|(_, grapheme)| {
+                let ch = grapheme.chars().next().unwrap();
+                !ch.is_whitespace() && keyword(ch) == class
+            })
+            .last()
+            .map_or(last, |(at, _)| at)
+    });
     text.replace_range(start..caret, "");
     start
 }
@@ -49,11 +56,20 @@ mod tests {
     #[test]
     fn deletes_the_word_and_the_blanks_after_it() {
         assert_eq!(delete("from:rose  hello", 16), ("from:rose  ".into(), 11));
-        assert_eq!(delete("from:rose  ", 11), ("".into(), 0));
+        assert_eq!(delete("from:rose  ", 11), ("from:".into(), 5));
         assert_eq!(delete("one", 3), ("".into(), 0));
         assert_eq!(delete("", 0), ("".into(), 0));
         // Mid-text, the part after the caret stays.
         assert_eq!(delete("one two three", 7), ("one  three".into(), 4));
+    }
+
+    #[test]
+    fn search_operators_and_paths_stop_at_word_classes() {
+        assert_eq!(delete("from:alice", 10), ("from:".into(), 5));
+        assert_eq!(delete("Archive/2024", 12), ("Archive/".into(), 8));
+        assert_eq!(delete("foo::/  ", 8), ("foo".into(), 3));
+        assert_eq!(delete("one foo_bar", 11), ("one ".into(), 4));
+        assert_eq!(delete("in:Archive/2024", 10), ("in:/2024".into(), 3));
     }
 
     #[test]
@@ -65,9 +81,10 @@ mod tests {
         let text = "受信\u{3000}箱";
         assert_eq!(delete(text, text.len()), ("受信\u{3000}".into(), 9));
         assert_eq!(delete("受信\u{3000}", 9), ("".into(), 0));
-        // Emoji, including a ZWJ sequence, are part of the word.
+        // Emoji, including a ZWJ sequence, stay whole in their own run.
         let text = "tag 👩‍💻work";
-        assert_eq!(delete(text, text.len()), ("tag ".into(), 4));
+        assert_eq!(delete(text, text.len()), ("tag 👩‍💻".into(), "tag 👩‍💻".len()));
+        assert_eq!(delete(text, "tag 👩‍💻".len()), ("tag work".into(), 4));
         assert_eq!(delete("🎉 🎉", "🎉 🎉".len()), ("🎉 ".into(), 5));
     }
 }
