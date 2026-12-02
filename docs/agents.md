@@ -166,8 +166,9 @@ wait, and they can be cancelled before launch. A running task holds its slot
 through cleanup.
 
 `fell-mcp serve` can narrow an agent grant for a task. The `read` profile
-serves read tools. The `triage` profile adds `annotate_thread` for suggestions.
-The `thread-context` profile serves `get_thread_context` for one named thread.
+serves read tools. The `read-annotate` profile adds `annotate_thread` for
+suggestions. The `thread-context` profile serves `get_thread_context` for one
+named thread with related mail excluded.
 Each call also checks the current agent grant.
 
 The runner accepts a single JSON value in the harness's answer. It checks the

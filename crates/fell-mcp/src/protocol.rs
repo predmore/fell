@@ -905,7 +905,7 @@ mod tests {
             -32602
         );
 
-        session.task_scope = Some(tools::TaskScope::Triage);
+        session.task_scope = Some(tools::TaskScope::ReadAnnotate);
         assert_eq!(
             tool_names(&mut session),
             [read_tools.as_slice(), &["annotate_thread"]].concat()
@@ -947,14 +947,14 @@ mod tests {
     #[test]
     fn task_thread_context_is_pinned_to_one_thread() {
         let grant = AgentGrant::enabled(true, true, true).with_annotation(true);
-        let (mut session, thread) = session_with(grant, "bot");
-        let unrelated = session
+        let (mut session, unrelated) = session_with(grant, "bot");
+        let thread = session
             .store
             .upsert_message(&message(
                 "a1",
-                "unrelated@x",
-                "Another thread",
-                "keep this private",
+                "pinnéd@x",
+                "Pinned thread",
+                "task context",
                 "billing",
             ))
             .unwrap();
@@ -966,7 +966,21 @@ mod tests {
             "get_thread_context",
             json!({"thread_id": thread.as_str()}),
         ));
-        assert_eq!(allowed["thread_id"], thread.as_str());
+        let alias = allowed["thread_id"].as_str().unwrap();
+        assert!(alias.starts_with("fellid:"));
+        let by_alias = tool_json(&call(
+            &mut session,
+            "get_thread_context",
+            json!({"thread_id": alias}),
+        ));
+        assert_eq!(by_alias, allowed);
+        assert!(
+            allowed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["thread_id"] == alias)
+        );
         let rejected = call(
             &mut session,
             "get_thread_context",
@@ -975,11 +989,7 @@ mod tests {
         assert_eq!(rejected["result"]["isError"], true);
         assert_eq!(tool_text(&rejected), "thread is outside this task's scope");
         assert_eq!(
-            call(
-                &mut session,
-                "search",
-                json!({"query": "keep this private"})
-            )["error"]["code"],
+            call(&mut session, "search", json!({"query": "invoice"}))["error"]["code"],
             -32602
         );
     }

@@ -33,7 +33,7 @@ pub(crate) enum ToolScope {
 /// A ceiling on the live grant for one headless task.
 pub(crate) enum TaskScope {
     Read,
-    Triage,
+    ReadAnnotate,
     ThreadContext(ThreadId),
 }
 
@@ -41,7 +41,7 @@ impl TaskScope {
     fn allows(&self, name: &str, scope: ToolScope) -> bool {
         match self {
             Self::Read => scope == ToolScope::Read,
-            Self::Triage => {
+            Self::ReadAnnotate => {
                 scope == ToolScope::Read
                     || (scope == ToolScope::Annotate && name == "annotate_thread")
             }

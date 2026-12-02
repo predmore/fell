@@ -22,7 +22,7 @@ Usage:
   fell-mcp list [--account ID]
   fell-mcp revoke AGENT [--account ID]
   fell-mcp grant  AGENT [--read] [--triage] [--draft] [--annotate] [--account ID]
-  fell-mcp serve  --account ID --agent ID [--store PATH]
+  fell-mcp serve  --account ID --agent ID [--store PATH] [--task-scope SCOPE] [--task-thread ID]
   fell-mcp --version
 
 Harnesses: claude-code, codex, gemini, opencode, goose.
@@ -39,7 +39,7 @@ Scopes:
   --draft    create_draft, list_drafts, and undo of those
   --annotate annotate_thread and undo of agent notes
 
-Task sessions can narrow serve with --task-scope read, triage or
+Task sessions can narrow serve with --task-scope read, read-annotate or
 thread-context. The thread-context scope requires --task-thread ID.
 
 Every command uses Fell's mailbox ($FELL_STORE, else
@@ -216,7 +216,7 @@ impl Opts {
         let scope = match (self.task_scope.as_deref(), self.task_thread.as_deref()) {
             (None, None) => return Ok(None),
             (Some("read"), None) => TaskScope::Read,
-            (Some("triage"), None) => TaskScope::Triage,
+            (Some("read-annotate"), None) => TaskScope::ReadAnnotate,
             (Some("thread-context"), Some(thread)) if !thread.is_empty() => {
                 TaskScope::ThreadContext(ThreadId(thread.to_string()))
             }
