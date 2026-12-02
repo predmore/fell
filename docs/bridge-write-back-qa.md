@@ -33,21 +33,27 @@ keeps the server copy.
 
 ## Isolate Send and Drafts cleanup
 
-1. Save a draft from Fell. Verify its subject, one body revision, and the
-   attachment in Proton Drafts. Keep the Bridge connection stable for this
-   step, with the relay and any edit or send automation out of the path.
-2. If exercising a pre-send edit, make it in Fell and verify the saved
-   revision before Send. Send once from Fell and record the time and the
-   compose outcome. Leave the draft alone after that.
+1. Save a draft from Fell with a subject unique to this run. Confirm exactly
+   one local draft and one Proton Drafts copy with that subject. Verify the
+   body revision and attachment. If either side has duplicates, start the
+   Send check over with a new subject.
+2. Keep Bridge online and write-back enabled until the last folder check.
+   Keep the relay and edit or send automation out of the path, and leave
+   the app running. If exercising a pre-send edit, make it in Fell and
+   verify the saved revision in Proton Drafts. If using a read-only IMAP
+   probe, record Inbox, Sent, and Drafts UIDVALIDITY, matching UIDs, and
+   their Message-IDs. Send once from Fell and record the time and the
+   compose outcome.
 3. Verify one delivery with the recipient, one Sent copy in Proton, and the
-   old draft cleared. Check Sent and Drafts again after a refresh and after
-   60 seconds. Use the sent Message-ID to identify the same delivery if
-   several conversations have similar subjects. Record counts and times
-   without posting raw headers or message contents.
+   old draft cleared. Check Inbox, Sent, and Drafts after a refresh and again
+   after 60 seconds. Repeat the read-only probe at both checks if using
+   one. Keep identifiers in the private QA notes and report counts and
+   times.
 4. If Fell reports Sent and a copy disappears or the draft stays, stop
    this test. Record the redacted diagnostic dispatch commands and whether
    Bridge or Fell was restarted. A confirmed delivery should never be
-   retried to repair Sent filing.
+   retried to repair Sent filing. Run the opt-out check on its own fixture
+   after finishing the Send observations.
 
 Use a different draft for the offline conflict check. Stop or disconnect
 Fell from Bridge, save one revision in Fell, and save visibly different
