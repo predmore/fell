@@ -645,17 +645,32 @@ pub(crate) fn set_account_write_back(
     let database = registry
         .configured_store_path(&store_path()?, &config)
         .map_err(|err| err.to_string())?;
-    let text = write_back_preference(&text, enabled);
-    accounts::parse(&path, &text, Some(id.as_str())).map_err(|err| err.to_string())?;
-    stage_account_text_at(path, &text, false, lock)
-        .map_err(|err| err.to_string())?
-        .publish_then(None, |result, published| {
-            // The file may have been installed even if syncing its directory failed.
-            if published && !enabled && database.try_exists().map_err(|err| err.to_string())? {
-                Store::disable_stored_write_back(&database, id).map_err(|err| err.to_string())?;
-            }
-            result.map(|_| ()).map_err(|err| err.to_string())
-        })
+    let edited = write_back_preference(&text, enabled);
+    accounts::parse(&path, &edited, Some(id.as_str())).map_err(|err| err.to_string())?;
+    let backup = stage_account_file(&path, &text).map_err(|err| err.to_string())?;
+    let staged = stage_account_file(&path, &edited).map_err(|err| err.to_string())?;
+    let mut installed = false;
+    let publish = || {
+        staged.persist(&path).map_err(|err| err.error)?;
+        installed = true;
+        lock.sync_all()
+    };
+    let result = if database.try_exists().map_err(|err| err.to_string())? {
+        Store::publish_stored_write_back(&database, id, enabled, publish)
+            .map_err(|err| err.to_string())
+    } else {
+        publish().map_err(|err| err.to_string())
+    };
+    if let Err(error) = &result
+        && installed
+    {
+        backup
+            .persist(&path)
+            .map_err(|err| err.error)
+            .and_then(|_| lock.sync_all())
+            .map_err(|err| format!("{error}. Couldn't restore the account file: {err}"))?;
+    }
+    result
 }
 
 fn write_back_preference(text: &str, enabled: bool) -> String {
@@ -1012,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn account_write_back_opt_out_stops_queued_writes_and_survives_reload() {
+    fn account_write_back_toggle_keeps_the_file_and_store_in_step() {
         let Some(_root) = fell_core::test_support::in_isolated_process() else {
             return;
         };
@@ -1028,13 +1043,13 @@ mod tests {
             .publish()
             .unwrap();
         let account = config.account().id;
-        let db = registry
-            .configured_store_path(&store_path().unwrap(), &config)
-            .unwrap();
+        let base = store_path().unwrap();
+        let path = registry.path(account.as_str()).unwrap();
+        let db = registry.configured_store_path(&base, &config).unwrap();
         let store = open_at(&db).unwrap();
         store.configure_connection(&config).unwrap();
-        rusqlite::Connection::open(&db)
-            .unwrap()
+        let fixture = rusqlite::Connection::open(&db).unwrap();
+        fixture
             .execute(
                 "INSERT INTO server_outbox
              (account_id, kind, state, message_id, source_folder, target_folder, created_unix)
@@ -1044,16 +1059,48 @@ mod tests {
             .unwrap();
         assert_eq!(store.queued_write_count(&account).unwrap(), 1);
 
+        // Reject the transaction at commit, after the file was installed.
+        fixture
+            .execute_batch(
+                "CREATE TABLE fixture_parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE fixture_child (id INTEGER REFERENCES fixture_parent(id)
+                                          DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_opt_out AFTER UPDATE OF enabled ON write_back_accounts
+             WHEN NEW.enabled = 0 BEGIN INSERT INTO fixture_child VALUES (1); END;",
+            )
+            .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
         let (_, identity) = registry.get_with_identity(&account).unwrap().unwrap();
-        set_account_write_back(&account, identity, false).unwrap();
+        let error = set_account_write_back(&account, identity, false).unwrap_err();
+        assert!(error.contains("FOREIGN KEY"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert!(store.write_back(&account).unwrap());
+        assert_eq!(store.queued_write_count(&account).unwrap(), 1);
+        fixture
+            .execute_batch(
+                "DROP TRIGGER reject_opt_out; DROP TABLE fixture_child; DROP TABLE fixture_parent;",
+            )
+            .unwrap();
 
-        let saved = registry.get(&account).unwrap().unwrap();
-        config.write_back = false;
-        config.write_back_explicitly_disabled = true;
-        assert_eq!(saved, config);
-        assert!(saved.render().contains("write_back = false\n"));
-        assert!(!store.write_back(&account).unwrap());
-        assert_eq!(store.queued_write_count(&account).unwrap(), 0);
+        for enabled in [false, true] {
+            let (_, identity) = registry.get_with_identity(&account).unwrap().unwrap();
+            set_account_write_back(&account, identity, enabled).unwrap();
+            let saved = registry.get(&account).unwrap().unwrap();
+            assert_eq!(saved.write_back, enabled);
+            assert_eq!(saved.write_back_explicitly_disabled, !enabled);
+            assert_eq!(store.write_back(&account).unwrap(), enabled);
+            assert_eq!(store.queued_write_count(&account).unwrap(), 0);
+
+            registry.remove(&base, account.as_str(), false).unwrap();
+            let mut reconnect = registry.reconnect_config(&base, account.as_str()).unwrap();
+            stage_account_config(&mut reconnect, AccountSave::Reconnect)
+                .unwrap()
+                .publish()
+                .unwrap();
+            let saved = registry.get(&account).unwrap().unwrap();
+            assert_eq!(saved.write_back, enabled);
+            assert_eq!(saved.write_back_explicitly_disabled, !enabled);
+        }
     }
 
     #[test]
