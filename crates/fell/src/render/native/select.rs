@@ -39,7 +39,7 @@ mod header;
 pub(crate) use header::{HeaderField, HeaderPart, header_line};
 mod snapshot;
 mod text_motion;
-use block::Block;
+use block::{Block, CornerEdges};
 pub(super) use snapshot::SnapshotLayout;
 
 /// How a leaf joins the text copied before it.
@@ -1000,6 +1000,8 @@ struct Selection {
     inclusive: bool,
     /// A block drawn with `$` runs to the end of each of its rows.
     block_to_end: bool,
+    /// Exact corner edges after `O`, relative to each corner's current glyph.
+    block_edges: [Option<CornerEdges>; 2],
 }
 
 /// Leaf indices and offsets of a selection's ends this frame.
@@ -1759,6 +1761,7 @@ impl State {
                     });
                 if let Some(current) = self.current.as_mut() {
                     current.head = head;
+                    current.block_edges[1] = None;
                     if let Some(line) = anchor_line {
                         current.unit = Unit::Char;
                         current.anchor = line;
@@ -1866,6 +1869,7 @@ impl State {
             unit,
             inclusive: false,
             block_to_end: false,
+            block_edges: [None; 2],
         });
         self.press = Some(Press {
             origin: event.position,
@@ -1994,6 +1998,7 @@ impl State {
             unit: Unit::Word,
             inclusive: false,
             block_to_end: false,
+            block_edges: [None; 2],
         });
     }
 
@@ -2027,6 +2032,7 @@ impl State {
                 unit: if block { Unit::Block } else { Unit::Char },
                 inclusive: block,
                 block_to_end: false,
+                block_edges: [None; 2],
             });
             if block {
                 self.visual = Some(visual::Visual::new(VisualKind::Block));
@@ -2092,11 +2098,13 @@ impl State {
         let current = self.current.as_mut().expect("dragging a selection");
         let changed = current.head != head || gap_anchor.is_some();
         current.head = head;
+        current.block_edges[1] = None;
         if let Some(anchor) = gap_anchor {
             if let Some(gap) = self.press.as_mut().and_then(|press| press.gap.as_mut()) {
                 gap.anchored = true;
             }
             current.anchor = (anchor.clone(), anchor);
+            current.block_edges[0] = None;
         }
         changed
     }
