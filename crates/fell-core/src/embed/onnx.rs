@@ -212,11 +212,26 @@ impl BodyEmbedder for OnnxEmbedder {
     /// for it and retries the message a bounded number of times.
     fn embed(&self, body: &str) -> Result<Vec<f32>, ModelError> {
         let ids = self.tokenizer.encode(body, self.max_tokens);
+        self.embed_ids(&ids)
+    }
+
+    fn embed_passages(&self, subject: &str, body: &str) -> Result<Vec<Vec<f32>>, ModelError> {
+        let body = super::passages::authored_text(subject, body);
+        self.tokenizer
+            .encode_passages(subject, &body, self.max_tokens)
+            .iter()
+            .map(|ids| self.embed_ids(ids))
+            .collect()
+    }
+}
+
+impl OnnxEmbedder {
+    fn embed_ids(&self, ids: &[i64]) -> Result<Vec<f32>, ModelError> {
         if ids.len() <= 2 {
             return Ok(vec![0.0; self.dims]);
         }
         let mut values = self
-            .run(&ids)
+            .run(ids)
             .map_err(|err| ModelError::Inference(format!("{err:#}")))?;
         if values.len() != self.dims {
             return Err(ModelError::Inference(format!(
@@ -438,6 +453,17 @@ mod tests {
         // [CLS] team offsite [SEP]; "calendar" is past the limit.
         let got = embedder.embed("team offsite calendar").unwrap();
         assert!(close(&got, &expected(&[2, 9, 8, 3])), "{got:?}");
+    }
+
+    #[test]
+    fn embeds_only_the_authored_passage_and_subject_of_a_reply() {
+        let embedder = tiny(8);
+        let quoted = "On Monday, Jo wrote:\n> Pay the invoice now.\n\nTeam offsite.\n-- \nJo";
+        let passages = embedder.embed_passages("Calendar", quoted).unwrap();
+        assert_eq!(
+            passages,
+            vec![embedder.embed("Calendar\nTeam offsite.").unwrap()]
+        );
     }
 
     #[test]

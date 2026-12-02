@@ -595,7 +595,7 @@ fn is_mobile_signature(inlines: &[Inline]) -> bool {
     is_phone_signature(&inlines_text(inlines))
 }
 
-fn is_phone_signature(text: &str) -> bool {
+pub fn is_phone_signature(text: &str) -> bool {
     let text = text.trim();
     text.len() < 60
         && !text.contains('\n')
@@ -692,7 +692,7 @@ fn is_forward_header(blocks: &[Block]) -> bool {
 
 /// Gmail's `---------- Forwarded message ---------` and Apple Mail's
 /// `Begin forwarded message:`, written as a paragraph of their own.
-fn is_forward_line(text: &str) -> bool {
+pub fn is_forward_line(text: &str) -> bool {
     let text = text.trim_start();
     (text.starts_with('-') && text.contains("Forwarded message"))
         || text.starts_with("Begin forwarded message")

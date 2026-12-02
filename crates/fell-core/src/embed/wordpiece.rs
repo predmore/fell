@@ -17,6 +17,8 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 const MAX_WORD_CHARS: usize = 100;
+const MAX_PASSAGES: usize = 8;
+const OVERLAP_PIECES: usize = 32;
 
 pub(crate) struct WordPiece {
     vocab: HashMap<String, i64>,
@@ -51,17 +53,54 @@ impl WordPiece {
         let room = max_len.max(2) - 2;
         let mut ids = Vec::with_capacity(room.min(64) + 2);
         ids.push(self.cls);
-        basic_words(text, |word| {
-            for id in self.pieces(word) {
-                if ids.len() > room {
-                    return false;
-                }
-                ids.push(id);
+        self.visit_pieces(text, |id| {
+            if ids.len() > room {
+                return false;
             }
+            ids.push(id);
             true
         });
         ids.push(self.sep);
         ids
+    }
+
+    /// Complete model windows including their markers, with up to 32 body
+    /// pieces of overlap. Keep the final window even when a long body needs
+    /// more than eight. Only the first window carries subject pieces.
+    pub(crate) fn encode_passages(
+        &self,
+        subject: &str,
+        body: &str,
+        max_len: usize,
+    ) -> Vec<Vec<i64>> {
+        let room = max_len.max(2) - 2;
+        if room == 0 {
+            return vec![vec![self.cls, self.sep]];
+        }
+        let subject_room = (room / 4).max(usize::from(room > 1));
+        let overlap = OVERLAP_PIECES.min((room - subject_room) / 2);
+        let mut ids = self.encode(subject, subject_room + 2);
+        ids.pop();
+        let mut passages = Vec::new();
+        self.visit_pieces(body, |id| {
+            if ids.len() > room {
+                if passages.len() < MAX_PASSAGES - 1 {
+                    let mut completed = ids.clone();
+                    completed.push(self.sep);
+                    passages.push(completed);
+                }
+                ids.drain(1..ids.len() - overlap);
+            }
+            ids.push(id);
+            true
+        });
+        ids.push(self.sep);
+        passages.push(ids);
+        passages
+    }
+
+    fn visit_pieces(&self, text: &str, mut piece: impl FnMut(i64) -> bool) {
+        basic_words(text, |word| self.pieces(word).into_iter().all(&mut piece));
     }
 
     fn pieces(&self, word: &str) -> Vec<i64> {
@@ -220,6 +259,25 @@ mod tests {
         let ids = tok.encode(&"the invoice ".repeat(1000), 5);
         assert_eq!(ids, vec![2, 4, 5, 4, 3]);
         assert_eq!(tok.encode("the invoice", 0), vec![2, 3]);
+    }
+
+    #[test]
+    fn passages_use_token_windows_with_overlap_and_a_first_passage_subject() {
+        let tok = tok();
+        let windows = tok.encode_passages("cafe", "the invoice unaffable café 中", 8);
+        assert_eq!(
+            windows,
+            vec![vec![2, 12, 4, 5, 7, 8, 9, 3], vec![2, 8, 9, 12, 13, 3]]
+        );
+    }
+
+    #[test]
+    fn a_body_beyond_the_passage_cap_still_has_its_ending() {
+        let tok = tok();
+        let windows = tok.encode_passages("", &format!("{}café 中", "the ".repeat(200)), 8);
+        assert_eq!(windows.len(), MAX_PASSAGES);
+        assert!(windows.iter().all(|window| window.len() <= 8));
+        assert!(windows.last().unwrap().ends_with(&[12, 13, 3]));
     }
 
     #[test]
