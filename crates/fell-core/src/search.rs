@@ -31,6 +31,7 @@ use crate::account::AccountId;
 use crate::message::MessageId;
 use crate::store::views;
 use crate::threading::ThreadId;
+use crate::triage_suggestions::{TriageCategory, TriagePriority};
 use crate::{Error, Result};
 
 mod plan;
@@ -1005,6 +1006,52 @@ fn parse_search_query(conn: &Connection, account: &AccountId, query: &str) -> Re
     Ok(parsed)
 }
 
+/// Message-level keyword paging for MCP. Free text keeps the phrase
+/// matching and ordering this endpoint has used for its cursors.
+pub(crate) fn page_hits(
+    conn: &Connection,
+    account: &AccountId,
+    query: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<SearchHit>> {
+    let snapshot = conn.unchecked_transaction()?;
+    let mut saw_operator = false;
+    let mut parsed = if query.contains(':') {
+        match parse_query_marking_operators(query, &mut saw_operator) {
+            Ok(parsed) => parsed,
+            Err(Error::Search(_)) if !saw_operator => ParsedQuery::default(),
+            Err(error) => return Err(error),
+        }
+    } else {
+        ParsedQuery::default()
+    };
+    resolve_query_filters(&snapshot, account, &mut parsed)?;
+    if no_match_possible(&parsed) {
+        return Ok(Vec::new());
+    }
+    let fts = if has_filters(&parsed) {
+        fts_match(&parsed)
+    } else {
+        Some(fts5_phrase(query))
+    };
+
+    let mut sql = String::from(
+        "SELECT m.message_id, m.thread_id, m.subject, m.snippet, m.from_email, m.date_unix",
+    );
+    let mut params = matching_rows(&mut sql, account, &parsed, fts.as_deref(), false);
+    if fts.is_some() {
+        sql.push_str(" ORDER BY rank, m.message_id");
+    } else {
+        sql.push_str(" ORDER BY m.date_unix DESC, m.message_id");
+    }
+    sql.push_str(" LIMIT ? OFFSET ?");
+    params.extend([Value::Integer(limit), Value::Integer(offset)]);
+    let hits = query_hits(&snapshot, &sql, params)?;
+    snapshot.commit()?;
+    Ok(hits)
+}
+
 fn resolve_query_filters(
     conn: &Connection,
     account: &AccountId,
@@ -1064,6 +1111,27 @@ fn append_filters(sql: &mut String, params: &mut Vec<Value>, parsed: &ParsedQuer
             SELECT thread_id FROM pending_thread_note_suggestions WHERE account_id = m.account_id
         )",
         );
+    }
+    if parsed.has_triage_filters() {
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM current_triage_suggestions s
+                WHERE s.account_id = m.account_id AND s.thread_id = m.thread_id",
+        );
+        if parsed.needs_reply {
+            sql.push_str(" AND s.needs_reply = 1");
+        }
+        for (column, values) in [
+            ("priority", &parsed.priorities),
+            ("category", &parsed.categories),
+        ] {
+            for value in values {
+                sql.push_str(" AND s.");
+                sql.push_str(column);
+                sql.push_str(" = ?");
+                params.push(Value::Text((*value).to_owned()));
+            }
+        }
+        sql.push(')');
     }
     if let Some(after) = parsed.after {
         sql.push_str(" AND m.date_unix >= ?");
@@ -1136,6 +1204,7 @@ fn has_filters(parsed: &ParsedQuery) -> bool {
         || parsed.has_attachment
         || parsed.has_suggestions
         || parsed.is_unread
+        || parsed.has_triage_filters()
         || parsed.before.is_some()
         || parsed.after.is_some()
 }
@@ -1437,10 +1506,19 @@ struct ParsedQuery {
     has_attachment: bool,
     has_suggestions: bool,
     is_unread: bool,
+    needs_reply: bool,
+    priorities: Vec<&'static str>,
+    categories: Vec<&'static str>,
     before: Option<i64>,
     after: Option<i64>,
     unmatched_flag: bool,
     corrections: Vec<Correction>,
+}
+
+impl ParsedQuery {
+    fn has_triage_filters(&self) -> bool {
+        self.needs_reply || !self.priorities.is_empty() || !self.categories.is_empty()
+    }
 }
 
 struct Correction {
@@ -1455,22 +1533,30 @@ enum CorrectionKind {
 }
 
 fn parse_query(input: &str) -> Result<ParsedQuery> {
+    parse_query_marking_operators(input, &mut false)
+}
+
+fn parse_query_marking_operators(input: &str, saw_operator: &mut bool) -> Result<ParsedQuery> {
     let mut parsed = ParsedQuery::default();
-    scan_query(input, |token| {
-        if let Some(key) = token.operator {
-            apply_operator(
-                &mut parsed,
-                key,
-                &token.value,
-                token.correction.start,
-                token.correction.end,
-            )
-        } else {
-            parsed.text_phrases.push(token.value.into_owned());
-            push_word_correction(&mut parsed, token.source.start, token.source.end);
-            Ok(())
-        }
-    })?;
+    scan_query_marking_operators(
+        input,
+        |token| {
+            if let Some(key) = token.operator {
+                apply_operator(
+                    &mut parsed,
+                    key,
+                    &token.value,
+                    token.correction.start,
+                    token.correction.end,
+                )
+            } else {
+                parsed.text_phrases.push(token.value.into_owned());
+                push_word_correction(&mut parsed, token.source.start, token.source.end);
+                Ok(())
+            }
+        },
+        saw_operator,
+    )?;
     Ok(parsed)
 }
 
@@ -1481,9 +1567,14 @@ struct QueryToken<'a> {
     correction: std::ops::Range<usize>,
 }
 
-fn scan_query<'a>(
+fn scan_query<'a>(input: &'a str, visit: impl FnMut(QueryToken<'a>) -> Result<()>) -> Result<()> {
+    scan_query_marking_operators(input, visit, &mut false)
+}
+
+fn scan_query_marking_operators<'a>(
     input: &'a str,
     mut visit: impl FnMut(QueryToken<'a>) -> Result<()>,
+    saw_operator: &mut bool,
 ) -> Result<()> {
     let mut i = 0;
     while i < input.len() {
@@ -1544,6 +1635,7 @@ fn scan_query<'a>(
         if value.is_empty() {
             return Err(Error::Search(format!("missing value for {key}:")));
         }
+        *saw_operator = true;
         visit(QueryToken {
             operator: Some(key),
             value,
@@ -1585,30 +1677,25 @@ fn apply_operator(
             parsed.labels.push(value.to_string());
             push_word_correction(parsed, value_start, value_end);
         }
-        "has" => {
-            if value.eq_ignore_ascii_case("attachment") {
-                parsed.has_attachment = true;
-            } else if value.eq_ignore_ascii_case("suggestions") {
-                parsed.has_suggestions = true;
-            } else {
-                parsed.unmatched_flag = true;
+        name @ ("has" | "is" | "priority" | "category") => {
+            let choices = operator_values(name);
+            let chosen = choices
+                .iter()
+                .find(|choice| value.eq_ignore_ascii_case(choice))
+                .copied();
+            match (name, chosen) {
+                ("has", Some("attachment")) => parsed.has_attachment = true,
+                ("has", Some("suggestions")) => parsed.has_suggestions = true,
+                ("is", Some("unread")) => parsed.is_unread = true,
+                ("is", Some("needs-reply")) => parsed.needs_reply = true,
+                ("priority", Some(value)) => parsed.priorities.push(value),
+                ("category", Some(value)) => parsed.categories.push(value),
+                _ => parsed.unmatched_flag = true,
             }
             parsed.corrections.push(Correction {
                 start: value_start,
                 end: value_end,
-                kind: CorrectionKind::Flag(&["attachment", "suggestions"]),
-            });
-        }
-        "is" => {
-            if value.eq_ignore_ascii_case("unread") {
-                parsed.is_unread = true;
-            } else {
-                parsed.unmatched_flag = true;
-            }
-            parsed.corrections.push(Correction {
-                start: value_start,
-                end: value_end,
-                kind: CorrectionKind::Flag(&["unread"]),
+                kind: CorrectionKind::Flag(choices),
             });
         }
         "before" => {
@@ -1630,6 +1717,33 @@ fn apply_operator(
         }
     }
     Ok(())
+}
+
+/// Fixed values for a lowercase search operator, used by spelling correction,
+/// plan validation and completion.
+pub fn operator_values(operator: &str) -> &'static [&'static str] {
+    const PRIORITIES: &[&str] = &[
+        TriagePriority::Urgent.as_str(),
+        TriagePriority::Normal.as_str(),
+        TriagePriority::Low.as_str(),
+    ];
+    const CATEGORIES: &[&str] = &[
+        TriageCategory::People.as_str(),
+        TriageCategory::Work.as_str(),
+        TriageCategory::Finance.as_str(),
+        TriageCategory::Travel.as_str(),
+        TriageCategory::Orders.as_str(),
+        TriageCategory::Newsletters.as_str(),
+        TriageCategory::Notifications.as_str(),
+        TriageCategory::Other.as_str(),
+    ];
+    match operator {
+        "has" => &["attachment", "suggestions"],
+        "is" => &["unread", "needs-reply"],
+        "priority" => PRIORITIES,
+        "category" => CATEGORIES,
+        _ => &[],
+    }
 }
 
 fn push_word_correction(parsed: &mut ParsedQuery, start: usize, end: usize) {

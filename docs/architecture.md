@@ -149,9 +149,11 @@ The matrix is loaded once per store, in one read transaction, on the first hybri
 
 At 100k messages (384 dimensions) the matrix is 38.8 MB, plus 8.3 MB of ids and lookup. Measured with `measure_hybrid_search_at_100k_messages` (ignored by default, see its doc comment): hybrid search including query embedding took p50 10 ms and p95 47 ms over 100 queries (keyword only: p50 1.4 ms, p95 31 ms). The store held real MiniLM vectors of 400 base bodies plus noise.
 
-`fell-mcp`'s `search` takes `mode`: `keyword` or `hybrid`. The default is hybrid when the model loads and keyword otherwise, and the response says which ran. Keyword mode is the same message-level paging as before. Hybrid hits are the fused thread list, 20 per page, each with `related`, and the response carries `did_you_mean` when the query was corrected. Snippets stay in the `untrusted_email_content` envelope.
+`fell-mcp`'s `search` takes `mode`: `keyword` or `hybrid`. The default is hybrid when the model loads and keyword otherwise, and the response says which ran. Keyword mode pages individual messages and treats free-text queries as phrases. Queries with operators use the same filters as hybrid search. Hybrid hits are the fused thread list, 20 per page, each with `related`, and the response carries `did_you_mean` when the query was corrected. Snippets stay in the `untrusted_email_content` envelope.
 
-Triage classifications live in the mailbox store with the account, thread, and the message set they describe. A change to the message set or a stored body fingerprint makes suggestions stale. The store checks the snapshot again when it saves a task result. Removing the last message removes the thread’s classification history. Searches over triage fields use the newest current classification.
+Triage classifications live in the mailbox store with the account, thread, and the message set they describe. A change to the message set or a stored body fingerprint makes suggestions stale. The store checks the snapshot again when it saves a task result. Removing the last message removes the thread’s classification history.
+
+The filters `is:needs-reply`, `priority:urgent|normal|low`, and `category:people|work|finance|travel|orders|newsletters|notifications|other` use the newest current classification for each thread. They apply to keyword, hybrid, and MCP search. A thread with no current classification does not match these filters.
 
 ## Local actions
 
