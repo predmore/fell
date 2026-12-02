@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::time::{Duration, Instant};
 
 use fell_core::{
     Address, MessageId, SearchField, SearchHit, SearchLocation, SearchMatch, SearchPreview,
@@ -12,8 +11,6 @@ use super::{Fetch, Pending, Session, Step, Toast};
 use crate::keymap::KeyId;
 use crate::present::{ConvMessage, NameSpan, Pane, Rich, ThreadRow, display_name, one_line};
 use crate::text_render::BodyBlock;
-
-pub const REFRESH_FEEDBACK_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Debug)]
 pub(super) struct FolderList {
@@ -46,7 +43,7 @@ pub struct Search {
     requested: String,
     accepted: Option<(u64, String)>,
     dirty: bool,
-    pub refresh_started: Option<Instant>,
+    pub quiet_refresh: bool,
     /// The notice on screen when the pending query was sent. An error reply
     /// replaces only that notice, never one shown while the query ran.
     toast_at_request: Option<u64>,
@@ -245,11 +242,8 @@ impl Search {
         !self.pending && self.error.is_none()
     }
 
-    pub fn show_pending_feedback(&self, now: Instant) -> bool {
-        self.pending
-            && self
-                .refresh_started
-                .is_none_or(|start| now.duration_since(start) >= REFRESH_FEEDBACK_DELAY)
+    pub fn show_pending_feedback(&self) -> bool {
+        self.pending && !self.quiet_refresh
     }
 
     pub fn effective_query(&self) -> &str {
@@ -477,7 +471,7 @@ impl Session {
             search.toast_at_request = Some(self.toast_generation);
             search.requested = query;
             search.error = None;
-            search.refresh_started = None;
+            search.quiet_refresh = false;
             search.pending = !search.requested.is_empty()
                 && (search.dirty
                     || search
@@ -504,7 +498,7 @@ impl Session {
         self.update_search_completion()
     }
 
-    pub fn refresh_search(&mut self, now: Instant) -> bool {
+    pub fn refresh_search(&mut self) -> bool {
         let Some(search) = self
             .search
             .as_mut()
@@ -514,20 +508,28 @@ impl Session {
         };
         self.search_generation = self.search_generation.wrapping_add(1);
         search.toast_at_request = Some(self.toast_generation);
-        // Keep the count for a short same-query refresh. A second request
-        // after a mailbox write inherits the time spent waiting for it.
-        if search.error.is_none()
+        // An accepted set of results can stay on screen during a
+        // background refresh of the same query.
+        search.quiet_refresh = search.error.is_none()
             && !search.hits.is_empty()
             && search
                 .accepted
                 .as_ref()
-                .is_some_and(|(_, accepted)| *accepted == search.requested)
-        {
-            search.refresh_started.get_or_insert(now);
-        }
+                .is_some_and(|(_, accepted)| *accepted == search.requested);
         search.pending = true;
         search.dirty = true;
         true
+    }
+
+    pub(super) fn notice_blocked_search_action(&mut self, step: &mut super::Step) {
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.quiet_refresh)
+        {
+            self.show_toast("Search results are refreshing", false);
+            step.expire_notice = true;
+        }
     }
 
     pub fn search_results_current(&self) -> bool {
@@ -555,7 +557,7 @@ impl Session {
     /// remember their folder, while marking read waits for confirmation.
     pub(super) fn open_search_source(&self, id: &str) -> Option<&str> {
         match &self.search {
-            Some(search) if search.refresh_started.is_some() && !search.editing => {
+            Some(search) if search.quiet_refresh && !search.editing => {
                 search.hits.get(id)?.folder.as_deref()
             }
             _ => self.search_source(id),
@@ -729,7 +731,7 @@ impl Session {
             let search = self.search.as_mut().unwrap();
             self.deferred_read = None;
             search.pending = false;
-            search.refresh_started = None;
+            search.quiet_refresh = false;
             search.error = Some(Toast {
                 text: one_line(&error),
                 alert: true,
@@ -758,7 +760,7 @@ impl Session {
         }
         let search = self.search.as_mut().unwrap();
         search.pending = false;
-        search.refresh_started = None;
+        search.quiet_refresh = false;
         search.dirty = false;
         search.error = None;
         search.correction = reply.correction.take();
@@ -1222,32 +1224,36 @@ mod tests {
     }
 
     #[test]
-    fn a_same_query_refresh_keeps_the_count_for_300_ms() {
+    fn a_same_query_refresh_keeps_the_count_until_the_results_change() {
         let mut session = session();
         session.on_key(KeyId::Char('/'), 10);
         session.type_search("hall");
-        let start = Instant::now();
-        let pending_feedback = |session: &Session, ms| {
-            session
-                .search
-                .as_ref()
-                .unwrap()
-                .show_pending_feedback(start + Duration::from_millis(ms))
-        };
-        assert!(pending_feedback(&session, 0));
+        let pending_feedback =
+            |session: &Session| session.search.as_ref().unwrap().show_pending_feedback();
+        assert!(pending_feedback(&session));
         land(&mut session, reply(vec![row_hit("one", "m1")], None));
 
-        assert!(session.refresh_search(start));
+        assert!(session.refresh_search());
         assert!(!session.search_results_current());
-        assert!(!pending_feedback(&session, 0));
-        assert!(session.refresh_search(start + Duration::from_millis(100)));
-        assert!(!pending_feedback(&session, 299));
-        assert!(pending_feedback(&session, 300));
+        assert!(!pending_feedback(&session));
+        assert_eq!(session.threads.len(), 1);
+        assert!(session.refresh_search());
+        assert!(!pending_feedback(&session));
 
+        session.search.as_mut().unwrap().editing = false;
+        let blocked = session.on_key(KeyId::Char('e'), 10);
+        assert!(blocked.expire_notice);
+        assert!(!pending_feedback(&session));
+        assert_eq!(
+            &session.toast.as_ref().unwrap().text,
+            "Search results are refreshing"
+        );
+
+        session.search.as_mut().unwrap().editing = true;
         session.type_search(" venue");
-        assert!(pending_feedback(&session, 150));
+        assert!(pending_feedback(&session));
         land(&mut session, reply(vec![row_hit("two", "m2")], None));
-        assert!(!pending_feedback(&session, 300));
+        assert!(!pending_feedback(&session));
     }
 
     #[test]
@@ -1266,7 +1272,7 @@ mod tests {
             session.on_key(KeyId::Enter, 10);
             let dwell = session.on_key(KeyId::Enter, 10).read_after.unwrap();
             assert!(session.on_key(KeyId::Char('s'), 10).flags.is_some());
-            assert!(session.refresh_search(Instant::now()));
+            assert!(session.refresh_search());
 
             assert_eq!(session.read_after_dwell(dwell), None);
             assert!(session.threads[0].unread);
@@ -1301,7 +1307,7 @@ mod tests {
             land(&mut session, unread_hit());
             session.on_key(KeyId::Enter, 10);
             let first = session.on_key(KeyId::Enter, 10).read_after.unwrap();
-            assert!(session.refresh_search(Instant::now()));
+            assert!(session.refresh_search());
             session.on_key(KeyId::Char('h'), 10);
             assert_eq!(session.pane, Pane::List);
 
@@ -1777,7 +1783,7 @@ mod tests {
         assert_eq!(session.folder_prompt(), "Move 2 conversations to");
         session.folder_query = "Archive".into();
         // A same-query refresh can choose another copy as the best hit.
-        assert!(session.refresh_search(Instant::now()));
+        assert!(session.refresh_search());
         let mut refreshed = reply(vec![row_hit("one", "m1"), row_hit("two", "m2")], None);
         refreshed.hits.get_mut("one").unwrap().folder = Some("Sent".into());
         land(&mut session, refreshed);

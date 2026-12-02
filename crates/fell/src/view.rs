@@ -4160,7 +4160,7 @@ impl Inbox {
         self.picker_move_undo = None;
         // Retain the current view while the write runs. It will be
         // reread once the store can see the change.
-        self.begin_search_refresh(cx);
+        self.begin_search_refresh();
         let reply = self.store.call(change);
         cx.spawn(async move |this, cx| {
             finish_mailbox_change(reply, |result| {
@@ -23242,6 +23242,9 @@ mod tests {
                     assert_eq!(inbox.session.pane, Pane::Conversation);
                     if refreshing_search {
                         assert!(!inbox.session.search_results_current());
+                        let search = inbox.session.search.as_ref().unwrap();
+                        assert!(!search.show_pending_feedback());
+                        assert_eq!(inbox.session.threads.len(), 1);
                     }
                     if ready_while_closed {
                         assert!(!inbox.session.messages.is_empty());
@@ -23898,6 +23901,63 @@ mod tests {
     }
 
     #[test]
+    fn starting_visual_mode_keeps_the_accepted_search_count_during_a_refresh() {
+        use crate::model::search::{Hit, MatchLanding, SearchReply};
+
+        let (mut app, inbox, id) = visual_reader(&["Harbor checkpoint."]);
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let row = inbox.session.threads[0].clone();
+                inbox.session.on_key(KeyId::Char('/'), 10);
+                inbox.session.type_search("Harbor");
+                let generation = inbox.session.search_generation;
+                let mut reply = SearchReply {
+                    rows: vec![row.clone()],
+                    hits: [(
+                        row.id.clone(),
+                        Hit {
+                            message: fell_core::MessageId(id),
+                            related: false,
+                            preview: None,
+                            folder: Some("INBOX".into()),
+                        },
+                    )]
+                    .into(),
+                    correction: None,
+                    error: None,
+                };
+                assert!(inbox.session.apply_search_reply(generation, &mut reply));
+                inbox.session.search.as_mut().unwrap().editing = false;
+                inbox.session.pane = super::Pane::Conversation;
+                inbox.session.set_search_matches(
+                    generation,
+                    &row.id,
+                    Vec::new(),
+                    MatchLanding::Best,
+                );
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        type_reader_keys(&mut app, inbox, "v");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.reader_selection.visual().is_some());
+                assert!(inbox.begin_search_refresh());
+                assert_eq!(inbox.session.threads.len(), 1);
+                assert!(
+                    !inbox
+                        .session
+                        .search
+                        .as_ref()
+                        .unwrap()
+                        .show_pending_feedback()
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn open_search_match_holds_its_height_through_the_post_sync_reread() {
         use crate::model::search::{Hit, MatchLanding, SearchReply};
         use fell_core::{MessageId, SearchMatch, SearchPreview};
@@ -23966,7 +24026,7 @@ mod tests {
                     inbox.read_selected_messages(true, cx);
                     assert!(inbox.search_view.refresh_open_after_reply);
                 } else {
-                    assert!(inbox.session.refresh_search(now));
+                    assert!(inbox.session.refresh_search());
                 }
                 assert_eq!(line(inbox, now), (previous_height, false));
                 let generation = inbox.session.search_generation;
