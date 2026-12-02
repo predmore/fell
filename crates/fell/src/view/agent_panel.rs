@@ -126,6 +126,7 @@ pub(super) struct AgentView {
     mode_picker: Option<mode_picker::Picker>,
     pub(super) mode_picker_dismiss_key: Option<String>,
     pub(super) selection: ReaderSelection,
+    pub(super) visual_input: super::reader_selection::VisualInput,
     /// Account, item count and revision the list was measured for.
     synced: (String, usize, u64),
     /// The items the list draws: shared, and copied again only from the
@@ -175,6 +176,7 @@ impl AgentView {
             mode_picker: None,
             mode_picker_dismiss_key: None,
             selection: ReaderSelection::default(),
+            visual_input: Default::default(),
             synced: (String::new(), 0, 0),
             items: Rc::new(Vec::new()),
             docs: Docs::default(),
@@ -469,7 +471,9 @@ impl Inbox {
     }
 
     fn click_agent_item(&mut self, item: usize) {
-        if self.session.agent_panel.cursor != Some(Cursor::Item(item)) {
+        if self.session.agent_panel.cursor != Some(Cursor::Item(item))
+            || self.agent.selection.visual().is_none()
+        {
             self.leave_agent_visual();
         }
         self.session.agent_focused = true;
@@ -487,8 +491,7 @@ impl Inbox {
         if key == Some(KeyId::Ctrl('c')) {
             selection.refresh_block(window);
             if let Some(text) = selection.text() {
-                self.visual_count = 0;
-                self.visual_pending = super::reader_selection::VisualPending::None;
+                self.agent.visual_input = Default::default();
                 self.copy_text(text, "Copied", cx);
                 return true;
             }
@@ -523,11 +526,10 @@ impl Inbox {
         if !selection.has_group(&group) {
             self.reveal_agent_cursor();
         }
+        self.agent.visual_input = Default::default();
         if selection.start_visual_as(&group, self.agent_viewport(), start) {
             window.focus(&self.focus);
             self.reader_selection.clear();
-            self.visual_count = 0;
-            self.visual_pending = super::reader_selection::VisualPending::None;
             if let Some(line) = selection.head_line() {
                 self.reveal_agent_line(line, px(0.));
             }
@@ -715,16 +717,10 @@ impl Inbox {
     fn leave_agent_visual(&mut self) {
         self.agent.selection.cancel_visual_request();
         self.agent.selection.take_visual_reveal();
-        let was_visual = self.agent.selection.visual().is_some();
-        if was_visual {
+        if self.agent.selection.visual().is_some() {
             self.agent.selection.leave_visual();
         }
-        // The selection renderer can end visual mode before a link's
-        // click handler runs. Discard any unfinished keys in that case too.
-        if was_visual || self.session.agent_focused {
-            self.visual_count = 0;
-            self.visual_pending = super::reader_selection::VisualPending::None;
-        }
+        self.agent.visual_input = Default::default();
     }
 
     fn latest_agent_reply(&mut self) {
@@ -3271,26 +3267,28 @@ mod tests {
                 inbox.click_agent_item(0);
                 assert_eq!(inbox.session.agent_panel.cursor, Some(Cursor::Item(0)));
                 assert_eq!(inbox.agent.selection.visual(), None);
-                assert_eq!(inbox.visual_count, 0);
-                assert_eq!(inbox.visual_pending.label(), "");
+                assert_eq!(inbox.agent.visual_input.count, 0);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "");
             })
             .unwrap();
         draw(&mut app);
 
-        app.simulate_keystrokes(handle, "v 3 f");
-        inbox
-            .update(&mut app, |inbox, _, _| {
-                assert!(inbox.agent.selection.visual().is_some());
-                // Mouse-up in the selection renderer precedes the link click.
-                inbox.agent.selection.end_visual();
-                inbox.focus_agent_reply(1);
-                assert_eq!(inbox.session.agent_panel.cursor, Some(Cursor::Item(1)));
-                assert_eq!(inbox.agent.selection.visual(), None);
-                assert_eq!(inbox.visual_count, 0);
-                assert_eq!(inbox.visual_pending.label(), "");
-            })
-            .unwrap();
-        draw(&mut app);
+        for item in [0, 1] {
+            app.simulate_keystrokes(handle, "v 3 f");
+            inbox
+                .update(&mut app, |inbox, _, _| {
+                    assert_eq!(inbox.focused_visual_status().1.count, 3);
+                    // Mouse-up in the selection renderer precedes the link click.
+                    inbox.agent.selection.end_visual();
+                    assert_eq!(inbox.focused_visual_status(), (None, Default::default()));
+                    inbox.focus_agent_reply(item);
+                    assert_eq!(inbox.session.agent_panel.cursor, Some(Cursor::Item(item)));
+                    assert_eq!(inbox.agent.selection.visual(), None);
+                    assert_eq!(inbox.agent.visual_input, Default::default());
+                })
+                .unwrap();
+            draw(&mut app);
+        }
 
         app.simulate_keystrokes(handle, "v 3 f");
         inbox
@@ -3310,8 +3308,8 @@ mod tests {
                 inbox.open_agent_mode_picker(cx);
                 assert!(inbox.agent.mode_picker.is_some());
                 assert_eq!(inbox.agent.selection.visual(), None);
-                assert_eq!(inbox.visual_count, 0);
-                assert_eq!(inbox.visual_pending.label(), "");
+                assert_eq!(inbox.agent.visual_input.count, 0);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "");
                 inbox.open_agent_mode_picker(cx);
             })
             .unwrap();
@@ -3320,12 +3318,12 @@ mod tests {
         app.simulate_keystrokes(handle, "v 3 f");
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.visual_count, 3);
-                assert_eq!(inbox.visual_pending.label(), "f");
+                assert_eq!(inbox.agent.visual_input.count, 3);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "f");
                 inbox.latest_agent_reply();
                 assert_eq!(inbox.agent.selection.visual(), None);
-                assert_eq!(inbox.visual_count, 0);
-                assert_eq!(inbox.visual_pending.label(), "");
+                assert_eq!(inbox.agent.visual_input.count, 0);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "");
             })
             .unwrap();
         draw(&mut app);
@@ -3360,8 +3358,8 @@ mod tests {
             .update(&mut app, |inbox, _, _| {
                 assert!(inbox.agent.selection.has_group(&reply_group(0)));
                 assert_eq!(inbox.agent.selection.visual(), None);
-                assert_eq!(inbox.visual_count, 0);
-                assert_eq!(inbox.visual_pending.label(), "");
+                assert_eq!(inbox.agent.visual_input.count, 0);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "");
             })
             .unwrap();
         app.simulate_keystrokes(handle, "tab tab shift-tab y");
@@ -3370,6 +3368,33 @@ mod tests {
             Some("https://example.test/mail".into()),
             "reader Tab skipped the agent reply's links"
         );
+
+        inbox
+            .update(&mut app, |inbox, window, _| window.focus(&inbox.focus))
+            .unwrap();
+        draw(&mut app);
+        app.simulate_keystrokes(handle, "v 4 f");
+        let reader_input = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let (label, input) = inbox.focused_visual_status();
+                assert!(label.is_some());
+                assert_eq!(input.count, 4);
+                assert_eq!(input.pending.label(), "f");
+                inbox.click_agent_item(0);
+                inbox.latest_agent_reply();
+                cx.notify();
+                input
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.reader_selection.visual().is_some());
+                assert_eq!(inbox.focused_visual_status(), (None, Default::default()));
+                inbox.session.agent_focused = false;
+                assert_eq!(inbox.focused_visual_status().1, reader_input);
+            })
+            .unwrap();
     }
 
     /// `Ctrl-c` with text selected copies it, even with the keyboard in the

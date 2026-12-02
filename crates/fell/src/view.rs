@@ -1039,8 +1039,7 @@ struct Inbox {
     /// Text selected in the reader.
     reader_selection: crate::render::ReaderSelection,
     recipient_click: Option<RecipientClick>,
-    /// A count typed in reader visual mode, as in `3w`.
-    visual_count: usize,
+    reader_visual_input: reader_selection::VisualInput,
     /// The thread a `v` or `gv` from the list waits on, until its reader
     /// shows, and which of them it was.
     pending_visual: Option<(String, crate::render::VisualStart)>,
@@ -1052,9 +1051,6 @@ struct Inbox {
     /// The conversation's scroll offset as the last frame drew it: where
     /// the reader's lines are, for paging.
     conv_drawn_y: f32,
-    /// A prefix typed in visual mode, such as the `g` of `gg`, waiting for
-    /// the key that completes it.
-    visual_pending: reader_selection::VisualPending,
     // Keep the extra scroll range on the first preview thread after input,
     // so taking over the reader cannot clamp the viewport and jump.
     preview_padding: bool,
@@ -1364,12 +1360,11 @@ impl Inbox {
             native_scroll_adjustment: Rc::default(),
             reader_selection: crate::render::ReaderSelection::default(),
             recipient_click: None,
-            visual_count: 0,
+            reader_visual_input: Default::default(),
             pending_visual: None,
             held_visual_keys: Default::default(),
             visual_start_thread: None,
             conv_drawn_y: 0.,
-            visual_pending: Default::default(),
             preview_padding: false,
             preview_laid_out: false,
             renderer_tail: None,
@@ -7828,39 +7823,10 @@ impl Render for Inbox {
             };
         self.update_reader_visual(window, cx);
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
-        // A start waiting for its text says so at once, as Vim shows
-        // `-- VISUAL --` on `v`: the keys typed meanwhile are held for it.
-        let selection = if self.session.agent_focused {
-            &self.agent.selection
-        } else {
-            &self.reader_selection
-        };
-        status_labels.reader_visual = selection
-            .visual()
-            .map(crate::render::VisualKind::label)
-            .or_else(|| {
-                self.visual_start_waiting().map(|start| {
-                    use crate::render::{VisualKind, VisualStart};
-                    match start {
-                        VisualStart::Char => VisualKind::Char,
-                        VisualStart::Line => VisualKind::Line,
-                        VisualStart::Block => VisualKind::Block,
-                        // The last selection is this thread's only once
-                        // the reader shows it.
-                        VisualStart::Reselect => self
-                            .reader_selection
-                            .last_visual_kind()
-                            .filter(|_| {
-                                self.open_thread.is_some()
-                                    && self.open_thread == self.session.cursor_id
-                            })
-                            .unwrap_or(VisualKind::Char),
-                    }
-                    .label()
-                })
-            });
-        status_labels.visual_count = self.visual_count;
-        status_labels.visual_prefix = self.visual_pending.label();
+        let (visual_label, visual_input) = self.focused_visual_status();
+        status_labels.reader_visual = visual_label;
+        status_labels.visual_count = visual_input.count;
+        status_labels.visual_prefix = visual_input.pending.label();
         status_labels.pan_focused = self.session.pane == Pane::Conversation
             && self.session.overlay == Overlay::None
             && self.web_mail.pan_focused();
@@ -22093,12 +22059,12 @@ mod tests {
         type_reader_keys(&mut app, inbox, "v3g");
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.visual_count, 3);
+                assert_eq!(inbox.reader_visual_input.count, 3);
                 assert_eq!(
-                    inbox.visual_pending,
+                    inbox.reader_visual_input.pending,
                     super::reader_selection::VisualPending::G
                 );
-                assert_eq!(inbox.visual_pending.label(), "g");
+                assert_eq!(inbox.reader_visual_input.pending.label(), "g");
             })
             .unwrap();
         // `3gg`: line 3. `^[` leaves, and `gv` in the reader brings it back.
@@ -22106,7 +22072,7 @@ mod tests {
         let selected = "One\nTwo\nThree";
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.visual_pending, Default::default());
+                assert_eq!(inbox.reader_visual_input.pending, Default::default());
                 assert_eq!(inbox.reader_selection.text().as_deref(), Some(selected));
             })
             .unwrap();
@@ -22135,7 +22101,7 @@ mod tests {
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert_eq!(inbox.reader_selection.visual(), None);
-                assert_eq!(inbox.visual_pending, Default::default());
+                assert_eq!(inbox.reader_visual_input.pending, Default::default());
                 // A range of conversations armed in the list, then `V` in
                 // the reader: one visual mode at a time.
                 inbox.session.visual = true;
@@ -22404,8 +22370,8 @@ mod tests {
         type_reader_keys(&mut app, inbox, "v2f");
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.visual_pending.label(), "f");
-                assert_eq!(inbox.visual_count, 2);
+                assert_eq!(inbox.reader_visual_input.pending.label(), "f");
+                assert_eq!(inbox.reader_visual_input.count, 2);
             })
             .unwrap();
         // `2fo`: the second "o".
@@ -22660,7 +22626,7 @@ mod tests {
         type_reader_keys(&mut app, inbox, "va");
         inbox
             .update(&mut app, |inbox, _, _| {
-                assert_eq!(inbox.visual_pending.label(), "a");
+                assert_eq!(inbox.reader_visual_input.pending.label(), "a");
             })
             .unwrap();
         type_reader_keys(&mut app, inbox, "(y");
@@ -22896,7 +22862,7 @@ mod tests {
                 .update(app, |inbox, _, _| {
                     (
                         inbox.session.pane,
-                        inbox.visual_pending.label(),
+                        inbox.reader_visual_input.pending.label(),
                         inbox.reader_selection.visual().is_some(),
                         inbox.reader_selection.text().map(|text| text.to_string()),
                     )
