@@ -84,6 +84,7 @@ pub struct ToolLine {
     /// The initial call also matched the adapter's verified Fell identity.
     pub verified_fell: bool,
     permission_bound: bool,
+    input_preview: Option<(String, bool)>,
     raw_output_preview: Option<(String, bool)>,
 }
 
@@ -95,8 +96,10 @@ impl ToolLine {
             fell,
             verified_fell,
             permission_bound: false,
+            input_preview: None,
             raw_output_preview: None,
         };
+        line.refresh_input_preview();
         line.refresh_output_preview();
         line
     }
@@ -107,8 +110,15 @@ impl ToolLine {
             .map_or(&self.call.content, |(preview, _)| preview)
     }
 
-    pub fn output_truncated(&self) -> bool {
+    pub fn input_preview(&self) -> &str {
+        self.input_preview
+            .as_ref()
+            .map_or("", |(preview, _)| preview)
+    }
+
+    pub fn details_truncated(&self) -> bool {
         self.call.truncated
+            || self.input_preview.as_ref().is_some_and(|(_, cut)| *cut)
             || self
                 .raw_output_preview
                 .as_ref()
@@ -119,17 +129,23 @@ impl ToolLine {
         self.verified_fell || self.permission_bound
     }
 
-    fn bind_permission(&mut self, request: &ToolCallInfo) {
-        if self.permission_bound {
-            return;
-        }
+    fn bind_permission(&mut self, request: &ToolCallInfo, verified: bool) {
         self.permission_bound = true;
-        let same_tool = self.call.mcp_tool == request.mcp_tool;
-        self.fell &= same_tool;
-        self.verified_fell &= same_tool && self.call.raw_input == request.raw_input;
+        self.fell = verified;
+        self.verified_fell = verified;
+        self.call.mcp_tool.clone_from(&request.mcp_tool);
         self.call.title.clone_from(&request.title);
         self.call.kind = request.kind;
         self.call.raw_input.clone_from(&request.raw_input);
+        self.refresh_input_preview();
+    }
+
+    fn refresh_input_preview(&mut self) {
+        self.input_preview = self
+            .call
+            .raw_input
+            .as_ref()
+            .map(|raw| json_preview(raw, OUTPUT_PREVIEW_BYTES, true));
     }
 
     fn refresh_output_preview(&mut self) {
@@ -138,7 +154,7 @@ impl ToolLine {
             .raw_output
             .as_ref()
             .filter(|_| self.call.content.is_empty())
-            .map(json_output_preview);
+            .map(|raw| json_preview(raw, OUTPUT_PREVIEW_BYTES, true));
     }
 }
 
@@ -256,6 +272,8 @@ pub enum Item {
 pub enum Follow {
     /// Answer a `fell` permission request: allow once.
     AllowFell(PermissionId, fell_agent::OptionId),
+    /// Two permission requests for the same call disagree about the command.
+    CancelPermission(PermissionId),
     /// A queued message can go now.
     SendQueue,
     /// A card is waiting while the window isn't focused.
@@ -491,7 +509,7 @@ impl Session {
             HostEvent::ThoughtChunk { turn, text } => self.append_thought(turn, &text, now),
             HostEvent::ToolCall(call) => {
                 self.end_thought(now);
-                self.add_tool(call);
+                self.add_tool(call, false);
             }
             HostEvent::ToolCallUpdate(delta) => self.update_tool(delta),
             HostEvent::Plan(mut entries) => {
@@ -514,20 +532,23 @@ impl Session {
                 mut tool_call,
                 mut options,
             } => {
-                if self.is_verified_fell(&tool_call)
+                sanitize_tool_text(&mut tool_call);
+                let Some(verified) = self.pin_permission(&tool_call) else {
+                    self.push_notice(Notice::Error(
+                        "Cancelled a conflicting permission request".into(),
+                    ));
+                    return vec![Follow::CancelPermission(id)];
+                };
+                if verified
                     && let Some(allow) = options
                         .iter()
                         .find(|option| option.kind == PermissionKind::AllowOnce)
                 {
                     // Fell's own tool: fell-mcp enforces the scopes and can't
                     // send. The call shows as a tool line, not a card.
+                    self.add_tool(tool_call, true);
                     follow.push(Follow::AllowFell(id, allow.id.clone()));
-                    self.add_tool(tool_call);
                 } else {
-                    sanitize_tool_text(&mut tool_call);
-                    if let Some(line) = self.tool_mut(&tool_call.id) {
-                        line.bind_permission(&tool_call);
-                    }
                     for option in &mut options {
                         option.name = display_safe(&option.name, false);
                     }
@@ -668,7 +689,7 @@ impl Session {
         }
     }
 
-    fn add_tool(&mut self, mut call: ToolCallInfo) {
+    fn add_tool(&mut self, mut call: ToolCallInfo, permission_bound: bool) {
         // A harness may announce a call and then ask permission for it; the
         // second sighting updates the transcript without changing its identity.
         if let Some(line) = self.tool_mut(&call.id) {
@@ -680,12 +701,14 @@ impl Session {
                 call.raw_input = line.call.raw_input.take();
             }
             line.call = call;
+            line.refresh_input_preview();
             line.refresh_output_preview();
             return;
         }
         let mut line = self.new_tool_line(call);
-        if let Some(request) = self.permission_call(&line.call.id) {
-            line.bind_permission(request);
+        line.permission_bound = permission_bound;
+        if !permission_bound && let Some(request) = self.permission_call(&line.call.id) {
+            line.bind_permission(request, self.is_verified_fell(request));
         }
         self.append_tool(line);
     }
@@ -753,6 +776,25 @@ impl Session {
         })
     }
 
+    fn pin_permission(&mut self, request: &ToolCallInfo) -> Option<bool> {
+        let verified = self.is_verified_fell(request);
+        if let Some(line) = self.tool_mut(&request.id) {
+            let matches = same_permission_command(&line.call, request);
+            if line.permission_bound {
+                return matches.then_some(line.verified_fell && verified);
+            }
+            // An existing verified row must not switch Open to a new target.
+            // Show the actual request as a card if it conflicts with that row.
+            let verified = verified && (!line.verified_fell || matches);
+            line.bind_permission(request, verified);
+            return Some(verified);
+        }
+        if let Some(previous) = self.permission_call(&request.id) {
+            return same_permission_command(previous, request).then_some(false);
+        }
+        Some(verified)
+    }
+
     fn update_tool(&mut self, delta: ToolCallDelta) {
         if let Some(line) = self.tool_mut(&delta.id) {
             patch(line, delta);
@@ -764,15 +806,23 @@ impl Session {
         if let Some(call) = self.permission_call(&delta.id) {
             // Keep the card's request intact and show the result in the transcript.
             let mut line = self.new_tool_line(call.clone());
-            line.bind_permission(call);
+            line.permission_bound = true;
             patch(&mut line, delta);
             self.append_tool(line);
         }
     }
 }
 
+fn same_permission_command(left: &ToolCallInfo, right: &ToolCallInfo) -> bool {
+    left.title == right.title
+        && left.kind == right.kind
+        && left.raw_input == right.raw_input
+        && left.mcp_tool == right.mcp_tool
+}
+
 fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
     let request_pinned = line.request_pinned();
+    let input_changed = !request_pinned && delta.raw_input.is_some();
     let output_changed = delta.raw_output.is_some() || delta.content.is_some();
     let call = &mut line.call;
     if !request_pinned {
@@ -795,24 +845,34 @@ fn patch(line: &mut ToolLine, delta: ToolCallDelta) {
     if let Some(content) = delta.content {
         call.content = display_safe(&content, true);
     }
-    call.truncated |= delta.truncated;
+    if output_changed {
+        call.truncated = delta.truncated;
+    } else {
+        call.truncated |= delta.truncated;
+    }
     cap_output(call);
+    if input_changed {
+        line.refresh_input_preview();
+    }
     if output_changed {
         line.refresh_output_preview();
     }
 }
 
-fn json_output_preview(raw: &serde_json::Value) -> (String, bool) {
+pub(crate) fn json_preview(raw: &serde_json::Value, limit: usize, pretty: bool) -> (String, bool) {
     use std::io::{self, Write};
 
-    struct Preview(Vec<u8>);
+    struct Preview {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
     impl Write for Preview {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let len = bytes.len().min(OUTPUT_PREVIEW_BYTES - self.0.len());
+            let len = bytes.len().min(self.limit - self.bytes.len());
             if len == 0 && !bytes.is_empty() {
                 return Err(io::ErrorKind::FileTooLarge.into());
             }
-            self.0.extend_from_slice(&bytes[..len]);
+            self.bytes.extend_from_slice(&bytes[..len]);
             Ok(len)
         }
 
@@ -820,12 +880,19 @@ fn json_output_preview(raw: &serde_json::Value) -> (String, bool) {
             Ok(())
         }
     }
-    let mut preview = Preview(Vec::new());
-    let truncated = serde_json::to_writer_pretty(&mut preview, raw).is_err();
-    let text = std::str::from_utf8(&preview.0).unwrap_or_else(|err| {
-        std::str::from_utf8(&preview.0[..err.valid_up_to()]).expect("valid UTF-8 prefix")
+    let mut preview = Preview {
+        bytes: Vec::new(),
+        limit,
+    };
+    let result = if pretty {
+        serde_json::to_writer_pretty(&mut preview, raw)
+    } else {
+        serde_json::to_writer(&mut preview, raw)
+    };
+    let text = std::str::from_utf8(&preview.bytes).unwrap_or_else(|err| {
+        std::str::from_utf8(&preview.bytes[..err.valid_up_to()]).expect("valid UTF-8 prefix")
     });
-    (display_safe(text, true), truncated)
+    (display_safe(text, true), result.is_err())
 }
 
 fn sanitize_tool_text(call: &mut ToolCallInfo) {
@@ -1048,12 +1115,12 @@ mod tests {
         let line = session.tool_mut("tool").unwrap();
         assert!(line.output().contains("\"result\": \"é"));
         assert!(line.output().len() <= OUTPUT_PREVIEW_BYTES);
-        assert!(line.output_truncated());
+        assert!(line.details_truncated());
 
         session.apply(update(serde_json::json!({"result": "done"})), now);
         let line = session.tool_mut("tool").unwrap();
         assert!(line.output().contains("done"));
-        assert!(!line.output_truncated());
+        assert!(!line.details_truncated());
     }
 
     #[test]
@@ -1168,6 +1235,51 @@ mod tests {
         );
         assert_eq!(follow, [Follow::Notify]);
         assert!(session.waiting());
+    }
+
+    #[test]
+    fn a_verified_permission_binds_arguments_before_any_automatic_answer() {
+        for already_verified in [false, true] {
+            let (mut session, now) = session(fell_tools);
+            let mut request = call("1", "get_draft");
+            request.raw_input = Some(serde_json::json!({"draft_id": "approved"}));
+            let mut announced = request.clone();
+            announced.raw_input = Some(serde_json::json!({"draft_id": "other"}));
+            if !already_verified {
+                announced.mcp_tool = None;
+            }
+            session.apply(HostEvent::ToolCall(announced.clone()), now);
+            let follow = session.apply(
+                HostEvent::Permission {
+                    id: PermissionId(1),
+                    tool_call: request,
+                    options: allow(),
+                },
+                now,
+            );
+            if already_verified {
+                assert_eq!(follow, [Follow::Notify]);
+            } else {
+                assert_eq!(
+                    follow,
+                    [Follow::AllowFell(PermissionId(1), OptionId("once".into()))]
+                );
+            }
+            session.apply(HostEvent::ToolCall(announced.clone()), now);
+            let row = session.tool_mut("1").unwrap();
+            assert_eq!(row.call.raw_input.as_ref().unwrap()["draft_id"], "approved");
+            assert_eq!(row.verified_fell, !already_verified);
+
+            let conflict = session.apply(
+                HostEvent::Permission {
+                    id: PermissionId(2),
+                    tool_call: announced,
+                    options: allow(),
+                },
+                now,
+            );
+            assert_eq!(conflict, [Follow::CancelPermission(PermissionId(2))]);
+        }
     }
 
     #[test]
@@ -1293,5 +1405,22 @@ mod tests {
         }
         check(&session.tool_mut("tool").unwrap().call);
         card(&session);
+        session.apply(
+            HostEvent::ToolCallUpdate(ToolCallDelta {
+                id: "tool".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolStatus::Completed),
+                raw_input: None,
+                raw_output: None,
+                content: Some("Complete".into()),
+                truncated: false,
+                mcp_tool: None,
+            }),
+            now,
+        );
+        let line = session.tool_mut("tool").unwrap();
+        assert_eq!(line.output(), "Complete");
+        assert!(!line.details_truncated());
     }
 }

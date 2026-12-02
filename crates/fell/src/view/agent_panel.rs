@@ -1168,6 +1168,11 @@ impl Inbox {
                         host.answer_permission(id, Some(option));
                     }
                 }
+                Follow::CancelPermission(id) => {
+                    if let Some(host) = self.agent.hosts.get_mut(account) {
+                        host.answer_permission(id, None);
+                    }
+                }
                 Follow::SendQueue => {
                     if self.session.agent_panel.account == account
                         && let Some(Effect::Send { text, chips }) =
@@ -2316,17 +2321,7 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
         )
         .when(group.expanded, |line| {
             line.children(group.calls.iter().map(|line| {
-                let call = &line.call;
-                let input = call
-                    .raw_input
-                    .as_ref()
-                    .map(|input| {
-                        display_safe(
-                            &serde_json::to_string_pretty(input).unwrap_or_default(),
-                            true,
-                        )
-                    })
-                    .unwrap_or_default();
+                let input = line.input_preview();
                 let output = line.output();
                 div()
                     .pl(px(18.))
@@ -2334,11 +2329,11 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                     .text_size(px(theme.mono_px))
                     .font_family_opt(theme.mono_family.clone())
                     .text_color(rgb(theme.dimmed))
-                    .child(input)
+                    .child(input.to_owned())
                     .when(!output.is_empty(), |out| {
                         out.child(div().pt(px(4.)).child(output.to_owned()))
                     })
-                    .when(line.output_truncated(), |out| {
+                    .when(line.details_truncated(), |out| {
                         out.child(div().pt(px(2.)).child("Cut short"))
                     })
             }))
@@ -2382,7 +2377,8 @@ fn detail(call: &ToolCallInfo) -> Option<String> {
     ["query", "subject", "label", "folder"]
         .iter()
         .find_map(|key| input.get(*key).and_then(|value| value.as_str()))
-        .map(|value| display_safe(value, false).chars().take(120).collect())
+        .map(|value| display_safe(short_prefix(value, 120), false))
+        .filter(|value| !value.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2597,19 +2593,32 @@ fn fit(theme: &Theme, text: &str, room: f32) -> String {
 /// when the harness gives one, else its JSON.
 fn input_line(call: &ToolCallInfo) -> Option<String> {
     let input = call.raw_input.as_ref()?;
-    let text = ["command", "cmd", "path", "file_path", "url"]
+    let field = ["command", "cmd", "path", "file_path", "url"]
         .iter()
-        .find_map(|key| input.get(*key))
-        .map(|value| match value {
-            serde_json::Value::String(text) => text.clone(),
-            other => other.to_string(),
-        })
-        .unwrap_or_else(|| input.to_string());
-    let text: String = display_safe(&text.replace('\n', "\\n"), false)
-        .chars()
-        .take(300)
-        .collect();
-    (!text.is_empty() && text != call.title).then_some(text)
+        .find_map(|key| input.get(*key));
+    let preview;
+    let (text, cut) = if let Some(text) = field.and_then(serde_json::Value::as_str) {
+        (text, false)
+    } else {
+        let (json, cut) =
+            agent_panel::session::json_preview(field.unwrap_or(input), 300 * 4, false);
+        preview = json;
+        (preview.as_str(), cut)
+    };
+    let prefix = short_prefix(text, 300);
+    let safe = display_safe(&prefix.replace('\n', "\\n"), false);
+    if cut || prefix.len() < text.len() || short_prefix(&safe, 300).len() < safe.len() {
+        let mut shown = short_prefix(&safe, 299).to_owned();
+        shown.push('…');
+        return Some(shown);
+    }
+    (!safe.is_empty() && safe != call.title).then_some(safe)
+}
+
+fn short_prefix(text: &str, chars: usize) -> &str {
+    text.char_indices()
+        .nth(chars)
+        .map_or(text, |(end, _)| &text[..end])
 }
 
 fn kind_word(kind: ToolKind) -> &'static str {
@@ -3652,6 +3661,22 @@ mod tests {
             }),
             truncated: false,
         }
+    }
+
+    #[test]
+    fn inline_tool_argument_previews_cap_the_source_prefix() {
+        let mut tool = call("example", "execute");
+        let beyond_prefix = format!("{}outside the preview", "\u{202e}".repeat(300));
+        tool.raw_input =
+            Some(serde_json::json!({"query": beyond_prefix, "command": beyond_prefix}));
+        assert_eq!(detail(&tool), None);
+        assert_eq!(input_line(&tool).as_deref(), Some("…"));
+
+        tool.raw_input = Some(serde_json::json!({"command": ["é".repeat(1600)]}));
+        let preview = input_line(&tool).unwrap();
+        assert_eq!(preview.chars().count(), 300);
+        assert!(preview.starts_with("[\"é"));
+        assert!(preview.ends_with('…'));
     }
 
     #[test]
