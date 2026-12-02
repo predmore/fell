@@ -8,7 +8,7 @@ use crate::{AccountId, BodyState, Error, FolderRole, MessageId, Result, Store, T
 pub const DEFAULT_CONTEXT_TOKENS: usize = 12_000;
 pub const MAX_CONTEXT_TOKENS: usize = 32_000;
 const MAX_CONTEXT_ITEMS: usize = 64;
-const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_PLAIN_INPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContextOptions {
@@ -178,7 +178,7 @@ impl<'a> ContextBuilder<'a> {
         let mut rows = statement.query(params![
             account.as_str(),
             thread.as_str(),
-            MAX_INPUT_BYTES as i64,
+            MAX_PLAIN_INPUT_BYTES as i64,
             MAX_CONTEXT_ITEMS as i64
         ])?;
         let mut context = AiContext::default();
@@ -196,10 +196,7 @@ impl<'a> ContextBuilder<'a> {
                 None
             };
             let (body, is_html, mut truncated) = match html {
-                Some(html) => {
-                    let truncated = html.len() > MAX_INPUT_BYTES;
-                    (html, true, truncated)
-                }
+                Some(html) => (html, true, false),
                 None => (row.get::<_, String>(4)?, false, row.get::<_, bool>(5)?),
             };
             let body_state = if body.is_empty() {
@@ -207,10 +204,13 @@ impl<'a> ContextBuilder<'a> {
             } else {
                 BodyState::Stored
             };
-            let body = &body[..body.floor_char_boundary(MAX_INPUT_BYTES)];
             let paragraphs = if is_html {
-                fell_render::authored_html_paragraphs(body, &subject)
+                // Stored parts already have a decompressed size limit. Parse
+                // the whole part so a long stylesheet or quote cannot hide
+                // a short, complete reply from the budget.
+                fell_render::authored_html_paragraphs(&body, &subject)
             } else {
+                let body = &body[..body.floor_char_boundary(MAX_PLAIN_INPUT_BYTES)];
                 fell_render::authored_paragraphs(body, &subject)
             };
             let newest = context.items.is_empty();
@@ -301,6 +301,23 @@ mod tests {
                 )
                 .unwrap()
         }
+
+        fn store_html(&self, id: &str, html: String) {
+            use crate::store::bodies::{StoredParts, Write, write};
+
+            let parts = crate::MessageParts {
+                html: Some(html),
+                ..crate::MessageParts::default()
+            };
+            write(
+                &self.store.conn,
+                &self.account,
+                id,
+                &StoredParts::new(&parts),
+                Write::Replace,
+            )
+            .unwrap();
+        }
     }
 
     #[test]
@@ -353,7 +370,7 @@ mod tests {
 
     #[test]
     fn stored_html_and_mail_state_are_preserved_in_context() {
-        use crate::store::bodies::{StoredParts, Write, mark_withheld, write};
+        use crate::store::bodies::mark_withheld;
 
         let fixture = Fixture::new();
         let conn = &fixture.store.conn;
@@ -362,22 +379,12 @@ mod tests {
             1,
             "Thanks! On Monday, Ada wrote: Lunch?",
         );
-        let parts = crate::MessageParts {
-            html: Some(
-                "Thanks!<br><div class=\"gmail_quote\">On Monday, Ada wrote:\
-                 <blockquote>Lunch?</blockquote></div>"
-                    .into(),
-            ),
-            ..crate::MessageParts::default()
-        };
-        write(
-            conn,
-            &fixture.account,
+        fixture.store_html(
             "html@example.test",
-            &StoredParts::new(&parts),
-            Write::Replace,
-        )
-        .unwrap();
+            "Thanks!<br><div class=\"gmail_quote\">On Monday, Ada wrote:\
+             <blockquote>Lunch?</blockquote></div>"
+                .into(),
+        );
         fixture.insert("missing@example.test", 2, "");
         conn.execute(
             "UPDATE messages SET body_text = NULL, folders = 'Drafts'
@@ -391,5 +398,23 @@ mod tests {
         assert_eq!(context.items[0].body_state, BodyState::TooLarge);
         assert!(context.items[0].draft);
         assert_eq!(context.items[1].text, "Thanks!");
+    }
+
+    #[test]
+    fn html_styles_and_quotes_do_not_consume_the_body_budget() {
+        let fixture = Fixture::new();
+        fixture.insert("html@example.test", 1, "Thanks!");
+        fixture.store_html(
+            "html@example.test",
+            format!(
+                "<html><head><style>/* {} */</style></head><body>+                 <p>Thanks!</p><blockquote>{}</blockquote></body></html>",
+                "x".repeat(MAX_PLAIN_INPUT_BYTES),
+                "Old reply ".repeat(MAX_PLAIN_INPUT_BYTES / 10),
+            ),
+        );
+        let context = fixture.build("Thanks!".len());
+        assert_eq!(context.items[0].text, "Thanks!");
+        assert!(!context.items[0].truncated);
+        assert_eq!(context.omitted.truncated, 0);
     }
 }
