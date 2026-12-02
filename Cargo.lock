@@ -2166,6 +2166,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fell-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fell-confirm"
 version = "0.1.0"
 

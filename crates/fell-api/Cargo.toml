@@ -1,0 +1,17 @@
+[package]
+name = "fell-api"
+description = "Typed service contract shared by Fell clients and hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

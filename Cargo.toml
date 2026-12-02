@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/fell-core",
     "crates/fell-agent",
+    "crates/fell-api",
     "crates/fell-render",
     "crates/fell",
     "crates/fell-mcp",
