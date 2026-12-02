@@ -1,5 +1,49 @@
 //! Shared AI feature and harness metadata.
 
+use crate::{MessageId, ThreadId};
+
+/// An account-scoped target resolved from a key in the task's input context.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SummaryCitation {
+    pub message_id: MessageId,
+    pub thread_id: ThreadId,
+}
+
+/// Model-generated text with its resolved citations. An empty citation list
+/// means the text is uncited.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CitedSummaryText {
+    pub text: String,
+    pub citations: Vec<SummaryCitation>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SummaryActionItem {
+    pub text: String,
+    /// A model's guess from the mail. `None` means the owner is unclear.
+    pub owner_guess: Option<String>,
+}
+
+/// AI-generated, untrusted text. Keep it out of diagnostic output.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ThreadSummary {
+    pub headline: String,
+    pub bullets: Vec<CitedSummaryText>,
+    pub open_questions: Vec<String>,
+    pub action_items: Vec<SummaryActionItem>,
+    pub background: Option<CitedSummaryText>,
+}
+
+impl std::fmt::Debug for ThreadSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThreadSummary").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "serde",

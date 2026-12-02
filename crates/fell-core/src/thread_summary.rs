@@ -1,0 +1,245 @@
+//! Local cache for AI-generated thread summaries.
+
+use fell_api::ai::{ThreadSummary, valid_harness_id};
+use rusqlite::{OptionalExtension, params};
+
+use crate::{AccountId, Error, Result, Store, ThreadId};
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS ai_thread_summaries (
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    context_hash BLOB NOT NULL CHECK (length(context_hash) = 32),
+    harness_id TEXT NOT NULL,
+    generated_unix INTEGER NOT NULL,
+    summary_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, thread_id)
+);";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedThreadSummary {
+    pub context_hash: [u8; 32],
+    pub harness_id: String,
+    pub generated_unix: i64,
+    pub summary: ThreadSummary,
+}
+
+impl CachedThreadSummary {
+    /// Compare with a fresh context. The saved text and citation targets stay
+    /// available even when the context has changed.
+    pub fn is_stale(&self, current_context_hash: [u8; 32]) -> bool {
+        self.context_hash != current_context_hash
+    }
+}
+
+impl Store {
+    pub fn cached_thread_summary(
+        &self,
+        account: &AccountId,
+        thread: &ThreadId,
+    ) -> Result<Option<CachedThreadSummary>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT context_hash, harness_id, generated_unix, summary_json
+                 FROM ai_thread_summaries WHERE account_id = ?1 AND thread_id = ?2",
+                params![account.as_str(), thread.as_str()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((context_hash, harness_id, generated_unix, json)) = row else {
+            return Ok(None);
+        };
+        let summary = serde_json::from_str(&json)
+            .map_err(|_| Error::Invalid("Saved thread summary is invalid".into()))?;
+        Ok(Some(CachedThreadSummary {
+            context_hash,
+            harness_id,
+            generated_unix,
+            summary,
+        }))
+    }
+
+    /// Store one complete, validated summary with the hash and citations of
+    /// the context used to generate it.
+    pub fn set_thread_summary(
+        &self,
+        account: &AccountId,
+        thread: &ThreadId,
+        row: &CachedThreadSummary,
+    ) -> Result<()> {
+        if !valid_harness_id(&row.harness_id) {
+            return Err(Error::Invalid("Invalid summary harness ID".into()));
+        }
+        let summary_json = serde_json::to_string(&row.summary)
+            .map_err(|_| Error::Invalid("Could not store thread summary".into()))?;
+        let saved = self.conn.execute(
+            "INSERT INTO ai_thread_summaries
+                 (account_id, thread_id, context_hash, harness_id, generated_unix, summary_json)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (
+                 SELECT 1 FROM messages WHERE account_id = ?1 AND thread_id = ?2
+             )
+             ON CONFLICT(account_id, thread_id) DO UPDATE SET
+                 context_hash = excluded.context_hash, harness_id = excluded.harness_id,
+                 generated_unix = excluded.generated_unix, summary_json = excluded.summary_json",
+            params![
+                account.as_str(),
+                thread.as_str(),
+                row.context_hash.as_slice(),
+                row.harness_id,
+                row.generated_unix,
+                summary_json,
+            ],
+        )?;
+        if saved == 0 {
+            return Err(Error::UnknownThread);
+        }
+        self.seal_private_files()
+    }
+
+    /// Delete this feature's derived data for one account.
+    pub fn purge_thread_summaries(&self, account: &AccountId) -> Result<usize> {
+        let deleted = self.conn.execute(
+            "DELETE FROM ai_thread_summaries WHERE account_id = ?1",
+            [account.as_str()],
+        )?;
+        self.seal_private_files()?;
+        Ok(deleted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Account, BackendKind};
+    use fell_api::ai::{CitedSummaryText, SummaryActionItem, SummaryCitation};
+
+    fn account(id: &str) -> Account {
+        Account {
+            id: AccountId(id.into()),
+            display_name: id.into(),
+            email: format!("{id}@example.test"),
+            backend_kind: BackendKind::Bridge,
+        }
+    }
+
+    fn seed_thread(store: &Store, account: &AccountId, thread: &ThreadId) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (account_id, message_id, remote_id, thread_id,
+                    references_header, from_email, subject, date_unix, snippet)
+                 VALUES (?1, 'message', 'remote', ?2, '', 'ada@example.test', 'Lunch', 0, '')",
+                params![account.as_str(), thread.as_str()],
+            )
+            .unwrap();
+    }
+
+    fn example() -> CachedThreadSummary {
+        CachedThreadSummary {
+            context_hash: [7; 32],
+            harness_id: "goose".into(),
+            generated_unix: 123,
+            summary: ThreadSummary {
+                headline: "Lunch plans".into(),
+                bullets: vec![CitedSummaryText {
+                    text: "Ada suggested Tuesday.".into(),
+                    citations: vec![SummaryCitation {
+                        message_id: fell_api::MessageId::new("message"),
+                        thread_id: fell_api::ThreadId::new("thread"),
+                    }],
+                }],
+                open_questions: vec!["Where to meet?".into()],
+                action_items: vec![SummaryActionItem {
+                    text: "Choose a place".into(),
+                    owner_guess: None,
+                }],
+                background: None,
+            },
+        }
+    }
+
+    #[test]
+    fn opening_an_older_store_adds_the_cache_and_persists_cited_summaries() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("mail.db");
+        let account = account("work");
+        let thread = ThreadId("thread".into());
+        {
+            let store = Store::open(&db).unwrap();
+            store.upsert_account(&account).unwrap();
+            seed_thread(&store, &account.id, &thread);
+            store
+                .conn
+                .execute("DROP TABLE ai_thread_summaries", [])
+                .unwrap();
+        }
+        let saved = example();
+        {
+            let store = Store::open(&db).unwrap();
+            assert_eq!(
+                store.cached_thread_summary(&account.id, &thread).unwrap(),
+                None
+            );
+            store
+                .set_thread_summary(&account.id, &thread, &saved)
+                .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let read = store
+            .cached_thread_summary(&account.id, &thread)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, saved);
+        assert!(!read.is_stale(saved.context_hash));
+        assert!(read.is_stale([8; 32]));
+        assert!(!format!("{read:?}").contains("Lunch"));
+    }
+
+    #[test]
+    fn writes_and_purge_are_scoped_to_the_account_and_preserve_mail() {
+        let store = Store::open_in_memory().unwrap();
+        let work = account("work");
+        let personal = account("personal");
+        let thread = ThreadId("thread".into());
+        store.upsert_account(&work).unwrap();
+        store.testing_seed_legacy_account(&personal).unwrap();
+        seed_thread(&store, &work.id, &thread);
+        let saved = example();
+        assert!(matches!(
+            store.set_thread_summary(&personal.id, &thread, &saved),
+            Err(Error::UnknownThread)
+        ));
+        store.set_thread_summary(&work.id, &thread, &saved).unwrap();
+        assert_eq!(
+            store.cached_thread_summary(&personal.id, &thread).unwrap(),
+            None
+        );
+        seed_thread(&store, &personal.id, &thread);
+        let mut replacement = saved.clone();
+        replacement.context_hash = [8; 32];
+        store
+            .set_thread_summary(&personal.id, &thread, &saved)
+            .unwrap();
+        store
+            .set_thread_summary(&personal.id, &thread, &replacement)
+            .unwrap();
+        assert_eq!(store.purge_thread_summaries(&work.id).unwrap(), 1);
+        assert_eq!(
+            store.cached_thread_summary(&work.id, &thread).unwrap(),
+            None
+        );
+        assert!(store.has_thread(&work.id, &thread).unwrap());
+        assert_eq!(
+            store.cached_thread_summary(&personal.id, &thread).unwrap(),
+            Some(replacement)
+        );
+    }
+}
