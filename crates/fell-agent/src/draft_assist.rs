@@ -156,32 +156,47 @@ impl DraftAssistOutput {
         if body.len() > MAX_TEXT_BYTES {
             return Err(AiError::InvalidOutput);
         }
+        let mut has_visible_text = false;
         body.retain(|ch| match ch {
-            // Keep the join controls used to shape text and emoji.
-            '\n' | '\t' | '\u{200c}' | '\u{200d}' => true,
+            '\n' | '\t' => true,
+            // These characters shape adjacent text or emoji.
+            '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
+            | '\u{200c}'
+            | '\u{200d}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}' => true,
+            // Compose derives direction from the text and its layout.
+            '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => false,
             // Unicode Default_Ignorable_Code_Point, including tag characters
             // that can carry text invisible in the editor.
             '\u{00ad}'
             | '\u{034f}'
-            | '\u{061c}'
             | '\u{115f}'..='\u{1160}'
             | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
+            | '\u{180e}'
             | '\u{200b}'
-            | '\u{200e}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
+            | '\u{2060}'..='\u{2065}'
+            | '\u{206a}'..='\u{206f}'
             | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff0}'..='\u{fff8}'
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}' => false,
-            _ => !ch.is_control(),
+            | '\u{e0000}'..='\u{e00ff}'
+            | '\u{e01f0}'..='\u{e0fff}' => false,
+            _ if ch.is_control() => false,
+            _ => {
+                // The Braille blank has no dots and isn't Unicode whitespace.
+                has_visible_text |= !ch.is_whitespace() && ch != '\u{2800}';
+                true
+            }
         });
-        if body.trim().is_empty() {
+        if !has_visible_text {
             return Err(AiError::InvalidOutput);
         }
         Ok(Self(body))
@@ -267,9 +282,6 @@ mod tests {
         let runner = ScriptedRunner::new([
             ScriptedResponse::json(json!({"body":at_limit})),
             ScriptedResponse::json(json!({"body":"Looks good\n\u{202e}Thanks\0"})),
-            ScriptedResponse::json(json!({
-                "body": "Thanks\u{200b}\u{2060}\u{feff}\u{e0041}\u{e0042}\nمی\u{200c}روم 👩\u{200d}💻"
-            })),
             ScriptedResponse::json(json!({"body":"Looks good","bcc":["hidden@example.test"]})),
             ScriptedResponse::json(json!({"body":"Looks good","attachments":["private.pdf"]})),
             ScriptedResponse::json(json!({"body":"Looks good","op":"request_send"})),
@@ -287,8 +299,6 @@ mod tests {
         assert_eq!(good.into_body(), at_limit);
         let good = DraftAssistOutput::parse(runner.run(task.clone()).unwrap()).unwrap();
         assert_eq!(good.into_body(), "Looks good\nThanks");
-        let good = DraftAssistOutput::parse(runner.run(task.clone()).unwrap()).unwrap();
-        assert_eq!(good.into_body(), "Thanks\nمی\u{200c}روم 👩\u{200d}💻");
         for _ in 0..6 {
             assert_eq!(
                 runner
@@ -298,5 +308,25 @@ mod tests {
                 Some(AiError::InvalidOutput)
             );
         }
+    }
+
+    #[test]
+    fn scripted_answers_preserve_shaping_and_require_visible_text() {
+        let shaped = "می\u{200c}روم ❤\u{fe0f}\u{200d}🔥 1\u{fe0f}\u{20e3} 葛\u{e0100}";
+        let runner = ScriptedRunner::new([
+            ScriptedResponse::json(json!({
+                "body": format!("Thanks\u{200b}\u{2060}\u{feff}\u{e0041}\u{e0042}\n\u{2067}{shaped}\u{2069}")
+            })),
+            ScriptedResponse::json(json!({
+                "body": " \u{200b}\u{200c}\u{200d}\u{2800}\u{fe0f}\u{e0100}\n"
+            })),
+        ]);
+        let task = spec(DraftAssistTask::Continue { text: "Hi" });
+        let good = DraftAssistOutput::parse(runner.run(task.clone()).unwrap()).unwrap();
+        assert_eq!(good.into_body(), format!("Thanks\n{shaped}"));
+        assert_eq!(
+            runner.run(task).and_then(DraftAssistOutput::parse).err(),
+            Some(AiError::InvalidOutput)
+        );
     }
 }
