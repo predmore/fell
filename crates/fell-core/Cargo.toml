@@ -30,6 +30,7 @@ fs4 = { version = "0.13", default-features = false, features = ["sync"] }
 miniz_oxide = "0.8.9"
 mail-parser = { version = "1.0.1", default-features = false, features = ["full_encoding"] }
 rusqlite.workspace = true
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 sha2 = { version = "0.10.9", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

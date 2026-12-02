@@ -33,7 +33,10 @@ use crate::store::views;
 use crate::threading::ThreadId;
 use crate::{Error, Result};
 
+mod plan;
 pub(crate) mod semantic;
+
+pub use plan::{Operator, QueryPlan};
 
 #[cfg(test)]
 mod hybrid_tests;
@@ -1453,82 +1456,102 @@ enum CorrectionKind {
 
 fn parse_query(input: &str) -> Result<ParsedQuery> {
     let mut parsed = ParsedQuery::default();
-    let bytes = input.as_bytes();
+    scan_query(input, |token| {
+        if let Some(key) = token.operator {
+            apply_operator(
+                &mut parsed,
+                key,
+                &token.value,
+                token.correction.start,
+                token.correction.end,
+            )
+        } else {
+            parsed.text_phrases.push(token.value.into_owned());
+            push_word_correction(&mut parsed, token.source.start, token.source.end);
+            Ok(())
+        }
+    })?;
+    Ok(parsed)
+}
+
+struct QueryToken<'a> {
+    operator: Option<&'a str>,
+    value: std::borrow::Cow<'a, str>,
+    source: std::ops::Range<usize>,
+    correction: std::ops::Range<usize>,
+}
+
+fn scan_query<'a>(
+    input: &'a str,
+    mut visit: impl FnMut(QueryToken<'a>) -> Result<()>,
+) -> Result<()> {
     let mut i = 0;
-    while i < bytes.len() {
+    while i < input.len() {
         i = input.len() - input[i..].trim_start().len();
-        if i >= bytes.len() {
+        if i == input.len() {
             break;
         }
-        if bytes[i] == b'"' {
+        let start = i;
+        if input.as_bytes()[i] == b'"' {
             let (end, phrase) = read_quoted(input, i)?;
             let phrase = phrase.trim();
             if phrase.is_empty() {
                 return Err(Error::Search("empty phrase".into()));
             }
-            parsed.text_phrases.push(phrase.to_string());
-            parsed.corrections.push(Correction {
-                start: i,
-                end,
-                kind: CorrectionKind::Words,
-            });
+            visit(QueryToken {
+                operator: None,
+                value: phrase.to_owned().into(),
+                source: start..end,
+                correction: start..end,
+            })?;
             i = end;
             continue;
         }
-        let start = i;
+
         i = input[start..]
             .find(|ch: char| ch.is_whitespace() || ch == '"')
             .map_or(input.len(), |offset| start + offset);
-        let token = &input[start..i];
-        if let Some((key, value_in_token)) = split_operator(token) {
-            if value_in_token.is_empty() && i < bytes.len() && bytes[i] == b'"' {
-                let (qend, phrase) = read_quoted(input, i)?;
-                let phrase = phrase.trim();
-                if phrase.is_empty() {
-                    return Err(Error::Search(format!("missing value for {key}:")));
-                }
-                let interior_start = i + 1;
-                let interior_end = qend - 1;
-                let correct = input.get(interior_start..interior_end) == Some(phrase);
-                apply_operator(
-                    &mut parsed,
-                    key,
-                    phrase,
-                    if correct { interior_start } else { i },
-                    if correct { interior_end } else { qend },
-                )?;
-                i = qend;
-            } else if value_in_token.trim().is_empty() {
-                return Err(Error::Search(format!("missing value for {key}:")));
-            } else {
-                let value_start = start + key.len() + 1;
-                apply_operator(&mut parsed, key, value_in_token.trim(), value_start, i)?;
-            }
-        } else {
-            parsed.text_phrases.push(token.to_string());
-            parsed.corrections.push(Correction {
-                start,
-                end: i,
-                kind: CorrectionKind::Words,
-            });
-        }
-    }
-    Ok(parsed)
-}
+        let raw = &input[start..i];
+        let Some((key, value)) = raw.split_once(':').filter(|(key, _)| {
+            plan::OPERATORS
+                .iter()
+                .any(|op| key.eq_ignore_ascii_case(op))
+        }) else {
+            visit(QueryToken {
+                operator: None,
+                value: raw.into(),
+                source: start..i,
+                correction: start..i,
+            })?;
+            continue;
+        };
 
-fn split_operator(token: &str) -> Option<(&str, &str)> {
-    let (key, value) = token.split_once(':')?;
-    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-        return None;
+        let (value, correction): (std::borrow::Cow<'_, str>, _) =
+            if value.is_empty() && input.as_bytes().get(i) == Some(&b'"') {
+                let (end, phrase) = read_quoted(input, i)?;
+                let phrase = phrase.trim();
+                let interior = i + 1..end - 1;
+                let correction = if &input[interior.clone()] == phrase {
+                    interior
+                } else {
+                    i..end
+                };
+                i = end;
+                (phrase.to_owned().into(), correction)
+            } else {
+                (value.into(), start + key.len() + 1..i)
+            };
+        if value.is_empty() {
+            return Err(Error::Search(format!("missing value for {key}:")));
+        }
+        visit(QueryToken {
+            operator: Some(key),
+            value,
+            source: start..i,
+            correction,
+        })?;
     }
-    const OPERATORS: &[&str] = &[
-        "from", "to", "subject", "in", "label", "has", "is", "before", "after",
-    ];
-    if OPERATORS.iter().any(|op| key.eq_ignore_ascii_case(op)) {
-        Some((key, value))
-    } else {
-        None
-    }
+    Ok(())
 }
 
 fn apply_operator(
