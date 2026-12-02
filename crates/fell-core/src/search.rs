@@ -1431,9 +1431,7 @@ fn parse_query(input: &str) -> Result<ParsedQuery> {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = input.len() - input[i..].trim_start().len();
         if i >= bytes.len() {
             break;
         }
@@ -1453,9 +1451,9 @@ fn parse_query(input: &str) -> Result<ParsedQuery> {
             continue;
         }
         let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'"' {
-            i += 1;
-        }
+        i = input[start..]
+            .find(|ch: char| ch.is_whitespace() || ch == '"')
+            .map_or(input.len(), |offset| start + offset);
         let token = &input[start..i];
         if let Some((key, value_in_token)) = split_operator(token) {
             if value_in_token.is_empty() && i < bytes.len() && bytes[i] == b'"' {
