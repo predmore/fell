@@ -114,6 +114,13 @@ and Off otherwise. The local adapter uses the pinned MiniLM files. Off mode
 loads no provider. The account policy must check consent before supplying
 the remote loader for a configured endpoint.
 
+The keyed storage holds passages under an account, provider kind, model,
+dimension, and revision. One message can have passages under multiple keys
+while a new index builds. Writes replace all passages for one message and
+key in a transaction and check that the subject and body still match.
+Changing either field invalidates the stored passages. Deleting a message or
+purging a key removes its passages in the same transaction.
+
 ### Hybrid search
 
 `Store::search` is hybrid when the model is installed and keyword search otherwise. It embeds the query only with the real model. The `local-hash-v1` placeholder is lexical, so with it, or with no model files at all, nothing is embedded or loaded and the results are exactly the keyword results. `Store::search_with(.., SearchOptions { semantic: false })` is keyword search with the model installed too.
