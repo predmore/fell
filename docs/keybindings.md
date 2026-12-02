@@ -187,6 +187,12 @@ Press the leader in normal mode to see these chords.
 | reject | `space a x` |
 | diagnostic log | `space ? l` |
 
+## Search completion
+
+While editing a search, type `is:`, `priority:`, or `category:` to see matching
+values. Use Up and Down to cycle through them and `Tab` to complete the
+selected value.
+
 ## Agent panel citations
 
 In a reply, `Tab` and `Shift-Tab` move through links and mail citation

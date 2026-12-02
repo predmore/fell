@@ -1403,15 +1403,22 @@ fn search_suggestions(
         CompletionField::Mailbox(field) => store
             .search_suggestions(account, field, prefix, SUGGESTION_LIMIT)
             .unwrap_or_default(),
-        CompletionField::Flag(flag) if flag.starts_with(&prefix.to_ascii_lowercase()) => {
-            vec![flag.to_owned()]
-        }
-        CompletionField::Flag(_) => Vec::new(),
+        CompletionField::Values(values) => return fixed_search_suggestions(values, prefix),
     }
     .into_iter()
     .filter(|value| !value.eq_ignore_ascii_case(prefix))
     .map(Suggestion::Value)
     .collect()
+}
+
+fn fixed_search_suggestions(values: &[&str], prefix: &str) -> Vec<Suggestion> {
+    let prefix = prefix.to_ascii_lowercase();
+    values
+        .iter()
+        .copied()
+        .filter(|&value| value.starts_with(&prefix) && value != prefix)
+        .map(|value| Suggestion::Value(value.to_owned()))
+        .collect()
 }
 
 pub(super) fn header(
@@ -2709,6 +2716,30 @@ fn old_correspondent_rows_cannot_accept_during_or_after_a_new_query() {
     view.completion_pending = false;
     assert!(!view.correspondent_rows_current(shown));
     assert!(view.correspondent_rows_current(latest));
+}
+
+#[test]
+fn triage_search_completion_uses_the_current_operator_and_prefix() {
+    for (query, expected) in [
+        ("is:", &["unread", "needs-reply"][..]),
+        ("invoice is:ne", &["needs-reply"][..]),
+        ("priority:U", &["urgent"][..]),
+        ("category:no", &["notifications"][..]),
+        ("category:finance", &[][..]),
+    ] {
+        let active = crate::model::search::completion(query, query.len()).unwrap();
+        let CompletionField::Values(values) = active.field else {
+            panic!("expected fixed operator values");
+        };
+        let actual: Vec<_> = fixed_search_suggestions(values, active.prefix)
+            .into_iter()
+            .map(|suggestion| match suggestion {
+                Suggestion::Value(value) => value,
+                Suggestion::Correspondent(_) => panic!("expected a fixed operator value"),
+            })
+            .collect();
+        assert_eq!(actual, expected, "{query}");
+    }
 }
 
 #[test]

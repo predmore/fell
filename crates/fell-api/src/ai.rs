@@ -50,3 +50,60 @@ pub fn valid_harness_id(id: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriageCategory {
+    People,
+    Work,
+    Finance,
+    Travel,
+    Orders,
+    Newsletters,
+    Notifications,
+    Other,
+}
+
+impl TriageCategory {
+    pub const ALL: [Self; 8] = [
+        Self::People,
+        Self::Work,
+        Self::Finance,
+        Self::Travel,
+        Self::Orders,
+        Self::Newsletters,
+        Self::Notifications,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::People => "people",
+            Self::Work => "work",
+            Self::Finance => "finance",
+            Self::Travel => "travel",
+            Self::Orders => "orders",
+            Self::Newsletters => "newsletters",
+            Self::Notifications => "notifications",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriagePriority {
+    Urgent,
+    Normal,
+    Low,
+}
+
+impl TriagePriority {
+    pub const ALL: [Self; 3] = [Self::Urgent, Self::Normal, Self::Low];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Urgent => "urgent",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+}
