@@ -4,6 +4,8 @@
 
 mod acp;
 pub mod ai;
+mod citations;
+pub mod draft_assist;
 mod events;
 mod fell_tool;
 mod harness;
@@ -23,6 +25,7 @@ use std::time::Duration;
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use serde_json::Value;
 
+pub use citations::{MailCitation, mail_citation_tags, offered_mail_citations};
 pub use events::HostEvents;
 pub use fell_tool::{FELL_MCP_TOOLS, fell_tool};
 pub use harness::{HarnessId, HarnessPreset, LaunchSpec};
@@ -65,6 +68,33 @@ pub struct Mode {
     pub id: ModeId,
     pub name: String,
     pub description: Option<String>,
+}
+
+impl Mode {
+    /// Recognize harness modes that advertise skipping their permission prompts.
+    pub fn skips_prompts(&self) -> bool {
+        permission_bypass(&format!("{} {}", self.id.0, self.name))
+    }
+}
+
+impl ModeId {
+    fn skips_prompts(&self, bypass_modes: &[ModeId]) -> bool {
+        permission_bypass(&self.0) || bypass_modes.contains(self)
+    }
+}
+
+fn permission_bypass(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "bypass",
+        "yolo",
+        "dangerous",
+        "full access",
+        "full-access",
+        "auto-approve",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +276,12 @@ pub enum HostError {
     Process(#[source] io::Error),
     #[error("ACP protocol: {0}")]
     Protocol(String),
+    #[error("AI task requested permission")]
+    TaskPermission,
+    #[error("AI harness skips permission prompts")]
+    TaskPermissionMode,
+    #[error("AI returned an invalid answer")]
+    TaskOutput,
 }
 
 #[derive(Debug)]
@@ -333,11 +369,49 @@ pub struct AcpHost {
     next_turn: u64,
 }
 
+#[derive(Clone, Copy)]
+enum SessionMode {
+    Panel,
+    Headless { max_output_bytes: usize },
+}
+
+struct SessionSetup {
+    rules: String,
+    supervisor: Option<SupervisorSpec>,
+    mcp: Option<McpSession>,
+}
+
+struct McpSession {
+    account: String,
+    agent_id: String,
+    command: PathBuf,
+    store: Option<PathBuf>,
+}
+
 impl AcpHost {
     /// Start a worker. Harness launch and handshake failures are reported on the event stream.
     pub fn start(
         launch: LaunchSpec,
         session: SessionSpec,
+    ) -> Result<(Self, HostEvents), HostError> {
+        let setup = SessionSetup {
+            rules: session.rules,
+            supervisor: session.supervisor,
+            mcp: Some(McpSession {
+                account: session.account,
+                agent_id: session.agent_id,
+                command: session.fell_mcp,
+                store: session.store,
+            }),
+        };
+        Self::start_session(launch, setup, SessionMode::Panel, None)
+    }
+
+    fn start_session(
+        launch: LaunchSpec,
+        setup: SessionSetup,
+        mode: SessionMode,
+        task_slot: Option<Arc<ai::TaskSlot>>,
     ) -> Result<(Self, HostEvents), HostError> {
         let (commands, command_rx) = async_mpsc::unbounded();
         let (events, event_rx) = events::channel();
@@ -348,7 +422,8 @@ impl AcpHost {
         let fell_server = format!("fell_{nonce:016x}");
         let startup_resolved = Arc::new(AtomicBool::new(false));
         let config = acp::SessionConfig {
-            spec: session,
+            setup,
+            mode,
             mcp_runtime_dir: environment
                 .get(std::ffi::OsStr::new("XDG_RUNTIME_DIR"))
                 .cloned(),
@@ -361,6 +436,8 @@ impl AcpHost {
         thread::Builder::new()
             .name("fell-agent-acp".into())
             .spawn(move || {
+                // A headless task keeps its slot until the worker finishes cleanup.
+                let _task_slot = task_slot;
                 let mut commands = acp::Commands::new(command_rx);
                 async_io::block_on(async {
                     if let Err(error) = process::run(

@@ -86,9 +86,10 @@ pub use store::context::{
     OmittedSummary,
 };
 pub use store::{
-    CidRepairBatch, CidRepairProgress, FolderPage, FolderSpan, FolderThread, ListFilter, ListKey,
-    ListSource, PartKinds, PartStamp, Participant, ReaderParts, SearchPage, Store,
-    SyncedDraftPreview, ThreadList, ThreadSummary, folder_aliases,
+    CidRepairBatch, CidRepairProgress, EmbeddingIndexKey, EmbeddingIndexStatus, EmbeddingInput,
+    FolderPage, FolderSpan, FolderThread, IndexedPassages, ListFilter, ListKey, ListSource,
+    PartKinds, PartStamp, Participant, ReaderParts, SearchPage, Store, SyncedDraftPreview,
+    ThreadList, ThreadSummary, folder_aliases,
 };
 pub use sync::{
     InboxArrival, ReaderBodyFetcher, ReplyToBackfill, ReplyToProgress, SyncReport,

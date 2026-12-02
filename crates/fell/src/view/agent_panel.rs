@@ -1794,22 +1794,24 @@ impl Inbox {
         let fixed = text_px(&label) + state.map_or(0., text_px) + 2. * BUTTON_PX + 10.;
         // A harness names its modes: one line of text, however it's sent.
         let one_line = |name: &str| name.split_whitespace().collect::<Vec<_>>().join(" ");
-        let bypass = current_mode.filter(|mode| skips_prompts(mode)).map(|mode| {
-            // The whole name, else its first word ("Bypass"), else that
-            // word shortened with an ellipsis: `+` and × always keep
-            // their room. Measured without its " ·", which shows only
-            // when the scopes fit after it (they carry that width).
-            let name = one_line(&mode.name);
-            let room = (avail - fixed).max(0.);
-            let first = name.split(' ').next().unwrap_or_default().to_owned();
-            if text_px(&name) <= room {
-                name
-            } else if text_px(&first) <= room {
-                first
-            } else {
-                fit(theme, &first, room - 12.)
-            }
-        });
+        let bypass = current_mode
+            .filter(|mode| mode.skips_prompts())
+            .map(|mode| {
+                // The whole name, else its first word ("Bypass"), else that
+                // word shortened with an ellipsis: `+` and × always keep
+                // their room. Measured without its " ·", which shows only
+                // when the scopes fit after it (they carry that width).
+                let name = one_line(&mode.name);
+                let room = (avail - fixed).max(0.);
+                let first = name.split(' ').next().unwrap_or_default().to_owned();
+                if text_px(&name) <= room {
+                    name
+                } else if text_px(&first) <= room {
+                    first
+                } else {
+                    fit(theme, &first, room - 12.)
+                }
+            });
         let fixed = fixed + bypass.as_deref().map_or(0., text_px);
         // The " ·" after a bypass marker goes with the scopes it separates.
         let dot = if bypass.is_some() { 8. } else { 0. };
@@ -2858,22 +2860,6 @@ fn state_card(
             ))
             .into_any_element(),
     )
-}
-
-/// Whether a harness mode skips its own permission prompts, so outside-Fell
-/// tools run with no card. Matched by the words harnesses use for it.
-fn skips_prompts(mode: &fell_agent::Mode) -> bool {
-    let text = format!("{} {}", mode.id.0, mode.name).to_lowercase();
-    [
-        "bypass",
-        "yolo",
-        "dangerous",
-        "full access",
-        "full-access",
-        "auto-approve",
-    ]
-    .iter()
-    .any(|word| text.contains(word))
 }
 
 /// A card's keys, one phrase to a piece, so a narrow card wraps between

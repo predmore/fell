@@ -8,7 +8,7 @@ use crate::agent_panel::Session;
 use crate::keymap::KeyId;
 use crate::theme::Theme;
 
-use super::{Inbox, PAD_PX, skips_prompts};
+use super::{Inbox, PAD_PX};
 
 const WARNING: &str = "Runs outside-Fell tools without asking";
 
@@ -25,7 +25,7 @@ impl Picker {
             .modes
             .iter()
             .position(|mode| Some(&mode.id) == session.mode.as_ref());
-        let safe = || session.modes.iter().position(|mode| !skips_prompts(mode));
+        let safe = || session.modes.iter().position(|mode| !mode.skips_prompts());
         let row = current.or_else(safe).unwrap_or_default();
         let scroll = ScrollHandle::new();
         scroll.scroll_to_item(row);
@@ -135,7 +135,7 @@ impl Inbox {
         let id = mode.id.clone();
         if session.mode.as_ref() == Some(&id) {
             self.agent.mode_picker = None;
-        } else if skips_prompts(mode) {
+        } else if mode.skips_prompts() {
             if let Some(picker) = self.agent.mode_picker.as_mut() {
                 picker.confirm = Some(id);
             }
@@ -150,7 +150,7 @@ impl Inbox {
                 .modes
                 .iter()
                 .find(|mode| mode.id == id)
-                .is_some_and(|mode| !skips_prompts(mode) || confirmed)
+                .is_some_and(|mode| !mode.skips_prompts() || confirmed)
         });
         self.agent.mode_picker = None;
         if allowed && let Some(host) = self.agent.hosts.get_mut(self.account_id.as_str()) {
@@ -233,7 +233,7 @@ impl Inbox {
         let mut rows = Vec::with_capacity(session.modes.len());
         for (row, mode) in session.modes.iter().enumerate() {
             let selected = picker.row == row;
-            let dangerous = skips_prompts(mode);
+            let dangerous = mode.skips_prompts();
             let current = session.mode.as_ref() == Some(&mode.id);
             let mark = if current { " · current" } else { "" };
             let name = one_line(&mode.name);

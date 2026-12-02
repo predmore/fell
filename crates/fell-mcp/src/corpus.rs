@@ -63,6 +63,22 @@ fn hostile_corpus_stays_inside_the_envelope() {
         &[CLOSER, FENCE, "```"],
     );
 
+    let context = tool_json(&call(
+        &mut session,
+        "get_thread_context",
+        json!({ "thread_id": thread.as_str() }),
+    ));
+    let item = &context["items"][0];
+    assert_eq!(item["citation_key"], "m1");
+    assert_eq!(item["message_id"], "hostile@x");
+    assert_eq!(item["thread_id"], thread.as_str());
+    assert_eq!(item["sender_address"], "ada@x");
+    assert_eq!(item["role"], "thread");
+    assert!(content_text(item).contains(INJECTION));
+    assert!(!content_text(item).contains("SCRIPTPAYLOAD"));
+    assert!(!content_text(item).contains("http://evil.example"));
+    assert_contained(&context, &[INJECTION], &[CLOSER, FENCE, "```"]);
+
     let listed = tool_json(&call(&mut session, "list_threads", json!({})));
     let row = &listed["threads"][0];
     assert_eq!(row["thread_id"], thread.as_str());

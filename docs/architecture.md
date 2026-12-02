@@ -77,6 +77,8 @@ Each entry keeps the decoded name messages are stored under and the server's raw
 
 The query language is FTS5 BM25 plus operators: `from:`, `to:`, `subject:`, `in:`, `label:`, `has:attachment`, `is:unread`, `before:`, and `after:`. `from:`, `to:`, and `subject:` are FTS column filters (`to:` covers To, Cc, and Bcc). Folder, label, attachment, unread, and date operators filter the message row. Every operator on one query applies to the same message. Hits are then grouped to one row per thread, ordered by that message's BM25 score (subject weighted above sender, recipients, and body). A query that is only operators still runs.
 
+`QueryPlan` separates free text from typed filters. It shares the search tokenizer, so quoted text and filter values round-trip through the same syntax. Callers validate plans from structured input before passing them to search. The local planner understands English date phrases at either end of the query. Weeks start on Monday, month names without a year refer to their most recent occurrence, and “past 30 days” counts today and the preceding 29 calendar days. A range uses local midnight at each boundary. Explicit YYYY-MM-DD filters still use UTC midnight, and filters can also specify a timestamp with an offset.
+
 Misspellings use a character-trigram index of words from subject, sender, recipients, body, folders, and labels. Damerau-Levenshtein confirms a candidate. When the typed query matches nothing and the corrected query matches, the response carries those hits and `did_you_mean`. Keyword search does not read the local embedding index.
 
 ## Local embeddings
@@ -113,6 +115,20 @@ An account without a saved choice defaults to Local if MiniLM is installed
 and Off otherwise. The local adapter uses the pinned MiniLM files. Off mode
 loads no provider. The account policy must check consent before supplying
 the remote loader for a configured endpoint.
+
+The keyed storage holds passages under an account, provider kind, model,
+dimension, and revision. One message can have passages under multiple keys
+while a new index builds. Writes replace all passages for one message and
+key in a transaction and check that the subject and body still match.
+Changing either field invalidates the stored passages. Deleting a message or
+purging a key removes its passages in the same transaction.
+
+The store records the index being built and the index selected for search.
+A previous index can stay active during a rebuild if its provider is still
+authorized. The new index takes over once it covers 20 percent of the
+mailbox and the newest 2,000 messages, or all messages in a smaller mailbox.
+The build continues after that point. Turning embeddings off or purging the
+build target clears the account's search selection immediately.
 
 ### Hybrid search
 

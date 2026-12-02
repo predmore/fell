@@ -66,7 +66,9 @@ pub(crate) async fn run(
     tail: &StderrTail,
 ) -> Result<(), HostError> {
     validate_program(&launch.program)?;
-    require_absolute("fell-mcp", &config.spec.fell_mcp)?;
+    if let Some(mcp) = &config.setup.mcp {
+        require_absolute("fell-mcp", &mcp.command)?;
+    }
     let program_dir = launch
         .program
         .parent()
@@ -82,7 +84,7 @@ pub(crate) async fn run(
         events.send(HostEvent::IgnoredEnvironment { name });
     }
 
-    let workspace = Workspace::prepare(launch.cwd.as_deref(), &config.spec.rules, &environment)
+    let workspace = Workspace::prepare(launch.cwd.as_deref(), &config.setup.rules, &environment)
         .map_err(HostError::Workspace)?;
     drop(environment);
     if !matches!(stop.try_recv(), Ok(None)) {
@@ -93,13 +95,13 @@ pub(crate) async fn run(
         &launch,
         &workspace.path,
         env,
-        config.spec.supervisor.as_ref(),
+        config.setup.supervisor.as_ref(),
     )?;
     let stdin = pipe(stdin)?;
     let stdout = pipe(process.child.stdout.take().expect("piped stdout"))?;
     let stderr = pipe(process.child.stderr.take().expect("piped stderr"))?;
 
-    let state = ConnectionState::new(events.clone());
+    let state = ConnectionState::new(events.clone(), config.mode);
     let transport_failed = Arc::new(AtomicBool::new(false));
     let status = {
         let supervise = pin!(async {

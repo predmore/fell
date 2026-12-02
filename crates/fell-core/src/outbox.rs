@@ -415,7 +415,7 @@ pub struct ReplayReport {
     pub draft_append_delayed: bool,
     /// A draft upload that had been delayed is now confirmed.
     pub draft_append_recovered: bool,
-    /// This pass confirmed an APPEND in Drafts, even if cleanup still waits.
+    /// A draft APPEND was confirmed or a conflict marker was committed.
     pub draft_copy_placed: bool,
     /// Replay applied a conflicting server value to the local store.
     pub flags_changed: bool,
@@ -467,6 +467,8 @@ pub enum DropReason {
     DraftAppendUnavailable,
     /// The previous Drafts copy could not be removed.
     DraftCleanup,
+    /// Both the Fell draft and another client's revision survived a replacement.
+    DraftConflict,
     /// The folder, or the message in it, never turned up on the server.
     NotFound,
     /// The server has no MOVE. Fell does not copy and expunge instead, so
@@ -498,6 +500,7 @@ impl DropReason {
         (Self::MoveSourceGone, "move-source-gone"),
         (Self::UnconfirmedReverse, "reverse-unconfirmed"),
         (Self::DraftCleanup, "draft-copy-kept"),
+        (Self::DraftConflict, "draft-conflict"),
         (Self::DraftAppendUnavailable, "draft-append-unavailable"),
         (Self::NotFound, "copy-not-found"),
         (Self::NoMove, "move-unavailable"),

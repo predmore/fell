@@ -14,6 +14,8 @@ Two extra permissive licenses appear only as gpui 0.2.2 transitives, so they are
 
 Both are OSI/FSF-free, not copyleft. Drop the exceptions if a newer `gpui` removes those crates.
 
+The local search date parser uses Jiff under MIT for calendar arithmetic and the system time zone.
+
 ## Local embedding model
 
 The runtime is `tract-onnx` 0.23 and its `tract-*` crates (MIT OR Apache-2.0). They are pure Rust, link no ONNX Runtime library, and download nothing at build time; `tract-linalg` assembles its bundled kernels with `cc`. The tokenizer is ours, on `unicode-normalization` and `unicode-properties` (MIT OR Apache-2.0). `fell embeddings install` uses `ureq` (MIT OR Apache-2.0) over the existing rustls/ring stack and the system trust store. It does not use `webpki-roots`, whose CDLA-Permissive-2.0 license is not on the allow list.
@@ -62,6 +64,13 @@ Fell also vendors `vendor/gpui` (gpui 0.2.2, Apache-2.0, source only) with one c
 The MCP server is MIT like the rest of the workspace. It speaks stdio only. Agent tools may search, read threads, list labels, triage, and save drafts for review. Sending mail is not an MCP capability; it always needs explicit UI confirmation (`UserSendConfirmation`). Scopes stay off until a person enables them. `fell-mcp` does not depend on `fell-confirm` and cannot mint a send token. A future network transport would have to bind to `127.0.0.1`, use a token file mode `0600`, and check `Origin`.
 
 `fell-agent` uses the Apache-2.0 `agent-client-protocol` Rust SDK for stable ACP v1 messages and dispatch. Fell owns subprocess launch and connects the SDK to the harness over stdio.
+
+AI task replies use the MIT-licensed `jsonschema` crate. Default features are off, including HTTP and file reference retrieval. Fell resolves schemas offline.
+
+Compose assistance uses the same ACP client. Its prompts and scripted test
+fixtures are part of Fell under MIT. Its output filter uses the same
+`unicode-properties` crate as local embeddings. The installed harness provides
+the model.
 
 ## WebKitGTK stays on the system
 

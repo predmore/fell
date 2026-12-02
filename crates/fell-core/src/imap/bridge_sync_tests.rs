@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use crate::backend::{BridgeBackend, ImapBackend, MailBackend};
 use crate::store::{FolderSpan, ListFilter, ListSource, Store};
-use crate::sync::sync_once;
+use crate::sync::{sync_once, sync_with_progress};
 use crate::{BackendKind, FolderRole, SearchField};
 
 use super::sync_tests::{
@@ -48,6 +48,103 @@ fn bridge_state() -> TestState {
         ),
     ];
     state
+}
+
+#[test]
+fn bridge_first_sync_reuses_wal_space_after_a_reader_releases_its_snapshot() {
+    const COUNT: u32 = 5;
+    const BUDGET: u64 = 64 * 1024 * 1024;
+    // Each body nearly fills a server fetch. The store writes the text and
+    // its FTS copy, so three bodies fit in the budget and four do not.
+    let line =
+        "An invoice was posted and can be read under the link. This is a synthetic note.\r\n";
+    let text = line.repeat((7 * 1024 * 1024 + 768 * 1024) / line.len());
+    let messages = (1..=COUNT)
+        .map(|uid| {
+            let id = format!("invoice-{uid}@x");
+            let mut raw = raw_message(&id, None, &id, "Ann <ann@x>", &id, "");
+            raw.extend_from_slice(b"\r\n");
+            raw.extend_from_slice(text.as_bytes());
+            FixtureMessage {
+                uid,
+                flags: Vec::new(),
+                modseq: 1,
+                body_form: Default::default(),
+                raw,
+            }
+        })
+        .collect();
+    drop(text);
+    let server = TestServer::spawn(TestState {
+        mailboxes: vec![mailbox("INBOX", 10, messages)],
+        ..sample_state()
+    });
+    server.use_patient_reads();
+    let acct = account("wal-budget", BackendKind::Bridge);
+    let backend = BridgeBackend {
+        account_id: acct.id.clone(),
+        imap: config(server.addr.port()),
+        ..BridgeBackend::default()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mail.db");
+    let store = Store::open_for_part_fetch(&path).unwrap();
+    let wal_path = path.with_file_name("mail.db-wal");
+    let wal_bytes = || std::fs::metadata(&wal_path).unwrap().len();
+    let reader =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let starting_rows = || {
+        reader
+            .query_row("SELECT count(*) FROM messages", [], |row| {
+                row.get::<_, u32>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(starting_rows(), 0);
+    let known = || {
+        store
+            .stored_uids(&acct.id, "INBOX", 10, (1, COUNT))
+            .unwrap()
+    };
+    let mut peak = 0;
+    let mut wrote = 0;
+    let mut progress = |_: &crate::SyncReport| {
+        peak = peak.max(wal_bytes());
+        let count = known().len();
+        if wrote == count {
+            return;
+        }
+        wrote = count;
+        match count {
+            3 => {
+                // The transient snapshot made earlier auto-checkpoints
+                // incomplete, but the next write can now reclaim space.
+                assert!(wal_bytes() > BUDGET / 2);
+                assert_eq!(starting_rows(), 0);
+                reader.execute_batch("COMMIT").unwrap();
+            }
+            4 => server.state.lock().unwrap().close_after_body_fetches = Some(1),
+            _ => {}
+        }
+    };
+    assert!(sync_with_progress(&acct, &backend, &store, &mut progress).is_err());
+    assert_eq!(known(), [2, 3, 4, 5]);
+    {
+        let mut state = server.state.lock().unwrap();
+        state.close_after_body_fetches = None;
+        state.commands.clear();
+    }
+    sync_with_progress(&acct, &backend, &store, &mut |_| {
+        peak = peak.max(wal_bytes());
+    })
+    .unwrap();
+    assert_eq!(known(), [1, 2, 3, 4, 5]);
+    let fetches = body_fetches(&server);
+    assert_eq!(fetches.len(), 1, "{fetches:?}");
+    assert!(fetches[0].contains("UID FETCH 1 ("), "{fetches:?}");
+    assert!(peak <= BUDGET, "peak WAL was {peak} bytes");
 }
 
 #[test]

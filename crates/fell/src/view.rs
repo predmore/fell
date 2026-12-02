@@ -749,6 +749,7 @@ fn write_back_notice(
 }
 
 const DRAFT_APPEND_UNAVAILABLE: &str = "This server can’t replace individual drafts";
+const DRAFT_CONFLICT: &str = "Draft conflict · both versions kept in Drafts";
 
 fn persistent_write_back_notice(
     session: &Session,
@@ -771,6 +772,7 @@ fn persistent_write_back_notice(
             }
             (OutboxKind::AppendSent, _) => "Sent · server copy unconfirmed".into(),
             (_, DropReason::DraftCleanup) => "An older draft copy may still be in Drafts".into(),
+            (_, DropReason::DraftConflict) => DRAFT_CONFLICT.into(),
             (_, DropReason::DraftAppendUnavailable) => DRAFT_APPEND_UNAVAILABLE.into(),
             (OutboxKind::AppendDraft | OutboxKind::DeleteDraft, _) => {
                 "Draft changes failed to sync".into()
@@ -854,6 +856,7 @@ fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> Str
         DropReason::UnconfirmedAppend => "Sent · server copy unconfirmed".to_string(),
         DropReason::DraftAppendUnavailable => DRAFT_APPEND_UNAVAILABLE.into(),
         DropReason::DraftCleanup => "An older draft copy remains on the server".to_string(),
+        DropReason::DraftConflict => DRAFT_CONFLICT.into(),
     }
 }
 
@@ -19644,6 +19647,7 @@ mod tests {
             owner: String::new(),
             updated_unix: 0,
             maybe_sent: false,
+            conflicted_copy: false,
             not_on_server: false,
             server_save_failed: false,
             local_server_save_failed: false,

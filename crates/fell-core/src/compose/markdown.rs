@@ -698,20 +698,68 @@ pub fn html_to_doc(html: &str) -> StyledDoc {
 }
 
 pub fn doc_to_html(doc: &StyledDoc) -> String {
+    render_html(doc, &MAIL_STYLE)
+}
+
+pub(super) fn draft_to_html(doc: &StyledDoc) -> String {
+    render_html(doc, &DRAFT_STYLE)
+}
+
+const QUOTE_LAYOUT: &str = "margin:0.6em 0;padding-left:0.8em;border-left:3px solid";
+
+struct HtmlStyle {
+    body_color: &'static str,
+    link: &'static str,
+    quote_border: &'static str,
+    quote_color: &'static str,
+    code_background: &'static str,
+    table_border: &'static str,
+    image_placeholder: &'static str,
+}
+
+const MAIL_STYLE: HtmlStyle = HtmlStyle {
+    body_color: ";color:#222",
+    link: "color:#1a56db",
+    quote_border: "#ccc",
+    quote_color: ";color:#444",
+    code_background: "background:#f6f6f6;",
+    table_border: "#ddd",
+    image_placeholder: "color:#666",
+};
+
+// A draft can become a fragment inside another client's light or dark editor.
+// Inherit its foreground and leave code on the editor's background.
+const DRAFT_STYLE: HtmlStyle = HtmlStyle {
+    body_color: "",
+    link: "color:inherit;text-decoration:underline",
+    quote_border: "currentColor",
+    quote_color: "",
+    code_background: "",
+    table_border: "currentColor",
+    image_placeholder: "color:inherit",
+};
+
+fn render_html(doc: &StyledDoc, style: &HtmlStyle) -> String {
     let mut body = String::new();
     for block in &doc.blocks {
-        body.push_str(&block_html(block));
+        body.push_str(&block_html(block, style));
     }
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>\
-body{{font-family:Georgia,'Iowan Old Style',serif;font-size:16px;line-height:1.45;color:#222}}\
+body{{font-family:Georgia,'Iowan Old Style',serif;font-size:16px;line-height:1.45{body_color}}}\
 h1,h2,h3,h4{{font-family:-apple-system,'Segoe UI',sans-serif;line-height:1.2}}\
-a{{color:#1a56db}}blockquote{{margin:0.6em 0;padding-left:0.8em;border-left:3px solid #ccc;color:#444}}\
-code,pre{{font-family:ui-monospace,Consolas,monospace}}pre{{background:#f6f6f6;padding:0.6em}}\
+a{{{link}}}blockquote{{{QUOTE_LAYOUT} {quote_border}{quote_color}}}\
+code,pre{{font-family:ui-monospace,Consolas,monospace}}pre{{{code_background}padding:0.6em}}\
 table[data-fell-quote]{{border-collapse:collapse}}\
-table[data-fell-quote] th,table[data-fell-quote] td{{border:1px solid #ddd;padding:0.25em 0.5em;text-align:start;vertical-align:top}}\
+table[data-fell-quote] th,table[data-fell-quote] td{{border:1px solid {table_border};padding:0.25em 0.5em;text-align:start;vertical-align:top}}\
 img{{max-width:100%}}\
-</style></head><body>{body}</body></html>"
+</style></head><body>{body}</body></html>",
+        body_color = style.body_color,
+        link = style.link,
+        quote_border = style.quote_border,
+        quote_color = style.quote_color,
+        code_background = style.code_background,
+        table_border = style.table_border,
     )
 }
 
@@ -1303,7 +1351,7 @@ pub fn list_marker(line: &str) -> Option<usize> {
     None
 }
 
-fn block_html(block: &Block) -> String {
+fn block_html(block: &Block, style: &HtmlStyle) -> String {
     match &block.body {
         BlockBody::Heading { level, inlines } => {
             let tag = match level {
@@ -1316,13 +1364,13 @@ fn block_html(block: &Block) -> String {
             };
             format!(
                 "<{tag} style=\"font-family:-apple-system,'Segoe UI',sans-serif;line-height:1.2\">{inner}</{tag}>",
-                inner = inlines_html(inlines)
+                inner = inlines_html(inlines, style)
             )
         }
         BlockBody::Paragraph { inlines, .. } => {
             format!(
                 "<p style=\"margin:0.4em 0\">{inner}</p>",
-                inner = inlines_html(inlines)
+                inner = inlines_html(inlines, style)
             )
         }
         BlockBody::List {
@@ -1339,7 +1387,7 @@ fn block_html(block: &Block) -> String {
             let mut html = format!("<{tag}{start} style=\"margin:0.4em 0;padding-left:1.2em\">");
             for item in items {
                 html.push_str("<li>");
-                html.push_str(&inlines_html(item));
+                html.push_str(&inlines_html(item, style));
                 html.push_str("</li>");
             }
             html.push_str("</");
@@ -1348,35 +1396,37 @@ fn block_html(block: &Block) -> String {
             html
         }
         BlockBody::Quote { blocks } => {
-            let mut html = String::from(
-                "<blockquote style=\"margin:0.6em 0;padding-left:0.8em;border-left:3px solid #ccc;color:#444\">",
+            let mut html = format!(
+                "<blockquote style=\"{QUOTE_LAYOUT} {}{}\">",
+                style.quote_border, style.quote_color,
             );
             for block in blocks {
-                html.push_str(&block_html(block));
+                html.push_str(&block_html(block, style));
             }
             html.push_str("</blockquote>");
             html
         }
         BlockBody::Code { text } => format!(
-            "<pre style=\"font-family:ui-monospace,Consolas,monospace;background:#f6f6f6;padding:0.6em\"><code>{}</code></pre>",
+            "<pre style=\"font-family:ui-monospace,Consolas,monospace;{}padding:0.6em\"><code>{}</code></pre>",
+            style.code_background,
             escape(text)
         ),
         BlockBody::Verbatim { text } => format!(
             "<div style=\"white-space:pre-wrap;overflow-wrap:break-word\">{}</div>",
             escape(text).replace('\n', "<br>")
         ),
-        BlockBody::Image { alt, src } => image_html(alt, src),
+        BlockBody::Image { alt, src } => image_html(alt, src, style),
     }
 }
 
-fn inlines_html(inlines: &[Inline]) -> String {
+fn inlines_html(inlines: &[Inline], style: &HtmlStyle) -> String {
     let mut html = String::new();
     for inline in inlines {
         html.push_str(&match inline {
             Inline::Text(text) => escape(text),
             Inline::LineBreak => "<br>".to_owned(),
-            Inline::Em(inner) => format!("<em>{}</em>", inlines_html(inner)),
-            Inline::Strong(inner) => format!("<strong>{}</strong>", inlines_html(inner)),
+            Inline::Em(inner) => format!("<em>{}</em>", inlines_html(inner, style)),
+            Inline::Strong(inner) => format!("<strong>{}</strong>", inlines_html(inner, style)),
             Inline::Code(text) => format!(
                 "<code style=\"font-family:ui-monospace,Consolas,monospace\">{}</code>",
                 escape(text)
@@ -1385,23 +1435,25 @@ fn inlines_html(inlines: &[Inline]) -> String {
                 let label = escape(text).replace('\n', "<br>");
                 if is_link_url(href) {
                     format!(
-                        "<a href=\"{}\" style=\"color:#1a56db\">{label}</a>",
+                        "<a href=\"{}\" style=\"{}\">{label}</a>",
                         escape(href),
+                        style.link,
                     )
                 } else {
                     label
                 }
             }
-            Inline::Image { alt, src } => image_html(alt, src),
+            Inline::Image { alt, src } => image_html(alt, src, style),
         });
     }
     html
 }
 
-fn image_html(alt: &str, src: &str) -> String {
+fn image_html(alt: &str, src: &str, style: &HtmlStyle) -> String {
     if !is_local_image(src) {
         return format!(
-            "<span style=\"color:#666\">{} (remote image blocked)</span>",
+            "<span style=\"{}\">{} (remote image blocked)</span>",
+            style.image_placeholder,
             escape(alt)
         );
     }

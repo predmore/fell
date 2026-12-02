@@ -63,6 +63,8 @@ pub struct DraftSummary {
     pub updated_unix: i64,
     /// A send that may have gone out. Sent drafts are not listed.
     pub maybe_sent: bool,
+    /// The Fell copy of a draft whose other revision survived on the server.
+    pub conflicted_copy: bool,
     /// A server save is late, retrying or has failed.
     pub not_on_server: bool,
     /// The save for this content failed and no retry is queued.
@@ -863,7 +865,7 @@ impl Store {
                       OR EXISTS (SELECT 1 FROM server_outbox o
                         WHERE o.account_id = d.account_id AND o.draft_id = d.id
                           AND o.kind = 'append_draft')),
-                    CASE WHEN ?4 THEN f.edit_digest END
+                    CASE WHEN ?4 THEN f.edit_digest END, d.conflicted_copy
              FROM compose_drafts d
              LEFT JOIN compose_send s ON s.account_id = d.account_id AND s.draft_id = d.id
              LEFT JOIN server_draft_failures f ON f.draft_id = d.id
@@ -899,6 +901,7 @@ impl Store {
                         updated_unix: row.get(7)?,
                         // Anything but a clean "clear" errs toward "may have been sent".
                         maybe_sent: state.is_some_and(|state| state != SEND_CLEAR),
+                        conflicted_copy: row.get(14)?,
                         not_on_server: false,
                         server_save_failed: false,
                         local_server_save_failed: false,

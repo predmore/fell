@@ -17,7 +17,7 @@ use crate::send::Draft;
 
 use super::draft_quote;
 use super::frontmatter::{DraftFields, mailbox_parts};
-use super::markdown::{doc_to_html, markdown_to_doc};
+use super::markdown::{doc_to_html, draft_to_html, markdown_to_doc};
 use super::reply::{ReplyParts, build_references};
 
 static TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -76,7 +76,11 @@ fn build_message(
         format!("{body}\n")
     };
     let doc = markdown_to_doc(&markdown);
-    let mut html = doc_to_html(&doc);
+    let mut html = if draft {
+        draft_to_html(&doc)
+    } else {
+        doc_to_html(&doc)
+    };
     let mut literal = false;
     for ((start, end), text) in doc.verbatim_blocks().collect::<Vec<_>>().into_iter().rev() {
         // Keep a line break between the block and any following Markdown.

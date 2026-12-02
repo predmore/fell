@@ -131,7 +131,7 @@ Each row has a palette entry. A harness change applies to the next session. A ru
 - No agent sends. `request_send` opens the compose editor and nothing else. That stays true in the panel, and the panel has no send action of its own for mail.
 - Scopes start off, per agent and account, and only the user turns them on, from the panel's card, the Agents overlay or `fell-mcp grant`.
 - Triage from the panel is logged and undoable like any other agent's.
-- Email content never goes into the prompt. Fell passes thread IDs, and the agent reads mail through fell-mcp's untrusted envelope.
+- The panel passes thread IDs. The agent reads the mail through fell-mcp's untrusted envelope.
 - The harness is treated as untrusted, but it isn't sandboxed: it runs as you. Fell launches it with argv and no shell, an environment built from an allowlist with none of Fell's secrets, a supervisor that kills everything it started when the session or Fell ends, bounded stderr, and no ACP file system or terminal capability. Fell rejects JSON-RPC lines over 8 MiB, caps tool details and queued events, and accepts up to eight pending permission requests per turn.
 - Agent output never loads remote images or follows links on its own.
 - The harness's own tools (shell, file edits, web fetch) run as you, on your machine, as they do in a terminal. Fell can't contain them. When the harness asks, Fell shows a permission card and leaves the decision to you. A prompt injection in an email could ask the agent to use them, which is why the harness's own permission prompts stay on. A mode that skips those prompts runs them with no card, and the header warns while one is on.
@@ -148,10 +148,44 @@ CI can't install the real harnesses, so it uses a scripted fake ACP agent (`carg
 ## AI tasks
 
 One-shot AI features share `fell-agent`'s `AiRunner` contract. A task carries
-its account and feature, instructions, mailbox IDs, an output schema, a
-deadline and a reply size limit. The caller can cancel it while it runs.
-Feature tests can use `ScriptedRunner` to supply canned replies and failures
-without starting a harness or connecting to the network.
+its account and feature, instructions, mailbox IDs, an output schema, a time
+limit and a reply size limit. The ACP runner takes an account and feature
+policy decision before launch. It starts a fresh session in a private folder
+and sends one prompt. The prompt starts with the untrusted-mail rules and
+includes the output schema. A permission request during the turn cancels the
+request and ends the task with an error. The ACP worker checks the latest mode
+reported for the session before sending the prompt. It refuses a recognized
+permission-skipping mode in either the session response or the latest startup
+update. The runner closes the session when the task finishes, times out or is
+cancelled. If the cleanup wait expires, the task returns an error and the
+worker continues cleanup.
+
+Fell starts up to two headless tasks at a time and runs one per account.
+Waiting tasks start in the order they arrive. Their time limit includes the
+wait, and they can be cancelled before launch. A running task holds its slot
+through cleanup.
+
+The runner accepts a single JSON value in the harness's answer. It checks the
+byte limit and validates against the schema before and after removing control
+characters and invisible formatting. Newlines and tabs stay in text fields.
+Schema references resolve offline. Replies stay untrusted, and errors omit
+harness text.
+Feature tests use `ScriptedRunner` for canned replies and failures. The
+headless ACP tests use the same fake harness as the agent panel.
+
+### Compose assistance
+
+Reply drafting names the thread and the message the draft replies to in the
+task's inputs. The harness reads that thread through the scoped
+`get_thread_context` tool. Rewrite and Continue need the live text, including
+unsaved typing. Fell puts the exact text for those tasks in a bounded
+`untrusted_email_content` envelope in the prompt. JSON strings escape Unicode
+line and paragraph separators so the envelope stays on one prompt line.
+
+The task returns a JSON object with one `body` string. Fell checks it and
+applies it as an unreviewed edit to the same open Compose revision. The edit
+preserves recipients, subject, and attachments. When the draft has changed or
+closed, start a new task from Compose.
 
 ## Context for AI tasks
 
@@ -163,6 +197,16 @@ body text budget uses one estimated token per byte and reports when
 messages or text were left out. The same selection produces the same
 context hash for summary caching. Context marks unsent drafts and message
 bodies that are pending or too large to download.
+
+The read scope includes `get_thread_context`. Pass a thread ID and an
+optional body budget (12,000 by default, up to 32,000). Text is returned in
+`untrusted_email_content`. Each item has a `citation_key`, a `message_id`,
+and a `thread_id`. Fell caps the serialized response at 256 KiB and counts
+items left out.
+
+Use `[m:<message_id>]` or `[t:<thread_id>]` to cite a Fell tool result in an
+agent answer, using the ID as returned. Short citation keys such as `m1`
+belong to the context result that assigned them.
 
 ## Thread notes
 

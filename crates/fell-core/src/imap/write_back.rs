@@ -38,7 +38,7 @@ use crate::outbox::{
 };
 use crate::store::{Store, copies::CopyFlags};
 
-use super::rfc822::{copy_message_id, is_synthetic_message_id};
+use super::rfc822::{copy_message_id, draft_message_id, is_synthetic_message_id};
 use super::session::{FlagReply, Placed, WriteError, WriteSession, quote_imap};
 use super::{ImapConfig, listed_mailboxes};
 
@@ -446,6 +446,13 @@ fn append_check_error(error: WriteError) -> Stop {
     }
 }
 
+fn draft_cleanup_error(error: WriteError) -> Stop {
+    match error {
+        WriteError::Refused(message) => Stop::DraftCleanupRefused(message),
+        WriteError::Connection(error) => Stop::DraftCleanupDisconnected(error),
+    }
+}
+
 enum AppendRetry {
     Deferred,
     Refused,
@@ -686,8 +693,10 @@ impl Pass<'_> {
             self.append(session, entry, pending.expect("Sent APPEND payload"), true)?;
             return Ok(outbox::complete_append(self.store, entry)?);
         };
+        let mut conflict = false;
         if entry.kind == OutboxKind::DeleteDraft {
             if let Some(copy) = &draft.current {
+                self.select_draft_cleanup(session, copy)?;
                 self.delete_draft_copy(session, entry, copy)?;
             }
         } else {
@@ -709,36 +718,100 @@ impl Pass<'_> {
                 placed
             };
             if let Some(copy) = &draft.current
-                && placed.as_ref().is_some_and(|new| new != copy)
+                && let Some(placed) = placed.as_ref().filter(|placed| *placed != copy)
             {
-                self.delete_draft_copy(session, entry, copy)?;
+                self.select_draft_cleanup(session, copy)?;
+                let old_deleted = match session.keyword(copy.uid, "\\Deleted") {
+                    Ok(deleted) => deleted,
+                    Err(WriteError::Refused(_)) => None,
+                    Err(error) => return Err(draft_cleanup_error(error)),
+                };
+                // An empty or unusable FETCH is insufficient proof of absence.
+                let old_exists = old_deleted.is_some()
+                    || !session
+                        .search_uid_range(copy.uid, copy.uid, 1)
+                        .map_err(draft_cleanup_error)?
+                        .is_empty();
+                if !old_exists || old_deleted == Some(true) {
+                    conflict = match Self::has_draft_conflict(
+                        session,
+                        copy,
+                        placed,
+                        draft.current_message_id.as_deref(),
+                    ) {
+                        Ok(found) => found,
+                        // The lookup only informs the marker. A refused
+                        // lookup does not hold up a confirmed upload.
+                        Err(WriteError::Refused(_)) => false,
+                        Err(error) => return Err(draft_cleanup_error(error)),
+                    };
+                }
+                if old_exists {
+                    self.delete_draft_copy(session, entry, copy)?;
+                }
             }
         }
-        let changed = drafts::finish(self.store, entry)?;
+        let changed = drafts::finish(self.store, entry, conflict)?;
         if changed {
+            self.report.draft_copy_placed |= conflict;
             crate::diagnostic!(DEBUG, "Server draft write completed");
         }
         Ok(changed)
     }
 
-    fn delete_draft_copy(
+    fn select_draft_cleanup(
         &mut self,
         session: &mut WriteSession,
-        entry: &OutboxEntry,
         copy: &drafts::Copy,
     ) -> Result<(), Stop> {
-        let write_error = |error| match error {
-            WriteError::Refused(message) => Stop::DraftCleanupRefused(message),
-            WriteError::Connection(error) => Stop::DraftCleanupDisconnected(error),
-        };
         self.selected = None;
-        let validity = session.select(&copy.mailbox).map_err(write_error)?;
+        let validity = session.select(&copy.mailbox).map_err(draft_cleanup_error)?;
         self.selected = Some((copy.mailbox.clone(), validity));
         if validity != copy.validity {
             return Err(Stop::DraftCleanupBlocked(
                 "Drafts mailbox reset before cleanup".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// The previous UID is gone or marked deleted. Recognize another revision
+    /// by the exact earlier Message-ID on a newer, live UID in the same epoch.
+    fn has_draft_conflict(
+        session: &mut WriteSession,
+        old: &drafts::Copy,
+        placed: &drafts::Copy,
+        message_id: Option<&str>,
+    ) -> Result<bool, WriteError> {
+        let Some(id) = message_id.filter(|id| !id.is_empty() && !is_synthetic_message_id(id))
+        else {
+            return Ok(false);
+        };
+        if placed.mailbox != old.mailbox || placed.validity != old.validity || placed.uid <= old.uid
+        {
+            return Ok(false);
+        }
+        let mut candidates = session.search_message_id(id, RECOVERY_UID_LIMIT, None)?;
+        candidates.retain(|uid| *uid > old.uid && *uid != placed.uid);
+        for batch in candidates.chunks(RECOVERY_HEADER_BATCH) {
+            for (uid, headers) in session.uid_fetch_message_ids(batch)? {
+                if batch.binary_search(&uid).is_ok()
+                    && draft_message_id(&headers).as_deref() == Some(id)
+                    && session.keyword(uid, "\\Deleted")? == Some(false)
+                {
+                    return Ok(session.keyword(placed.uid, "\\Deleted")? == Some(false));
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn delete_draft_copy(
+        &self,
+        session: &mut WriteSession,
+        entry: &OutboxEntry,
+        copy: &drafts::Copy,
+    ) -> Result<(), Stop> {
         if !session.has_uid_expunge() {
             return Err(Stop::DraftCleanupBlocked(
                 drafts::DRAFT_DELETE_UNAVAILABLE.into(),
@@ -752,18 +825,18 @@ impl Pass<'_> {
             if entry.kind == OutboxKind::DeleteDraft && !drafts::begin_delete(self.store, entry)? {
                 return Err(Stop::Stale);
             }
-            session.mark_deleted(uid).map_err(write_error)?;
+            session.mark_deleted(uid).map_err(draft_cleanup_error)?;
             if drafts::pending(self.store, entry)?.is_none() {
                 return Err(Stop::Stale);
             }
-            session.expunge_uid(uid).map_err(write_error)
+            session.expunge_uid(uid).map_err(draft_cleanup_error)
         };
         match cleanup(session) {
             Ok(()) if entry.kind == OutboxKind::DeleteDraft => {
                 // A tagged OK is not proof that this UID left Drafts.
                 if session
                     .search_uid_range(uid, uid, 1)
-                    .map_err(write_error)?
+                    .map_err(draft_cleanup_error)?
                     .is_empty()
                 {
                     Ok(())

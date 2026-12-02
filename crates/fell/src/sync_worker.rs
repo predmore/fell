@@ -44,9 +44,6 @@ const BACKOFF: [Duration; 4] = [
 /// Space out progress so a fast first sync does not ask the window to reread
 /// the folder for every 32-message batch.
 const PROGRESS_EVERY: Duration = Duration::from_millis(750);
-/// A passive checkpoint after this many committed batches keeps the WAL from
-/// growing without bound during a long first sync.
-const CHECKPOINT_EVERY: usize = 16;
 /// Quiet retries of opening the mailbox before the window shows an error.
 const OPEN_RETRIES_BEFORE_ERROR: usize = 3;
 /// Batches of old mail to verify or fill after a pass. The worker checks
@@ -425,9 +422,6 @@ fn run(
                     confirmed = report.confirmed_drafts.len();
                 }
                 batches += 1;
-                if batches.is_multiple_of(CHECKPOINT_EVERY) {
-                    let _ = store.checkpoint(false);
-                }
                 if let Some(status) = progress.update(report, Instant::now()) {
                     alive &= refresh_trash_confirmation() && send(status);
                 }

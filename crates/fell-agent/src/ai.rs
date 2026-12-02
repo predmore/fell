@@ -1,5 +1,8 @@
 //! Shared contract for one-shot AI features and their network-free tests.
 
+mod acp_runner;
+mod queue;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,6 +11,10 @@ use async_io::Timer;
 use futures::channel::oneshot;
 use futures::future::{self, Either, FutureExt, Shared};
 use serde_json::Value;
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+
+pub use acp_runner::{AcpRunner, AiLaunch};
+pub(crate) use queue::TaskSlot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AiFeature {
@@ -104,15 +111,93 @@ impl AiTaskOutput {
         self.0
     }
 
-    /// Decode a harness reply within the task's byte limit.
+    /// Decode, validate and sanitize a reply within the task's byte limit.
     pub fn parse(raw: &str, task: &AiTaskSpec) -> Result<Self, AiError> {
+        Self::validate(raw, task, &compile_schema(&task.output_schema)?)
+    }
+
+    fn validate(
+        raw: &str,
+        task: &AiTaskSpec,
+        schema: &jsonschema::Validator,
+    ) -> Result<Self, AiError> {
         if raw.len() > task.max_output_bytes {
             return Err(AiError::InvalidOutput);
         }
-        serde_json::from_str(raw)
-            .map(Self)
-            .map_err(|_| AiError::InvalidOutput)
+        let mut value = serde_json::from_str(raw).map_err(|_| AiError::InvalidOutput)?;
+        if !schema.is_valid(&value) {
+            return Err(AiError::InvalidOutput);
+        }
+        sanitize(&mut value, task.feature == AiFeature::DraftAssist)?;
+        if !schema.is_valid(&value) {
+            return Err(AiError::InvalidOutput);
+        }
+        Ok(Self(value))
     }
+}
+
+fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, AiError> {
+    jsonschema::validator_for(schema).map_err(|_| AiError::RunnerFailed)
+}
+
+fn sanitize(value: &mut Value, preserve_draft_shaping: bool) -> Result<(), AiError> {
+    match value {
+        Value::String(text) => text.retain(safe_character),
+        Value::Array(items) => items
+            .iter_mut()
+            .try_for_each(|item| sanitize(item, false))?,
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                // Rewriting a key could change its meaning or overwrite another field.
+                if !key.chars().all(|ch| !ch.is_control() && safe_character(ch)) {
+                    return Err(AiError::InvalidOutput);
+                }
+                if preserve_draft_shaping
+                    && key == "body"
+                    && let Value::String(text) = value
+                {
+                    text.retain(|ch| is_text_shaping_control(ch) || safe_character(ch));
+                } else {
+                    sanitize(value, false)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn is_text_shaping_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
+            | '\u{200c}'
+            | '\u{200d}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+fn safe_character(ch: char) -> bool {
+    // Keep the invisible character policy in step with fell-core's thread notes.
+    matches!(ch, '\n' | '\t')
+        || !ch.is_control()
+            && ch.general_category() != GeneralCategory::Format
+            && !matches!(
+                ch,
+                '\u{034f}'
+                    | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}'
+                    | '\u{180b}'..='\u{180f}'
+                    | '\u{2028}'..='\u{2029}'
+                    | '\u{2065}'
+                    | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{ffa0}'
+                    | '\u{fff0}'..='\u{fff8}'
+                    | '\u{e0000}'..='\u{e0fff}'
+            )
 }
 
 impl std::fmt::Debug for AiTaskOutput {
@@ -135,6 +220,8 @@ pub enum AiError {
     InvalidOutput,
     #[error("AI task requested permission")]
     PermissionDenied,
+    #[error("Turn on permission prompts in the AI harness")]
+    UnsafeHarnessMode,
     #[error("AI task was cancelled")]
     Cancelled,
     #[error("AI harness stopped before answering")]
@@ -172,6 +259,8 @@ impl ScriptedResponse {
         }
     }
 
+    /// Wait on the real clock. Run delayed scripts on an OS thread in tests
+    /// whose UI or async executor uses a simulated clock.
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
         self
@@ -218,6 +307,10 @@ impl AiRunner for ScriptedRunner {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
     use serde_json::json;
 
     use super::*;
@@ -266,5 +359,84 @@ mod tests {
         cancelled.cancel.clone().cancel();
         assert_eq!(runner.run(cancelled), Err(AiError::Cancelled));
         assert_eq!(runner.run(task()).unwrap().into_json(), json!({}));
+    }
+
+    #[test]
+    fn cancelling_after_a_scripted_reply_is_taken_interrupts_the_delay() {
+        let runner = ScriptedRunner::new([
+            ScriptedResponse::json(json!({})).with_delay(Duration::from_secs(10))
+        ]);
+        let mut task = task();
+        task.timeout = Duration::from_secs(15);
+        let cancel = task.cancel.clone();
+        let (finished, result) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| finished.send(runner.run(task)).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !runner.0.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "runner did not take the reply");
+                thread::sleep(Duration::from_millis(1));
+            }
+            cancel.cancel();
+            assert_eq!(
+                result.recv_timeout(Duration::from_secs(3)).unwrap(),
+                Err(AiError::Cancelled),
+            );
+        });
+    }
+
+    #[test]
+    fn scripted_replies_check_schema_before_and_after_sanitizing() {
+        let mut task = task();
+        task.output_schema = json!({"type": "string", "enum": ["archive"]});
+        assert_eq!(
+            AiTaskOutput::parse(r#""arch\u0000ive""#, &task),
+            Err(AiError::InvalidOutput)
+        );
+        task.output_schema = json!({"type": "string", "minLength": 1});
+        assert_eq!(
+            AiTaskOutput::parse(r#""\u0000""#, &task),
+            Err(AiError::InvalidOutput)
+        );
+        task.output_schema = json!({"type": "object"});
+        assert_eq!(
+            AiTaskOutput::parse(r#"{"\u0000":null}"#, &task),
+            Err(AiError::InvalidOutput)
+        );
+    }
+
+    #[test]
+    fn only_an_assisted_draft_body_keeps_shaping_controls() {
+        let shaped = "❤\u{fe0f}\u{200d}🔥";
+        let raw = json!({"body": shaped, "other": shaped}).to_string();
+        let mut task = task();
+        task.max_output_bytes = 128;
+        let summary = AiTaskOutput::parse(&raw, &task).unwrap();
+        assert_eq!(summary.into_json(), json!({"body": "❤🔥", "other": "❤🔥"}));
+
+        task.feature = AiFeature::DraftAssist;
+        let draft = AiTaskOutput::parse(&raw, &task).unwrap();
+        assert_eq!(draft.into_json(), json!({"body": shaped, "other": "❤🔥"}));
+        assert_eq!(
+            AiTaskOutput::parse(r#"{"b\u200dody":"Hello"}"#, &task),
+            Err(AiError::InvalidOutput)
+        );
+    }
+
+    #[test]
+    fn schema_references_stay_within_the_document() {
+        let mut task = task();
+        task.output_schema =
+            json!({"$defs": {"answer": {"type": "object"}}, "$ref": "#/$defs/answer"});
+        assert!(AiTaskOutput::parse("{}", &task).is_ok());
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("schema.json");
+        std::fs::write(&file, "true").unwrap();
+        task.output_schema = json!({"$ref": format!("file://{}", file.display())});
+        assert_eq!(
+            AiTaskOutput::parse("{}", &task),
+            Err(AiError::InvalidOutput)
+        );
     }
 }

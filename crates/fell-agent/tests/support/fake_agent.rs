@@ -32,6 +32,8 @@ struct Script {
     auth_required: bool,
     list_auth_method: bool,
     new_error: bool,
+    bypass_permissions: bool,
+    startup_mode: Option<StartupMode>,
     standard_prompt: bool,
     wait_for_initialize: bool,
     wait_for_new: bool,
@@ -42,6 +44,13 @@ struct Script {
     term_notice: Option<PathBuf>,
     detached_pid: Option<PathBuf>,
     turns: Vec<Vec<Action>>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StartupMode {
+    Read,
+    Permissive,
 }
 
 #[derive(Deserialize)]
@@ -437,7 +446,7 @@ async fn serve(script: Script, report: Arc<Report>, script_path: &Path) -> sdk::
             sdk::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: wire::NewSessionRequest, responder, _| {
+            async move |request: wire::NewSessionRequest, responder, cx| {
                 session_log.log("new", serde_json::to_value(&request).unwrap());
                 if script.wait_for_new {
                     wait_for_gate(&new_gate).await;
@@ -451,15 +460,32 @@ async fn serve(script: Script, report: Arc<Report>, script_path: &Path) -> sdk::
                         "fixture session error",
                     ));
                 }
-                responder.respond(wire::NewSessionResponse::new(SESSION_ID).modes(
-                    wire::SessionModeState::new(
-                        "read",
-                        vec![
-                            wire::SessionMode::new("read", "Read"),
-                            wire::SessionMode::new("plan", "Plan"),
-                        ],
-                    ),
-                ))
+                let mut modes = vec![
+                    wire::SessionMode::new("read", "Read"),
+                    wire::SessionMode::new("plan", "Plan"),
+                ];
+                if script.bypass_permissions || script.startup_mode.is_some() {
+                    modes.push(wire::SessionMode::new("permissive", "Bypass permissions"));
+                }
+                if let Some(startup_mode) = script.startup_mode {
+                    let id = match startup_mode {
+                        StartupMode::Read => "read",
+                        StartupMode::Permissive => "permissive",
+                    };
+                    cx.send_notification(wire::SessionNotification::new(
+                        SESSION_ID,
+                        wire::SessionUpdate::CurrentModeUpdate(wire::CurrentModeUpdate::new(id)),
+                    ))?;
+                }
+                let current_mode = if script.bypass_permissions {
+                    "permissive"
+                } else {
+                    "read"
+                };
+                responder.respond(
+                    wire::NewSessionResponse::new(SESSION_ID)
+                        .modes(wire::SessionModeState::new(current_mode, modes)),
+                )
             },
             sdk::on_receive_request!(),
         )
