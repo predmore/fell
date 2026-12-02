@@ -549,7 +549,6 @@ impl Inbox {
         if let Some(Cursor::Item(item) | Cursor::Choice { item, .. }) =
             self.session.agent_panel.cursor
         {
-            self.agent.latest_glide = None;
             self.agent.list.scroll_to_reveal_item(item);
         }
     }
@@ -557,9 +556,10 @@ impl Inbox {
     fn latest_agent_reply(&mut self) {
         self.session.agent_panel.latest(Instant::now());
         self.agent.revealed = self.session.agent_panel.cursor;
-        self.agent.new_below = false;
         let list = &self.agent.list;
         if at_bottom(list) {
+            self.agent.new_below = false;
+            self.agent.latest_glide = None;
             return;
         }
         let remaining =
@@ -575,6 +575,7 @@ impl Inbox {
         );
         if self.agent.latest_glide.is_none() {
             pin_bottom(list);
+            self.agent.new_below = false;
         }
     }
 
@@ -1216,6 +1217,7 @@ impl Inbox {
         // key) reveals the cursor even if it didn't move.
         if !self.session.agent_focused {
             self.agent.revealed = None;
+            self.agent.latest_glide = None;
         }
         let theme = self.theme.clone();
         let resizable = matches!(arrangement, Arrangement::Three { .. });
@@ -1278,13 +1280,17 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let cursor_now = self.session.agent_panel.cursor;
+        let reveal = self.session.agent_focused && cursor_now != self.agent.revealed;
+        if reveal {
+            self.agent.latest_glide = None;
+        }
         self.advance_agent_glide(self.frame_now);
         self.sync_list();
         // Wherever the cursor was placed from (opening on a waiting card
         // included), it's on screen before anything can arm: revealed
         // against the list just synced.
-        let cursor_now = self.session.agent_panel.cursor;
-        if self.session.agent_focused && cursor_now != self.agent.revealed {
+        if reveal {
             self.reveal_agent_cursor();
             self.agent.revealed = cursor_now;
         }
@@ -1373,9 +1379,15 @@ impl Inbox {
                                     .bg(rgb(self.theme.background))
                                     .text_color(foreground)
                                     .text_size(px(self.theme.ui_px - 1.))
+                                    .block_mouse_except_scroll()
                                     .cursor_pointer()
                                     .hover(move |style| style.border_color(foreground))
-                                    .on_click(cx.listener(|inbox, _, _, cx| {
+                                    .on_click(cx.listener(|inbox, _, window, cx| {
+                                        if !inbox.session.agent_focused {
+                                            inbox.session.agent_focused = true;
+                                            inbox.session.agent_panel.enter(Instant::now());
+                                        }
+                                        window.focus(&inbox.focus);
                                         inbox.latest_agent_reply();
                                         cx.notify();
                                     }))
