@@ -5,6 +5,7 @@
 mod acp;
 pub mod ai;
 mod citations;
+pub mod draft_assist;
 mod events;
 mod fell_tool;
 mod harness;

@@ -76,7 +76,7 @@ where
         host.shutdown();
         let answer = result.and_then(|raw| {
             check_active(&task, deadline)?;
-            let output = AiTaskOutput::validate(&raw, task.max_output_bytes, &schema)?;
+            let output = AiTaskOutput::validate(&raw, &task, &schema)?;
             check_active(&task, deadline)?;
             Ok(output)
         });

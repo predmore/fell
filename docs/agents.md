@@ -131,7 +131,7 @@ Each row has a palette entry. A harness change applies to the next session. A ru
 - No agent sends. `request_send` opens the compose editor and nothing else. That stays true in the panel, and the panel has no send action of its own for mail.
 - Scopes start off, per agent and account, and only the user turns them on, from the panel's card, the Agents overlay or `fell-mcp grant`.
 - Triage from the panel is logged and undoable like any other agent's.
-- Email content never goes into the prompt. Fell passes thread IDs, and the agent reads mail through fell-mcp's untrusted envelope.
+- The panel passes thread IDs. The agent reads the mail through fell-mcp's untrusted envelope.
 - The harness is treated as untrusted, but it isn't sandboxed: it runs as you. Fell launches it with argv and no shell, an environment built from an allowlist with none of Fell's secrets, a supervisor that kills everything it started when the session or Fell ends, bounded stderr, and no ACP file system or terminal capability. Fell rejects JSON-RPC lines over 8 MiB, caps tool details and queued events, and accepts up to eight pending permission requests per turn.
 - Agent output never loads remote images or follows links on its own.
 - The harness's own tools (shell, file edits, web fetch) run as you, on your machine, as they do in a terminal. Fell can't contain them. When the harness asks, Fell shows a permission card and leaves the decision to you. A prompt injection in an email could ask the agent to use them, which is why the harness's own permission prompts stay on. A mode that skips those prompts runs them with no card, and the header warns while one is on.
@@ -167,6 +167,20 @@ Schema references resolve offline. Replies stay untrusted, and errors omit
 harness text.
 Feature tests use `ScriptedRunner` for canned replies and failures. The
 headless ACP tests use the same fake harness as the agent panel.
+
+### Compose assistance
+
+Reply drafting names the thread and the message the draft replies to in the
+task's inputs. The harness reads that thread through the scoped
+`get_thread_context` tool. Rewrite and Continue need the live text, including
+unsaved typing. Fell puts the exact text for those tasks in a bounded
+`untrusted_email_content` envelope in the prompt. JSON strings escape Unicode
+line and paragraph separators so the envelope stays on one prompt line.
+
+The task returns a JSON object with one `body` string. Fell checks it and
+applies it as an unreviewed edit to the same open Compose revision. The edit
+preserves recipients, subject, and attachments. When the draft has changed or
+closed, start a new task from Compose.
 
 ## Context for AI tasks
 
