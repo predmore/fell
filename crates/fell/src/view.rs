@@ -15056,6 +15056,11 @@ fn web_message_body(
                 .map(|probes| probes.layer_offsets.clone()),
             handoff.clone(),
         )
+    } else if web.body_alpha[1] < 1. {
+        div()
+            .opacity(web.body_alpha[1])
+            .child(incoming)
+            .into_any_element()
     } else {
         incoming
     };
