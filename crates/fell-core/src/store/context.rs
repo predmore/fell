@@ -154,11 +154,11 @@ impl<'a> ContextBuilder<'a> {
         options: ContextOptions,
     ) -> Result<AiContext> {
         let snapshot = self.store.conn.unchecked_transaction()?;
-        let thread_size: usize = snapshot.query_row(
+        let thread_size = snapshot.query_row(
             "SELECT count(*) FROM messages WHERE account_id = ?1 AND thread_id = ?2",
             params![account.as_str(), thread.as_str()],
-            |row| row.get(0),
-        )?;
+            |row| row.get::<_, i64>(0),
+        )? as usize;
         if thread_size == 0 {
             return Err(Error::UnknownThread);
         }
@@ -178,8 +178,8 @@ impl<'a> ContextBuilder<'a> {
         let mut rows = statement.query(params![
             account.as_str(),
             thread.as_str(),
-            MAX_INPUT_BYTES,
-            MAX_CONTEXT_ITEMS
+            MAX_INPUT_BYTES as i64,
+            MAX_CONTEXT_ITEMS as i64
         ])?;
         let mut context = AiContext::default();
         let mut remaining = options.budget_tokens.min(MAX_CONTEXT_TOKENS);
