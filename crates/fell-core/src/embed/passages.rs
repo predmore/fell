@@ -7,7 +7,16 @@ use fell_render::{
 /// runs to the end, while explicitly forwarded messages keep their content.
 pub(super) fn authored_text(subject: &str, body: &str) -> String {
     let (body, mut forward) = match plain_history(body, subject) {
-        PlainHistory::Reply { start } => (&body[..start], false),
+        PlainHistory::Reply { start } | PlainHistory::QuotedForward { start } => {
+            let head = &body[..start];
+            if head.lines().any(is_forward_line) {
+                (body, true)
+            } else if head.trim().is_empty() && !crate::threading::thread_subject(subject).1 {
+                (body, false)
+            } else {
+                (head, false)
+            }
+        }
         PlainHistory::None => (body, false),
         PlainHistory::Forward => (body, true),
     };
@@ -27,14 +36,7 @@ pub(super) fn authored_text(subject: &str, body: &str) -> String {
             footer = false;
             continue;
         }
-        if !forward
-            && trimmed.starts_with("On ")
-            && trimmed.ends_with("wrote:")
-            && lines
-                .clone()
-                .find(|line| !line.trim().is_empty())
-                .is_some_and(is_quote_line)
-        {
+        if !forward && skip_attribution(trimmed, &mut lines) {
             continue;
         }
         if is_signature_rule(line) {
@@ -74,6 +76,31 @@ pub(super) fn authored_text(subject: &str, body: &str) -> String {
     out
 }
 
+/// Keep ordinary prose that starts with "On" by requiring a complete
+/// one- or two-line attribution immediately above a quoted paragraph.
+fn skip_attribution(line: &str, lines: &mut std::str::Lines<'_>) -> bool {
+    if !line.starts_with("On ") {
+        return false;
+    }
+    let mut after = lines.clone();
+    if !line.ends_with("wrote:")
+        && !after
+            .next()
+            .is_some_and(|line| !is_quote_line(line) && line.trim_end().ends_with("wrote:"))
+    {
+        return false;
+    }
+    if !after
+        .clone()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(is_quote_line)
+    {
+        return false;
+    }
+    *lines = after;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +124,28 @@ mod tests {
         assert_eq!(authored_text("Re: Invoice", body).trim(), "Approved.");
         assert!(authored_text("Fw: Invoice", body).contains("Here's the invoice."));
         assert!(authored_text("Re: Invoice", body.split_once("\r\n\r\n").unwrap().1).is_empty());
+        assert!(
+            authored_text("Invoice", body.split_once("\r\n\r\n").unwrap().1)
+                .contains("Here's the invoice.")
+        );
+    }
+
+    #[test]
+    fn a_reply_does_not_inherit_the_forward_status_of_quoted_mail() {
+        let body = "Approved.\n\nFrom: Jo <jo@example.test>\nSent: Thu\nTo: Sam\n\
+                    Subject: FW: Invoice\n\nHere's the invoice.";
+        assert_eq!(authored_text("Re: FW: Invoice", body).trim(), "Approved.");
+        let forward = body.replace("Approved.", "Begin forwarded message:");
+        assert!(authored_text("Invoice", &forward).contains("Here's the invoice."));
+    }
+
+    #[test]
+    fn a_wrapped_gmail_attribution_does_not_enter_the_passage() {
+        let body = "On Mon, Dec 1 at 9:00 Jo Example <\njo@example.test> wrote:\n\n\
+                    > Old news.\n\nOn Thursday, we are having cake.";
+        assert_eq!(
+            authored_text("Re: Plans", body).trim(),
+            "On Thursday, we are having cake."
+        );
     }
 }

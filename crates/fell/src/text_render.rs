@@ -100,7 +100,7 @@ pub fn render_stored_body(body_text: Option<&str>, snippet: &str, subject: &str)
     }
     let mut blocks = Vec::new();
     match plain_history(&raw, subject) {
-        PlainHistory::Forward => push_text(&raw, &mut blocks),
+        PlainHistory::Forward | PlainHistory::QuotedForward { .. } => push_text(&raw, &mut blocks),
         PlainHistory::Reply { start } if !raw[..start].trim().is_empty() => {
             blocks = split_blocks(&raw[..start]);
             blocks.push(BodyBlock::Quote(shared(raw[start..].trim())));

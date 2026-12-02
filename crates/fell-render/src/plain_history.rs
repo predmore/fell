@@ -5,6 +5,7 @@ pub enum PlainHistory {
     None,
     Reply { start: usize },
     Forward,
+    QuotedForward { start: usize },
 }
 
 /// Outlook writes a header above previous mail without prefixing its lines
@@ -42,7 +43,7 @@ pub fn plain_history(raw: &str, subject: &str) -> PlainHistory {
             }
             if let Some(subject) = subject.filter(|_| dated) {
                 if is_forward_subject(subject) {
-                    return PlainHistory::Forward;
+                    return PlainHistory::QuotedForward { start };
                 }
                 if body.any(|line| !line.trim().is_empty()) {
                     return PlainHistory::Reply { start };
