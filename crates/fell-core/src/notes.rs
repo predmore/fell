@@ -83,7 +83,7 @@ pub enum Suggestion {
 }
 
 impl Suggestion {
-    fn parse(raw: &str) -> Result<Self> {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
         match raw {
             "archive" => Ok(Self::Archive),
             "reply" => Ok(Self::Reply),

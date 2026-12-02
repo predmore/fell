@@ -1,9 +1,12 @@
 //! Locally stored classifications from an explicitly enabled triage feature.
 
+mod reply;
+
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
 pub use fell_api::ai::{TriageCategory, TriagePriority};
+pub use reply::TriageReply;
 
 use crate::notes::display_safe;
 use crate::store::immediate_transaction;
