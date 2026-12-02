@@ -96,6 +96,7 @@ impl TriageReply {
         {
             return Err(invalid_reply());
         }
+        // The shared sanitizer also removes default-ignorable letters and marks.
         let explanation = display_safe(&reply.explanation, false).trim().to_owned();
         if !explanation.chars().any(|ch| {
             // The Braille blank is a symbol with no dots.
@@ -279,9 +280,6 @@ mod tests {
             ("priority", json!("high")),
             ("needs_reply", json!("yes")),
             ("explanation", json!("x".repeat(MAX_EXPLANATION_CHARS + 1))),
-            ("explanation", json!(" \u{200b}\n ")),
-            ("explanation", json!("\u{2800}")),
-            ("explanation", json!("\u{0301}")),
             ("actions", json!(vec!["archive"; MAX_SUGGESTIONS + 1])),
             ("actions", json!([{"type": "archive"}])),
             ("citations", json!(vec!["m1"; MAX_CITATIONS + 1])),
@@ -292,6 +290,29 @@ mod tests {
             assert!(
                 TriageReply::parse(value, &ThreadId("fixture".into()), &[], &[]).is_err(),
                 "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn triage_reply_rejects_invisible_explanations() {
+        let thread = ThreadId("fixture".into());
+        for explanation in [
+            " \u{200b}\n ",
+            "\u{2800}",
+            "\u{0301}",
+            "\u{115f}",
+            "\u{1160}",
+            "\u{17b4}",
+            "\u{17b5}",
+            "\u{3164}",
+            "\u{ffa0}",
+        ] {
+            let mut value = reply();
+            value["explanation"] = json!(explanation);
+            assert!(
+                TriageReply::parse(value, &thread, &[], &[]).is_err(),
+                "{explanation:?}"
             );
         }
     }
