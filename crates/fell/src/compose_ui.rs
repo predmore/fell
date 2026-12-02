@@ -4016,7 +4016,7 @@ impl ComposeView {
             let quote = if let Some(document) = &snap.structured_quote {
                 render_structured_quote(document, window, paint, colors)
             } else {
-                render_doc(&html_to_doc(html), &self.folder, paint, colors)
+                render_doc(&html_to_doc(html), Path::new(""), paint, colors)
             };
             let content = if self.quote_capped {
                 let fraction = if window.viewport_size().width > px(640.) {
@@ -12049,6 +12049,35 @@ Original detail
             super::open_demo(root.join("demo"), super::ThemeKind::Dark).expect("demo draft");
         let demo = hub.with_session(&id, |session| session.snapshot()).unwrap();
         assert_eq!(super::stored_quote(&demo), Some(super::demo_quote()));
+    }
+
+    #[test]
+    fn the_quoted_original_cannot_load_a_draft_workspace_image() {
+        let (_root, folder, hub) = compose_review_fixture("Reply\n");
+        let path = folder.join("chart.png");
+        std::fs::write(&path, crate::png::chart_png()).unwrap();
+        let path = path.canonicalize().unwrap();
+        hub.with_session("draft", |session| {
+            session.set_quote(Some(
+                r#"<img src="chart.png" alt="Quote illustration">"#.into(),
+            ));
+        });
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) =
+            app.add_window_view(|_, cx| super::ComposeView::new(hub, "draft", folder, cx));
+        view.update(cx, |view, cx| {
+            view.quote_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| assert!(view.quote_height.get() > 0.));
+        assert!(
+            !super::preview_cache()
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&path)
+        );
     }
 
     #[test]
