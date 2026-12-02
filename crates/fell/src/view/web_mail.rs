@@ -288,11 +288,14 @@ impl Key {
     }
 
     fn same_raster(&self, other: &Self) -> bool {
+        self.width == other.width && self.same_raster_except_width(other)
+    }
+
+    fn same_raster_except_width(&self, other: &Self) -> bool {
         // Once history has been mapped, its native disclosure sits outside
         // the raster. Opening it can use the same page without a new capture.
         self.id == other.id
             && Arc::ptr_eq(&self.mail, &other.mail)
-            && self.width == other.width
             && self.scheme == other.scheme
             && self.background == other.background
             && self.text == other.text
@@ -2485,12 +2488,16 @@ impl Reader {
             } else if web
                 && !failed
                 && shown.picture_key.as_ref().is_some_and(|picture| {
-                    (picture.same_raster(&key) || picture.output.wide && key.output.wide)
-                        && (!picture.images || key.images)
+                    (!picture.images || key.images)
+                        && (picture.same_raster(&key)
+                            || picture.output.wide && key.output.wide
+                            || waiting_for_web
+                                && !width_fallback
+                                && picture.same_raster_except_width(&key))
                 })
             {
-                // Keep the painted blocked page during an explicit allow.
-                // A cold open waits for a raster with its current permission.
+                // Keep the painted page during a resize or an explicit
+                // allow. A cold open still waits for its own raster.
                 shown.body.clone()
             } else if blocking_web || shown.reallow_caption.is_some() {
                 shown.body.clone()
@@ -3811,6 +3818,79 @@ mod tests {
                 frames["newer"].prompt.as_ref().unwrap().incoming,
                 Some(Prompt::Loading { .. })
             ));
+        });
+    }
+
+    #[test]
+    fn a_fitted_web_snapshot_stays_visible_while_its_width_changes() {
+        super::super::tests::with_pending_inbox(|inbox, cx| {
+            split_view(inbox);
+            inbox.session.messages[0].expanded = false;
+            let message = &inbox.session.messages[1];
+            let Rich::Html(body) = &message.rich else {
+                panic!("HTML fixture");
+            };
+            inbox
+                .web_mail
+                .preferences
+                .insert(message.email.clone(), (Some(true), false));
+            let before = inbox.web_mail.key(message, body, &inbox.theme, 600, false);
+            let original = snapshot_with_size(600, 400);
+            let original_id = original.image.id;
+            inbox.web_mail.cache.push_back(Cached {
+                key: before.clone(),
+                picture: Some(original),
+                overflow: None,
+                image_failure: None,
+            });
+            let now = Instant::now();
+            let render = |inbox: &mut Inbox, width: f32, cx: &mut Context<Inbox>| {
+                inbox
+                    .web_mail
+                    .frames(
+                        &inbox.session.messages,
+                        (Some(1), &[false, true], &HashSet::new()),
+                        &inbox.theme,
+                        width,
+                        (Motion::new(false), now, now),
+                        cx,
+                    )
+                    .remove("newer")
+                    .unwrap()
+            };
+            for width in [600., 520., 560.] {
+                assert!(matches!(
+                    render(inbox, width, cx).body,
+                    Body::Web(picture) if picture.image.id == original_id
+                ));
+            }
+            assert_eq!(inbox.web_mail.pending.as_ref().unwrap().key.width, 560);
+
+            let replacement = snapshot_with_size(560, 480);
+            let replacement_id = replacement.image.id;
+            inbox.web_mail.cache.push_back(Cached {
+                key: Key {
+                    width: 560,
+                    ..before.clone()
+                },
+                picture: Some(replacement),
+                overflow: None,
+                image_failure: None,
+            });
+            assert!(matches!(
+                render(inbox, 560., cx).body,
+                Body::Web(picture) if picture.image.id == replacement_id
+            ));
+            inbox.web_mail.cache.push_back(Cached {
+                key: Key {
+                    width: 500,
+                    ..before
+                },
+                picture: None,
+                overflow: None,
+                image_failure: None,
+            });
+            assert!(matches!(render(inbox, 500., cx).body, Body::Native));
         });
     }
 
