@@ -990,8 +990,18 @@ fn settle_one(
         .cloned()
         .collect();
     // Asked again at the next settle, once the move has placed its copy.
-    if kept.len() != tokens.len() && moving_into(conn, account_id, &stored.canonical_id, folder)? {
-        return Ok(Outcome::Wait);
+    if kept.len() != tokens.len() {
+        if moving_into(conn, account_id, &stored.canonical_id, folder)? {
+            return Ok(Outcome::Wait);
+        }
+        if super::sent::preserve_during_draft_cleanup(
+            conn,
+            account_id,
+            &stored.canonical_id,
+            folder,
+        )? {
+            return Ok(Outcome::Done);
+        }
     }
     if kept.is_empty() {
         let (any_copy, ordinary): (bool, bool) = conn

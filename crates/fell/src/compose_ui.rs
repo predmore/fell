@@ -2077,15 +2077,14 @@ impl ComposeView {
                     );
                 }
             }
-            if let Some(saved) = copy_saved {
-                if !saved {
-                    hub.report_sent_copy_failure(&sent_id);
-                }
-                if let Some(account) =
+            if copy_saved == Some(false) {
+                hub.report_sent_copy_failure(&sent_id);
+            }
+            if (copy_saved.is_some() || lock_after(&outcome).is_none())
+                && let Some(account) =
                     hub.with_session(&sent_id, |session| session.account_id().clone())
-                {
-                    hub.wake_server_draft(&account);
-                }
+            {
+                hub.wake_server_draft(&account);
             }
         })
         .detach();
@@ -2565,12 +2564,14 @@ impl ComposeView {
             SendPanel::ConfirmUnlock if key == "y" && !modifiers.modified() => {
                 self.send_panel = SendPanel::Summary;
                 let result = self.hub.with_session(self.draft_id.as_ref(), |session| {
-                    session.release_maybe_sent()
+                    session.release_maybe_sent()?;
+                    Ok::<_, String>(session.account_id().clone())
                 });
                 self.status = match result {
-                    Some(Ok(())) => {
+                    Some(Ok(account)) => {
                         cx.global_mut::<SendAttempts>()
                             .clear(self.draft_id.as_ref());
+                        self.hub.wake_server_draft(&account);
                         "Draft unlocked".into()
                     }
                     Some(Err(err)) => err.into(),

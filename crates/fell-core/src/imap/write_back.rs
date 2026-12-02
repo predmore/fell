@@ -594,13 +594,31 @@ impl Pass<'_> {
             return Ok(());
         }
         let entry = &self.entries[index];
-        let draft = if entry.kind == OutboxKind::AppendSent {
+        let mut draft = if entry.kind == OutboxKind::AppendSent {
             None
         } else {
             let Some(draft) = drafts::pending(self.store, entry)? else {
                 return Ok(());
             };
             Some(draft)
+        };
+        // Bridge can resolve a Drafts APPEND to a matching message that is
+        // being sent over SMTP. Keep uploads and Send mutually exclusive.
+        let _draft_guard = if let Some(pending_draft) = &draft
+            && entry.kind == OutboxKind::AppendDraft
+            && pending_draft.can_append
+        {
+            let guard = self.store.try_lock_draft_upload(&pending_draft.draft_id)?;
+            if guard.is_none() && self.store.db_path().is_some() {
+                return Ok(());
+            }
+            let Some(locked_draft) = drafts::pending(self.store, entry)? else {
+                return Ok(());
+            };
+            draft = Some(locked_draft);
+            guard
+        } else {
+            None
         };
         let pending = if entry.kind.is_append() {
             let Some(pending) = outbox::pending_append(self.store, entry)? else {
@@ -814,6 +832,20 @@ impl Pass<'_> {
             session.expunge_uid(uid).map_err(draft_cleanup_error)
         };
         match cleanup(session) {
+            Ok(()) if entry.kind == OutboxKind::DeleteDraft => {
+                // A tagged OK is not proof that this UID left Drafts.
+                if session
+                    .search_uid_range(uid, uid, 1)
+                    .map_err(draft_cleanup_error)?
+                    .is_empty()
+                {
+                    Ok(())
+                } else {
+                    Err(Stop::DraftCleanupRefused(
+                        "Drafts still lists the UID after expunge".into(),
+                    ))
+                }
+            }
             // A server may refuse STORE or EXPUNGE after someone already
             // removed the UID. Only an explicit empty listing settles it.
             Err(Stop::DraftCleanupRefused(_))
@@ -906,6 +938,7 @@ impl Pass<'_> {
             ));
         }
         let quoted_mailbox = quote_imap(&mailbox).map_err(Stop::AppendRetry)?;
+        (self.before_send)();
         if !outbox::mark_append_sent(self.store, entry, &mailbox, bound)? {
             return Err(Stop::Stale);
         }

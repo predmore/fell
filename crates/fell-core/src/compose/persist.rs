@@ -553,12 +553,22 @@ impl Store {
     /// file stays in place so a crash releases the lock without changing
     /// the durable, possibly-sent record or letting callers lock two inodes.
     pub(crate) fn lock_compose_send(&self, id: &str) -> Result<Option<File>> {
-        workspace::validate_id(id).map_err(crate::Error::Invalid)?;
-        let guard = self.try_lock_mailbox_operation(id)?;
+        let guard = self.try_lock_draft_operation(id)?;
         if guard.is_none() && self.db_path().is_some() {
             return Err(crate::Error::Action(SEND_IN_PROGRESS.into()));
         }
         Ok(guard)
+    }
+
+    pub(crate) fn try_lock_draft_operation(&self, id: &str) -> Result<Option<File>> {
+        workspace::validate_id(id).map_err(crate::Error::Invalid)?;
+        self.try_lock_mailbox_operation(id)
+    }
+
+    /// Serialize an upload with SMTP while allowing ordinary draft discard.
+    pub(crate) fn try_lock_draft_upload(&self, id: &str) -> Result<Option<File>> {
+        workspace::validate_id(id).map_err(crate::Error::Invalid)?;
+        self.try_lock_mailbox_operation(&format!("{id}.upload"))
     }
 
     /// Cross-process lock. In-memory stores have no second connection.

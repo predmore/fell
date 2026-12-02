@@ -894,6 +894,248 @@ fn imap_keyword_edits_drop_after_offline_uid_reuse() {
 }
 
 #[test]
+fn draft_upload_and_send_cannot_overlap() {
+    let (dir, path) = write_back_db("send-and-draft-upload");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    let id = crate::MessageId::new("send-and-draft-upload@x");
+    queue_draft_body(&hub, "Waiting for upload");
+    hub.with_session("draft-test", |session| session.begin_send(&id))
+        .unwrap()
+        .unwrap();
+
+    fx.clear_commands();
+    assert_eq!(fx.replay().waiting, 1);
+    assert_eq!(draft_appends(&fx), 0);
+    hub.with_session("draft-test", |session| {
+        session.end_send(Some(crate::compose::SendLock::MaybeSent));
+    })
+    .unwrap();
+    // The live lock is gone. The durable claim still prevents uploading.
+    assert_eq!(fx.replay().waiting, 1);
+    assert_eq!(draft_appends(&fx), 0);
+    hub.with_session("draft-test", |session| session.release_maybe_sent())
+        .unwrap()
+        .unwrap();
+
+    let report = crate::imap::write_back::replay_with(
+        &fx.backend.config,
+        &fx.account.id,
+        &fx.store,
+        true,
+        true,
+        &|| {
+            hub.with_session("draft-test", |session| {
+                let busy = session.begin_send(&id).unwrap_err();
+                assert_eq!(busy, "Draft is busy. Try again.");
+            })
+            .unwrap();
+        },
+    )
+    .unwrap();
+    assert_eq!(report.sent, 1, "{report:?}");
+    assert_eq!(draft_appends(&fx), 1);
+    hub.with_session("draft-test", |session| {
+        session.begin_send(&id).unwrap();
+        session.end_send(None);
+    })
+    .unwrap();
+}
+
+#[test]
+fn discard_can_cancel_an_upload_before_dispatch() {
+    let (dir, path) = write_back_db("discard-during-upload");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    queue_draft_body(&hub, "Waiting for upload");
+
+    crate::imap::write_back::replay_with(
+        &fx.backend.config,
+        &fx.account.id,
+        &fx.store,
+        true,
+        true,
+        &|| {
+            hub.discard(&fx.store, &fx.account.id, &["draft-test".into()])
+                .unwrap();
+        },
+    )
+    .unwrap();
+    assert_eq!(draft_appends(&fx), 0);
+    assert!(
+        fx.store
+            .unsent_compose_drafts(&fx.account.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fx.replay(), Default::default());
+}
+
+#[test]
+fn discard_recovers_an_uncertain_upload_even_when_send_is_uncertain() {
+    let (dir, path) = write_back_db("discard-after-uncertain-send");
+    let fx = draft_fixture(Store::open(&path).unwrap());
+    let hub = draft_hub(&dir.path().join("drafts"), &fx);
+    queue_draft_body(&hub, "Waiting for upload");
+    fx.server.writes.lock().unwrap().lose_reply_to = Some("APPEND");
+    assert!(fx.replay().interrupted.is_some());
+    assert_eq!(fx.on_server(SERVER_DRAFTS), [(1, "Weekly notes".into())]);
+
+    hub.with_session("draft-test", |session| {
+        session
+            .begin_send(&crate::MessageId::new("uncertain-send@x"))
+            .unwrap();
+        session.end_send(Some(crate::compose::SendLock::MaybeSent));
+    })
+    .unwrap();
+    hub.discard(&fx.store, &fx.account.id, &["draft-test".into()])
+        .unwrap();
+    fx.make_due();
+    fx.clear_commands();
+
+    let report = fx.replay();
+    assert_eq!((report.sent, report.waiting), (2, 0), "{report:?}");
+    assert_eq!(
+        fx.mutations(),
+        ["UID STORE 1 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 1"]
+    );
+    assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+}
+
+#[test]
+fn a_confirmed_bridge_send_keeps_its_local_copy_if_sent_vanishes_during_drafts_cleanup() {
+    for stale_draft in [false, true] {
+        let (dir, path) = write_back_db("bridge-send-drafts-cleanup");
+        let server = TestServer::spawn(state_with(vec![
+            mailbox("INBOX", "", 7, &[]),
+            mailbox(SERVER_DRAFTS, "\\Drafts", 64, &[]),
+            mailbox("Filed mail", "\\Sent", 65, &[]),
+        ]));
+        let mut fx = Fixture::with_server_for_backend(
+            Store::open(&path).unwrap(),
+            server,
+            BackendKind::Bridge,
+        );
+        let config = fx.account_config();
+        assert!(!config.append_sent());
+        let account = &fx.account.id;
+        let hub = draft_hub(&dir.path().join("drafts"), &fx);
+        queue_draft_body(&hub, "Original draft");
+        assert_eq!(fx.replay_as_window().sent, 1);
+        queue_draft_body(&hub, "Reviewed revision before Send");
+        assert_eq!(fx.replay_as_window().sent, 1);
+        assert_eq!(fx.on_server(SERVER_DRAFTS), [(2, "Weekly notes".into())]);
+
+        let outgoing = hub
+            .with_session("draft-test", |session| {
+                assert!(
+                    session
+                        .prepare_send()
+                        .unwrap_err()
+                        .contains("on screen before send")
+                );
+                session.mark_seen();
+                let outgoing = session.prepare_send().unwrap();
+                session.begin_send(&outgoing.message_id).unwrap();
+                outgoing
+            })
+            .unwrap();
+        crate::smtp::tests::confirm_fixture_delivery(&fx.backend.config, account, &outgoing.mime)
+            .unwrap();
+        fx.store
+            .record_sent_message(
+                account,
+                "draft-test",
+                &outgoing.message_id,
+                &[],
+                &outgoing.mime,
+                config.append_sent(),
+            )
+            .unwrap();
+        drop(hub);
+
+        // Bridge owns Sent filing. An ordinary edit before Send does not
+        // make Fell upload a second copy or delete anything in Sent.
+        fx.deliver("Filed mail", 1, outgoing.mime.clone());
+        fx.sync();
+        assert!(fx.copy_recorded("Filed mail", 1));
+        fx.server
+            .writes
+            .lock()
+            .unwrap()
+            .acknowledge_expunge_without_removing = stale_draft;
+        fx.clear_commands();
+        let report = fx.replay_as_window();
+        assert_eq!(report.sent, usize::from(!stale_draft), "{report:?}");
+        assert_eq!(report.waiting, usize::from(stale_draft), "{report:?}");
+        assert_eq!(
+            fx.mutations(),
+            ["UID STORE 2 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 2"]
+        );
+        if !stale_draft {
+            assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+            assert_eq!(fx.on_server("Filed mail"), [(1, "Weekly notes".into())]);
+            fx.edit_from_another_client(|client| {
+                client.select("Filed mail").unwrap();
+                client.mark_deleted(1).unwrap();
+                client.expunge_uid(1).unwrap();
+            });
+            fx.sync();
+            assert!(fx.subjects("Filed mail").is_empty());
+            assert_eq!(
+                fx.store
+                    .write_back_status(account, config.append_sent())
+                    .unwrap(),
+                Default::default()
+            );
+            continue;
+        }
+
+        assert_eq!(fx.on_server(SERVER_DRAFTS), [(2, "Weekly notes".into())]);
+        fx.server
+            .writes
+            .lock()
+            .unwrap()
+            .acknowledge_expunge_without_removing = false;
+        fx.edit_from_another_client(|client| {
+            client.select("Filed mail").unwrap();
+            client.mark_deleted(1).unwrap();
+            client.expunge_uid(1).unwrap();
+        });
+        fx.sync();
+        assert!(fx.on_server("Filed mail").is_empty());
+        assert!(fx.mutations().is_empty());
+        assert_eq!(fx.subjects("Filed mail"), ["Weekly notes"]);
+        drop(fx.store);
+        fx.store = Store::open(&path).unwrap();
+        let status = fx
+            .store
+            .write_back_status(account, config.append_sent())
+            .unwrap();
+        assert_eq!(status.notices.len(), 1);
+        assert_eq!(status.notices[0].1.reason, DropReason::UnconfirmedAppend);
+        assert_eq!(status.notices[0].1.kind, OutboxKind::AppendSent);
+        assert_eq!(
+            fx.store
+                .claim_compose_send(account, "draft-test", Some(outgoing.message_id.as_str()))
+                .unwrap(),
+            Some(crate::compose::SendLock::Sent)
+        );
+
+        fx.make_due();
+        assert_eq!(fx.replay_as_window().sent, 1);
+        assert_eq!(fx.replay_as_window(), Default::default());
+        assert!(fx.on_server(SERVER_DRAFTS).is_empty());
+        fx.sync();
+        assert_eq!(fx.subjects("Filed mail"), ["Weekly notes"]);
+        assert_eq!(
+            fx.mutations(),
+            ["UID STORE 2 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 2"]
+        );
+    }
+}
+
+#[test]
 fn sent_append_with_a_lost_reply_is_not_recreated_after_another_client_expunge() {
     let (_dir, path) = write_back_db("sent-client-expunge");
     let fx = Fixture::with(

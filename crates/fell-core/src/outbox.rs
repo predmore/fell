@@ -1002,7 +1002,7 @@ pub(crate) fn mark_append_sent(
          WHERE id = ?1 AND state = 'pending' AND generation IN
              (SELECT generation FROM write_back_accounts WHERE account_id = server_outbox.account_id AND enabled)
            AND NOT EXISTS (SELECT 1 FROM compose_send s WHERE s.account_id = server_outbox.account_id
-                           AND s.draft_id = server_outbox.draft_id AND s.state = 'sent')
+                           AND s.draft_id = server_outbox.draft_id AND s.state != 'clear')
            AND (draft_id IS NULL OR EXISTS (SELECT 1 FROM compose_drafts d
                    WHERE d.account_id = server_outbox.account_id AND d.id = server_outbox.draft_id
                      AND d.discarded_action_id IS NULL))",
