@@ -8,8 +8,10 @@
 #![forbid(unsafe_code)]
 
 mod error;
+pub mod mailbox;
 
 pub use error::{ApiError, ErrorCode};
+pub use mailbox::Mailbox;
 
 macro_rules! opaque_id {
     ($(#[$doc:meta])* $name:ident) => {
@@ -70,6 +72,7 @@ opaque_id!(
 
 /// A service-issued position in an ordered list. Compare anchors from the
 /// same list scope in byte order. A lower anchor is earlier in that list.
+/// Account contributions to the merged inbox share one list scope.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(
     feature = "serde",
@@ -115,6 +118,14 @@ impl StateToken {
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
     }
+}
+
+/// An account read paired with the service's state marker for that read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AtState<T> {
+    pub state: StateToken,
+    pub value: T,
 }
 
 /// Which part of an ordered list to read.
