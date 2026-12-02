@@ -24,7 +24,7 @@ impl Server {
             .env_clear()
             .env("HOME", root)
             .env("FELL_LOG", "debug")
-            .env("FELL_DRAFT_SOCK", root.join("draft.sock"))
+            .env("FELL_DRAFT_SOCK", root.join("runtime/draft.sock"))
             .env("FELL_DRAFT_ROOT", root.join("drafts"))
             .env("FELL_COMPOSE_INDEX", root.join("data/compose-stores"))
             .stdin(Stdio::piped())
@@ -220,7 +220,8 @@ fn debug_log_excludes_draft_text_and_tool_inputs() {
         error["untrusted_email_content"]["error"]
             .as_str()
             .unwrap()
-            .contains(body)
+            .contains(body),
+        "{error}"
     );
 
     let long_body = format!("{body}\n{}", "x".repeat(256 * 1024));
