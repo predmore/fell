@@ -27,8 +27,7 @@ pub struct Prompt {
     text: String,
     /// Byte offset of the caret, always on a char boundary.
     caret: usize,
-    /// The IME's uncommitted text, measured in bytes.
-    marked: Option<Range<usize>>,
+    composition: Option<Composition>,
     pub mode: Mode,
     /// The column `j`/`k` keep, in chars.
     preferred: Option<usize>,
@@ -41,6 +40,13 @@ pub struct Prompt {
     top: std::cell::Cell<usize>,
 }
 
+#[derive(Clone, Debug)]
+struct Composition {
+    /// The IME's uncommitted text, measured in bytes.
+    range: Range<usize>,
+    before: (String, usize),
+}
+
 impl Prompt {
     pub fn text(&self) -> &str {
         &self.text
@@ -51,20 +57,22 @@ impl Prompt {
     }
 
     pub fn marked(&self) -> Option<Range<usize>> {
-        self.marked.clone()
+        self.composition
+            .as_ref()
+            .map(|composition| composition.range.clone())
     }
 
     pub fn unmark(&mut self) {
-        self.marked = None;
+        if let Some(composition) = self.composition.take() {
+            self.remember_composition_edit(composition.before);
+        }
     }
 
     pub fn cancel_composition(&mut self) {
-        let Some(range) = self.marked.take() else {
-            return;
-        };
-        self.caret = range.start;
-        self.text.replace_range(range, "");
-        self.preferred = None;
+        if let Some(composition) = self.composition.take() {
+            (self.text, self.caret) = composition.before;
+            self.preferred = None;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -136,21 +144,40 @@ impl Prompt {
         }
     }
 
-    pub fn replace_input(&mut self, range: Option<Range<usize>>, text: &str) -> Range<usize> {
-        let marked = self.marked.take();
-        let composing = marked.is_some();
-        let range = range
+    fn input_range(&self, range: Option<Range<usize>>) -> Range<usize> {
+        range
             .map(|range| from_utf16(&self.text, range))
-            .or(marked)
-            .unwrap_or(self.caret..self.caret);
-        if !composing && (!range.is_empty() || !text.is_empty()) {
-            self.snapshot();
-        }
+            .or_else(|| self.marked())
+            .unwrap_or(self.caret..self.caret)
+    }
+
+    fn replace_text(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
         let inserted = range.start..range.start + text.len();
         self.text.replace_range(range, text);
         self.caret = inserted.end;
         self.preferred = None;
         inserted
+    }
+
+    pub fn replace_input(&mut self, range: Option<Range<usize>>, text: &str) {
+        let range = self.input_range(range);
+        if text.is_empty()
+            && self
+                .composition
+                .as_ref()
+                .is_some_and(|composition| composition.range == range)
+        {
+            self.cancel_composition();
+            return;
+        }
+        let composition = self.composition.take();
+        if composition.is_none() && (!range.is_empty() || !text.is_empty()) {
+            self.snapshot();
+        }
+        self.replace_text(range, text);
+        if let Some(composition) = composition {
+            self.remember_composition_edit(composition.before);
+        }
     }
 
     pub fn mark_input(
@@ -159,13 +186,24 @@ impl Prompt {
         text: &str,
         selection: Option<Range<usize>>,
     ) {
-        let inserted = self.replace_input(range, text);
-        if !inserted.is_empty() {
-            if let Some(selection) = selection {
-                self.caret = inserted.start + from_utf16(text, selection).end;
-            }
-            self.marked = Some(inserted);
+        if text.is_empty() {
+            self.replace_input(range, text);
+            return;
         }
+        let range = self.input_range(range);
+        let before = self
+            .composition
+            .take()
+            .map(|composition| composition.before)
+            .unwrap_or_else(|| (self.text.clone(), self.caret));
+        let inserted = self.replace_text(range, text);
+        if let Some(selection) = selection {
+            self.caret = inserted.start + from_utf16(text, selection).end;
+        }
+        self.composition = Some(Composition {
+            range: inserted,
+            before,
+        });
     }
 
     pub fn newline(&mut self) {
@@ -451,10 +489,20 @@ impl Prompt {
 
     fn snapshot(&mut self) {
         if self.undo.last().is_none_or(|(text, _)| *text != self.text) {
-            self.undo.push((self.text.clone(), self.caret));
-            if self.undo.len() > 200 {
-                self.undo.remove(0);
-            }
+            self.push_undo((self.text.clone(), self.caret));
+        }
+    }
+
+    fn remember_composition_edit(&mut self, before: (String, usize)) {
+        if self.text != before.0 && self.undo.last().is_none_or(|(text, _)| *text != before.0) {
+            self.push_undo(before);
+        }
+    }
+
+    fn push_undo(&mut self, state: (String, usize)) {
+        self.undo.push(state);
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
         }
     }
 
