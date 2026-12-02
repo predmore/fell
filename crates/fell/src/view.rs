@@ -12921,10 +12921,11 @@ fn conversation(
     };
     let padding = frame.tail_padding.as_ref().filter(|_| scroll.is_some());
     let regroup = frame.regroup.as_ref().filter(|_| leaving.is_none());
-    let split_hint = (regroup.is_some()
-        || shown
-            .iter()
-            .any(|message| message.joined_by_subject || message.merged_by_you))
+    let split_hint = (session.discovers(Action::SplitThread)
+        && (regroup.is_some()
+            || shown
+                .iter()
+                .any(|message| message.joined_by_subject || message.merged_by_you)))
     .then(|| keymap::binding_text(&session.keymap, Action::SplitThread))
     .filter(|key| !key.is_empty())
     .map(|key| format!(" · {key}"));
@@ -23953,7 +23954,7 @@ mod tests {
                 (frame.reserved_height(&inbox.theme), frame.animating)
             };
             let (height, animating) = line(inbox, now);
-            assert!(height > 0.);
+            assert_eq!(height, inbox.theme.ui_px + 20.);
             assert!(!animating);
 
             let mut previous_height = height;

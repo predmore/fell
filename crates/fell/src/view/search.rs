@@ -2366,7 +2366,7 @@ impl MatchLineMotion {
 }
 
 impl MatchLineFrame {
-    const GAP: f32 = 6.;
+    const GAP: f32 = crate::render::BLOCK_GAP / 2.;
 
     fn line_height(theme: &Theme) -> f32 {
         theme.ui_px + 8.

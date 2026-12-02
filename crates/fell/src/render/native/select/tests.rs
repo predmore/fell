@@ -1446,6 +1446,58 @@ fn cached_received_spans_keep_titles_and_interactive_rows_at_both_widths() {
 }
 
 #[test]
+fn stacked_receipt_hides_an_empty_field_label_without_losing_its_slot() {
+    let (_app, mut window, selection) = reader_with_scroll(
+        concat!(
+            "<table><tr><th>NorthwesternServicePoint</th><th>Quantity</th><th>Price</th></tr>",
+            "<tr><td rowspan='2'>Harbour</td><td>2</td><td>12.00</td></tr>",
+            "<tr><td></td><td><a href='https://example.test/receipt'>23.00</a></td></tr>",
+            "<tr><td></td><td></td><td>35.00</td></tr>",
+            "</table>",
+        ),
+        Some(ScrollHandle::new()),
+    );
+    for (width, stacked) in [(980., false), (275., true)] {
+        window.simulate_resize(gpui::size(px(width), px(600.)));
+        window.update(|window, cx| window.draw(cx).clear());
+        let state = selection.0.borrow();
+        let price = state
+            .leaves
+            .iter()
+            .find(|leaf| leaf.text.as_ref() == "23.00")
+            .unwrap();
+        let (id, row, column) = price.ctx.cell.unwrap();
+        assert_eq!(column, 2);
+        let row = state
+            .table_rows
+            .iter()
+            .find(|bounds| bounds.id == (id, row))
+            .unwrap();
+        assert_eq!(row.cells.len(), 3);
+        assert_eq!(row.cells[1].size.height == px(0.), stacked);
+        if stacked {
+            assert_eq!(row.cells[2].top() - row.cells[0].bottom(), px(4.));
+            assert!(
+                row.cells[0].size.height > px(0.),
+                "the carried value is visible"
+            );
+            assert!(
+                row.cells[2].size.height > px(0.),
+                "the linked price is visible"
+            );
+            let last = state
+                .table_rows
+                .iter()
+                .find(|bounds| bounds.id == (id, row.id.1 + 1))
+                .unwrap();
+            assert_eq!(last.cells.len(), 3);
+            assert_eq!(last.cells[0].top(), last.cells[2].top());
+            assert_eq!(last.cells[1].top(), last.cells[2].top());
+        }
+    }
+}
+
+#[test]
 fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     use std::fmt::Write as _;
 

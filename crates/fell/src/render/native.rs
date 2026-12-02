@@ -1556,6 +1556,7 @@ impl TableCells<'_> {
                 });
                 let stacked_continuation = continued
                     .and_then(|at| self.row(at.row() + row_offset).get(at.column()))
+                    .filter(|blocks| !blocks.is_empty())
                     .map(|blocks| {
                         let palette = Palette {
                             foreground: context.palette.dimmed,
@@ -1573,6 +1574,7 @@ impl TableCells<'_> {
                     });
                 TableCell {
                     content,
+                    has_content: !blocks.is_empty(),
                     stacked_continuation,
                     colspan: placement
                         .filter(|_| received.is_some())
@@ -1609,19 +1611,21 @@ impl TableCells<'_> {
                 let mut slot = TableCell::empty(span, continues);
                 if first && *origin + row_offset != 0 {
                     let blocks = &self.row(*origin + row_offset)[*cell];
-                    let palette = Palette {
-                        foreground: context.palette.dimmed,
-                        ..*context.palette
-                    };
-                    slot.stacked_continuation = Some(table_cell_content(
-                        blocks,
-                        BlockPaint {
-                            palette: &palette,
-                            ..context
-                        },
-                        BlockColumn::full(layout.width).with_links(false),
-                        None,
-                    ));
+                    if !blocks.is_empty() {
+                        let palette = Palette {
+                            foreground: context.palette.dimmed,
+                            ..*context.palette
+                        };
+                        slot.stacked_continuation = Some(table_cell_content(
+                            blocks,
+                            BlockPaint {
+                                palette: &palette,
+                                ..context
+                            },
+                            BlockColumn::full(layout.width).with_links(false),
+                            None,
+                        ));
+                    }
                 }
                 slot
             })
@@ -1687,6 +1691,7 @@ fn table_cell_content(
 
 struct TableCell {
     content: AnyElement,
+    has_content: bool,
     stacked_continuation: Option<AnyElement>,
     colspan: usize,
     continues_below: bool,
@@ -1699,6 +1704,7 @@ impl TableCell {
     fn empty(colspan: usize, continues_below: bool) -> Self {
         Self {
             content: div().into_any_element(),
+            has_content: false,
             stacked_continuation: None,
             colspan,
             continues_below,
@@ -2191,10 +2197,10 @@ impl TableElement {
         let label_width = measure.label_width;
         let beside = label_width + TABLE_CELL_PAD_PX + value_basis <= room;
         let mut cells = row.into_iter();
+        let mut has_visible_field = false;
         let row = self
             .row()
             .flex_col()
-            .gap(px(4.))
             .px(px(TABLE_CELL_PAD_PX / 2.))
             .py_2()
             .children(measure.labels.iter().filter_map(|label| {
@@ -2202,7 +2208,14 @@ impl TableElement {
                 if cell.as_ref().is_some_and(|cell| cell.colspan == 0) {
                     return None;
                 }
-                let show_label = cell.as_ref().is_none_or(|cell| cell.colspan <= 1);
+                let has_value = cell
+                    .as_ref()
+                    .is_some_and(|cell| cell.has_content || cell.stacked_continuation.is_some());
+                let show_label = has_value && cell.as_ref().is_some_and(|cell| cell.colspan == 1);
+                // Keep the empty child for selection coordinates, but space
+                // only the fields that are visible.
+                let gap = has_value && has_visible_field;
+                has_visible_field |= has_value;
                 let label = div()
                     .font_weight(FontWeight::BOLD)
                     .text_color(paint(self.palette.dimmed))
@@ -2217,6 +2230,7 @@ impl TableElement {
                 Some(
                     div()
                         .flex()
+                        .when(gap, |field| field.mt(px(4.)))
                         .when_else(
                             beside,
                             |field| field.gap(px(TABLE_CELL_PAD_PX)),
