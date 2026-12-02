@@ -2356,6 +2356,39 @@ pub(crate) struct Declaration {
     pub important: bool,
 }
 
+impl Declaration {
+    pub(crate) fn writing_mode(&self) -> Option<WritingMode> {
+        let name = self.name.as_str();
+        if !matches!(name, "all" | "writing-mode" | "-webkit-writing-mode") {
+            return None;
+        }
+        let value = self.value.as_str();
+        match value {
+            "initial" => Some(WritingMode::Horizontal),
+            "inherit" | "unset" => Some(WritingMode::Inherited),
+            "revert" | "revert-layer" => Some(WritingMode::PossiblyVertical),
+            _ if ["var(", "env(", "attr("]
+                .iter()
+                .any(|prefix| value.starts_with(prefix)) =>
+            {
+                Some(WritingMode::PossiblyVertical)
+            }
+            _ if name == "all" => None,
+            "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb" => Some(WritingMode::Horizontal),
+            "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr" | "tb" | "tb-rl" => {
+                Some(WritingMode::PossiblyVertical)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum WritingMode {
+    Horizontal,
+    Inherited,
+    PossiblyVertical,
+}
+
 /// Inline declarations only, in source order.
 pub(crate) fn style_declarations(element: &scraper::node::Element) -> Vec<Declaration> {
     element.attr("style").map_or_else(Vec::new, |style| {
@@ -2490,17 +2523,29 @@ pub(crate) fn is_zero_length(value: &str) -> bool {
 pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutStyles) {
     use crate::webview_html::VisibilityRules;
 
-    let mut todo = vec![(*dom.root_element(), false, None)];
+    let mut todo = vec![(*dom.root_element(), false, None, false)];
     let mut remove = Vec::new();
     // Subtrees made invisible, and those a descendant makes visible again.
     let (mut concealed, mut revealed) = (Vec::new(), std::collections::HashSet::new());
-    while let Some((node, inherited_zero, hidden_root)) = todo.pop() {
+    while let Some((node, inherited_zero, hidden_root, vertical_ancestor)) = todo.pop() {
         match node.value() {
             Node::Element(element) => {
                 let (style, uncertain) =
                     styles.visibility_declarations(scraper::ElementRef::wrap(node).unwrap());
                 let zero = !uncertain.affects(VisibilityRules::FONT)
                     && has_zero_font_size(element, &style, inherited_zero);
+                let mode = style
+                    .iter()
+                    .filter_map(|rule| Some((rule.important, rule.writing_mode()?)))
+                    .max_by_key(|(important, _)| *important)
+                    .map_or(WritingMode::Inherited, |(_, mode)| mode);
+                let may_write_vertically = match mode {
+                    WritingMode::Horizontal => false,
+                    WritingMode::Inherited => vertical_ancestor,
+                    WritingMode::PossiblyVertical => true,
+                } || uncertain.affects(VisibilityRules::WRITING_MODE)
+                    || (vertical_ancestor
+                        && uncertain.affects(VisibilityRules::INHERITED_WRITING_MODE));
                 let hidden = !uncertain.affects(VisibilityRules::VISIBILITY)
                     && declared_value(&style, "all").is_none()
                     && match declared_value(&style, "visibility") {
@@ -2511,7 +2556,7 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
                 let removed = !uncertain.affects(VisibilityRules::DISPLAY)
                     && hidden_display(element, &style)
                     || !uncertain.affects(VisibilityRules::BOX)
-                        && zero_clipped_box(element, &style)
+                        && zero_clipped_box(element, &style, may_write_vertically)
                     || (zero || hidden) && element.name() == "br"
                     || hidden && matches!(element.name(), "img" | "hr" | "iframe");
                 let root = match (hidden, hidden_root) {
@@ -2529,7 +2574,10 @@ pub(crate) fn prune_hidden(dom: &mut Html, styles: &crate::webview_html::LayoutS
                     remove_node(node, &mut remove);
                 } else if element.name() != "iframe" {
                     // Visibility is inherited, but a child can make itself visible.
-                    todo.extend(node.children().map(|child| (child, zero, root)));
+                    todo.extend(
+                        node.children()
+                            .map(|child| (child, zero, root, may_write_vertically)),
+                    );
                 }
             }
             Node::Text(_) if inherited_zero || hidden_root.is_some() => remove.push(node.id()),
@@ -2563,16 +2611,15 @@ fn hidden_display(element: &scraper::node::Element, style: &[Declaration]) -> bo
         && (display == Some("none") || (element.attr("hidden").is_some() && display.is_none()))
 }
 
-fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> bool {
+fn zero_clipped_box(
+    element: &scraper::node::Element,
+    style: &[Declaration],
+    may_write_vertically: bool,
+) -> bool {
     if !clips_vertical_overflow(style)
         || ["min-height", "min-block-size"]
             .into_iter()
             .any(|name| declared_value(style, name).is_some_and(|value| !is_zero_length(value)))
-        // Padding stays visible, as in responsive aspect-ratio wrappers.
-        || style.iter().any(|declaration| {
-            declaration.name.starts_with("padding")
-                && !declaration.value.split_ascii_whitespace().all(is_zero_length)
-        })
         || declared_value(style, "all").is_some()
     {
         return false;
@@ -2589,6 +2636,7 @@ fn zero_clipped_box(element: &scraper::node::Element, style: &[Declaration]) -> 
         && ["height", "max-height"]
             .into_iter()
             .any(|name| declared_value(style, name).is_some_and(is_zero_length))
+        && !crate::webview_html::has_visible_padding(style, may_write_vertically)
 }
 
 pub(crate) fn clips_vertical_overflow(style: &[Declaration]) -> bool {
@@ -2623,10 +2671,13 @@ pub(crate) fn has_zero_font_size(
                 .is_some_and(|size| matches!(size.trim(), "1" | "2" | "3" | "4" | "5" | "6" | "7"));
         return inherited && !absolute;
     };
-    if font.name == "font" || declared_value(style, "all").is_some() {
+    if declared_value(style, "all").is_some() {
         return false;
     }
     let size = font.value.as_str();
+    if font.name == "font" {
+        return inherited && matches!(size, "inherit" | "unset");
+    }
     is_zero_length(size)
         || (inherited
             && (matches!(size, "inherit" | "unset" | "smaller" | "larger")
@@ -2637,7 +2688,10 @@ pub(crate) fn has_zero_font_size(
 pub(crate) fn declared_value<'a>(style: &'a [Declaration], property: &str) -> Option<&'a str> {
     style
         .iter()
-        .filter(|declaration| declaration.name == property)
+        .filter(|declaration| {
+            declaration.name == property
+                && (property != "all" || declaration.writing_mode().is_some())
+        })
         .max_by_key(|declaration| declaration.important)
         .map(|declaration| declaration.value.as_str())
 }
@@ -3031,6 +3085,336 @@ mod tests {
                 "Keep resized first line",
             ] {
                 assert!(output.contains(label), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_hiding_rules_and_winning_shorthands_omit_preheaders() {
+        let source = concat!(
+            "<style>@media (max-width:620px) {",
+            ".repeat {display:none!important;visibility:hidden!important;font-size:0!important}",
+            ".repeat-clip {height:0!important;overflow:hidden!important;padding:0!important}",
+            ".reveal {display:block!important}.resize {font-size:16px!important}",
+            ".unclip {overflow:visible!important}",
+            ".show {visibility:visible!important}",
+            "}</style>",
+            "<span class=repeat style='display:none'>Hide display</span>",
+            "<span class=repeat style='visibility:hidden'>Hide visibility</span>",
+            "<span class=repeat style='font-size:0'>Hide repeated font</span>",
+            "<div class=repeat-clip style='height:0;overflow:hidden'>Hide repeated clip</div>",
+            "<div style='height:0;overflow:hidden;padding:10px;padding:0!important'>Hide padding</div>",
+            "<div style='height:0;overflow:hidden;padding-bottom:10px;padding:0'>Hide side</div>",
+            "<div style='height:0;overflow:hidden;padding:0;padding-bottom:10px'>Keep side</div>",
+            "<div style='height:0;overflow:hidden;padding:0 4px 0;padding-left:0'>Keep right</div>",
+            "<div style='height:0;overflow:hidden;padding-top:4px!important;padding:0'>Keep important</div>",
+            "<div style='height:0;overflow:hidden;padding:4px;padding:0 invalid'>Keep invalid reset</div>",
+            "<div style='height:0;overflow:hidden;padding:10px;",
+            "padding-top:0;padding-right:0;padding-bottom:0;padding-left:0'>Hide all sides</div>",
+            "<div style='height:0;overflow:hidden;padding:0;padding-inline:4px'>Keep logical</div>",
+            "<div style='font-size:0'>",
+            "<span style='font:inherit'>Hide inherited</span>",
+            "<span style='font-size:16px;font:unset'>Hide unset</span>",
+            "<span style='font:16px serif'>Keep absolute</span>",
+            "<span class=resize>Keep responsive font</span></div>",
+            "<span class=reveal style='display:none'>Keep responsive display</span>",
+            "<div class=unclip style='height:0;overflow:hidden'>Keep responsive overflow</div>",
+            "<span class=show style='visibility:hidden'>Keep responsive visibility</span>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "side",
+                "right",
+                "important",
+                "invalid reset",
+                "logical",
+                "absolute",
+                "responsive font",
+                "responsive display",
+                "responsive overflow",
+                "responsive visibility",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn physical_and_logical_padding_share_the_cascade() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {.vertical {writing-mode:vertical-rl}}</style>",
+            "<div class=clip style='padding-inline:10px;padding:0!important'>Hide shorthand</div>",
+            "<div class=clip style='padding:0!important;padding-block:10px'>Hide important</div>",
+            "<div class=clip style='padding-inline:10px;padding-inline:0'>Hide logical</div>",
+            "<div class=clip style='padding-block:10px 0;padding-block-start:0'>Hide start</div>",
+            "<div class=clip dir=rtl style='padding-left:10px;padding-inline:0'>Hide mixed</div>",
+            "<div class=clip style='padding-inline:0;padding-left:10px'>Keep later side</div>",
+            "<div class=clip style='padding-inline:10px!important;padding:0'>Keep important side</div>",
+            "<div class=clip style='padding-left:10px;padding-inline-start:0'>Keep possible RTL</div>",
+            "<div style='writing-mode:vertical-rl'>",
+            "<div class=clip style='padding-left:10px;padding-inline:0'>Keep vertical side</div>",
+            "<div class=clip style='padding-block:10px;padding:0'>Hide vertical reset</div></div>",
+            "<div class=vertical>",
+            "<div class=clip style='padding-left:10px;padding-inline:0'>Keep responsive side</div>",
+            "</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "later side",
+                "important side",
+                "possible RTL",
+                "vertical side",
+                "responsive side",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_winning_media_declarations_can_reveal_preheaders() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".display {display:block;display:none}",
+            ".font {font-size:0!important;font-size:16px}",
+            ".pad {padding:8px;padding:0!important}",
+            ".writing {writing-mode:vertical-rl;writing-mode:horizontal-tb}",
+            ".overflow {overflow:visible;overflow:auto hidden}",
+            ".reveal {display:block!important;display:none}",
+            ".invalid-font {font-size:16px;font-size:0bogus!important}",
+            ".invalid-pad {padding:8px;padding:0 0 0 0 0!important}",
+            ".invalid-overflow {overflow:visible;overflow:bogus hidden!important}",
+            "}</style>",
+            "<div class=display style='display:none'>Hide display</div>",
+            "<div class=font style='font-size:0'>Hide font</div>",
+            "<div class='clip pad'>Hide padding</div>",
+            "<div class='clip writing' style='padding-left:10px;padding-inline:0'>Hide writing</div>",
+            "<div class='clip overflow'>Hide overflow</div>",
+            "<div class=reveal style='display:none'>Keep responsive reveal</div>",
+            "<div class=invalid-font style='font-size:0'>Keep valid size</div>",
+            "<div class='clip invalid-pad'>Keep valid padding</div>",
+            "<div class='clip invalid-overflow'>Keep valid overflow</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "responsive reveal",
+                "valid size",
+                "valid padding",
+                "valid overflow",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn media_shorthands_share_the_cascade_with_their_longhands() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".pad {padding-top:12px;padding:0!important}",
+            ".logical {padding-inline-start:12px;padding:0!important}",
+            ".font {font-size:0!important;font:16px sans-serif}",
+            ".display {display:none!important;all:initial}",
+            ".overflow {overflow:visible;overflow-y:hidden!important}",
+            ".real-pad {padding:0!important;padding-top:12px!important}",
+            ".real-font {font-size:0;font:16px sans-serif!important}",
+            ".real-display {display:none;all:initial!important}",
+            ".real-overflow {overflow-y:hidden;overflow:visible!important}",
+            "}</style>",
+            "<div class='clip pad'>Hide padding</div>",
+            "<div class='clip logical'>Hide logical padding</div>",
+            "<div class=font style='font-size:0'>Hide font</div>",
+            "<div class=display style='display:none'>Hide display</div>",
+            "<div class='clip overflow'>Hide overflow</div>",
+            "<div class='clip real-pad'>Keep padding</div>",
+            "<div class=real-font style='font-size:0'>Keep font</div>",
+            "<div class=real-display style='display:none'>Keep display</div>",
+            "<div class='clip real-overflow'>Keep overflow</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in ["padding", "font", "display", "overflow"] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_padding_and_zero_media_fonts_keep_preheaders_hidden() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".pad {padding:0 0 0 0 0}",
+            ".font {font-size:16px;font:0px sans-serif!important}",
+            ".line {font:0px/0 a}",
+            ".normal {font:normal 0px/0 sans-serif!important}",
+            ".italic {font:italic 0px sans-serif}",
+            ".bold {font:bold 0px sans-serif}",
+            ".weight {font:700 0px sans-serif}",
+            ".invalid-font {font-size:16px;font:0px 123!important}",
+            ".invalid-font-reset {font-size:0;font:0px 123!important}",
+            ".invalid-height {height:0;height:0px extra!important}",
+            ".invalid-overflow {overflow:hidden;overflow:bogus!important}",
+            ".calculated {padding:0 min(2px, 4px)}",
+            ".medium {font-size:medium}",
+            ".auto {height:auto}",
+            "}</style>",
+            "<div class=clip style='padding:0 0 0 0 0'>Hide invalid count</div>",
+            "<div class=clip style='padding:0;padding:0bogus'>Hide invalid unit</div>",
+            "<div class='clip pad'>Hide invalid media padding</div>",
+            "<div class=font style='font-size:0'>Hide zero font</div>",
+            "<div class=line style='font-size:0'>Hide zero line</div>",
+            "<div class=normal style='font-size:0'>Hide normal font</div>",
+            "<div class=italic style='font-size:0'>Hide italic font</div>",
+            "<div class=bold style='font-size:0'>Hide bold font</div>",
+            "<div class=weight style='font-size:0'>Hide weighted font</div>",
+            "<div class=invalid-font-reset style='font-size:0'>Hide invalid font</div>",
+            "<div class='clip invalid-height'>Hide invalid height</div>",
+            "<div class='clip invalid-overflow'>Hide invalid overflow</div>",
+            "<div class=clip style='--p:10px;padding:var(--p)'>Keep variable padding</div>",
+            "<div class=clip style='padding:calc(2px + 4px)'>Keep calculated padding</div>",
+            "<div class='clip calculated'>Keep mixed calculated padding</div>",
+            "<div class=invalid-font style='font-size:0'>Keep valid font</div>",
+            "<div class=medium style='font-size:0'>Keep medium font</div>",
+            "<div class='clip auto'>Keep auto height</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "variable padding",
+                "calculated padding",
+                "mixed calculated padding",
+                "valid font",
+                "medium font",
+                "auto height",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_media_keywords_leave_hiding_declarations_in_effect() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".font {font-size:0;font-size:normal!important}",
+            ".width {font-size:0;font:100% 16px/1.4 sans-serif!important}",
+            ".height {height:0;height:none!important}",
+            ".display {display:none;display:blockk!important}",
+            ".visibility {visibility:hidden;visibility:shown!important}",
+            ".real-font {font:condensed 16px/1.4 sans-serif}",
+            ".real-height {max-height:none}",
+            ".real-display {display:-webkit-box}",
+            ".multi-display {display:inline flow-root}",
+            ".real-visibility {visibility:visible}",
+            "}</style>",
+            "<div class=font style='font-size:0'>Hide font</div>",
+            "<div class=width style='font-size:0'>Hide percentage width</div>",
+            "<div class='clip height'>Hide height</div>",
+            "<div class=display style='display:none'>Hide display</div>",
+            "<div class=visibility style='visibility:hidden'>Hide visibility</div>",
+            "<div class=real-font style='font-size:0'>Keep condensed font</div>",
+            "<div class=real-height style='max-height:0;overflow:hidden'>Keep maximum height reset</div>",
+            "<div class=real-display style='display:none'>Keep vendor display</div>",
+            "<div class=multi-display style='display:none'>Keep multi-keyword display</div>",
+            "<div class=real-visibility style='visibility:hidden'>Keep visibility</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "condensed font",
+                "maximum height reset",
+                "vendor display",
+                "multi-keyword display",
+                "visibility",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn media_zero_lengths_accept_mixed_case_units() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden}",
+            "@media (max-width:620px) {",
+            ".pad {padding:0PT!important}.font {font-size:0PX}.height {height:0Pt}",
+            "}</style>",
+            "<div class='clip pad'>Hide padding</div>",
+            "<div class=font style='font-size:0'>Hide font</div>",
+            "<div class='clip height'>Hide height</div>",
+            "<p>Keep body</p>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            assert!(output.contains("Keep body"), "{output}");
+        }
+    }
+
+    #[test]
+    fn horizontal_writing_mode_resets_clipped_preheader_padding() {
+        let source = concat!(
+            "<style>.clip {height:0;overflow:hidden;padding-left:10px;padding-inline:0}",
+            "@media (max-width:620px) {",
+            ".initial {writing-mode:initial!important}",
+            ".inherit {writing-mode:inherit!important}",
+            ".invalid {writing-mode:horizontal-tb;writing-mode:vertical!important}",
+            "}</style>",
+            "<div style='writing-mode:vertical-rl'>",
+            "<div class=clip style='writing-mode:horizontal-tb'>Hide reset</div>",
+            "<div class=clip style='writing-mode:initial'>Hide initial</div>",
+            "<div class=clip style='writing-mode:unset'>Keep inherited vertical</div>",
+            "<div class=clip style='writing-mode:revert-layer'>Keep rolled-back mode</div>",
+            "<div style='all:horizontal-tb'><div class=clip>Keep invalid all</div></div>",
+            "<div class='clip inherit' style='writing-mode:horizontal-tb'>Keep responsive inherit</div>",
+            "<div style='all:initial'><div class=clip>Hide after all reset</div></div>",
+            "</div>",
+            "<div class=clip style='writing-mode:vertical-rl;writing-mode:horizontal-tb'>Hide later</div>",
+            "<div class=clip style='writing-mode:horizontal-tb!important;writing-mode:vertical-rl'>Hide important</div>",
+            "<div class=clip style='writing-mode:vertical-rl!important;writing-mode:horizontal-tb'>Keep important vertical</div>",
+            "<div class=clip style='writing-mode:inherit'>Hide inherit</div>",
+            "<div class=clip style='writing-mode:unset'>Hide unset</div>",
+            "<div class=clip style='writing-mode:horizontal-tb;writing-mode:vertical!important'>Hide invalid mode</div>",
+            "<div class='clip invalid'>Hide invalid media mode</div>",
+            "<div class=clip style='writing-mode:vertical-rl;writing-mode:lr-tb'>Hide legacy horizontal</div>",
+            "<div style='writing-mode:vertical-rl'><div class=clip style='writing-mode:rl-tb'>",
+            "Hide legacy override</div></div>",
+            "<div class='clip initial'>Hide responsive initial</div>",
+            "<div class='clip inherit'>Hide responsive horizontal inherit</div>",
+        );
+        let reader = html_to_document(source).plain_text();
+        let reply = crate::quote::quote_source_html(source).unwrap();
+        for output in [reader, reply] {
+            assert!(!output.contains("Hide"), "{output}");
+            for label in [
+                "inherited vertical",
+                "rolled-back mode",
+                "invalid all",
+                "responsive inherit",
+                "important vertical",
+            ] {
+                assert!(output.contains(&format!("Keep {label}")), "{output}");
             }
         }
     }

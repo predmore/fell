@@ -13,7 +13,7 @@ use selectors::matching::{
     matches_selector,
 };
 
-use crate::html::{self, Declaration};
+use crate::html::{self, Declaration, WritingMode};
 
 use super::WebHeightLimit;
 #[cfg(test)]
@@ -825,13 +825,9 @@ impl<'i> QualifiedRuleParser<'i> for LayoutRules<'_> {
         let has_layout = declarations
             .as_ref()
             .map_or(true, |rules| rules.iter().any(|rule| !neutral(rule)));
-        let visibility = declarations.as_ref().map_or(VisibilityRules::ALL, |rules| {
-            VisibilityRules(
-                rules
-                    .iter()
-                    .fold(0, |mask, rule| mask | VisibilityRules::property(rule)),
-            )
-        });
+        let visibility = declarations
+            .as_deref()
+            .map_or(VisibilityRules::ALL, VisibilityRules::from_declarations);
         // A browser keeps the valid declarations of a rule with an error.
         let broken = declarations.is_err();
         let declarations = declarations.unwrap_or_default();
@@ -1026,7 +1022,7 @@ impl LayoutStyles {
     }
 }
 
-/// A responsive font rule cannot make a display:none preheader visible.
+/// Hiding mechanisms a conditional rule could undo.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct VisibilityRules(u8);
 
@@ -1035,30 +1031,310 @@ impl VisibilityRules {
     pub const BOX: u8 = 2;
     pub const FONT: u8 = 4;
     pub const VISIBILITY: u8 = 8;
-    const ALL: Self = Self(Self::DISPLAY | Self::BOX | Self::FONT | Self::VISIBILITY);
+    pub const WRITING_MODE: u8 = 16;
+    pub const INHERITED_WRITING_MODE: u8 = 32;
+    const ALL: Self = Self(
+        Self::DISPLAY
+            | Self::BOX
+            | Self::FONT
+            | Self::VISIBILITY
+            | Self::WRITING_MODE
+            | Self::INHERITED_WRITING_MODE,
+    );
 
-    fn property(declaration: &Declaration) -> u8 {
-        match declaration.name.as_str() {
-            "all" => Self::ALL.0,
-            "display" => Self::DISPLAY | Self::BOX,
-            "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
-            | "max-block-size" | "overflow" | "overflow-x" | "overflow-y" => Self::BOX,
-            "font" | "font-size" => Self::FONT,
-            "visibility" => Self::VISIBILITY,
-            name if name.starts_with("padding")
-                && !declaration
-                    .value
-                    .split_ascii_whitespace()
-                    .all(html::is_zero_length) =>
-            {
-                Self::BOX
+    fn from_declarations(rules: &[Declaration]) -> Self {
+        // Track only the longhands used by pruning. Padding resolves per edge.
+        const PROPERTIES: &[&str] = &[
+            "display",
+            "visibility",
+            "font-size",
+            "writing-mode",
+            "overflow-y",
+            "height",
+            "min-height",
+            "max-height",
+            "block-size",
+            "min-block-size",
+            "max-block-size",
+        ];
+        let mut winners = HashMap::new();
+        for rule in rules {
+            let name = rule.name.as_str();
+            let properties = match name {
+                "all" if rule.writing_mode().is_some() => PROPERTIES,
+                "font" => &["font-size"],
+                "overflow" => &["overflow-y"],
+                "-webkit-writing-mode" => &["writing-mode"],
+                _ if PROPERTIES.contains(&name) => std::slice::from_ref(&name),
+                _ => continue,
+            };
+            for &property in properties {
+                let Some(mask) = Self::reveal_mask(property, rule) else {
+                    continue;
+                };
+                let winner = winners.entry(property).or_insert((rule.important, mask));
+                if rule.important || !winner.0 {
+                    *winner = (rule.important, mask);
+                }
             }
-            _ => 0,
         }
+        let mask = winners.into_values().fold(0, |mask, (_, bits)| mask | bits);
+        // A rule can match elements with different writing modes.
+        Self(if has_visible_padding(rules, true) {
+            mask | Self::BOX
+        } else {
+            mask
+        })
+    }
+
+    /// An invalid declaration cannot win. A valid or unresolved one may reveal text.
+    fn reveal_mask(property: &str, declaration: &Declaration) -> Option<u8> {
+        let name = declaration.name.as_str();
+        let value = declaration.value.as_str();
+        let (reveals, mask) = match property {
+            "writing-mode" => {
+                return Some(match declaration.writing_mode()? {
+                    WritingMode::PossiblyVertical => Self::WRITING_MODE,
+                    WritingMode::Inherited => Self::INHERITED_WRITING_MODE,
+                    WritingMode::Horizontal => 0,
+                });
+            }
+            "display" => (
+                name == "all"
+                    || value.contains('(')
+                    || value.split_ascii_whitespace().nth(1).is_some()
+                    || keyword_may_reveal(property, value)?,
+                Self::DISPLAY | Self::BOX,
+            ),
+            "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
+            | "max-block-size" => (
+                name == "all" || css_size_may_reveal(property, value)?,
+                Self::BOX,
+            ),
+            "overflow-y" => (
+                name == "all" || overflow_may_reveal(value, name == "overflow")?,
+                Self::BOX,
+            ),
+            "font-size" => (
+                match name {
+                    "font-size" => css_size_may_reveal(property, value)?,
+                    "font" => font_shorthand_may_reveal(value)?,
+                    _ => true,
+                },
+                Self::FONT,
+            ),
+            "visibility" => (
+                name == "all" || value.contains('(') || keyword_may_reveal(property, value)?,
+                Self::VISIBILITY,
+            ),
+            _ => return None,
+        };
+        Some(if reveals { mask } else { 0 })
     }
 
     pub fn affects(self, property: u8) -> bool {
         self.0 & property != 0
+    }
+}
+
+fn keyword_may_reveal(property: &str, value: &str) -> Option<bool> {
+    if matches!(
+        value,
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+    ) || ["-webkit-", "-moz-", "-ms-", "-o-"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+    {
+        return Some(true);
+    }
+    match (property, value) {
+        ("display", "none") | ("visibility", "hidden") => Some(false),
+        (
+            "display",
+            "block"
+            | "inline"
+            | "run-in"
+            | "flow"
+            | "flow-root"
+            | "list-item"
+            | "contents"
+            | "flex"
+            | "grid"
+            | "table"
+            | "ruby"
+            | "math"
+            | "inline-block"
+            | "inline-flex"
+            | "inline-grid"
+            | "inline-table"
+            | "table-caption"
+            | "table-cell"
+            | "table-column"
+            | "table-column-group"
+            | "table-footer-group"
+            | "table-header-group"
+            | "table-row"
+            | "table-row-group"
+            | "ruby-base"
+            | "ruby-base-container"
+            | "ruby-text"
+            | "ruby-text-container",
+        )
+        | ("visibility", "visible" | "collapse" | "force-hidden")
+        | (
+            "font-size",
+            "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large"
+            | "xxx-large" | "larger" | "smaller" | "math",
+        )
+        | ("max-height" | "max-block-size", "none")
+        | ("height" | "min-height" | "block-size" | "min-block-size", "auto")
+        | (
+            "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
+            | "max-block-size",
+            "stretch" | "contain" | "min-content" | "max-content" | "fit-content",
+        ) => Some(true),
+        _ => None,
+    }
+}
+
+fn overflow_may_reveal(value: &str, shorthand: bool) -> Option<bool> {
+    if matches!(
+        value,
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+    ) || value.contains('(')
+    {
+        return Some(true);
+    }
+    let mut words = value.split_ascii_whitespace();
+    let first = words.next()?;
+    let vertical = if shorthand {
+        words.next().unwrap_or(first)
+    } else {
+        first
+    };
+    let valid = |word| {
+        matches!(
+            word,
+            "visible" | "hidden" | "clip" | "auto" | "scroll" | "overlay"
+        )
+    };
+    (words.next().is_none() && valid(first) && valid(vertical))
+        .then_some(!matches!(vertical, "hidden" | "clip"))
+}
+
+// A possible reset must be valid CSS. An invalid declaration leaves an earlier
+// declaration in effect even when its text resembles a zero length.
+fn css_size_may_reveal(property: &str, value: &str) -> Option<bool> {
+    // Functions can resolve to values outside the grammar we model.
+    if value.contains('(') {
+        return Some(true);
+    }
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    let reveals = match parser.next().ok()? {
+        Token::Ident(word) => keyword_may_reveal(property, word.as_ref())?,
+        token => {
+            let length = css_length(token)?;
+            if length < 0. {
+                return None;
+            }
+            length != 0.
+        }
+    };
+    parser.is_exhausted().then_some(reveals)
+}
+
+fn css_length(token: &Token<'_>) -> Option<f32> {
+    match token {
+        Token::Number { value, .. } if *value == 0. => Some(0.),
+        Token::Percentage { unit_value, .. } => Some(*unit_value),
+        Token::Dimension { value, unit, .. } => {
+            const LENGTH_UNITS: &[&str] = &[
+                "px", "cm", "mm", "q", "in", "pc", "pt", "em", "rem", "ex", "rex", "cap", "rcap",
+                "ch", "rch", "ic", "ric", "lh", "rlh", "vw", "vh", "vi", "vb", "vmin", "vmax",
+                "svw", "svh", "svi", "svb", "svmin", "svmax", "lvw", "lvh", "lvi", "lvb", "lvmin",
+                "lvmax", "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb",
+                "cqmin", "cqmax",
+            ];
+            LENGTH_UNITS.contains(&unit.as_ref()).then_some(*value)
+        }
+        _ => None,
+    }
+}
+
+fn font_shorthand_may_reveal(value: &str) -> Option<bool> {
+    // Check the size and family when the shorthand has at most one font qualifier.
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    let first = parser.next().ok()?;
+    let qualifier = match first {
+        Token::Ident(name) => matches!(
+            name.as_ref(),
+            "normal"
+                | "italic"
+                | "oblique"
+                | "small-caps"
+                | "bold"
+                | "bolder"
+                | "lighter"
+                | "ultra-condensed"
+                | "extra-condensed"
+                | "condensed"
+                | "semi-condensed"
+                | "semi-expanded"
+                | "expanded"
+                | "extra-expanded"
+                | "ultra-expanded"
+        ),
+        Token::Number { value, .. } => (1. ..=1000.).contains(value),
+        _ => false,
+    };
+    let size = if qualifier {
+        parser.next().ok().and_then(css_length)
+    } else {
+        css_length(first)
+    };
+    let Some(size) = size else {
+        return Some(true);
+    };
+    if size < 0. {
+        return None;
+    }
+    if parser.try_parse(|parser| parser.expect_delim('/')).is_ok()
+        && !parser.next().is_ok_and(|token| match token {
+            Token::Number { value, .. } => value.is_finite() && *value >= 0.,
+            Token::Ident(name) => *name == "normal",
+            _ => css_length(token).is_some_and(|length| length.is_finite() && length >= 0.),
+        })
+    {
+        return value.contains('(').then_some(true);
+    }
+    let valid_family = parser
+        .parse_comma_separated(|family| {
+            if family
+                .try_parse(|family| family.expect_string().map(|_| ()))
+                .is_err()
+            {
+                loop {
+                    let name = family.expect_ident()?;
+                    if matches!(
+                        name.as_ref(),
+                        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+                    ) {
+                        return Err(family.new_custom_error::<_, ()>(()));
+                    }
+                    if family.is_exhausted() {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .is_ok();
+    if valid_family {
+        Some(size != 0.)
+    } else {
+        value.contains('(').then_some(true)
     }
 }
 
@@ -1746,6 +2022,94 @@ fn box_edges(style: &[Declaration], property: &str) -> [Option<Length>; 4] {
         }
     }
     edges.map(|edge| edge.map(|(_, length)| length))
+}
+
+fn padding_edge_values(axis: &str, value: &str) -> Option<[Option<bool>; 4]> {
+    let uniform = |visible| edge_values(axis, std::iter::once(Some(visible)));
+    match value {
+        "initial" | "unset" => return Some(uniform(false)),
+        "inherit" | "revert" | "revert-layer" => return Some(uniform(true)),
+        _ => {}
+    }
+    let max_values = match axis {
+        "" => 4,
+        "block" | "inline" => 2,
+        _ => 1,
+    };
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    let mut values = [None; 4];
+    let mut count = 0;
+    while let Ok(token) = parser.next() {
+        let visible = match token {
+            // Substitution can supply multiple sides in a shorthand.
+            Token::Function(name) if matches!(name.as_ref(), "var" | "env" | "attr") => {
+                return Some(uniform(true));
+            }
+            Token::Function(_) => true,
+            token => {
+                let length = css_length(token)?;
+                if length < 0. {
+                    return None;
+                }
+                length != 0.
+            }
+        };
+        if count == max_values {
+            return None;
+        }
+        values[count] = Some(visible);
+        count += 1;
+    }
+    (count > 0).then(|| edge_values(axis, values.into_iter().take(count)))
+}
+
+pub(crate) fn has_visible_padding(style: &[Declaration], may_write_vertically: bool) -> bool {
+    // edge_values returns logical sides in horizontal left-to-right order.
+    // Prune only if the padding wins as zero in either text direction and,
+    // when possible, in vertical writing too.
+    const LOGICAL_TO_PHYSICAL: [[usize; 4]; 6] = [
+        [0, 1, 2, 3],
+        [0, 3, 2, 1],
+        [3, 0, 1, 2],
+        [1, 0, 3, 2],
+        [3, 2, 1, 0],
+        [1, 2, 3, 0],
+    ];
+    let mut edges = [[None; 4]; LOGICAL_TO_PHYSICAL.len()];
+    let orientations = if may_write_vertically { edges.len() } else { 2 };
+    let edges = &mut edges[..orientations];
+    for declaration in style {
+        let (logical, values) = if declaration.name == "all" {
+            if declaration.writing_mode().is_none() {
+                continue;
+            }
+            // Padding is non-inherited, so both keywords reset it to zero.
+            let visible = !matches!(declaration.value.as_str(), "initial" | "unset");
+            (false, [Some(visible); 4])
+        } else if let Some(axis) = property_axis(&declaration.name, "padding") {
+            let logical = axis.starts_with("block") || axis.starts_with("inline");
+            let Some(values) = padding_edge_values(axis, &declaration.value) else {
+                continue;
+            };
+            (logical, values)
+        } else {
+            continue;
+        };
+        for (edges, mapping) in edges.iter_mut().zip(LOGICAL_TO_PHYSICAL) {
+            let physical = if logical {
+                mapping.map(|side| values[side])
+            } else {
+                values
+            };
+            update_edges(edges, physical, declaration.important);
+        }
+    }
+    edges
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|&(_, visible)| visible)
 }
 
 fn shorthand_font(mut value: &str) -> Option<(Length, &str, &str)> {
