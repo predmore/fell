@@ -106,6 +106,11 @@ struct SrcLine<'a> {
 
 /// Write the native HTML document in the editor's Markdown dialect.
 pub(crate) fn document_to_markdown(blocks: &[fell_render::Block]) -> String {
+    markdown_blocks_from_html(blocks, false)
+}
+
+/// Recover hard breaks when opening a draft whose only body is HTML.
+pub(crate) fn html_draft_to_markdown(blocks: &[fell_render::Block]) -> String {
     markdown_blocks_from_html(blocks, true)
 }
 
@@ -122,10 +127,17 @@ fn markdown_blocks_from_html(blocks: &[fell_render::Block], keep_breaks: bool) -
                         markdown_inlines(inlines, false)
                     )
                 }
-                Block::Paragraph { inlines } => markdown_inlines(inlines, keep_breaks)
-                    .trim_end_matches([' ', '\t'])
-                    .trim_end_matches("\\\n")
-                    .to_owned(),
+                Block::Paragraph { inlines } => {
+                    let mut text = markdown_inlines(inlines, keep_breaks);
+                    if keep_breaks {
+                        let end = text
+                            .trim_end_matches([' ', '\t'])
+                            .trim_end_matches("\\\n")
+                            .len();
+                        text.truncate(end);
+                    }
+                    text
+                }
                 Block::List {
                     ordered,
                     start,
@@ -210,7 +222,11 @@ fn markdown_inlines(inlines: &[fell_render::Inline], keep_breaks: bool) -> Strin
                 let label = StyledDocument::blocks_text(&[fell_render::Block::Paragraph {
                     inlines: children.clone(),
                 }]);
-                let label = label.replace('\n', if keep_breaks { "\\\n" } else { " " });
+                let label = if keep_breaks {
+                    label.replace('\n', "\\\n")
+                } else {
+                    label
+                };
                 text.push_str(&format!(
                     "[{}]({})",
                     label.replace("](", "] ("),

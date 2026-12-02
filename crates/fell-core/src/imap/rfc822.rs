@@ -298,7 +298,7 @@ pub(crate) fn html_draft_body(html: &str) -> String {
     if doc.plain_text().trim().is_empty() {
         return String::new();
     }
-    crate::compose::document_to_markdown(&doc.blocks)
+    crate::compose::html_draft_to_markdown(&doc.blocks)
 }
 
 /// Parse the exact outgoing MIME without inventing a server copy or UID.

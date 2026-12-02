@@ -646,4 +646,12 @@ mod tests {
             "**Ada**\n\\- not a list\n1\\. not a number\n\na\\*b\\_c \\[x\\]"
         );
     }
+
+    #[test]
+    fn a_rich_pasted_link_keeps_its_existing_line_break() {
+        assert_eq!(
+            rich("<p><a href='https://example.com/'>line<br>two</a></p>"),
+            "[line](https://example.com/)\n[two](https://example.com/)"
+        );
+    }
 }
