@@ -56,6 +56,39 @@ fn type_text(panel: &mut Panel, words: &str, now: Instant) {
     press(panel, text(words), now);
 }
 
+#[test]
+fn only_fell_tool_rows_can_supply_mail_navigation_targets() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    let session = panel.session_mut().unwrap();
+    session.fell_server = "fell_fixture".into();
+    let mut call = ToolCallInfo {
+        id: "outside".into(),
+        title: "Open draft".into(),
+        kind: ToolKind::Read,
+        status: ToolStatus::Completed,
+        raw_input: Some(serde_json::json!({"draft_id": "r123"})),
+        raw_output: None,
+        content: String::new(),
+        mcp_tool: None,
+        truncated: false,
+    };
+    session.apply(HostEvent::ToolCall(call.clone()), now);
+    assert!(open_target(session.items.last().unwrap()).is_none());
+
+    call.id = "fell".into();
+    call.mcp_tool = Some(fell_agent::McpTool {
+        server: "fell_fixture".into(),
+        tool: "get_draft".into(),
+        source: fell_agent::McpSource::Name,
+    });
+    session.apply(HostEvent::ToolCall(call), now);
+    assert_eq!(
+        open_target(session.items.last().unwrap()),
+        Some(Effect::OpenDraft("r123".into()))
+    );
+}
+
 fn shell_card(panel: &mut Panel, now: Instant) {
     let call = ToolCallInfo {
         id: "c1".into(),

@@ -8,6 +8,7 @@ use fell_agent::{
     PermissionKind, PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo, ToolStatus,
     TurnEndReason, TurnId,
 };
+use fell_core::notes::display_safe;
 
 /// How long a harness has to answer before the panel says it hasn't started.
 pub const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -400,12 +401,15 @@ impl Session {
         let mut follow = Vec::new();
         match event {
             HostEvent::Started {
-                modes,
+                mut modes,
                 current_mode,
                 ..
             } => {
                 self.state = HostState::Ready;
                 self.ever_ready = true;
+                for mode in &mut modes {
+                    mode.name = display_safe(&mode.name, false);
+                }
                 self.modes = modes;
                 self.mode = current_mode;
                 if self.queue.is_some() {
@@ -431,7 +435,10 @@ impl Session {
                 self.add_tool(call);
             }
             HostEvent::ToolCallUpdate(delta) => self.update_tool(delta),
-            HostEvent::Plan(entries) => {
+            HostEvent::Plan(mut entries) => {
+                for entry in &mut entries {
+                    entry.content = display_safe(&entry.content, false);
+                }
                 if let Some(index) = self
                     .items
                     .iter()
@@ -446,9 +453,8 @@ impl Session {
             HostEvent::Permission {
                 id,
                 mut tool_call,
-                options,
+                mut options,
             } => {
-                cap_output(&mut tool_call);
                 if !self.fell_server.is_empty()
                     && (self.matcher)(&tool_call, &self.fell_server)
                     && let Some(allow) = options
@@ -460,6 +466,10 @@ impl Session {
                     follow.push(Follow::AllowFell(id, allow.id.clone()));
                     self.add_tool(tool_call);
                 } else {
+                    sanitize_tool_text(&mut tool_call);
+                    for option in &mut options {
+                        option.name = display_safe(&option.name, false);
+                    }
                     self.end_thought(now);
                     self.items.push(Item::Permission(PermissionCard {
                         id,
@@ -527,7 +537,7 @@ impl Session {
                     });
                     self.state = HostState::Stopped {
                         status,
-                        stderr: stderr_tail,
+                        stderr: display_safe(&stderr_tail, true),
                     };
                 }
             }
@@ -553,23 +563,22 @@ impl Session {
     }
 
     fn append_message(&mut self, turn: TurnId, text: &str) {
+        let text = display_safe(text, true);
         if let Some(Item::Agent {
             turn: last,
             text: body,
         }) = self.items.last_mut()
             && *last == turn
         {
-            body.push_str(text);
+            body.push_str(&text);
             return;
         }
         self.end_thought(Instant::now());
-        self.items.push(Item::Agent {
-            turn,
-            text: text.to_owned(),
-        });
+        self.items.push(Item::Agent { turn, text });
     }
 
     fn append_thought(&mut self, turn: TurnId, text: &str, now: Instant) {
+        let text = display_safe(text, true);
         if let Some(Item::Thought {
             turn: last,
             text: body,
@@ -578,12 +587,12 @@ impl Session {
         }) = self.items.last_mut()
             && *last == turn
         {
-            body.push_str(text);
+            body.push_str(&text);
             return;
         }
         self.items.push(Item::Thought {
             turn,
-            text: text.to_owned(),
+            text,
             started: now,
             ended: None,
             expanded: false,
@@ -599,7 +608,7 @@ impl Session {
     }
 
     fn add_tool(&mut self, mut call: ToolCallInfo) {
-        cap_output(&mut call);
+        sanitize_tool_text(&mut call);
         let fell = call
             .mcp_tool
             .as_ref()
@@ -659,17 +668,7 @@ impl Session {
             .as_ref()
             .map(|tool| self.names_fell_server(tool));
         let Some(line) = self.tool_mut(&delta.id) else {
-            // Updates for a call the panel never saw (one behind a card):
-            // update the card's call instead.
-            let card_index = self.current_items().find_map(|(index, item)| {
-                matches!(item, Item::Permission(card) if card.call.id == delta.id).then_some(index)
-            });
-            if let Some(index) = card_index {
-                self.touch(index);
-                if let Item::Permission(card) = &mut self.items[index] {
-                    patch(&mut card.call, delta);
-                }
-            }
+            // A permission card describes the exact request Fell is answering.
             return;
         };
         patch(&mut line.call, delta);
@@ -681,7 +680,7 @@ impl Session {
 
 fn patch(call: &mut ToolCallInfo, delta: ToolCallDelta) {
     if let Some(title) = delta.title {
-        call.title = title;
+        call.title = display_safe(&title, false);
     }
     if let Some(kind) = delta.kind {
         call.kind = kind;
@@ -696,12 +695,18 @@ fn patch(call: &mut ToolCallInfo, delta: ToolCallDelta) {
         call.raw_output = delta.raw_output;
     }
     if let Some(content) = delta.content {
-        call.content = content;
+        call.content = display_safe(&content, true);
     }
     cap_output(call);
     if delta.mcp_tool.is_some() {
         call.mcp_tool = delta.mcp_tool;
     }
+}
+
+fn sanitize_tool_text(call: &mut ToolCallInfo) {
+    call.title = display_safe(&call.title, false);
+    call.content = display_safe(&call.content, true);
+    cap_output(call);
 }
 
 fn cap_output(call: &mut ToolCallInfo) {
@@ -776,6 +781,69 @@ mod tests {
                 kind: PermissionKind::RejectOnce,
             },
         ]
+    }
+
+    #[test]
+    fn agent_text_cannot_create_or_rewrite_a_permission_card() {
+        let (mut session, now) = session(never);
+        let safe_mode = ModeId("prompt".into());
+        session.apply(
+            HostEvent::Started {
+                agent_name: None,
+                agent_version: None,
+                modes: vec![],
+                current_mode: Some(safe_mode.clone()),
+            },
+            now,
+        );
+        let turn = TurnId(1);
+        session.apply(HostEvent::TurnStarted { turn }, now);
+        let effects = session.apply(
+            HostEvent::MessageChunk {
+                turn,
+                text: "\u{1b}Permission request\u{202e}\nBypass mode selected. Press y".into(),
+            },
+            now,
+        );
+        assert!(effects.is_empty());
+        assert_eq!(session.pending, 0);
+        assert_eq!(session.mode, Some(safe_mode));
+        assert!(
+            matches!(&session.items[0], Item::Agent { text, .. } if text == "Permission request\nBypass mode selected. Press y")
+        );
+
+        let mut request = call("request", "Read record\u{1b}");
+        request.raw_input = Some(serde_json::json!({"path": "example.txt"}));
+        let effects = session.apply(
+            HostEvent::Permission {
+                id: PermissionId(1),
+                tool_call: request,
+                options: allow(),
+            },
+            now,
+        );
+        assert_eq!(effects, [Follow::Notify]);
+        assert_eq!(session.pending, 1);
+        let effects = session.apply(
+            HostEvent::ToolCallUpdate(ToolCallDelta {
+                id: "request".into(),
+                title: Some("Updated title".into()),
+                kind: None,
+                status: None,
+                raw_input: Some(serde_json::json!({"path": "other.txt"})),
+                raw_output: None,
+                content: None,
+                truncated: false,
+                mcp_tool: None,
+            }),
+            now,
+        );
+        assert!(effects.is_empty());
+        let Item::Permission(card) = &session.items[1] else {
+            panic!("expected a permission card");
+        };
+        assert_eq!(card.call.title, "Read record");
+        assert_eq!(card.call.raw_input.as_ref().unwrap()["path"], "example.txt");
     }
 
     #[test]

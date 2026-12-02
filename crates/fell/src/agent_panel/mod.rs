@@ -1109,16 +1109,21 @@ fn open_target(item: &Item) -> Option<Effect> {
     let Item::Tools(group) = item else {
         return None;
     };
-    group.calls.iter().rev().find_map(|line| {
-        let input = line.call.raw_input.as_ref()?;
-        if let Some(draft) = input.get("draft_id").and_then(|id| id.as_str()) {
-            return Some(Effect::OpenDraft(draft.to_owned()));
-        }
-        input
-            .get("thread_id")
-            .and_then(|id| id.as_str())
-            .map(|thread| Effect::OpenThread(thread.to_owned()))
-    })
+    group
+        .calls
+        .iter()
+        .rev()
+        .filter(|line| line.fell)
+        .find_map(|line| {
+            let input = line.call.raw_input.as_ref()?;
+            if let Some(draft) = input.get("draft_id").and_then(|id| id.as_str()) {
+                return Some(Effect::OpenDraft(draft.to_owned()));
+            }
+            input
+                .get("thread_id")
+                .and_then(|id| id.as_str())
+                .map(|thread| Effect::OpenThread(thread.to_owned()))
+        })
 }
 
 #[cfg(test)]

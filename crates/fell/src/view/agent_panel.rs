@@ -12,6 +12,7 @@ use fell_agent::{
     Prompt, ToolCallInfo, ToolKind, ToolStatus,
 };
 use fell_core::AgentGrant;
+use fell_core::notes::display_safe;
 use futures::StreamExt;
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
@@ -776,7 +777,7 @@ impl Inbox {
                 .agent
                 .hosts
                 .get(&session.account)
-                .map(AcpHost::stderr_tail),
+                .map(|host| display_safe(&host.stderr_tail(), true)),
             _ => None,
         }
     }
@@ -2319,7 +2320,12 @@ fn tool_line(theme: &Theme, group: &agent_panel::session::ToolGroup, measure: f3
                 let input = call
                     .raw_input
                     .as_ref()
-                    .map(|input| serde_json::to_string_pretty(input).unwrap_or_default())
+                    .map(|input| {
+                        display_safe(
+                            &serde_json::to_string_pretty(input).unwrap_or_default(),
+                            true,
+                        )
+                    })
                     .unwrap_or_default();
                 div()
                     .pl(px(18.))
@@ -2376,7 +2382,7 @@ fn detail(call: &ToolCallInfo) -> Option<String> {
     ["query", "subject", "label", "folder"]
         .iter()
         .find_map(|key| input.get(*key).and_then(|value| value.as_str()))
-        .map(|value| value.chars().take(120).collect())
+        .map(|value| display_safe(value, false).chars().take(120).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2599,7 +2605,10 @@ fn input_line(call: &ToolCallInfo) -> Option<String> {
             other => other.to_string(),
         })
         .unwrap_or_else(|| input.to_string());
-    let text: String = text.chars().take(300).collect();
+    let text: String = display_safe(&text.replace('\n', "\\n"), false)
+        .chars()
+        .take(300)
+        .collect();
     (!text.is_empty() && text != call.title).then_some(text)
 }
 
@@ -2641,7 +2650,9 @@ fn notice_line(theme: &Theme, notice: &Notice, label: &str) -> gpui::Div {
             .child(text)
             .child(div().h(px(1.)).flex_1().bg(rgb(theme.border)));
     }
-    div().text_color(rgb(theme.dimmed)).child(text)
+    div()
+        .text_color(rgb(theme.dimmed))
+        .child(display_safe(&text, true))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2801,7 +2812,7 @@ fn state_card(
         HostState::NotStarted => (
             format!("{label} hasn't started"),
             Some("Enter shows its output · r restarts".into()),
-            host.map(AcpHost::stderr_tail),
+            host.map(|host| display_safe(&host.stderr_tail(), true)),
         ),
         HostState::NeedsAuth(_) => (
             format!("Sign in to {label} first"),
@@ -2818,7 +2829,10 @@ fn state_card(
         ),
         HostState::Failed(reason) => (
             format!("{label} can't start"),
-            Some(format!("{reason} · Enter chooses another")),
+            Some(format!(
+                "{} · Enter chooses another",
+                display_safe(reason, false)
+            )),
             None,
         ),
         HostState::Stopped { stderr, .. } => (
