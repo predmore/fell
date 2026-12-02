@@ -304,6 +304,7 @@ pub(super) fn suggest(
 pub(crate) struct PhraseMatch {
     pub filter_value: String,
     pub name: Option<String>,
+    pub is_exact: bool,
 }
 
 impl Store {
@@ -318,7 +319,8 @@ impl Store {
         let phrase = fold(phrase);
         let mut stmt = self.conn.prepare_cached(
             "SELECT address, name FROM correspondents
-             WHERE account_id = ?1 AND (NOT ?2 OR received_from > 0)
+             WHERE account_id = ?1
+               AND ((?2 AND received_from > 0) OR (NOT ?2 AND sent_to > 0))
              ORDER BY address",
         )?;
         let mut rows = stmt.query(params![account.as_str(), sender])?;
@@ -360,7 +362,11 @@ impl Store {
         }
         Ok(matches
             .into_iter()
-            .map(|(filter_value, name)| PhraseMatch { filter_value, name })
+            .map(|(filter_value, name)| PhraseMatch {
+                filter_value,
+                name,
+                is_exact: best >= 3,
+            })
             .collect())
     }
 }

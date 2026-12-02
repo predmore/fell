@@ -11,7 +11,7 @@ use crate::{AccountId, Result, Store};
 pub struct PlanOutcome {
     pub plan: QueryPlan,
     pub explanation: Option<String>,
-    /// Empty unless the user needs to choose a correspondent.
+    /// Matches that need confirmation before they become a filter.
     pub candidates: Vec<PlanCandidate>,
 }
 
@@ -34,15 +34,14 @@ pub fn plan(query: &str, now: &Zoned, store: &Store, account: &AccountId) -> Res
     if !outcome.plan.filters.is_empty() {
         return Ok(outcome);
     }
-    if let Some(phrase) = outcome.plan.interpret_dates(now)? {
-        outcome.explanation = Some(format!("Interpreted “{phrase}” as a local date range."));
-    }
+    outcome.explanation = interpret_date_phrase(&mut outcome.plan, now)?;
     let Some((sender, start, phrase)) = correspondent_phrase(&outcome.plan.text)? else {
         return Ok(outcome);
     };
 
     let range = start..outcome.plan.text.len();
     let matches = store.correspondent_phrase_matches(account, &phrase, sender)?;
+    let exact_match = matches!(matches.as_slice(), [matched] if matched.is_exact);
     for matched in matches {
         if display_safe(&matched.filter_value, false) != matched.filter_value {
             continue;
@@ -67,13 +66,16 @@ pub fn plan(query: &str, now: &Zoned, store: &Store, account: &AccountId) -> Res
             });
         }
     }
-    if outcome.candidates.len() == 1 {
+    if exact_match && outcome.candidates.len() == 1 {
         let chosen = outcome.candidates.pop().expect("one candidate");
         outcome.plan.text.replace_range(chosen.replace_text, "");
         outcome
             .plan
             .text
             .truncate(outcome.plan.text.trim_end().len());
+        if outcome.explanation.is_none() {
+            outcome.explanation = interpret_date_phrase(&mut outcome.plan, now)?;
+        }
         let explanation = outcome.explanation.get_or_insert_with(String::new);
         if !explanation.is_empty() {
             explanation.push(' ');
@@ -83,6 +85,12 @@ pub fn plan(query: &str, now: &Zoned, store: &Store, account: &AccountId) -> Res
         outcome.plan.filters.push(chosen.filter);
     }
     Ok(outcome)
+}
+
+fn interpret_date_phrase(plan: &mut QueryPlan, now: &Zoned) -> Result<Option<String>> {
+    Ok(plan
+        .interpret_dates(now)?
+        .map(|phrase| format!("Interpreted “{phrase}” as a local date range.")))
 }
 
 fn correspondent_phrase(text: &str) -> Result<Option<(bool, usize, String)>> {
@@ -126,19 +134,20 @@ mod tests {
                                          ('b', 'Other', 'other@example.test', 'bridge');",
             )
             .unwrap();
-        for (account, address, name, received) in [
-            ("a", "billing@acme.test", "Billing", 1),
-            ("a", "sales@acme.test", "Sales", 1),
-            ("a", "ada@example.test", "Ada Lovelace", 1),
-            ("a", "ada@other.test", "Ada Lovelace", 1),
-            ("a", "grace@example.test", "Grace Hopper", 0),
-            ("b", "alerts@acme.invalid", "Alerts", 1),
+        for (account, address, name, sent, received) in [
+            ("a", "billing@acme.test", "Billing", 0, 1),
+            ("a", "sales@acme.test", "Sales", 0, 1),
+            ("a", "ada@example.test", "Ada Lovelace", 0, 1),
+            ("a", "ada@other.test", "Ada Lovelace", 0, 1),
+            ("a", "grace@example.test", "Grace Hopper", 1, 0),
+            ("a", "notifications@github.com", "GitHub", 0, 1),
+            ("b", "alerts@acme.invalid", "Alerts", 0, 1),
         ] {
             store
                 .connection()
                 .execute(
-                    "INSERT INTO correspondents VALUES (?1, ?2, ?2, ?3, 0, 0, ?4, 1)",
-                    params![account, address, name, received],
+                    "INSERT INTO correspondents VALUES (?1, ?2, ?2, ?3, 0, ?4, ?5, 1)",
+                    params![account, address, name, sent, received],
                 )
                 .unwrap();
         }
@@ -155,6 +164,16 @@ mod tests {
                 "invoices from Acme last quarter",
                 "invoices after:2026-04-01 before:2026-07-01 from:acme.test",
             ),
+            (
+                "invoices last quarter from Acme",
+                "invoices after:2026-04-01 before:2026-07-01 from:acme.test",
+            ),
+            (
+                "invoices from last quarter",
+                "invoices after:2026-04-01 before:2026-07-01",
+            ),
+            ("welcome to GitHub", "welcome to GitHub"),
+            ("letters from GitHub", "letters from:github.com"),
             (
                 r#"letters to "Grace Hopper""#,
                 "letters to:grace@example.test",
@@ -174,6 +193,21 @@ mod tests {
                 result.plan,
             );
         }
+    }
+
+    #[test]
+    fn a_single_prefix_match_requires_confirmation() {
+        let store = mailbox();
+        let account = AccountId("a".into());
+        let now = "2026-07-02T12:00:00+00:00[UTC]".parse().unwrap();
+        let result = plan("letters to Gra", &now, &store, &account).unwrap();
+
+        assert_eq!(result.plan.to_string(), "letters to Gra");
+        let [candidate] = result.candidates.as_slice() else {
+            panic!("expected one candidate");
+        };
+        assert_eq!(candidate.filter.to_string(), "to:grace@example.test");
+        assert_eq!(&result.plan.text[candidate.replace_text.clone()], "to Gra");
     }
 
     #[test]
