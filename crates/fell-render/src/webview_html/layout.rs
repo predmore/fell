@@ -1105,10 +1105,7 @@ impl VisibilityRules {
                 });
             }
             "display" => (
-                name == "all"
-                    || value.contains('(')
-                    || value.split_ascii_whitespace().nth(1).is_some()
-                    || keyword_may_reveal(property, value)?,
+                name == "all" || display_may_reveal(value)?,
                 Self::DISPLAY | Self::BOX,
             ),
             "height" | "min-height" | "max-height" | "block-size" | "min-block-size"
@@ -1142,6 +1139,42 @@ impl VisibilityRules {
     }
 }
 
+fn display_may_reveal(value: &str) -> Option<bool> {
+    if value.contains('(') {
+        let mut input = ParserInput::new(value);
+        let mut parser = Parser::new(&mut input);
+        parser.look_for_var_or_env_functions();
+        while let Ok(token) = parser.next() {
+            if let Token::Function(name) = token
+                && (matches!(name.as_ref(), "attr" | "if" | "inherit" | "random-item")
+                    || name.starts_with("--"))
+            {
+                return Some(true);
+            }
+        }
+        return parser.seen_var_or_env_functions().then_some(true);
+    }
+    let mut words = value.split_ascii_whitespace();
+    let first = words.next()?;
+    if words.clone().next().is_none() {
+        return keyword_may_reveal("display", first);
+    }
+    let (mut outside, mut inside, mut list_item) = (false, None, false);
+    for word in std::iter::once(first).chain(words) {
+        match word {
+            "block" | "inline" | "run-in" if !outside => outside = true,
+            "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" | "math"
+                if inside.is_none() =>
+            {
+                inside = Some(word);
+            }
+            "list-item" if !list_item => list_item = true,
+            _ => return None,
+        }
+    }
+    (!list_item || matches!(inside, None | Some("flow" | "flow-root"))).then_some(true)
+}
+
 fn keyword_may_reveal(property: &str, value: &str) -> Option<bool> {
     if matches!(
         value,
@@ -1153,7 +1186,10 @@ fn keyword_may_reveal(property: &str, value: &str) -> Option<bool> {
         return Some(true);
     }
     match (property, value) {
-        ("display", "none") | ("visibility", "hidden") => Some(false),
+        ("display", "none") | ("visibility", "hidden" | "collapse") => Some(false),
+        // A client without force-hidden support can still use an earlier
+        // declaration in the same rule.
+        ("visibility", "force-hidden") => None,
         (
             "display",
             "block"
@@ -1185,7 +1221,7 @@ fn keyword_may_reveal(property: &str, value: &str) -> Option<bool> {
             | "ruby-text"
             | "ruby-text-container",
         )
-        | ("visibility", "visible" | "collapse" | "force-hidden")
+        | ("visibility", "visible")
         | (
             "font-size",
             "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large"
