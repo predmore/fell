@@ -63,6 +63,7 @@ impl Inbox {
             self.session.toggle_agent_panel();
         }
         if self.session.agent_focused && self.session.agent_panel.open {
+            self.session.agent_panel.prompt.normal_mode();
             self.agent.latest_glide = None;
             self.agent.mode_picker = Some(picker);
             cx.notify();
@@ -292,6 +293,10 @@ fn confirm_key(key: Option<KeyId>) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_panel::{Cursor, Mode};
+    use fell_agent::{HostEvent, TurnId};
+    use gpui::{KeyDownEvent, Keystroke};
+    use std::time::Instant;
 
     #[test]
     fn permission_skipping_mode_requires_yes() {
@@ -300,6 +305,85 @@ mod tests {
         assert_eq!(confirm_key(Some(KeyId::Char('n'))), Some(false));
         assert_eq!(confirm_key(Some(KeyId::Space)), None);
         assert_eq!(confirm_key(Some(KeyId::Char('y'))), Some(true));
+    }
+
+    #[test]
+    fn dismissing_the_picker_consumes_repeats_until_a_fresh_press() {
+        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                let now = Instant::now();
+                let account = inbox.account_id.as_str().to_owned();
+                let mut session = Session::new(
+                    account.clone(),
+                    "qa".into(),
+                    "QA".into(),
+                    super::super::never_fell,
+                    now,
+                );
+                session.apply(
+                    HostEvent::Started {
+                        agent_name: None,
+                        agent_version: None,
+                        modes: ["default", "bypass"]
+                            .map(|name| fell_agent::Mode {
+                                id: ModeId(name.into()),
+                                name: name.into(),
+                                description: None,
+                            })
+                            .into(),
+                        current_mode: Some(ModeId("default".into())),
+                    },
+                    now,
+                );
+                session.apply(HostEvent::TurnStarted { turn: TurnId(1) }, now);
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = account;
+                panel.open = true;
+                panel.begin_session(session, now);
+                panel.cursor = Some(Cursor::Prompt);
+                panel.prompt.insert("Keep this draft");
+                inbox.session.agent_focused = true;
+
+                let key = |key: &str,
+                           is_held,
+                           inbox: &mut Inbox,
+                           window: &mut gpui::Window,
+                           cx: &mut Context<Inbox>| {
+                    inbox.on_key_down(
+                        &KeyDownEvent {
+                            keystroke: Keystroke::parse(key).unwrap(),
+                            is_held,
+                        },
+                        window,
+                        cx,
+                    );
+                };
+                for dismiss in ["enter", "n->n", "y->y"] {
+                    inbox.session.agent_panel.prompt.insert_mode();
+                    inbox.open_agent_mode_picker(cx);
+                    assert_eq!(inbox.session.agent_panel.prompt.mode, Mode::Normal);
+                    key("j", false, inbox, window, cx);
+                    key("enter", false, inbox, window, cx);
+                    assert!(inbox.agent.mode_picker.as_ref().unwrap().confirm.is_some());
+                    key(dismiss, false, inbox, window, cx);
+                    assert!(inbox.agent.mode_picker.is_none());
+
+                    // A click can resume editing before the key is released.
+                    inbox.session.agent_panel.focus_prompt_insert();
+                    key(dismiss, true, inbox, window, cx);
+                    let panel = &inbox.session.agent_panel;
+                    assert_eq!(panel.prompt.text(), "Keep this draft");
+                    assert!(panel.session().unwrap().queue.is_none());
+                }
+
+                inbox.session.agent_panel.prompt.set_caret(usize::MAX);
+                key("y->y", false, inbox, window, cx);
+                assert_eq!(inbox.session.agent_panel.prompt.text(), "Keep this drafty");
+                key("enter", false, inbox, window, cx);
+                assert!(inbox.session.agent_panel.session().unwrap().queue.is_some());
+            })
+            .unwrap();
     }
 
     #[test]

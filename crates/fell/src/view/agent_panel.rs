@@ -123,6 +123,7 @@ pub(super) struct AgentView {
     new_below: bool,
     latest_glide: Option<Glide>,
     mode_picker: Option<mode_picker::Picker>,
+    pub(super) mode_picker_dismiss_key: Option<String>,
     /// Account, item count and revision the list was measured for.
     synced: (String, usize, u64),
     /// The items the list draws: shared, and copied again only from the
@@ -170,6 +171,7 @@ impl AgentView {
             new_below: false,
             latest_glide: None,
             mode_picker: None,
+            mode_picker_dismiss_key: None,
             synced: (String::new(), 0, 0),
             items: Rc::new(Vec::new()),
             docs: Docs::default(),
@@ -367,6 +369,9 @@ impl Inbox {
         if self.agent.mode_picker.is_some() {
             if !event.is_held {
                 self.agent_mode_key(super::key_from(&event.keystroke), cx);
+                if self.agent.mode_picker.is_none() {
+                    self.agent.mode_picker_dismiss_key = Some(event.keystroke.key.clone());
+                }
             }
             return true;
         }

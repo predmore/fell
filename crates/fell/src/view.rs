@@ -5802,6 +5802,14 @@ impl Inbox {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A repeat of the key that closed the picker still belongs to it.
+        if self.agent.mode_picker_dismiss_key.as_ref() == Some(&event.keystroke.key) {
+            if event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            self.agent.mode_picker_dismiss_key = None;
+        }
         self.recipient_click = None;
         let started = Instant::now();
         self.web_mail.key_started(started);
