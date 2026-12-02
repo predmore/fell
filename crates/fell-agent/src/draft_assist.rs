@@ -48,7 +48,8 @@ impl DraftAssistTask<'_> {
         account: String,
         cancel: AiCancel,
     ) -> Result<AiTaskSpec, DraftAssistInputTooLarge> {
-        let mut instructions = BODY_RULES.to_string();
+        let mut instructions =
+            format!("{BODY_RULES} Keep the body within {MAX_TEXT_BYTES} UTF-8 bytes.");
         let mut input_ids = Vec::new();
         match self {
             Self::Reply {
@@ -101,7 +102,8 @@ impl DraftAssistTask<'_> {
                 "additionalProperties": false,
                 "required": ["body"],
                 "properties": {
-                    "body": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_BYTES}
+                    // JSON Schema's maxLength counts characters. The parser enforces bytes.
+                    "body": {"type": "string", "minLength": 1}
                 }
             }),
             timeout: Duration::from_secs(60),
@@ -241,16 +243,25 @@ mod tests {
 
     #[test]
     fn scripted_answers_allow_only_a_bounded_body_string() {
+        let at_limit = "界".repeat(MAX_TEXT_BYTES / '界'.len_utf8());
         let runner = ScriptedRunner::new([
+            ScriptedResponse::json(json!({"body":at_limit})),
             ScriptedResponse::json(json!({"body":"Looks good\n\u{202e}Thanks\0"})),
             ScriptedResponse::json(json!({"body":"Looks good","bcc":["hidden@example.test"]})),
             ScriptedResponse::json(json!({"body":"Looks good","attachments":["private.pdf"]})),
             ScriptedResponse::json(json!({"body":"Looks good","op":"request_send"})),
             ScriptedResponse::json(json!({"body":42})),
             ScriptedResponse::json(json!({"body":"\u{202e} \0"})),
-            ScriptedResponse::json(json!({"body":"é".repeat(MAX_TEXT_BYTES / 2 + 1)})),
+            ScriptedResponse::json(json!({"body":format!("{at_limit}界")})),
         ]);
         let task = spec(DraftAssistTask::Continue { text: "Hi" });
+        assert!(
+            task.output_schema["properties"]["body"]
+                .get("maxLength")
+                .is_none()
+        );
+        let good = DraftAssistOutput::parse(runner.run(task.clone()).unwrap()).unwrap();
+        assert_eq!(good.into_body(), at_limit);
         let good = DraftAssistOutput::parse(runner.run(task.clone()).unwrap()).unwrap();
         assert_eq!(good.into_body(), "Looks good\nThanks");
         for _ in 0..6 {
