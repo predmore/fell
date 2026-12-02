@@ -3,7 +3,7 @@
 //!
 //! The subject box eases from the width it had on screen to the width of
 //! the text at its new weight. At rest read and unread rows leave the same
-//! gap after the subject. The unread bar starts fading when the subject
+//! gap after the subject. The unread dot starts fading when the subject
 //! switches weight. The snippet follows the subject as the box grows or
 //! shrinks.
 //! Stars fade and scale in and out independently.
@@ -37,7 +37,7 @@ pub struct RowFrame {
     pub subject_w: f32,
     /// The width the subject text is cut to: where the box is going.
     pub subject_room: f32,
-    /// How much of the unread bar shows: 0 read, 1 unread.
+    /// How much of the unread dot shows: 0 read, 1 unread.
     pub unread: f32,
     /// The weight of the sender and subject text in this frame.
     pub bold: bool,

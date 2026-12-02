@@ -2851,7 +2851,6 @@ impl Inbox {
                                         selected: false,
                                         fading: None,
                                         ghost: true,
-                                        bar_dx: 0.0,
                                         date_slot: None,
                                         frame: still_frame(&row, window),
                                         previous_labels: None,
@@ -9799,7 +9798,6 @@ fn thread_list(
                 let offset = inbox.list_offset();
                 let viewport = inbox.list_viewport().unwrap_or(0.0);
                 let last = count - 1;
-                let bar_dx = unread_bar_dx(inbox.motion.pane_entry(Pane::List, frame_now).dx);
                 let capture = inbox.motion.motion.enabled();
                 let mut painted = Vec::new();
                 let ids = inbox.session.threads.iter().map(|row| row.id.as_str());
@@ -9883,7 +9881,6 @@ fn thread_list(
                                 .then_some(fill)
                                 .filter(|&fill| fill > 0.0),
                             ghost: false,
-                            bar_dx,
                             date_slot,
                             frame,
                             previous_labels,
@@ -9965,7 +9962,6 @@ fn thread_list(
                                             .then_some(fill)
                                             .filter(|&fill| fill > 0.0),
                                         ghost: false,
-                                        bar_dx,
                                         date_slot,
                                         frame: still_frame(row, window),
                                         previous_labels: None,
@@ -10059,7 +10055,7 @@ fn thread_list(
                                     &theme_for_rows,
                                     ghost,
                                     text_width,
-                                    (bar_dx, inbox.session.list_label.clone(), date_slot, metrics),
+                                    (inbox.session.list_label.clone(), date_slot, metrics),
                                     GhostLayer::Row { cover: batch },
                                     window,
                                     cx,
@@ -10079,7 +10075,6 @@ fn thread_list(
                                 selected: true,
                                 fading: None,
                                 ghost: true,
-                                bar_dx,
                                 date_slot,
                                 frame: still_frame(previous, window),
                                 previous_labels: None,
@@ -10191,12 +10186,7 @@ fn thread_list(
                                             &theme_for_rows,
                                             (ghost, top - anchor, alpha),
                                             text_width,
-                                            (
-                                                bar_dx,
-                                                inbox.session.list_label.clone(),
-                                                date_slot,
-                                                metrics,
-                                            ),
+                                            (inbox.session.list_label.clone(), date_slot, metrics),
                                             GhostLayer::Ink { over_slider },
                                             window,
                                             cx,
@@ -10267,8 +10257,7 @@ impl BatchSlider {
     }
 }
 
-/// Only the centered ink band of the slot (its unread bar's height)
-/// contains ink.
+/// Only the centered ink band of the slot contains text and markers.
 fn overlaps_row_text(first: f32, last: f32, slot: f32, rows: Rows) -> bool {
     let inset = rows.ink_inset();
     first < slot + rows.height - inset && last + rows.height > slot + inset
@@ -10492,10 +10481,9 @@ fn list_width(width: f32, split: f32) -> f32 {
     (width * split).clamp(280.0, (width - 400.0).max(280.0))
 }
 
-/// The width of a row's text in a list `list_width` wide: less the
-/// border, the unread bar and the row's padding.
+/// The width left for text after the list border and row padding.
 fn row_text_width(list_width: f32) -> f32 {
-    (list_width - LIST_BORDER_PX - 3.0 - 24.0).max(48.0)
+    (list_width - LIST_BORDER_PX - THREAD_ROW_LEFT_PAD - THREAD_ROW_RIGHT_PAD).max(48.0)
 }
 
 /// One layer of a row slot while the list animates: a row `height` tall
@@ -10597,7 +10585,7 @@ fn ghost_row(
     theme: &Theme,
     (ThreadGhost { row, selected }, top, opacity): (ThreadGhost, f32, f32),
     text_width: f32,
-    (bar_dx, label_scope, date_slot, rows): (f32, Option<String>, Option<f32>, Rows),
+    (label_scope, date_slot, rows): (Option<String>, Option<f32>, Rows),
     layer: GhostLayer,
     window: &Window,
     cx: &mut Context<Inbox>,
@@ -10615,7 +10603,6 @@ fn ghost_row(
         selected,
         fading: None,
         ghost: true,
-        bar_dx,
         date_slot,
         frame: still_frame(&row, window),
         previous_labels: None,
@@ -10678,8 +10665,6 @@ struct RowLook {
     fading: Option<f32>,
     /// A row that left the list, fading where it was. Not clickable.
     ghost: bool,
-    /// How far right of its place the unread bar is drawn ([`unread_bar_dx`]).
-    bar_dx: f32,
     date_slot: Option<f32>,
     /// Its weight, star and subject box this frame.
     frame: RowFrame,
@@ -10691,17 +10676,11 @@ struct RowLook {
     rows: Rows,
 }
 
-/// The list's left border, which the unread bars sit just inside.
 const LIST_BORDER_PX: f32 = 2.0;
-
-/// A list sliding in from the left by `pane_dx` (negative) would carry the
-/// unread bars at its left edge outside the window until the last frames
-/// of the slide, so they would pop in at full colour. They are drawn at
-/// the window's edge instead until the list brings them past it: this is
-/// how far right of their place that is.
-fn unread_bar_dx(pane_dx: f32) -> f32 {
-    (-(pane_dx.round() + LIST_BORDER_PX)).max(0.0)
-}
+const THREAD_ROW_LEFT_PAD: f32 = 15.0;
+const THREAD_ROW_RIGHT_PAD: f32 = 12.0;
+const THREAD_LINE_PX: f32 = 22.0;
+const UNREAD_DOT_PX: f32 = 6.0;
 
 fn thread_row(
     theme: &Theme,
@@ -10750,27 +10729,31 @@ fn thread_row(
                 }),
             )
         })
-        // Shorter than the row, so bars on adjacent unread rows stay apart.
-        // A read row keeps the gap but no fill, so a selected row's
-        // highlight shows through it.
-        .child(
-            div()
-                .w(px(3.))
-                .h(px(look.rows.ink))
-                .rounded_r_sm()
-                .when(look.bar_dx > 0.0, |bar| {
-                    bar.relative().left(px(look.bar_dx))
-                })
-                .when(frame.unread > 0.0, |bar| {
-                    bar.bg(rgb(theme.accent)).opacity(frame.unread)
-                }),
-        )
+        .when(frame.unread > 0.0, |row| {
+            let fill = if selected {
+                theme.on_selection_accent
+            } else {
+                theme.accent
+            };
+            let first_line_center = (look.rows.height - THREAD_LINE_PX - look.rows.gap) / 2.0;
+            row.child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .top(px((first_line_center - UNREAD_DOT_PX / 2.0).round()))
+                    .size(px(UNREAD_DOT_PX))
+                    .rounded_full()
+                    .bg(rgb(fill))
+                    .opacity(frame.unread),
+            )
+        })
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .h_full()
-                .px(px(12.))
+                .pl(px(THREAD_ROW_LEFT_PAD))
+                .pr(px(THREAD_ROW_RIGHT_PAD))
                 .flex()
                 .flex_col()
                 .justify_center()
@@ -10953,7 +10936,7 @@ fn thread_line_one(
         window,
     );
     div()
-        .h(px(22.))
+        .h(px(THREAD_LINE_PX))
         .flex()
         .flex_row()
         .items_center()
@@ -11240,6 +11223,15 @@ const LABEL_CHIP_PX: f32 = 20.;
 /// Width of the star slot before the date on every row.
 const STAR_SLOT: f32 = 14.0;
 
+fn unselected_row_text(theme: &Theme, unread: bool) -> u32 {
+    if unread {
+        theme.foreground
+    } else {
+        // Keep the read subject above its snippet in contrast.
+        motion::mix(theme.dimmed, theme.foreground, 0.45)
+    }
+}
+
 /// The weight a row's text takes: bold when unread.
 fn row_weight(unread: bool) -> FontWeight {
     if unread {
@@ -11308,7 +11300,7 @@ fn names(
     let text_color = if selected {
         theme.on_selection
     } else {
-        theme.foreground
+        unselected_row_text(theme, frame.bold)
     };
     let mut line = div().flex().flex_row().whitespace_nowrap();
     let width = if width > limit {
@@ -11377,7 +11369,7 @@ fn thread_line_two(
     let subject_color = if selected {
         theme.on_selection
     } else {
-        theme.foreground
+        unselected_row_text(theme, frame.bold)
     };
     let max_subject = row_widths::SUBJECT_MAX.min(text_width);
     let box_w = frame.subject_w.min(max_subject);
@@ -11439,7 +11431,7 @@ fn thread_line_two(
     div()
         .relative()
         .w(px(text_width))
-        .h(px(22.))
+        .h(px(THREAD_LINE_PX))
         .flex()
         .flex_row()
         .items_center()
@@ -17937,11 +17929,10 @@ mod tests {
         };
     }
     use super::{
-        FIRST_PREVIEW_WAIT, FirstPreview, FolderFit, LIST_BORDER_PX, MESSAGE_HEADER_GAP_PX,
-        MESSAGE_PAD_PX, ReaderColumns, account_header, collapsed_sender_budget, ctrl_letter,
-        expanded_header_flow, expanded_header_widths, fit_folder_path, key_from,
-        message_content_width, picker_card_height, should_follow_visible, unread_bar_dx,
-        useful_header_email, write_back_notice,
+        FIRST_PREVIEW_WAIT, FirstPreview, FolderFit, MESSAGE_HEADER_GAP_PX, MESSAGE_PAD_PX,
+        ReaderColumns, account_header, collapsed_sender_budget, ctrl_letter, expanded_header_flow,
+        expanded_header_widths, fit_folder_path, key_from, message_content_width,
+        picker_card_height, should_follow_visible, useful_header_email, write_back_notice,
     };
     use crate::keymap::KeyId;
     use crate::model::{Overlay, SyncKind};
@@ -25117,25 +25108,6 @@ mod tests {
             assert_eq!(split.prose.width, split.card.width);
             assert!(split.wide.width > split.card.width);
         }
-    }
-
-    #[test]
-    fn unread_bars_stay_in_the_window_while_the_list_slides_in() {
-        // The list 24 px left of its place: its bars would sit at -22 px.
-        let dx = unread_bar_dx(-motion::PANE_SLIDE_PX);
-        assert_eq!(
-            -motion::PANE_SLIDE_PX + LIST_BORDER_PX + dx,
-            0.0,
-            "at the edge"
-        );
-        // Once the list brings them into the window they ride with it.
-        assert_eq!(unread_bar_dx(-2.0), 0.0);
-        assert_eq!(unread_bar_dx(-1.0), 0.0);
-        assert_eq!(unread_bar_dx(0.0), 0.0);
-        // A pane sliding in from the right never moves them.
-        assert_eq!(unread_bar_dx(motion::PANE_SLIDE_PX), 0.0);
-        // Half way, they are still held at the edge.
-        assert_eq!(-10.0 + LIST_BORDER_PX + unread_bar_dx(-10.0), 0.0);
     }
 
     #[test]

@@ -43,7 +43,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 ## Thread list rows: comfortable, two lines
 - Line 1: participants (you shown as "me", latest sender emphasized), message count when > 1, attachment and star markers, relative date right-aligned.
 - Line 2: subject, then a dimmed snippet of the latest message, truncated on one line.
-- Unread threads use bold weight and an accent marker; read threads are regular weight.
+- Unread threads use bold, higher-contrast text and a small accent dot. Read threads use quieter text.
 - Selection is a full-row highlight; visual-range selection highlights every selected row.
 - Stable height rows, no layout shift while syncing; new mail slides in without moving the selection.
 - Density (Settings › Appearance, `Space t d`) is Compact, Comfortable (the default) or Spacious. It changes only row height and the space around the two lines, never the text. Rows resize over a short slide while the selected row stays where it is on screen; a list scrolled to the top stays at the top while the selection still fits, so cycling never leaves it scrolled.
