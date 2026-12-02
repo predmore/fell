@@ -1448,6 +1448,45 @@ fn archive_and_rewrite(path: &std::path::Path, message: &str) {
 }
 
 #[test]
+fn first_search_sees_vectors_committed_during_model_load() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ON_LOAD: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    fn load_and_commit() -> SendEmbedder {
+        ON_LOAD.take().unwrap()();
+        concepts()
+    }
+
+    let _reset = EmbedderReset;
+    testing_embedder(Some(load_and_commit));
+    let (_temp, path) = temp_db("commit-during-load");
+    let reader = Store::open_for_part_fetch(&path).unwrap();
+    reader.upsert_account(&account()).unwrap();
+    let writer = Store::open_existing_without_index(&path).unwrap();
+    ON_LOAD.with(|on_load| {
+        on_load.set(Some(Box::new(move || {
+            writer
+                .upsert_message(&mail(
+                    "late-bill",
+                    "ada@vendor.test",
+                    "Invoice",
+                    "Payment due",
+                    1,
+                ))
+                .unwrap();
+            index_with(&writer, &Concepts);
+        })));
+    });
+
+    let results = hybrid(&reader, "money owed");
+    assert_eq!(ids(&results), ["late-bill"]);
+    assert!(results.hits[0].semantic_only);
+}
+
+#[test]
 fn a_search_reads_one_snapshot_while_sync_and_the_indexer_commit() {
     let _reset = EmbedderReset;
     testing_embedder(Some(concepts));

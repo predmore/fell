@@ -2253,6 +2253,11 @@ impl Store {
         query: &str,
         options: SearchOptions,
     ) -> Result<SearchResults> {
+        if options.semantic {
+            self.semantic
+                .borrow_mut()
+                .prepare_model(&self.conn, account_id);
+        }
         // One deferred read transaction from the matrix refresh to the last
         // row read: a sync or indexer commit in between cannot pair one
         // state's vectors or operator matches with another's rows. It never
@@ -2329,14 +2334,12 @@ impl Store {
 
     /// Whether the account has a ready semantic index and matching query model.
     pub fn semantic_search_active_for(&self, account: &AccountId) -> bool {
+        let mut semantic = self.semantic.borrow_mut();
+        semantic.prepare_model(&self.conn, account);
         let Ok(snapshot) = crate::search::semantic::Snapshot::begin(&self.conn) else {
             return false;
         };
-        let active = self
-            .semantic
-            .borrow_mut()
-            .ready(&self.conn, account)
-            .is_some();
+        let active = semantic.ready(&self.conn, account).is_some();
         snapshot.commit().is_ok() && active
     }
 

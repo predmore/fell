@@ -110,48 +110,49 @@ impl Semantic {
         }
     }
 
-    /// The loaded model and matrix, brought up to date with the index, or
-    /// `None` when search should be keyword only. Loads on this thread when
-    /// no warm-up ran, and waits for one that is still running.
+    /// Join the warm-up or load the model before opening a search snapshot.
+    /// An account without a searchable index can fall back immediately.
+    pub(crate) fn prepare_model(&mut self, conn: &Connection, account: &AccountId) {
+        loop {
+            match &self.state {
+                State::Loaded(_) | State::Off => return,
+                State::Failed(at) if at.elapsed() < RETRY_LOAD => return,
+                _ => {}
+            }
+            if matches!(
+                search_selection(conn, account),
+                Err(_) | Ok(SearchSelection::Off)
+            ) {
+                return;
+            }
+            self.state = match std::mem::replace(&mut self.state, State::Off) {
+                State::Warming(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| State::Failed(Instant::now())),
+                _ => load_model(&self.source),
+            };
+        }
+    }
+
+    /// Recheck the selection and refresh the matrix in the search snapshot.
     pub(crate) fn ready(&mut self, conn: &Connection, account: &AccountId) -> Option<Ready<'_>> {
+        let State::Loaded(loaded) = &mut self.state else {
+            return None;
+        };
         let selection = search_selection(conn, account).ok()?;
         if matches!(selection, SearchSelection::Off) {
-            // Preserve any warm-up for the next enabled search to join.
-            if let State::Loaded(loaded) = &mut self.state
-                && loaded
-                    .index
-                    .as_ref()
-                    .is_some_and(|index| match &index.source {
-                        VectorSource::Legacy(_) => index.account_slot(account.as_str()).is_some(),
-                        VectorSource::Keyed(_, owner) => owner == account,
-                    })
+            if loaded
+                .index
+                .as_ref()
+                .is_some_and(|index| match &index.source {
+                    VectorSource::Legacy(_) => index.account_slot(account.as_str()).is_some(),
+                    VectorSource::Keyed(_, owner) => owner == account,
+                })
             {
                 loaded.index = None;
             }
             return None;
         }
-        loop {
-            match std::mem::replace(&mut self.state, State::Off) {
-                State::Off => return None,
-                State::Failed(at) if at.elapsed() < RETRY_LOAD => {
-                    self.state = State::Failed(at);
-                    return None;
-                }
-                State::Failed(_) | State::Unstarted => self.state = load_model(&self.source),
-                State::Warming(handle) => {
-                    self.state = handle
-                        .join()
-                        .unwrap_or_else(|_| State::Failed(Instant::now()));
-                }
-                State::Loaded(loaded) => {
-                    self.state = State::Loaded(loaded);
-                    break;
-                }
-            }
-        }
-        let State::Loaded(loaded) = &mut self.state else {
-            return None;
-        };
         // A failed index read leaves search keyword only. The next call
         // retries without advancing the change-log cursor.
         let index = loaded.index_for(conn, account, selection).ok()??;
@@ -178,7 +179,9 @@ impl Semantic {
     /// Tests: rows, matrix bytes, and key bytes of the loaded matrix.
     #[cfg(test)]
     pub(crate) fn sizes(&mut self, conn: &Connection) -> Option<(usize, usize, usize)> {
-        let ready = self.ready(conn, &mailbox_account(conn).ok()??)?;
+        let account = mailbox_account(conn).ok()??;
+        self.prepare_model(conn, &account);
+        let ready = self.ready(conn, &account)?;
         Some((
             ready.index.len(),
             ready.index.matrix_bytes(),
@@ -743,6 +746,7 @@ mod tests {
         let mut semantic = Semantic::new(EmbedderSource::from_env());
         semantic.state = State::Warming(std::thread::spawn(|| State::Off));
 
+        semantic.prepare_model(&store.conn, &account);
         assert!(semantic.ready(&store.conn, &account).is_none());
         let State::Warming(warm_up) = semantic.state else {
             panic!("keyword search discarded the warm-up");
