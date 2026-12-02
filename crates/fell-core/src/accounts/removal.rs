@@ -512,7 +512,7 @@ impl Registry {
         let mut drafts = compose::drafts_for_removal(&id, &mailbox, store.as_ref())?;
         if let Some(store) = store {
             store
-                .disable_account_grants(&id)
+                .disable_account_ai_access(&id)
                 .map_err(|err| err.to_string())?;
             // Close SQLite before moving its files, with the inode still locked.
         }
@@ -827,8 +827,8 @@ fn keep(
         let config =
             super::parse(account, snapshot, Some(id.as_str())).map_err(|err| err.to_string())?;
         crate::store::save_reconnect_config(&tx, config).map_err(|err| err.to_string())?;
-        crate::agent::disable_account_grants_on(&tx, id).map_err(|err| err.to_string())?;
-        // A crash after removing the account file must leave grants revoked.
+        crate::agent::disable_account_ai_access_on(&tx, id).map_err(|err| err.to_string())?;
+        // A crash after removing the account file must leave AI access disabled.
         tx.commit().map_err(|err| err.to_string())?;
         disconnect(account, directory).map_err(|err| err.to_string())
     })();
@@ -911,6 +911,8 @@ mod tests {
 
     #[test]
     fn keep_commits_revocation_and_reconnect_snapshot_before_unlink() {
+        use crate::ai_policy::{AiFeature, AiFeatureSettings};
+
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("mail.db");
         let store = Store::open(&db).unwrap();
@@ -921,6 +923,16 @@ mod tests {
         store.upsert_account(&config.account()).unwrap();
         store
             .set_agent_grant(&id, "atlas", AgentGrant::enabled(true, true, true))
+            .unwrap();
+        store
+            .set_ai_feature_settings(
+                &id,
+                AiFeature::Summary,
+                &AiFeatureSettings {
+                    enabled: true,
+                    harness_override: None,
+                },
+            )
             .unwrap();
 
         // A directory at the file path makes unlink fail deterministically.
@@ -934,6 +946,12 @@ mod tests {
         assert_eq!(
             store.agent_grant(&id, "atlas").unwrap(),
             AgentGrant::DISABLED
+        );
+        assert!(
+            !store
+                .ai_feature_settings(&id, AiFeature::Summary)
+                .unwrap()
+                .enabled
         );
         let reconnect = Store::kept_connection(&db, id.as_str()).unwrap();
         assert_eq!(reconnect.email, config.email);

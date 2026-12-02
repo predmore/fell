@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use fell_agent::{HarnessId, HarnessPreset, LaunchSpec, resolve_program};
+use fell_api::ai::{Locality, valid_harness_id};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike, Value};
 
 use crate::{mailbox, settings::file};
@@ -15,13 +16,14 @@ const TEMPLATE: &str = r#"# Choose a preset ID or a custom harness below.
 # [panel]
 # harness = "claude-code"
 
-# For presets, only cwd, pass_env and session_access can be set.
+# For presets, only cwd, pass_env, session_access and local can be set.
 # A harness can read the values of the variables named in pass_env.
 # session_access = true also passes the desktop session (XDG_RUNTIME_DIR,
 # DBUS_SESSION_BUS_ADDRESS, WAYLAND_DISPLAY), for a harness that keeps its
 # sign-in in the system keyring, as Goose does by default. Off by default.
 # [harness.claude-code]
 # pass_env = ["ANTHROPIC_API_KEY"]
+# local = false # Set true if the harness runs a local model. Fell cannot verify it.
 
 # [harness.my-agent]
 # command = "/home/me/bin/my-agent"
@@ -49,12 +51,17 @@ impl Config {
             .map(|(_, harness)| harness)
     }
 
-    fn has_harness(&self, id: &str) -> bool {
-        preset(id).is_some() || self.harness(id).is_some()
+    /// The declared locality of a configured harness or built-in preset.
+    pub fn locality(&self, id: &str) -> Option<Locality> {
+        if let Some(harness) = self.harness(id) {
+            Some(harness.locality)
+        } else {
+            preset(id).map(|_| Locality::Remote)
+        }
     }
 
     fn dangling_selection(&self) -> Option<&str> {
-        self.selected().filter(|id| !self.has_harness(id))
+        self.selected().filter(|id| self.locality(id).is_none())
     }
 }
 
@@ -65,6 +72,7 @@ struct Harness {
     cwd: Option<PathBuf>,
     pass_env: Vec<String>,
     session_access: bool,
+    locality: Locality,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,13 +161,6 @@ fn preset(id: &str) -> Option<HarnessPreset<'static>> {
     presets().find(|preset| preset.id == id)
 }
 
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-}
-
 fn valid_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
@@ -185,15 +186,18 @@ fn parse_config(document: &Document<&str>) -> Result<Config, Problem> {
                             format_args!("Unknown setting panel.{key}"),
                         ));
                     }
-                    let id = value.as_str().filter(|id| valid_id(id)).ok_or_else(|| {
-                        invalid(text, value.span(), "panel.harness must be a harness ID")
-                    })?;
+                    let id = value
+                        .as_str()
+                        .filter(|id| valid_harness_id(id))
+                        .ok_or_else(|| {
+                            invalid(text, value.span(), "panel.harness must be a harness ID")
+                        })?;
                     config.selected = Some(id.to_owned());
                 }
             }
             "harness" => {
                 for (id, item) in table.iter() {
-                    if !valid_id(id) {
+                    if !valid_harness_id(id) {
                         return Err(invalid(
                             text,
                             item.span(),
@@ -244,11 +248,23 @@ fn parse_harness(text: &str, id: &str, item: &Item) -> Result<Harness, Problem> 
                     )
                 })?;
             }
+            "local" => {
+                let local = value
+                    .as_bool()
+                    .ok_or_else(|| invalid(text, value.span(), "local must be true or false"))?;
+                harness.locality = if local {
+                    Locality::Local
+                } else {
+                    Locality::Remote
+                };
+            }
             "command" | "args" => {
                 return Err(invalid(
                     text,
                     value.span(),
-                    format_args!("Preset {id} can only set cwd, pass_env and session_access"),
+                    format_args!(
+                        "Preset {id} can only set cwd, pass_env, session_access and local"
+                    ),
                 ));
             }
             _ => {
@@ -425,7 +441,7 @@ fn edit_choice<T>(
         config.selected = None;
     }
     let (id, extra) = choose(&config);
-    if !config.has_harness(&id) {
+    if config.locality(&id).is_none() {
         return Err(Problem::Invalid(format!("No harness named {id}")));
     }
     if config.selected.as_ref() != Some(&id) {
@@ -477,10 +493,12 @@ pass_env = ["ANTHROPIC_API_KEY", "_TEST2"]
 
 [harness.goose]
 session_access = true
+local = false
 
 [harness.my-agent]
 command = "/home/me/bin/my-agent"
 args = ["--acp", "one argument with spaces"]
+local = true
 "#;
 
     #[test]
@@ -505,6 +523,12 @@ args = ["--acp", "one argument with spaces"]
         );
         assert_eq!(custom.args, ["--acp", "one argument with spaces"]);
         assert_eq!(custom.cwd, None);
+        assert_eq!(config.locality("goose"), Some(Locality::Remote));
+        assert_eq!(config.locality("my-agent"), Some(Locality::Local));
+        assert_eq!(config.locality("codex"), Some(Locality::Remote));
+        assert_eq!(config.locality("missing"), None);
+        let config = parse("[harness.goose]\nlocal = true\n").unwrap();
+        assert_eq!(config.locality("goose"), Some(Locality::Local));
     }
 
     #[test]
@@ -545,17 +569,22 @@ args = ["--acp", "one argument with spaces"]
             (
                 "\n[harness.goose]\ncommand = '/bin/true'",
                 3,
-                "can only set cwd, pass_env and session_access",
+                "can only set cwd, pass_env, session_access and local",
             ),
             (
                 "\n[harness.codex]\nargs = []",
                 3,
-                "can only set cwd, pass_env and session_access",
+                "can only set cwd, pass_env, session_access and local",
             ),
             (
                 "\n[harness.goose]\nsession_access = 'yes'",
                 3,
                 "session_access must be true or false",
+            ),
+            (
+                "\n[harness.goose]\nlocal = 'yes'",
+                3,
+                "local must be true or false",
             ),
             (
                 "\n[harness.gemini]\npass_env = [\n  'OK',\n  'bad-key',\n]",

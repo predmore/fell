@@ -10,6 +10,7 @@ pub mod account_config;
 pub mod accounts;
 pub mod actions;
 pub mod agent;
+pub mod ai_policy;
 pub mod backend;
 pub mod compose;
 pub mod credentials;

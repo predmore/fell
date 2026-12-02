@@ -187,7 +187,7 @@ impl WriteScope {
     }
 }
 
-pub(crate) fn disable_account_grants_on(
+pub(crate) fn disable_account_ai_access_on(
     conn: &rusqlite::Connection,
     account: &AccountId,
 ) -> Result<()> {
@@ -197,13 +197,17 @@ pub(crate) fn disable_account_grants_on(
          WHERE account_id = ?1",
         [account.as_str()],
     )?;
+    conn.execute(
+        "UPDATE ai_feature_settings SET enabled = 0 WHERE account_id = ?1",
+        [account.as_str()],
+    )?;
     Ok(())
 }
 
 impl crate::Store {
-    pub(crate) fn disable_account_grants(&self, account: &AccountId) -> Result<()> {
+    pub(crate) fn disable_account_ai_access(&self, account: &AccountId) -> Result<()> {
         let tx = crate::store::immediate_transaction(&self.conn)?;
-        disable_account_grants_on(&tx, account)?;
+        disable_account_ai_access_on(&tx, account)?;
         tx.commit()?;
         Ok(())
     }
@@ -1105,7 +1109,7 @@ impl Snap {
     }
 }
 
-fn require_account(conn: &Connection, account_id: &AccountId) -> Result<()> {
+pub(crate) fn require_account(conn: &Connection, account_id: &AccountId) -> Result<()> {
     let found: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM accounts WHERE id = ?1",

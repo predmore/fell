@@ -120,9 +120,10 @@ pass_env = []
 ```
 
 - A table's name is the agent ID that scopes are granted to: lowercase letters, digits and `-`. A custom harness can't take a preset's ID. Renaming one starts it with no scopes, and the old name's grants stay in the Agents overlay to revoke or reuse.
-- Preset tables accept only `cwd`, `pass_env` and `session_access`. A custom harness requires `command`, an absolute path to an executable file that Fell checks at launch. Fell passes each `args` string as one argument. When set, `cwd` must be an absolute path.
+- Preset tables accept only `cwd`, `pass_env`, `session_access` and `local`. A custom harness requires `command`, an absolute path to an executable file that Fell checks at launch. Fell passes each `args` string as one argument. When set, `cwd` must be an absolute path.
 - `pass_env` lists variable names whose values the harness gets from Fell's environment at launch. Fell stores the names only. The host omits `FELL_*` variables from the child environment. The example file says the harness can read the values of variables it receives.
 - `session_access = true` also passes the desktop session (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`), for a harness that keeps its sign-in in the system keyring. It's off unless the table says so.
+- Set `local = true` on a preset or custom harness to declare that it uses a local model. Fell cannot verify where a harness sends data. An undeclared harness is treated as remote for AI task privacy.
 
 Each row has a palette entry. A harness change applies to the next session. A running session keeps going, and its transcript gets a dimmed line, "Next session uses Codex".
 
@@ -146,6 +147,11 @@ Each row has a palette entry. A harness change applies to the next session. A ru
 CI can't install the real harnesses, so it uses a scripted fake ACP agent (`cargo test -p fell-agent --all-features`; the fixture binary needs the `test-agent` feature). Manual QA uses whichever real harness installs in the dev VM.
 
 ## AI tasks
+
+The mailbox store keeps consent for each account and feature. Features start
+disabled even if the agent panel already has access. An enabled feature uses
+the panel harness unless it has a saved override. A missing override harness
+blocks the task. Disconnecting an account disables its features.
 
 One-shot AI features share `fell-agent`'s `AiRunner` contract. A task carries
 its account and feature, instructions, mailbox IDs, an output schema, a time
