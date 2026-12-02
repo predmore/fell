@@ -16,7 +16,7 @@
   }
 }
 --- stderr
-Granted gemini read, draft on demo (demo@example.com). It cannot send mail.
+Granted gemini read on demo (demo@example.com). It cannot send mail.
 
 For ~/.gemini/settings.json:
 

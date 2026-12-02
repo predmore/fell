@@ -17,7 +17,7 @@ extensions:
     envs: {}
     timeout: 300
 --- stderr
-Granted goose read, draft on demo (demo@example.com). It cannot send mail.
+Granted goose read on demo (demo@example.com). It cannot send mail.
 
 For ~/.config/goose/config.yaml:
 

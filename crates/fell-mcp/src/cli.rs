@@ -26,9 +26,9 @@ Usage:
 
 Harnesses: claude-code, codex, gemini, opencode, goose.
 
-`add` grants the scopes you pick (read and draft unless you ask for triage)
-and prints the harness's MCP entry. It asks before adding the entry to the
-harness's config file; --write adds it without asking, --print never does.
+`add` prints the harness's MCP entry and grants read access by default.
+Choose write scopes explicitly. It asks before adding the entry to the
+harness's config file. Use --write to add it or --print to show it.
 
 Scopes:
   --read     search, read_thread, list_folders, list_threads, list_labels
@@ -761,14 +761,17 @@ fn add(opts: &Opts, io: &mut Io<'_>) -> Result<(), CliError> {
         .unwrap_or_else(|| harness.id().to_string());
     let (store_path, store) = open_store(opts, io)?;
     let account = resolve_account(&store, opts.account.as_deref(), io)?;
-    let grant = if opts.any_scope() {
-        AgentGrant::enabled(opts.read, opts.triage, opts.draft).with_annotation(opts.annotate)
+    let (grant, reused) = if opts.any_scope() {
+        (
+            AgentGrant::enabled(opts.read, opts.triage, opts.draft).with_annotation(opts.annotate),
+            false,
+        )
     } else if io.tty {
         let read = ask(io, &format!("Let {agent} search and read your mail?"), true)?;
         let draft = ask(
             io,
             &format!("Let {agent} save drafts for you to review?"),
-            true,
+            false,
         )?;
         let triage = ask(
             io,
@@ -778,14 +781,24 @@ fn add(opts: &Opts, io: &mut Io<'_>) -> Result<(), CliError> {
         if !read && !triage && !draft {
             return Err(CliError::new("nothing granted; nothing changed"));
         }
-        AgentGrant::enabled(read, triage, draft)
+        (AgentGrant::enabled(read, triage, draft), false)
     } else {
-        AgentGrant::enabled(true, false, true)
+        let existing = store.agent_grant(&account.id, &agent).map_err(store_err)?;
+        if existing.enabled {
+            (existing, true)
+        } else {
+            (AgentGrant::enabled(true, false, false), false)
+        }
     };
-    set_grant(opts, io, &store, &account.id, &agent, grant)?;
+    let action = if reused {
+        "Keeping"
+    } else {
+        set_grant(opts, io, &store, &account.id, &agent, grant)?;
+        "Granted"
+    };
     writeln!(
         io.err,
-        "Granted {agent} {} on {}. It cannot send mail.",
+        "{action} {agent} {} on {}. It cannot send mail.",
         scope_names(grant),
         account_label(&account)
     )?;
