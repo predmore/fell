@@ -3,7 +3,7 @@ use fell_core::{BodyState, ContextBuilder, ContextItem, ContextOptions, ContextR
 use serde_json::{Map, Value, json};
 
 use super::{
-    MAX_TOOL_TEXT_BYTES, Session, Tool, ToolScope, object_schema, optional_i64, prop,
+    MAX_TOOL_TEXT_BYTES, Session, TaskScope, Tool, ToolScope, object_schema, optional_i64, prop,
     require_string, store_error, untrusted,
 };
 
@@ -32,7 +32,15 @@ pub(super) fn tool() -> Tool {
 }
 
 pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
-    let thread = ThreadId(session.resolve_id(&require_string(args, "thread_id")?));
+    let requested = require_string(args, "thread_id")?;
+    let thread = if let Some(TaskScope::ThreadContext(thread)) = &session.task_scope {
+        if requested != thread.as_str() {
+            return Err("thread is outside this task's scope".into());
+        }
+        thread.clone()
+    } else {
+        ThreadId(session.resolve_id(&requested))
+    };
     let mut options = ContextOptions::default();
     if let Some(budget) = optional_i64(args, "budget_tokens")? {
         if budget <= 0 {

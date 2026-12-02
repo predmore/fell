@@ -165,6 +165,11 @@ Waiting tasks start in the order they arrive. Their time limit includes the
 wait, and they can be cancelled before launch. A running task holds its slot
 through cleanup.
 
+`fell-mcp serve` can narrow an agent grant for a task. The `read` profile
+serves read tools. The `triage` profile adds `annotate_thread` for suggestions.
+The `thread-context` profile serves `get_thread_context` for one named thread.
+Each call also checks the current agent grant.
+
 The runner accepts a single JSON value in the harness's answer. It checks the
 byte limit and validates against the schema before and after removing control
 characters and invisible formatting. Newlines and tabs stay in text fields.

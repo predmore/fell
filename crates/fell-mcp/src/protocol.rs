@@ -27,6 +27,7 @@ pub struct Session {
     pub(crate) store: Store,
     pub(crate) account_id: AccountId,
     pub(crate) agent_id: String,
+    pub(crate) task_scope: Option<tools::TaskScope>,
     pub(crate) mutations: MutationBudget,
     /// Aliases for headers that are not already safe tokens.
     ids: RefCell<ShownIds>,
@@ -102,6 +103,15 @@ impl Session {
         account_id: AccountId,
         agent_id: impl Into<String>,
     ) -> Result<Self, String> {
+        Self::new_scoped(store, account_id, agent_id, None)
+    }
+
+    pub(crate) fn new_scoped(
+        store: Store,
+        account_id: AccountId,
+        agent_id: impl Into<String>,
+        task_scope: Option<tools::TaskScope>,
+    ) -> Result<Self, String> {
         let agent_id = agent_id.into();
         if agent_id.is_empty()
             || agent_id != agent_id.trim()
@@ -111,11 +121,14 @@ impl Session {
         }
         // Load the search model and vectors on their own thread now, so the
         // agent's first hybrid search does not wait for them.
-        store.warm_search();
+        if !matches!(task_scope, Some(tools::TaskScope::ThreadContext(_))) {
+            store.warm_search();
+        }
         Ok(Self {
             store,
             account_id,
             agent_id,
+            task_scope,
             mutations: MutationBudget::production(),
             ids: RefCell::new(ShownIds::new()),
             initialized: false,
@@ -346,6 +359,7 @@ impl Session {
         let tools = tools::visible(&grant)
             .into_iter()
             .filter(|tool| !crate::tools::transmits(tool.name))
+            .filter(|tool| tools::task_allows(self.task_scope.as_ref(), tool.name, tool.scope))
             .map(|tool| {
                 json!({
                     "name": tool.name,
@@ -376,6 +390,12 @@ impl Session {
     }
 
     fn instructions(&self, grant: fell_core::Result<AgentGrant>) -> String {
+        if self.task_scope.is_some() {
+            return format!(
+                "Fell task session. Use the tools listed for this task. There is no send tool. {}",
+                crate::untrusted::UNTRUSTED_NOTE
+            );
+        }
         let mut text = format!(
             "Fell agent `{}` on account `{}`. This server speaks stdio only. Tools search and read the local mailbox, list folders, threads and labels, triage (label, move, archive, star, mark read or unread, snooze, unsnooze), leave notes and suggestions, and save drafts for a person to review in Fell. Triage and annotation each require their own scope. Mailbox changes and review requests are rate-limited. Each edit in a batch counts as one change. request_send only opens the compose editor. There is no send tool that transmits. Mail leaves the machine only from the Fell window. {} ",
             self.agent_id,
@@ -862,6 +882,106 @@ mod tests {
         assert!(body["omitted"]["thread"].as_u64().unwrap() > 0);
         assert_eq!(body["items"][0]["message_id"], newest);
         assert_eq!(body["items"][0]["citation_key"], "m1");
+    }
+
+    #[test]
+    fn task_scope_limits_listing_and_calls_even_with_full_agent_access() {
+        let grant = AgentGrant::enabled(true, true, true).with_annotation(true);
+        let (mut session, thread) = session_with(grant, "bot");
+        session.task_scope = Some(tools::TaskScope::Read);
+        init(&mut session);
+        let read_tools = [
+            "search",
+            "read_thread",
+            "get_thread_context",
+            "list_folders",
+            "list_threads",
+            "list_labels",
+        ];
+        assert_eq!(tool_names(&mut session), read_tools);
+        let thread_arg = json!({"thread_id": thread.as_str()});
+        assert_eq!(
+            call(&mut session, "annotate_thread", thread_arg.clone())["error"]["code"],
+            -32602
+        );
+
+        session.task_scope = Some(tools::TaskScope::Triage);
+        assert_eq!(
+            tool_names(&mut session),
+            [read_tools.as_slice(), &["annotate_thread"]].concat()
+        );
+        for denied in [
+            "archive",
+            "move",
+            "get_draft",
+            "create_draft",
+            "edit_draft",
+            "request_send",
+            "undo",
+        ] {
+            assert_eq!(
+                call(&mut session, denied, thread_arg.clone())["error"]["code"],
+                -32602,
+                "{denied}"
+            );
+        }
+        assert_eq!(
+            call(
+                &mut session,
+                "annotate_thread",
+                json!({"thread_id": thread.as_str(), "summary": "Invoice", "reason": "Triage suggestion"})
+            )["result"]["isError"],
+            false,
+        );
+        session
+            .store
+            .set_agent_grant(&session.account_id, "bot", AgentGrant::DISABLED)
+            .unwrap();
+        assert!(tool_names(&mut session).is_empty());
+        assert_eq!(
+            call(&mut session, "get_thread_context", thread_arg)["result"]["isError"],
+            true
+        );
+    }
+
+    #[test]
+    fn task_thread_context_is_pinned_to_one_thread() {
+        let grant = AgentGrant::enabled(true, true, true).with_annotation(true);
+        let (mut session, thread) = session_with(grant, "bot");
+        let unrelated = session
+            .store
+            .upsert_message(&message(
+                "a1",
+                "unrelated@x",
+                "Another thread",
+                "keep this private",
+                "billing",
+            ))
+            .unwrap();
+        session.task_scope = Some(tools::TaskScope::ThreadContext(thread.clone()));
+        init(&mut session);
+        assert_eq!(tool_names(&mut session), ["get_thread_context"]);
+        let allowed = tool_json(&call(
+            &mut session,
+            "get_thread_context",
+            json!({"thread_id": thread.as_str()}),
+        ));
+        assert_eq!(allowed["thread_id"], thread.as_str());
+        let rejected = call(
+            &mut session,
+            "get_thread_context",
+            json!({"thread_id": unrelated.as_str()}),
+        );
+        assert_eq!(rejected["result"]["isError"], true);
+        assert_eq!(tool_text(&rejected), "thread is outside this task's scope");
+        assert_eq!(
+            call(
+                &mut session,
+                "search",
+                json!({"query": "keep this private"})
+            )["error"]["code"],
+            -32602
+        );
     }
 
     #[test]
