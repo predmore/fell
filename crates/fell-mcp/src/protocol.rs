@@ -783,10 +783,11 @@ mod tests {
     fn thread_context_checks_the_live_read_grant_and_account() {
         let (mut session, thread) = session_with(AgentGrant::enabled(true, true, false), "bot");
         init(&mut session);
+        let other_thread = ThreadId::from_message_id(&MessageId::new("secret@x"));
         let other = call(
             &mut session,
             "get_thread_context",
-            json!({ "thread_id": "secret@x" }),
+            json!({ "thread_id": other_thread.as_str() }),
         );
         assert_eq!(other["result"]["isError"], true);
         assert_eq!(tool_text(&other), "unknown thread");
@@ -813,8 +814,9 @@ mod tests {
     fn thread_context_budget_counts_escaped_output_and_keeps_newest() {
         let (mut session, _) = session_with(AgentGrant::enabled(true, false, false), "bot");
         init(&mut session);
-        let long_id = "\\".repeat(480);
+        let long_id = "\\".repeat(500);
         let root = MessageId::new(format!("{long_id}root@x"));
+        let thread = ThreadId::from_message_id(&root);
         let newest = format!("{long_id}newest@x");
         let mut messages = vec![message("a1", root.as_str(), "Project", "Root", "")];
         for index in 1..64 {
@@ -824,7 +826,7 @@ mod tests {
                 format!("{long_id}{index}@x")
             };
             let text = if index == 63 {
-                "\u{0001}".repeat(30_000)
+                "\\".repeat(31_000)
             } else {
                 "Earlier".into()
             };
@@ -847,9 +849,14 @@ mod tests {
         let response = call(
             &mut session,
             "get_thread_context",
-            json!({ "thread_id": root.as_str(), "budget_tokens": 32_000 }),
+            json!({ "thread_id": thread.as_str(), "budget_tokens": 32_000 }),
         );
-        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(
+            response["result"]["isError"],
+            false,
+            "{}",
+            tool_text(&response)
+        );
         assert!(tool_text(&response).len() <= 256 * 1024);
         let body = tool_json(&response);
         assert!(body["omitted"]["thread"].as_u64().unwrap() > 0);
