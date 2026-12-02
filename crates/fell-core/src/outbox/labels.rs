@@ -38,35 +38,57 @@ pub(crate) fn queue(
     };
     let value = matches!(edit, LabelEdit::Added(_));
     let generation = generation(conn, account)?;
-    let copy_rows = if kind == OutboxKind::Keyword {
-        copies(conn, account, message)?
+    let bridge_remove = kind == OutboxKind::BridgeLabel && !value;
+    let copy_rows = if kind == OutboxKind::Keyword || bridge_remove {
+        let mut copies = copies(conn, account, message)?;
+        if bridge_remove {
+            copies.retain(|copy| copy.0 == target);
+        }
+        copies
     } else {
         Vec::new()
+    };
+    // An earlier queued add may create one copy that has no UID yet.
+    // Its COPYUID is the only authority for a later removal of that copy.
+    let earlier_add: Option<i64> = if bridge_remove {
+        conn.query_row(
+            "SELECT id FROM server_outbox
+             WHERE account_id = ?1 AND generation = ?2 AND message_id = ?3
+               AND target_folder = ?4 AND kind = 'bridge_label' AND state = 'pending'
+               AND flag_value = 1 ORDER BY id DESC LIMIT 1",
+            params![account.as_str(), generation, message, target],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
     };
     let mut queue = conn.prepare_cached(
         "INSERT INTO server_outbox
          (account_id, kind, state, action_id, message_id, source_folder, source_mailbox,
-          uidvalidity, uid, target_folder, created_unix, generation, flag_value)
-         VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+          uidvalidity, uid, target_folder, created_unix, generation, flag_value, reverses)
+         VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
-    for copy in copy_rows
+    let deferred = earlier_add.or_else(|| copy_rows.is_empty().then_some(0));
+    for (copy, parent) in copy_rows
         .iter()
-        .map(Some)
-        .chain(copy_rows.is_empty().then_some(None))
+        .map(|copy| (Some(copy), 0))
+        .chain(deferred.map(|parent| (None, parent)))
     {
         queue.execute(params![
             account.as_str(),
             kind.as_str(),
             action_id,
             message,
-            copy.map_or("".into(), |c| c.0.clone()),
-            copy.map(|c| &c.1),
-            copy.map(|c| c.2),
-            copy.map(|c| c.3),
+            copy.map_or("", |copy| copy.0.as_str()),
+            copy.map(|copy| copy.1.as_str()),
+            copy.map(|copy| copy.2),
+            copy.map(|copy| copy.3),
             target,
             now_unix(),
             generation,
             value,
+            parent,
         ])?;
     }
     Ok(())
@@ -236,20 +258,71 @@ pub(crate) fn pending(store: &Store, account: &AccountId, id: i64) -> Result<Opt
     )?.pop())
 }
 
-pub(crate) fn settled_original(store: &Store, id: i64) -> Result<Option<bool>> {
-    let state: Option<String> = store
+pub(crate) enum LabelDependency {
+    Waiting,
+    Applied,
+    NotApplied,
+    Unconfirmed,
+}
+
+pub(crate) fn label_dependency(store: &Store, id: i64) -> Result<LabelDependency> {
+    let original: Option<(String, bool)> = store
         .connection()
         .query_row(
-            "SELECT state FROM server_outbox WHERE id = ?1",
+            "SELECT state, sent FROM server_outbox WHERE id = ?1",
             [id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(match state.as_deref() {
-        Some("pending") => None,
-        Some("done") => Some(true),
-        _ => Some(false),
-    })
+    Ok(
+        match original
+            .as_ref()
+            .map(|(state, sent)| (state.as_str(), *sent))
+        {
+            Some(("pending", _)) => LabelDependency::Waiting,
+            Some(("done", _)) => LabelDependency::Applied,
+            Some(("dropped", true)) => LabelDependency::Unconfirmed,
+            _ => LabelDependency::NotApplied,
+        },
+    )
+}
+
+/// A settled add records the exact placement returned by COPYUID. Bind a
+/// dependent removal while it is still pending, for recovery after restart.
+pub(crate) fn bind_label_placement(store: &Store, entry: &mut OutboxEntry) -> Result<bool> {
+    let Some(parent) = entry.reverses else {
+        return Ok(false);
+    };
+    let copy: Option<LabelCopy> = store
+        .connection()
+        .query_row(
+            "UPDATE server_outbox AS removal
+             SET (source_folder, source_mailbox, uidvalidity, uid) = (
+                SELECT target_folder, target_mailbox, placed_uidvalidity, placed_uid
+                FROM server_outbox AS original WHERE id = ?2
+             )
+             WHERE id = ?1 AND state = 'pending'
+               AND generation IN (SELECT generation FROM write_back_accounts
+                                  WHERE account_id = removal.account_id AND enabled)
+               AND EXISTS (
+                 SELECT 1 FROM server_outbox AS original
+                 WHERE id = ?2 AND account_id = removal.account_id
+                   AND generation = removal.generation AND state = 'done' AND flag_value = 1
+                   AND target_folder = removal.target_folder AND target_mailbox IS NOT NULL
+                   AND placed_uidvalidity > 0 AND placed_uid > 0
+               )
+             RETURNING source_folder, source_mailbox, uidvalidity, uid",
+            params![entry.id, parent],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    if let Some((folder, raw, validity, uid)) = copy {
+        entry.source_folder = folder;
+        entry.source_mailbox = Some(raw);
+        entry.uidvalidity = Some(validity);
+        entry.uid = Some(uid);
+    }
+    Ok(entry.uid.is_some())
 }
 
 pub(crate) enum Applied<'a> {
@@ -309,6 +382,31 @@ pub(crate) fn finish(
                 params![account.as_str(), escape_mailbox(raw), validity, uid, entry.message_id,
                     entry.target_folder, entry.target_folder.strip_prefix("Labels/").unwrap_or_default()],
             )?;
+            tx.execute(
+                "UPDATE server_outbox SET target_mailbox = ?2, placed_uidvalidity = ?3, placed_uid = ?4
+                 WHERE id = ?1 AND state = 'pending'",
+                params![entry.id, raw, validity, uid],
+            )?;
+            if let Some(removal) = entry.reverses {
+                // Undoing a removal replaces the copy that an earlier add
+                // owns. A later undo of that add needs the replacement UID.
+                tx.execute(
+                    "UPDATE server_outbox AS original
+                     SET target_mailbox = ?2, placed_uidvalidity = ?3, placed_uid = ?4
+                     WHERE original.account_id = ?5 AND original.generation = ?6
+                       AND original.message_id = ?7 AND original.target_folder = ?8
+                       AND original.kind = 'bridge_label' AND original.state = 'done'
+                       AND original.flag_value = 1
+                       AND (target_mailbox, placed_uidvalidity, placed_uid) = (
+                          SELECT source_mailbox, uidvalidity, uid FROM server_outbox
+                          WHERE id = ?1 AND state = 'done' AND kind = 'bridge_label' AND flag_value = 0
+                            AND account_id = ?5 AND generation = ?6
+                            AND message_id = ?7 AND target_folder = ?8
+                       )",
+                    params![removal, raw, validity, uid, account.as_str(), entry.generation,
+                        entry.message_id, entry.target_folder],
+                )?;
+            }
         }
         Applied::Removed((_, raw, validity, uid)) => {
             tx.execute(
@@ -316,9 +414,6 @@ pub(crate) fn finish(
                  WHERE account_id = ?1 AND message_id = ?2 AND mailbox = ?3 AND uidvalidity = ?4 AND uid = ?5",
                 params![account.as_str(), entry.message_id, escape_mailbox(raw), validity, uid],
             )?;
-            // Other copies in the same label mailbox can still need removal.
-            tx.commit()?;
-            return Ok(());
         }
     };
     tx.execute(

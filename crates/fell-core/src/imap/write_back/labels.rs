@@ -3,7 +3,7 @@ use super::{
 };
 use crate::Error;
 use crate::imap::{folder_name, utf7::encode_modified_utf7};
-use crate::outbox::labels::{self, Applied, LabelCopy};
+use crate::outbox::labels::{self, Applied, LabelDependency};
 
 impl Pass<'_> {
     pub(super) fn replay_label(
@@ -20,10 +20,19 @@ impl Pass<'_> {
             return Ok(());
         }
         if let Some(id) = entry.reverses {
-            match labels::settled_original(self.store, id)? {
-                Some(true) => {}
-                Some(false) => return self.finish_label(index, &entry, Applied::Unchanged),
-                None => return Ok(()),
+            match labels::label_dependency(self.store, id)? {
+                LabelDependency::Waiting => return Ok(()),
+                LabelDependency::Applied => {}
+                LabelDependency::Unconfirmed if entry.kind == OutboxKind::BridgeLabel => {
+                    return self.drop_row(
+                        index,
+                        DropReason::NotFound,
+                        "previous server label change could not be confirmed",
+                    );
+                }
+                LabelDependency::NotApplied | LabelDependency::Unconfirmed => {
+                    return self.finish_label(index, &entry, Applied::Unchanged);
+                }
             }
         }
         let add = entry
@@ -38,18 +47,10 @@ impl Pass<'_> {
         if !labels::bridge_label_name(label) {
             return self.drop_row(index, DropReason::Refused, "invalid Bridge label name");
         }
-        let copies = labels::copies(self.store.connection(), self.account_id, &entry.message_id)?;
-        if copies.is_empty() && !entry.sent {
-            return self.retry(
-                index,
-                DropReason::NotFound,
-                "waiting for a server copy to label",
-            );
-        }
         if add {
-            self.copy_into_label(session, index, entry, &copies)
+            self.copy_into_label(session, index, entry)
         } else {
-            self.remove_from_label(session, index, entry, &copies)
+            self.remove_from_label(session, index, entry)
         }
     }
 
@@ -122,7 +123,6 @@ impl Pass<'_> {
         session: &mut WriteSession,
         index: usize,
         mut entry: OutboxEntry,
-        copies: &[LabelCopy],
     ) -> Result<(), Stop> {
         // Use the case-preserving server name when it already exists.
         let target = match self.mailbox(session, None, &entry.target_folder)? {
@@ -130,6 +130,10 @@ impl Pass<'_> {
             None if entry.sent => encode_modified_utf7(&entry.target_folder),
             None => {
                 let raw = encode_modified_utf7(&entry.target_folder);
+                (self.before_send)();
+                if labels::pending(self.store, self.account_id, entry.id)?.is_none() {
+                    return Err(Stop::Stale);
+                }
                 if let Err(err) = session.create_label_mailbox(&raw) {
                     self.listing = None;
                     return self.label_error(index, err, false);
@@ -141,10 +145,9 @@ impl Pass<'_> {
             }
         };
         if entry.sent {
-            // A lost COPY reply must never cause a second copy.
-            self.mark_label_sent(&mut entry, (0, 0))?;
             return self.recover_label_copy(session, index, &entry, &target);
         }
+        let copies = labels::copies(self.store.connection(), self.account_id, &entry.message_id)?;
         if copies
             .iter()
             .any(|(folder, _, _, _)| folder == &entry.target_folder)
@@ -170,7 +173,7 @@ impl Pass<'_> {
             Err(err) => return self.label_error(index, err, true),
         };
         match placed_for(&placed, *uid) {
-            Some((validity, uid)) if validity == before.0 => {
+            Some((validity, uid)) if validity == before.0 && uid >= before.1 => {
                 self.finish_label(index, &entry, Applied::Copied(&target, validity, uid))
             }
             _ => self.recover_label_copy(session, index, &entry, &target),
@@ -184,12 +187,25 @@ impl Pass<'_> {
         entry: &OutboxEntry,
         target: &str,
     ) -> Result<(), Stop> {
-        match self.check_transfer(session, index, target, entry.target_bound, &[])? {
-            Some((validity, uid)) => {
-                self.finish_label(index, entry, Applied::Copied(target, validity, uid))
-            }
-            None => Ok(()),
+        let status = match session.status(target) {
+            Ok(status) => status,
+            Err(err) => return self.label_error(index, err, false),
+        };
+        if entry.target_bound == Some(status) && status.1 != 0 {
+            return self.retry_as(
+                index,
+                DropReason::Refused,
+                "label copy did not reach the server",
+                true,
+            );
         }
+        // A UID discovered by sync or an exact Message-ID match cannot
+        // identify the copy this command created. Leave it in place.
+        self.drop_row(
+            index,
+            DropReason::NotFound,
+            "could not confirm the server label copy",
+        )
     }
 
     fn remove_from_label(
@@ -197,44 +213,84 @@ impl Pass<'_> {
         session: &mut WriteSession,
         index: usize,
         mut entry: OutboxEntry,
-        copies: &[LabelCopy],
     ) -> Result<(), Stop> {
-        for copy @ (folder, raw, validity, uid) in copies {
-            if folder != &entry.target_folder || folder_name(raw) != entry.target_folder {
-                continue;
+        if entry.uid.is_none() && !labels::bind_label_placement(self.store, &mut entry)? {
+            if entry.reverses.is_some()
+                && !labels::copies(self.store.connection(), self.account_id, &entry.message_id)?
+                    .iter()
+                    .any(|(folder, _, _, _)| folder == &entry.target_folder)
+            {
+                // The add created no copy and sync has no remaining label copy.
+                return self.finish_label(index, &entry, Applied::Unchanged);
             }
-            if !session.has_uid_expunge() {
-                return self.drop_row(
-                    index,
-                    DropReason::Refused,
-                    "server cannot expunge one label copy",
-                );
-            }
-            if !self.select_label_copy(session, index, raw, *validity)? {
-                return Ok(());
-            }
-            // A previous pass may have marked this UID deleted or expunged
-            // it before its reply arrived. Either way, continue with the
-            // remaining copies after reconciling this one.
-            match session.keyword(*uid, "\\Deleted") {
-                Ok(Some(deleted)) => {
-                    if !deleted {
-                        self.permit_label_step(&mut entry)?;
-                        if let Err(err) = session.mark_deleted(*uid) {
-                            return self.label_error(index, err, false);
-                        }
-                    }
+            return self.drop_row(
+                index,
+                DropReason::NotFound,
+                "label removal has no recorded copy",
+            );
+        }
+        let Some((raw, validity, uid)) = entry
+            .source_mailbox
+            .clone()
+            .zip(entry.uidvalidity)
+            .zip(entry.uid)
+            .map(|((raw, validity), uid)| (raw, validity, uid))
+        else {
+            return self.drop_row(
+                index,
+                DropReason::NotFound,
+                "incomplete label copy identity",
+            );
+        };
+        if folder_name(&raw) != entry.target_folder {
+            return self.drop_row(
+                index,
+                DropReason::Refused,
+                "label copy is outside its original mailbox",
+            );
+        }
+        if !session.has_uid_expunge() {
+            return self.drop_row(
+                index,
+                DropReason::Refused,
+                "server cannot expunge one label copy",
+            );
+        }
+        if !self.select_label_copy(session, index, &raw, validity)? {
+            return Ok(());
+        }
+        // A previous pass may have marked this UID or expunged it before
+        // the reply arrived. The recorded mailbox and UID remain the same.
+        match session.keyword(uid, "\\Deleted") {
+            Ok(Some(deleted)) => {
+                if !deleted {
                     self.permit_label_step(&mut entry)?;
-                    if let Err(err) = session.expunge_uid(*uid) {
+                    if let Err(err) = session.mark_deleted(uid) {
                         return self.label_error(index, err, false);
                     }
                 }
-                Ok(None) => {}
-                Err(err) => return self.label_error(index, err, false),
+                self.permit_label_step(&mut entry)?;
+                if let Err(err) = session.expunge_uid(uid) {
+                    return self.label_error(index, err, false);
+                }
             }
-            labels::finish(self.store, self.account_id, &entry, Applied::Removed(copy))?;
+            Ok(None) => {
+                let still_exists = match session.search_uid_range(uid, uid, 1) {
+                    Ok(uids) => !uids.is_empty(),
+                    Err(err) => return self.label_error(index, err, false),
+                };
+                if still_exists {
+                    return self.retry(
+                        index,
+                        DropReason::Refused,
+                        "server omitted the label copy's flags",
+                    );
+                }
+            }
+            Err(err) => return self.label_error(index, err, false),
         }
-        self.finish_label(index, &entry, Applied::Unchanged)
+        let copy = (entry.target_folder.clone(), raw, validity, uid);
+        self.finish_label(index, &entry, Applied::Removed(&copy))
     }
 
     fn select_label_copy(

@@ -643,15 +643,26 @@ fn write_back_notice(
     }
     let is_label =
         |write: &DroppedWrite| matches!(write.kind, OutboxKind::Keyword | OutboxKind::BridgeLabel);
-    if dropped.iter().any(is_label) {
+    if let Some(label_failure) = dropped.iter().find(|write| is_label(write)) {
         let other: Vec<_> = dropped
             .iter()
             .filter(|write| !is_label(write))
             .cloned()
             .collect();
-        let labels = "Label changes failed to sync";
+        let labels = if dropped.iter().filter(|write| is_label(write)).all(|write| {
+            write.target_folder == label_failure.target_folder
+                && matches!(write.reason, DropReason::FolderReset | DropReason::NotFound)
+        }) {
+            let label = label_failure
+                .target_folder
+                .strip_prefix("Labels/")
+                .unwrap_or(&label_failure.target_folder);
+            format!("Couldn’t confirm the server label change for “{label}”")
+        } else {
+            "Label changes failed to sync".into()
+        };
         if other.is_empty() && !flag_recovery_delayed {
-            return labels.into();
+            return labels;
         }
         return format!(
             "{labels}. {}",
@@ -24913,6 +24924,30 @@ mod tests {
                 KeyId::Char(key)
             ));
         }
+    }
+
+    #[test]
+    fn unconfirmed_label_notice_names_the_label() {
+        use crate::keymap::Keymap;
+        use crate::model::{Session, SyncKind};
+        use fell_core::{DropReason, DroppedWrite, OutboxKind};
+
+        let session = Session::new("Caleb", "me@x", SyncKind::FixtureOffline, Keymap::default());
+        let mut write = DroppedWrite {
+            kind: OutboxKind::BridgeLabel,
+            reason: DropReason::NotFound,
+            source_folder: String::new(),
+            target_folder: "Labels/Field notes".into(),
+        };
+        assert_eq!(
+            write_back_notice(&session, std::slice::from_ref(&write), false),
+            "Couldn’t confirm the server label change for “Field notes”"
+        );
+        write.reason = DropReason::Refused;
+        assert_eq!(
+            write_back_notice(&session, &[write], false),
+            "Label changes failed to sync"
+        );
     }
 
     #[test]
